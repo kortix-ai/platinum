@@ -383,7 +383,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id`) as any[];
     await db.execute(sql`
       UPDATE ${hosts}
-         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt')
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt'
+                         - 'probationBlocked' - 'probationBlockedAt')
        WHERE id = ${id}`);
     const { recordHostEvent } = await import('../hostEvents');
     recordHostEvent({

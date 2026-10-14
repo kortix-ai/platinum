@@ -295,3 +295,187 @@ describe('a probe that fails on the template does not fail the host', () => {
     expect(cmd?.payload.manifestS3Bucket).toBe(regional);
   });
 });
+
+// Found on a test rig running the control plane with no PT_S3_*: every build
+// logged "chunk-upload skipped: S3 not configured (template stays host-pinned)",
+// so no template was ever chunked, every pass logged "no chunked ready template
+// available — cannot verify any host", and a host back from 'lost' stayed
+// cordoned until someone called the admin uncordon. A template already on the
+// host is a real boot through the real path; with none at all the host must
+// say why it is stuck, not just stay stuck.
+describe('a control plane with no chunked template', () => {
+  const PINNED = 'tpl_probation_pinned_here';
+  const ELSEWHERE = 'tpl_probation_pinned_elsewhere';
+  const PREBAKED = 'tpl_probation_prebaked';
+  const ABSENT = 'tpl_probation_prebaked_absent';
+  const CHUNKED = 'tpl_probation_chunked';
+  const OTHER_HOST = 'host_probation_nos3_other';
+  const ALL = [PINNED, ELSEWHERE, PREBAKED, ABSENT, CHUNKED];
+
+  const cleanup = async () => {
+    await pg!`DELETE FROM host_events WHERE host_id = ${HOST} AND kind = 'probation_blocked'`;
+    await pg!`DELETE FROM host_commands WHERE host_id IN (${HOST}, ${OTHER_HOST})`;
+    await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST}, ${OTHER_HOST})`;
+    await pg!`DELETE FROM templates WHERE id IN ${pg!(ALL)}`;
+    await pg!`DELETE FROM hosts WHERE id = ${OTHER_HOST}`;
+  };
+  afterAll(async () => { if (pg) await cleanup(); });
+
+  // The no-S3 world is "no chunked ready template anywhere". A suite sharing
+  // this database may have left one behind; then these cases cannot be set up
+  // and asserting on them would prove nothing.
+  const noForeignChunked = async () => {
+    const [r] = await pg!`SELECT count(*)::int AS n FROM templates
+                           WHERE state = 'ready' AND manifest_s3_key IS NOT NULL
+                             AND id NOT IN ${pg!(ALL)}`;
+    return Number(r.n) === 0;
+  };
+
+  const setup = async (presence: string[] = []) => {
+    await cleanup();
+    await pg!`INSERT INTO bauth_organization (id, name, slug, created_at)
+              VALUES ('org_pool_warm_internal', 'org_pool_warm_internal', 'pool-warm-internal', now())
+              ON CONFLICT (id) DO NOTHING`;
+    await resetHost({
+      ...cordonMeta('probation'), s3Configured: false,
+      templatePresence: {
+        templates: presence.map((name) => ({ name, hasRootfs: true, sizeBytes: 1 })),
+        casChunksCount: 0, casChunksBytes: 0, kernelPresent: true,
+      },
+    });
+    await pg!`
+      INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
+                         disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb,
+                         last_heartbeat, created_at, metadata)
+      VALUES (${OTHER_HOST}, ${DC}, 'tz', '203.0.113.92', 'ready', 64, 131072, 2000, 0, 0, 0,
+              now(), now(), ${pg!.json({ cpu_used_pct: 5 } as any)})`;
+  };
+
+  const tpl = async (id: string, size: number, hostId: string | null, manifest: string | null = null) => {
+    // A chunked row names this region's bucket, so residency is not what decides.
+    const { bucketForRegion, publicRegionForDatacenter } = await import('./regions');
+    const { PT_REGION } = await import('./cpRegion');
+    const bucket = manifest ? bucketForRegion(publicRegionForDatacenter(PT_REGION)) ?? null : null;
+    await pg!`
+      INSERT INTO templates (id, org_id, name, version, kernel_path, rootfs_path, default_cpu,
+                             default_ram_mb, default_disk_gb, state, manifest_s3_key,
+                             manifest_s3_bucket, host_id, total_size_bytes)
+      VALUES (${id}, NULL, ${id}, 'v1', '/var/platinum/data/templates/_kernel/vmlinux',
+              ${`/var/platinum/data/templates/${id}/rootfs.ext4`}, 1, 512, 2, 'ready',
+              ${manifest}, ${bucket}, ${hostId}, ${size})`;
+  };
+
+  const lastCreate = async () => {
+    const [cmd] = await pg!`
+      SELECT payload FROM host_commands WHERE host_id = ${HOST} AND op = 'sandbox.create'
+       ORDER BY created_at DESC LIMIT 1`;
+    return cmd?.payload as Record<string, unknown> | undefined;
+  };
+
+  dbTest('a host-pinned template on THIS host is the probe, booted from local disk', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup();
+    // Smaller, but its rootfs is on another host: booting it here would fail
+    // for a reason that has nothing to do with this host.
+    await tpl(ELSEWHERE, 1, OTHER_HOST);
+    await tpl(PINNED, 2, HOST);
+
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+
+    const payload = await lastCreate();
+    expect(payload?.templateId).toBe(PINNED);
+    expect(payload?.rootfsPath).toBe(`/var/platinum/data/templates/${PINNED}/rootfs.ext4`);
+    // No manifest: the agent must not try to reach S3 it does not have.
+    expect(payload?.manifestS3Key).toBeUndefined();
+    const [h] = await pg!`SELECT metadata FROM hosts WHERE id = ${HOST}`;
+    expect(h.metadata.cordonReason).toBe('probation');
+    expect(h.metadata.probationAttemptAt).toBeDefined();
+    expect(h.metadata.probationBlocked).toBeUndefined();
+  });
+
+  dbTest('an unpinned template the host reports present is a probe too; one it lacks is not', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup([PREBAKED]);
+    await tpl(ABSENT, 1, null);
+    await tpl(PREBAKED, 2, null);
+
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+
+    expect((await lastCreate())?.templateId).toBe(PREBAKED);
+  });
+
+  dbTest('the probe running lifts the cordon, as it does for a chunked probe', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup();
+    await tpl(PINNED, 2, HOST);
+    await pg!`UPDATE hosts SET metadata = metadata || jsonb_build_object(
+                'probationBlocked', 'stale', 'probationBlockedAt', now()::text) WHERE id = ${HOST}`;
+    await pg!`
+      INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, metadata)
+      VALUES ('sbx_probation_local_probe', 'org_pool_warm_internal', ${PINNED}, ${HOST}, 'running',
+              1, 1024, 5, now(), ${pg!.json({ pool: true, probationProbe: true } as any)})`;
+
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+
+    const [h] = await pg!`SELECT metadata FROM hosts WHERE id = ${HOST}`;
+    expect(h.metadata.cordoned).toBeUndefined();
+    expect(h.metadata.cordonReason).toBeUndefined();
+    expect(h.metadata.probationBlocked).toBeUndefined();
+    expect(h.metadata.probationBlockedAt).toBeUndefined();
+  });
+
+  dbTest('nothing bootable: stays cordoned, and says why on the row and once in the timeline', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup();
+    await tpl(ELSEWHERE, 1, OTHER_HOST);   // not on this host, so not a probe
+
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+    await verifyProbationHosts();
+
+    const [h] = await pg!`SELECT metadata FROM hosts WHERE id = ${HOST}`;
+    // Still cordoned: absence of a probe is not a pass.
+    expect(h.metadata.cordonReason).toBe('probation');
+    expect(h.metadata.probationBlocked).toContain('S3 is not configured');
+    expect(h.metadata.probationBlockedAt).toBeDefined();
+    // No attempt was spent, so the first template to appear is probed at once
+    // rather than after the retry backoff.
+    expect(h.metadata.probationAttemptAt).toBeUndefined();
+    expect(await lastCreate()).toBeUndefined();
+    expect(await scheduleOnHost(HOST, PROBE)).toBeNull();
+
+    // recordHostEvent is fire-and-forget; give the inserts a moment to land.
+    await Bun.sleep(200);
+    const events = await pg!`SELECT severity FROM host_events
+                              WHERE host_id = ${HOST} AND kind = 'probation_blocked'`;
+    expect(events.length).toBe(1);
+    expect(events[0].severity).toBe('error');
+
+    // A template built on the host clears the block on the next pass.
+    await tpl(PINNED, 2, HOST);
+    await verifyProbationHosts();
+    expect((await lastCreate())?.templateId).toBe(PINNED);
+    const [after] = await pg!`SELECT metadata FROM hosts WHERE id = ${HOST}`;
+    expect(after.metadata.probationBlocked).toBeUndefined();
+  });
+
+  // The S3 path must not change: where a chunked template exists it is still
+  // the probe, even when a cheaper host-local one is sitting on the host.
+  dbTest('a readable chunked template still wins over a host-local one', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup([PREBAKED]);
+    await tpl(PINNED, 1, HOST);
+    await tpl(PREBAKED, 1, null);
+    await tpl(CHUNKED, 2, null, `templates/${CHUNKED}/manifest.json`);
+
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+
+    const payload = await lastCreate();
+    expect(payload?.templateId).toBe(CHUNKED);
+    expect(payload?.manifestS3Key).toBe(`templates/${CHUNKED}/manifest.json`);
+  });
+});

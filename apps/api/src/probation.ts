@@ -26,6 +26,15 @@
 // clear a probation cordon, because it clears on the ABSENCE of failures — and
 // a cordoned host is given no work, so absence is guaranteed and proves nothing.
 //
+// The probe prefers a CHUNKED template (S3 -> CAS -> local rootfs -> boot),
+// because the materialize path is what failed on .125. A control plane with no
+// S3 configured never has one: every build stays host-pinned ("chunk-upload
+// skipped: S3 not configured"). There the probe boots a ready template whose
+// rootfs is already ON that host, which is the exact path a customer create on
+// that host would take. Only when neither exists does the host stay cordoned,
+// and then it says so in metadata.probationBlocked and in a host event instead
+// of waiting in silence for an operator to notice.
+//
 // Verification is a non-blocking state machine, NOT a blocking wait: a cold
 // first boot on a new host can take minutes (S3 pull of the whole rootfs), and
 // the reconciler cycle must not stall behind it. Each pass evaluates whatever
@@ -136,7 +145,8 @@ async function passHost(hostId: string, probeId: string, ageMs: number): Promise
     UPDATE ${hosts}
        SET metadata = (COALESCE(metadata, '{}'::jsonb)
                        - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt'
-                       - 'probationAttemptAt' - 'probationFailures')
+                       - 'probationAttemptAt' - 'probationFailures'
+                       - 'probationBlocked' - 'probationBlockedAt')
      WHERE id = ${hostId}
        AND COALESCE(metadata->>'cordonReason', '') = 'probation'
     RETURNING id`);
@@ -236,10 +246,81 @@ async function evaluateInFlight(): Promise<void> {
   }
 }
 
+type ProbeTemplate = {
+  id: string; kernel_path: string; rootfs_path: string; manifest_s3_key: string | null;
+  total_size_bytes: number | string | null; manifest_s3_bucket: string | null;
+};
+
+// A ready template whose rootfs is already on THIS host: pinned to it by its
+// build (templates.host_id), or listed with hasRootfs in the host's own
+// templatePresence (pre-baked templates with no pin). Booting one still drives
+// the real create path end to end (placement, tap, cloud-hypervisor, in-VM
+// agent reaching 'running'); it only skips the S3 fetch, which on a control
+// plane with no chunked template no customer create would perform either.
+// Presence-confirmed first: a host_id pin can outlive an evicted rootfs.
+async function hostLocalTemplate(hostId: string, skip: string[]): Promise<ProbeTemplate | undefined> {
+  const dir = sql`split_part(split_part(t.rootfs_path, '/templates/', 2), '/', 1)`;
+  const present = sql`EXISTS (
+    SELECT 1 FROM jsonb_array_elements(
+             CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
+                  THEN h.metadata->'templatePresence'->'templates' ELSE '[]'::jsonb END) p
+     WHERE p->>'name' = ${dir} AND COALESCE((p->>'hasRootfs')::boolean, false))`;
+  const [tpl] = await db.execute(sql`
+    SELECT t.id, t.kernel_path, t.rootfs_path, NULL::text AS manifest_s3_key, t.total_size_bytes,
+           NULL::text AS manifest_s3_bucket
+      FROM ${templates} t, ${hosts} h
+     WHERE h.id = ${hostId}
+       AND t.state = 'ready'
+       AND t.manifest_s3_key IS NULL
+       AND (t.host_id = h.id OR ${present})
+       ${skip.length ? sql`AND t.id NOT IN (${sql.join(skip.map((id) => sql`${id}`), sql`, `)})` : sql``}
+     ORDER BY ${present} DESC,
+              EXISTS (SELECT 1 FROM ${sandboxes} s
+                       WHERE s.template_id = t.id
+                         AND s.state = 'running' AND s.deleted_at IS NULL
+                         AND s.org_id <> ${PROBATION_ORG_ID}
+                         AND s.created_at > now() - interval '7 days') DESC,
+              COALESCE(t.total_size_bytes, 9223372036854775807) ASC
+     LIMIT 1`) as ProbeTemplate[];
+  return tpl;
+}
+
+// Nothing can be booted on this host, so nothing can verify it. It stays
+// cordoned: lifting on a heartbeat window or the agent's start-up self-test
+// would be the absence-of-failure proof this module exists to refuse (a host
+// lost to a network blip never re-runs its self-test). What it must not be is
+// silent. The reason goes on the host row, where the dashboard and an operator
+// reading metadata see it, and into one host event per episode.
+async function blockHost(hostId: string, s3Off: boolean): Promise<void> {
+  const why = (s3Off ? 'S3 is not configured on this host, so no template is chunked, ' : 'no chunked ready template is readable in this region ')
+    + 'and no ready template is resident on this host — no probe can boot here. Build a template on this host '
+    + '(or configure PT_S3_*), or lift it with POST /v1/admin/hosts/:id/uncordon';
+  console.warn(`[probation] cannot verify host ${hostId}: ${why}`);
+  const first = await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = COALESCE(metadata, '{}'::jsonb)
+                      || jsonb_build_object('probationBlocked', ${why}::text, 'probationBlockedAt', now()::text)
+     WHERE id = ${hostId}
+       AND COALESCE(metadata->>'cordonReason', '') = 'probation'
+       AND (metadata->>'probationBlocked') IS DISTINCT FROM ${why}::text
+    RETURNING id`);
+  if (!(first as any[]).length) return;   // already announced for this episode
+  const { recordHostEvent } = await import('./hostEvents');
+  // error, like probation_failed: a host is out of the fleet and will stay out
+  // until a person acts. Emitted once per episode, so it cannot page per cycle.
+  recordHostEvent({
+    hostId,
+    kind: 'probation_blocked',
+    severity: 'error',
+    message: `host cannot be verified: ${why}`,
+    context: { s3Configured: !s3Off },
+  });
+}
+
 // Start probes on hosts that are cordoned for probation and have none running.
 async function startVerifications(): Promise<void> {
   const candidates = await db.execute(sql`
-    SELECT h.id
+    SELECT h.id, h.metadata->>'s3Configured' AS s3_configured
       FROM ${hosts} h
      WHERE h.state = 'ready'
        AND COALESCE(h.metadata->>'cordonReason', '') = 'probation'
@@ -275,9 +356,12 @@ async function startVerifications(): Promise<void> {
   //
   // Among resident templates, one another host created a running sandbox from
   // in the last week ranks first; size breaks ties.
+  //
+  // With none (no S3 on this control plane, or every chunked template skipped
+  // or foreign), each host falls back to a template resident on it.
   const skip = activeSkips();
   const residency = residencySql(sql`t`);
-  const [tpl] = await db.execute(sql`
+  const [chunked] = await db.execute(sql`
     SELECT t.id, t.kernel_path, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
            ${residency.bucket} AS manifest_s3_bucket
       FROM ${templates} t
@@ -291,22 +375,20 @@ async function startVerifications(): Promise<void> {
                          AND s.org_id <> ${PROBATION_ORG_ID}
                          AND s.created_at > now() - interval '7 days') DESC,
               COALESCE(t.total_size_bytes, 9223372036854775807) ASC
-     LIMIT 1`) as Array<{
-      id: string; kernel_path: string; rootfs_path: string; manifest_s3_key: string;
-      total_size_bytes: number | string | null; manifest_s3_bucket: string | null;
-    }>;
-  if (!tpl) {
-    console.warn('[probation] no chunked ready template available — cannot verify any host');
-    return;
-  }
+     LIMIT 1`) as ProbeTemplate[];
 
   for (const row of candidates as any[]) {
     const hostId = row.id as string;
+    const tpl = chunked ?? await hostLocalTemplate(hostId, skip);
+    if (!tpl) {
+      await blockHost(hostId, row.s3_configured === 'false');
+      continue;
+    }
     // Stamp the attempt FIRST. If anything below throws, the backoff still
     // applies and we cannot hot-loop boots against a broken host.
     await db.execute(sql`
       UPDATE ${hosts}
-         SET metadata = COALESCE(metadata, '{}'::jsonb)
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'probationBlocked' - 'probationBlockedAt')
                         || jsonb_build_object('probationAttemptAt', now()::text)
        WHERE id = ${hostId}`);
 
@@ -345,14 +427,17 @@ async function startVerifications(): Promise<void> {
             rootfsPath: tpl.rootfs_path,
             envVars: {},
             templateId: tpl.id,
-            manifestS3Key: tpl.manifest_s3_key,
+            // Absent for a host-local template, exactly as the create path
+            // sends it: the agent boots the rootfs already on its disk.
+            manifestS3Key: tpl.manifest_s3_key ?? undefined,
             ...(tpl.manifest_s3_bucket ? { manifestS3Bucket: tpl.manifest_s3_bucket } : {}),
             totalSizeBytes: tpl.total_size_bytes == null ? undefined : Number(tpl.total_size_bytes),
           },
         }, tx);
       });
       wakeHost(placement.hostId);
-      console.log(`[probation] probing host ${hostId} with ${probeId} (template ${tpl.id})`);
+      console.log(`[probation] probing host ${hostId} with ${probeId} (template ${tpl.id}`
+        + `${tpl.manifest_s3_key ? '' : ', host-local'})`);
     } catch (e: any) {
       console.warn(`[probation] could not start probe on ${hostId}: ${e?.message ?? e}`);
       await releaseCapacity(hostId, PROBE_CPU, PROBE_RAM_MB, PROBE_DISK_GB);
