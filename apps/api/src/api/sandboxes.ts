@@ -3568,16 +3568,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {
-        const presence = await tx.execute(sqlExpr`
-          SELECT EXISTS (
-            SELECT 1 FROM jsonb_array_elements(
-                       COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
-                     ) s
-             WHERE s->>'name' = ${cfg.snapshotName}
-          ) AS present
-          FROM ${hosts} WHERE id = ${placement.hostId}
-        `) as any[];
-        hostHasSnapshot = !!presence[0]?.present;
+        if (cfgBool(K.CREATE_REUSE_HOST_SNAPSHOT_META)) {
+          // Reuse the metadata already fetched for the placement host (hostRow,
+          // read beside the name-collision check above) instead of a SECOND
+          // in-tx round trip on hosts. Both reads hit the same row in the same
+          // tx; snapshotTemplates only grows (the baker adds), so a marginally
+          // earlier read can at worst miss a just-added snapshot and cold-boot —
+          // the always-safe direction. See create.reuse_host_metadata_snapshot_presence.
+          const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
+          hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg.snapshotName);
+        } else {
+          const presence = await tx.execute(sqlExpr`
+            SELECT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                       ) s
+               WHERE s->>'name' = ${cfg.snapshotName}
+            ) AS present
+            FROM ${hosts} WHERE id = ${placement.hostId}
+          `) as any[];
+          hostHasSnapshot = !!presence[0]?.present;
+        }
       }
       // restore_clone is faster but gated OFF by default (flags.ondemand_restore):
       // restored VMs hit a CH-v52 virtio-net RX stall that 503s the proxy/opencode.

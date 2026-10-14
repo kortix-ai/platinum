@@ -762,6 +762,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
+import { cfgBool, K } from './config';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
@@ -1087,6 +1088,22 @@ export async function enqueueHostCommand<O extends string>(
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   };
 
+  // created_at: when enqueued inside a CALLER TRANSACTION, the DEFAULT now() is
+  // frozen at that transaction's START, so a command minted near the end of a
+  // long spawn tx is stamped with a created_at from BEFORE the advisory lock +
+  // schedule() + ~10 round trips that preceded it. That inflates "pickup"
+  // (picked_at - created_at) with the whole in-tx wall-clock — 98% of create
+  // pickup on prod, vs a ~69ms true commit→claim wake. Behind a flag (default
+  // off = now()), stamp created_at at the INSERT instant (clock_timestamp ≈
+  // commit) so created_at is the row's real creation time. Only touches in-tx
+  // enqueues: a bare enqueue autocommits, where now() ≈ clock_timestamp already.
+  // See create.command_created_at_on_insert in config.ts for the invariant
+  // argument (claim ordering + fence tuple become MORE consistent with the
+  // ULID id; the reaper only ever gets a later deadline).
+  const insertValues = (tx && cfgBool(K.COMMAND_CREATED_AT_ON_INSERT))
+    ? { ...command, createdAt: sql`clock_timestamp()` as unknown as Date }
+    : command;
+
   // cas.gc is a host-wide idempotent sweep. The partial unique index on
   // (host_id) for pending/in_progress cas.gc rows is the authority here:
   // concurrent CP processes can both get this far, and only one INSERT may
@@ -1096,7 +1113,7 @@ export async function enqueueHostCommand<O extends string>(
   // the normal retry/reconciliation machinery.
   if (args.op === 'cas.gc') {
     const inserted = await dbOrTx.insert(hostCommands)
-      .values(command)
+      .values(insertValues)
       .onConflictDoNothing()
       .returning({ id: hostCommands.id });
     if (inserted.length) {
@@ -1116,7 +1133,7 @@ export async function enqueueHostCommand<O extends string>(
       // This is only possible if a conflicting row became terminal between
       // INSERT and SELECT. Retry once; the unique index still arbitrates races.
       const retried = await dbOrTx.insert(hostCommands)
-        .values({ ...command, id: `cmd_${ulid()}` })
+        .values({ ...insertValues, id: `cmd_${ulid()}` })
         .onConflictDoNothing()
         .returning({ id: hostCommands.id });
       if (retried.length) {
@@ -1128,7 +1145,7 @@ export async function enqueueHostCommand<O extends string>(
     return existingId;
   }
 
-  await dbOrTx.insert(hostCommands).values(command);
+  await dbOrTx.insert(hostCommands).values(insertValues);
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
   // a reader. With no transaction the INSERT above autocommits, so a woken host will
   // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a
