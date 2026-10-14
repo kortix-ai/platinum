@@ -674,6 +674,23 @@ app.get('/install-cache-node.sh', async (c) => {
   return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
 });
 
+// /boot space preflight, embedded verbatim into /install.sh (see the stage that
+// runs it). It has to run BEFORE the installer's first apt-get, which is before
+// the host bundle (and the infra/ copy of this script) is downloaded, so the CP
+// inlines it. Read once per process, like the bundle snapshot. Missing file ⇒ the
+// stage degrades to a logged skip, i.e. exactly today's behaviour.
+const BOOT_SPACE_PREFLIGHT_SH: string = (() => {
+  const p = require('node:path');
+  const fs = require('node:fs');
+  try {
+    const sh: string = fs.readFileSync(p.resolve(process.cwd(), '..', '..', 'infra', 'scripts', 'boot-space-preflight.sh'), 'utf8');
+    return sh.endsWith('\n') ? sh : sh + '\n'; // the heredoc terminator must start its own line
+  } catch (error: any) {
+    console.error(`[control-plane] infra/scripts/boot-space-preflight.sh unavailable — /install.sh skips the /boot preflight: ${error?.message ?? error}`);
+    return '';
+  }
+})();
+
 // Detect the CP's own public IP once (cached) — the host firewalls :18048 to it
 // so only the CP can reach the vsock-rpc surface. Prefer the externally-visible
 // address (ipify = the source IP the host sees the CP dial from); fall back to the
@@ -977,6 +994,22 @@ trap 'kill \$ANNOUNCE_PID 2>/dev/null || true' EXIT
 
 stage()  { echo "\$1" > "\$PT_INSTALL_STAGE_FILE"; echo "[install] stage \$1"; }
 
+# /boot space preflight — BEFORE the first apt-get. A full /boot makes that
+# apt-get finish a pending initramfs configure, mkinitramfs hits ENOSPC, and the
+# installer dies here on a bare dpkg error (test rig, 2026-10-14: 469 MB /boot,
+# four kernels). The script removes only kernels that are neither running, nor
+# the GRUB default, nor the fleet pin, logs every package, runs
+# "dpkg --configure -a", and otherwise stops with an actionable message. On a
+# healthy /boot it changes nothing. Same file as infra/scripts/boot-space-preflight.sh
+# (inlined: the bundle isn't downloaded yet); 01-bootstrap.sh re-runs it.
+stage "0b/10 /boot space preflight"
+${BOOT_SPACE_PREFLIGHT_SH ? `PT_BOOT_PREFLIGHT_SH=\$(mktemp)
+cat > "\$PT_BOOT_PREFLIGHT_SH" <<'PT_BOOT_PREFLIGHT_EOF'
+${BOOT_SPACE_PREFLIGHT_SH}PT_BOOT_PREFLIGHT_EOF
+bash "\$PT_BOOT_PREFLIGHT_SH" </dev/null
+rm -f "\$PT_BOOT_PREFLIGHT_SH"
+` : `echo "[install] WARN this control plane has no infra/scripts/boot-space-preflight.sh — skipping the /boot preflight"
+`}
 # Pre-built host bundle: binaries + infra scripts only. No source code, no
 # Go toolchain needed on this host. Authenticated by the bootstrap token in an
 # Authorization header — NOT ?token=, which Cloudflare/Caddy access logs retain
