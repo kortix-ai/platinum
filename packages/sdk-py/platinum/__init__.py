@@ -501,8 +501,13 @@ class _Sandboxes:
         (a ``Template`` builder or a raw image-spec dict) — mutually exclusive.
 
         With ``wait_for_running=True`` the server holds the POST open until the
-        sandbox is ``running`` (no client-side polling). Inline-image builds can
-        run minutes — raise ``wait_timeout_ms`` accordingly (e.g. 600_000).
+        sandbox is ``running``. Inline-image builds can run minutes — raise
+        ``wait_timeout_ms`` accordingly (e.g. 600_000). The server caps its
+        post-boot state hold at 60s; past it the SDK polls until ``running`` or
+        ``wait_timeout_ms`` (measured from the call) elapses, so a waited create
+        never returns a non-running sandbox: it raises PlatinumTimeoutError on
+        the deadline and PlatinumError (code ``terminal_state``) if the sandbox
+        fails or is deleted.
 
         Each ``expose`` entry: ``{"port": int, "public": bool=False,
         "ttl_seconds": int?, "protocol": "http"|"tcp"=http}``. Max 8; the URL(s) fold into the create response.
@@ -580,11 +585,15 @@ class _Sandboxes:
             # Keep the connection open slightly beyond the server-side hold.
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
+        started = time.time()
         r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
         # The handle talks to the control plane that OWNS the sandbox (its
         # region); the client object keeps talking to the global endpoint.
-        return Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                       host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
+                      host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        if query is not None and r.get("state") != "running":
+            sbx.wait_state("running", timeout=_wait_remaining(effective_wait, started), interval=_WAIT_CONTINUE_INTERVAL)
+        return sbx
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
@@ -1113,6 +1122,37 @@ class _Health:
 # ───────────────────────── sandbox handle ─────────────────────────
 
 
+# Poll cadence (seconds) once a server-side wait (``?wait_for_state=``, capped
+# at 60s by the API) has returned before the target state. Polls GET rather
+# than re-issuing the POST: a create cannot be re-sent, and re-sending /start
+# after a failure would start the sandbox again.
+_WAIT_CONTINUE_INTERVAL = 1.0
+
+
+def _wait_remaining(wait_ms: int, started: float) -> float:
+    """Seconds left of a ``wait_timeout_ms`` budget that began at ``started``."""
+    return wait_ms / 1000.0 - (time.time() - started)
+
+
+def _terminal_message(sandbox_id: str, last: dict[str, Any]) -> str:
+    detail = f": {last['errorMessage']}" if last.get("errorMessage") else ""
+    return f"sandbox {_resource_id_segment(sandbox_id, 'sandbox id')} terminal: {last.get('state')}{detail}"
+
+
+def _wait_timeout_message(sandbox_id: str, target: str, last: dict[str, Any]) -> str:
+    return f"sandbox {_resource_id_segment(sandbox_id, 'sandbox id')}: timeout waiting for {target} (last: {last.get('state')})"
+
+
+def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
+    """The POST's response with the state the follow-up poll settled on."""
+    out: dict[str, Any] = dict(r) if isinstance(r, dict) else {}
+    out["id"] = s.get("id") or sandbox_id
+    out["state"] = s.get("state")
+    if s.get("hostId"):
+        out["host_id"] = s["hostId"]
+    return out
+
+
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
@@ -1168,11 +1208,11 @@ class Sandbox:
             if st == target:
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
+                raise PlatinumError(0, last, _terminal_message(self.id, last), "terminal_state")
             if time.time() + interval >= deadline:
                 break
             time.sleep(interval)
-        raise PlatinumTimeoutError(last, f"timeout waiting for {target} ({last.get('state')})")
+        raise PlatinumTimeoutError(last, _wait_timeout_message(self.id, target, last))
 
     def delete(self) -> None:
         self._c.sandboxes.delete(self.id)
@@ -1243,26 +1283,38 @@ class Sandbox:
              wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/stop — stop the VM, keep identity + disk (restart later
         with .start()). ``wait_for_stopped`` holds the response server-side
-        until the host confirms (no client polling; server caps at 60s)."""
+        until the host confirms. The server caps that hold at 60s; past it the
+        SDK polls until ``stopped`` or ``wait_timeout_ms``, then raises
+        PlatinumTimeoutError."""
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
+            return r
+        s = self.wait_state("stopped", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        return _settled(r, s, self.id)
 
     def start(self, wait_for_running: bool = False,
               wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/start — start a stopped/archived sandbox (also retries a
         transiently failed resume). Idempotent: a start already in flight is
         joined (202), a running sandbox answers 200. Same wait semantics as
-        .stop()."""
+        .stop(): a waited start returns only once ``running``, or raises."""
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "running"):
+            return r
+        s = self.wait_state("running", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        return _settled(r, s, self.id)
 
     def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
                disk_gb: Optional[int] = None) -> dict[str, Any]:

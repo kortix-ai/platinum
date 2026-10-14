@@ -1071,9 +1071,12 @@ export class Platinum {
      * RTT, no client-side polling. Inline-image creates pay the build cost
      * the first time and cache-hit thereafter, so bump the timeout when you
      * expect a fresh build (default 60s; recommend 600000 for inline).
-     * Note: inline-image builds run in-handler for the full timeout, but the
-     * post-boot STATE wait is clamped to 60s server-side — check the returned
-     * state (or waitRunning()) if your boot can exceed that.
+     * The server clamps its post-boot STATE hold to 60s, so when the POST
+     * comes back before `running` the SDK keeps polling until `running` or
+     * `waitTimeoutMs` (measured from the call) elapses. A waited create
+     * therefore never resolves with a non-running sandbox: it throws
+     * PlatinumTimeoutError on the deadline and PlatinumError
+     * (`code: 'terminal_state'`) if the sandbox fails or is deleted.
      */
     create: async (
       spec: SandboxSpec,
@@ -1101,7 +1104,9 @@ export class Platinum {
       // RPC timeout slightly above the server-side wait so the connection
       // outlives the hold. Inline-image builds can run minutes — caller
       // controls via waitTimeoutMs.
-      const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
+      const waitMs = opts?.waitTimeoutMs ?? 60_000;
+      const startedAt = Date.now();
+      const rpcMs = wait ? waitMs + 30_000 : this.timeoutMs;
       const created = await this.request<{
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
         api_url?: string;
@@ -1111,10 +1116,14 @@ export class Platinum {
       );
       // The handle talks to the control plane that OWNS the sandbox (its region);
       // the client object itself keeps talking to the global endpoint.
-      return new Sandbox(this.forOrigin(created.api_url), created.id, {
+      const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
         exposed: created.exposed,
       });
+      if (wait && created.state !== 'running') {
+        await sbx.waitState('running', { timeoutMs: waitMs - (Date.now() - startedAt), intervalMs: WAIT_CONTINUE_INTERVAL_MS });
+      }
+      return sbx;
     },
     get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`),
     /** Fetch an existing sandbox by id and return a hydrated handle (name,
@@ -1469,12 +1478,13 @@ export class Sandbox {
       last = await this.refresh();
       if (last.state === target) return last;
       if (last.state.startsWith('failed') || last.state === 'lost' || last.state === 'deleted') {
-        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`, 'terminal_state');
+        const detail = last.errorMessage ? `: ${last.errorMessage}` : '';
+        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}${detail}`, 'terminal_state');
       }
       if (Date.now() + intervalMs >= deadline) break;
       await sleep(intervalMs);
     } while (Date.now() < deadline);
-    throw new PlatinumTimeoutError(last, `timeout waiting for ${target} (last: ${last.state})`);
+    throw new PlatinumTimeoutError(last, `sandbox ${this.id}: timeout waiting for ${target} (last: ${last.state})`);
   }
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
@@ -1547,26 +1557,36 @@ export class Sandbox {
 
   /** POST /:id/stop — stop the VM, keep identity + disk (restart later with
    *  .start()). `waitForStopped` holds the response server-side until the host
-   *  confirms (no client polling; server caps the hold at 60 s). */
+   *  confirms. The server caps that hold at 60 s; past it the SDK polls until
+   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError. */
   async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const startedAt = Date.now();
+    const r = await this.client.request<{ id: string; state: string }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
+    if (!wait || r?.state === 'stopped') return r;
+    const s = await this.waitState('stopped', { timeoutMs: waitMs - (Date.now() - startedAt), intervalMs: WAIT_CONTINUE_INTERVAL_MS });
+    return { ...r, id: s.id ?? this.id, state: s.state };
   }
 
   /** POST /:id/start — start a stopped/archived sandbox (also retries a
    *  transiently failed resume). Idempotent: a start already in flight is
-   *  joined (202), a running sandbox answers 200. Same wait semantics as .stop(). */
+   *  joined (202), a running sandbox answers 200. Same wait semantics as
+   *  .stop(): a waited start resolves only once `running`, or throws. */
   async start(opts?: { waitForRunning?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; host_id?: string }> {
     const wait = opts?.waitForRunning || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/start`, {}, {
+    const startedAt = Date.now();
+    const r = await this.client.request<{ id: string; state: string; host_id?: string }>('POST', `/v1/sandboxes/${this.id}/start`, {}, {
       query: wait ? { wait_for_state: 'running', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
+    if (!wait || r?.state === 'running') return r;
+    const s = await this.waitState('running', { timeoutMs: waitMs - (Date.now() - startedAt), intervalMs: WAIT_CONTINUE_INTERVAL_MS });
+    return { ...r, id: s.id ?? this.id, state: s.state, host_id: s.hostId ?? r?.host_id };
   }
 
   /** POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox and
@@ -2000,6 +2020,12 @@ export class Sandbox {
 // ───────────────────────── helpers ─────────────────────────
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+
+// Poll cadence once a server-side wait (`?wait_for_state=`, capped at 60 s by
+// the API) has returned before the target state. Polls GET rather than
+// re-issuing the POST: a create cannot be re-sent, and re-sending /start after
+// a failure would start the sandbox again.
+const WAIT_CONTINUE_INTERVAL_MS = 1_000;
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
 // Declarative image / template builder (E2B Template parity).

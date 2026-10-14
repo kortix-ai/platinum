@@ -68,6 +68,13 @@ from . import (
     _to_sandbox_secrets,
     _to_secret,
     _to_secret_page,
+    # waited lifecycle calls — one definition of the continuation past the
+    # server's 60s hold, shared with the sync client.
+    _WAIT_CONTINUE_INTERVAL,
+    _settled,
+    _terminal_message,
+    _wait_remaining,
+    _wait_timeout_message,
 )
 
 from ._volumes import (
@@ -275,9 +282,14 @@ class _AsyncSandboxes:
             query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
+        started = time.time()
         r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                            host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
+                           host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        if query is not None and r.get("state") != "running":
+            await sbx.wait_state("running", timeout=_wait_remaining(effective_wait, started),
+                                 interval=_WAIT_CONTINUE_INTERVAL)
+        return sbx
 
     async def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
@@ -596,11 +608,11 @@ class AsyncSandbox:
             if st == target:
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
+                raise PlatinumError(0, last, _terminal_message(self.id, last), "terminal_state")
             if time.time() + interval >= deadline:
                 break
             await asyncio.sleep(interval)
-        raise PlatinumTimeoutError(last, f"timeout waiting for {target} ({last.get('state')})")
+        raise PlatinumTimeoutError(last, _wait_timeout_message(self.id, target, last))
 
     async def delete(self) -> None:
         await self._c.sandboxes.delete(self.id)
@@ -627,19 +639,29 @@ class AsyncSandbox:
                    wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", await self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
+            return r
+        s = await self.wait_state("stopped", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        return _settled(r, s, self.id)
 
     async def start(self, wait_for_running: bool = False,
                     wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", await self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "running"):
+            return r
+        s = await self.wait_state("running", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        return _settled(r, s, self.id)
 
     async def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
                      disk_gb: Optional[int] = None) -> dict[str, Any]:

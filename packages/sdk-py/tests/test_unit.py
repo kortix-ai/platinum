@@ -353,6 +353,97 @@ def test_wait_state_timeout_and_terminal():
     assert ei.value.code == "terminal_state"
 
 
+# The API caps a ``?wait_for_state=`` hold at 60s and then answers with whatever
+# state the row is in. Found on a rig (2026-10-14): a first boot of an
+# S3-chunked template took longer than that, so a waited create returned a
+# ``provisioning`` sandbox and the next files.write got 409 sandbox_not_running.
+# Each mocked response advances a fake clock by the time that call would have
+# taken, and sleeps advance it instead of blocking, so minutes of simulated
+# time run instantly.
+
+class _Clock:
+    def __init__(self, monkeypatch, script):
+        self.now = 1_000_000.0
+        self.script = script
+        self.calls = []
+        real_async_sleep = asyncio.sleep
+
+        def _sleep(sec):
+            self.now += sec
+
+        async def _async_sleep(sec, *a, **k):
+            self.now += sec
+            await real_async_sleep(0)
+
+        monkeypatch.setattr(platinum.time, "time", lambda: self.now)
+        monkeypatch.setattr(platinum.time, "sleep", _sleep)
+        monkeypatch.setattr(platinum.aio.asyncio, "sleep", _async_sleep)
+
+    def handler(self, req):
+        step = self.script[min(len(self.calls), len(self.script) - 1)]
+        self.calls.append(f"{req.method} {req.url.path}")
+        self.now += step[1]
+        row = {"id": "sbx_1", "state": step[0], "hostId": "h", "host_id": "h",
+               "errorMessage": step[2] if len(step) > 2 else None}
+        return httpx.Response(201 if req.method == "POST" else 200, json=row)
+
+
+def _async_client(handler):
+    return AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler))
+
+
+def test_waited_create_running_within_first_hold(monkeypatch):
+    clk = _Clock(monkeypatch, [("running", 5)])
+    make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert clk.calls == ["POST /v1/sandboxes"]
+
+
+def test_waited_create_keeps_waiting_past_the_60s_hold(monkeypatch):
+    script = [("provisioning", 60), ("provisioning", 50), ("running", 10)]
+    clk = _Clock(monkeypatch, script)
+    make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert clk.calls == ["POST /v1/sandboxes", "GET /v1/sandboxes/sbx_1", "GET /v1/sandboxes/sbx_1"]
+
+    clk = _Clock(monkeypatch, script)
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            await dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    run(main())
+    assert clk.calls == ["POST /v1/sandboxes", "GET /v1/sandboxes/sbx_1", "GET /v1/sandboxes/sbx_1"]
+
+
+def test_waited_create_times_out_with_a_typed_error(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60)])
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert "sbx_1" in str(ei.value) and "provisioning" in str(ei.value)
+
+
+def test_waited_create_terminal_state_raises_at_once(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60), ("failed-provision", 0.1, "image pull failed")])
+    with pytest.raises(PlatinumError) as ei:
+        make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert not isinstance(ei.value, PlatinumTimeoutError)
+    assert ei.value.code == "terminal_state"
+    assert "failed-provision: image pull failed" in str(ei.value)
+    assert len(clk.calls) == 2
+
+
+def test_waited_start_keeps_waiting_past_the_60s_hold(monkeypatch):
+    clk = _Clock(monkeypatch, [("starting", 60), ("running", 10)])
+    out = Sandbox(make_client(clk.handler), "sbx_1").start(wait_for_running=True, wait_timeout_ms=120_000)
+    assert out["state"] == "running"
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start", "GET /v1/sandboxes/sbx_1"]
+
+    clk = _Clock(monkeypatch, [("starting", 60), ("running", 10)])
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            return await AsyncSandbox(dn, "sbx_1").start(wait_for_running=True, wait_timeout_ms=120_000)
+    assert run(main())["state"] == "running"
+
+
 # ── create / list / connect ────────────────────────────────────────────────
 
 def test_create_wait_timeout_ms_implies_wait():

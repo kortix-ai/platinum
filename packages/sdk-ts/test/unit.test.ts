@@ -1,6 +1,6 @@
 // Offline unit tests — every request goes through an injected fetch, so
 // `bun test` passes with no control plane, no network, no credentials.
-import { describe, test, expect } from 'bun:test';
+import { describe, test, expect, spyOn } from 'bun:test';
 import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
@@ -389,6 +389,80 @@ describe('waits', () => {
     let err2: unknown;
     try { await new Sandbox(failed.dn, 'sbx_1').waitRunning({ timeoutMs: 100 }); } catch (e) { err2 = e; }
     expect((err2 as PlatinumError).code).toBe('terminal_state');
+  });
+});
+
+// The API caps a `?wait_for_state=` hold at 60 s and then answers with
+// whatever state the row is in. Found on a rig (2026-10-14): a first boot of an
+// S3-chunked template took longer than that, so
+// `create(spec, { waitForRunning: true, waitTimeoutMs: 180_000 })` resolved with
+// a `provisioning` sandbox and the next files.write got 409 sandbox_not_running.
+// Each mocked response advances a fake clock by the time that call would have
+// taken on the wire, so these cover minutes of simulated time.
+describe('waited lifecycle calls outlive the server 60 s hold', () => {
+  function rig(script: Array<{ state: string; ms: number; errorMessage?: string }>) {
+    let now = 1_000_000;
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    let i = 0;
+    const { dn, calls } = client((c) => {
+      const step = script[Math.min(i++, script.length - 1)];
+      now += step.ms;
+      const row = { id: 'sbx_1', state: step.state, name: null, hostId: 'h', host_id: 'h', errorMessage: step.errorMessage ?? null };
+      return json(c.method === 'POST' ? 201 : 200, row);
+    });
+    return { dn, calls, restore: () => clock.mockRestore() };
+  }
+  const opts = { waitForRunning: true, waitTimeoutMs: 180_000 };
+
+  test('running within the first hold → one request', async () => {
+    const r = rig([{ state: 'running', ms: 5_000 }]);
+    try {
+      const sbx = await r.dn.sandboxes.create({ template: 't' }, opts);
+      expect(sbx.id).toBe('sbx_1');
+      expect(r.calls).toHaveLength(1);
+      expect(r.calls[0].url.searchParams.get('wait_timeout_ms')).toBe('180000');
+    } finally { r.restore(); }
+  });
+
+  test('still provisioning after the 60 s hold → keeps waiting until running', async () => {
+    const r = rig([{ state: 'provisioning', ms: 60_000 }, { state: 'provisioning', ms: 50_000 }, { state: 'running', ms: 10_000 }]);
+    try {
+      await r.dn.sandboxes.create({ template: 't' }, opts);
+      expect(r.calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+        'POST /v1/sandboxes', 'GET /v1/sandboxes/sbx_1', 'GET /v1/sandboxes/sbx_1',
+      ]);
+    } finally { r.restore(); }
+  });
+
+  test('never running → PlatinumTimeoutError naming the sandbox and last state', async () => {
+    const r = rig([{ state: 'provisioning', ms: 60_000 }, { state: 'provisioning', ms: 60_000 }, { state: 'provisioning', ms: 60_000 }]);
+    try {
+      const err = await r.dn.sandboxes.create({ template: 't' }, opts).catch((e) => e);
+      expect(err).toBeInstanceOf(PlatinumTimeoutError);
+      expect(err.message).toContain('sbx_1');
+      expect(err.message).toContain('provisioning');
+    } finally { r.restore(); }
+  });
+
+  test('terminal state → throws at once with the server error message', async () => {
+    const r = rig([{ state: 'provisioning', ms: 60_000 }, { state: 'failed-provision', ms: 100, errorMessage: 'image pull failed' }]);
+    try {
+      const err = await r.dn.sandboxes.create({ template: 't' }, opts).catch((e) => e);
+      expect(err).toBeInstanceOf(PlatinumError);
+      expect(err).not.toBeInstanceOf(PlatinumTimeoutError);
+      expect(err.code).toBe('terminal_state');
+      expect(err.message).toContain('failed-provision: image pull failed');
+      expect(r.calls).toHaveLength(2);
+    } finally { r.restore(); }
+  });
+
+  test('start({ waitForRunning }) has the same continuation', async () => {
+    const r = rig([{ state: 'starting', ms: 60_000 }, { state: 'running', ms: 10_000 }]);
+    try {
+      const out = await new Sandbox(r.dn, 'sbx_1').start({ waitForRunning: true, waitTimeoutMs: 120_000 });
+      expect(out.state).toBe('running');
+      expect(r.calls.map((c) => c.method)).toEqual(['POST', 'GET']);
+    } finally { r.restore(); }
   });
 });
 
