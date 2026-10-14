@@ -465,6 +465,14 @@ export const hosts = pgTable('hosts', {
   // registered before this column existed — those keep the legacy
   // single-host-pin behaviour.
   family: text('family').notNull().default(''),
+  // The guest kernel this host boots VMs with — the version its staged
+  // _kernel/vmlinux reports, e.g. "6.8.0-100-generic". Templates bake that
+  // kernel's modules into the rootfs, so a template only boots on a host with
+  // the same guest kernel (templates.guest_kernel). Written from every register
+  // and heartbeat and REPLACED, never merged: a host that re-stages its kernel
+  // has to stop matching the old one within a beat. NULL = an agent too old to
+  // report it, which placement treats as compatible (rollout safety).
+  guestKernel: text('guest_kernel'),
   // CP-computed reachability of THIS host's vsock-rpc proxy (CP->host:18048,
   // the path exec/files use). Written ONLY by the hostHealth probe — a
   // dedicated column, not metadata, because the heartbeat full-replaces
@@ -786,6 +794,12 @@ export const templates = pgTable('templates', {
   // When guest_caps was observed. A negative observation (no 'vol1') expires
   // (vol/mounts.ts GUEST_CAPS_NEGATIVE_TTL_MS) so a false one heals.
   guestCapsAt:      timestamp('guest_caps_at', { withTimezone: true }),
+  // The guest kernel the build host booted this template with (its
+  // hosts.guest_kernel at ratify). The rootfs carries only that kernel's modules
+  // — vsock among them — so on a host with a different guest kernel the guest
+  // never reaches vsock-ready. Placement requires a host whose guest_kernel
+  // matches. NULL = built before this was recorded: placeable anywhere, as before.
+  guestKernel:      text('guest_kernel'),
   // The member whose request admitted this build (admitBaseTemplateBuild).
   // NULL = system or admin-token builds and rows from before the column. The
   // build meter attributes the build's minutes to this member for per-member

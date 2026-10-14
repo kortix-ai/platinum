@@ -61,6 +61,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import { normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
 
@@ -107,6 +108,11 @@ const RegisterBody = z.object({
   // host-agents older than this column — those keep no-cross-host-
   // migration legacy behaviour.
   family: z.string().max(64).optional(),
+  // The guest kernel this host boots VMs with (its staged _kernel/vmlinux), e.g.
+  // "6.8.0-100-generic". Placement only puts a template on a host with the guest
+  // kernel it was built with (guestKernel.ts). A malformed value is dropped, not
+  // a rejected register: it can only make this host "unknown", never block it.
+  guestKernel: z.string().max(256).optional().catch(undefined),
   // Org-secret DELIVERY wire version this agent implements and has running.
   // Absent = an agent that predates the datapath ⇒ 0 ⇒ no credential-carrying
   // sandbox is ever placed here. A register always writes it (0 included), so a
@@ -484,6 +490,9 @@ const HeartbeatBody = z.object({
   // only writes when the column is currently empty so an operator
   // override (manual UPDATE for testing) isn't clobbered.
   family: z.string().max(64).optional(),
+  // See RegisterBody.guestKernel. On every beat, so a host that re-stages its
+  // guest kernel stops being offered templates built for the old one within a beat.
+  guestKernel: z.string().max(256).optional().catch(undefined),
   // Raw CPU model string ("…E5-2620 v3 @ 2.40GHz"). Stamped into
   // hosts.metadata.cpuModel and used by the migration gate as the
   // compatibility key — it pins vendor + microarch + TSC clock, all of which
@@ -1302,6 +1311,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providerRegion:     body.providerRegion     ?? '',
       providerId:         body.providerId         ?? null,
       family:             body.family             ?? '',
+      guestKernel:        normalizeGuestKernel(body.guestKernel),
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
@@ -1350,6 +1360,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // agent that can no longer rebuild from refs must stop the tarball
         // reaper within one beat, because what it deletes is unrecoverable.
         unarchiveRefsV: body.unarchiveRefsV ?? 0,
+        // REPLACED, written even when absent (⇒ NULL = unknown = compatible): a
+        // re-staged guest kernel must stop matching the old one at once, and an
+        // agent that cannot read its vmlinux must not keep a stale claim.
+        guestKernel: normalizeGuestKernel(body.guestKernel),
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1680,6 +1694,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reaper DELETES the only copy of an archived sandbox. Absent => 0 on every
     // beat, so a rollback stops the reaper rather than stranding it.
     upd.unarchiveRefsV = body.unarchiveRefsV ?? 0;
+
+    // ── Guest kernel ─────────────────────────────────────────────────────────
+    // hosts.guest_kernel, from the beat itself, on EVERY beat, absent ⇒ NULL.
+    // Placement matches it against templates.guest_kernel (guestKernel.ts), so it
+    // has to follow a host that re-stages its kernel, in either direction.
+    upd.guestKernel = normalizeGuestKernel(body.guestKernel);
 
     // ── Volumes v1 capability ────────────────────────────────────────────────
     // Same discipline: columns, every beat, absent ⇒ 0 / null, so a rollback
@@ -3986,6 +4006,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           updateSet.state = 'failed';
           updateSet.buildLogs = `${updateSet.buildLogs ?? ''}\n[ratify] the rootfs never reached object storage, and this region cannot pin a template to host ${hostId} in the global catalogue — check PT_S3_* on the host, then rebuild`;
         }
+      }
+      // The guest kernel this rootfs was built for: template-from-docker.sh
+      // embeds the modules of the builder's staged vmlinux and nothing else, so
+      // the template only boots on hosts with that guest kernel (guestKernel.ts).
+      // A fresh build only — a patch inherits its source's kernel (set when its
+      // row was admitted), and chunkify/boot_test re-ratify an existing build.
+      // NULL when the builder's agent does not report one: no constraint.
+      if (isDone && isBuildOp(origCmd?.op)) {
+        const [builder] = await db.select({ guestKernel: hosts.guestKernel })
+          .from(hosts).where(eq(hosts.id, hostId)).limit(1);
+        updateSet.guestKernel = builder?.guestKernel ?? null;
       }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the

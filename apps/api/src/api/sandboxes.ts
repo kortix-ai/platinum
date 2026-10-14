@@ -3350,6 +3350,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
+            // Only hosts that boot the guest kernel this template was built
+            // with (guestKernel.ts). Null for templates from before it was
+            // recorded: no constraint.
+            guestKernel: tpl.guestKernel,
             preferSnapshotName, minSecretPolicyV, runtime,
             ...mountNeeds,
             deferCapacityReconcile: deferral,

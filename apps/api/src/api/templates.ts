@@ -779,6 +779,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: 'stateful',
       captureCondition: body.capture_condition ?? parent.captureCondition,
       captureEnv: body.capture_env ?? null,
+      // Same rootfs, so the same single guest kernel it boots on.
+      guestKernel: parent.guestKernel,
       buildSpec: { derived_from: parent.id },
     });
     await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
@@ -1245,6 +1247,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: src.capture,
       captureCondition: src.captureCondition,
       captureEnv: src.captureEnv,
+      // Files are replaced inside the source's rootfs; its kernel modules — and
+      // so the one guest kernel it boots on — carry over (guestKernel.ts).
+      guestKernel: src.guestKernel,
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
