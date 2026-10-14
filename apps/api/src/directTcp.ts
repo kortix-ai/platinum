@@ -69,6 +69,19 @@ export async function directTcpRows(db: { execute: (q: any) => Promise<unknown> 
       LEFT JOIN bauth_organization o ON o.id = s.org_id
      WHERE s.host_id = ${hostId}
        AND s.deleted_at IS NULL
+       -- Exclude archived boxes BEFORE the LATERAL jsonb_each: an archived (or
+       -- archiving) sandbox has no VM on this host (its memory image is off-host
+       -- in S3), so it can serve no direct-tcp connection and cannot wake-on-connect
+       -- the way a stopped+auto_resume box can — a connection to it would need a
+       -- multi-minute unarchive, which this fast edge path never drives. So archived
+       -- rows contribute zero bindings yet, without this clause, the query still
+       -- de-TOASTs every archived row's wide exposures jsonb. On prod 2026-10-14
+       -- that was ~85% of ~14k rows/host (59k archived fleet-wide, 0 of any state had
+       -- a direct-tcp exposure), and the wasted DataFileRead/TOAST I/O was a dominant
+       -- source of the pool-starving disk saturation that inflates sandbox.create's
+       -- pre-commit time (create pickup p90 12s while stop/start/backup were 0.05s).
+       -- Index-backed by sbx_host_state_idx(host_id, state); drops no real binding.
+       AND s.state NOT IN ('archived', 'archiving')
        AND e.value->>'protocol' = 'tcp'
        AND e.value->>'direct' = 'true'
      ORDER BY s.id, e.key`) as Row[];
