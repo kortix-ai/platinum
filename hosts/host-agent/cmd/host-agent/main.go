@@ -2336,18 +2336,22 @@ func reapStaleVM(sandboxID string) {
 
 // Long-poll tuning for command pickup.
 //
-// pollWaitMs is how long the CP holds an idle poll open. 5s is deliberately
-// conservative: it already removes ~99% of polls (25/s/host -> 0.2/s/host) while
-// keeping a wedged-connection freeze near the 3s the previous fix established.
-// The CP caps any wait at 25s regardless (MAX_POLL_WAIT_MS in api/hosts.ts), so
-// raising this later is a one-line change on this side only.
+// pollWaitMs is how long we ask the CP to hold an idle poll open, and it must
+// MATCH the CP's cap. The CP honours a wait only up to MAX_POLL_WAIT_MS
+// (apps/api/src/api/hosts.ts = 8000), so 8s both removes ~99% of polls
+// (25/s/host -> ~0.12/s/host) and keeps a wedged-connection freeze near the 3s
+// the header-timeout fix established. Asking for MORE than the cap is actively
+// harmful: the CP returns at ~8s but idleBackoff below expected ~pollWaitMs, so
+// an honored wait gets misread as an old CP (see its comment).
 //
 // pollTimeout must exceed pollWaitMs or every long-poll reads as a failure. The
 // margin covers CP scheduling plus the round trip.
 const (
-	// How long the CP holds an idle poll open. The CP caps any wait at 25s
-	// (MAX_POLL_WAIT_MS in apps/api/src/api/hosts.ts).
-	pollWaitMs = 20000
+	// How long the CP holds an idle poll open. Match the CP cap (MAX_POLL_WAIT_MS
+	// in apps/api/src/api/hosts.ts = 8000). Asking for more makes idleBackoff
+	// below misread an honored ~8s wait as an old CP and reopen a 25ms per-cycle
+	// lost-wake gap.
+	pollWaitMs = 8000
 	// Whole-request ceiling: must exceed pollWaitMs or every long-poll reads as a
 	// failure. This is NOT the wedge detector — see pollHeaderTimeout.
 	pollTimeout = 25 * time.Second
