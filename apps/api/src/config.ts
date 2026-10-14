@@ -596,6 +596,32 @@ export const REGISTRY: Record<string, CfgDef> = {
   // start clean (opencode boots with a real endpoint → calm). Raise above
   // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
   'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
+  // Spread the continuous-backup wave so background byte-movers stop pinning a
+  // host out of its command long-poll. claimDueBackups() fills every host to
+  // BACKUP_INFLIGHT_PER_HOST (archiveGate's capacity) in a SINGLE cycle, and
+  // each row it enqueues calls wakeHost(), so a cohort coming due together yanks
+  // a host out of its /commands/poll wait several times in one 10s tick — the
+  // exact window a committing create misses and then waits a poll fallback.
+  // Measured on prod 2026-10-14: the backup cohorts self-synchronise (finish
+  // together → free slots together → refill together), producing enqueue bursts
+  // up to 19-20 in one cycle and all five hosts >=3 backups in-flight for 70 of
+  // 361 minutes.
+  //
+  // > 0 caps how many NEW backup claims a host takes per reconciler cycle, so a
+  // burst drains over several ticks instead of one. It is a TIMING reshaper,
+  // never a skip: a due box not claimed this cycle stays due and is claimed next
+  // cycle. It cannot reduce backup throughput in steady state — the binding
+  // constraint is the host's archiveGate drain rate (~0.8 backups/min/host at
+  // the measured 188s mean), and any cap >= 1 permits 6+/min/host of new claims,
+  // ~8x that — so a freed slot is always refilled within a cycle or two (bounded
+  // lag of seconds against a 60-min interval). It only bites when MANY slots
+  // free inside one tick, which is precisely the synchronised burst it exists to
+  // break; once broken, slots free singly and the cap never engages.
+  //
+  // 0 = DISABLED (current behaviour: fill to capacity in one cycle). Fail-safe
+  // default so this ships dark and is tuned live on prod (where the wave
+  // reproduces) with no redeploy. Max 64 is a guard, not a target.
+  'backup.max_new_claims_per_host_per_cycle': { type: 'number', default: 0, min: 0, max: 64, category: 'overcommit', description: 'Spread the continuous-backup wave: cap NEW sandbox.backup claims per host per reconciler cycle so a cohort drains over several ticks instead of waking a host out of its command long-poll all at once. 0 = disabled (fill archiveGate capacity in one cycle, current behaviour). Pure timing reshaper — never skips a due backup, cannot reduce steady-state throughput (claim rate stays far above the host drain rate), lag bounded to a few cycles.' },
   // On-demand restore_clone is FAST (~1.7s) but DISABLED by default: CH v52's
   // virtio-net device intermittently fails to drain the host tap into the guest
   // RX ring after a MEMORY RESTORE — ~35% of inbound proxy connections hang ~6s
@@ -828,6 +854,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // (see shouldSkipSpawnLock / the create-tx comment), which is exactly why
   // the admin path already skips it.
   'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot. That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
   // EXPERIMENTAL apps — GitHub App creds for the zero-friction "connect GitHub"
@@ -931,6 +958,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
   'placement.resume_flap_host_cap': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'A stopped box whose resume keeps being REFUSED for a guest-IP conflict is re-placed onto another host each retry. When the conflict is a stale/leaked host-agent reservation (no live neighbour actually holds the IP) relocating does not help: the reservation follows the box, and each hop tears down its process and leaks the reservation onto one more host (prod 2026-10-13: ~1,003 boxes walking all 5 hosts, 30+ hops). Once a box has (re)started across this many DISTINCT hosts in the last 10 minutes, a further relocate for a stale-IP conflict is suppressed and it is held on its source to settle. A live IP neighbour or a dead/unreachable source still relocates. Read per-call; set very high to disable the guard.' },
   'placement.unarchive_home_spill_max': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'Max in-flight (pending + in_progress) sandbox.unarchive commands a /start restore lets pile on the archived box ORIGINAL host before spilling to the scheduler, which spreads the overflow across same-CPU-family hosts that can fetch from S3. /start re-homes an archived box to its prior host for CPUID and local-snap reasons, but a burst serializes behind that host 2-wide heavyOpsGate (prod 2026-10-13: 18 unarchives piled on one host, ~9-min tail while peers were idle). Spilling trades a one-time S3 refetch on another host for parallelism. Set very high to disable (pure affinity). Only applies when the archive has an S3 key and a target host can fetch it; read per-call so it retunes live like ram_alloc_ratio.' },
+  'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -956,6 +984,7 @@ export const K = {
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
+  BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
@@ -1072,6 +1101,13 @@ export const K = {
   REGIONS:          'placement.regions',
   RESUME_FLAP_HOST_CAP: 'placement.resume_flap_host_cap',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
+  PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
+  // Collapse redundant/sequential round trips in the create spawn transaction
+  // (reuse the already-read host row for snapshot presence; pipeline the plain
+  // path's sandbox INSERT + watermark + host_commands enqueue as one round trip
+  // instead of three). Default off; the collapsed path is byte-equivalent in
+  // effect to the sequential one — see the spawn handler in api/sandboxes.ts.
+  COLLAPSE_SPAWN_TX: 'create.collapse_spawn_tx',
 } as const;
 
 const REFRESH_MS = 20_000;

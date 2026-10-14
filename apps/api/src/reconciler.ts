@@ -66,7 +66,7 @@ import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
-import { RESTORABLE, snapRefsRestorable } from './destruction';
+import { RESTORABLE, restorable, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
 
 /**
@@ -425,6 +425,21 @@ export async function findHardResetHosts(): Promise<any[]> {
 }
 
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
+  // SPREAD KNOB (live via app_config, ~20s refresh, no deploy). Default 0 =
+  // disabled = the historical behaviour below (fill a host to archiveGate
+  // capacity in one cycle). When > 0 it caps NEW claims per host per cycle so a
+  // due cohort drains over several ticks instead of waking the host out of its
+  // /commands/poll wait all at once — see backup.max_new_claims_per_host_per_cycle
+  // in config.ts for why this never skips a due backup and cannot reduce
+  // steady-state throughput (the binding constraint is the host drain rate, not
+  // the claim rate). It is a REST, not an exclusion: the uncapped rows are the
+  // lowest-priority of this host's queue (the ORDER BY puts critical-first /
+  // never-backed-up at rn 1..), so the cap can only defer an already-safe copy
+  // by a cycle or two, never a durability-floor one.
+  const perCycleCap = Math.max(0, Math.floor(cfgNumber(K.BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE)));
+  const perHostBudget = perCycleCap > 0
+    ? sql`LEAST(${BACKUP_INFLIGHT_PER_HOST} - busy, ${perCycleCap})`
+    : sql`${BACKUP_INFLIGHT_PER_HOST} - busy`;
   const rows = await db.execute(sql`
     WITH live AS (${LIVE_BACKUP_CMDS}),
     inflight AS (SELECT host_id, count(*) AS n FROM live GROUP BY host_id),
@@ -596,7 +611,12 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
        -- above already produces — kept in both places because that predicate is
        -- one of the five documented rules and should not become load-bearing by
        -- accident.
-       WHERE rn <= ${BACKUP_INFLIGHT_PER_HOST} - busy
+       --
+       -- perHostBudget is (BACKUP_INFLIGHT_PER_HOST - busy) unless the spread
+       -- knob is on, in which case it is LEAST(that, cap): the free-slot count
+       -- is never exceeded (so the in-flight invariant is unchanged) and the cap
+       -- only ever LOWERS how many of the free slots are filled THIS cycle.
+       WHERE rn <= ${perHostBudget}
     )
     -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
     -- but before this UPDATE obtains the row lock; re-check the terminal fence
@@ -4741,6 +4761,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
 //   archiving   + done   → archived (only once archive_s3_key landed, else the
 //                          row would be an unusable archive; leave for ops)
 //   archiving   + failed → stopped  (revert; data intact under host_id)
+/** RESTORABLE for the aliased `sandboxes s` row in reconcileStuckArchive. */
+const RESTORABLE_S = restorable('s');
+
 export async function reconcileStuckArchive(): Promise<void> {
   const un = await db.execute(sql`
     WITH latest AS (
@@ -4778,16 +4801,27 @@ export async function reconcileStuckArchive(): Promise<void> {
              -- + purges) to break the loop. ONLY on a genuine failure (status<>done);
              -- a benign "cannot stat" on a sub-file of a SUCCESSFUL archive stays
              -- 'archived' via the first branch.
+             -- The local files are gone, but a complete stop-snapshot in the CAS is
+             -- the copy a re-placed resume and sandbox.unarchive rebuild from. The
+             -- row is a restorable archive, not a loss (prod 2026-10-11..14: all 21
+             -- rows this branch deleted held one). 'archived' also ends the loop:
+             -- auto-archive and disk-pressure never pick an archived row.
+             WHEN l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')} THEN 'archived'
              WHEN l.error_message ILIKE '%cannot stat%' THEN 'failed-start'
              ELSE 'stopped'
            END,
-           -- DESTROY(reconciler-archive-source-gone): UNSAFE, tracked. "Unrecoverable"
-           -- is a claim about the LOCAL files; an S3 backup is a different key.
+           -- DESTROY(reconciler-archive-source-gone): guarded by RESTORABLE_S. Tombstone
+           -- only when nothing can restore the box: no CAS stop-snapshot and no
+           -- completed S3 backup. "Unrecoverable" is a claim about the LOCAL files.
            deleted_at = CASE
-             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' THEN NOW()
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S} THEN NOW()
              ELSE s.deleted_at END,
            stopped_at = COALESCE(s.stopped_at, NOW()),
            error_message = CASE
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')}
+               THEN 'archive source gone on host; kept as archived — restorable from its CAS stop-snapshot'
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${RESTORABLE_S}
+               THEN 'archive source gone on host; kept (not deleted) — restorable from its completed S3 backup'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%'
                THEN 'archive failed: sandbox files no longer exist on host (data lost) — terminalized to stop the retry loop'
              ELSE s.error_message END

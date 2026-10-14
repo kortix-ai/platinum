@@ -3512,7 +3512,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // avoids an unhandled rejection.
       const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
       watermarkWrite.catch(() => {});
-      await Promise.all([sandboxInsert, watermarkWrite]);
+      // Plain path (no secret bindings, no mounts, no idempotency key): the
+      // sandbox row, its billing watermark, and the host_commands enqueue below
+      // are three INDEPENDENT INSERTs with no read-back, so they pipeline on the
+      // transaction's one connection as a single round trip instead of three
+      // sequential ones. Defer the await to the enqueue site; every other path
+      // keeps the original order (secrets must insert binding rows BEFORE the
+      // command reads effectivePolicy; mounts insert rows the command reads back;
+      // an idem key keeps its minimal-window adjacency to the sandbox INSERT).
+      const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
+        && attachSet.length === 0 && preparedMounts.length === 0 && !idemKey;
+      let pendingSpawnWrites: Promise<unknown> | null = null;
+      if (collapseSpawnWrites) {
+        pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite]);
+      } else {
+        await Promise.all([sandboxInsert, watermarkWrite]);
+      }
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
       //
@@ -3607,16 +3622,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {
-        const presence = await tx.execute(sqlExpr`
-          SELECT EXISTS (
-            SELECT 1 FROM jsonb_array_elements(
-                       COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
-                     ) s
-             WHERE s->>'name' = ${cfg.snapshotName}
-          ) AS present
-          FROM ${hosts} WHERE id = ${placement.hostId}
-        `) as any[];
-        hostHasSnapshot = !!presence[0]?.present;
+        if (cfgBool(K.COLLAPSE_SPAWN_TX)) {
+          // The placed host's row — including metadata.snapshotTemplates — was
+          // already read above (same transaction, same snapshot). Re-SELECTing
+          // the same host for one jsonb EXISTS is a redundant in-tx round trip;
+          // evaluate the identical predicate against the row in hand.
+          const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
+          hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg.snapshotName);
+        } else {
+          const presence = await tx.execute(sqlExpr`
+            SELECT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                       ) s
+               WHERE s->>'name' = ${cfg.snapshotName}
+            ) AS present
+            FROM ${hosts} WHERE id = ${placement.hostId}
+          `) as any[];
+          hostHasSnapshot = !!presence[0]?.present;
+        }
       }
       // restore_clone is faster but gated OFF by default (flags.ondemand_restore):
       // restored VMs hit a CH-v52 virtio-net RX stall that 503s the proxy/opencode.
@@ -3703,7 +3727,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const egressWire = attachSet.length
         ? await effectivePolicy(tx, sbxId, netPolicy)
         : netPolicy;
-      await enqueueHostCommand({
+      const enqueueWrite = enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: sbxId,
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
@@ -3742,6 +3766,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               manifestS3Bucket: manifestBucketForPlacement ?? undefined,
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
+      // On the collapsed plain path the sandbox INSERT + watermark were deferred
+      // above; await them together with the enqueue so all three travel as one
+      // pipelined round trip. Otherwise the inserts already completed and this is
+      // just the enqueue. An error on any of them rejects here and rolls the
+      // whole transaction back exactly as the sequential form did.
+      await (pendingSpawnWrites ? Promise.all([pendingSpawnWrites, enqueueWrite]) : enqueueWrite);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
     }), { alsoRetry: isVsockCidCollision }));

@@ -4,7 +4,8 @@
 import { db } from './db/client';
 import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, isNull, sql } from 'drizzle-orm';
-import { cfgNumber, K } from './config';
+import { cfgNumber, cfgBool, K } from './config';
+import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
@@ -566,12 +567,14 @@ async function tryAllocateOnAnyHost(
   minSecretPolicyV = 0,
   vol: VolRequirement = NO_VOL,
   preferHostId: string | null = null,
+  pollingHostIds: string[] | null = null,
   // ONE host pool per attempt (src/hostPools.ts). schedule() walks the
   // request's tiers — the named pool, then general when its fallback allows —
   // so a dedicated host is only ever a candidate for a request that named it.
   pool: string = GENERAL_POOL,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
+  const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
@@ -767,6 +770,31 @@ async function tryAllocateOnAnyHost(
         -- warm-snapshot or rootfs locality against queue depth is a different
         -- change with a different measurement behind it — template.materialize
         -- runs p50 0.1 s but p99 1489 s — and is not made here.
+        --
+        -- CURRENTLY-POLLING FIRST (placement.prefer_polling_hosts, default off).
+        -- A create's post-commit wakeHost() (api/sandboxes.ts) only lands if its
+        -- chosen host is RIGHT NOW holding an open /commands/poll — otherwise the
+        -- wake is lost and the create waits a whole poll window (≤8 s), or many
+        -- windows when the host is mid-execution of heavy byte-movers (backup:
+        -- 85-295 s, 2+ concurrent). Prod 2026-10-14: create pickup p50 0.7 s but
+        -- p90 10.6 s / max 74 s, and the tail is creates whose host was NOT
+        -- polling — verified NOT advisory-lock serialization (dev burst measures
+        -- that at ~10 ms/tx; the worst-tail creates had no concurrent same-org
+        -- create; pg_stat_activity shows zero Lock waits during spawns). The
+        -- commandWake waiter registry is the CP's ground truth for "this host
+        -- will claim the create immediately", and the claim already hands boots
+        -- out before backups, so a backup-busy-but-still-polling host is a GOOD
+        -- target. Ranked below the locality keys (a sub-second warm fork still
+        -- outweighs a poll-window wait, and a cold host that must materialize a
+        -- 20 GB template from S3 is far worse than 8 s) and above queue depth (a
+        -- polling host with shallow-but-nonzero depth beats an idle host that is
+        -- between polls). A REORDER, never a filter — no host is excluded, so it
+        -- can never empty the fleet; a no-op when all or none are polling, and
+        -- self-correcting because a host that falls behind stops completing polls
+        -- and drops out of the set on its own.
+        ${polling
+          ? sql`(id = ANY(ARRAY[${sql.join(polling.map((h) => sql`${h}`), sql`, `)}]::text[])) DESC,`
+          : sql``}
         ${hostInFlightDepth()} ASC,
         (
             power(GREATEST(
@@ -928,6 +956,12 @@ export async function schedule(
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const vol = volRequirement(req);
   const preferHost = req.preferHostId && req.preferHostId.length ? req.preferHostId : null;
+  // Prefer a host currently holding an open command long-poll, so the create's
+  // post-commit wakeHost() lands and it is claimed with no poll-window wait.
+  // Snapshot once per placement (read before the query; a stale ms is harmless —
+  // placement only reorders on it). Flag default off → null → inert. See the
+  // ORDER BY key and placement.prefer_polling_hosts in config.ts.
+  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds() : null;
 
   // The pools to try, in order. Each tier is a full placement attempt with
   // every other gate unchanged; the first tier with room wins. Locality and the
@@ -937,7 +971,7 @@ export async function schedule(
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
     for (const pool of tiers) {
       const r = await tryAllocateOnAnyHost(
-        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pool,
+        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pollingHostIds, pool,
       );
       if (r) return { id: r.id, pool };
     }

@@ -170,6 +170,23 @@ export function waitingHostCount(): number {
   return waiters.size;
 }
 
+/**
+ * The host ids that THIS process is currently long-polling for (each has at
+ * least one armed waiter). A map entry is deleted the moment its Set empties
+ * (see finish()/remove()), so every key here is a live waiter.
+ *
+ * Read by the scheduler (placement.prefer_polling_hosts): a host in this set is
+ * holding an open /commands/poll, so a create's post-commit wakeHost() lands
+ * immediately and it is claimed with ~no queue wait. A host NOT in this set is
+ * between polls or mid-execution of a heavy op, where the wake is lost and the
+ * create waits a whole poll window. It is a best-effort, point-in-time hint —
+ * placement only REORDERS on it, never filters — so a stale read costs at most
+ * the pre-existing wait, never a correctness problem.
+ */
+export function waitingHostIds(): string[] {
+  return [...waiters.keys()];
+}
+
 // Drain. Owned here rather than imported from server.ts, which would be a cycle
 // (server.ts mounts the hosts route that calls this).
 let draining = false;
