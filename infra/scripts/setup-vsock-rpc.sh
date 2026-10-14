@@ -39,7 +39,9 @@ mkdir -p /etc/platinum/tls
 if [ ! -s "$VSOCK_CERT" ] || [ ! -s "$VSOCK_KEY" ]; then
   PUBIP="${PUBLIC_IP:-$(curl -fsS --retry 3 https://api.ipify.org 2>/dev/null || echo)}"
   [ -n "$PUBIP" ] || { echo "setup-vsock-rpc: could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
-  SAN="IP:$PUBIP,IP:127.0.0.1${PT_INTERNAL_IP:+,IP:$PT_INTERNAL_IP}"
+  SAN="IP:$PUBIP,IP:127.0.0.1"
+  # The one-command installer's explicit HOST_IP is both PUBLIC_IP and PT_INTERNAL_IP — list it once.
+  if [ -n "${PT_INTERNAL_IP:-}" ] && [ "$PT_INTERNAL_IP" != "$PUBIP" ]; then SAN="$SAN,IP:$PT_INTERNAL_IP"; fi
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
     -subj '/CN=platinum-host-vsock-proxy' \
