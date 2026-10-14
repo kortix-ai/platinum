@@ -63,7 +63,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
@@ -995,7 +995,7 @@ async function poolViolation(
   orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeSbxId?: string,
 ): Promise<{ resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number } | null> {
   const cap = orgPoolLimits(orgId);
-  if (cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0 && cap.maxTotalDiskGb <= 0) return null; // unlimited → no query
+  if (poolIsUnlimited(cap)) return null; // unlimited → no query (same predicate shouldSkipSpawnLock keys on)
   const rows = await exec.execute(sqlExpr`
     SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::int AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
@@ -3219,8 +3219,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // 'any' rather than '' for an unpinned create, so the key is readable in
       // pg_locks and cannot collide with a region literally named ''.
       if (auth.role !== 'admin') {
-        const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
-        await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
+        // The advisory lock SERIALIZES same-org same-region creates. For an
+        // unlimited-pool org it guards nothing — the pool check below is a
+        // no-op, and name/vsock-cid/host-capacity are all backstopped WITHOUT
+        // it (unique indexes with post-tx 409/503; schedule()'s FOR UPDATE) —
+        // which is exactly why the admin path skips it. Behind a fail-safe flag
+        // (default OFF = always lock), skip it for such an org so its creates
+        // stop serializing. Finite-pool orgs always keep the lock. Everything
+        // else in this block (idempotency resolution, inflight + pool gates)
+        // still runs unchanged.
+        if (!shouldSkipSpawnLock(auth.orgId)) {
+          const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
+          await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
+        }
 
         // Concurrent-duplicate resolution. The advisory lock serializes us
         // AFTER the winner committed, so the winner's key row is visible here.

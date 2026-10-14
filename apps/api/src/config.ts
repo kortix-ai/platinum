@@ -818,6 +818,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // token; an org identity cannot be rotated. Both are live-reloadable here.
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
+  // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
+  // on sbx-spawn:<org>:<region> (api/sandboxes.ts), which SERIALIZES same-org
+  // same-region creates — the measured source of create-pickup p90 for one
+  // high-volume unlimited-pool org. For such an org the lock guards nothing
+  // (see shouldSkipSpawnLock / the create-tx comment), which is exactly why
+  // the admin path already skips it.
+  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot. That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
   // EXPERIMENTAL apps — GitHub App creds for the zero-friction "connect GitHub"
@@ -1024,6 +1031,7 @@ export const K = {
   ORG_MAX_APPS:     'limits.org_max_apps',
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
+  SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
@@ -1492,6 +1500,34 @@ export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRam
     };
     return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
   } catch { return def; }
+}
+
+// A pool is UNLIMITED when every aggregate dimension is <= 0 (0 = "explicitly
+// unlimited"). This is the EXACT short-circuit poolViolation() keys its no-op on
+// (api/sandboxes.ts), factored out so the spawn-lock skip decision below reuses
+// the SAME predicate rather than re-deriving it. Pure; never throws.
+export function poolIsUnlimited(cap: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number }): boolean {
+  return cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0 && cap.maxTotalDiskGb <= 0;
+}
+
+// True when THIS org's aggregate resource pool is unlimited on every dimension
+// (enterprise/default → never gated, e.g. Kortix). Same resolution as everything
+// pool-related: explicit override > named tier > global default (orgPoolLimits).
+export function orgPoolUnlimited(orgId: string): boolean {
+  return poolIsUnlimited(orgPoolLimits(orgId));
+}
+
+// Create-path spawn-lock skip decision. The per-org/region advisory lock on the
+// create tx only SERIALIZES same-org same-region creates; for an unlimited-pool
+// org it guards nothing — poolViolation is a no-op (orgPoolUnlimited), name and
+// vsock-cid uniqueness are backstopped by unique indexes with a post-tx 409/503,
+// and host capacity by schedule()'s SELECT..FOR UPDATE — which is exactly why the
+// admin path already skips it. Behind a FAIL-SAFE flag (default OFF = always lock):
+// ON lets an unlimited-pool org's same-region creates stop serializing, the fix
+// for that org's create-pickup tail. Finite-pool orgs are NEVER affected. The
+// caller still gates admins separately and still runs poolViolation regardless.
+export function shouldSkipSpawnLock(orgId: string): boolean {
+  return cfgBool(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS) && orgPoolUnlimited(orgId);
 }
 
 // Per-sandbox FLOOR (global, boot-safety) — the smallest cpu/ram/disk a sandbox may be.
