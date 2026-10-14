@@ -619,8 +619,12 @@ dbTest('a volume debit counts once after a lost ack, and is pending, not debited
   const { sampleVolumeBilling } = await import('./volumeMetering');
   const { getVolumeUsage } = await import('./volumeMeteringUsage');
   const { reconcileAccruals } = await import('./billingReconcile');
-  const { shipPendingSettlements } = await import('./billingSettlementShip');
+  const { shipPendingSettlements, stopSettlementShipperForTests } = await import('./billingSettlementShip');
   const { db } = await import('./db/client');
+  // The exact accounting below needs this call to be the only shipper. Another
+  // suite in this process can have the server's background shipper running,
+  // and it ships this call's keys first whenever its tick lands in between.
+  stopSettlementShipperForTests();
   const org = await makeOrg(pg!);
   await makeCreditAccount(pg!, org, 100_000_000);
   const vol = `vol_vb_ack_${RUN}`;
