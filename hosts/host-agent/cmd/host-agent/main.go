@@ -3388,7 +3388,12 @@ func handle(ctx context.Context, c hostCommand) {
 					p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 			}
 			_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-			out, err := exec.Command("nice", restoreTarArgs(archPath, filepath.Join(dataRoot, "vms"))...).CombinedOutput()
+			// background=false: this is the tarball-fallback path of a user
+			// resuming an archived box — a human is waiting on the extract. It must
+			// run at near-full speed (best-effort I/O, all-core decompress), NOT the
+			// idle throttle. The 2026-10-13 idle-I/O change left this at idle ionice,
+			// which a co-resident guest boot starves — ~100s vs ~10s (2026-10-14).
+			out, err := exec.Command("nice", restoreTarArgs(archPath, filepath.Join(dataRoot, "vms"), false)...).CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
@@ -3890,7 +3895,11 @@ func handle(ctx context.Context, c hostCommand) {
 		// Extract into a staging dir so we can validate before swapping into
 		// the live jail. Tar contents: <id>.rootfs.ext4 + <id>.meta.json.
 		stageDir, _ := os.MkdirTemp(bkDir, "restore-")
-		out, err := exec.Command("nice", restoreTarArgs(bkPath, stageDir)...).CombinedOutput()
+		// background=false: restore_from_backup is user-facing — the box does not
+		// come back until this rootfs is staged. Near-full speed, not the idle
+		// throttle that the 2026-10-13 idle-I/O change applied here (a co-resident
+		// guest boot starves idle-class extracts: ~100s vs ~10s, 2026-10-14).
+		out, err := exec.Command("nice", restoreTarArgs(bkPath, stageDir, false)...).CombinedOutput()
 		if err != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup tar: %v: %s", err, string(out))
@@ -8022,19 +8031,53 @@ func archiveTarArgs(archPath, vmsRoot, sandboxID string, excludes []string) []st
 }
 
 // restoreTarArgs are the arguments to `nice` for EXTRACTING a restore/unarchive
-// tarball — the inverse of archiveTarArgs, and it needs the same discipline for
-// the same reason. An unarchive (sandbox.unarchive / restore_from_backup) writes
-// a multi-GB rootfs to disk, and at the default best-effort I/O class those
-// writes compete head-to-head with a co-resident guest's cold-boot virtio-blk
-// reads — the exact disk-starvation class buildio.go isolates builds from. The
-// compress side was ioniced to idle; the extract side was left at `zstd -T0`
-// (all cores) + default I/O, so a box being LOADED onto a host stomped every
-// boot already running there. That is the dominant tail on archived-session
-// loads and on new sessions that land on a host currently receiving a box. idle
-// ionice means a boot's I/O always preempts the extract; -T2 caps the decompress
-// CPU the same way the compress side is capped.
-func restoreTarArgs(tarPath, destDir string) []string {
-	return []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
+// tarball. The I/O priority MUST follow the caller, not the tar invocation,
+// because the two cases are opposites:
+//
+//   - background=false — the USER-FACING restores: sandbox.unarchive's tarball
+//     fallback and sandbox.restore_from_backup. A human is blocked on this
+//     extract; their box does not come back until the multi-GB rootfs is on
+//     disk. It runs at near-full speed.
+//   - background=true — a genuinely background extract nobody is waiting on
+//     (none exists today; the branch is here so a future background caller
+//     inherits the throttle by asking for it, not by accident). It keeps the
+//     idle-ionice discipline so it yields the disk entirely to co-resident
+//     guest boots — the inverse/mirror of archiveTarArgs.
+//
+// Why the split exists (2026-10-14 slow-load incident): the 2026-10-13 idle-I/O
+// change made BOTH callers UNCONDITIONALLY `nice -n 19 ionice -c 3` (idle class)
+// with a 2-thread decompress — the compress-side discipline archiveTarArgs uses
+// so a STOPPED box's archive cannot starve serving VMs. But restore is the
+// opposite case: a user is waiting. The idle I/O class only gets disk time when
+// nothing in the best-effort class wants it, so a single co-resident guest
+// cold-boot's virtio-blk read stream starves the extract outright — a multi-GB
+// rootfs that extracts in ~10s at best-effort took ~100s under idle ionice. That
+// was a dominant tail on archived-session loads and on new sessions landing on a
+// host currently receiving a box.
+//
+// Foreground path is the middle ground the incident called for — fast for the
+// waiting user, still fair to co-resident boots, NOT a return to the pre-incident
+// "stomp everything" extract:
+//   - ionice -c 2 -n 4: best-effort class at NORMAL priority, not idle (-c 3).
+//     The extract shares disk fairly with a co-resident boot (also best-effort
+//     -n 4) instead of being starved by it, and does NOT preempt it either.
+//     Pinning this explicitly decouples the I/O priority from the CPU nice below
+//     (without it, nice +10 would derive a near-idle best-effort I/O priority of
+//     6 and quietly re-throttle the user).
+//   - zstd -T0: uncap the decompress to all cores instead of -T2.
+//   - nice -n 10: a light CPU nice, not the -n 19 floor — under CPU contention
+//     the extract yields to guest vCPU threads (nice 0), but it is nowhere near
+//     the old throttle, and nice has zero effect when the host is not contended.
+func restoreTarArgs(tarPath, destDir string, background bool) []string {
+	if background {
+		// Idle throttle — mirror of archiveTarArgs. ONLY for an extract nobody is
+		// waiting on: idle I/O class yields the disk entirely to co-resident boots,
+		// -T2 caps decompress CPU the same way the compress side is capped.
+		return []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
+	}
+	// User-facing: best-effort (not idle) I/O at normal priority + all-core
+	// decompress + only a light nice. Fast for the waiting user, fair to boots.
+	return []string{"-n", "10", "ionice", "-c", "2", "-n", "4", "tar", "-I", "zstd -T0", "-xf", tarPath, "-C", destDir}
 }
 
 // transferRsyncArgs are the rsync arguments for a cross-host transfer of the

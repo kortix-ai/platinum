@@ -143,8 +143,9 @@ func TestUnarchiveCommandWiresTheReservationAfterExtraction(t *testing.T) {
 		t.Fatal("could not locate sandbox.unarchive command block")
 	}
 	block := src[start : start+end]
-	// The extract now runs under restoreTarArgs (nice + idle ionice) instead of a
-	// bare exec.Command("tar", …); the reservation must still follow it.
+	// The extract runs under restoreTarArgs (user-facing speed since 2026-10-14:
+	// best-effort, not idle) instead of a bare exec.Command("tar", …); the
+	// reservation must still follow it.
 	extract := strings.Index(block, `restoreTarArgs(archPath`)
 	hold := strings.Index(block, `reserveStoppedIPFromJail(p.SandboxID, jailDir)`)
 	if extract < 0 || hold < 0 || hold < extract {
