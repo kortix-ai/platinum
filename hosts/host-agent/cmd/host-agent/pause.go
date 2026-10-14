@@ -2142,6 +2142,16 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 		return "", fmt.Errorf("mark stop snapshot memory image consumed: %w", cerr)
 	}
+	// Bulk-warm the memory image into the host page cache IN PARALLEL with the
+	// CH spawn/resume below. The UFFD restore otherwise faults the guest's
+	// working set page-by-page off disk; when the image has been evicted that
+	// cold demand-paging is the whole resume tail (prod 2026-10-14: local resume
+	// p50 2704 ms / p90 11.3 s, vs ~511 ms when the image is already hot, which
+	// is the only reason relocation-via-fetch_snap resumes are fast). This
+	// reproduces that warm cache locally. Fire-and-forget: it never blocks or
+	// fails the resume, no-ops when there is no local image to warm, and backs
+	// off under memory pressure (resume_prefault.go / _linux.go).
+	warmStopSnapMemoryAsync(sandboxID, snapDir)
 	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
 	chLog := openLogShared(jailDir, "ch.log")
