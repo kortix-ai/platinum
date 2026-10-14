@@ -1,0 +1,14 @@
+add table inet platinum_filter
+add counter inet platinum_filter c_guest_in
+add chain inet platinum_filter pt_guest_in { type filter hook input priority -10 ; policy accept ; }
+flush chain inet platinum_filter pt_guest_in
+add rule inet platinum_filter pt_guest_in iifname != "pt-*" accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in ct state established,related accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in icmp type echo-request accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in icmpv6 type { echo-request, nd-neighbor-solicit, nd-neighbor-advert } accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in ip daddr 10.42.0.1 tcp dport 18050 ct status dnat accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in ip daddr 10.42.0.1 tcp dport 18051 accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in ip daddr != { 10.42.0.0/16, 100.64.0.0/10 } tcp dport { 80, 443, 20000-29999 } accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in ip6 daddr != { fc00::/7, fe80::/10 } tcp dport { 80, 443, 20000-29999 } accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in tcp dport { 5000, 7470 } accept comment "pt-gin a6cff0b4"
+add rule inet platinum_filter pt_guest_in counter name c_guest_in drop comment "pt-gin a6cff0b4"
