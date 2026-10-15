@@ -26,6 +26,7 @@ import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
+import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
@@ -143,10 +144,19 @@ export async function pickHealthyBuildHost(
   // fleet-wide cordon means builds 503 outright. The two-tier liveness below
   // exists for exactly that reason: this path is deliberately reluctant to fail
   // the caller.
+  //
+  // A DEDICATED pool is an exclusion, not a preference (hostPools.ts): a build
+  // names no pool, so it goes to the general fleet like any unpooled create.
+  // PROD 2026-10-15: the new fast-pool host (guest kernel 6.8.0-100, the fleet
+  // runs 6.8.0-88) had the freshest heartbeat and took Kortix builds within
+  // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
+  // then failed to boot on every general host ("cold-boot exhausted 3
+  // host(s)"), and the builds ate capacity the pool exists to keep free.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
       SELECT id, region FROM hosts
        WHERE state='ready'
+         AND pool = ${GENERAL_POOL}
          AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
          ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
          AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
@@ -789,6 +799,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: 'stateful',
       captureCondition: body.capture_condition ?? parent.captureCondition,
       captureEnv: body.capture_env ?? null,
+      // Same rootfs, so the same single guest kernel it boots on.
+      guestKernel: parent.guestKernel,
       buildSpec: { derived_from: parent.id },
     });
     await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
@@ -1255,6 +1267,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: src.capture,
       captureCondition: src.captureCondition,
       captureEnv: src.captureEnv,
+      // Files are replaced inside the source's rootfs; its kernel modules — and
+      // so the one guest kernel it boots on — carry over (guestKernel.ts).
+      guestKernel: src.guestKernel,
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);

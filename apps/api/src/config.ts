@@ -168,6 +168,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // only be written by replacing limits.org_overrides whole — a read-modify-write
   // across every org's settings — so the capability existed and was unusable.
   'regions',
+  // A dedicated host pool is granted per org too (orgMayUsePool), for the same
+  // reason: a reserved pool any org can name is not reserved.
+  'pools',
   'apps',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
@@ -1742,6 +1745,30 @@ export function orgMayUseRegion(orgId: string | null | undefined, region: string
   if (!region) return true;                       // no region asked for → placement decides
   if (region === PT_HOME_REGION_FOR_GRANTS) return true;
   return orgGrantedRegions(orgId).includes(region);
+}
+
+/** The DEDICATED host pools (src/hostPools.ts) this org may place into:
+ *  limits.org_overrides[orgId].pools, e.g. {"pools":["fast"]}.
+ *
+ *  Same opt-in posture as regions. A dedicated pool exists to be reserved for
+ *  the caller it was bought for (Vulcan's CI runners on the fast hosts); if any
+ *  org could name it, the first customer to guess "fast" would take the
+ *  capacity the pool exists to keep free. Absent or malformed = no grant. */
+export function grantedPoolsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.pools;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x).map((x) => x.toLowerCase()) : [];
+}
+
+export function orgGrantedPools(orgId: string | null | undefined): string[] {
+  try { return grantedPoolsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** True when this org may ask for `pool`. No pool and 'general' need no grant. */
+export function orgMayUsePool(orgId: string | null | undefined, pool: string | null | undefined): boolean {
+  if (!pool || pool === 'general') return true;
+  return orgGrantedPools(orgId).includes(pool);
 }
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else

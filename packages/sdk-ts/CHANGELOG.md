@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed
+- `sandboxes.create(spec, { waitForRunning: true, waitTimeoutMs })` no longer resolves
+  with a sandbox that is not `running`. The API holds a wait for at most 60 s; past
+  that the SDK now polls until `running` or `waitTimeoutMs` elapses. On the deadline it
+  throws `PlatinumTimeoutError` naming the sandbox and its last state; on a failed,
+  lost or deleted sandbox it throws `PlatinumError` (`code: 'terminal_state'`) with the
+  server's error message. `sandbox.start({ waitForRunning })` and
+  `sandbox.stop({ waitForStopped })` behave the same way.
+- A waited create/start/stop is bounded by `waitTimeoutMs` in total: each follow-up
+  poll is cut at the deadline, so a slow GET cannot stretch the wait past it. The
+  `signal` passed to `create` now also stops the follow-up polling (it rejects with
+  `PlatinumConnectionError`) instead of resolving once the sandbox is running.
+  `waitState` accepts a `signal` too.
+
 ### Added
 - `sandbox.expose(port, { protocol: 'tcp' })` publishes a raw TCP port (a game
   server, a database, SSH) at `host:public_port`. The result carries `protocol`,

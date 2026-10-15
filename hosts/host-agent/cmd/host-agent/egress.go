@@ -481,7 +481,13 @@ func sandboxBootReady(sandboxID string) bool {
 // Advertised in the register/heartbeat metadata so the control plane can refuse
 // to place a v2 policy on a host that would silently ignore it. Bump only when
 // the ENFORCEMENT contract changes, never for an internal refactor.
-const netPolicyVersion = 2
+//
+//	2  domain rules and request transforms (the egress proxy).
+//	3  guest-to-host INPUT is default-drop (chain inet platinum_filter
+//	   pt_guest_in, guestinput.go): a sandbox reaches only the host ports on
+//	   its allowlist. The control plane's placement bar is still >= 2; 3 tells
+//	   the fleet view which hosts fence guests off from their own services.
+const netPolicyVersion = 3
 
 // egressNatTable is a table of our own rather than a chain in platinum_nat:
 // 03-network.sh deletes and recreates that table wholesale on every run, which

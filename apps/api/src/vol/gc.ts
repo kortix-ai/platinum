@@ -451,9 +451,22 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     return res;
   } catch (e: any) {
     const out: OrgSweepResult = { ...res, reason: `aborted, nothing deleted in this pass: ${e?.message ?? e}` };
-    if (isInfrastructureDbError(e)) out.infra = true;
+    if (isInfrastructureDbError(e) || connectionReset(e)) out.infra = true;
     return out;
   }
+}
+
+// A connection the database drops mid-read reaches us as CONNECTION_CLOSED or,
+// when the reset beats the close, as a bare ECONNRESET from the socket (CI,
+// 2026-10-14: the same pg_terminate_backend produced either). Both are the
+// blip the retry exists for. Kept here rather than in isInfrastructureDbError,
+// which also classifies request-path errors, where a reset from S3 or a fetch
+// is not a database fault.
+function connectionReset(e: unknown): boolean {
+  for (let x: any = e, i = 0; x && i < 5; x = x.cause, i++) {
+    if (x.code === 'ECONNRESET' || /\bECONNRESET\b/.test(String(x.message ?? ''))) return true;
+  }
+  return false;
 }
 
 /** Wall time one org gets per round before the next org's turn; it resumes in the next round. */
