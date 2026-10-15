@@ -11,6 +11,17 @@ warn() { printf "\033[33m⚠ %s\033[0m\n" "$*"; }
 
 log "1/10 apt update + install base packages"
 export DEBIAN_FRONTEND=noninteractive
+# /boot space preflight before the first apt-get: a full /boot turns it into a
+# mid-install dpkg error (mkinitramfs ENOSPC on a pending configure). Removes only
+# kernels that are not running / GRUB default / PIN_KVER; no-op on a healthy box.
+# The one-command /install.sh already ran it before its own first apt-get; this
+# covers host-install.sh and re-runs. A non-zero exit here is the actionable stop.
+BOOT_PREFLIGHT="$(dirname "$0")/scripts/boot-space-preflight.sh"
+if [ -f "$BOOT_PREFLIGHT" ]; then
+  PIN_KVER="${PIN_KVER:-6.8.0-88-generic}" bash "$BOOT_PREFLIGHT"
+else
+  warn "scripts/boot-space-preflight.sh not found alongside bootstrap — /boot space not checked"
+fi
 apt-get update -qq
 # Role split: sandbox hosts don't need Postgres (only the control plane
 # does). Skip the DB packages + setup when PT_HOST_ROLE=sandbox. Default
