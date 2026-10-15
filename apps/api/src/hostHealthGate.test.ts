@@ -421,6 +421,12 @@ test('hardware-reset containment drains, and its cordon is sticky', () => {
   expect(seg).toContain('healthy_peers');             // …but never to nowhere
   expect(seg).toContain("'host_reset'");
   // Sticky: the un-cordon sweep must refuse to clear it, like cgroup_isolation.
-  const uncordon = SRC.slice(SRC.indexOf('const uncordoned'), SRC.indexOf('const uncordoned') + 2000);
-  expect(uncordon).toContain("<> 'host_reset'");
+  // The sweep is an allow-list of the reasons it set itself (#1579): host_reset
+  // must never be on it.
+  // To the END of the statement, not a fixed window: the allow-list sits past 2000 chars.
+  const u0 = SRC.indexOf('const uncordoned');
+  const uncordon = SRC.slice(u0, SRC.indexOf('`);', u0));
+  const allow = uncordon.match(/COALESCE\(h\.metadata->>'cordonReason', ''\) IN \(([^)]*)\)/)?.[1];
+  expect(allow, 'auto-uncordon allow-list present').toBeTruthy();
+  expect(allow).not.toContain("'host_reset'");
 });
