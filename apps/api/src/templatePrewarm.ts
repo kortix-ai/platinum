@@ -562,6 +562,25 @@ export async function prewarmTemplates(): Promise<void> {
             AND c.error_message ILIKE '%unknown op%'
             AND c.created_at > NOW() - INTERVAL '2 hours'
        )
+       -- and warming it has not just failed. A template whose materialize
+       -- fails was re-enqueued every pass on every host. PROD 2026-10-14: two
+       -- templates referencing a chunk S3 could no longer serve failed 399
+       -- times a day, three quarters of all prewarm work. Back off per host
+       -- for 30 minutes, and per template once it has failed 3 times in an
+       -- hour anywhere: a failure on every host is the data, not the host.
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} c
+          WHERE c.host_id = rh.id
+            AND c.op = 'template.materialize'
+            AND c.status = 'failed'
+            AND c.payload->>'templateId' = hot.id
+            AND c.created_at > NOW() - INTERVAL '30 minutes'
+       )
+       AND (SELECT count(*) FROM ${hostCommands} c
+             WHERE c.op = 'template.materialize'
+               AND c.status = 'failed'
+               AND c.payload->>'templateId' = hot.id
+               AND c.created_at > NOW() - INTERVAL '1 hour') < 3
      ORDER BY hot.total_size_bytes ASC NULLS LAST
      LIMIT ${MAX_PREWARMS_PER_CYCLE}
   `)) as Row[];

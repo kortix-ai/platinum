@@ -298,6 +298,10 @@ describe('the validation hook itself', () => {
       // one, a typo fell through to the defaults and looked applied.
       'limits.org_overrides',
       'limits.tiers',
+      // A placement predicate input: the kernel an unreported host or unstamped
+      // template is taken to stage. Anything that is not a kernel version would
+      // fence every host off from every legacy template.
+      'placement.unreported_guest_kernel',
       // The egress, template build and snapshot prices: operator settings with
       // the whole-µ$ validator every price carries.
       'pricing.egress_gib_micros',

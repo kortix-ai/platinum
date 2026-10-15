@@ -4,6 +4,12 @@
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)"; exit 1; }
+# Root's HOME, even when the caller provides none: a transient systemd unit
+# (systemd-run) and cloud-init both run this with HOME unset, and the Bun
+# installer below dereferences $HOME under `set -u` — every attempt died with
+# "HOME: unbound variable" and the host install aborted at stage 2.
+export HOME="${HOME:-$(getent passwd root | cut -d: -f6)}"
+export HOME="${HOME:-/root}"
 
 log()  { printf "\n\033[36m▶ %s\033[0m\n" "$*"; }
 ok()   { printf "\033[32m✓ %s\033[0m\n" "$*"; }
@@ -113,17 +119,25 @@ EOF
 sysctl --system >/dev/null 2>&1 || true
 ok "sysctls applied"
 
-log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
-echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
-# The /etc/sysctl.d entry is what matters at boot. The live `sysctl -p` only
-# applies the new value to the running kernel — that fails in unprivileged
-# / containerised environments because /proc/sys/vm/nr_hugepages isn't
-# exposed. On real bare metal the file always exists and this succeeds.
-if [ -e /proc/sys/vm/nr_hugepages ]; then
-  sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
-  ok "hugepages reserved (will fully apply on reboot)"
+# Hugepages back microVM guest RAM — a control-plane-only box runs no VMs, and
+# reserving them there pins 8 GB the CP and Postgres can never use (the bench
+# CP, 8 GB total, came up with 6 GB in hugetlb and 1.3 GB available).
+if [ "$HOST_ROLE" = "cp" ]; then
+  log "3/10 hugepages skipped (PT_HOST_ROLE=cp runs no microVMs)"
+  rm -f /etc/sysctl.d/99-platinum-hugepages.conf
 else
-  warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
+  log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
+  echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
+  # The /etc/sysctl.d entry is what matters at boot. The live `sysctl -p` only
+  # applies the new value to the running kernel — that fails in unprivileged
+  # / containerised environments because /proc/sys/vm/nr_hugepages isn't
+  # exposed. On real bare metal the file always exists and this succeeds.
+  if [ -e /proc/sys/vm/nr_hugepages ]; then
+    sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
+    ok "hugepages reserved (will fully apply on reboot)"
+  else
+    warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
+  fi
 fi
 
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"

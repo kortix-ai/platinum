@@ -16,8 +16,11 @@ import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { schedule, scheduleOnHost, templateLocalityFor } from './scheduler';
 import { hostsRoute } from './api/hosts';
-import { guestKernelCompatible, normalizeGuestKernel } from './guestKernel';
+import { guestKernelCompatible, guestKernelMatchSql, normalizeGuestKernel } from './guestKernel';
 import { migrateSandbox } from './migration';
+import { configValidationError, K, REGISTRY, resetConfig, setConfig } from './config';
+import { db } from './db/client';
+import { sql } from 'drizzle-orm';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';
@@ -220,4 +223,96 @@ dbTest('a migration onto a host with another guest kernel is refused', async () 
   const [row] = await pg!`SELECT state, host_id FROM sandboxes WHERE id = ${sbx}`;
   expect(row.state).toBe('stopped');
   expect(row.host_id).toBe(src);
+});
+
+// PROD 2026-10-15. A 6.8.0-100 host joined four hosts whose agents predate the
+// report (all staging 6.8.0-88). Fail-open let the mismatch through BOTH ways:
+// the new host took the legacy templates (60/60 creates failed there) and the
+// templates it built went to the silent hosts (58/58 failed). With
+// placement.unreported_guest_kernel set, unknown means that kernel on both
+// sides, so neither direction can mismatch.
+const assume = (k: string) => setConfig(K.UNREPORTED_GUEST_KERNEL, k, 'scheduler.guestKernel.int');
+const unassume = () => resetConfig(K.UNREPORTED_GUEST_KERNEL, 'scheduler.guestKernel.int');
+
+dbTest('with unreported_guest_kernel set, an unknown kernel is that kernel on both sides', async () => {
+  try {
+    await assume('6.8.0-88-generic');
+    // The new host cannot take a legacy (unstamped) template…
+    expect(guestKernelCompatible(null, '6.8.0-100-generic')).toBe(false);
+    // …and its builds cannot land on a host that does not report.
+    expect(guestKernelCompatible('6.8.0-100-generic', null)).toBe(false);
+    // Legacy on legacy, and a stamped 6.8.0-88 template on a silent host, still place.
+    expect(guestKernelCompatible(null, null)).toBe(true);
+    expect(guestKernelCompatible('6.8.0-88-generic', null)).toBe(true);
+    expect(guestKernelCompatible(null, '6.8.0-88-generic')).toBe(true);
+    expect(guestKernelCompatible('6.8.0-100-generic', '6.8.0-100-generic')).toBe(true);
+  } finally {
+    await unassume();
+  }
+  // Reset: fail-open, the rollout behaviour.
+  expect(guestKernelCompatible('6.8.0-100-generic', null)).toBe(true);
+  expect(guestKernelCompatible(null, '6.8.0-100-generic')).toBe(true);
+});
+
+test('the setting accepts a kernel version or empty, nothing else', () => {
+  const def = REGISTRY[K.UNREPORTED_GUEST_KERNEL];
+  expect(def.default).toBe('');
+  for (const v of ['', '6.8.0-88-generic', '7.0.0-29-generic', '6.8.12+deb13-amd64']) {
+    expect(configValidationError(def, v)).toBeNull();
+  }
+  for (const v of ['version 1', 'x', "6.8.0'; DROP TABLE hosts"]) {
+    expect(configValidationError(def, v)).not.toBeNull();
+  }
+});
+
+dbTest('with unreported_guest_kernel set, schedule() keeps legacy templates off a new-kernel host and its builds off silent hosts', async () => {
+  const policy = ++policyV;
+  const silent = await host('silent', null, policy);
+  const k100 = await host('new100', '6.8.0-100-generic', policy);
+  try {
+    await assume('6.8.0-88-generic');
+    for (let i = 0; i < 8; i++) {
+      // An unstamped (legacy) template, or a build with no kernel yet: never the new host.
+      expect((await place(policy, null))?.hostId).toBe(silent);
+      await release();
+      // A template the new host built: never a host that does not report.
+      expect((await place(policy, '6.8.0-100-generic'))?.hostId).toBe(k100);
+      await release();
+    }
+    expect((await place(policy, '6.8.0-88-generic'))?.hostId).toBe(silent);
+    await release();
+    // A NAMED host is held to the same rule.
+    const req = { cpu: 1, ramMb: 512, diskGb: 1 };
+    expect(await scheduleOnHost(k100, { ...req })).toBeNull();
+    expect(await scheduleOnHost(silent, { ...req, guestKernel: '6.8.0-100-generic' })).toBeNull();
+    expect((await scheduleOnHost(silent, { ...req }))?.hostId).toBe(silent);
+    await release();
+  } finally {
+    await unassume();
+  }
+  // Unset again: exactly the rollout behaviour.
+  const seen = new Set<string>();
+  for (let i = 0; i < 24 && seen.size < 2; i++) {
+    const p = await place(policy, null);
+    if (p) seen.add(p.hostId);
+    await release();
+  }
+  expect([...seen].sort()).toEqual([silent, k100].sort());
+});
+
+dbTest('guestKernelMatchSql follows the setting too (template prewarm, probation)', async () => {
+  const match = async (h: string | null, t: string | null) =>
+    ((await db.execute(sql`SELECT ${guestKernelMatchSql(sql`${h}::text`, sql`${t}::text`)} AS ok`)) as any[])[0].ok;
+  expect(await match(null, '6.8.0-100-generic')).toBe(true);
+  expect(await match('6.8.0-100-generic', null)).toBe(true);
+  try {
+    await assume('6.8.0-88-generic');
+    expect(await match(null, '6.8.0-100-generic')).toBe(false);
+    expect(await match('6.8.0-100-generic', null)).toBe(false);
+    expect(await match(null, null)).toBe(true);
+    expect(await match('6.8.0-88-generic', null)).toBe(true);
+    expect(await match('6.8.0-100-generic', '6.8.0-100-generic')).toBe(true);
+  } finally {
+    await unassume();
+  }
 });

@@ -50,45 +50,48 @@ const rootfsJournalMB = 64
 
 // ensureRootfsJournal gives an unmounted, clean ext4 image a 64 MB journal:
 // it adds one to a journal-less image and replaces a smaller one. It never
-// fails a boot: an image it cannot change boots as it is.
-func ensureRootfsJournal(sandboxID, img string) {
+// fails a boot: an image it cannot change boots as it is. It reports whether
+// it wrote a journal, which is what tells the create path that the template it
+// cloned from still lacks one (template_journal.go).
+func ensureRootfsJournal(sandboxID, img string) bool {
 	sb, err := readExt4Superblock(img)
 	if err != nil || !sb.clean() {
-		return
+		return false
 	}
 	size := "size=" + strconv.Itoa(rootfsJournalMB)
 	t := time.Now()
 	if sb.hasJournal() {
 		jb, ok := sb.journalBytes()
 		if !ok || jb >= rootfsJournalMB<<20 {
-			return
+			return false
 		}
 		if sb.needsRecovery() {
 			if out, err := exec.Command("e2fsck", "-E", "journal_only", "-p", img).CombinedOutput(); err != nil {
 				log.Printf("[host-agent] %s rootfs journal: replaying the %d MB one: %v: %s (booting with it)", sandboxID, jb>>20, err, lastLine(string(out)))
-				return
+				return false
 			}
 			if sb, err = readExt4Superblock(img); err != nil || !sb.clean() || sb.needsRecovery() {
 				log.Printf("[host-agent] %s rootfs journal: still needs recovery after the replay (booting with the %d MB one)", sandboxID, jb>>20)
-				return
+				return false
 			}
 		}
 		if out, err := exec.Command("tune2fs", "-O", "^has_journal", img).CombinedOutput(); err != nil {
 			log.Printf("[host-agent] %s rootfs journal: removing the %d MB one: %v: %s (booting with it)", sandboxID, jb>>20, err, lastLine(string(out)))
-			return
+			return false
 		}
 		if out, err := exec.Command("tune2fs", "-O", "has_journal", "-J", size, img).CombinedOutput(); err != nil {
 			log.Printf("[host-agent] %s rootfs journal: tune2fs: %v: %s (booting without one)", sandboxID, err, lastLine(string(out)))
-			return
+			return false
 		}
 		log.Printf("[host-agent] %s rootfs journal replaced (%d -> %d MB, %dms)", sandboxID, jb>>20, rootfsJournalMB, time.Since(t).Milliseconds())
-		return
+		return true
 	}
 	if out, err := exec.Command("tune2fs", "-O", "has_journal", "-J", size, img).CombinedOutput(); err != nil {
 		log.Printf("[host-agent] %s rootfs journal: tune2fs: %v: %s (booting without one)", sandboxID, err, lastLine(string(out)))
-		return
+		return false
 	}
 	log.Printf("[host-agent] %s rootfs journal added (%d MB, %dms)", sandboxID, rootfsJournalMB, time.Since(t).Milliseconds())
+	return true
 }
 
 type ext4Superblock []byte

@@ -27,6 +27,13 @@ func newTestClient(t *testing.T, cfg Config) *Client {
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 10 * time.Second
 	}
+	// Producer PUTs (PutProducer) run under FillTimeout, not RequestTimeout: its 2s
+	// production default flaked the same test the same way on a loaded controller
+	// (2026-10-15 23:02, "put t1: … context deadline exceeded" after 4.3 s). Tests
+	// that exercise the fill budget pin FillTimeout themselves.
+	if cfg.FillTimeout == 0 {
+		cfg.FillTimeout = 10 * time.Second
+	}
 	c, err := NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
