@@ -323,6 +323,8 @@ jobs:
         run: sudo nft --check -f hosts/host-agent/internal/netguard/testdata/guard.nft
       - name: check the agent-generated cross-tenant isolation ruleset
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/l2iso.nft
+      - name: check the agent-generated guest-to-host input ruleset
+        run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/guestinput.nft
       - name: check the /etc/nftables.conf template from 01-bootstrap.sh
         run: |
           awk "/^cat > \/etc\/nftables.conf << 'EOF'\$/{flag=1;next} /^EOF\$/{flag=0} flag" \

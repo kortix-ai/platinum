@@ -61,6 +61,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
 
@@ -107,6 +108,11 @@ const RegisterBody = z.object({
   // host-agents older than this column — those keep no-cross-host-
   // migration legacy behaviour.
   family: z.string().max(64).optional(),
+  // The guest kernel this host boots VMs with (its staged _kernel/vmlinux), e.g.
+  // "6.8.0-100-generic". Placement only puts a template on a host with the guest
+  // kernel it was built with (guestKernel.ts). A malformed value is dropped, not
+  // a rejected register: it can only make this host "unknown", never block it.
+  guestKernel: z.string().max(256).optional().catch(undefined),
   // Org-secret DELIVERY wire version this agent implements and has running.
   // Absent = an agent that predates the datapath ⇒ 0 ⇒ no credential-carrying
   // sandbox is ever placed here. A register always writes it (0 included), so a
@@ -484,6 +490,9 @@ const HeartbeatBody = z.object({
   // only writes when the column is currently empty so an operator
   // override (manual UPDATE for testing) isn't clobbered.
   family: z.string().max(64).optional(),
+  // See RegisterBody.guestKernel. On every beat, so a host that re-stages its
+  // guest kernel stops being offered templates built for the old one within a beat.
+  guestKernel: z.string().max(256).optional().catch(undefined),
   // Raw CPU model string ("…E5-2620 v3 @ 2.40GHz"). Stamped into
   // hosts.metadata.cpuModel and used by the migration gate as the
   // compatibility key — it pins vendor + microarch + TSC clock, all of which
@@ -520,7 +529,8 @@ const HeartbeatBody = z.object({
   volV: z.number().int().min(0).max(1_000_000).optional(),
   // Lenient on purpose: a malformed value must never fail the whole beat (a
   // host that cannot beat is declared lost). It is only ever compared for equality.
-  volConfigFingerprint: z.string().max(128).optional(),
+  // host-agent sends null when volume S3 is unset (vol_daemon.go), so null must parse.
+  volConfigFingerprint: z.string().max(128).nullish(),
   volL1Bytes: z.number().min(0).optional(),
   // The L1 cache's limit and the bytes in read/write overlays; placement
   // counts both as committed disk (scheduler.ts diskOverProvisionGate).
@@ -543,6 +553,22 @@ const HeartbeatBody = z.object({
     uplink: z.string().max(32).optional(),
     reason: z.string().max(200).optional(),
   }).optional(),
+  // The guest-to-host INPUT chain (host-agent guestinput.go, inet
+  // platinum_filter pt_guest_in): enforce or audit, the generation tag, the
+  // operator's extra host ports, settings it skipped, and why it failed if it
+  // did. Observability only (the gate lives on the host). Tolerant on purpose:
+  // .passthrough() keeps fields a newer agent adds, every field is optional and
+  // null is accepted, and a block that still does not parse is dropped
+  // (.catch) rather than failing the beat: a host that cannot beat is declared
+  // lost, and this is not worth losing a host over.
+  guestInput: z.object({
+    mode: z.string().max(32).nullish(),
+    tag: z.string().max(64).nullish(),
+    extraTcp: z.array(z.string().max(16)).max(256).nullish(),
+    skipped: z.array(z.string().max(256)).max(64).nullish(),
+    error: z.string().max(512).nullish(),
+    counters: z.record(z.number()).nullish(),
+  }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
   // Omission from an older agent preserves the last known version; unlike a
@@ -1220,6 +1246,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: denied.error }, denied.status);
       }
     }
+    // The host pool this enrollment joins (src/hostPools.ts) — read from the
+    // ADMIN-MINTED bootstrap token, never from the request body: which pool a
+    // host serves is a placement policy, and a host must not be able to enrol
+    // itself into a reserved pool. Applied on first insert only; a re-register
+    // never touches hosts.pool (PATCH /v1/admin/hosts/:id/pool owns it after).
+    const enrollPool = bs
+      ? ((await db.execute(sql`SELECT pool FROM host_bootstrap_tokens WHERE id = ${bs}`)) as any[])[0]?.pool ?? null
+      : null;
 
     // ── Early-install ping ──────────────────────────────────────────────
     // install.sh fires phase='installing' BEFORE doing the heavy bootstrap
@@ -1244,6 +1278,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         id,
         region: body.region, zone: body.zone,
         publicIp: body.publicIp, internalIp: body.internalIp,
+        ...(enrollPool ? { pool: enrollPool } : {}),
         state: 'installing',
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
@@ -1288,6 +1323,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id,
       region: body.region, zone: body.zone,
       publicIp: body.publicIp, internalIp: body.internalIp,
+      ...(enrollPool ? { pool: enrollPool } : {}),
       state: initialState,
       cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
       gpuTotal: body.gpuTotal,
@@ -1302,6 +1338,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providerRegion:     body.providerRegion     ?? '',
       providerId:         body.providerId         ?? null,
       family:             body.family             ?? '',
+      guestKernel:        normalizeGuestKernel(body.guestKernel),
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
@@ -1350,6 +1387,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // agent that can no longer rebuild from refs must stop the tarball
         // reaper within one beat, because what it deletes is unrecoverable.
         unarchiveRefsV: body.unarchiveRefsV ?? 0,
+        // REPLACED, written even when absent (⇒ NULL = unknown = compatible): a
+        // re-staged guest kernel must stop matching the old one at once, and an
+        // agent that cannot read its vmlinux must not keep a stale claim.
+        guestKernel: normalizeGuestKernel(body.guestKernel),
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1431,6 +1472,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // but we do NOT mint a second key. The winner's response carried it.
         return c.json({ id });
       }
+      // The winning claim is the enrollment: make sure the row is in the
+      // token's pool even when it was first inserted by a path that did not
+      // carry it (an installing-phase ping minted before the column existed).
+      if (enrollPool) await db.update(hosts).set({ pool: enrollPool }).where(eq(hosts.id, id));
       // Mint a pt_live_… key scoped to this host. Same token shape the rest
       // of the CP issues, so authenticate() recognises it without any new
       // code path. Returned exactly once in the response — host-agent must
@@ -1681,6 +1726,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // beat, so a rollback stops the reaper rather than stranding it.
     upd.unarchiveRefsV = body.unarchiveRefsV ?? 0;
 
+    // ── Guest kernel ─────────────────────────────────────────────────────────
+    // hosts.guest_kernel, from the beat itself, on EVERY beat, absent ⇒ NULL.
+    // Placement matches it against templates.guest_kernel (guestKernel.ts), so it
+    // has to follow a host that re-stages its kernel, in either direction.
+    upd.guestKernel = normalizeGuestKernel(body.guestKernel);
+
     // ── Volumes v1 capability ────────────────────────────────────────────────
     // Same discipline: columns, every beat, absent ⇒ 0 / null, so a rollback
     // stops mounts and gateway work landing here within one beat.
@@ -1705,7 +1756,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1723,6 +1774,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
+      // Absent (an older agent) leaves the last value alone; null clears it.
+      if (body.guestInput !== undefined) {
+        if (body.guestInput === null) { delete md.guestInput; delete md.guestInputAt; }
+        else {
+          md.guestInput = body.guestInput;
+          md.guestInputAt = new Date().toISOString();
+        }
+      }
       if (body.volUnflushed !== undefined) {
         const { volUnflushedList } = await import('../vol/hostApi');
         md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);
@@ -3987,6 +4046,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           updateSet.buildLogs = `${updateSet.buildLogs ?? ''}\n[ratify] the rootfs never reached object storage, and this region cannot pin a template to host ${hostId} in the global catalogue — check PT_S3_* on the host, then rebuild`;
         }
       }
+      // The guest kernel this rootfs was built for: template-from-docker.sh
+      // embeds the modules of the builder's staged vmlinux and nothing else, so
+      // the template only boots on hosts with that guest kernel (guestKernel.ts).
+      // A fresh build only — a patch inherits its source's kernel (set when its
+      // row was admitted), and chunkify/boot_test re-ratify an existing build.
+      // NULL when the builder's agent does not report one: no constraint.
+      if (isDone && isBuildOp(origCmd?.op)) {
+        const [builder] = await db.select({ guestKernel: hosts.guestKernel })
+          .from(hosts).where(eq(hosts.id, hostId)).limit(1);
+        updateSet.guestKernel = builder?.guestKernel ?? null;
+      }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the
       // in-use check passes); an unconditional write here then RESURRECTED it:
@@ -4493,7 +4563,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Source host family — peers in the same family are the ones
         // whose CPUID can satisfy CH /restore on this snap. Anything
         // else is wasted bytes.
-        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region })
+        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region, pool: hostsTable.pool })
           .from(hostsTable).where(eq(hostsTable.id, hostId)).limit(1);
         if (!src || !src.family) return;
         const fanout = Math.max(0, Math.floor(cfgNumber(K.PEER_REPLICA_FANOUT)));
@@ -4504,19 +4574,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           );
           return;
         }
-        const peers = await db.select({
+        // And only peers that boot the template's guest kernel: a replica on any
+        // other host can never be resumed there (guestKernel.ts).
+        const { templates } = await import('../db/schema');
+        const [tk] = await db.select({ guestKernel: templates.guestKernel })
+          .from(sandboxes).innerJoin(templates, eq(templates.id, sandboxes.templateId))
+          .where(eq(sandboxes.id, sbxId)).limit(1);
+        const peers = (await db.select({
           id: hostsTable.id,
           region: hostsTable.region,
           lastHeartbeat: hostsTable.lastHeartbeat,
           metadata: hostsTable.metadata,
+          guestKernel: hostsTable.guestKernel,
         })
           .from(hostsTable)
           .where(and(
             eq(hostsTable.family, src.family),
             eq(hostsTable.region, src.region),
+            // Same host pool as the source (src/hostPools.ts): a replica is a
+            // future resume target, and a general box must never be warmed
+            // onto — and so resumed onto — a dedicated host.
+            eq(hostsTable.pool, src.pool),
             ne(hostsTable.id, hostId),
             eq(hostsTable.state, 'ready'),
-          ));
+          ))).filter((p) => guestKernelCompatible(tk?.guestKernel, p.guestKernel));
         if (peers.length === 0) return; // single-host family; nothing to warm
         let expectedReplicaBytes = 0;
         for (const raw of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {

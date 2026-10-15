@@ -69,3 +69,53 @@ dbTest('a sandbox that ran is never cold-booted from its template after a failed
   // left pointing back at the host that failed it.
   if (by.get(fresh).state === 'provisioning') expect(by.get(fresh).host_id).not.toBe(hostA);
 });
+
+// The retry is a cold boot from the template, so it is held to the template's
+// guest kernel like a create (guestKernel.ts). It called schedule() without
+// one and re-placed a 6.8.0-100 template onto a 6.8.0-88 host, whose guest
+// never reaches vsock-ready.
+dbTest('a cold-boot retry is placed only on a host with the template guest kernel', async () => {
+  const { reconcileFailedColdBoots } = await import('./reconciler');
+  const err = 'ch api.sock never reached pingable state (cloud-hypervisor exited after 21ms)';
+  const kernelTpl = await makeTemplate(pg, {});
+  const hostC = await makeHost(pg, { state: 'ready' });
+  const fit = (h: string) => pg`UPDATE hosts SET cpu_total = 32, ram_total_mb = 65536, disk_total_gb = 1000, proxy_reachable = true,
+             metadata = '{"cpu_used_pct": 5}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
+  const prevMax = process.env.PT_BOOT_MAX_ATTEMPTS;
+  try {
+    await pg`UPDATE templates SET guest_kernel = '6.8.0-100-generic' WHERE id = ${kernelTpl}`;
+    await pg`UPDATE hosts SET guest_kernel = '6.8.0-88-generic' WHERE id = ${hostB}`;
+    // hostC exists but cannot take work yet; the only free host is hostB.
+    await pg`UPDATE hosts SET guest_kernel = '6.8.0-100-generic' WHERE id = ${hostC}`;
+
+    const id = await makeSandbox(pg, { orgId, templateId: kernelTpl, hostId: hostA }, { state: 'failed-start' });
+    made.push(id);
+    // Every other host in a shared database already "failed" this boot, so the
+    // retry can only choose between hostB and hostC.
+    const others = (await pg`SELECT id FROM hosts WHERE id NOT IN (${hostB}, ${hostC})`).map((r: any) => r.id);
+    process.env.PT_BOOT_MAX_ATTEMPTS = String(others.length + 10);
+    await pg`UPDATE sandboxes SET started_at = NULL, stopped_at = now(), error_message = ${err},
+               metadata = ${pg.json({ bootFailedHosts: others })} WHERE id = ${id}`;
+    await makeHostCommand(pg, { hostId: hostA, sandboxId: id }, { op: 'sandbox.create', status: 'failed', errorMessage: err });
+
+    await reconcileFailedColdBoots();
+    const [held] = await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}`;
+    expect(held.state).toBe('failed-start');
+    expect(held.host_id).toBe(hostA);
+    const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.create' AND status = 'pending'`;
+    expect(n).toBe(0);
+
+    // A host with the template's guest kernel frees up: the next cycle uses it.
+    await fit(hostC);
+    await reconcileFailedColdBoots();
+    const [moved] = await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}`;
+    expect(moved.state).toBe('provisioning');
+    expect(moved.host_id).toBe(hostC);
+  } finally {
+    if (prevMax === undefined) delete process.env.PT_BOOT_MAX_ATTEMPTS; else process.env.PT_BOOT_MAX_ATTEMPTS = prevMax;
+    for (const s of made) await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE template_id = ${kernelTpl}`;
+    await pg`DELETE FROM templates WHERE id = ${kernelTpl}`;
+    await pg`DELETE FROM hosts WHERE id = ${hostC}`;
+  }
+});

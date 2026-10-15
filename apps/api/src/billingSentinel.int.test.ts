@@ -36,6 +36,7 @@
 // that fails for reasons having nothing to do with the code under test.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import postgres from 'postgres';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { reconcileSegments } from './billingReconcile';
 import { db } from './db/client';
@@ -378,4 +379,37 @@ dbTest('rows-vs-segments drift raises a segment_drift blocker and stops performC
   const mineCleared = await reconcileSegments(db as any, { orgId: ORG, sincePeriods: 2 });
   expect(mineCleared.findings, 'the drift this fixture created must clear with its cause')
     .toEqual([]);
+});
+
+// A summary that fails must wait out its cadence like one that succeeds. It
+// used to be retried on every tick, so once the reconcile summary started
+// timing out in prod (2026-10-13) the sentinel's slowest query ran every minute
+// instead of every half hour, on the database that was too busy to answer it.
+dbTest('a failed reconcile summary is not retried on every tick', async () => {
+  await setBoundary(new Date(Date.now() - 3_600_000));
+  const dialect = new PgDialect();
+  let summaryAttempts = 0;
+  let ticks = 0;
+  const ex = {
+    execute: async (q: any) => {
+      const text = dialect.sqlToQuery(q).sql;
+      if (text.includes('settle_count > 1')) ticks++; // verifyCutover: once per tick
+      // reconcileWallets is the summary's first query, and only the summary reads credit_accounts.
+      if (text.includes('credit_accounts')) {
+        summaryAttempts++;
+        throw new Error('canceling statement due to statement timeout');
+      }
+      return db.execute(q);
+    },
+  };
+  resetSentinelForTests();
+  const stop = startBoundarySentinel(() => true, { tickMs: 50, summaryEveryMs: 60_000, ex });
+  try {
+    await sleep(2_000);
+  } finally {
+    stop();
+    await clearBoundary();
+  }
+  expect(ticks, 'the loop must have ticked several times').toBeGreaterThan(3);
+  expect(summaryAttempts, 'one attempt per summary cadence, failed or not').toBe(1);
 });
