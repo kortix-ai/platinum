@@ -33,6 +33,13 @@
 // the request's tiers there: the pinned host must be in one of them, else the
 // create is the same no-capacity 503 that names the fence.
 //
+// BACKGROUND WORK. The producers that pick hosts on their own are fenced too:
+// a template build goes to the general fleet only (pickHealthyBuildHost); the
+// seed baker bakes a template's warm snapshot only in general plus the pools
+// its owner is granted (seedBaker.bakePoolsFor); the recurring prewarm warms a
+// dedicated host only with templates spawned in that pool, and the on-demand
+// materialize targets general (templatePrewarm.ts).
+//
 // The pool the sandbox ACTUALLY landed in is sandboxes.placed_pool, stamped by
 // a trigger whenever host_id changes (migration 0135).
 

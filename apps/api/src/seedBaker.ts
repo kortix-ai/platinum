@@ -15,7 +15,8 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
-import { cfgNumber, K } from "./config";
+import { cfgNumber, K, orgGrantedPools } from "./config";
+import { GENERAL_POOL } from "./hostPools";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -24,6 +25,35 @@ import { wakeHost } from "./commandWake";
 import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
+
+// The host pools a template's warm snapshot may be baked in (hostPools.ts): the
+// general fleet, plus any dedicated pool the template's OWNER is granted. A bake
+// exists so that the owner's spawns restore warm; a pool its sandboxes can never
+// land in gains nothing from the snapshot and pays a builder VM for it.
+//
+// PROD 2026-10-15: the baker selected every ready host, so the moment a 'fast'
+// host (granted to one org) joined, it booted Kortix's two stateful seeds there
+// every ~6 minutes. All 15 failed ("in-VM agent didn't respond across 4 boot
+// attempts" — the seeds carry 6.8.0-88 modules, the host boots 6.8.0-100) in
+// under an hour, and they slow_boot-cordoned a host no customer had used yet.
+export function bakePoolsFor(orgId: string | null | undefined): string[] {
+  return [GENERAL_POOL, ...orgGrantedPools(orgId).filter((p) => p !== GENERAL_POOL)];
+}
+
+/** The hosts (of `candidates`) the bake loop may build `templateName`'s snapshot
+ *  on: those in bakePoolsFor(its owner). Resolves the template by name exactly
+ *  as buildSnapshotTemplate does. */
+export async function bakeHostIdsFor(
+  templateName: string,
+  candidates: Array<{ id: string; pool: string | null }>,
+): Promise<string[]> {
+  const [owner] = await db.select({ orgId: templates.orgId }).from(templates)
+    .where(and(eq(templates.name, templateName), eq(templates.state, "ready")))
+    .orderBy(sql`created_at DESC`)
+    .limit(1);
+  const pools = bakePoolsFor(owner?.orgId);
+  return candidates.filter((h) => pools.includes(h.pool ?? GENERAL_POOL)).map((h) => h.id);
+}
 
 type SnapshotConfig = {
   template: string;     // template name (kernel + rootfs)
@@ -481,7 +511,12 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // host on another kernel refuses here instead of relaunching a VM that never
   // reaches vsock-ready.
   const placement = targetHostId
-    ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel })
+    ? await scheduleOnHost(targetHostId, {
+        cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
+        // A named host is still fenced by pool: maintainOnce already skips the
+        // rest, and an admin capture naming a dedicated host is refused here.
+        pools: bakePoolsFor(tpl.orgId),
+      })
     : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
@@ -764,7 +799,7 @@ async function maintainOnce(): Promise<void> {
   // host nothing else would touch. The cordon has to mean the same thing to
   // every producer of work, not just to customer placement.
   const readyHosts = await db.execute(sql`
-    SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps
+    SELECT id, pool, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps
       FROM ${hosts}
      WHERE state = 'ready'
        AND COALESCE(metadata->>'cordoned', '') <> 'true'
@@ -774,6 +809,7 @@ async function maintainOnce(): Promise<void> {
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);
   if (!hostIds.length) return;
   const hostSnaps = new Map<string, Set<string>>();
+  const poolOfHost = (readyHosts as any[]).map((r) => ({ id: r.id as string, pool: (r.pool ?? null) as string | null }));
   for (const r of readyHosts as any[]) {
     const arr = typeof r.snaps === 'string' ? JSON.parse(r.snaps) : (r.snaps ?? []);
     hostSnaps.set(r.id, new Set((arr as any[]).map((s) => s?.name).filter(Boolean)));
@@ -792,6 +828,8 @@ async function maintainOnce(): Promise<void> {
 
   const maintainCfg = async (cfg: SnapshotConfig): Promise<void> => {
     try {
+      // Only the hosts in a pool this template's owner can be placed in.
+      const cfgHostIds = await bakeHostIdsFor(cfg.template, poolOfHost);
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
       // the snapshot, and provisionPoolVM scheduling onto a different host
@@ -803,7 +841,7 @@ async function maintainOnce(): Promise<void> {
       // global builderSlots semaphore bounds total concurrent builders so a
       // multi-template burst can't saturate the git proxy again (the 6-
       // concurrent-clones crawl of 2026-06-11).
-      await Promise.all(hostIds.map(async (hostId) => {
+      await Promise.all(cfgHostIds.map(async (hostId) => {
         const k = `${hostId}|${cfg.snapshotName}`;
         // Trust the host's reported inventory: if it already carries this
         // snapshot (heartbeat scan or event-driven completion update), don't
@@ -830,7 +868,7 @@ async function maintainOnce(): Promise<void> {
       // doomed restore_clone commands that sit in_progress for the reconciler's
       // 5-min visibility_timeout (verified on May 21: 25 zombie pool VMs from
       // exactly this race after draining + rebuilding warm-base-256).
-      if (!hostIds.every(h => snapshotsBuiltPerHost.get(`${h}|${cfg.snapshotName}`))) return;
+      if (!cfgHostIds.every(h => snapshotsBuiltPerHost.get(`${h}|${cfg.snapshotName}`))) return;
       // NO POOLS: snapshots are FILES on disk; nothing idles. Spawns CoW-fork
       // them on demand via restore_clone (sandboxes.ts). The pool-VM refill/
       // claim machinery that used to live here was deleted 2026-06-11 —
