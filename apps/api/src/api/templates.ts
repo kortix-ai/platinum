@@ -59,6 +59,16 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 // image tag (whichever follows the last `:`) against this set.
 const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 
+// A template delete asks every ready host for a cas.gc so the dead template's
+// chunks leave the disk promptly. A host that already had one enqueued this
+// recently is skipped: a sweep run again minutes later finds almost nothing new,
+// because a chunk younger than the host's 2 h safety window is never swept and
+// the host's own 6 h periodic sweep collects the rest. Not skipping was a herd:
+// one org deleting a template every minute or two (prod 2026-10-14) put the
+// whole fleet's live-set request on the database at once, every time, until
+// those requests hit the statement timeout together.
+export const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
+
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
 // or `python` fails the pull silently → the build dies with a confusing error
@@ -1675,9 +1685,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return;
       }
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`) as any[];
+      const recentlySwept = new Set((await db.execute(sqlExpr`
+        SELECT DISTINCT host_id FROM host_commands
+         WHERE op = 'cas.gc'
+           AND created_at > now() - make_interval(mins => ${TEMPLATE_DELETE_GC_COOLDOWN_MIN})`) as any[])
+        .map((r) => r.host_id));
       for (const h of ready) {
         await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });
-        await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+        if (!recentlySwept.has(h.id)) {
+          await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+        }
       }
     };
     await evictRootfs();

@@ -1,5 +1,5 @@
 {
-  "id": "55f56702-09dd-4a28-8036-29f1a504c789",
+  "id": "1cc6f445-b933-430e-9c3c-1230f6463742",
   "prevId": "258b6017-78e5-4f5f-8046-ea7b8d5d08a3",
   "version": "7",
   "dialect": "postgresql",
@@ -4556,6 +4556,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "pool": {
+          "name": "pool",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -5655,11 +5661,12 @@
           "notNull": true,
           "default": "''"
         },
-        "guest_kernel": {
-          "name": "guest_kernel",
+        "pool": {
+          "name": "pool",
           "type": "text",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "'general'"
         },
         "proxy_reachable": {
           "name": "proxy_reachable",
@@ -12586,6 +12593,24 @@
           "notNull": true,
           "default": "'microvm'"
         },
+        "pool": {
+          "name": "pool",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pool_fallback": {
+          "name": "pool_fallback",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "placed_pool": {
+          "name": "placed_pool",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "worker": {
           "name": "worker",
           "type": "text",
@@ -15248,12 +15273,6 @@
         "guest_caps_at": {
           "name": "guest_caps_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "guest_kernel": {
-          "name": "guest_kernel",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

@@ -512,7 +512,10 @@ export async function performCutover(actor: string, opts: { force?: boolean } = 
  * Zero is the only acceptable answer, and it is cheap enough to run on a
  * schedule rather than once.
  */
-export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = db): Promise<{ boundary: string | null; straddling: number }> {
+export async function verifyCutover(
+  ex: { execute: (q: any) => Promise<any> } = db,
+  opts: { recentHours?: number } = {},
+): Promise<{ boundary: string | null; straddling: number }> {
   const c = cfgString(K.COMPACT_READ_FROM);
   if (!c) return { boundary: null, straddling: 0 };
   // A segment that COUNTS (settled_through >= C) but STARTED below the boundary
@@ -531,11 +534,17 @@ export async function verifyCutover(ex: { execute: (q: any) => Promise<any> } = 
   // immediately so it can never absorb anything else. Its raw row sits above the
   // boundary and is excluded, so it is counted once. A span that crosses the
   // boundary AND absorbed more than one settlement is the real defect.
+  // recentHours: only segments that can still change (open, or closed within
+  // the window), for the same reason as segmentInvariants' window. A closed
+  // segment is never updated again, so a NEW straddler is always one of those.
+  const recent = opts.recentHours === undefined
+    ? sql``
+    : sql` AND (ended_at IS NULL OR ended_at >= now() - make_interval(hours => ${opts.recentHours}))`;
   const [r] = await ex.execute(sql`
     SELECT count(*)::int AS n FROM billing_usage_segments
      WHERE settled_through >= ${c}::timestamptz
        AND started_at < ${c}::timestamptz
-       AND settle_count > 1`) as any[];
+       AND settle_count > 1${recent}`) as any[];
   return { boundary: String(c), straddling: Number(r?.n ?? 0) };
 }
 
@@ -570,11 +579,12 @@ export const cutoverActor = (who: string): string => `${CUTOVER_ACTOR_PREFIX}${w
 //   • uncovered rows — `billing_events` over the LAST 30 MINUTES and above C.
 //     Index Scan on billing_ts_idx, 21,000 rows examined, 575 buffers, 10.6 ms.
 //     The row count is a function of the WINDOW, not of the table;
-//   • straddling segments — `billing_usage_segments` above C. Seq Scan, 94
-//     buffers, 0.8 ms; that table is bounded by design at one row per (sandbox,
-//     resource, period), which is the entire point of the representation;
-//   • the segment invariants — the same table, no join to billing_events.
-//     300 buffers, 3.4 ms.
+//   • straddling segments and the segment invariants — `billing_usage_segments`.
+//     0.8 ms and 3.4 ms at 1,400 segments, on the belief that the table stays
+//     that small. It does not: closed segments accumulate (prod 2026-10-14: 642k
+//     rows, 637 MB), and five full scans of it a minute became the largest read
+//     on the database. The 60s tick now reads only the segments that can still
+//     change; the whole table is read on the summary cadence.
 // The reconcile SUMMARY is the one expensive part (it aggregates credit_ledger
 // and, through reconcileSegments, billing_events), so it runs on its own slower
 // sub-cadence rather than every tick. See SENTINEL_SUMMARY_EVERY_MS.
@@ -681,8 +691,11 @@ export async function boundarySentinelScan(
 
   const [uncovered, straddle, inv, fence, armed] = await Promise.all([
     uncoveredMeteredRows(ex, { notBefore }),
-    verifyCutover(ex),
-    segmentInvariants(ex),
+    opts.summary ? verifyCutover(ex) : verifyCutover(ex, { recentHours: SENTINEL_INVARIANT_RECENT_HOURS }),
+    // Recent segments only on the 60 s tick; every segment on the summary
+    // cadence. The narrow form finds every NEW breach (see segmentInvariants),
+    // the full one keeps the guarantee that one anywhere is found.
+    opts.summary ? segmentInvariants(ex) : segmentInvariants(ex, undefined, { recentHours: SENTINEL_INVARIANT_RECENT_HOURS }),
     // Bounded by the same 30-minute window and driven by an index on refused_at,
     // over a table that is EMPTY on a healthy fleet. It is the cheapest of the
     // four by a wide margin and the only one that can see an 'accumulators'-mode
@@ -780,6 +793,14 @@ export const SENTINEL_TICK_MS = 60_000;
  */
 export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
 
+/**
+ * How far back the 60 s tick looks for closed segments. Only a segment closed
+ * since the last full pass can carry a breach that pass has not seen, and full
+ * passes run every SENTINEL_SUMMARY_EVERY_MS, so this needs to cover that and
+ * a settlement's lag with room to spare.
+ */
+export const SENTINEL_INVARIANT_RECENT_HOURS = 2;
+
 let running = false;
 
 /**
@@ -815,8 +836,13 @@ export function startBoundarySentinel(
       if (isLeader()) {
         try {
           const wantSummary = Date.now() - lastSummary >= summaryEveryMs;
+          // Counted from the ATTEMPT, not from a success. Advancing only on
+          // success turned a summary that timed out into one retried on every
+          // tick: the slowest query in the sentinel, run every minute instead
+          // of every half hour, on exactly the database that was too busy to
+          // answer it (prod 2026-10-13 onward).
+          if (wantSummary) lastSummary = Date.now();
           const r = await boundarySentinelScan(ex, { summary: wantSummary });
-          if (wantSummary && r.summaryAt === r.at) lastSummary = r.at;
           // Logged only when there is something to say. A silent watcher that
           // prints a clean line every minute buries the one line that matters.
           if (r.findings.length > 0) {
