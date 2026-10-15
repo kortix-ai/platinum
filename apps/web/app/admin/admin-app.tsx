@@ -1577,10 +1577,13 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
 // runs on a fresh Ubuntu bare-metal box. The box self-registers via the
 // token and shows up in the hosts grid within ~5 s. Mirrors the dashboard's
 // AddHostModal — same backend.
+// The pools a new host can join from here. 'general' is the default and is
+// what the API assumes when no pool is sent.
+const HOST_POOLS = ['general', 'fast'];
 const NewHostModal = ({ token, onClose, onMinted }) => {
   const [label, setLabel] = useState('');
   const [region, setRegion] = useState('');
-  const [pool, setPool] = useState('');
+  const [pool, setPool] = useState('general');
   const [ttl, setTtl] = useState(3600);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -1590,7 +1593,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
     const body = { ttl_seconds: +ttl };
     if (label.trim())  body.label  = label.trim();
     if (region.trim()) body.region = region.trim();
-    if (pool.trim()) body.pool = pool.trim().toLowerCase();
+    if (pool !== 'general') body.pool = pool;
     const r = await apiFetch('/v1/admin/hosts/bootstrap-tokens', token, { method: 'POST', body: JSON.stringify(body) });
     const j = await r.json(); setBusy(false);
     if (!r.ok) { setErr(j.error || `${r.status}`); return; }
@@ -1629,8 +1632,10 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
         <${Field} label="region hint (optional)" hint="just a label here; the new host registers with its own region from infra/01-bootstrap.sh">
           <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="eu-west" />
         <//>
-        <${Field} label="host pool (optional)" hint="blank = general fleet. any other name (e.g. fast) is a DEDICATED pool: only sandboxes created with that pool land on this host">
-          <${Input} value=${pool} onInput=${(e) => setPool(e.target.value)} placeholder="general" />
+        <${Field} label="host pool" hint="general = the shared fleet. fast is a DEDICATED pool: only sandboxes created with that pool land on this host">
+          <${Select} value=${pool} onChange=${(e) => setPool(e.target.value)}>
+            ${HOST_POOLS.map((p) => html`<option key=${p} value=${p}>${p}<//>`)}
+          <//>
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
           <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
