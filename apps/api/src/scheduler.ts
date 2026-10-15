@@ -1206,7 +1206,22 @@ export async function reserveCapacity(
        -- hostHealthGate's MEASURED RAM refuse is out for the same reason: a host
        -- at 91% memory must not turn /start of an already-stopped customer box
        -- into a 503 with no fallback. It bounds GROWTH, not restarts.
-       AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+       --
+       -- But the raw ceiling must never be STRICTER than what new placement is
+       -- offered. With ram_alloc_ratio above 1 (prod 2026-10-15: 1.3), creates
+       -- fill a host past its raw RAM and every /start of a box already living
+       -- there then fails this line: prod, 30 h, 12,109 /start 503s (28.6%), 19 of
+       -- 22 sampled live with the host's raw free RAM under the box (1.3-4.9 GB
+       -- free on .121/.124/.126 at ~45% MEASURED memory use), 4,156 retry storms
+       -- the client gave up on. So a resident start may also use the overcommit
+       -- headroom new placement gets, under the same measured guard that makes
+       -- that headroom safe for creates (host_ram_refuse_pct). Below the raw
+       -- line nothing changes; a missing mem_used_pct reads as full, so the
+       -- extension fails closed. New placement through here (clone/fork) keeps
+       -- the raw line.
+       AND ((ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+            OR ${req.newPlacement ? sql`FALSE` : sql`((ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+                AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()})`})
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}

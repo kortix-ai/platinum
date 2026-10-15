@@ -105,16 +105,28 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   // and it has to name the same thresholds to do that. Drift there mis-labels
   // an exclusion; it can never mis-place a sandbox, which is the thing this
   // test exists to prevent.
+  //
+  // A third, narrow use (2026-10-15): reserveCapacity lets a RESIDENT /start use
+  // the overcommit headroom new placement gets, and that headroom is only safe
+  // under the measured guard. It must stay an OR alternative AFTER the raw line,
+  // so below the raw line a resident start is never measured-refused.
   const uses = code.match(/\$\{hostRamRefusePct\(\)\}/g) ?? [];
-  expect(uses.length).toBe(2);
-  const report = code.slice(code.indexOf('export async function placementExclusions'), code.indexOf('// Can this host EXECUTE this runtime?'));
+  expect(uses.length).toBe(3);
+  // Bounded by the next export: the old end marker was a // comment, which the
+  // filter above strips, so the slice silently ran to the end of the file.
+  const repStart = code.indexOf('export async function placementExclusions');
+  const report = code.slice(repStart, code.indexOf('\nexport ', repStart + 1));
   expect((report.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
   const gate = code.slice(code.indexOf('export const hostHealthGate'), code.indexOf('const WORST_CASE_ROOTFS_BYTES'));
   expect(gate).toContain('hostRamRefusePct()');
-  // …and no hand-inlined copy on the pinned-host UPDATEs, the way cpu% has one.
-  const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export async function releaseCapacity'));
-  expect(onHost.includes('mem_used_pct')).toBe(false);           // scheduleOnHost + reserveCapacity
+  // …no hand-inlined copy on scheduleOnHost, the way cpu% has one…
+  const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export async function reserveCapacity'));
+  expect(onHost.includes('mem_used_pct')).toBe(false);
   expect(onHost.includes('hostCpuRefusePct()')).toBe(true);      // the cpu twin IS there — proves the slice is real
+  // …and on reserveCapacity only inside the overcommit extension, behind the raw line.
+  const reserve = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
+  expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \$\{req\.newPlacement \? sql`FALSE`/);
+  expect((reserve.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
 });
 
 // Same contract as the load1 test below, for the memory key. This is the bug
