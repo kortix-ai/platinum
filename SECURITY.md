@@ -89,8 +89,9 @@ regardless of how it was built):
   addresses is dropped unless it is on a fixed allowlist: established/related replies,
   ICMP echo (the post-restore RX keepalive), ICMPv6 echo and neighbour discovery, the
   egress proxy port only for REDIRECTed connections, the cell S3 gateway, and the public
-  edge (`:80`, `:443`, the direct TCP range) on the host's non-guest, non-tailnet
-  addresses. Nothing else on the host (node exporter, sshd, the agent's RPC, a database
+  edge (`:80`, `:443`, the direct TCP range) on the host's public addresses only (never
+  RFC 1918, CGNAT/tailnet, loopback, link-local, ULA). IPv6 router solicitation and MLD
+  listener reports are accepted too, so audit mode counts only real hits. Nothing else on the host (node exporter, sshd, the agent's RPC, a database
   bound to a private address) is reachable from a sandbox. It gates schedulability like
   the cross-tenant drops, and `netPolicyV >= 3` advertises it.
 
@@ -125,7 +126,8 @@ a rollback must also run `nft delete table bridge pt_l2_v1` and
 `nft delete chain inet platinum_filter pt_xtenant`. Verify a host with
 `infra/scripts/verify-l2-isolation.sh`.
 
-The guest input chain is configured from `/etc/platinum/host.env`:
+The guest input chain is configured from `/etc/platinum/host.env` (the agent's
+environment, so a change takes effect on the next agent restart):
 `PT_GUEST_HOST_TCP_PORTS=7470,5000` lets guests open deliberate host-local services (a
 colocated CI cache, a registry mirror; default empty), and `PT_GUEST_INPUT=audit` is the
 break-glass that downgrades the drop to the `c_guest_in` counter (there is no "off", and it

@@ -543,6 +543,22 @@ const HeartbeatBody = z.object({
     uplink: z.string().max(32).optional(),
     reason: z.string().max(200).optional(),
   }).optional(),
+  // The guest-to-host INPUT chain (host-agent guestinput.go, inet
+  // platinum_filter pt_guest_in): enforce or audit, the generation tag, the
+  // operator's extra host ports, settings it skipped, and why it failed if it
+  // did. Observability only (the gate lives on the host). Tolerant on purpose:
+  // .passthrough() keeps fields a newer agent adds, every field is optional and
+  // null is accepted, and a block that still does not parse is dropped
+  // (.catch) rather than failing the beat: a host that cannot beat is declared
+  // lost, and this is not worth losing a host over.
+  guestInput: z.object({
+    mode: z.string().max(32).nullish(),
+    tag: z.string().max(64).nullish(),
+    extraTcp: z.array(z.string().max(16)).max(256).nullish(),
+    skipped: z.array(z.string().max(256)).max(64).nullish(),
+    error: z.string().max(512).nullish(),
+    counters: z.record(z.number()).nullish(),
+  }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
   // Omission from an older agent preserves the last known version; unlike a
@@ -1705,7 +1721,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1723,6 +1739,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
+      // Absent (an older agent) leaves the last value alone; null clears it.
+      if (body.guestInput !== undefined) {
+        if (body.guestInput === null) { delete md.guestInput; delete md.guestInputAt; }
+        else {
+          md.guestInput = body.guestInput;
+          md.guestInputAt = new Date().toISOString();
+        }
+      }
       if (body.volUnflushed !== undefined) {
         const { volUnflushedList } = await import('../vol/hostApi');
         md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);

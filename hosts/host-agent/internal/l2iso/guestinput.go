@@ -66,6 +66,33 @@ const (
 	guestInputCommentPrefix = "pt-gin "
 )
 
+// NonPublicNets4 / NonPublicNets6 are the destinations the public-edge
+// exception (GuestInputRules rule 7) never covers: every address range that is
+// not reachable from the internet, so no host service bound to one is "public"
+// by construction. IPv4: RFC 1918 (10/8, which contains the guest segment
+// BridgeSubnet4; 172.16/12; 192.168/16), CGNAT 100.64/10 (the tailnet and other
+// overlays), loopback 127/8 and link-local 169.254/16 (cloud metadata lives
+// there). IPv6: unique-local fc00::/7 (the guest segment GatewayIP6 and the
+// tailnet), link-local fe80::/10 and loopback ::1.
+//
+// The edge is still reachable where it has to be. A guest reaches a preview URL
+// or a direct TCP exposure by its DNS name, which resolves to a host's public
+// address. When that host is its own, the packet is addressed to a public
+// address the host holds and takes this chain: allowed. When the host only sits
+// behind 1:1 NAT (a cloud VM whose interface carries a private address), the
+// public address is not local, so the packet is forwarded out the uplink and any
+// hairpinned return arrives on the uplink, not a pt-* interface: out of scope.
+// What this closes is a guest dialling a host listener on :80/:443/the direct
+// range that is bound to a PRIVATE address (a VPC interface, a LAN, loopback via
+// a martian route), which the internet cannot reach and so is not the edge.
+//
+// The elements must not overlap: an anonymous interval set rejects overlapping
+// ranges, which is why 10.42.0.0/16 is not listed next to 10.0.0.0/8.
+const (
+	NonPublicNets4 = "{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }"
+	NonPublicNets6 = "{ ::1, fc00::/7, fe80::/10 }"
+)
+
 // DefaultDirectTCPRange is the direct TCP exposure range the edge listens in
 // when PT_TCP_PORT_RANGE is unset (infra/scripts/ensure-direct-tcp-firewall.sh).
 const DefaultDirectTCPRange = "20000-29999"
@@ -89,7 +116,7 @@ type GuestInput struct {
 	// resolves a preview URL or a direct TCP exposure that is served by its own
 	// host (a hairpin). The internet reaches the same listeners, so allowing a
 	// guest to adds nothing a remote client lacks. Accepted only on the host's
-	// non-guest, non-tailnet addresses.
+	// public addresses (not NonPublicNets4/6).
 	EdgeTCP []string
 	// ExtraTCP is the operator escape hatch (PT_GUEST_HOST_TCP_PORTS): ports of
 	// deliberate host-local services offered to guests, e.g. a colocated CI
@@ -210,17 +237,21 @@ func parsePort(s string) (int, bool) {
 //     dropping them would bring back the post-restore RX stall.
 //  4. ICMPv6 neighbour solicitation / advertisement and echo request: a guest
 //     with IPv6 (pt_ip6/pt_gw6, l2iso.GatewayIP6) has to resolve its gateway.
-//     ND is not tracked by conntrack, so rule 2 does not cover it.
+//     ND is not tracked by conntrack, so rule 2 does not cover it. Also the
+//     link-local housekeeping every IPv6 stack sends on its own at boot and on
+//     every group join: router solicitation and MLD / MLDv2 listener reports.
+//     Nothing on the host answers them (it sends no RAs and is no multicast
+//     router), but counting them would bury real hits under audit-mode noise.
 //  5. The egress proxy port, only on the gateway and only for connections that
 //     were destination-NATed, i.e. a domain-policy sandbox's :80/:443 that
 //     table ip platinum_egress REDIRECTed there. Nothing dials it directly.
 //     (pt_meter's ptm_in counts this same flow, after this chain.)
 //  6. The cell S3 gateway port on the gateway, which a cell runner is given
 //     as CELLD_ENDPOINT / S3_ENDPOINT (cell_s3_forward.go cellS3GuestEnv).
-//  7. The public edge (EdgeTCP), on the host's own addresses OTHER than the
-//     guest segment and the tailnet, so a guest can reach a preview URL or
-//     direct TCP exposure served by its own host the way the internet does,
-//     and nothing more.
+//  7. The public edge (EdgeTCP), only on the host's PUBLIC addresses (never
+//     NonPublicNets4/6: the guest segment, the tailnet, private, loopback,
+//     link-local), so a guest can reach a preview URL or direct TCP exposure
+//     served by its own host the way the internet does, and nothing more.
 //  8. Operator-declared host-local services (ExtraTCP), on any host address.
 //  9. Everything else from a guest: counted, and dropped unless audit.
 //
@@ -234,7 +265,7 @@ func GuestInputRules(g GuestInput) []string {
 	add("iifname != %q accept", TapPrefix)
 	add("ct state established,related accept")
 	add("icmp type echo-request accept")
-	add("icmpv6 type { echo-request, nd-neighbor-solicit, nd-neighbor-advert } accept")
+	add("icmpv6 type { echo-request, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept")
 	if g.ProxyPort > 0 {
 		add("ip daddr %s tcp dport %d ct status dnat accept", GatewayIP4, g.ProxyPort)
 	}
@@ -243,10 +274,8 @@ func GuestInputRules(g GuestInput) []string {
 	}
 	if len(g.EdgeTCP) > 0 {
 		set := portSet(g.EdgeTCP)
-		// 100.64.0.0/10 and fc00::/7 are the tailnet (and other private overlay)
-		// addresses; the guest segment is inside 10.42.0.0/16 and fc00::/7.
-		add("ip daddr != { %s, 100.64.0.0/10 } tcp dport %s accept", BridgeSubnet4, set)
-		add("ip6 daddr != { fc00::/7, fe80::/10 } tcp dport %s accept", set)
+		add("ip daddr != %s tcp dport %s accept", NonPublicNets4, set)
+		add("ip6 daddr != %s tcp dport %s accept", NonPublicNets6, set)
 	}
 	if len(g.ExtraTCP) > 0 {
 		add("tcp dport %s accept", portSet(g.ExtraTCP))

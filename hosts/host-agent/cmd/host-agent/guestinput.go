@@ -12,7 +12,10 @@ package main
 // chain never depends on per-sandbox state, so it cannot take a guest off the
 // network, only stop a guest reaching host services it was never meant to.
 //
-// Configuration, all from /etc/platinum/host.env, read on every cycle:
+// Configuration, from the agent's process environment (systemd loads
+// /etc/platinum/host.env into it via EnvironmentFile=). The values are read on
+// every cycle, but from os.Getenv, so editing host.env changes nothing until the
+// agent restarts:
 //
 //	PT_GUEST_INPUT=enforce|audit   unset = enforce. audit only counts
 //	                               (c_guest_in) instead of dropping; there is

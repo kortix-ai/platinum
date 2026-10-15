@@ -1,6 +1,7 @@
 package l2iso
 
 import (
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,11 +46,11 @@ func TestGuestInputRulesAreExactlyTheAllowlist(t *testing.T) {
 		`iifname != "pt-*" accept`,
 		`ct state established,related accept`,
 		`icmp type echo-request accept`,
-		`icmpv6 type { echo-request, nd-neighbor-solicit, nd-neighbor-advert } accept`,
+		`icmpv6 type { echo-request, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept`,
 		`ip daddr 10.42.0.1 tcp dport 18050 ct status dnat accept`,
 		`ip daddr 10.42.0.1 tcp dport 18051 accept`,
-		`ip daddr != { 10.42.0.0/16, 100.64.0.0/10 } tcp dport { 80, 443, 20000-29999 } accept`,
-		`ip6 daddr != { fc00::/7, fe80::/10 } tcp dport { 80, 443, 20000-29999 } accept`,
+		`ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 80, 443, 20000-29999 } accept`,
+		`ip6 daddr != { ::1, fc00::/7, fe80::/10 } tcp dport { 80, 443, 20000-29999 } accept`,
 		`counter name c_guest_in drop`,
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -119,18 +120,101 @@ func TestGuestInputProxyOnlyWhenRedirected(t *testing.T) {
 	}
 }
 
-// The edge allowance must never cover the gateway or the tailnet: those are
-// exactly the addresses whose services are not public.
-func TestGuestInputEdgeExcludesGatewayAndTailnet(t *testing.T) {
+// The edge allowance must never cover an address the internet cannot reach:
+// the gateway, the tailnet, a private VPC/LAN address, loopback, link-local.
+// Those are exactly the addresses whose services are not public.
+func TestGuestInputEdgeExcludesEveryNonPublicRange(t *testing.T) {
+	var v4, v6 bool
 	for _, r := range GuestInputRules(prodGuestInput(ModeEnforce)) {
 		if !strings.Contains(r, "dport { 80, 443") {
 			continue
 		}
 		switch {
-		case strings.HasPrefix(r, "ip daddr != { 10.42.0.0/16, 100.64.0.0/10 }"):
-		case strings.HasPrefix(r, "ip6 daddr != { fc00::/7, fe80::/10 }"):
+		case strings.HasPrefix(r, "ip daddr != "+NonPublicNets4+" "):
+			v4 = true
+		case strings.HasPrefix(r, "ip6 daddr != "+NonPublicNets6+" "):
+			v6 = true
 		default:
-			t.Fatalf("edge rule without the address exclusion: %q", r)
+			t.Fatalf("edge rule without the non-public exclusion: %q", r)
+		}
+	}
+	if !v4 || !v6 {
+		t.Fatalf("edge rules missing (v4=%v v6=%v)", v4, v6)
+	}
+	for _, want := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"} {
+		if !strings.Contains(NonPublicNets4, want) {
+			t.Errorf("NonPublicNets4 lacks %s", want)
+		}
+	}
+	for _, want := range []string{"::1", "fc00::/7", "fe80::/10"} {
+		if !strings.Contains(NonPublicNets6, want) {
+			t.Errorf("NonPublicNets6 lacks %s", want)
+		}
+	}
+	// The guest segment and gateway sit inside the excluded 10/8.
+	if !strings.HasPrefix(BridgeSubnet4, "10.") || !strings.HasPrefix(GatewayIP4, "10.") {
+		t.Fatalf("guest segment %s / gateway %s moved out of 10.0.0.0/8: extend NonPublicNets4", BridgeSubnet4, GatewayIP4)
+	}
+}
+
+// Every element of the exclusion sets classifies as non-public by the standard
+// library, and representative public addresses fall outside them.
+func TestNonPublicNetsMatchNetipClassification(t *testing.T) {
+	inSet := func(set string, a netip.Addr) bool {
+		for _, e := range strings.Split(strings.Trim(set, "{} "), ",") {
+			e = strings.TrimSpace(e)
+			if !strings.Contains(e, "/") {
+				if a == netip.MustParseAddr(e) {
+					return true
+				}
+				continue
+			}
+			if netip.MustParsePrefix(e).Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range []string{"10.42.0.1", "10.0.0.5", "172.16.3.4", "172.31.255.1", "192.168.1.10", "100.100.1.1", "127.0.0.1", "169.254.169.254"} {
+		a := netip.MustParseAddr(s)
+		if !inSet(NonPublicNets4, a) {
+			t.Errorf("%s must be excluded from the edge rule", s)
+		}
+	}
+	for _, s := range []string{"::1", "fd11:17ec:184c::1", "fd7a:115c:a1e0::1", "fe80::1"} {
+		if !inSet(NonPublicNets6, netip.MustParseAddr(s)) {
+			t.Errorf("%s must be excluded from the edge rule", s)
+		}
+	}
+	for _, s := range []string{"203.0.113.88", "172.32.0.1", "192.169.0.1", "100.128.0.1", "8.8.8.8"} {
+		if inSet(NonPublicNets4, netip.MustParseAddr(s)) {
+			t.Errorf("public %s must stay reachable on the edge ports", s)
+		}
+	}
+	for _, s := range []string{"2001:db8::1", "2a01:4f8::1"} {
+		if inSet(NonPublicNets6, netip.MustParseAddr(s)) {
+			t.Errorf("public %s must stay reachable on the edge ports", s)
+		}
+	}
+}
+
+// IPv6 housekeeping a guest stack sends unprompted must not show up as audit
+// hits, and none of it is TCP or reaches a host service.
+func TestGuestInputAcceptsIPv6Housekeeping(t *testing.T) {
+	var r string
+	for _, x := range GuestInputRules(prodGuestInput(ModeAudit)) {
+		if strings.HasPrefix(x, "icmpv6 type ") {
+			r = x
+		}
+	}
+	for _, typ := range []string{"nd-router-solicit", "nd-neighbor-solicit", "nd-neighbor-advert", "mld-listener-report", "mld2-listener-report", "echo-request"} {
+		if !strings.Contains(r, typ) {
+			t.Errorf("icmpv6 allow %q lacks %s", r, typ)
+		}
+	}
+	for _, typ := range []string{"nd-router-advert", "nd-redirect", "mld-listener-query"} {
+		if strings.Contains(r, typ+",") || strings.Contains(r, typ+" ") {
+			t.Errorf("icmpv6 allow %q must not accept %s from a guest", r, typ)
 		}
 	}
 }
