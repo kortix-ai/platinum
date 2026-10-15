@@ -84,6 +84,16 @@ regardless of how it was built):
   a running guest.
 - Per-sandbox egress policy (nftables chain per TAP) plus an always-on metadata /
   link-local guard chain. Outbound NAT only via the host's `eth0`.
+- **Guest-to-host input** (`chain inet platinum_filter pt_guest_in`, input priority `-10`,
+  `internal/l2iso/guestinput.go`): anything a guest sends to one of the HOST's own
+  addresses is dropped unless it is on a fixed allowlist: established/related replies,
+  ICMP echo (the post-restore RX keepalive), ICMPv6 echo and neighbour discovery, the
+  egress proxy port only for REDIRECTed connections, the cell S3 gateway, and the public
+  edge (`:80`, `:443`, the direct TCP range) on the host's public addresses only (never
+  RFC 1918, CGNAT/tailnet, loopback, link-local, ULA). IPv6 router solicitation and MLD
+  listener reports are accepted too, so audit mode counts only real hits. Nothing else on the host (node exporter, sshd, the agent's RPC, a database
+  bound to a private address) is reachable from a sandbox. It gates schedulability like
+  the cross-tenant drops, and `netPolicyV >= 3` advertises it.
 
 **Gaps**:
 - **A guest can still reach a co-resident sandbox through the edge proxy.** The host's
@@ -91,8 +101,9 @@ regardless of how it was built):
   from Postgres, so a guest that presents another tenant's signed preview `Host` header
   reaches that sandbox's exposed port. The traffic is host-originated, so no bridge or
   forward hook sees it. Preview URLs are internet-public, so this grants no privilege a
-  remote attacker lacks — but "neighbours are unreachable" is not literally true, and
-  guest→host on `:22` and `:3000` from that same input chain deserves its own look.
+  remote attacker lacks — but "neighbours are unreachable" is not literally true. The
+  guest input chain keeps this path (via the host's public address) on purpose and closes
+  everything else on the host.
 - Anti-spoof is **IPv4 only**. Guest-to-guest IPv6 is covered (the bridge drop is
   ethertype-agnostic), but a guest can still forge an IPv6 link-local source toward the
   host.
@@ -114,6 +125,16 @@ nothing maintaining the sets, which would blackhole every sandbox spawned afterw
 a rollback must also run `nft delete table bridge pt_l2_v1` and
 `nft delete chain inet platinum_filter pt_xtenant`. Verify a host with
 `infra/scripts/verify-l2-isolation.sh`.
+
+The guest input chain is configured from `/etc/platinum/host.env` (the agent's
+environment, so a change takes effect on the next agent restart):
+`PT_GUEST_HOST_TCP_PORTS=7470,5000` lets guests open deliberate host-local services (a
+colocated CI cache, a registry mirror; default empty), and `PT_GUEST_INPUT=audit` is the
+break-glass that downgrades the drop to the `c_guest_in` counter (there is no "off", and it
+does not bypass the gate). A rollback to an agent that predates the chain leaves it
+installed and still enforcing, just no longer reconciled; remove it with
+`nft delete chain inet platinum_filter pt_guest_in` (then
+`nft delete counter inet platinum_filter c_guest_in`).
 
 ### 3. Public exposure leakage
 
