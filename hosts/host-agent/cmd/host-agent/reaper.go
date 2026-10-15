@@ -348,6 +348,7 @@ func sweepUnusedTemplateRootfs() {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s last-touched=%s (>%dh) → rootfs.ext4 removed (chunks kept for re-materialize)",
 			name, lastTouched.Format(time.RFC3339), evictAfterH)

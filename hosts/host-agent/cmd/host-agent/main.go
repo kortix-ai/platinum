@@ -5321,7 +5321,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// carries the fg/bg priority a spawn needs; reflinkGate bounds the one
 		// XFS every clone on this host mutates. See buildio.go for why width
 		// buys no throughput at all here.
-		out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", rootfsPath, overlayPath)
+		// A copy of this template already grown to this disk size, if the host
+		// has one (template_pregrow.go); the grow below then has nothing to do.
+		cloneSrc, releaseSrc := pregrownSource(rootfsPath, diskGb)
+		if cloneSrc != rootfsPath {
+			reflinkMode = "pregrown"
+		}
+		out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", cloneSrc, overlayPath)
+		releaseSrc()
 		msCpQueue, msCpWork = qMs, wMs
 		if errors.Is(err, errReflinkBusy) {
 			// FAIL FAST rather than degrade to the byte copy. The reflink was
@@ -5360,6 +5367,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// scheduler already reserves disk_gb in host accounting, so this makes that
 	// reservation real instead of a no-op. Skipped for diskGb==0 (warm/restore).
 	var msFsck, msResize int64
+	grewTemplateClone := false // template_pregrow.go: scheduled below, after the journal
 	if diskGb > 0 {
 		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {
 			target := fmt.Sprintf("%dG", diskGb)
@@ -5399,10 +5407,16 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 				msResize += time.Since(tR2).Milliseconds()
 			}
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
+			grewTemplateClone = rootfsPath != overlayPath
 		}
 	}
 	if ensureRootfsJournal(sandboxID, overlayPath) && rootfsPath != overlayPath { // rootfs_journal.go
 		scheduleTemplateJournal(rootfsPath) // template_journal.go: the next clone of it inherits the journal
+	}
+	if grewTemplateClone {
+		// After the journal, on purpose: the variant waits for that swap
+		// rather than being grown from the file it is about to replace.
+		schedulePregrow(rootfsPath, diskGb) // template_pregrow.go: the next create at this size skips the grow
 	}
 	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
 	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
