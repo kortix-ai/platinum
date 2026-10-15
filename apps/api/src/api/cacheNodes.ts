@@ -1468,6 +1468,13 @@ async function agentBinarySha256(binPath: string, mtimeMs: number): Promise<stri
 }
 
 const HeartbeatBody = z.object({
+  // Go runtime pressure (cache-agent runtimestats.go). gc_cpu_fraction is the
+  // share of the node's CPU spent in GC since its previous beat, absent when no
+  // GC cycle finished in between. A node pinned at its GOMEMLIMIT reports
+  // healthy on every other field while spending its cores in GC.
+  gc_cpu_fraction: z.number().min(0).max(1).optional(),
+  heap_live_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  go_memory_limit_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   used_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES),
   object_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   hit_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -1940,6 +1947,11 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       storage_guard_mount: body.storage_guard_mount ?? null,
       storage_guard_error: guardIssue,
       ...(body.capacity_bytes !== undefined ? { node_capacity_bytes: body.capacity_bytes } : {}),
+      // Cleared when absent: a beat with no finished GC cycle must not leave an
+      // old reading on the row for the GC watch to keep paging on.
+      gc_cpu_fraction: body.gc_cpu_fraction ?? null,
+      ...(body.heap_live_bytes !== undefined ? { heap_live_bytes: body.heap_live_bytes } : {}),
+      ...(body.go_memory_limit_bytes !== undefined ? { go_memory_limit_bytes: body.go_memory_limit_bytes } : {}),
     };
     const [row] = await db.update(cacheNodes).set({
       usedBytes: body.used_bytes,
