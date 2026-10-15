@@ -42,6 +42,7 @@ import {
 } from './scheduler';
 import { residencySql, onResidencyArrival } from './templateResidency';
 import { guestKernelMatchSql } from './guestKernel';
+import { GENERAL_POOL } from './hostPools';
 import { servedHere } from './crossRegionProxy';
 import { publicRegionForDatacenter, resolveRegionToDatacenters } from './regions';
 import { PT_REGION } from './cpRegion';
@@ -193,6 +194,11 @@ export async function requestTemplateMaterialization(
            AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
            AND ${hostHealthGate()}
            AND ${diskOverProvisionGate(incomingBytes)}
+           -- The general fleet only, like the create this prepares for: a create
+           -- that names no pool never lands on a dedicated host (hostPools.ts),
+           -- so a rootfs assembled there is disk and I/O spent on a host that
+           -- is not this caller's, and "ready" there would be a false answer.
+           AND ${hosts.pool} = ${GENERAL_POOL}
            AND ${regionScope(sql`${hosts.region}`)}
            AND ${datacenters
              ? sql`${hosts.region} = ANY(ARRAY[${sql.join(datacenters.map((dc) => sql`${dc}`), sql`, `)}]::text[])`
@@ -444,7 +450,7 @@ export async function prewarmTemplates(): Promise<void> {
   const residency = residencySql(sql`t`);
   const missing = (await db.execute(sql`
     WITH ready_hosts AS MATERIALIZED (
-      SELECT h.id, h.metadata, h.guest_kernel
+      SELECT h.id, h.metadata, h.guest_kernel, h.pool
         FROM ${hosts} h
        WHERE h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
@@ -517,6 +523,18 @@ export async function prewarmTemplates(): Promise<void> {
      WHERE hot.dir IS NOT NULL
        -- only onto a host that can boot it: same guest kernel (guestKernel.ts)
        AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`hot.guest_kernel`)}
+       -- A DEDICATED host (hostPools.ts) only warms what its own pool spawns.
+       -- "Hot" above is fleet-wide; a sandbox lands in a dedicated pool only
+       -- when its create named that pool, so a template spawned only in general
+       -- would never boot there. PROD 2026-10-15: in its first hour the new
+       -- fast-pool host (granted to one org) assembled more than a dozen other
+       -- tenants' rootfs images (kortix-default-*, pry-worker, foundry-vm, ...).
+       AND (rh.pool = ${GENERAL_POOL} OR EXISTS (
+         SELECT 1 FROM ${sandboxes} ps
+          WHERE ps.template_id = hot.id
+            AND ps.placed_pool = rh.pool
+            AND ps.created_at > NOW() - ${sql.raw(`INTERVAL '${HOT_WINDOW}'`)}
+       ))
        -- the host does not already have this rootfs assembled
        AND NOT EXISTS (
          SELECT 1 FROM presence p WHERE p.host_id = rh.id AND p.dir = hot.dir
