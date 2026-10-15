@@ -11,8 +11,7 @@ SCRIPT="$ROOT/infra/scripts/install-cache-node.sh"
 # cache to the unit and reclaims in the allocating task's context, so the cap
 # landed on the write path of a box whose entire job is caching file reads.
 #
-# The two quantities must stay decoupled: the Go limit follows the index, the
-# cgroup ceiling follows the machine.
+# Both now follow the machine; the Go limit stays below the cgroup soft limit.
 
 # shellcheck source=/dev/null
 source "$SCRIPT"
@@ -44,28 +43,19 @@ if [ "$PROCESS_MEMORY_HIGH_BYTES" -ge "$PROCESS_MEMORY_MAX_BYTES" ]; then
   exit 1
 fi
 
-# The Go limit is NOT the cgroup limit. The heap holds the index and
-# request-sized scratch; raising its limit to match the cgroup would only defer
-# GC on a heap that never approaches it.
+# The Go limit is NOT the cgroup limit: the page cache lives outside the heap.
 if [ "$GO_MEMORY_LIMIT_BYTES" -ge "$PROCESS_MEMORY_HIGH_BYTES" ]; then
-  echo "GOMEMLIMIT=$GO_MEMORY_LIMIT_BYTES was raised with the cgroup ceiling; it must follow the index estimate" >&2
-  exit 1
-fi
-if [ "$GO_MEMORY_LIMIT_BYTES" -le "$((INDEX_MEMORY_BYTES / 2))" ]; then
-  echo "GOMEMLIMIT=$GO_MEMORY_LIMIT_BYTES cannot hold the index it is sized for ($INDEX_MEMORY_BYTES)" >&2
+  echo "GOMEMLIMIT=$GO_MEMORY_LIMIT_BYTES reaches the cgroup soft limit $PROCESS_MEMORY_HIGH_BYTES" >&2
   exit 1
 fi
 
-# GOMEMLIMIT must come out BYTE-IDENTICAL to the old derivation: it has always
-# been (index estimate + overhead) * 17/20, and only the cgroup ceiling moves.
-# On the 128 GiB shape that is 7875880550, which is what prod runs today.
-if [ "$GO_MEMORY_LIMIT_BYTES" -ne $(( (INDEX_MEMORY_BYTES + GIB) * 17 / 20 )) ]; then
-  echo "GOMEMLIMIT=$GO_MEMORY_LIMIT_BYTES changed; it must stay tied to the index estimate" >&2
-  exit 1
-fi
-if [ "$GO_MEMORY_LIMIT_BYTES" -ne 7875880550 ]; then
-  echo "GOMEMLIMIT=$GO_MEMORY_LIMIT_BYTES, want 7875880550 — the value already deployed, so a" >&2
-  echo "node picking up this change restarts with the same Go heap limit it had" >&2
+# PROD 2026-10-15: GOMEMLIMIT followed the clamped index estimate, 7875880550 on
+# this shape. Both nodes sat at it with ~12M entries and a ~10 GB live heap,
+# spent 14 of 16 cores in GC mark, and ~55% of L2 reads fell to S3. They run at
+# 24 GiB now; the derivation must never land back under that.
+if [ "$GO_MEMORY_LIMIT_BYTES" -lt $((24 * GIB)) ]; then
+  echo "GOMEMLIMIT=$GO_MEMORY_LIMIT_BYTES on a 128 GiB node is back near the old clamp; the" >&2
+  echo "heap of a full node does not fit and the agent spends its CPU in GC" >&2
   exit 1
 fi
 

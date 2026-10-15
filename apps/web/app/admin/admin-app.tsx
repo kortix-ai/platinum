@@ -784,6 +784,41 @@ const HostL2Toggle = ({ host, token, onAction }) => {
     </button>`;
 };
 
+// Host pool (apps/api/src/hostPools.ts). PATCH /v1/admin/hosts/:id/pool.
+// 'general' is the shared fleet; any other name is a DEDICATED pool that only
+// creates naming it (e.g. Vulcan's `pool: 'fast'`) are placed into. Moving a
+// host never evicts the sandboxes already on it — it changes where NEW work goes.
+const HostPoolButton = ({ host, token, onAction }) => {
+  const [busy, setBusy] = useState(false);
+  const cur = host.pool || 'general';
+  const change = async () => {
+    const next = await uiPrompt({
+      title: 'Move host to another pool?',
+      subtitle: host.id,
+      body: "'general' = the shared fleet. Any other name is a DEDICATED pool: only sandboxes created with that pool land there, and ordinary sandboxes never do.\n\nSandboxes already on the host stay put; this changes where new work goes.",
+      label: 'pool',
+      defaultValue: cur,
+      placeholder: 'general',
+      confirmLabel: 'Set pool',
+    });
+    if (next == null) return;
+    const pool = String(next).trim().toLowerCase();
+    if (!pool || pool === cur) return;
+    setBusy(true);
+    try {
+      const r = await apiFetch(adminHostPath(host, '/pool'), token, { method: 'PATCH', body: JSON.stringify({ pool }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { await uiAlert({ title: 'pool change failed', subtitle: host.id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onAction?.(`${host.id.slice(0, 24)} → pool ${j.pool}${j.resident_sandboxes ? ` (${j.resident_sandboxes} resident sandboxes stay)` : ''}`);
+    } finally { setBusy(false); }
+  };
+  return html`
+    <button onClick=${change} disabled=${busy} title=${`host pool: ${cur} — click to change`}
+      class=${`icon-btn ${cur !== 'general' ? '!text-violet-400 hover:!text-violet-200' : ''}`}>
+      ${busy ? html`<${Spinner} />` : html`<span class="text-[9px] font-semibold tracking-wide">POOL</span>`}
+    </button>`;
+};
+
 const HostActions = ({ host, token, onAction }) => {
   const [busy, setBusy] = useState(null);
   const setState = async (state, opts = {}) => {
@@ -875,6 +910,7 @@ const HostActions = ({ host, token, onAction }) => {
         <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
       `}
       <${HostL2Toggle} host=${host} token=${token} onAction=${onAction} />
+      <${HostPoolButton} host=${host} token=${token} onAction=${onAction} />
       <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
     </div>`;
 };
@@ -1201,6 +1237,9 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
           <div class="text-[10px] text-zinc-500 mt-0.5">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</div>
+          ${h.pool && h.pool !== 'general'
+            ? html`<div class="text-[10px] text-violet-300 mt-0.5" title="dedicated host pool — only sandboxes created with this pool are placed here">pool ${h.pool}</div>`
+            : null}
           ${/* runner kinds the host advertised on heartbeat — what the scheduler
                gates a runtime's placement on. Absent means an agent older than
                the field, which the CP treats as microvm-only. */
@@ -1538,9 +1577,13 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
 // runs on a fresh Ubuntu bare-metal box. The box self-registers via the
 // token and shows up in the hosts grid within ~5 s. Mirrors the dashboard's
 // AddHostModal — same backend.
+// The pools a new host can join from here. 'general' is the default and is
+// what the API assumes when no pool is sent.
+const HOST_POOLS = ['general', 'fast'];
 const NewHostModal = ({ token, onClose, onMinted }) => {
   const [label, setLabel] = useState('');
   const [region, setRegion] = useState('');
+  const [pool, setPool] = useState('general');
   const [ttl, setTtl] = useState(3600);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -1550,6 +1593,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
     const body = { ttl_seconds: +ttl };
     if (label.trim())  body.label  = label.trim();
     if (region.trim()) body.region = region.trim();
+    if (pool !== 'general') body.pool = pool;
     const r = await apiFetch('/v1/admin/hosts/bootstrap-tokens', token, { method: 'POST', body: JSON.stringify(body) });
     const j = await r.json(); setBusy(false);
     if (!r.ok) { setErr(j.error || `${r.status}`); return; }
@@ -1567,6 +1611,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
           <button onClick=${() => copy(minted.install_command)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
         </div>
       <//>
+      ${minted.pool && minted.pool !== 'general' && html`<div class="text-[11px] text-violet-300 mb-2">this host joins the dedicated pool <span class="font-mono">${minted.pool}</span> on its first register.</div>`}
       <div class="text-[10px] text-zinc-500 mb-3">
         bootstrap token: <span class="text-zinc-300 font-mono">${minted.token_returned_once}</span> ·
         expires ${new Date(minted.expires_at).toLocaleString()}.
@@ -1586,6 +1631,11 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
         <//>
         <${Field} label="region hint (optional)" hint="just a label here; the new host registers with its own region from infra/01-bootstrap.sh">
           <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="eu-west" />
+        <//>
+        <${Field} label="host pool" hint="general = the shared fleet. fast is a DEDICATED pool: only sandboxes created with that pool land on this host">
+          <${Select} value=${pool} onChange=${(e) => setPool(e.target.value)}>
+            ${HOST_POOLS.map((p) => html`<option key=${p} value=${p}>${p}<//>`)}
+          <//>
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
           <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />

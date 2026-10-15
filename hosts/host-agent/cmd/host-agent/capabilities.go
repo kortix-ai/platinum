@@ -158,6 +158,17 @@ func verifyRuntimeCapabilities() error {
 			"does NOT bypass this gate: it only downgrades the anti-spoof rules to counters", err)
 	}
 
+	// 2a'. Guest-to-host isolation. CRITICAL and fail-closed for the same
+	//      reason: without it a guest can open a connection to every port this
+	//      host listens on (node exporter, the agent's own RPC, a database on a
+	//      private address). Safe to gate on: the chain allowlists every flow a
+	//      guest needs from its host and never depends on per-sandbox state, so
+	//      it cannot take a guest off the network. See guestinput.go.
+	if err := ensureGuestInput(); err != nil {
+		return fmt.Errorf("guest-to-host isolation: %w — nft could not install chain inet platinum_filter pt_guest_in; "+
+			"check `nft list ruleset`. PT_GUEST_INPUT=audit does NOT bypass this gate: it only downgrades the drop to a counter", err)
+	}
+
 	// 2b. Core /dev char nodes (null/zero/random/urandom). Heal-and-warn only —
 	//     these vanished in the .119 incident too, but they self-heal each cycle,
 	//     so a failed heal here WARNS + surfaces to Better Stack but does NOT
@@ -221,7 +232,13 @@ func verifyRuntimeCapabilities() error {
 	// 6. Guest kernel image present + plausibly sized — every spawn boots it.
 	kernelPath := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
 	if fi, err := os.Stat(kernelPath); err != nil || fi.Size() < 1024*1024 {
-		return fmt.Errorf("guest kernel %s missing or implausibly small: run `bash /opt/platinum/infra/scripts/get-vmlinux.sh %s`", kernelPath, kernelPath)
+		// Pinned: unpinned, get-vmlinux.sh stages this host's own kernel, not the
+		// fleet's (see guestKmodUnavailableErr).
+		pin := os.Getenv("PT_GUEST_KVER")
+		if pin == "" {
+			pin = "<fleet guest kernel: the version dist/vmlinux on the control plane reports>"
+		}
+		return fmt.Errorf("guest kernel %s missing or implausibly small: run `sudo PT_GUEST_KVER=%s bash /opt/platinum/infra/scripts/get-vmlinux.sh %s`", kernelPath, pin, kernelPath)
 	}
 	return nil
 }

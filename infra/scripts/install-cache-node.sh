@@ -378,10 +378,14 @@ derive_memory_limits() {
   local overhead_bytes=1073741824 upper_bytes=$((total_bytes * 3 / 4))
   [ "$total_bytes" -ge 4294967296 ] || overhead_bytes=$((total_bytes / 4))
 
-  # The Go heap only ever holds the index plus request-sized scratch, so the Go
-  # limit stays tied to the index estimate and its clamp. Raising it would just
-  # defer GC on a heap that is nowhere near it.
-  local heap_envelope=$((INDEX_MEMORY_BYTES + overhead_bytes))
+  # The Go limit follows the machine, not the index estimate. The estimate
+  # (INDEX_BYTES_PER_ENTRY) undercounts the real heap about threefold, and its
+  # 8.192 GB clamp put GOMEMLIMIT at 7.88 GB. PROD 2026-10-15: once each index
+  # entry grew to carry rank and liveset state, both 125 GB nodes sat at that
+  # limit with ~12M entries and spent 14 of 16 cores in GC mark, slow enough
+  # that host reads timed out and ~55% of L2 reads fell to S3. A quarter of
+  # the box keeps the heap far from the limit on any node this installer sizes.
+  local heap_envelope=$((total_bytes / 4 + overhead_bytes))
   [ "$heap_envelope" -le "$upper_bytes" ] || heap_envelope=$upper_bytes
   GO_MEMORY_LIMIT_BYTES=$((heap_envelope * 17 / 20))
 

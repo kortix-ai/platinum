@@ -221,7 +221,8 @@ cd "$REPO_DIR"
 # fetch it HERE (was missing → every fresh host stuck in 'verifying'). Default =
 # the host's own /boot/vmlinuz bzImage (deterministic, CH-bootable, modules match
 # — see get-vmlinux.sh). A multi-host fleet should instead pin ONE kver via
-# KERNEL_URL / the two-arg mode so snapshots are portable across hosts.
+# PT_GUEST_KVER (or KERNEL_URL): templates bake the guest kernel's modules and
+# only boot on hosts that run the same guest kernel.
 bash "$REPO_DIR/infra/scripts/get-vmlinux.sh" /var/platinum/data/templates/_kernel/vmlinux
 
 # Pin api.platinum.dev to the control plane's direct IP. The public DNS goes
