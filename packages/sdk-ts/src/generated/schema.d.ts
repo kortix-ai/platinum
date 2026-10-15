@@ -1236,6 +1236,12 @@ export interface components {
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
             worker?: string | null;
+            /** @description Host pool the create asked for (`pool`); null = none, the general fleet only. */
+            pool?: string | null;
+            /** @description The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox. */
+            poolFallback?: string | null;
+            /** @description Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed. */
+            placedPool?: string | null;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
@@ -1259,6 +1265,12 @@ export interface components {
             host_id?: string;
             via?: string;
             warm?: boolean;
+            /** @description Host pool requested; null = none. */
+            pool?: string | null;
+            /** @description 'any' | 'none'; null without a pool. */
+            pool_fallback?: string | null;
+            /** @description Host pool it landed in ('general' or the requested pool). */
+            placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
         };
@@ -2652,6 +2664,14 @@ export interface operations {
                     /** @enum {string} */
                     type?: "persistent" | "ephemeral";
                     region?: string;
+                    /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
+                    pool?: string;
+                    /**
+                     * @description When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`.
+                     * @default any
+                     * @enum {string}
+                     */
+                    pool_fallback?: "any" | "none";
                     cpu?: number;
                     ram_mb?: number;
                     disk_gb?: number;

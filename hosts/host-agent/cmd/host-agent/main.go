@@ -1518,6 +1518,9 @@ func register() (string, error) {
 		"agentVersion":    agentVersion,
 		"agentInstanceId": agentInstanceID,
 		"family":          hostFamily,
+		// The staged guest kernel (guestkernel_report.go). Placement only puts a
+		// template on a host whose guest kernel matches the one it was built with.
+		"guestKernel": reportedGuestKernel(),
 		// Org-secret DELIVERY wire version — see secretsWireVersion in
 		// secretlease.go for why this is separate from netPolicyV below, and
 		// why it is 0 here on a cold boot (register runs before
@@ -1708,6 +1711,11 @@ func heartbeatLoop(ctx context.Context) {
 			if hostFamily != "" {
 				body["family"] = hostFamily
 			}
+			// Every beat, so a re-staged guest kernel reaches placement within
+			// one beat. Omitted when unreadable: the CP reads absent as unknown.
+			if gk := reportedGuestKernel(); gk != "" {
+				body["guestKernel"] = gk
+			}
 			// In-place upgrade path for the CPU-model migration key (same
 			// rationale as family above): a host that registered before this
 			// field existed populates hosts.metadata.cpuModel on its next tick.
@@ -1728,6 +1736,7 @@ func heartbeatLoop(ctx context.Context) {
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
 			body["peering"] = peerStatsSnapshot()
 			body["guestIPv6"] = guestIP6Snapshot()
+			body["guestInput"] = guestInputSnapshot()
 			// Aggregate counters only: no endpoint, token path, certificate path,
 			// object key, tenant, or hash is ever placed in heartbeat metadata.
 			// Field absence means the optional cache is disabled.
