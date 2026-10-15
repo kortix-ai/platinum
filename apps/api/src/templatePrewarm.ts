@@ -41,6 +41,7 @@ import {
   recentTemplateMaterialization,
 } from './scheduler';
 import { residencySql, onResidencyArrival } from './templateResidency';
+import { guestKernelMatchSql } from './guestKernel';
 import { servedHere } from './crossRegionProxy';
 import { publicRegionForDatacenter, resolveRegionToDatacenters } from './regions';
 import { PT_REGION } from './cpRegion';
@@ -183,7 +184,7 @@ export async function requestTemplateMaterialization(
     const residency = residencySql(sql`t`);
     const rows = await tx.execute(sql`
       WITH ready_hosts AS MATERIALIZED (
-        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata
+        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
            AND (${hosts.cpuTotal} * ${cpuAllocRatio()} - ${hosts.cpuAllocated}) >= ${cpu}
@@ -200,7 +201,7 @@ export async function requestTemplateMaterialization(
       target AS MATERIALIZED (
         SELECT t.id, t.rootfs_path, t.manifest_s3_key,
                ${residency.bucket} AS manifest_s3_bucket,
-               t.total_size_bytes,
+               t.total_size_bytes, t.guest_kernel,
                (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
           FROM ${templates} t
          WHERE t.id = ${templateId}
@@ -235,6 +236,8 @@ export async function requestTemplateMaterialization(
         FROM ready_hosts rh
         CROSS JOIN target
        WHERE target.dir IS NOT NULL
+         -- only a host that can boot it: same guest kernel (guestKernel.ts)
+         AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`target.guest_kernel`)}
          AND NOT EXISTS (
            SELECT 1 FROM ${hostCommands} c
             WHERE c.host_id = rh.id
@@ -441,7 +444,7 @@ export async function prewarmTemplates(): Promise<void> {
   const residency = residencySql(sql`t`);
   const missing = (await db.execute(sql`
     WITH ready_hosts AS MATERIALIZED (
-      SELECT h.id, h.metadata
+      SELECT h.id, h.metadata, h.guest_kernel
         FROM ${hosts} h
        WHERE h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
@@ -461,7 +464,7 @@ export async function prewarmTemplates(): Promise<void> {
     hot AS MATERIALIZED (
       SELECT t.id, t.rootfs_path, t.manifest_s3_key,
              ${residency.bucket} AS manifest_s3_bucket,
-             t.total_size_bytes,
+             t.total_size_bytes, t.guest_kernel,
              (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
         FROM ${templates} t
        WHERE t.state = 'ready'
@@ -512,6 +515,8 @@ export async function prewarmTemplates(): Promise<void> {
       FROM ready_hosts rh
       CROSS JOIN hot
      WHERE hot.dir IS NOT NULL
+       -- only onto a host that can boot it: same guest kernel (guestKernel.ts)
+       AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`hot.guest_kernel`)}
        -- the host does not already have this rootfs assembled
        AND NOT EXISTS (
          SELECT 1 FROM presence p WHERE p.host_id = rh.id AND p.dir = hot.dir

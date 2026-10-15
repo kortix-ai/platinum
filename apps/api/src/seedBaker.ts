@@ -476,9 +476,13 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       return false;
     }
   }
+  // A warm snapshot is baked by cold-booting the template, so the baking host
+  // must run the guest kernel the template was built with (guestKernel.ts); a
+  // host on another kernel refuses here instead of relaunching a VM that never
+  // reaches vsock-ready.
   const placement = targetHostId
-    ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb })
-    : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
+    ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel })
+    : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
   const builderId = `sbx_${ulid()}`;

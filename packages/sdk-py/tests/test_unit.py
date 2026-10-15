@@ -9,6 +9,7 @@ import base64
 import inspect
 import json
 import os
+import time
 
 import httpx
 import pytest
@@ -351,6 +352,164 @@ def test_wait_state_timeout_and_terminal():
     with pytest.raises(PlatinumError) as ei:
         Sandbox(dn2, "sbx_1").wait_running(timeout=0.2)
     assert ei.value.code == "terminal_state"
+
+
+# The API caps a ``?wait_for_state=`` hold at 60s and then answers with whatever
+# state the row is in. Found on a rig (2026-10-14): a first boot of an
+# S3-chunked template took longer than that, so a waited create returned a
+# ``provisioning`` sandbox and the next files.write got 409 sandbox_not_running.
+# Each mocked response advances a fake clock by the time that call would have
+# taken, and sleeps advance it instead of blocking, so minutes of simulated
+# time run instantly.
+
+class _Clock:
+    def __init__(self, monkeypatch, script):
+        self.now = 1_000_000.0
+        self.script = script
+        self.calls = []
+        real_async_sleep = asyncio.sleep
+
+        def _sleep(sec):
+            self.now += sec
+
+        async def _async_sleep(sec, *a, **k):
+            self.now += sec
+            await real_async_sleep(0)
+
+        monkeypatch.setattr(platinum.time, "time", lambda: self.now)
+        monkeypatch.setattr(platinum.time, "sleep", _sleep)
+        monkeypatch.setattr(platinum.aio.asyncio, "sleep", _async_sleep)
+
+    def handler(self, req):
+        step = self.script[min(len(self.calls), len(self.script) - 1)]
+        self.calls.append(f"{req.method} {req.url.path}")
+        self.now += step[1]
+        row = {"id": "sbx_1", "state": step[0], "hostId": "h", "host_id": "h",
+               "errorMessage": step[2] if len(step) > 2 else None}
+        return httpx.Response(201 if req.method == "POST" else 200, json=row)
+
+
+def _async_client(handler):
+    return AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler))
+
+
+def test_waited_create_running_within_first_hold(monkeypatch):
+    clk = _Clock(monkeypatch, [("running", 5)])
+    make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert clk.calls == ["POST /v1/sandboxes"]
+
+
+def test_waited_create_keeps_waiting_past_the_60s_hold(monkeypatch):
+    script = [("provisioning", 60), ("provisioning", 50), ("running", 10)]
+    clk = _Clock(monkeypatch, script)
+    make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert clk.calls == ["POST /v1/sandboxes", "GET /v1/sandboxes/sbx_1", "GET /v1/sandboxes/sbx_1"]
+
+    clk = _Clock(monkeypatch, script)
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            await dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    run(main())
+    assert clk.calls == ["POST /v1/sandboxes", "GET /v1/sandboxes/sbx_1", "GET /v1/sandboxes/sbx_1"]
+
+
+def test_waited_create_times_out_with_a_typed_error(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60)])
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert "sbx_1" in str(ei.value) and "provisioning" in str(ei.value)
+
+
+def test_waited_create_terminal_state_raises_at_once(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60), ("failed-provision", 0.1, "image pull failed")])
+    with pytest.raises(PlatinumError) as ei:
+        make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert not isinstance(ei.value, PlatinumTimeoutError)
+    assert ei.value.code == "terminal_state"
+    assert "failed-provision: image pull failed" in str(ei.value)
+    assert len(clk.calls) == 2
+
+
+def test_waited_start_keeps_waiting_past_the_60s_hold(monkeypatch):
+    clk = _Clock(monkeypatch, [("starting", 60), ("running", 10)])
+    out = Sandbox(make_client(clk.handler), "sbx_1").start(wait_for_running=True, wait_timeout_ms=120_000)
+    assert out["state"] == "running"
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start", "GET /v1/sandboxes/sbx_1"]
+
+    clk = _Clock(monkeypatch, [("starting", 60), ("running", 10)])
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            return await AsyncSandbox(dn, "sbx_1").start(wait_for_running=True, wait_timeout_ms=120_000)
+    assert run(main())["state"] == "running"
+
+
+# The total wait is bounded by wait_timeout_ms: each poll's request timeout is
+# the time left, and a POST that already spent the budget does not poll again.
+
+def test_waited_create_poll_timeout_is_clamped_to_the_time_left(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60), ("running", 1)])
+    timeouts = []
+
+    def handler(req):
+        if req.method == "GET":
+            timeouts.append(req.extensions["timeout"]["read"])
+        return clk.handler(req)
+    make_client(handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=90_000)
+    assert timeouts == [pytest.approx(30.0)]  # 90 s budget - 60 s POST hold, not the client's 60 s default
+
+
+def test_waited_lifecycle_call_that_spent_its_budget_raises_without_polling(monkeypatch):
+    clk = _Clock(monkeypatch, [("starting", 30)])
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        Sandbox(make_client(clk.handler), "sbx_1").start(wait_for_running=True, wait_timeout_ms=30_000)
+    assert "starting" in str(ei.value)
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start"]
+
+    clk = _Clock(monkeypatch, [("starting", 30)])
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            await AsyncSandbox(dn, "sbx_1").start(wait_for_running=True, wait_timeout_ms=30_000)
+    with pytest.raises(PlatinumTimeoutError):
+        run(main())
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start"]
+
+
+def _slow_get_handler(delay):
+    async def handler(req):
+        if req.method == "POST":
+            return httpx.Response(201, json={"id": "sbx_1", "state": "provisioning", "host_id": "h"})
+        await asyncio.sleep(delay)  # answers `running`, but too late
+        return httpx.Response(200, json={"id": "sbx_1", "state": "running", "hostId": "h"})
+    return handler
+
+
+def test_async_waited_create_slow_poll_cannot_overrun_the_budget():
+    async def main():
+        async with _async_client(_slow_get_handler(0.3)) as dn:
+            t0 = time.monotonic()
+            with pytest.raises(PlatinumTimeoutError) as ei:
+                await dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=40)
+            return time.monotonic() - t0, ei.value
+    elapsed, err = run(main())
+    assert elapsed < 0.2
+    assert "provisioning" in str(err)
+
+
+def test_async_waited_create_cancellation_stops_the_wait():
+    async def main():
+        async with _async_client(_slow_get_handler(5)) as dn:
+            task = asyncio.ensure_future(
+                dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=10_000))
+            await asyncio.sleep(0.05)
+            t0 = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - t0
+    assert run(main()) < 0.1
 
 
 # ── create / list / connect ────────────────────────────────────────────────
