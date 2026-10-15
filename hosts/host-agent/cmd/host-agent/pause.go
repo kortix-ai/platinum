@@ -1742,7 +1742,9 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 // Re-entrant on purpose: at-least-once command delivery makes a redelivered
 // sandbox.start normal, so a box already tracked at this address finds its OWN
 // reservation and proceeds rather than reporting a collision with itself.
-func reclaimGuestIP(sandboxID, ip string) (int, error) { return claimGuestIP(sandboxID, ip, true, false) }
+func reclaimGuestIP(sandboxID, ip string) (int, error) {
+	return claimGuestIP(sandboxID, ip, true, false)
+}
 
 // precheckResumeIP runs reclaimGuestIP's verdict WITHOUT taking the address.
 // The sandbox.start handler calls it before anything slow (the lifecycle lock,
