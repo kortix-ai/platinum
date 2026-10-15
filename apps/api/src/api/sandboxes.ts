@@ -6342,7 +6342,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // failed-start has intact disk and is startable, and an archived
         // sandbox that got here already unarchived successfully.
         await dropStartClaim(id, claim);
-        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped' }, 503);
+        // Say when to come back: without it the client retried every ~2.5 s
+        // (prod 2026-10-15: 4,156 storms in 30 h, up to 881 503s on one box).
+        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: 10 },
+          503, { 'Retry-After': '10' });
       }
     }
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
