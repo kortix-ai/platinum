@@ -889,7 +889,7 @@ func TestReadTimeoutsOpenOnlyTheShortBusyWindow(t *testing.T) {
 		calls.Add(1)
 		if slow.Load() {
 			select {
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(5 * time.Second):
 			case <-r.Context().Done():
 			}
 			return
@@ -897,8 +897,10 @@ func TestReadTimeoutsOpenOnlyTheShortBusyWindow(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
+	// The production budget, so the recovered read has room to answer even
+	// under -race on a loaded machine; slow reads still overrun it by seconds.
 	c := newTestClient(t, Config{
-		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", RequestTimeout: 20 * time.Millisecond,
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", RequestTimeout: defaultRequestTimeout,
 	})
 	for i := 0; i < defaultOpenAfter; i++ {
 		if _, err := c.Get(context.Background(), testSHA); !errors.Is(err, context.DeadlineExceeded) {
