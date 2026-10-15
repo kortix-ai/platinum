@@ -809,8 +809,25 @@ export async function reconcileSegments(
  */
 export async function segmentInvariants(
   ex: Executor, periods = SEGMENT_PARITY_PERIODS,
+  opts: { recentHours?: number } = {},
 ): Promise<{ invariants: SegmentInvariant[]; breaches: number; windowStart: string | null }> {
   const p = Math.min(Math.max(1, periods), 36);
+  // The table is NOT bounded: closed segments accumulate for ever (prod
+  // 2026-10-14: 642k rows, 637 MB, +40-75k a day), so four full scans of it on
+  // every 60 s tick became the largest read on the database and pushed the rest
+  // of the fleet's queries into the statement timeout.
+  //
+  // `recentHours` narrows the scan to segments that can still have changed, and
+  // that set is exact rather than a sample: every writer (billingSegmentWriter)
+  // updates a segment only WHERE ended_at IS NULL, and closing one sets
+  // ended_at = settled_through, which leaves all four invariants with the value
+  // they had while it was open. So a breach is born in an open segment, and an
+  // open segment, or one closed within the window, is where a new one can be.
+  // Both arms are served by the ended_at index. The unwindowed form still runs,
+  // on the sentinel's slow summary cadence, so a breach anywhere is still found.
+  const scope = opts.recentHours === undefined
+    ? sql``
+    : sql` WHERE ended_at IS NULL OR ended_at >= now() - make_interval(hours => ${opts.recentHours})`;
   const [inv] = (await ex.execute(sql`
     SELECT
       -- Carried here rather than off the parity rows: those can legitimately be
@@ -820,14 +837,13 @@ export async function segmentInvariants(
         - ${sql.raw(String(p - 1))} * interval '1 month') AT TIME ZONE 'UTC')::text AS window_start,
       (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
          WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)::int AS duplicate_open,
-      (SELECT count(*) FROM billing_usage_segments
-        WHERE ended_at IS NOT NULL AND ended_at <> settled_through)::int AS misaligned_close,
-      (SELECT count(*) FROM billing_usage_segments
-        WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))::int AS billed_over_span,
-      (SELECT count(*) FROM billing_usage_segments
-        WHERE close_reason IS DISTINCT FROM 'cap'
+      -- One pass for the other three, not a scan each.
+      count(*) FILTER (WHERE ended_at IS NOT NULL AND ended_at <> settled_through)::int AS misaligned_close,
+      count(*) FILTER (WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))::int AS billed_over_span,
+      count(*) FILTER (WHERE close_reason IS DISTINCT FROM 'cap'
           AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
-              > settle_count)::int AS nonuniform`)) as any as any[];
+              > settle_count)::int AS nonuniform
+      FROM billing_usage_segments${scope}`)) as any as any[];
 
   const invariants: SegmentInvariant[] = [];
   const push = (kind: SegmentInvariant['kind'], detail: string) => {

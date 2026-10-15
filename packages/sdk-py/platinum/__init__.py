@@ -475,6 +475,8 @@ class _Sandboxes:
                region: Optional[str] = None,
                runtime: Optional[str] = None,
                worker: Optional[str] = None,
+               pool: Optional[str] = None,
+               pool_fallback: Optional[str] = None,
                name: Optional[str] = None,
                cpu: Optional[int] = None,
                ram_mb: Optional[int] = None,
@@ -533,6 +535,12 @@ class _Sandboxes:
         kill. Nothing lands in the guest: no env var, no file, no placeholder.
         Read back what is attached with ``sbx.secrets.list()``.
 
+        ``pool``: host pool to place on (e.g. ``"fast"``); omitted = the
+        general fleet only, never a dedicated pool. ``pool_fallback``:
+        ``"any"`` (default with a pool) falls back to the general fleet when
+        the pool has no room; ``"none"`` fails with the no-capacity 503
+        instead. The sandbox's ``placedPool`` says where it actually landed.
+
         ``volumes``: volumes to mount before first boot, keyed by guest mount
         path (max 8). A value is a :class:`Volume`, a
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
@@ -546,6 +554,7 @@ class _Sandboxes:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),

@@ -218,6 +218,8 @@ class _AsyncSandboxes:
                      region: Optional[str] = None,
                      runtime: Optional[str] = None,
                      worker: Optional[str] = None,
+                     pool: Optional[str] = None,
+                     pool_fallback: Optional[str] = None,
                      name: Optional[str] = None,
                      cpu: Optional[int] = None,
                      ram_mb: Optional[int] = None,
@@ -255,6 +257,7 @@ class _AsyncSandboxes:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
