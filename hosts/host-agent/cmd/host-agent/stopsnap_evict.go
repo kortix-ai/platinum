@@ -35,7 +35,8 @@ package main
 // push for THIS stop landed (snap_refs_uploaded_at >= stopped_at) and whether
 // the refs are complete. The host asks, then re-checks locally that nothing
 // is running on the id and that no stop/push holds the sandbox's upload lock,
-// and deletes stop-snap/ plus any staging clone. rootfs.ext4 is never touched.
+// and deletes stop-snap/ plus any staging clone. rootfs.ext4 is never touched,
+// and a small record says which capture it is (stopsnap_rootfs_reuse.go).
 
 import (
 	"fmt"
@@ -159,6 +160,13 @@ func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
 			if !ok {
 				skipped++
 				return
+			}
+			// The disk stays; record which capture it is, so a same-host start
+			// reflinks it instead of rebuilding it through CAS
+			// (stopsnap_rootfs_reuse.go). A pair that cannot be proven intact
+			// gets no record and the start fetches both halves, as before.
+			if err := recordEvictedStopCapture(jailDir, snapDir); err != nil {
+				log.Printf("[stopsnap-evict] %s: rootfs kept without a reuse record (the next start fetches it): %v", id, err)
 			}
 			if err := os.RemoveAll(snapDir); err != nil {
 				log.Printf("[stopsnap-evict] %s: %s not removed: %v", id, snapDir, err)

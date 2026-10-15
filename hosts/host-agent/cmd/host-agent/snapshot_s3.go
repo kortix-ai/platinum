@@ -525,6 +525,13 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		pending++
 		go func() {
 			phaseAt := time.Now()
+			// Same host, evicted stop-snap: the disk is still in the jail
+			// (stopsnap_rootfs_reuse.go). Only memory goes through CAS then.
+			if ok, took := reuseEvictedRootfsTimed(sandboxID, jailDir, refs, filepath.Join(candidateDir, "rootfs.ext4"), rootfsManifestSHA, background); ok {
+				rootfsStats = cas.MaterializeStats{Outcome: "local_reflink", WallMS: took.Milliseconds()}
+				errs <- ferr{name: "rootfs", materializeMS: time.Since(phaseAt).Milliseconds()}
+				return
+			}
 			err := casMat.MaterializeWith(snapshotLabels(ctx, chunkclass.SnapRootfs, refs), cas.MaterializeRequest{
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
@@ -624,6 +631,9 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		return fmt.Errorf("finalize restored snapshot publication: %w", err)
 	}
+	// The record described the rootfs the publication just replaced; the live
+	// stop-snap carries the identity again.
+	_ = os.Remove(evictedStopCapturePath(jailDir))
 
 	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),
