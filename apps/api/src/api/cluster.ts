@@ -23,6 +23,7 @@ import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
 import { adminHostRegion } from '../adminHostRegion';
 import { publicRegionForDatacenter } from '../regions';
+import { GENERAL_POOL, isDedicatedPool, poolNameSchema } from '../hostPools';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -395,6 +396,30 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'host.uncordoned', { resourceType: 'host', resourceId: id,
       metadata: { reason: body.reason, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length } });
     return c.json({ id, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length });
+  })
+
+  // Move a host between host pools (src/hostPools.ts). Takes effect on the
+  // next placement: the scheduler reads hosts.pool on every attempt (and
+  // re-checks it inside the allocating UPDATE). Sandboxes already on the host
+  // stay where they are — a pool decides where NEW work goes, it never evicts;
+  // drain the host first if its current tenants must leave. Their placed_pool
+  // keeps the pool they landed in.
+  .patch('/hosts/:id/pool', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const parsed = z.object({ pool: poolNameSchema }).safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? 'invalid pool', code: 'bad_request' }, 400);
+    const id = c.req.param('id');
+    const [prev] = await db.select({ pool: hosts.pool }).from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!prev) return c.json({ error: 'host not found' }, 404);
+    const [r] = await db.update(hosts).set({ pool: parsed.data.pool })
+      .where(eq(hosts.id, id)).returning({ id: hosts.id, pool: hosts.pool });
+    if (!r) return c.json({ error: 'host not found' }, 404);
+    const [{ residents }] = await db.execute(sql`
+      SELECT count(*)::int AS residents FROM ${sandboxes}
+       WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'`) as any[];
+    await audit(c, 'host.pool_changed', { resourceType: 'host', resourceId: id,
+      metadata: { pool: r.pool, previous_pool: prev.pool } });
+    return c.json({ id: r.id, pool: r.pool, previous_pool: prev.pool, dedicated: isDedicatedPool(r.pool), resident_sandboxes: Number(residents ?? 0) });
   })
 
   .post('/hosts/:id/state', async (c) => {
@@ -884,8 +909,13 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Without it the command lands the host in "<region> <region>", which
       // registers a real machine under a zone that exists nowhere else.
       zone:         z.string().min(1).max(64).optional(),
+      // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
+      // the shared fleet; anything else is a DEDICATED pool that only creates
+      // naming it are placed into (e.g. 'fast' for the Vulcan CI hosts).
+      pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const pool = body.pool && body.pool !== GENERAL_POOL ? body.pool : null;
     const id = `htok_${ulid()}`;
     // 16 bytes of entropy → 26 base32 chars. Prefix lets log scrapers spot
     // a leaked token by shape alone, the same pattern as `pt_live_…` keys.
@@ -898,6 +928,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id, tokenHash,
       label: body.label ?? null,
       region: body.region ?? null,
+      pool,
       createdBy: auth.userId ?? 'admin-token',
       expiresAt,
     });
@@ -916,10 +947,11 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : '';
     const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
     await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
-      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, expires_at: expiresAt.toISOString() } });
+      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null,
+      pool: pool ?? GENERAL_POOL,
       // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
       token_returned_once: secret,
       install_command: installCmd,
@@ -932,6 +964,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: hostBootstrapTokens.id,
       label: hostBootstrapTokens.label,
       region: hostBootstrapTokens.region,
+      pool: hostBootstrapTokens.pool,
       createdBy: hostBootstrapTokens.createdBy,
       expiresAt: hostBootstrapTokens.expiresAt,
       usedAt: hostBootstrapTokens.usedAt,

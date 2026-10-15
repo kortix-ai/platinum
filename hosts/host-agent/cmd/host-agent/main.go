@@ -1518,6 +1518,9 @@ func register() (string, error) {
 		"agentVersion":    agentVersion,
 		"agentInstanceId": agentInstanceID,
 		"family":          hostFamily,
+		// The staged guest kernel (guestkernel_report.go). Placement only puts a
+		// template on a host whose guest kernel matches the one it was built with.
+		"guestKernel": reportedGuestKernel(),
 		// Org-secret DELIVERY wire version — see secretsWireVersion in
 		// secretlease.go for why this is separate from netPolicyV below, and
 		// why it is 0 here on a cold boot (register runs before
@@ -1707,6 +1710,11 @@ func heartbeatLoop(ctx context.Context) {
 			// heartbeat without operator action. Cheap (one short string).
 			if hostFamily != "" {
 				body["family"] = hostFamily
+			}
+			// Every beat, so a re-staged guest kernel reaches placement within
+			// one beat. Omitted when unreadable: the CP reads absent as unknown.
+			if gk := reportedGuestKernel(); gk != "" {
+				body["guestKernel"] = gk
 			}
 			// In-place upgrade path for the CPU-model migration key (same
 			// rationale as family above): a host that registered before this

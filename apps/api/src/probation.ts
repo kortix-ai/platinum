@@ -49,6 +49,7 @@ import { enqueueHostCommand } from './hostCommandPolicy';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
 import { residencySql } from './templateResidency';
+import { guestKernelMatchSql } from './guestKernel';
 
 // Same internal org the seed baker uses, so a probe is excluded from billing,
 // from /status' user-facing counts, and from org quota — everything already
@@ -273,6 +274,7 @@ async function hostLocalTemplate(hostId: string, skip: string[]): Promise<ProbeT
        AND t.state = 'ready'
        AND t.manifest_s3_key IS NULL
        AND (t.host_id = h.id OR ${present})
+       AND ${guestKernelMatchSql(sql`h.guest_kernel`, sql`t.guest_kernel`)}
        ${skip.length ? sql`AND t.id NOT IN (${sql.join(skip.map((id) => sql`${id}`), sql`, `)})` : sql``}
      ORDER BY ${present} DESC,
               EXISTS (SELECT 1 FROM ${sandboxes} s
@@ -320,7 +322,7 @@ async function blockHost(hostId: string, s3Off: boolean): Promise<void> {
 // Start probes on hosts that are cordoned for probation and have none running.
 async function startVerifications(): Promise<void> {
   const candidates = await db.execute(sql`
-    SELECT h.id, h.metadata->>'s3Configured' AS s3_configured
+    SELECT h.id, h.guest_kernel, h.metadata->>'s3Configured' AS s3_configured
       FROM ${hosts} h
      WHERE h.state = 'ready'
        AND COALESCE(h.metadata->>'cordonReason', '') = 'probation'
@@ -360,17 +362,23 @@ async function startVerifications(): Promise<void> {
   // Among resident templates, one another host created a running sandbox from
   // in the last week ranks first; size breaks ties.
   //
-  // With none (no S3 on this control plane, or every chunked template skipped
-  // or foreign), each host falls back to a template resident on it.
+  // And it must boot on THIS host's guest kernel (guestKernel.ts), so it is
+  // picked per host: a template built for another kernel never reaches
+  // vsock-ready, and the probe would fail a healthy host.
+  //
+  // With none (no S3 on this control plane, or every chunked template skipped,
+  // foreign or for another kernel), each host falls back to a template
+  // resident on it.
   const skip = activeSkips();
   const residency = residencySql(sql`t`);
-  const [chunked] = await db.execute(sql`
+  const pickTemplate = async (hostKernel: string | null) => ((await db.execute(sql`
     SELECT t.id, t.kernel_path, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
            ${residency.bucket} AS manifest_s3_bucket
       FROM ${templates} t
      WHERE t.state = 'ready'
        AND t.manifest_s3_key IS NOT NULL
        AND ${residency.resident}
+       AND ${guestKernelMatchSql(sql`${hostKernel}::text`, sql`t.guest_kernel`)}
        ${skip.length ? sql`AND t.id NOT IN (${sql.join(skip.map((id) => sql`${id}`), sql`, `)})` : sql``}
      ORDER BY EXISTS (SELECT 1 FROM ${sandboxes} s
                        WHERE s.template_id = t.id
@@ -378,13 +386,13 @@ async function startVerifications(): Promise<void> {
                          AND s.org_id <> ${PROBATION_ORG_ID}
                          AND s.created_at > now() - interval '7 days') DESC,
               COALESCE(t.total_size_bytes, 9223372036854775807) ASC
-     LIMIT 1`) as ProbeTemplate[];
+     LIMIT 1`)) as ProbeTemplate[])[0];
 
   let attempted = 0;
   for (const row of candidates as any[]) {
     if (attempted >= MAX_PROBES_PER_PASS) break;
     const hostId = row.id as string;
-    const tpl = chunked ?? await hostLocalTemplate(hostId, skip);
+    const tpl = (await pickTemplate(row.guest_kernel ?? null)) ?? await hostLocalTemplate(hostId, skip);
     if (!tpl) {
       await blockHost(hostId, row.s3_configured === 'false');
       continue;
