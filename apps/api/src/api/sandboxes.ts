@@ -390,6 +390,38 @@ export function mergeSandboxEnv(
   return next;
 }
 
+/**
+ * Linux MAX_ARG_STRLEN: the most one environment string `KEY=VALUE\0` may be
+ * for execve to accept it. The guest's PID 1 (pt-init) exports every envVar and
+ * then execs invm-agent and the image entrypoint, so ONE longer string makes
+ * every exec in the guest fail with E2BIG: the agent never starts and the create
+ * fails as "in-VM agent didn't respond" — after 4 boot attempts on each of 3
+ * hosts. Prod, 7 days to 2026-10-14: all 25 creates carrying a longer string
+ * failed that way (212-330 s each); all 1,587 under it booted.
+ */
+export const GUEST_ENV_STRING_MAX_BYTES = 128 * 1024;
+
+/** The envVars whose `KEY=VALUE\0` is longer than one exec will take, largest first. */
+export function oversizedGuestEnv(env: Record<string, string>): { key: string; bytes: number }[] {
+  const out: { key: string; bytes: number }[] = [];
+  for (const [k, v] of Object.entries(env)) {
+    const bytes = Buffer.byteLength(k, 'utf8') + 1 + Buffer.byteLength(v, 'utf8') + 1;
+    if (bytes > GUEST_ENV_STRING_MAX_BYTES) out.push({ key: k, bytes });
+  }
+  return out.sort((a, b) => b.bytes - a.bytes);
+}
+
+function guestEnvTooLargeBody(over: { key: string; bytes: number }[]) {
+  return {
+    error: `env var ${over[0].key} is ${over[0].bytes} bytes as KEY=VALUE; one environment string is limited to `
+      + `${GUEST_ENV_STRING_MAX_BYTES} bytes (Linux MAX_ARG_STRLEN), and a longer one stops the sandbox from booting. `
+      + 'Write large values to a file instead (PUT /v1/sandboxes/:id/files) and pass its path.',
+    code: 'env_var_too_large',
+    keys: over.map((o) => o.key),
+    limit: GUEST_ENV_STRING_MAX_BYTES,
+  };
+}
+
 // PATCH /v1/sandboxes/:id body. name is nullable: a blank/whitespace string or
 // explicit null clears the label (the id is displayed again).
 const RenameBody = z.object({
@@ -2771,6 +2803,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         keys: rejectedEnv,
       }, 400);
     }
+    // Refused here, in milliseconds, rather than by the guest after ~4 minutes
+    // of boots that cannot succeed on any host.
+    const oversizedEnv = oversizedGuestEnv(raw.envVars);
+    if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
 
     // Capabilities decided at CREATE rather than on a later route. Placed here
     // deliberately: before the inline-image build, which is real work — minutes
@@ -4337,6 +4373,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         limit: SANDBOX_ENV_MAX_BYTES,
       }, 413);
     }
+    // A string under the total cap can still be over the per-string exec limit,
+    // and would stop this sandbox booting at its next cold start.
+    const oversizedEnv = oversizedGuestEnv(next);
+    if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
 
     await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
     console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);

@@ -174,3 +174,41 @@ dbTest('containment still matches when the presence entry carries extra keys', a
 
   expect(await commandsForHost()).toHaveLength(0);
 });
+
+// PROD 2026-10-14: two templates referencing a chunk S3 could no longer serve
+// were re-enqueued every pass on every host, 399 failures a day. A failure here
+// holds this host off the template for 30 minutes.
+dbTest('a host where the template just failed to materialize is not retried at once', async () => {
+  await pg!`
+    INSERT INTO host_commands (id, host_id, op, payload, status, error_message, created_at, finished_at)
+    VALUES (${`cmd_prewarm_failed_${SUFFIX}`}, ${HOST_ID}, 'template.materialize',
+            ${pg!.json({ templateId: TEMPLATE_ID, rootfsPath: ROOTFS_PATH })}, 'failed',
+            'template.materialize: chunk 4442 (c6a0): chunk fetch after retry: unexpected EOF', now(), now())`;
+
+  await prewarmTemplates();
+
+  const here = await pg!`
+    SELECT status FROM host_commands
+     WHERE host_id = ${HOST_ID} AND op = 'template.materialize'
+       AND payload->>'templateId' = ${TEMPLATE_ID}`;
+  expect(here.map((r: any) => r.status)).toEqual(['failed']);
+});
+
+// …and once it has failed 3 times in an hour across the fleet, on no host.
+dbTest('a template that keeps failing everywhere is not prewarmed anywhere', async () => {
+  for (let i = 0; i < 3; i++) {
+    await pg!`
+      INSERT INTO host_commands (id, host_id, op, payload, status, error_message, created_at, finished_at)
+      VALUES (${`cmd_prewarm_failed_${SUFFIX}_${i}`}, ${HOST_ID}, 'template.materialize',
+              ${pg!.json({ templateId: TEMPLATE_ID, rootfsPath: ROOTFS_PATH })}, 'failed',
+              'unexpected EOF', now() - interval '40 minutes', now() - interval '40 minutes')`;
+  }
+
+  await prewarmTemplates();
+
+  const open = await pg!`
+    SELECT 1 FROM host_commands
+     WHERE op = 'template.materialize' AND status <> 'failed'
+       AND payload->>'templateId' = ${TEMPLATE_ID}`;
+  expect(open).toHaveLength(0);
+});

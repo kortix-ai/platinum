@@ -219,6 +219,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	// tells us whether this fix is working, and there is no other place a
 	// per-upload count of it survives.
 	var refreshed, refreshErrs atomic.Int64
+	// reuploaded = dedup hits whose refresh failed AND whose read-back did not
+	// return these bytes, so the chunk was PUT again (see the refresh branch).
+	var reuploaded atomic.Int64
 	var firstErr atomic.Value // first error encountered, returned to caller
 	var producerFills, producerFillErrors atomic.Int64
 	var producerFillAttempted sync.Map
@@ -341,11 +344,23 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 						// claimed already happened by accident.
 						dedup = false
 					default:
-						// Anything else — throttle, 5xx, timeout — leaves the chunk
-						// where it was and the dedup skip is still correct bytes-wise.
-						// Proceed as before: the control-plane guards and the reader's
-						// trash fallback both still stand behind this.
+						// Anything else — throttle, 5xx, timeout — USUALLY leaves the
+						// chunk where it was, and the dedup skip stays correct
+						// bytes-wise. Usually is not always: a self-copy also fails
+						// when the store can no longer read the source's bytes, and a
+						// HEAD cannot tell. PROD 2026-10-14: chunk c6a050d2… (written
+						// 2026-09-13, HEAD fine, ETag = the content MD5) answered every
+						// GET with 0 bytes. Two builds on node-2 held its correct bytes,
+						// failed exactly this refresh, deduped anyway and published
+						// manifests that no other host could ever materialize: ~420
+						// failed materializations, creates and resumes in a day. So read
+						// it back; if it does not come back as these bytes, PUT them.
 						refreshErrs.Add(1)
+						if verr := verifyChunkReadable(ctx, mc, bucket, key, sha); verr != nil {
+							log.Printf("[cas] chunk %s: refresh failed (%v) and read-back failed (%v) — re-uploading the bytes this upload holds", sha, rerr, verr)
+							reuploaded.Add(1)
+							dedup = false
+						}
 					}
 				}
 				if dedup {
@@ -441,8 +456,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d refreshed=%d refresh_errs=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), refreshed.Load(), refreshErrs.Load(), bytesUploaded.Load(),
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
 		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }
@@ -521,6 +536,43 @@ func refreshChunkMTime(ctx context.Context, mc *minio.Client, bucket, key string
 		},
 		minio.CopySrcOptions{Bucket: bucket, Object: key})
 	return err
+}
+
+// dedupVerifyTimeout bounds the read-back of a chunk whose refresh failed. A
+// full 1 MiB GET, rarer than the refresh itself, so it can afford longer.
+const dedupVerifyTimeout = 30 * time.Second
+
+// verifyChunkReadable GETs a chunk and checks that it decodes to the bytes its
+// key names. nil only when it does: any read error, a short body, or a hash
+// mismatch means a manifest must not depend on this object as it stands.
+func verifyChunkReadable(ctx context.Context, mc *minio.Client, bucket, key, sha string) error {
+	select {
+	case hostInflight <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-hostInflight }()
+
+	cctx, cancel := context.WithTimeout(ctx, dedupVerifyTimeout)
+	defer cancel()
+	obj, err := mc.GetObject(cctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return err
+	}
+	defer obj.Close()
+	blob, err := io.ReadAll(obj)
+	if err != nil {
+		return err
+	}
+	raw, err := decodeChunk(blob)
+	if err != nil {
+		return err
+	}
+	h := sha256.Sum256(raw)
+	if got := hex.EncodeToString(h[:]); got != sha {
+		return fmt.Errorf("read back %d bytes hashing to %s", len(raw), got)
+	}
+	return nil
 }
 
 // isNoSuchKey reports whether an S3 error means the object is not there, as

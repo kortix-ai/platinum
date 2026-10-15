@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,14 +69,18 @@ func New(cfg Config) (*Client, error) {
 	// minio's default transport keeps 16 idle connections per host, but the
 	// volume stores run 64 requests at once: after every wave most of those
 	// connections were closed and the next wave paid a TLS handshake each.
-	tr, err := minio.DefaultTransport(cfg.UseSSL)
+	endpoint, secure, err := splitEndpoint(cfg.Endpoint, cfg.UseSSL)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := minio.DefaultTransport(secure)
 	if err != nil {
 		return nil, fmt.Errorf("s3: transport: %w", err)
 	}
 	tr.MaxIdleConnsPerHost = 256
-	mc, err := minio.New(cfg.Endpoint, &minio.Options{
+	mc, err := minio.New(endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure:    cfg.UseSSL,
+		Secure:    secure,
 		Region:    cfg.Region,
 		Transport: tr,
 	})
@@ -83,6 +88,30 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("s3: minio client: %w", err)
 	}
 	return &Client{cfg: cfg, mc: mc}, nil
+}
+
+// splitEndpoint accepts PT_S3_ENDPOINT in both forms operators write it: the bare
+// host minio expects ("s3.nl-ams.scw.cloud", prod's value) and a URL
+// ("https://s3.fr-par.scw.cloud", what the control plane's own S3 client and the
+// cell S3 gateway (canonicalS3Endpoint) already accept). install.sh copies the
+// CP's value into host.env verbatim, so a URL there used to make minio.New fail
+// with "Endpoint url cannot have fully qualified paths." and the host silently
+// ran with S3 disabled — local-only archives, no chunked templates — behind one
+// log line. An explicit scheme decides TLS; a bare host keeps PT_S3_USE_SSL.
+// A path is still refused, with an error that says so.
+func splitEndpoint(raw string, useSSL bool) (host string, secure bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		return strings.TrimRight(raw, "/"), useSSL, nil
+	}
+	u, perr := url.Parse(raw)
+	if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+		return "", false, fmt.Errorf("s3: invalid PT_S3_ENDPOINT %q: want host[:port] or http(s)://host[:port]", raw)
+	}
+	if p := strings.Trim(u.Path, "/"); p != "" {
+		return "", false, fmt.Errorf("s3: PT_S3_ENDPOINT %q has a path (/%s); put the bucket in PT_S3_BUCKET and the prefix in PT_S3_PREFIX", raw, p)
+	}
+	return u.Host, strings.EqualFold(u.Scheme, "https"), nil
 }
 
 // Key joins the configured prefix with parts. Useful so callers don't have to

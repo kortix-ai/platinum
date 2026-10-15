@@ -408,8 +408,12 @@ async function startVerifications(): Promise<void> {
 
     // allowCordoned: this is the one caller permitted to place on a cordoned
     // host — proving the cordon can be lifted is its entire purpose.
+    // The host's own kernel: pickTemplate chose a template for it. Without it,
+    // placement.unreported_guest_kernel would read the probe as a legacy-kernel
+    // boot and refuse every host that stages another kernel.
     const placement = await scheduleOnHost(hostId, {
       cpu: PROBE_CPU, ramMb: PROBE_RAM_MB, diskGb: PROBE_DISK_GB, allowCordoned: true,
+      guestKernel: row.guest_kernel ?? null,
     });
     if (!placement) {
       console.warn(`[probation] host ${hostId} has no capacity for a probe; will retry after backoff`);

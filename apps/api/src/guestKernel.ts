@@ -18,9 +18,20 @@
 // placement requires them to match. Unknown on either side is compatible: a
 // template from before this was recorded, or a host whose agent predates the
 // report, keeps exactly the placement it had.
+//
+// Unless placement.unreported_guest_kernel names the kernel "unknown" means.
+// Prod 2026-10-15: a 6.8.0-100 host joined a fleet whose other four hosts run
+// agents too old to report (they all stage 6.8.0-88). Fail-open let it through
+// both ways: every pre-stamp template went to the new host (60/60 creates
+// failed there), and the three templates it built went to the silent 6.8.0-88
+// hosts (58/58 failed). With the key set, an unreported host and an unstamped
+// template both count as that kernel, so neither direction can mismatch.
 
 import { sql, type SQL } from 'drizzle-orm';
 import { hosts } from './db/schema';
+// A namespace import, read defensively: many unit tests mock ./config with only
+// the keys they need, and a placement predicate must not throw under them.
+import * as config from './config';
 
 // "6.8.0-100-generic", "7.0.0-29-generic", "6.8.0-1012-aws", "6.8.12+deb13-amd64".
 // A version starts with a digit and has a dot — ELF's "version 1" (what `file`
@@ -36,14 +47,29 @@ export function normalizeGuestKernel(v: unknown): string | null {
 }
 
 /**
+ * The kernel an unreported host or an unstamped template is taken to stage
+ * (placement.unreported_guest_kernel), or null for fail-open. Read per call.
+ */
+export function unreportedGuestKernel(): string | null {
+  try {
+    return normalizeGuestKernel(config.cfgString(config.K.UNREPORTED_GUEST_KERNEL));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Placement predicate: the host may boot a template built for `guestKernel`.
  * Inert (TRUE) when the template's kernel is unknown; a host that has not
  * reported one stays eligible (fail-open for the rollout, like every other
- * capability an older agent does not send).
+ * capability an older agent does not send). With unreportedGuestKernel() set,
+ * both unknowns are that kernel instead.
  */
 export function guestKernelGate(guestKernel: string | null | undefined): SQL {
-  const k = normalizeGuestKernel(guestKernel);
+  const assumed = unreportedGuestKernel();
+  const k = normalizeGuestKernel(guestKernel) ?? assumed;
   if (!k) return sql`TRUE`;
+  if (assumed) return sql`(COALESCE(${hosts.guestKernel}, ${assumed}) = ${k})`;
   return sql`(${hosts.guestKernel} IS NULL OR ${hosts.guestKernel} = ${k})`;
 }
 
@@ -53,8 +79,9 @@ export function guestKernelGate(guestKernel: string | null | undefined): SQL {
  * /migrate, peer replicas) instead of through schedule().
  */
 export function guestKernelCompatible(templateKernel: string | null | undefined, hostKernel: string | null | undefined): boolean {
-  const k = normalizeGuestKernel(templateKernel);
-  const h = normalizeGuestKernel(hostKernel);
+  const assumed = unreportedGuestKernel();
+  const k = normalizeGuestKernel(templateKernel) ?? assumed;
+  const h = normalizeGuestKernel(hostKernel) ?? assumed;
   return !k || !h || h === k;
 }
 
@@ -63,5 +90,7 @@ export function guestKernelCompatible(templateKernel: string | null | undefined,
  * and template kernel columns, for raw-SQL target choice (template prewarm).
  */
 export function guestKernelMatchSql(hostKernel: SQL, templateKernel: SQL): SQL {
+  const assumed = unreportedGuestKernel();
+  if (assumed) return sql`(COALESCE(${hostKernel}, ${assumed}) = COALESCE(${templateKernel}, ${assumed}))`;
   return sql`(${templateKernel} IS NULL OR ${hostKernel} IS NULL OR ${hostKernel} = ${templateKernel})`;
 }
