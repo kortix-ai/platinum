@@ -841,19 +841,25 @@ func VerifyL3(d *Doc, e IP6Egress) error {
 // no rule carrying any other guest-IPv6 tag. Rule text varies by nft version,
 // so the tag stands in for it; IP6Rules is what the unit tests pin.
 func (d *Doc) verifyTagged(chain string, rules []string) error {
-	want := IP6Tag(rules)
+	return d.verifyTaggedPrefix(chain, ip6CommentPrefix, rules, IP6Tag)
+}
+
+// verifyTaggedPrefix is verifyTagged for any family of generation-tagged rules:
+// those whose comment starts with prefix, tagged by tag(rules).
+func (d *Doc) verifyTaggedPrefix(chain, prefix string, rules []string, tag func([]string) string) error {
+	want := tag(rules)
 	n := 0
 	for _, it := range d.Nftables {
-		if it.Rule == nil || it.Rule.Chain != chain || !strings.HasPrefix(it.Rule.Comment, ip6CommentPrefix) {
+		if it.Rule == nil || it.Rule.Chain != chain || !strings.HasPrefix(it.Rule.Comment, prefix) {
 			continue
 		}
 		if it.Rule.Comment != want {
-			return fmt.Errorf("holds guest IPv6 rules %q, want %q", it.Rule.Comment, want)
+			return fmt.Errorf("holds rules %q, want %q", it.Rule.Comment, want)
 		}
 		n++
 	}
 	if n != len(rules) {
-		return fmt.Errorf("holds %d of the %d guest IPv6 rules tagged %q", n, len(rules), want)
+		return fmt.Errorf("holds %d of the %d rules tagged %q", n, len(rules), want)
 	}
 	return nil
 }

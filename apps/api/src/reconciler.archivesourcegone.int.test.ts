@@ -18,10 +18,22 @@ const row = async () => (await pg!`SELECT state, deleted_at, error_message FROM 
 
 // Put SBX in 'archiving' with a single latest sandbox.archive command of the given
 // status/error. archive_s3_key controls the success path's "did the key land" guard.
-const setup = async (o: { status: string; err?: string | null; s3key?: string | null }) => {
+const setup = async (o: { status: string; err?: string | null; s3key?: string | null; snapRefs?: boolean }) => {
   await pg!`DELETE FROM host_commands WHERE sandbox_id = ${SBX}`;
   await pg!`UPDATE sandboxes SET state = 'archiving', deleted_at = NULL, error_message = NULL,
             archive_s3_key = ${o.s3key ?? null} WHERE id = ${SBX}`;
+  // A complete stop-snapshot in the CAS (the cheap restorable shape; see
+  // snapRefsRestorable in destruction.ts). A re-placed resume and unarchive both
+  // rebuild the jail from these refs, so the local files are not the only copy.
+  if (o.snapRefs) {
+    await pg!`UPDATE sandboxes SET snap_refs_descriptor_key = 'snap/x/resume-v2.json', snap_refs_generation = 'g1',
+              snap_refs_bucket = 'cas', snap_refs_rootfs_key = 'snap/x/rootfs', snap_refs_mem_key = 'snap/x/mem',
+              snap_refs_sidecar_key = 'snap/x/sidecar', snap_refs_sidecar_size = 1 WHERE id = ${SBX}`;
+  } else {
+    await pg!`UPDATE sandboxes SET snap_refs_descriptor_key = NULL, snap_refs_generation = NULL, snap_refs_bucket = NULL,
+              snap_refs_rootfs_key = NULL, snap_refs_mem_key = NULL, snap_refs_sidecar_key = NULL, snap_refs_sidecar_size = NULL
+              WHERE id = ${SBX}`;
+  }
   await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, error_message, created_at, finished_at, max_attempts)
             VALUES (${'cmd_arch_' + Math.random().toString(36).slice(2)}, ${HOST}, ${SBX}, 'sandbox.archive',
                     '{}'::jsonb, ${o.status}, ${o.err ?? null}, now(), now(), 3)`;
@@ -69,4 +81,26 @@ dbTest('successful archive (done + s3 key) → archived (normal path unaffected)
   const r = await row();
   expect(r.state).toBe('archived');
   expect(r.deleted_at).toBeNull();
+});
+
+dbTest('source-gone archive WITH a complete CAS stop-snapshot → archived (restorable), NOT terminalized', async () => {
+  // Prod 2026-10-11..14: all 21 rows this branch terminalized held a complete
+  // stop-snapshot. The local jaildir was gone (a re-placed resume had moved on),
+  // the CAS copy was not — deleting them destroyed restorable sandboxes.
+  await setup({ status: 'failed', err: 'archive tar: exit status 2: tar: sbx: Cannot stat: No such file or directory', snapRefs: true });
+  await reconcileStuckArchive();
+  const r = await row();
+  expect(r.deleted_at).toBeNull();
+  expect(r.state).toBe('archived');
+});
+
+dbTest('source-gone archive WITH only a completed S3 backup → kept (no deleted_at), not looped', async () => {
+  await setup({ status: 'failed', err: 'archive tar: exit status 2: tar: sbx: Cannot stat: No such file or directory' });
+  await pg!`UPDATE sandboxes SET backup_s3_key = 's3://bucket/backup.tar', backup_state = 'completed' WHERE id = ${SBX}`;
+  await reconcileStuckArchive();
+  const r = await row();
+  expect(r.deleted_at).toBeNull();
+  expect(r.state).toBe('failed-start');
+  expect(String(r.error_message)).toContain('completed S3 backup');
+  await pg!`UPDATE sandboxes SET backup_s3_key = NULL, backup_state = NULL WHERE id = ${SBX}`;
 });

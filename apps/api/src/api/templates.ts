@@ -26,6 +26,7 @@ import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
+import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
@@ -58,6 +59,16 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 // destroy build reproducibility. We reject both the template version and the
 // image tag (whichever follows the last `:`) against this set.
 const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+
+// A template delete asks every ready host for a cas.gc so the dead template's
+// chunks leave the disk promptly. A host that already had one enqueued this
+// recently is skipped: a sweep run again minutes later finds almost nothing new,
+// because a chunk younger than the host's 2 h safety window is never swept and
+// the host's own 6 h periodic sweep collects the rest. Not skipping was a herd:
+// one org deleting a template every minute or two (prod 2026-10-14) put the
+// whole fleet's live-set request on the database at once, every time, until
+// those requests hit the statement timeout together.
+export const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
 
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
@@ -133,10 +144,19 @@ export async function pickHealthyBuildHost(
   // fleet-wide cordon means builds 503 outright. The two-tier liveness below
   // exists for exactly that reason: this path is deliberately reluctant to fail
   // the caller.
+  //
+  // A DEDICATED pool is an exclusion, not a preference (hostPools.ts): a build
+  // names no pool, so it goes to the general fleet like any unpooled create.
+  // PROD 2026-10-15: the new fast-pool host (guest kernel 6.8.0-100, the fleet
+  // runs 6.8.0-88) had the freshest heartbeat and took Kortix builds within
+  // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
+  // then failed to boot on every general host ("cold-boot exhausted 3
+  // host(s)"), and the builds ate capacity the pool exists to keep free.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
       SELECT id, region FROM hosts
        WHERE state='ready'
+         AND pool = ${GENERAL_POOL}
          AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
          ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
          AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
@@ -779,6 +799,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: 'stateful',
       captureCondition: body.capture_condition ?? parent.captureCondition,
       captureEnv: body.capture_env ?? null,
+      // Same rootfs, so the same single guest kernel it boots on.
+      guestKernel: parent.guestKernel,
       buildSpec: { derived_from: parent.id },
     });
     await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
@@ -1245,6 +1267,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture: src.capture,
       captureCondition: src.captureCondition,
       captureEnv: src.captureEnv,
+      // Files are replaced inside the source's rootfs; its kernel modules — and
+      // so the one guest kernel it boots on — carry over (guestKernel.ts).
+      guestKernel: src.guestKernel,
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
@@ -1670,9 +1695,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return;
       }
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`) as any[];
+      const recentlySwept = new Set((await db.execute(sqlExpr`
+        SELECT DISTINCT host_id FROM host_commands
+         WHERE op = 'cas.gc'
+           AND created_at > now() - make_interval(mins => ${TEMPLATE_DELETE_GC_COOLDOWN_MIN})`) as any[])
+        .map((r) => r.host_id));
       for (const h of ready) {
         await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });
-        await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+        if (!recentlySwept.has(h.id)) {
+          await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+        }
       }
     };
     await evictRootfs();

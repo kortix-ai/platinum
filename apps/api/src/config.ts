@@ -168,6 +168,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // only be written by replacing limits.org_overrides whole — a read-modify-write
   // across every org's settings — so the capability existed and was unusable.
   'regions',
+  // A dedicated host pool is granted per org too (orgMayUsePool), for the same
+  // reason: a reserved pool any org can name is not reserved.
+  'pools',
   'apps',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
@@ -851,6 +854,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // (see shouldSkipSpawnLock / the create-tx comment), which is exactly why
   // the admin path already skips it.
   'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot. That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
   // EXPERIMENTAL apps — GitHub App creds for the zero-friction "connect GitHub"
@@ -1741,6 +1745,30 @@ export function orgMayUseRegion(orgId: string | null | undefined, region: string
   if (!region) return true;                       // no region asked for → placement decides
   if (region === PT_HOME_REGION_FOR_GRANTS) return true;
   return orgGrantedRegions(orgId).includes(region);
+}
+
+/** The DEDICATED host pools (src/hostPools.ts) this org may place into:
+ *  limits.org_overrides[orgId].pools, e.g. {"pools":["fast"]}.
+ *
+ *  Same opt-in posture as regions. A dedicated pool exists to be reserved for
+ *  the caller it was bought for (Vulcan's CI runners on the fast hosts); if any
+ *  org could name it, the first customer to guess "fast" would take the
+ *  capacity the pool exists to keep free. Absent or malformed = no grant. */
+export function grantedPoolsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.pools;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x).map((x) => x.toLowerCase()) : [];
+}
+
+export function orgGrantedPools(orgId: string | null | undefined): string[] {
+  try { return grantedPoolsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** True when this org may ask for `pool`. No pool and 'general' need no grant. */
+export function orgMayUsePool(orgId: string | null | undefined, pool: string | null | undefined): boolean {
+  if (!pool || pool === 'general') return true;
+  return orgGrantedPools(orgId).includes(pool);
 }
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else
