@@ -89,7 +89,8 @@ const (
 	// slowed under GC pressure, three timeouts stood each endpoint down for
 	// defaultOpenFor, and ~72k timeouts became ~10.9M reads sent straight to S3
 	// while the nodes still answered most requests in time. A node we cannot
-	// reach at all still earns the full window.
+	// reach at all still earns the full window, and one whose every probe
+	// times out backs off to it (see endpointState.slowOpens).
 	defaultReadSlowOpenFor = 1 * time.Second
 	// Every suppression window above is a fixed duration, and a fleet of hosts
 	// that all back off for exactly the same interval comes back at exactly the
@@ -267,6 +268,12 @@ type endpointState struct {
 	failures  int
 	openUntil time.Time
 	probing   bool
+	// slowOpens counts consecutive slow windows with no answered read between
+	// them. Each doubles the next slow window up to the full openFor, so a node
+	// that is merely slow keeps the short window while one that stopped
+	// answering altogether (its pooled connections time out rather than
+	// refuse) backs off to the full window within about that long.
+	slowOpens int
 	// Fill failures have their own suppression window. A full or write-broken
 	// cache node must not poison its healthy read circuit, but producers also
 	// must not pay one timeout for every chunk after a node stops accepting PUTs.
@@ -403,6 +410,7 @@ func (e *endpointState) success() {
 	e.failures = 0
 	e.openUntil = time.Time{}
 	e.probing = false
+	e.slowOpens = 0
 	e.mu.Unlock()
 }
 
@@ -412,6 +420,27 @@ func (e *endpointState) abandoned() {
 	e.mu.Lock()
 	e.probing = false
 	e.mu.Unlock()
+}
+
+// slowFailure is failure for a read that timed out: the window starts at base
+// and doubles per consecutive slow window, capped at max.
+func (e *endpointState) slowFailure(now time.Time, openAfter int, base, max time.Duration, window func(time.Duration) time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.failures++
+	e.probing = false
+	if e.failures < openAfter {
+		return
+	}
+	d := base
+	for i := 0; i < e.slowOpens && d < max; i++ {
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	e.slowOpens++
+	e.openUntil = now.Add(window(d))
 }
 
 func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Duration) {
@@ -795,11 +824,11 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 		default:
 			// A caller that walked away says nothing about the endpoint.
 			if ctx.Err() == nil {
-				openFor := c.openFor
 				if errors.Is(err, context.DeadlineExceeded) {
-					openFor = defaultReadSlowOpenFor
+					ep.slowFailure(time.Now(), c.openAfter, defaultReadSlowOpenFor, c.openFor, c.window)
+				} else {
+					ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
 				}
-				ep.failure(time.Now(), c.openAfter, c.window(openFor))
 			} else {
 				ep.abandoned()
 			}
