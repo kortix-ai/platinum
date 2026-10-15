@@ -1339,27 +1339,30 @@ export async function cordonUnhealthyHosts(): Promise<void> {
         FROM hosts h
        WHERE h.state = 'ready'
          AND (h.metadata->>'cordoned') = 'true'
-         -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
-         -- health say nothing about whether pt-vms.slice is loaded. It is
-         -- lifted only by the host reporting vmSlice=true on a heartbeat
-         -- (see cgroupIsolationCordon in api/hosts.ts).
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
-         -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
-         -- say nothing about a CPU throwing uncorrected cache errors, and
-         -- silicon does not heal. Cleared by an operator, after an RMA.
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
-         -- Nor a probation cordon, and for a subtle reason: this step clears
-         -- on the ABSENCE of failures, but a cordoned host is given no work,
-         -- so absence is guaranteed. It would lift probation having proven
-         -- nothing — precisely the false confidence that let the scheduler
-         -- load .125 seven seconds after it came back on 2026-08-05.
-         -- Probation is lifted only by verifyProbationHosts(), which boots a
-         -- real sandbox on the host and requires it to succeed.
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'probation'
-         -- Nor an edge cordon: boot health and disk say nothing about whether
-         -- the host's edge proxy answers on :80. It is lifted by the edge
-         -- probe in hostHealth.ts the moment the proxy responds again.
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'edge_down'
+         -- ONLY the cordons this step can judge: the ones the reconciler itself
+         -- places on boot and disk health (slow_boot / disk_pressure above,
+         -- boot_health in 3.8b), plus a reason-less legacy cordon. An ALLOW-list.
+         --
+         -- It was a deny-list of reasons NOT to clear, which made every other
+         -- cordon clearable by default: an operator's ("maintenance",
+         -- "retired", "investigating") and any new subsystem's that forgot to
+         -- add itself here. There is no cordon route (only /uncordon), so an
+         -- operator cordons by writing these keys, and this step lifted that
+         -- within one pass on any host with healthy disk and no failures.
+         -- Seen on the bench 2026-10-14: a host cordoned by hand (reason
+         -- "retired_for_epyc8") was "recovered → returned to scheduling" on the next pass,
+         -- about a minute later, and took half of the next run's sandboxes.
+         --
+         -- The reasons the deny-list used to name, and why none is ours:
+         --   cgroup_isolation  lifted by the host reporting vmSlice=true
+         --                     (cgroupIsolationCordon in api/hosts.ts)
+         --   host_reset        silicon does not heal; an operator, after an RMA
+         --   probation         this step clears on the ABSENCE of failures, but a
+         --                     cordoned host gets no work, so absence proves
+         --                     nothing (.125, 2026-08-05); verifyProbationHosts()
+         --                     boots a real sandbox instead
+         --   edge_down         lifted by the edge probe in hostHealth.ts
+         AND COALESCE(h.metadata->>'cordonReason', '') IN ('', 'slow_boot', 'disk_pressure', 'boot_health')
          AND ${regionScope(sql`h.region`)}
     )
     UPDATE hosts h

@@ -72,6 +72,12 @@ type fakeS3 struct {
 	// failing this way must be nothing more than a missed refresh.
 	copyStatus int
 
+	// unreadable marks keys whose metadata is served but whose bytes are not:
+	// HEAD answers normally, a GET sends its headers and then no body, so the
+	// client sees an unexpected EOF. Prod 2026-10-14, chunk c6a050d2…, exactly.
+	// A PUT to the key replaces the bytes and clears the mark.
+	unreadable map[string]bool
+
 	// Concurrency instrumentation for the fetch-budget tests. `delay` holds each
 	// chunk GET open long enough that overlapping requests actually overlap;
 	// chunkInflight/chunkPeak track how many are in the handler at once. Chunk
@@ -234,6 +240,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		body = decodeAwsChunked(r, body)
 		f.mu.Lock()
+		delete(f.unreadable, key)
 		f.objs[key] = append([]byte(nil), body...)
 		if f.mtimes == nil {
 			f.mtimes = map[string]time.Time{}
@@ -251,6 +258,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && r.Method == http.MethodGet {
 		f.gets++
 	}
+	broken := f.unreadable[key]
 	gets := f.gets
 	hook := f.beforeGet
 	mtime := f.mtimeLocked(key)
@@ -285,6 +293,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Last-Modified", mtime.Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
 	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if broken {
+		// Headers promise len(body) bytes; returning without writing any makes
+		// the server close the connection, which the client reads as EOF.
 		w.WriteHeader(http.StatusOK)
 		return
 	}

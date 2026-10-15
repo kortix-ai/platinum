@@ -339,6 +339,14 @@ function validateCompactReadFrom(v: unknown): string | null {
   return null;
 }
 
+// placement.unreported_guest_kernel. The same shape guestKernel.ts accepts from
+// a host (KVER_RE there; not imported, because guestKernel.ts reads this module).
+function validateGuestKernelSetting(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (s === '' || /^[0-9]+\.[0-9][0-9A-Za-z._+~-]{0,127}$/.test(s)) return null;
+  return `must be empty or a kernel version like 6.8.0-88-generic, got ${JSON.stringify(v)}`;
+}
+
 import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
 
 export const BILLING_MODES = ['off', 'shadow', 'live'] as const;
@@ -958,6 +966,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
   'placement.resume_flap_host_cap': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'A stopped box whose resume keeps being REFUSED for a guest-IP conflict is re-placed onto another host each retry. When the conflict is a stale/leaked host-agent reservation (no live neighbour actually holds the IP) relocating does not help: the reservation follows the box, and each hop tears down its process and leaks the reservation onto one more host (prod 2026-10-13: ~1,003 boxes walking all 5 hosts, 30+ hops). Once a box has (re)started across this many DISTINCT hosts in the last 10 minutes, a further relocate for a stale-IP conflict is suppressed and it is held on its source to settle. A live IP neighbour or a dead/unreachable source still relocates. Read per-call; set very high to disable the guard.' },
   'placement.unarchive_home_spill_max': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'Max in-flight (pending + in_progress) sandbox.unarchive commands a /start restore lets pile on the archived box ORIGINAL host before spilling to the scheduler, which spreads the overflow across same-CPU-family hosts that can fetch from S3. /start re-homes an archived box to its prior host for CPUID and local-snap reasons, but a burst serializes behind that host 2-wide heavyOpsGate (prod 2026-10-13: 18 unarchives piled on one host, ~9-min tail while peers were idle). Spilling trades a one-time S3 refetch on another host for parallelism. Set very high to disable (pure affinity). Only applies when the archive has an S3 key and a target host can fetch it; read per-call so it retunes live like ram_alloc_ratio.' },
+  'placement.unreported_guest_kernel': { type: 'string', default: '', category: 'placement', validate: validateGuestKernelSetting, description: 'The guest kernel (e.g. 6.8.0-88-generic) that a host NOT reporting one, and a template built before kernels were recorded, are taken to stage. Empty (the default) = unknown is compatible with everything, the rollout behaviour. A template boots only on a host staging its own guest kernel (pt-init loads vsock from /lib/modules/$(uname -r)), and fail-open lets a host with a NEW kernel take every legacy template, and its builds land on silent legacy hosts: prod 2026-10-15, a 6.8.0-100 host joined four unreporting 6.8.0-88 hosts and 118 creates failed in 2 h. Set it to the kernel the unreporting hosts actually stage. Read per-call.' },
   'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
 };
 
@@ -1102,6 +1111,7 @@ export const K = {
   RESUME_FLAP_HOST_CAP: 'placement.resume_flap_host_cap',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
+  UNREPORTED_GUEST_KERNEL: 'placement.unreported_guest_kernel',
   // Collapse redundant/sequential round trips in the create spawn transaction
   // (reuse the already-read host row for snapshot presence; pipeline the plain
   // path's sandbox INSERT + watermark + host_commands enqueue as one round trip

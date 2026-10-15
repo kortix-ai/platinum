@@ -2703,16 +2703,25 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-flight stat check + reflink-clone path see a normal file.
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
-			if err := heavyOp(func() error {
-				// Bucket from the payload; empty => this host's own (unchanged today).
-				return casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}),
-					p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
-			}); err != nil {
-				errMsg = fmt.Sprintf("template materialize failed: %v", err)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-				break
+			// A hot template needs a stat and one manifest HEAD, not a heavy-op
+			// slot. Snapshot fetches hold both slots for seconds, and on prod
+			// (one day to 2026-10-14) 91 creates waited there p50 8.6 s, max 32 s,
+			// for a template already on disk. Only a create that has bytes to
+			// move queues; when Fresh says no, the path below is unchanged.
+			if casMat.Fresh(ctx, p.ManifestS3Bucket, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes) {
+				log.Printf("[perf] %s materialize=%dms (template=%s gate=skipped)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
+			} else {
+				if err := heavyOp(func() error {
+					// Bucket from the payload; empty => this host's own (unchanged today).
+					return casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}),
+						p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+				}); err != nil {
+					errMsg = fmt.Sprintf("template materialize failed: %v", err)
+					stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+					break
+				}
+				log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
 			}
-			log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
 		//
@@ -2790,6 +2799,14 @@ func handle(ctx context.Context, c hostCommand) {
 				// startVM itself failed (bad rootfs/kernel/TAP) — not a vsock stall.
 				// These aren't helped by a relaunch on the same inputs; fail now.
 				break
+			}
+			// Templates already present across an agent upgrade never pass through
+			// post-materialize compaction. The first create is the demand signal:
+			// enqueue after its clone so the measured ~4.9 s rewrite never delays
+			// this create, while later creates avoid the ~350 ms fragmented reflink.
+			_, rootVol := volRootDisk(p.SandboxID)
+			if casMat != nil && !rootVol {
+				casMat.ScheduleTemplateCompaction(p.TemplateID, p.RootfsPath)
 			}
 			tReady := time.Now()
 			ready = waitForGuestReady(p.SandboxID, attemptDeadlines[attempt-1])
@@ -5401,7 +5418,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
-	ensureRootfsJournal(sandboxID, overlayPath) // rootfs_journal.go
+	if ensureRootfsJournal(sandboxID, overlayPath) && rootfsPath != overlayPath { // rootfs_journal.go
+		scheduleTemplateJournal(rootfsPath) // template_journal.go: the next clone of it inherits the journal
+	}
 	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
 	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
 	// load-bearing: Node reads NODE_EXTRA_CA_CERTS only at process startup, and
