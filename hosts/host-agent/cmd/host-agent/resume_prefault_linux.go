@@ -3,6 +3,7 @@
 package main
 
 import (
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -38,6 +39,34 @@ func dataExtents(fd int, size int64) (exts []fileExtent, dataBytes int64) {
 		off = holeStart
 	}
 	return exts, dataBytes
+}
+
+// warmDataExtents reads only the allocated byte ranges of f, so they land in the
+// page cache, and returns the bytes read. ok is false when the filesystem cannot
+// report holes (SEEK_DATA answers EINVAL); the caller then reads the whole file.
+// A file that is all hole (SEEK_DATA answers ENXIO at 0) reads nothing.
+func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
+	fd := int(f.Fd())
+	if _, err := unix.Seek(fd, 0, unix.SEEK_DATA); err != nil && err != unix.ENXIO {
+		return 0, false
+	}
+	exts, _ := dataExtents(fd, size)
+	buf := make([]byte, 4<<20)
+	for _, e := range exts {
+		for off, end := e.off, e.off+e.length; off < end; {
+			n := int64(len(buf))
+			if rem := end - off; rem < n {
+				n = rem
+			}
+			m, err := f.ReadAt(buf[:n], off)
+			read += int64(m)
+			if m <= 0 || (err != nil && err != io.EOF) {
+				break
+			}
+			off += int64(m)
+		}
+	}
+	return read, true
 }
 
 // warmStopSnapMemoryAsync bulk-reads the resume memory image into the host page
