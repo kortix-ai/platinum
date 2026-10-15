@@ -43,7 +43,9 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     // hand replica below, which deliberately has no second copy to drift.
     [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
-    [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
+    // ::float8: an untyped bind of a fractional ratio (1.3) is inferred as the
+    // integer column's type and 500s every create (cpuAllocRatio.float8.test.ts).
+    [/cpu_total \* \$\{cpuAllocRatio\(\)\}::float8 - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
     // with empty parens broke the moment the incoming sandbox started being
     // sized instead of charged a flat constant — the guard was still wired in.
