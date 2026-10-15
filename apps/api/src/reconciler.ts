@@ -43,6 +43,8 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { poolPlacementForSandbox } from './hostPools';
+import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
@@ -65,7 +67,7 @@ import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
-import { RESTORABLE, snapRefsRestorable } from './destruction';
+import { RESTORABLE, restorable, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
 
 /**
@@ -424,6 +426,21 @@ export async function findHardResetHosts(): Promise<any[]> {
 }
 
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
+  // SPREAD KNOB (live via app_config, ~20s refresh, no deploy). Default 0 =
+  // disabled = the historical behaviour below (fill a host to archiveGate
+  // capacity in one cycle). When > 0 it caps NEW claims per host per cycle so a
+  // due cohort drains over several ticks instead of waking the host out of its
+  // /commands/poll wait all at once — see backup.max_new_claims_per_host_per_cycle
+  // in config.ts for why this never skips a due backup and cannot reduce
+  // steady-state throughput (the binding constraint is the host drain rate, not
+  // the claim rate). It is a REST, not an exclusion: the uncapped rows are the
+  // lowest-priority of this host's queue (the ORDER BY puts critical-first /
+  // never-backed-up at rn 1..), so the cap can only defer an already-safe copy
+  // by a cycle or two, never a durability-floor one.
+  const perCycleCap = Math.max(0, Math.floor(cfgNumber(K.BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE)));
+  const perHostBudget = perCycleCap > 0
+    ? sql`LEAST(${BACKUP_INFLIGHT_PER_HOST} - busy, ${perCycleCap})`
+    : sql`${BACKUP_INFLIGHT_PER_HOST} - busy`;
   const rows = await db.execute(sql`
     WITH live AS (${LIVE_BACKUP_CMDS}),
     inflight AS (SELECT host_id, count(*) AS n FROM live GROUP BY host_id),
@@ -595,7 +612,12 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
        -- above already produces — kept in both places because that predicate is
        -- one of the five documented rules and should not become load-bearing by
        -- accident.
-       WHERE rn <= ${BACKUP_INFLIGHT_PER_HOST} - busy
+       --
+       -- perHostBudget is (BACKUP_INFLIGHT_PER_HOST - busy) unless the spread
+       -- knob is on, in which case it is LEAST(that, cap): the free-slot count
+       -- is never exceeded (so the in-flight invariant is unchanged) and the cap
+       -- only ever LOWERS how many of the free slots are filled THIS cycle.
+       WHERE rn <= ${perHostBudget}
     )
     -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
     -- but before this UPDATE obtains the row lock; re-check the terminal fence
@@ -2670,11 +2692,13 @@ const rebalanceFailedUntil = new Map<string, number>();
  * See the selection notes in rebalanceFleet; exported so the filter runs
  * against real Postgres in rebalance.int.test.ts.
  */
-export async function rebalanceCandidates(sourceHostId: string, limit: number, skipIds: string[] = []): Promise<Array<{ id: string; internal_ip: string | null }>> {
+export async function rebalanceCandidates(sourceHostId: string, limit: number, skipIds: string[] = []): Promise<Array<{ id: string; internal_ip: string | null; guest_kernel: string | null }>> {
   const { REBALANCE_ARCHIVE_HORIZON_HOURS } = await import('./rebalance');
   const skipArr = `{${skipIds.join(',')}}`;
   return await db.execute(sql`
-    SELECT id, internal_ip FROM ${sandboxes}
+    SELECT id, internal_ip,
+           (SELECT t.guest_kernel FROM templates t WHERE t.id = ${sandboxes}.template_id) AS guest_kernel
+      FROM ${sandboxes}
      WHERE host_id = ${sourceHostId} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -2760,7 +2784,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // fullest host fell out of the plan the moment it crossed 90% and only an
   // operator drain could move its stopped sandboxes (prod node-5, 2026-09-16).
   const rows = await db.execute(sql`
-    SELECT h.id, h.public_ip, h.family, h.region,
+    SELECT h.id, h.public_ip, h.family, h.region, h.guest_kernel,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
                         / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
            ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS disk_cordoned
@@ -2769,6 +2793,12 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
        AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true' OR (h.metadata->>'cordonReason') = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+       -- General fleet only (src/hostPools.ts). A dedicated pool is neither a
+       -- relief target for general boxes nor a source to level against them,
+       -- and planRebalance picks ONE source/target pair fleet-wide: letting an
+       -- empty fast host be "the emptiest" would stall every rebalance on the
+       -- cross-pool refusal in migrationCompatReason.
+       AND h.pool = 'general'
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
@@ -2776,6 +2806,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
+  const hostKernel = new Map<string, string | null>(rows.map((h) => [h.id as string, h.guest_kernel ?? null]));
 
   // Backing off from a source whose movable rows were ALL guest-IP-blocked last
   // cycle — skip the expensive movable-fetch + per-candidate IP probes rather
@@ -2851,8 +2882,15 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       // stopped rows while the source kept filling (prod 2026-09-18: node-1 at
       // 67%, 1,608 skips of 8 rows in 45 min, all naming the one emptiest host,
       // moved=0). The drain pass already falls back this way (guestIpPlacement.ts).
+      // Only a relief target that boots the template's guest kernel (guestKernel.ts).
+      const receivers = plan.receivers.filter((h) => guestKernelCompatible(s.guest_kernel, hostKernel.get(h.id)));
+      if (!receivers.length) {
+        blocked++;
+        console.log(`[reconciler] rebalance: ${s.id} skipped — no relief target has guest kernel ${s.guest_kernel}`);
+        continue;
+      }
       const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-      const pick = pickTargetAvoidingGuestIp(plan.receivers, holders);
+      const pick = pickTargetAvoidingGuestIp(receivers, holders);
       if (!pick || holders.includes(pick.target.id)) {
         // Every relief target claims the address. Moving a STOPPED sandbox onto
         // one would only relocate the resume bounce, so leave it for a cycle
@@ -3690,7 +3728,9 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
     // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
-      SELECT id, internal_ip FROM ${sandboxes}
+      SELECT id, internal_ip,
+             (SELECT t.guest_kernel FROM templates t WHERE t.id = ${sandboxes}.template_id) AS guest_kernel
+        FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -3701,10 +3741,17 @@ export async function reconcileDrainingHosts(): Promise<void> {
         // The stop-snap carries the guest IP: a target that already claims it
         // refuses the resume and the user's start bounces (guestIpPlacement.ts).
         // Prefer the least-loaded target that does not hold it.
+        // Only a target that boots the template's guest kernel (guestKernel.ts):
+        // the stop-snap's rootfs carries that kernel's modules and no other.
+        const kernelTargets = targets.filter((h) => guestKernelCompatible(s.guest_kernel, h.guestKernel));
+        if (!kernelTargets.length) {
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} has no target with guest kernel ${s.guest_kernel} — leaving it`);
+          continue;
+        }
         const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-        const pick = pickTargetAvoidingGuestIp(targets, holders)!;
+        const pick = pickTargetAvoidingGuestIp(kernelTargets, holders)!;
         if (pick.avoided) {
-          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${targets[0].id} — target ${pick.target.id} instead`);
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${kernelTargets[0].id} — target ${pick.target.id} instead`);
         }
         await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
@@ -3881,22 +3928,29 @@ export async function restorePhantomReaped(): Promise<void> {
       }
     }
     const { schedule } = await import('./scheduler');
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const { templates: tpl } = await import('./db/schema');
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(sbxId, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
+      // The backup's rootfs carries the template's guest-kernel modules.
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) {
       console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
-      continue;
-    }
-    const { templates: tpl } = await import('./db/schema');
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) {
-      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
     let claimed = false;
@@ -4003,23 +4057,26 @@ export async function recreateHostManagedReaped(): Promise<void> {
 
   for (const row of rows) {
     const sbxId = row.id as string;
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     // Re-place onto a host that can RUN this runtime, not merely fit it — the
     // runner-kind gate is what keeps a cell off a host with no isolate runner.
     const sched = await schedule({
+      // Same host pool as before (src/hostPools.ts).
+      ...(await poolPlacementForSandbox(sbxId, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) {
       console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
-      continue;
-    }
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
     try {
@@ -4728,6 +4785,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
 //   archiving   + done   → archived (only once archive_s3_key landed, else the
 //                          row would be an unusable archive; leave for ops)
 //   archiving   + failed → stopped  (revert; data intact under host_id)
+/** RESTORABLE for the aliased `sandboxes s` row in reconcileStuckArchive. */
+const RESTORABLE_S = restorable('s');
+
 export async function reconcileStuckArchive(): Promise<void> {
   const un = await db.execute(sql`
     WITH latest AS (
@@ -4765,16 +4825,27 @@ export async function reconcileStuckArchive(): Promise<void> {
              -- + purges) to break the loop. ONLY on a genuine failure (status<>done);
              -- a benign "cannot stat" on a sub-file of a SUCCESSFUL archive stays
              -- 'archived' via the first branch.
+             -- The local files are gone, but a complete stop-snapshot in the CAS is
+             -- the copy a re-placed resume and sandbox.unarchive rebuild from. The
+             -- row is a restorable archive, not a loss (prod 2026-10-11..14: all 21
+             -- rows this branch deleted held one). 'archived' also ends the loop:
+             -- auto-archive and disk-pressure never pick an archived row.
+             WHEN l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')} THEN 'archived'
              WHEN l.error_message ILIKE '%cannot stat%' THEN 'failed-start'
              ELSE 'stopped'
            END,
-           -- DESTROY(reconciler-archive-source-gone): UNSAFE, tracked. "Unrecoverable"
-           -- is a claim about the LOCAL files; an S3 backup is a different key.
+           -- DESTROY(reconciler-archive-source-gone): guarded by RESTORABLE_S. Tombstone
+           -- only when nothing can restore the box: no CAS stop-snapshot and no
+           -- completed S3 backup. "Unrecoverable" is a claim about the LOCAL files.
            deleted_at = CASE
-             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' THEN NOW()
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S} THEN NOW()
              ELSE s.deleted_at END,
            stopped_at = COALESCE(s.stopped_at, NOW()),
            error_message = CASE
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')}
+               THEN 'archive source gone on host; kept as archived — restorable from its CAS stop-snapshot'
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${RESTORABLE_S}
+               THEN 'archive source gone on host; kept (not deleted) — restorable from its completed S3 backup'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%'
                THEN 'archive failed: sandbox files no longer exist on host (data lost) — terminalized to stop the retry loop'
              ELSE s.error_message END
@@ -5029,18 +5100,24 @@ export async function reconcileRestoringFailures(): Promise<void> {
     }
 
     // Pick a fresh host. Skip if none available; we'll try next cycle.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(row.id, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
+      // Only a host that boots the template's guest kernel (guestKernel.ts).
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) continue;
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) continue;
     const prevHostId = row.host_id;
     // Atomic: release old capacity, retarget the row, enqueue the new cmd.
     // If anything throws, the tx rolls back so we don't end up with split
@@ -5206,18 +5283,25 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     }
 
     // Pick a host that hasn't already failed this boot.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(row.id, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
+      // A cold boot from the template: only a host that boots its guest kernel
+      // (guestKernel.ts). With none free the row stays failed-start.
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) continue;
     const prevHostId = row.host_id;
     try {
       await db.transaction(async (tx) => {
@@ -5997,21 +6081,27 @@ export async function restoreLostStopSnap(): Promise<void> {
       continue;
     }
 
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(sbxId, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
-      continue;
-    }
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) {
-      console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
     let claimed = false;
@@ -6203,8 +6293,19 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
+      // The template first: its guest kernel bounds the hosts this can go to.
+      const { templates: tpl } = await import('./db/schema');
+      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+      if (!tplRow) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
+        continue;
+      }
       const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
+        // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+        // within its pool (spilling only if its fallback allows), an unpooled one
+        // never lands on a dedicated host.
+        ...(await poolPlacementForSandbox(sbxId, db)),
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,
@@ -6212,16 +6313,11 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // region-local, so a cross-region restore 404s).
         region: normalizeToPublicRegion(row.region) ?? undefined,
         minSecretPolicyV,
+        // The backup's rootfs carries the template's guest-kernel modules.
+        guestKernel: tplRow.guestKernel,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
-        continue;
-      }
-      const { templates: tpl } = await import('./db/schema');
-      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-      if (!tplRow) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
         continue;
       }
       // Retarget the sandbox and the restore command as one commit.

@@ -103,7 +103,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startSettlementShipper } from './billingSettlementShip';
 import { startAuditOutboxShipper } from './auditOutboxShip';
-import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
@@ -690,6 +690,23 @@ app.get('/install-cache-node.sh', async (c) => {
   return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
 });
 
+// /boot space preflight, embedded verbatim into /install.sh (see the stage that
+// runs it). It has to run BEFORE the installer's first apt-get, which is before
+// the host bundle (and the infra/ copy of this script) is downloaded, so the CP
+// inlines it. Read once per process, like the bundle snapshot. Missing file ⇒ the
+// stage degrades to a logged skip, i.e. exactly today's behaviour.
+const BOOT_SPACE_PREFLIGHT_SH: string = (() => {
+  const p = require('node:path');
+  const fs = require('node:fs');
+  try {
+    const sh: string = fs.readFileSync(p.resolve(process.cwd(), '..', '..', 'infra', 'scripts', 'boot-space-preflight.sh'), 'utf8');
+    return sh.endsWith('\n') ? sh : sh + '\n'; // the heredoc terminator must start its own line
+  } catch (error: any) {
+    console.error(`[control-plane] infra/scripts/boot-space-preflight.sh unavailable — /install.sh skips the /boot preflight: ${error?.message ?? error}`);
+    return '';
+  }
+})();
+
 // Detect the CP's own public IP once (cached) — the host firewalls :18048 to it
 // so only the CP can reach the vsock-rpc surface. Prefer the externally-visible
 // address (ipify = the source IP the host sees the CP dial from); fall back to the
@@ -729,7 +746,14 @@ app.get('/install.sh', async (c) => {
   // (has PT_VSOCK_PROXY_TOKEN). Single-box installs skip it entirely. Built here as
   // flat strings so the heredoc body stays one template (no nested escaping).
   const vsockToken = process.env.PT_VSOCK_PROXY_TOKEN ?? '';
-  const cpIp = vsockToken ? await cpPublicIp() : '';
+  // PT_CP_ADVERTISE_IP: the address hosts must allow :18048 from, when it is NOT
+  // the CP's public egress IP — a CP reachable only on a private network or a
+  // tailnet dials hosts from that address, so an ipify-derived allow rule drops
+  // every probe ("[host-health] CP->…:18048 probe failed", test rig 2026-10-14).
+  // Unset = today's auto-detect. Set but not an IPv4 = treated as undeterminable
+  // (no silent fallback to ipify: the operator said the public IP is wrong).
+  const cpAdvertiseIp = (process.env.PT_CP_ADVERTISE_IP ?? '').trim();
+  const cpIp = vsockToken ? (cpAdvertiseIp || await cpPublicIp()) : '';
   // Wire :18048 only with BOTH the proxy token AND a real CP IP for the firewall. A
   // blank cpIp must NOT emit PT_CP_IP='' — that would hard-abort the whole install
   // at the vsock stage (set -e + the script's required-var check). Degrade instead
@@ -740,7 +764,9 @@ app.get('/install.sh', async (c) => {
     // indistinguishable from a healthy idle host on every dashboard we have. The
     // only evidence was this line, in the installer's output, on the CP.
     capabilityLost('host.vsock.unwired',
-      'PT_VSOCK_PROXY_TOKEN is set but the CP public IP could not be determined, so :18048 wiring was skipped. '
+      (cpAdvertiseIp
+        ? 'PT_VSOCK_PROXY_TOKEN is set but PT_CP_ADVERTISE_IP is not an IPv4 address, so :18048 wiring was skipped. '
+        : 'PT_VSOCK_PROXY_TOKEN is set but the CP public IP could not be determined, so :18048 wiring was skipped. ')
       + 'Any host installed from this script will register and heartbeat but stay UNSCHEDULABLE — the scheduler '
       + 'gates on the vsock control channel — so the fleet silently loses that capacity.',
       { cpIp: cpIp || '(undetermined)' });
@@ -754,6 +780,7 @@ app.get('/install.sh', async (c) => {
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
 PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
+  PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\
   || echo "[install] WARN vsock-rpc setup failed — host registers but stays unschedulable until :18048 is wired"
 ` : '';
@@ -879,7 +906,7 @@ fi
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
-#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
+#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 
@@ -894,10 +921,20 @@ EXPECTED_SOURCE_VERSION="\$(printf %s '${installerSourceVersionB64}' | base64 -d
 PT_REGION="\${3:-\${PT_REGION:-eu-west}}"
 PT_ZONE="\${4:-\${PT_ZONE:-\${PT_REGION}-1}}"
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
+# HOST_IP (5th arg, or PT_HOST_IP): the address the CP reaches THIS host on, when
+# auto-detect (the public egress IP from ipify) is wrong — e.g. hosts enrolled
+# over a tailnet or private network. Used instead of auto-detect for
+# registration, the :18048 cert SAN, and host.env (PUBLIC_IP + PT_INTERNAL_IP,
+# which the CP prefers for :18048). Unset = auto-detect, unchanged.
+PT_HOST_IP="\${5:-\${PT_HOST_IP:-}}"
+if [ -n "\$PT_HOST_IP" ] && ! [[ "\$PT_HOST_IP" =~ ^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$ ]]; then
+  echo "[install] HOST_IP / PT_HOST_IP must be an IPv4 address (got: \$PT_HOST_IP)"; exit 4
+fi
 
 echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
 echo "[install]   target   = $INSTALL_DIR"
+[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (explicit; public-IP auto-detect off)"
 
 # Pre-flight
 [ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
@@ -917,6 +954,7 @@ command -v apt-get >/dev/null || { echo "[install] needs apt (Ubuntu/Debian)"; e
 # register will eventually create the row anyway.
 detect_hostname() { hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown; }
 detect_public_ip() {
+  if [ -n "\$PT_HOST_IP" ]; then echo "\$PT_HOST_IP"; return 0; fi
   curl -fsSL --max-time 5 https://api.ipify.org 2>/dev/null \\
     || curl -fsSL --max-time 5 https://ifconfig.me 2>/dev/null \\
     || echo ""
@@ -950,6 +988,11 @@ if [ ! -s "\$HOST_ID_FILE" ]; then
 fi
 HOST_ID=\$(cat "\$HOST_ID_FILE")
 
+# internalIp only when HOST_IP was given: an empty one would be stored as '' on
+# the first insert, and the CP's :18048 probe treats a non-NULL internal_ip as
+# the address to dial.
+HOST_IP_JSON=""
+if [ -n "\$PT_HOST_IP" ]; then HOST_IP_JSON='"internalIp":"'"\$PT_HOST_IP"'",'; fi
 announce() {
   local stage="\${1:-starting}"
   curl -fsS --max-time 5 -o /dev/null \\
@@ -962,7 +1005,7 @@ announce() {
   "installStage":"\$stage",
   "region":"\${PT_REGION:-eu-west}",
   "zone":"\${PT_ZONE:-eu-west-1}",
-  "publicIp":"\$(detect_public_ip)",
+  "publicIp":"\$(detect_public_ip)",\$HOST_IP_JSON
   "cpuTotal":\$(detect_cpu_total),
   "ramTotalMb":\$(detect_ram_total_mb),
   "diskTotalGb":\$(detect_disk_total_gb),
@@ -993,6 +1036,22 @@ trap 'kill \$ANNOUNCE_PID 2>/dev/null || true' EXIT
 
 stage()  { echo "\$1" > "\$PT_INSTALL_STAGE_FILE"; echo "[install] stage \$1"; }
 
+# /boot space preflight — BEFORE the first apt-get. A full /boot makes that
+# apt-get finish a pending initramfs configure, mkinitramfs hits ENOSPC, and the
+# installer dies here on a bare dpkg error (test rig, 2026-10-14: 469 MB /boot,
+# four kernels). The script removes only kernels that are neither running, nor
+# the GRUB default, nor the fleet pin, logs every package, runs
+# "dpkg --configure -a", and otherwise stops with an actionable message. On a
+# healthy /boot it changes nothing. Same file as infra/scripts/boot-space-preflight.sh
+# (inlined: the bundle isn't downloaded yet); 01-bootstrap.sh re-runs it.
+stage "0b/10 /boot space preflight"
+${BOOT_SPACE_PREFLIGHT_SH ? `PT_BOOT_PREFLIGHT_SH=\$(mktemp)
+cat > "\$PT_BOOT_PREFLIGHT_SH" <<'PT_BOOT_PREFLIGHT_EOF'
+${BOOT_SPACE_PREFLIGHT_SH}PT_BOOT_PREFLIGHT_EOF
+bash "\$PT_BOOT_PREFLIGHT_SH" </dev/null
+rm -f "\$PT_BOOT_PREFLIGHT_SH"
+` : `echo "[install] WARN this control plane has no infra/scripts/boot-space-preflight.sh — skipping the /boot preflight"
+`}
 # Pre-built host bundle: binaries + infra scripts only. No source code, no
 # Go toolchain needed on this host. Authenticated by the bootstrap token in an
 # Authorization header — NOT ?token=, which Cloudflare/Caddy access logs retain
@@ -1200,6 +1259,11 @@ ${[
   ['PT_HEARTBEAT_INTERVAL_S', process.env.PT_HEARTBEAT_INTERVAL_S],
 ].filter(([_, v]) => v).map(([k, v]) => `${k}=${heredocLiteral(String(v))}`).join('\n')}
 ${vsockEnv}EOF
+# Explicit HOST_IP: pin it so the post-reboot host-agent registers with it instead
+# of auto-detecting (PUBLIC_IP), and the CP dials :18048 on it (PT_INTERNAL_IP).
+if [ -n "\$PT_HOST_IP" ]; then
+  printf 'PUBLIC_IP=%s\\nPT_INTERNAL_IP=%s\\n' "\$PT_HOST_IP" "\$PT_HOST_IP" >> /etc/platinum/host.env
+fi
 chmod 0600 /etc/platinum/host.env
 umask 022
 
@@ -2852,7 +2916,7 @@ app.post('/internal/gc/chunk-manifests', async (c) => {
   // localGcHostId returns null and liveManifestKeys retains the previous
   // conservative all-non-archived pin set.
   const hostId = localGcHostId(c.get('auth') as AuthCtx | undefined);
-  return c.json({ manifests: await liveManifestKeys(hostId) });
+  return c.json({ manifests: await liveManifestKeysForHost(hostId) });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
