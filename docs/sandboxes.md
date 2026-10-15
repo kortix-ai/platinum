@@ -50,6 +50,8 @@ Common create fields:
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
 | `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
+| `pool` | — (general fleet) | Host pool to place on, e.g. `fast`. Without it the sandbox only ever lands on the general fleet; a dedicated pool is reserved for creates that name it, and must be enabled for your organization (`403 pool_not_enabled` otherwise). Region still applies within the pool. |
+| `pool_fallback` | `any` | With `pool`: `any` places on the general fleet when the pool has no room, `none` fails with the usual `503 no capacity`. The sandbox reports where it landed as `placedPool` (`placed_pool` on the create response) — `pool: "fast"` with `placedPool: "general"` is a spillover. |
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 | `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. |

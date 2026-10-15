@@ -626,6 +626,9 @@ dbTest('a volume debit counts once after a lost ack, and is pending, not debited
   const vol = `vol_vb_ack_${RUN}`;
   const balance = async () => Number((await pg!`SELECT balance_micros FROM credit_accounts WHERE org_id = ${org}` as any[])[0].balance_micros);
   const findings = async () => (await reconcileAccruals(db, { limit: 1000 })).findings.filter((f) => f.orgId === org);
+  // The samples bill up to two hours ahead, so late in a UTC day their receipts
+  // fall on tomorrow; read through it, or the reader's today-only window drops them.
+  const usage = () => getVolumeUsage(org, { untilMs: Date.now() + 3 * HOUR });
   let unlock = () => {};
   try {
     await billVolumes();
@@ -640,7 +643,7 @@ dbTest('a volume debit counts once after a lost ack, and is pending, not debited
     const [debit] = await pg!`SELECT key FROM billing_settlement_outbox WHERE org_id = ${org} AND target = 'debit'` as any[];
     await pg!`UPDATE billing_settlement_outbox SET shipped_at = NULL WHERE key = ${debit.key}`;
     expect(await findings()).toEqual([]);
-    expect((await getVolumeUsage(org)).total_pending_micros).toBe(0);
+    expect((await usage()).total_pending_micros).toBe(0);
     await pg!`UPDATE billing_settlement_outbox SET shipped_at = now() WHERE key = ${debit.key}`;
 
     // The wallet row is held past the settle lock timeout: the debit stays in the outbox.
@@ -662,13 +665,13 @@ dbTest('a volume debit counts once after a lost ack, and is pending, not debited
                                WHERE type = 'usage' AND metadata->>'meter' = 'volume_storage' AND created_at >= ${mark.at}` as any[];
     expect(second.debitedMicros).toBe(Number(taken.m));
     expect(start - await balance()).toBe(charged);
-    const held = await getVolumeUsage(org);
+    const held = await usage();
     expect(held.total_pending_micros).toBeGreaterThan(0);
     expect(held.total_debited_micros).toBe(charged);
     expect(await findings()).toEqual([]);
 
     await shipPendingSettlements(500, { ignoreBackoff: true });
-    const shipped = await getVolumeUsage(org);
+    const shipped = await usage();
     expect(shipped.total_pending_micros).toBe(0);
     expect(shipped.total_debited_micros).toBe(start - await balance());
     expect(shipped.total_debited_micros).toBe(charged + held.total_pending_micros);

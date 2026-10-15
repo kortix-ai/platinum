@@ -240,11 +240,14 @@ export const DESTROY_SITES = {
        + 'the org never asked about" — not a reader who assumes #633 handled it.',
   },
   'reconciler-archive-source-gone': {
-    file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
-    why: 'UNFIXED. Archive failing "cannot stat" terminalizes the row (#218, to break a 10-day retry loop). '
-       + 'The claim "the data is unrecoverable" is about the LOCAL files — it says nothing about an S3 '
-       + 'backup, which is a different key. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
+    file: 'reconciler.ts', sites: 1, safety: 'restorable-checked',
+    why: 'Archive failing "cannot stat" (local jaildir gone) tombstones the row ONLY when NOT RESTORABLE '
+       + '(no complete CAS stop-snapshot, no completed S3 backup). With a snapshot the row converges to '
+       + "'archived' (unarchive rebuilds from the refs); with only a completed backup it is kept as "
+       + "'failed-start' without deleted_at. Prod 2026-10-11..14: all 21 rows the old unguarded branch "
+       + 'tombstoned held a complete stop-snapshot. Original loop fix: #218.',
   },
+
   'reconciler-drifted-tombstone': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
     why: 'UNFIXED. deleted_at set + live state → state=deleted + sandbox.delete. It authors no tombstone, but it '
