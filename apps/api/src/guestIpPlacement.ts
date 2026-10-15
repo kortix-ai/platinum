@@ -28,6 +28,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { schedule } from './scheduler';
+import { poolPlacementOf } from './hostPools';
 
 /**
  * Sandbox states whose row claims its guest IP on its host: everything the
@@ -86,10 +87,13 @@ export function pickTargetAvoidingGuestIp<T extends { id: string }>(
  * only if that finds no capacity — the caller's request as given.
  */
 export async function scheduleAvoidingGuestIp(
-  req: Parameters<typeof schedule>[0],
-  sbx: { id: string; internalIp?: string | null; hostId?: string | null },
+  reqIn: Parameters<typeof schedule>[0],
+  sbx: { id: string; internalIp?: string | null; hostId?: string | null; pool?: string | null; poolFallback?: string | null },
   tag: string,
 ): Promise<Awaited<ReturnType<typeof schedule>>> {
+  // Every caller re-places an EXISTING sandbox, so it stays in that sandbox's
+  // host pool (src/hostPools.ts) unless the caller already decided the pool.
+  const req = reqIn.pool !== undefined ? reqIn : { ...reqIn, ...poolPlacementOf(sbx) };
   const holders = (await hostsHoldingGuestIp(sbx.internalIp, sbx.id)).filter((h) => h !== sbx.hostId);
   if (holders.length) {
     const sched = await schedule({ ...req, excludeHostIds: [...(req.excludeHostIds ?? []), ...holders] });

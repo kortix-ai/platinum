@@ -103,7 +103,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startSettlementShipper } from './billingSettlementShip';
 import { startAuditOutboxShipper } from './auditOutboxShip';
-import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
@@ -2865,7 +2865,7 @@ app.post('/internal/gc/chunk-manifests', async (c) => {
   // localGcHostId returns null and liveManifestKeys retains the previous
   // conservative all-non-archived pin set.
   const hostId = localGcHostId(c.get('auth') as AuthCtx | undefined);
-  return c.json({ manifests: await liveManifestKeys(hostId) });
+  return c.json({ manifests: await liveManifestKeysForHost(hostId) });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
