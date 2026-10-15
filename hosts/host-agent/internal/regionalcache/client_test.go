@@ -876,3 +876,43 @@ func TestValidationAndEndpointSafety(t *testing.T) {
 		t.Fatal("uppercase sha accepted")
 	}
 }
+
+// PROD 2026-10-15: GC-starved nodes ran past the 200 ms read budget, three
+// timeouts stood each endpoint down for the full 30 s window, and ~72k timeouts
+// became ~10.9M reads sent to S3. A slow node is busy, not gone: once it answers
+// in time again, reads must reach it within the short busy window.
+func TestReadTimeoutsOpenOnlyTheShortBusyWindow(t *testing.T) {
+	var slow atomic.Bool
+	slow.Store(true)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if slow.Load() {
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", RequestTimeout: 20 * time.Millisecond,
+	})
+	for i := 0; i < defaultOpenAfter; i++ {
+		if _, err := c.Get(context.Background(), testSHA); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("read %d err=%v, want a timeout", i, err)
+		}
+	}
+	slow.Store(false)
+	time.Sleep(longestJitteredWindow(defaultReadSlowOpenFor) + 100*time.Millisecond)
+	before := calls.Load()
+	if _, err := c.Get(context.Background(), testSHA); !errors.Is(err, ErrMiss) {
+		t.Fatalf("read after the node recovered err=%v, want it to reach the node (ErrMiss); "+
+			"metrics=%+v", err, c.Snapshot())
+	}
+	if calls.Load() == before {
+		t.Fatal("the recovered node was never asked: three timeouts are still standing it down")
+	}
+}

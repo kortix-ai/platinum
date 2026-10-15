@@ -84,6 +84,13 @@ const (
 	// an isolated slow chunk says nothing about the endpoint, and opening a
 	// window on it would cost every chunk behind it in the same burst.
 	defaultFillSlowOpenFor = 1 * time.Second
+	// A read that runs past RequestTimeout is the same busy condition on the
+	// read side, and it gets the same short window. PROD 2026-10-15: both nodes
+	// slowed under GC pressure, three timeouts stood each endpoint down for
+	// defaultOpenFor, and ~72k timeouts became ~10.9M reads sent straight to S3
+	// while the nodes still answered most requests in time. A node we cannot
+	// reach at all still earns the full window.
+	defaultReadSlowOpenFor = 1 * time.Second
 	// Every suppression window above is a fixed duration, and a fleet of hosts
 	// that all back off for exactly the same interval comes back at exactly the
 	// same instant. The node refuses the resulting wall, every host opens an
@@ -395,6 +402,14 @@ func (e *endpointState) success() {
 	e.mu.Lock()
 	e.failures = 0
 	e.openUntil = time.Time{}
+	e.probing = false
+	e.mu.Unlock()
+}
+
+// abandoned returns a read the caller walked away from without judging the
+// endpoint, freeing the half-open probe slot it may have held.
+func (e *endpointState) abandoned() {
+	e.mu.Lock()
 	e.probing = false
 	e.mu.Unlock()
 }
@@ -778,7 +793,16 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 			ep.success()
 			lastErr = ErrMiss
 		default:
-			ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
+			// A caller that walked away says nothing about the endpoint.
+			if ctx.Err() == nil {
+				openFor := c.openFor
+				if errors.Is(err, context.DeadlineExceeded) {
+					openFor = defaultReadSlowOpenFor
+				}
+				ep.failure(time.Now(), c.openAfter, c.window(openFor))
+			} else {
+				ep.abandoned()
+			}
 			c.metrics.errs.Add(1)
 			if err != nil {
 				lastErr = err
