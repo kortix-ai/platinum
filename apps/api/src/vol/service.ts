@@ -20,6 +20,7 @@ import { ensureMetaFlushed } from './meta';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
 import { scheduleDriveSync } from './driveSync';
+import { publishVolume, unpublishVolume } from './directory';
 
 type Tx = any;
 const GIB = 1024 ** 3;
@@ -260,6 +261,7 @@ export async function createVolume(orgId: string, opts: {
     throw e;
   }
   if (init) void writeCommitJson(init);
+  void publishVolume(row);
   return row;
 }
 
@@ -299,6 +301,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
     throw e;
   }
   if (head) void writeCommitJson(head);
+  void publishVolume(row);
   return row;
 }
 
@@ -347,6 +350,7 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
       ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), updatedAt: new Date(),
     }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
     if (!row) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    if (name !== undefined) void publishVolume(row);
     return { row, renamed: name !== undefined, syncModeChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
@@ -356,6 +360,12 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
 
 /** Soft delete. Refused while any mount pins the volume; blocks are reclaimed by the sweep after 48 h. */
 export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+  const r = await deleteVolumeRow(vol, opts);
+  if ('ok' in r) void unpublishVolume(vol.id);
+  return r;
+}
+
+async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
   return db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) return { ok: true } as const;

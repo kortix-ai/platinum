@@ -31,6 +31,7 @@ import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
+import { reconcileVolumeDirectory } from './directory';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -799,6 +800,15 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     t.unref?.();
   };
   every(60_000, 'reapers', runReapers);
+  // Where this region's volumes live, for every other region (vol/directory.ts).
+  // The first pass is the backfill; later passes repair missed best-effort writes.
+  const directory = async () => {
+    const r = await reconcileVolumeDirectory();
+    if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
+  };
+  every(5 * 60_000, 'directory', directory);
+  const first = setTimeout(() => { if (isLeader()) directory().catch((e) => console.warn(`[vol] directory: ${e?.message ?? e}`)); }, 30_000);
+  first.unref?.();
   // Inline metadata the host has not reported flushed 30 s after its commit,
   // and fast-acked blocks whose writer went silent. A short tick: each is
   // data held in only one or two places until it runs.
