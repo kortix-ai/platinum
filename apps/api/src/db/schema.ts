@@ -974,6 +974,15 @@ export const sandboxes = pgTable('sandboxes', {
   language:          text('language'),
   // Per-sandbox env vars exported to /etc/environment in the guest at boot.
   envVars:           jsonb('env_vars').$type<Record<string, string>>().default({}),
+  // Derived from env_vars by the sandboxes_env_derived trigger (drizzle 0137), never
+  // written by the app: the names alone, and a counter bumped on every env change.
+  // The hot paths read these instead of env_vars itself, an average 24 KB TOASTed
+  // jsonb (max 151 KB) that every exec and GET /:id used to fetch (prod 2026-10-16:
+  // ~238k execs and ~1M GETs a day, each a TOAST read on a 97 %-hit database).
+  // NULL keys = a row the backfill did not reach (archived/deleted): callers fall
+  // back to env_vars.
+  envVarKeys:        text('env_var_keys').array(),
+  envVersion:        integer('env_version').notNull().default(0),
   // Lineage. Set at fork/clone time so the panel can render a tree and we can
   // refuse to delete a parent while live forks reference it.
   forkedFromId:      text('forked_from_id'),

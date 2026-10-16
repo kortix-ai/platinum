@@ -327,9 +327,15 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
 // column for size (SANDBOX_LIST_COLUMNS). Nothing in this repo reads the value
 // back — the SDKs and CLI only SEND env on create — so the response carries
 // the names alone, which is what a caller legitimately needs to know.
-const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
-  const { envVars, ...s } = row as T & { envVars?: Record<string, string> | null };
-  const env_var_keys = Object.keys(envVars ?? {}).sort();
+const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars' | 'envVarKeys' | 'envVersion'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+  // env_var_keys and env_version are the trigger-derived columns (drizzle 0137): the
+  // names come from env_var_keys when the row has them, and the version is internal.
+  // A row the backfill did not reach (keys NULL) still answers from env_vars when
+  // the caller loaded it; LIST never does, so it reports [] there exactly as before.
+  const { envVars, envVarKeys, envVersion: _envVersion, ...s } = row as T & {
+    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number;
+  };
+  const env_var_keys = envVarKeys ? [...envVarKeys].sort() : Object.keys(envVars ?? {}).sort();
   const rr = deriveRuntimeReadiness(s as any);
   const pub = publicRegionForDatacenter(s.region ?? null);
   // api_url tells the client which control plane owns this sandbox. Today it is
@@ -1883,6 +1889,17 @@ async function loadSbx(c: any) {
   return { sbx, auth, id };
 }
 
+// loadSbx without env_vars, for routes that never use the values (GET /:id).
+async function loadSbxLite(c: any) {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
+    eq(sandboxes.id, id),
+    orgScope(auth, sandboxes),
+  )).limit(1);
+  return { sbx, auth, id };
+}
+
 /**
  * A tombstone the SYSTEM wrote, over a sandbox whose backup can bring it back.
  *
@@ -1947,10 +1964,41 @@ class AdmissionConflictError extends Error {
 // loadSbxCached untyped too — which is how the capability gate came to read
 // `(sbx as any).runtime`, where a typo would have passed undefined and the gate
 // would have read that as microVM and never fired.
-type SandboxRow = typeof sandboxes.$inferSelect;
+// WITHOUT env_vars: the hot routes behind this cache (exec, logs, proc_*, the
+// capability gate) read env through sandboxEnvCached() below, keyed by the
+// trigger-derived env_version, instead of fetching the TOASTed jsonb on every
+// miss — an average 24 KB, max 151 KB, ~238k execs a day (prod 2026-10-16).
+type SandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
+
+// A sandbox's env, cached per id and VERSION. env_version is bumped by the
+// sandboxes_env_derived trigger on every env change, and the version a caller
+// passes comes from a row read at most CACHE_TTL_MS old, so a PATCH on any control
+// plane reaches every exec within the same second the row cache already allows
+// for state changes. The TTL is a backstop against a lost bump, not the
+// mechanism. Callers must have authorised the row first (loadSbxCached is
+// org-scoped); the env read is by id.
+const envCache = new Map<string, { version: number; env: Record<string, string>; expires: number }>();
+const ENV_CACHE_TTL_MS = 5 * 60_000;
+export async function sandboxEnvCached(
+  sbx: { id: string; envVersion?: number | null; envVarKeys?: string[] | null },
+): Promise<Record<string, string>> {
+  // The derived names say there is no env at all: nothing to read.
+  if (Array.isArray(sbx.envVarKeys) && sbx.envVarKeys.length === 0) return {};
+  const version = sbx.envVersion ?? -1;
+  const hit = envCache.get(sbx.id);
+  if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
+  const [r] = await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
+    .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+  const env = (r?.envVars ?? {}) as Record<string, string>;
+  envCache.set(sbx.id, { version: r?.envVersion ?? version, env, expires: Date.now() + ENV_CACHE_TTL_MS });
+  if (envCache.size > 10_000) {
+    for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
+  }
+  return env;
+}
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -2051,6 +2099,7 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
+  envCache.delete(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -2090,7 +2139,7 @@ async function loadSbxCached(c: any) {
   const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
-  const [sbx] = await db.select().from(sandboxes).where(and(
+  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
     eq(sandboxes.id, id),
     // Super-admin via SESSION (cookie / dashboard) scopes to active org —
     // a logged-in operator browsing as themselves should see what their
@@ -4324,9 +4373,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // internal_ip; a host key sees exactly the sandboxes placed on its own
     // host (the ones whose requests reach that edge) and nothing else.
     const hostAuth = c.get('auth');
+    // Without env_vars (~1M GETs a day; the response carries only the names, which
+    // come from the trigger-derived env_var_keys). A row the backfill did not reach
+    // reads env_vars once more, so its names stay right.
     const { sbx } = hostAuth?.role === 'host'
-      ? { sbx: (await db.select().from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
-      : await loadSbx(c);
+      ? { sbx: (await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
+      : await loadSbxLite(c);
+    if (sbx && sbx.envVarKeys == null) {
+      const [r] = await db.select({ envVars: sandboxes.envVars }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+      (sbx as any).envVars = r?.envVars ?? {};
+    }
     if (sbx?.deletedAt) {
       if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
         return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -4438,6 +4494,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
 
     await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
+    // This node's row and env caches drop now; every other control plane sees the
+    // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
+    invalidateSbx(id);
     console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
     // Keys only, never values: this column holds credentials.
     await audit(auth, 'sandbox.env_update', id, c, {
@@ -4559,7 +4618,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // weren't visible to /exec callers — verified bug, surprising DX.
     // Same key validation + `env --` end-of-options sentinel as /run-code.
     const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-    const ev = (sbx as any).envVars as Record<string, string> | undefined;
+    // From the version-keyed env cache, not the row: the row cache carries no
+    // env_vars (see sandboxEnvCached).
+    const ev = await sandboxEnvCached(sbx);
     let cmdToRun = body.cmd;
     if (ev && Object.keys(ev).length) {
       const envArgs = ['env', '--'];
@@ -4785,7 +4846,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // env natively, so this is a field rather than /exec's `env --` argv prefix
     // — the caller's argv is untouched and `cmd[0]` stays what they asked for.
     // Request env wins over the sandbox's, so a caller can override per process.
-    const merged: Record<string, string> = { ...((sbx as any).envVars ?? {}), ...(body.env ?? {}) };
+    const merged: Record<string, string> = { ...(await sandboxEnvCached(sbx)), ...(body.env ?? {}) };
     const env: string[] = [];
     for (const [k, v] of Object.entries(merged)) {
       if (!GUEST_ENV_KEY_RE.test(k)) return err(c, 400, 'bad_request', `invalid env var key: ${k}`);
