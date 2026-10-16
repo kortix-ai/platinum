@@ -469,7 +469,9 @@ for H in "${HOSTS[@]}"; do
       sleep 1
     done
     if [ \"\$agent_processes\" -ne 1 ]; then
-      pgrep -af '[h]ost-agent' || true
+      # Bounded: -f reads every process's cmdline, which blocks forever behind a VMM
+      # wedged in exit_mm (zombie VMs, 2026-10-16); a failing gate must still fail.
+      timeout 10 pgrep -af '[h]ost-agent' || true
       echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
     fi
     if [ -n \"\$expected_agent\" ]; then
