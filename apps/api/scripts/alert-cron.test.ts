@@ -28,6 +28,23 @@ describe('evaluate', () => {
     expect(evaluate(zero, cfg)).toHaveLength(0);
   });
 
+  // Prod runs max_slot_wal_keep_size = -1: a stalled logical slot fills the disk.
+  test('WAL held by a logical slot warns at 2 GB and pages at 5 GB', () => {
+    const at = (mb: number) => evaluate({ ...zero, walSlotRetainedMb: mb } as Metrics, cfg).filter((a) => a.key === 'wal_slot_retention');
+    expect(at(12)).toHaveLength(0);              // pt_us_east's steady state on 2026-10-16
+    expect(at(2047)).toHaveLength(0);
+    expect(at(2048).map((a) => a.severity)).toEqual(['warning']);
+    expect(at(5120).map((a) => a.severity)).toEqual(['critical']);
+    expect(at(6000)[0].message).toContain('pg_drop_replication_slot');
+  });
+  test('a logical slot with no consumer warns at 10 min and pages at 60', () => {
+    const at = (min: number) => evaluate({ ...zero, walSlotInactiveMin: min } as Metrics, cfg).filter((a) => a.key === 'wal_slot_inactive');
+    expect(at(0)).toHaveLength(0);
+    expect(at(9)).toHaveLength(0);
+    expect(at(10).map((a) => a.severity)).toEqual(['warning']);
+    expect(at(60).map((a) => a.severity)).toEqual(['critical']);
+  });
+
   test('stuck provisioning is critical', () => {
     const a = evaluate({ ...zero, stuckProvisioning: 2 }, cfg);
     expect(a).toHaveLength(1);
@@ -415,6 +432,9 @@ const CHECK_KEYS = [
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
   'heavyStalledHosts',
   'casGcStuckHosts',
+  // Publisher-side WAL held back by logical replication slots (2026-10-16).
+  'walSlotRetainedMb',
+  'walSlotInactiveMin',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
