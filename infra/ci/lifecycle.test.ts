@@ -68,7 +68,10 @@ test('a stale create key is already deleted; unrelated create 404 is not cleanup
   expect(j.pending()).toHaveLength(1);
   stale = true;
   expect(await j.recover(pt)).toBe(1); expect(j.pending()).toEqual([]);
-});
+  // The SDK retries the lost create with its real backoff before the 404 lands:
+  // ~2 s idle, 8.6 s on a loaded controller guest (main 9b1cf04c, 2026-10-16
+  // 00:21), past bun's 5 s default, which failed the deploy gate.
+}, 30_000);
 
 test('definite no-capacity refusal never creates a sandbox just to clean it up', async () => {
   const j = journal(); let calls = 0;
