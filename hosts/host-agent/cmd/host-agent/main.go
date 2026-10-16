@@ -1693,6 +1693,11 @@ func heartbeatLoop(ctx context.Context) {
 				return true
 			})
 			body["heldCommands"] = held
+			// Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive
+			// (wedged_vmm.go). Every beat, empty included, so the CP clears a box as
+			// soon as its VMM is gone; /start relocates or refuses a listed box
+			// instead of sending it a start this host can never complete.
+			body["wedgedSandboxes"] = wedgedSandboxIDs()
 			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 			// scheduler handed out; this is what the filesystem actually reports
 			// after templates, CAS chunks and guest writes. Omitted entirely when

@@ -1688,6 +1688,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 // It reports off-host rather than only logging: an unkillable VMM is not
 // self-correcting, and the address stays out of the pool until it dies.
 func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where string) {
+	noteWedgedVMM(sandboxID, survivors, where) // reported off-host on every heartbeat (wedged_vmm.go)
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
 		oct := (hi << 8) | lo
