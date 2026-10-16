@@ -22,7 +22,7 @@ import { ARM_PIVOT_X, ARM_Z, buildSite, LABEL, PLUME, QD_PIVOT_X } from './geome
 import { lookAt, mul, ortho, project, type Mat4, type V3 } from './math';
 import { CAP, STRIDE, Smoke } from './smoke';
 import * as SH from './shaders';
-import { DISSOLVE_AT, DISSOLVE_FOR, flight, type Flight } from './timeline';
+import { DISSOLVE_AT, DISSOLVE_FOR, flight, LIFTOFF, type Flight } from './timeline';
 
 export interface LaunchFlightOptions {
   anchorX0: number; // screen x (0..1) of the stack base when the flight starts
@@ -181,7 +181,7 @@ function drawLabel(): HTMLCanvasElement {
   const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
   const face = `${fam ? fam + ', ' : ''}"JetBrains Mono", ui-monospace, Menlo, monospace`;
   const text = 'PLATINUM';
-  const cap = 3.2; // metres per letter
+  const cap = 2.5; // metres per letter
   const gap = (stripH - 1.6 - cap * text.length) / (text.length - 1);
   // size the font so the measured cap height is exactly `cap` metres
   let size = (cap * pxPerM) / 0.73;
@@ -392,12 +392,18 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
       fly.L += Math.min(dt, 1 / 24);
       F = flight(fly.L, fly.o.anchorX0, fly.dissolveAt, fly.dissolveFor);
     }
-    // a beat of quiet on the pad while the canvas fades in, then ignition
+    // a beat of quiet on the pad while the canvas fades in, then ignition:
+    // the blast lets go, and the vortex ring blows out of it and keeps rolling
     const ign = smooth(IGNITE, IGNITE + 0.4, simT);
-    const burst = (simT > IGNITE + 0.02 && simT < IGNITE + 1.4) || F ? 1 : 0;
+    const letGo = simT > IGNITE + 0.02 && simT < IGNITE + 1.4;
     throttle += (throttleTarget - throttle) * (1 - Math.exp(-dt * 2.6));
     const thr = (1 + 0.6 * throttle) * (F ? F.throttle : 1);
-    smoke.update(simT, dt, [(burst && !F ? 115 : 24) * ign * thr, 6.5 * ign * thr], burst);
+    const lift = fly ? smooth(LIFTOFF, 2.4, fly.L) : 0;
+    smoke.update(
+      simT, dt,
+      [letGo ? 110 : F ? 70 : 0, 12 * ign * thr, 7 * ign * thr],
+      { form: Math.max(0, simT - IGNITE - 0.1), scale: 1 + 0.3 * lift, spin: (1 + 0.35 * throttle) * (F ? F.throttle : 1) },
+    );
     const flash = 0.55 * Math.exp(-(((simT - IGNITE - 0.22) / 0.2) ** 2));
     const flicker = 1 + 0.045 * Math.sin(simT * 29.3) + 0.035 * Math.sin(simT * 17.1 + 1.7) + 0.025 * Math.sin(simT * 47.9);
     fire = (ign * flicker + flash) * (1 + 0.32 * throttle) * (F ? 0.75 + 0.25 * F.throttle : 1);
@@ -459,8 +465,8 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     // 1) density (half res)
     g.bindFramebuffer(g.FRAMEBUFFER, R.den.fb);
     g.viewport(0, 0, sw, sh);
-    g.clearColor(0, 0, 0, 0);
-    g.clear(g.COLOR_BUFFER_BIT);
+    // empty sky sits far below any puff surface in the height field
+    g.clearBufferfv(g.COLOR, 0, [-1000, 0, 0, 0]);
     g.disable(g.DEPTH_TEST);
     g.depthMask(false);
     g.enable(g.BLEND);
@@ -511,10 +517,10 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.uniform1f(P.shade.loc('uFireExt'), 1.7);
     g.uniform1f(P.shade.loc('uSkyExt'), 2.2);
     // the fire's reach is a world distance: keep it constant while zooming
-    g.uniform1f(P.shade.loc('uFireR'), 0.3 * (VIEW_H / cam.viewH));
+    g.uniform1f(P.shade.loc('uFireR'), 0.38 * (VIEW_H / cam.viewH));
     g.uniform1f(P.shade.loc('uKFire'), 4.8);
-    g.uniform1f(P.shade.loc('uKSky'), 1.45);
-    g.uniform1f(P.shade.loc('uKAmb'), 0.12);
+    g.uniform1f(P.shade.loc('uKSky'), 1.65);
+    g.uniform1f(P.shade.loc('uKAmb'), 0.28);
     g.uniform1f(P.shade.loc('uKHeat'), 0.9);
     g.bindVertexArray(R.empty);
     g.drawArrays(g.TRIANGLES, 0, 3);

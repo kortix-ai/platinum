@@ -146,10 +146,12 @@ out vec2 vOff;
 out vec3 vDHR;
 out vec2 vFadeSeed;
 out float vBase;
+out float vWy;
 const float OVER = 1.3;
 void main() {
   vec3 wp = aPR.xyz + (uRight * aCorner.x + uUp * aCorner.y) * aPR.w * OVER;
   gl_Position = uVP * vec4(wp, 1.0);
+  vWy = wp.y;
   vQ = aCorner * OVER;
   float c = cos(aP2.z), s = sin(aP2.z);
   vQr = mat2(c, s, -s, c) * vQ;
@@ -157,8 +159,9 @@ void main() {
   vFadeSeed = vec2(floor(aP2.w) / 255.0, seed);
   vOff = vec2(fract(seed * 17.13), fract(seed * 7.71)) * 7.0;
   vDHR = vec3(aP2.xy, aPR.w);
-  // nearer puffs sit a little higher in the height field
-  vBase = clamp(dot(aPR.xyz, uBack) * 0.04 + 4.0, 0.0, 8.0);
+  // true depth toward the camera: the height field is a depth buffer of the
+  // puff spheres, so a lump on the near face of the ring stands out of it
+  vBase = dot(aPR.xyz, uBack);
 }
 `;
 
@@ -170,12 +173,14 @@ in vec2 vOff;
 in vec3 vDHR;
 in vec2 vFadeSeed;
 in float vBase;
+in float vWy;
 uniform sampler2D uNoise;
 uniform float uTime;
 out vec4 o;
 void main() {
   float d = length(vQ);
-  if (d > 1.3) discard;
+  // the cloud sits ON the pad: nothing below the ground plane
+  if (d > 1.3 || vWy < 0.0) discard;
   float fade = vFadeSeed.x;
 
   // Toroidal roll: the lobe surface keeps flowing from the rim into the
@@ -201,7 +206,8 @@ void main() {
   float qn = rr / cut;
   float k = 1.0 - qn * qn;
   float edge = max(0.14, vDHR.y * 0.6);
-  float thick = vDHR.x * smoothstep(0.0, edge, k) * (0.55 + 0.45 * sqrt(k)) * (0.8 + 0.4 * n);
+  float thick = vDHR.x * smoothstep(0.0, edge, k) * (0.55 + 0.45 * sqrt(k)) * (0.8 + 0.4 * n)
+    * smoothstep(0.0, 1.4, vWy); // a soft contact line where it meets the ground
   // the surface stays a smooth dome so every lobe shades as a volume; a
   // thinning puff sinks out of the height field as it fades
   float h = vBase + vDHR.z * cut * sqrt(k) * clamp(vDHR.x * 1.6, 0.2, 1.0);
@@ -287,10 +293,21 @@ void main() {
   // fresh exhaust is incandescent: it glows as one mass instead of showing
   // its lobes, so heat flattens the shading normal (and the crease AO below)
   float heat = s.g;
+  // 3×3 Sobel over a wide stencil: the lobes' creases blend into one
+  // surface instead of outlining separate balls. Steps are clamped so the
+  // drop to empty sky gives a rim, not a cliff.
   vec2 e = uTexel * 1.6;
-  float hx = H(vUv + vec2(e.x, 0.0)) - H(vUv - vec2(e.x, 0.0));
-  float hy = H(vUv + vec2(0.0, e.y)) - H(vUv - vec2(0.0, e.y));
-  vec3 N = normalize(vec3(-hx, -hy, 2.3 * uMpt));
+  float s00 = clamp(H(vUv + vec2(-e.x, -e.y)) - h0, -12.0, 12.0);
+  float s10 = clamp(H(vUv + vec2(0.0, -e.y)) - h0, -12.0, 12.0);
+  float s20 = clamp(H(vUv + vec2(e.x, -e.y)) - h0, -12.0, 12.0);
+  float s01 = clamp(H(vUv + vec2(-e.x, 0.0)) - h0, -12.0, 12.0);
+  float s21 = clamp(H(vUv + vec2(e.x, 0.0)) - h0, -12.0, 12.0);
+  float s02 = clamp(H(vUv + vec2(-e.x, e.y)) - h0, -12.0, 12.0);
+  float s12 = clamp(H(vUv + vec2(0.0, e.y)) - h0, -12.0, 12.0);
+  float s22 = clamp(H(vUv + vec2(e.x, e.y)) - h0, -12.0, 12.0);
+  float gx = (s20 + 2.0 * s21 + s22) - (s00 + 2.0 * s01 + s02);
+  float gy = (s02 + 2.0 * s12 + s22) - (s00 + 2.0 * s10 + s20);
+  vec3 N = normalize(vec3(-gx, -gy, 8.0 * 1.6 * uMpt * 1.15));
   N = normalize(mix(N, vec3(0.0, 0.0, 1.0), heat * 0.85));
 
   // crevice occlusion: how far the neighbourhood rises above this point
@@ -298,7 +315,10 @@ void main() {
   for (int i = 0; i < 6; i++) {
     float a = float(i) * 1.0472 + 0.3;
     vec2 off = vec2(cos(a), sin(a)) * uTexel * 6.0;
-    occ += clamp((H(vUv + off) - h0) / 7.0, 0.0, 1.0);
+    // a crease occludes; a far gap (the ring's near arc over its far bank)
+    // does not, or every overlap draws a dark outline
+    float rise = H(vUv + off) - h0;
+    occ += clamp(rise / 7.0, 0.0, 1.0) * (1.0 - smoothstep(10.0, 26.0, rise));
   }
   float ao = 1.0 - occ / 6.0 * 0.88 * (1.0 - heat * 0.85);
 
@@ -314,7 +334,9 @@ void main() {
   od *= dist / 8.0;
   float Tf = exp(-od * uFireExt);
   vec3 Ld = normalize(vec3(toLa, 0.06));
-  float ndl = clamp(dot(N, Ld) * 0.85 + 0.15, 0.0, 1.0);
+  // the fire is INSIDE the cloud: much of its light scatters out through
+  // the faces turned to the camera, not only the ones turned to the jet
+  float ndl = clamp(dot(N, Ld) * 0.6 + 0.4, 0.0, 1.0);
   // q^1.5 falloff: the exhaust lights the whole bank, not just its core
   float q = dist / uFireR;
   float fire = uFire * Tf * ndl / (1.0 + q * sqrt(q));

@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { buildSite } from '../app/dashboard/_launch/geometry';
-import { CAP, STRIDE, Smoke } from '../app/dashboard/_launch/smoke';
+import { CAP, RING_N, STRIDE, Smoke } from '../app/dashboard/_launch/smoke';
 import { altitude, DISSOLVE_AT, DISSOLVE_FOR, flight, LIFTOFF } from '../app/dashboard/_launch/timeline';
 
 const site = buildSite();
@@ -63,14 +63,15 @@ test('launch geometry: the stencil strip maps the whole texture, upright', () =>
   assert.equal(lowV, 0);
 });
 
-// mirrors scene.ts step(): ignition at 1 s, burst for 1.4 s, then steady
+// mirrors scene.ts step(): ignition at 1 s, the let-go blast for 1.4 s, the
+// vortex ring growing out of it, column + boil steady
 const run = (seconds: number, smoke = new Smoke(), from = 0) => {
   const dt = 1 / 30;
   let t = from;
   for (let i = 0; i < Math.round(seconds * 30); i++) {
     t += dt;
-    const burst = t > 1.02 && t < 2.4 ? 1 : 0;
-    smoke.update(t, dt, [burst ? 115 : 24, 6.5], burst);
+    const letGo = t > 1.02 && t < 2.4;
+    smoke.update(t, dt, [letGo ? 110 : 0, 12, 7], { form: Math.max(0, t - 1.1), scale: 1, spin: 1 });
   }
   return { smoke, t };
 };
@@ -82,6 +83,17 @@ test('launch smoke: reaches a bounded steady state and holds it for minutes', ()
   assert.ok(at30 > 150, `steady cloud too thin: ${at30}`);
   assert.ok(at30 < CAP && at180 < CAP, `pool saturated: ${at30} / ${at180}`);
   assert.ok(Math.abs(at180 - at30) / at30 < 0.25, `cloud drifted: ${at30} → ${at180}`);
+});
+
+test('launch smoke: the vortex ring is one persistent body once formed', () => {
+  // the ring's puffs never die: after ignition they are all on screen, every
+  // frame, so the cloud cannot fall apart into separate clouds
+  const { smoke } = run(10);
+  assert.ok(smoke.count >= RING_N, `ring incomplete: ${smoke.count} < ${RING_N}`);
+  const a = Array.from(smoke.inst.subarray(0, 3));
+  const b = run(10 + 1 / 30).smoke.inst.subarray(0, 3);
+  // continuous motion: one frame moves a ring puff by less than a metre
+  assert.ok(Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1, 'ring puff jumped');
 });
 
 test('launch smoke: every live puff is finite, above the pad, and sane', () => {

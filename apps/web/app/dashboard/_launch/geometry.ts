@@ -517,7 +517,7 @@ function buildGround(g: Geo) {
 // upper half (clear of the cloud), on a curved strip centred on the meridian
 // that faces the base camera. LABEL is shared with the texture in scene.ts so
 // the letters keep square pixels.
-export const LABEL = { y0: 53.6, y1: 89.6, half: deg(22), r: STACK.r + 0.03 };
+export const LABEL = { y0: 60.6, y1: 89.6, half: deg(18), r: STACK.r + 0.03 };
 
 function buildLabel(g: Geo) {
   const { y0, y1, half, r } = LABEL;
