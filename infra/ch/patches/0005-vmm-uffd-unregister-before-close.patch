@@ -21,12 +21,20 @@ unregister proceeds and wakes it, and the retry is an ordinary fault (a
 zero page for a hole, what closing the fd intended). Do it from a dup of
 the descriptor held outside the handler, on every exit path, panics
 included.
+
+The uffd-handler thread is spawned by the vmm thread, so it runs under the
+vmm seccomp filter, whose ioctl allow-list had UFFDIO_API/COPY/REGISTER/WAKE
+but not UFFDIO_UNREGISTER: the unregister trapped and seccomp killed the VMM
+right after every on-demand restore's prefault (twin, 2026-10-16: every
+restored VM SIGSYS-killed 2-4 s after resume). The filter now allows
+UFFDIO_UNREGISTER on that ioctl rule list. The descriptor dup (try_clone,
+fcntl F_DUPFD_CLOEXEC) was already allowed: the vmm rules allow fcntl.
 ---
 diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
-index dce9013..b9c4d7f 100644
+index 66bc1da..5851fb8 100644
 --- a/vmm/src/memory_manager.rs
 +++ b/vmm/src/memory_manager.rs
-@@ -1047,6 +1047,18 @@ impl MemoryManager {
+@@ -1082,6 +1082,18 @@ impl MemoryManager {
          let handle = thread::Builder::new()
              .name("uffd-handler".to_string())
              .spawn(move || {
@@ -45,7 +53,7 @@ index dce9013..b9c4d7f 100644
                  std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                      let max_page_size = handler_ranges
                          .iter()
-@@ -1073,6 +1085,9 @@ impl MemoryManager {
+@@ -1108,6 +1120,9 @@ impl MemoryManager {
                      thread_exit_evt.write(1).ok();
                  })
                  .ok();
@@ -55,7 +63,7 @@ index dce9013..b9c4d7f 100644
              })
              .map_err(UffdError::SpawnThread)?;
  
-@@ -1108,6 +1123,37 @@ impl MemoryManager {
+@@ -1143,6 +1158,37 @@ impl MemoryManager {
          features
      }
  
@@ -93,6 +101,33 @@ index dce9013..b9c4d7f 100644
      fn stop_uffd_handler(&mut self) {
          if let Some(uffd_handler) = self.uffd_handler.take() {
              uffd_handler.stop_event.write(1).ok();
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index fb5aaed..06897f0 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -26,7 +26,8 @@ use vhost::vhost_kern::vhost_binding::{
+ };
+ 
+ use crate::userfaultfd::{
+-    UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_WAKE, USERFAULTFD_IOC_NEW,
++    UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_UNREGISTER, UFFDIO_WAKE,
++    USERFAULTFD_IOC_NEW,
+ };
+ 
+ #[derive(Copy, Clone)]
+@@ -423,6 +424,12 @@ fn create_vmm_ioctl_seccomp_rule_common(
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_COPY)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_REGISTER)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_WAKE)?],
++        // The uffd-handler thread (spawned by the vmm thread, so under this
++        // filter) unregisters its ranges before the descriptor closes; see
++        // MemoryManager::unregister_uffd_ranges. Without this rule that ioctl
++        // traps and seccomp kills the VMM right after every on-demand restore's
++        // prefault (Platinum twin 2026-10-16).
++        and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_UNREGISTER)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, USERFAULTFD_IOC_NEW)?],
+     ];
+ 
 diff --git a/vmm/src/uffd.rs b/vmm/src/uffd.rs
 index 8b4a4e9..888104e 100644
 --- a/vmm/src/uffd.rs

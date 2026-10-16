@@ -78,6 +78,12 @@ grep -q "FAA patch (Platinum)\|register the TAP RX" "$WORK/virtio-devices/src/ne
 # for good (it can never exit) and pins a kworker at 100% CPU until reboot.
 grep -q "fn unregister_uffd_ranges" "$WORK/vmm/src/memory_manager.rs" 2>/dev/null \
   || { echo "[!] FATAL: UFFD unregister-before-close fix (patches/0005) absent after reconciliation"; exit 2; }
+# ...and the seccomp rule that lets the uffd-handler thread issue that ioctl. The
+# handler runs under the vmm thread's filter; without UFFDIO_UNREGISTER on its
+# ioctl allow-list the unregister traps and seccomp kills the VMM right after
+# every on-demand restore's prefault (twin 2026-10-16). Never ship one without it.
+grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
+  || { echo "[!] FATAL: seccomp allow-list lacks UFFDIO_UNREGISTER (patches/0005): every restored VM would be SIGSYS-killed"; exit 2; }
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —
