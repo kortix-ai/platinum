@@ -120,9 +120,17 @@ pt_tmp_sweep() {
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
     | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
 }
-pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
-( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
+pt_tmp_mount() {
+  pt_tmp_on_disk >/dev/null 2>&1 \
+    || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+  ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
+}
+# pt_fastboot=1 (host PT_COLDBOOT_FAST) defers this mkfs+loop-mount until AFTER
+# invm-agent is forked, so it is off the critical path to vsock-ready; the
+# fast-path pt-init calls pt_tmp_mount itself once the agent is up, still before
+# the image entrypoint. Every other pt-init — and this block run standalone by
+# guest-tmp-on-disk.test.sh — mounts inline, exactly as before.
+[ "${PT_DEFER_TMP:-}" = 1 ] || pt_tmp_mount
 # <<< pt-tmp
 ip link set lo up 2>/dev/null
 

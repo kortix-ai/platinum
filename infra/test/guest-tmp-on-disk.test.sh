@@ -84,6 +84,28 @@ expect failmount "$c" "^mount -t tmpfs " "a failed loop mount falls back to the 
 if [ -e "$WORK/failmount/var/pt-tmp.ext4" ]; then bad "failmount: the unused image was left on the rootfs"
 else pass "failmount: removes the unused image"; fi
 
+# COLD-BOOT FAST PATH. With PT_DEFER_TMP=1 (set by pt-init when the host passes
+# `pt_fastboot=1`), the block must define pt_tmp_mount but NOT run it — pt-init
+# mounts /tmp itself after forking invm-agent, off the critical path. The inline
+# default above proves the un-deferred path is byte-for-byte the old behaviour.
+d="$WORK/defer"; mkdir -p "$d/bin" "$d/dev" "$d/var"; : > "$d/dev/loop-control"
+printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/root 20598272 0 9829376 50%% /\\n"\n' > "$d/bin/df"
+for stub in truncate mkfs.ext4 mount chmod; do printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "$stub" "$d" > "$d/bin/$stub"; done
+chmod +x "$d"/bin/*
+for real in awk rm mkdir; do ln -s "$(command -v $real)" "$d/bin/$real"; done
+: > "$d/calls"
+# Call the block (defines + guarded-skips), then invoke pt_tmp_mount to prove it
+# still mounts when asked — the deferred call pt-init makes after the agent fork.
+PATH="$d/bin" PT_TMP_IMG="$d/var/pt-tmp.ext4" PT_TMP_DEV="$d/dev" PT_DEFER_TMP=1 \
+  /bin/sh -c "$DOCKER"$'\n''[ -s "'"$d"'/calls" ] && echo DEFER_LEAK'
+if [ -s "$d/calls" ]; then bad "fastboot: deferred /tmp still ran at block time — calls: $(tr '\n' ' ' < "$d/calls")"
+else pass "fastboot: PT_DEFER_TMP=1 leaves /tmp unmounted until pt-init calls pt_tmp_mount"; fi
+: > "$d/calls"
+PATH="$d/bin" PT_TMP_IMG="$d/var/pt-tmp.ext4" PT_TMP_DEV="$d/dev" PT_DEFER_TMP=1 \
+  /bin/sh -c "$DOCKER"$'\n''pt_tmp_mount'
+m=$(cat "$d/calls")
+expect fastboot "$m" "^mount -t ext4 -o loop,discard,relatime,nosuid,nodev .* /tmp$" "pt_tmp_mount still mounts the disk image when pt-init calls it"
+
 # THE SWEEPER. A memory-snapshotted guest may never boot again, so /tmp needs
 # an age-based cleanup. It follows systemd-tmpfiles: a file goes only when its
 # atime, mtime AND ctime are all older than 10 days.

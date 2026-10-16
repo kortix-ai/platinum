@@ -52,6 +52,28 @@ func TestBootCmdlineKeepsConsoleDevice(t *testing.T) {
 	}
 }
 
+// guestFastBootArg is OFF by default and emits a single, space-prefixed cmdline
+// token only when the host opts in. A default-on would ship a cold-boot
+// behaviour change to every guest on the next deploy — exactly what the flag
+// exists to avoid — so this guards the default and the token shape.
+func TestGuestFastBootArg(t *testing.T) {
+	t.Setenv("PT_COLDBOOT_FAST", "")
+	if got := guestFastBootArg(); got != "" {
+		t.Fatalf("fast boot must be off by default, got %q", got)
+	}
+	t.Setenv("PT_COLDBOOT_FAST", "1")
+	got := guestFastBootArg()
+	if got != " pt_fastboot=1" {
+		t.Fatalf("unexpected token %q", got)
+	}
+	// Concatenation with the preceding sysctl tokens must not merge: both sides
+	// own a leading space, so the join stays a clean token boundary.
+	cmdline := guestSysctlArgs() + got
+	if strings.Contains(cmdline, "pt_fastboot") && !strings.Contains(cmdline, " pt_fastboot=1") {
+		t.Fatalf("token merged into its neighbour: %q", cmdline)
+	}
+}
+
 // CH defaults virtio-blk to ONE queue: every vCPU's block I/O serialises
 // through a single virtqueue. Measured on prod, a 6-vCPU kortix guest showed
 // /sys/block/vda/mq == 1 while doing thousands of concurrent small reads.

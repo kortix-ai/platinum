@@ -5652,7 +5652,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestSysctlArgs()+guestCmdlineExtra(),
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestSysctlArgs()+guestFastBootArg()+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -7350,6 +7350,25 @@ func guestQuietArg() string {
 		return ""
 	}
 	return "quiet loglevel=1 "
+}
+
+// guestFastBootArg returns the ` pt_fastboot=1` cmdline token when the host
+// opts a guest into the cold-boot fast path (PT_COLDBOOT_FAST=1), else "".
+//
+// The only thing the token does today is tell a fast-path-aware pt-init to set
+// up the disk-backed /tmp AFTER it has forked invm-agent instead of before, so
+// the ~35-70ms mkfs+loop-mount of the /tmp image (measured on prod/dev guests)
+// stops sitting on the critical path to vsock-ready. /tmp is still mounted
+// before the image entrypoint runs, so nothing the workload sees changes.
+//
+// Default OFF, and inert on any template whose pt-init predates the token (it
+// ignores unknown cmdline tokens and keeps the current inline order). Leading
+// space to match the token-concatenation convention of the cmdline builder.
+func guestFastBootArg() string {
+	if os.Getenv("PT_COLDBOOT_FAST") == "1" {
+		return " pt_fastboot=1"
+	}
+	return ""
 }
 
 // A kernel that can't exec PID 1 panics with e.g.

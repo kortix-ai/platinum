@@ -363,6 +363,18 @@ func loadKernelModules() {
 	// Empty params string for init_module's uargs.
 	emptyParams := [...]byte{0}
 	for _, p := range candidates {
+		// Skip a module the kernel already has — built in, or insmod'd by
+		// pt-init's own load chain before it forked us (the common case for an
+		// image that runs pt-init). /sys/module/<name> exists for both. This
+		// avoids reading each .ko off the just-cloned disk only to have
+		// init_module return EEXIST: on the kortix template all of vsock,
+		// virtiofs and the transports are already present here, ~15 MB of
+		// pointless cold reads on the critical path to vsock.Listen. Purely a
+		// fast path — a module that is genuinely absent still has no
+		// /sys/module entry and is loaded exactly as before.
+		if moduleLoaded(p) {
+			continue
+		}
 		buf, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -380,6 +392,31 @@ func loadKernelModules() {
 			log.Printf("[invm-agent] init_module %s: %v", p, errno)
 		}
 	}
+}
+
+// moduleLoaded reports whether the kernel already has the module whose .ko is
+// at koPath — built in or insmod'd. The kernel names a module by its .ko
+// basename with '-' folded to '_', and exposes a /sys/module/<name> directory
+// for every module present (modular or built-in). Best-effort: any ambiguity
+// falls through to the real load, which is idempotent (init_module → EEXIST).
+func moduleLoaded(koPath string) bool {
+	name := moduleNameFromKO(koPath)
+	if name == "" {
+		return false
+	}
+	_, err := os.Stat("/sys/module/" + name)
+	return err == nil
+}
+
+// moduleNameFromKO turns a .ko path into the name the kernel lists it under in
+// /sys/module: the basename without the .ko suffix, with '-' folded to '_'.
+func moduleNameFromKO(koPath string) string {
+	name := filepath.Base(koPath)
+	name = strings.TrimSuffix(name, ".ko")
+	if name == "" || name == "." || name == "/" {
+		return ""
+	}
+	return strings.ReplaceAll(name, "-", "_")
 }
 
 // openFuseDevice gives /dev/fuse the 0666 udev gives it on every distribution;

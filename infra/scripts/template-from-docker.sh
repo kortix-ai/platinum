@@ -587,6 +587,14 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+# Cold-boot fast path (host PT_COLDBOOT_FAST → `pt_fastboot=1` on the cmdline).
+# When asked, hold the disk-backed /tmp setup until AFTER invm-agent is forked
+# so its mkfs+loop-mount is off the critical path to vsock-ready. Parsed here,
+# before the pt-tmp block, because the block reads PT_DEFER_TMP to decide
+# whether to mount inline. Absent token ⇒ unchanged inline behaviour.
+case " $(cat /proc/cmdline 2>/dev/null) " in
+  *" pt_fastboot=1 "*) PT_DEFER_TMP=1; export PT_DEFER_TMP ;;
+esac
 # >>> pt-tmp — keep byte-identical in build-guest-rootfs.sh and
 # template-from-docker.sh (infra/test/guest-tmp-on-disk.test.sh enforces it).
 #
@@ -658,9 +666,17 @@ pt_tmp_sweep() {
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
     | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
 }
-pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
-( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
+pt_tmp_mount() {
+  pt_tmp_on_disk >/dev/null 2>&1 \
+    || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+  ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
+}
+# pt_fastboot=1 (host PT_COLDBOOT_FAST) defers this mkfs+loop-mount until AFTER
+# invm-agent is forked, so it is off the critical path to vsock-ready; the
+# fast-path pt-init calls pt_tmp_mount itself once the agent is up, still before
+# the image entrypoint. Every other pt-init — and this block run standalone by
+# guest-tmp-on-disk.test.sh — mounts inline, exactly as before.
+[ "${PT_DEFER_TMP:-}" = 1 ] || pt_tmp_mount
 # <<< pt-tmp
 
 # cgroups v2 unified hierarchy. Required by dockerd-in-dockerd (devices
@@ -890,6 +906,14 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 # "running" iff invm-agent answers, not iff the image's CMD is alive.
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
+
+# Cold-boot fast path: the pt-tmp block deferred the disk-backed /tmp when
+# `pt_fastboot=1` was set, so set it up now — the agent is already binding vsock
+# in parallel, and /tmp is still mounted before the image entrypoint runs below.
+# A no-op unless deferred (default boots mounted /tmp inline, above). Safe here:
+# a template carrying this pt-init ships a current invm-agent with native volume
+# verbs, so nothing between here and the entrypoint touches /tmp.
+[ "${PT_DEFER_TMP:-}" = 1 ] && pt_tmp_mount
 
 # The host's module disk, when attached: the agent shows its module tree under
 # /lib/modules/<kver> and makes pt-modprobe the kernel's loader, setting
