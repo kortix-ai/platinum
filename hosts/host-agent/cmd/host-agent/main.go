@@ -1726,6 +1726,10 @@ func heartbeatLoop(ctx context.Context) {
 			// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
 			// after the agent restarts, and the fleet view shows which hosts lag.
 			body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
+			// Whether this host can hit the UFFD-close livelock (uffd_livelock.go):
+			// "" when not, else why. The fleet view shows which hosts still need
+			// the patched CH or the kernel upgrade.
+			body["chUffdLivelockExposure"] = uffdLivelockExposure(chHasHoleAwarePrefault(), chHasUffdUnregister(), hostKernelRelease())
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would
