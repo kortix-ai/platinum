@@ -1291,7 +1291,8 @@ func main() {
 	// valve now (disk_reserve.go).
 	go func() { defer guard("diskReserveGuard"); reserveGuardLoop() }()
 	// The steady-state twin: a stopped sandbox's pushed memory image lives on
-	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
+	// this host for the CP's stopsnap.local_ttl_min (stopSnapLocalTTL once the
+	// disk is at stopSnapLongTTLMaxDiskPct) and is then dropped, so the disk settles
 	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
 	go func() { defer guard("stopSnapSweep"); stopSnapSweepLoop() }()
 	// Bound every VM's ch.log (chlog.go).

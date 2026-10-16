@@ -2847,12 +2847,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       olderThanMin: z.number().int().min(5).max(60 * 24 * 30).default(180),
       limit: z.number().int().min(1).max(5000).default(500),
+      // The host's steady-state sweep: this side sets the lifetime
+      // (stopsnap.local_ttl_min). The host only sends it while its data disk
+      // has room; the disk-pressure path asks for an exact age instead.
+      steady: z.boolean().optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const olderThanMin = body.steady
+      ? Math.min(60 * 24, Math.max(5, Math.floor(cfgNumber(K.STOP_SNAP_LOCAL_TTL_MIN))))
+      : body.olderThanMin;
     const rows = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${hostId} AND deleted_at IS NULL AND state = 'stopped'
          AND stopped_at IS NOT NULL
-         AND stopped_at < now() - make_interval(mins => ${body.olderThanMin})
+         AND stopped_at < now() - make_interval(mins => ${olderThanMin})
          AND snap_refs_uploaded_at IS NOT NULL
          AND (snap_refs_uploaded_at >= stopped_at OR snap_refs_capture_token = snap_capture_token)
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -2862,7 +2869,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          AND COALESCE(snap_refs_mem_size, 0) > 0
        ORDER BY stopped_at ASC
        LIMIT ${body.limit}`) as any[];
-    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin: body.olderThanMin });
+    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin });
   })
 
   .post('/:id/commands/complete', async (c) => {

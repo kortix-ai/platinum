@@ -8,9 +8,11 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { hostsRoute } from './hosts';
+import { K, resetConfig, setConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', hostId = '', otherHostId = '', tplId = '';
+const extraHosts: string[] = [];
 const sbxIds: string[] = [];
 let currentAuth: any;
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -62,7 +64,8 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
   }
   await pg`DELETE FROM templates WHERE id = ${tplId}`;
-  await pg`DELETE FROM hosts WHERE id IN ${pg([hostId, otherHostId])}`;
+  await resetConfig(K.STOP_SNAP_LOCAL_TTL_MIN, 'evictable-stop-snaps.int').catch(() => {});
+  await pg`DELETE FROM hosts WHERE id IN ${pg([hostId, otherHostId, ...extraHosts])}`;
   await cleanupOrg(pg as any, orgId);
   await pg.end();
 });
@@ -110,4 +113,43 @@ dbTest('refs bound to the current stop epoch are offered even after a stopped_at
   expect(json.ids).toContain(restamped);
   expect(json.ids).not.toContain(ran);
   expect(json.ids).not.toContain(otherEpoch);
+});
+
+// 2026-10-16: the steady-state lifetime is this side's (stopsnap.local_ttl_min,
+// 60 min by default). 15 min sent ~96% of starts through the S3 fetch; 91% of
+// next-starts come within an hour. The host sends steady: true only while its
+// data disk is below 75%; the disk-pressure path asks for an exact age.
+dbTest('a steady sweep gets the configured lifetime (60 min by default), not the floor the host sends', async () => {
+  const h = await makeHost(pg as any, { state: 'ready' });
+  extraHosts.push(h);
+  const thirty = await stoppedBox({ host: h, stoppedAgoMin: 30, pushed: 'fresh' });
+  const ninety = await stoppedBox({ host: h, stoppedAgoMin: 90, pushed: 'fresh' });
+  const unpushed = await stoppedBox({ host: h, stoppedAgoMin: 90, pushed: 'none' });
+  await resetConfig(K.STOP_SNAP_LOCAL_TTL_MIN, 'evictable-stop-snaps.int');
+
+  const steady = await ask(h, { olderThanMin: 15, limit: 500, steady: true });
+  expect(steady.status).toBe(200);
+  expect(steady.json.ids).toEqual([ninety]);          // the 30-min-old image stays local
+  expect((steady.json as any).olderThanMin).toBe(60);
+
+  // An exact ask (the disk-pressure path, or a host without the flag) keeps its age.
+  const exact = await ask(h, { olderThanMin: 15, limit: 500 });
+  expect(exact.json.ids).toEqual([ninety, thirty]);
+  for (const r of [steady, exact]) expect(r.json.ids).not.toContain(unpushed); // never an un-pushed image
+});
+
+dbTest('lowering stopsnap.local_ttl_min takes effect on the next steady sweep (live, no host roll)', async () => {
+  const h = await makeHost(pg as any, { state: 'ready' });
+  extraHosts.push(h);
+  const twenty = await stoppedBox({ host: h, stoppedAgoMin: 20, pushed: 'fresh' });
+  await setConfig(K.STOP_SNAP_LOCAL_TTL_MIN, 15, 'evictable-stop-snaps.int');
+  try {
+    const lowered = await ask(h, { olderThanMin: 15, limit: 500, steady: true });
+    expect(lowered.json.ids).toEqual([twenty]);
+    expect((lowered.json as any).olderThanMin).toBe(15);
+  } finally {
+    await resetConfig(K.STOP_SNAP_LOCAL_TTL_MIN, 'evictable-stop-snaps.int');
+  }
+  const back = await ask(h, { olderThanMin: 15, limit: 500, steady: true });
+  expect(back.json.ids).toEqual([]);                  // 20 min < the 60-min default again
 });
