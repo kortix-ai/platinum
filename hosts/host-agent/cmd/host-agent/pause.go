@@ -1742,21 +1742,48 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 // Re-entrant on purpose: at-least-once command delivery makes a redelivered
 // sandbox.start normal, so a box already tracked at this address finds its OWN
 // reservation and proceeds rather than reporting a collision with itself.
-func reclaimGuestIP(sandboxID, ip string) (int, error) { return claimGuestIP(sandboxID, ip, true) }
+func reclaimGuestIP(sandboxID, ip string) (int, error) {
+	return claimGuestIP(sandboxID, ip, true, false)
+}
 
 // precheckResumeIP runs reclaimGuestIP's verdict WITHOUT taking the address.
 // The sandbox.start handler calls it before anything slow (the lifecycle lock,
 // the S3 snap fetch, volume reopen), so a start that reclaimGuestIP is going to
 // refuse is refused in microseconds instead of after the fetch.
 func precheckResumeIP(sandboxID, ip string) error {
-	_, err := claimGuestIP(sandboxID, ip, false)
+	_, err := claimGuestIP(sandboxID, ip, false, false)
+	return err
+}
+
+// precheckArrivingResumeIP is precheckResumeIP for a box whose memory image is
+// about to be fetched here from S3. Its image carries ip, so once the fetch
+// lands and registers that (reserveStoppedIPFromJail) it is a claimant like
+// any sibling, and an address only STOPPED boxes hold is no reason to refuse it.
+// Asked with the plain rule instead, it was refused for not yet having a claim
+// the fetch it was deciding on would have given it.
+//
+// PROD 2026-10-15 (24 h, five hosts): 242 starts refused "already reserved on
+// this host (live hypervisor or in-flight allocation)", 241 of them Kortix. In
+// every one the address was held by a stopped or archived box on that host,
+// never a live VM: 195 came after a sandbox.fetch_snap that registered no
+// claim, and 39 were this precheck refusing before the fetch. 31 of the boxes
+// never started again.
+//
+// Only the precheck relaxes. The real claim (reclaimGuestIP) still requires the
+// registered stop-meta, so a stale hint costs a wasted fetch, never a duplicate
+// address; a live occupant (no stopped owner set) is refused as before.
+func precheckArrivingResumeIP(sandboxID, ip string) error {
+	_, err := claimGuestIP(sandboxID, ip, false, true)
 	return err
 }
 
 // claimGuestIP is the one decision behind reclaimGuestIP (commit=true: take the
 // address) and precheckResumeIP (commit=false: only answer). One function so
-// the early refusal and the real one can never disagree.
-func claimGuestIP(sandboxID, ip string, commit bool) (int, error) {
+// the early refusal and the real one can never disagree. arriving is
+// precheckArrivingResumeIP's: answer as if the box already held the claim its
+// fetched stop-meta will register. It never takes an address.
+func claimGuestIP(sandboxID, ip string, commit, arriving bool) (int, error) {
+	arriving = arriving && !commit
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 {
 		return -1, nil
@@ -1795,7 +1822,7 @@ func claimGuestIP(sandboxID, ip string, commit bool) (int, error) {
 		// owner" and were re-placed across hosts (S3 fetch_snap, up to ~53 s).
 		_, mine := owners[sandboxID]
 		_, sibling := stopClaims[idx][sandboxID]
-		if mine || sibling {
+		if mine || sibling || arriving {
 			// A RESERVATION IS NOT AN EVICTION ORDER. It means "no new create may
 			// take this address"; it never meant "I may take it back from a VM
 			// that is running on it right now".

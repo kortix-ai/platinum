@@ -1702,21 +1702,44 @@ func ensureNetKeepalives() {
 // warmOneSnapshot sequentially reads a snapshot template's memory image (and
 // state/config — tiny) so subsequent UFFD ondemand restores fault from page
 // cache instead of disk. Best-effort; a partial read just warms less.
-func warmOneSnapshot(snapDir string) {
+//
+// Only the image's DATA extents are read. A guest-RAM image is mostly holes:
+// prod node-1 2026-10-15, 12 stopped boxes, 26-41 % of an 8 GiB memory-ranges is
+// allocated. Reading a hole never touches the disk, and neither does a later
+// UFFD fault on one, so pulling ~5 GiB of zero pages through the page cache
+// bought nothing — yet it was the largest phase of every S3-backed resume
+// (memory_pagecache_warm p50 2,416 ms, p90 3,670 ms over 290 resumes), and 93 %
+// of prod resumes take that path (stopsnap_evict.go drops the local image
+// 15 minutes after the stop). Same hole-awareness as warmStopSnapMemoryAsync and
+// CH's own prefault. Filesystems without SEEK_HOLE fall back to a full read.
+// Returns the bytes read.
+func warmOneSnapshot(snapDir string) int64 {
 	start := time.Now()
-	var bytesRead int64
+	var bytesRead, logical int64
 	for _, name := range []string{"memory-ranges", "state.json"} {
 		f, err := os.Open(filepath.Join(snapDir, name))
 		if err != nil {
 			continue
 		}
+		if fi, serr := f.Stat(); serr == nil {
+			logical += fi.Size()
+			if name == "memory-ranges" {
+				if n, ok := warmDataExtents(f, fi.Size()); ok {
+					bytesRead += n
+					f.Close()
+					continue
+				}
+			}
+		}
 		n, _ := io.Copy(io.Discard, f)
 		bytesRead += n
 		f.Close()
 	}
-	if bytesRead > 0 {
-		log.Printf("[host-agent] snapshot page-cache warm %s: %dMB in %dms", filepath.Base(snapDir), bytesRead/1024/1024, time.Since(start).Milliseconds())
+	if bytesRead > 0 || logical > 0 {
+		log.Printf("[host-agent] snapshot page-cache warm %s: %dMB of %dMB (data extents only) in %dms",
+			filepath.Base(snapDir), bytesRead/1024/1024, logical/1024/1024, time.Since(start).Milliseconds())
 	}
+	return bytesRead
 }
 
 // warmSnapshotPageCache warms EVERY local snapshot template at boot — after a

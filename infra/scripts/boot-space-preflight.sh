@@ -152,7 +152,7 @@ resolve_grub_default() {
   if ! [[ "$k" =~ $KVER_RE ]]; then
     GRUB_WHY="$src resolves to \"$k\", not a kernel version"; return 0
   fi
-  if ! printf '%s\n' "$(installed_kvers)" | grep -qxF -- "$k"; then
+  if ! grep -qxF -- "$k" <<< "$(installed_kvers)"; then
     GRUB_WHY="$src resolves to $k, which is not an installed kernel"; return 0
   fi
   GRUB_KVER="$k"
@@ -254,7 +254,7 @@ configure_pending() {
 # Only an out-of-space failure is a reason to purge more kernels. A held dpkg lock,
 # a conffile prompt or a broken maintainer script would fail the same way after
 # every spare kernel was gone, so those stop here with dpkg's own words instead.
-enospc() { printf '%s\n' "$CONF_OUT" | grep -qiE 'No space left on device|not enough (free )?space'; }
+enospc() { grep -qiE 'No space left on device|not enough (free )?space' <<< "$CONF_OUT"; }
 
 if dpkg_pending; then
   log "dpkg has unfinished work — dpkg --configure -a"

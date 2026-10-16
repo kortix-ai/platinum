@@ -284,6 +284,7 @@ func evictDeprecatedTemplateRootfs() int {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s DEPRECATED (absent from CP live-set) → rootfs.ext4 removed immediately (chunks kept for re-materialize)", name)
 	}

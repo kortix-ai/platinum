@@ -55,6 +55,7 @@ type fakeS3 struct {
 	// exactly as before.
 	mtimes map[string]time.Time
 	gets   int
+	heads  int
 	puts   int
 	copies int
 	// beforeCopy runs inside the copy handler before it looks at the source,
@@ -130,6 +131,12 @@ func (f *fakeS3) getCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.gets
+}
+
+func (f *fakeS3) headCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.heads
 }
 
 func (f *fakeS3) has(key string) bool {
@@ -257,6 +264,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, ok := f.objs[key]
 	if ok && r.Method == http.MethodGet {
 		f.gets++
+	}
+	if r.Method == http.MethodHead {
+		f.heads++
 	}
 	broken := f.unreadable[key]
 	gets := f.gets

@@ -2129,7 +2129,7 @@ app.get('/v1/regions', async (c) => {
                AND COALESCE(proxy_reachable, true)
                AND extract(epoch from now() - last_heartbeat) < 30
                AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${refuse}
-               AND (cpu_total * ${ratio} - cpu_allocated) >= 1
+               AND (cpu_total * ${ratio}::float8 - cpu_allocated) >= 1
                AND (ram_total_mb - ram_allocated_mb) >= 512
            )::int AS hosts,
            COUNT(*) FILTER (WHERE state = 'ready')::int AS ready_hosts,

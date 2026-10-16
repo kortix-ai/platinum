@@ -247,7 +247,7 @@ export async function placementExclusions(
                THEN 'disk_saturated'
              WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
              ${req ? sql`
-             WHEN cpu_total * ${cpuAllocRatio()} - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
+             WHEN cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
              WHEN ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
              WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
              WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
@@ -513,6 +513,12 @@ export async function hostInflightUnarchiveCount(dbOrTx: DBOrTx, hostId: string)
 export const unarchiveHomeSpillMax = (): number => cfgNumber(K.UNARCHIVE_HOME_SPILL_MAX);
 
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
+// Every SQL use multiplies an INTEGER column (cpu_total) by this value, so Postgres
+// infers the bind parameter as integer unless it is cast: a fractional ratio
+// (1.5 — a value the registry accepts) made every create, placement explain,
+// prewarm and /v1/regions query fail with `invalid input syntax for type
+// integer: "1.5"`. Always interpolate it as ${cpuAllocRatio()}::float8, like the
+// RAM twin below (cpuAllocRatio.float8.test.ts enforces it).
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
 // RAM RESERVE ratio: a host's allocatable RAM for NEW placement is
@@ -584,7 +590,7 @@ async function tryAllocateOnAnyHost(
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
         -- request passes 'general' and so never sees a dedicated host.
         AND ${hosts.pool} = ${pool}
-        AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
         -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
         -- pinned to an existing host and MUST NOT be blocked here, or /start and
         -- /resume of an already-stopped box would fail on a host packed above the
@@ -836,7 +842,7 @@ async function tryAllocateOnAnyHost(
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
            gpu_allocated     = gpu_allocated     + ${gpus}
      WHERE id IN (SELECT id FROM cand)
-       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated)         >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
        AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
@@ -1076,7 +1082,7 @@ export async function scheduleOnHost(
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
        -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. This places
        -- onto a NAMED host the caller already chose (warm pool, migrate target),
        -- not a free choice among hosts, so the new-placement reserve must not
@@ -1196,7 +1202,7 @@ export async function reserveCapacity(
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
        -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. reserveCapacity
        -- backs /start, /resize, /clone and /fork of a sandbox already pinned to
        -- this host; applying the reserve would 503 "host saturated" on existing

@@ -4212,6 +4212,12 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("fetch_snap: %v", ferr)
 			break
 		}
+		// The fetched stop-meta carries the box's guest IP: register the claim,
+		// as unarchive does, or the sandbox.start that follows is refused over an
+		// address only stopped boxes hold (see precheckArrivingResumeIP).
+		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
+			log.Printf("[host-agent] sandbox %s fetched without an IP hold (no memory stop-meta, or its address is live here)", p.SandboxID)
+		}
 		result = map[string]any{
 			"ok":          true,
 			"took_ms":     time.Since(t0).Milliseconds(),
@@ -4445,7 +4451,12 @@ func handle(ctx context.Context, c hostCommand) {
 			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseResume}), 30*time.Minute)
 			defer fcancel()
-			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
+			if err := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false); err != nil {
+				return err
+			}
+			// Same as sandbox.fetch_snap: the fetched image's address is this box's claim.
+			reserveStoppedIPFromJail(p.SandboxID, jailDir)
+			return nil
 		}
 		recoveredStopMeta := false
 		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
@@ -5339,7 +5350,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// carries the fg/bg priority a spawn needs; reflinkGate bounds the one
 		// XFS every clone on this host mutates. See buildio.go for why width
 		// buys no throughput at all here.
-		out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", rootfsPath, overlayPath)
+		// A copy of this template already grown to this disk size, if the host
+		// has one (template_pregrow.go); the grow below then has nothing to do.
+		cloneSrc, releaseSrc := pregrownSource(rootfsPath, diskGb)
+		if cloneSrc != rootfsPath {
+			reflinkMode = "pregrown"
+		}
+		out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", cloneSrc, overlayPath)
+		releaseSrc()
 		msCpQueue, msCpWork = qMs, wMs
 		if errors.Is(err, errReflinkBusy) {
 			// FAIL FAST rather than degrade to the byte copy. The reflink was
@@ -5378,6 +5396,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// scheduler already reserves disk_gb in host accounting, so this makes that
 	// reservation real instead of a no-op. Skipped for diskGb==0 (warm/restore).
 	var msFsck, msResize int64
+	grewTemplateClone := false // template_pregrow.go: scheduled below, after the journal
 	if diskGb > 0 {
 		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {
 			target := fmt.Sprintf("%dG", diskGb)
@@ -5417,10 +5436,16 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 				msResize += time.Since(tR2).Milliseconds()
 			}
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
+			grewTemplateClone = rootfsPath != overlayPath
 		}
 	}
 	if ensureRootfsJournal(sandboxID, overlayPath) && rootfsPath != overlayPath { // rootfs_journal.go
 		scheduleTemplateJournal(rootfsPath) // template_journal.go: the next clone of it inherits the journal
+	}
+	if grewTemplateClone {
+		// After the journal, on purpose: the variant waits for that swap
+		// rather than being grown from the file it is about to replace.
+		schedulePregrow(rootfsPath, diskGb) // template_pregrow.go: the next create at this size skips the grow
 	}
 	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
 	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
@@ -6605,7 +6630,9 @@ func startResumeIPPrecheck(sandboxID, hint string, refs *SnapRefs) error {
 	if ip == "" {
 		return nil
 	}
-	return precheckResumeIP(sandboxID, ip)
+	// Asked only right before an authoritative fetch, whose stop-meta registers
+	// this box's claim on ip: answer for the box as it will be after the fetch.
+	return precheckArrivingResumeIP(sandboxID, ip)
 }
 
 // reserveStoppedIPFromJail registers a stop-snap that appeared after startup,

@@ -7065,7 +7065,12 @@ const App = () => {
   }, [resolvedTheme]);
   useEffect(() => {
     (async () => {
-      const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
+      // The auth probe only needs the admin gate's verdict (401 / 403 / 200), so
+      // it asks the cheapest route behind it. It used to fetch the full
+      // overview.json, which Shell then fetched AGAIN (?regions=all) before
+      // painting anything: two copies of the panel's heaviest read in series
+      // on every cold load (prod 2026-10-15: overview.json p50 2.1 s, p90 12 s).
+      const r = await apiFetch('/internal/admin/regions.json', '').catch(() => null);
       if (r && r.ok) { setAuthed(true); setValidating(false); return; }
       if (r && r.status === 403) setHint('Signed in, but this account is not a platform admin.');
       setValidating(false);

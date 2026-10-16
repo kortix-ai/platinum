@@ -225,6 +225,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	var firstErr atomic.Value // first error encountered, returned to caller
 	var producerFills, producerFillErrors atomic.Int64
 	var producerFillAttempted sync.Map
+	uploadAttempted := make(map[string]struct{})
+	dupSkipped := 0 // repeats of a sha already owned by a worker in this upload (producer goroutine only)
 	fillCtx := ctx
 	if opts.Class != "" {
 		fillCtx = chunkclass.WithClass(ctx, opts.Class)
@@ -289,6 +291,15 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		h := sha256.Sum256(chunk)
 		shaHex := hex.EncodeToString(h[:])
 		manifest.Chunks[i] = shaHex
+		// Memory snapshots repeat the zero-page SHA thousands of times. Prod saw
+		// 2,151 cancelled chunk PUTs in two hours and one zero SHA PUT 387 times;
+		// one S3 worker per distinct SHA preserves every manifest position while
+		// making exactly one worker responsible for storing that content.
+		if _, attempted := uploadAttempted[shaHex]; attempted {
+			dupSkipped++
+			continue
+		}
+		uploadAttempted[shaHex] = struct{}{}
 
 		wg.Add(1)
 		sem <- struct{}{}
@@ -456,8 +467,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), dupSkipped, refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
 		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }

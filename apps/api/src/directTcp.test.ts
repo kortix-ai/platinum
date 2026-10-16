@@ -4,7 +4,10 @@
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { exposeReqSchema } from './tcpExpose';
-import { bindingsFromRows } from './directTcp';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { bindingsFromRows, directTcpRows, DIRECT_TCP_JSONPATH } from './directTcp';
 import { isHostRouteAllowed } from './hostConfinement';
 import { hostsRoute } from './api/hosts';
 
@@ -76,4 +79,22 @@ test('a tenant credential is refused outright', async () => {
   const res = await poll(appAs({ role: 'member', orgId: 'org_x', apiKeyId: 'key_u' }), 'host_A');
   expect(res.status).toBe(403);
   expect(await res.json()).toEqual({ error: 'forbidden' });
+});
+
+// Prod 2026-10-15: the edge's tcp-bindings poll read every live sandbox on its
+// host (~13k pages) to find no direct exposure anywhere in the fleet, 23% of all
+// control-plane request time. The partial index sandboxes_direct_tcp_idx makes
+// it an empty-index probe, but only while the query states the index predicate
+// verbatim AS A LITERAL: a differing path, or a bind parameter in its place, and
+// the planner cannot prove the implication and is back to the heap scan.
+test('directTcpRows states the partial index predicate verbatim, as a literal', async () => {
+  let captured: any;
+  await directTcpRows({ execute: async (q: any) => { captured = q; return []; } }, 'host_X');
+  const { sql: text, params } = new PgDialect().sqlToQuery(captured);
+  expect(text).toContain(`(s.metadata -> 'exposures') @? ${DIRECT_TCP_JSONPATH}`);
+  expect(params).not.toContain(DIRECT_TCP_JSONPATH.slice(1, -1));
+  expect(params).toEqual(['host_X']);
+  const migration = readFileSync(join(import.meta.dir, '../migrations/2026-10-15-sandboxes-direct-tcp-index.sql'), 'utf8');
+  expect(migration).toContain(`(metadata -> 'exposures') @? ${DIRECT_TCP_JSONPATH};`);
+  expect(migration).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS sandboxes_direct_tcp_idx');
 });
