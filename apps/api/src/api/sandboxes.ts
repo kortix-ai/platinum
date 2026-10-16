@@ -62,6 +62,7 @@ import {
   hostInflightUnarchiveCount, unarchiveHomeSpillMax,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -6153,6 +6154,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // fetch keeps running and warms the target's chunk cache, so the retry hits
     // mostly-local chunks and completes fast. Self-healing across attempts, and
     // at no point is the row pointed at a host that cannot restore it.
+    // True once the capacity branch below has booked the SOURCE host for this
+    // resume; the plain reservation further down must then not book it again,
+    // and an early return in between must give it back.
+    let reservedOnSource = false;
     if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
       const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
       const origAlive = origHost && origHost.state === 'ready'
@@ -6222,7 +6227,30 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + `(${activeIpNeighbour ? 'active neighbour' : 'previous host refusal'}) — `
           + `re-placing to keep the resume STATEFUL (refsFresh=${refsFresh})`);
       }
-      const mustRelocate = !origAlive || ipConflict;
+      // CAPACITY. A live, conflict-free source can still be FULL: reserveCapacity
+      // refused and /start answered 503 with the box pinned to the one host that
+      // cannot take it (prod 2026-10-16: 89% of /start 503s on one host at 239/240
+      // vCPU allocated, ~3,400 resumes/day given up while peers sat at 60-70%).
+      // Book the source FIRST, so a host with room keeps its resume local, and
+      // relocate through the S3 stop-snap only when it refuses and relocation is
+      // provably lossless (startCapacityRelocation.ts).
+      let capacityRefused = false;
+      if (capacityRelocationEligible({
+        enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
+        volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
+      })) {
+        reservedOnSource = await reserveCapacity(sbx.hostId, {
+          cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+          gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+        });
+        // The same anti-flap rule a stale IP refusal follows: a box that already
+        // started on resume_flap_host_cap distinct hosts in 10 min stays put.
+        if (!reservedOnSource && (await resumeHostHops(db, id)) < resumeFlapHostCap()) {
+          capacityRefused = true;
+          console.warn(`[start] ${id}: source host ${sbx.hostId} is full — re-placing from its S3 stop-snap`);
+        }
+      }
+      const mustRelocate = !origAlive || ipConflict || capacityRefused;
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -6267,6 +6295,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }, sbx, 'start');
           if (!sched) {
             await dropStartClaim(id, claim);
+            // Full here AND nowhere else fits: the same retryable answer as before.
+            if (capacityRefused) {
+              return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: 10 },
+                503, { 'Retry-After': '10' });
+            }
             return c.json({
               error: 'no compatible host currently has enough capacity to resume this sandbox',
               code: 'relocation_unavailable', state: 'stopped',
@@ -6330,7 +6363,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           reservedTarget = null; // the sandbox now owns schedule()'s booking
           invalidateSbx(id);
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
-            + `(${origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
+            + `(${capacityRefused ? 'source host full' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
           if (reservedTarget) {
             await releaseCapacity(reservedTarget, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -6360,6 +6393,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // capacity on the replacement host.
         if (fresh!.hostId !== sbx.hostId) {
           await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0);
+        } else if (reservedOnSource) {
+          // ...and so does the source booking the capacity branch took early.
+          await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0);
         }
         await dropStartClaim(id, claim);
         return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
@@ -6369,7 +6405,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // now full (else the VM resumes and overcommits → host OOM). Skip when an
     // archived sandbox was rescheduled cross-host above: schedule() already
     // reserved on the new host (fresh.hostId != sbx.hostId means that happened).
-    if (fresh!.hostId === sbx.hostId) {
+    if (fresh!.hostId === sbx.hostId && !reservedOnSource) {
       const ok = await reserveCapacity(fresh!.hostId!, {
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
         gpus: fresh!.gpus ?? 0, minSecretPolicyV, ...volNeeds,
