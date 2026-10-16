@@ -2800,6 +2800,14 @@ func handle(ctx context.Context, c hostCommand) {
 				// These aren't helped by a relaunch on the same inputs; fail now.
 				break
 			}
+			// Templates already present across an agent upgrade never pass through
+			// post-materialize compaction. The first create is the demand signal:
+			// enqueue after its clone so the measured ~4.9 s rewrite never delays
+			// this create, while later creates avoid the ~350 ms fragmented reflink.
+			_, rootVol := volRootDisk(p.SandboxID)
+			if casMat != nil && !rootVol {
+				casMat.ScheduleTemplateCompaction(p.TemplateID, p.RootfsPath)
+			}
 			tReady := time.Now()
 			ready = waitForGuestReady(p.SandboxID, attemptDeadlines[attempt-1])
 			log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds(), attempt, guestBootAttempts)

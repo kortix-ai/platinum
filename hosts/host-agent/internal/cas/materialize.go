@@ -373,6 +373,13 @@ type Materializer struct {
 	chunkMu       sync.Mutex
 	chunkInflight map[string]*chunkFetchJob
 
+	compactionMu   sync.Mutex
+	compacting     map[string]*compactionJob
+	compactionQ    chan *compactionJob
+	compactionOnce sync.Once
+	compactFile    compactFileFunc
+	fileExtents    func(string) (int, error)
+
 	// statObject is the manifest HEAD, overridable so the freshness
 	// decision can be driven without an S3 endpoint. It has to be a seam:
 	// minio-go retries 5xx and connection failures INSIDE a single
@@ -429,6 +436,10 @@ func NewMaterializerWithOptions(mc *minio.Client, bucket, prefix string, opts Ma
 		encodedChunkCacheTimeout: cacheTimeout,
 		inflight:                 make(map[string]*materializeJob),
 		chunkInflight:            make(map[string]*chunkFetchJob),
+		compacting:               make(map[string]*compactionJob),
+		compactionQ:              make(chan *compactionJob, compactionQueueSize),
+		compactFile:              compactTemplateFile,
+		fileExtents:              templateFileExtents,
 	}
 }
 
@@ -750,6 +761,9 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		delete(m.inflight, flightKey)
 		m.mu.Unlock()
 		job.wg.Done()
+		if job.err == nil && chunkclass.From(ctx).Class == chunkclass.Template {
+			m.startTemplateCompaction(templateID, rootfsPath, lowerIO)
+		}
 	}()
 
 	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA, stats, lowerIO)
