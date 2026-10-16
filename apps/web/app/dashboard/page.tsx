@@ -25,6 +25,7 @@ import { AppsTab } from './AppsTab';
 import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
+import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
@@ -1488,12 +1489,17 @@ function Login({ onAuthed }) {
   const pwMismatch = mode === 'signup' && confirmPw !== '' && confirmPw !== password;
   const canCreds = email && password && (mode !== 'signup' || (password.length >= 8 && confirmPw === password));
 
-  return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
+  // Split screen: the launch scene (same 42% pane as the landing's journey)
+  // on the left, the form on the right. The engines throttle up while a
+  // sign-in is in flight. Below 1024px the pane is hidden and never loads.
+  return h('div', { className: 'pt-login' },
+    h(LaunchPane, { throttle: busy ? 1 : 0 }),
+    h('main', { className: 'pt-login-main' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
-      h('div', { className: 'flex items-center mb-1 text-zinc-100' },
+      h('div', { className: 'pt-login-mark flex items-center mb-1 text-zinc-100' },
         h(PtLogo),
       ),
-      h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
+      h('div', { className: 'pt-login-lede text-[13px] text-zinc-500 mb-5' },
         invitePreview
           ? h('span', null,
               'You were invited to ',
@@ -1595,6 +1601,7 @@ function Login({ onAuthed }) {
           className: 'text-zinc-300 hover:text-zinc-100',
         }, 'Sign in'),
       ),
+    ),
     ),
   );
 }
