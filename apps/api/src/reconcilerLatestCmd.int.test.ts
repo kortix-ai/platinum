@@ -92,7 +92,7 @@ afterAll(async () => {
 });
 
 const norm = (rows: any[]) => JSON.stringify(rows.map(r => Object.fromEntries(Object.entries(r)
-  .map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v]))).sort((a, b) => a.sandbox_id.localeCompare(b.sandbox_id)));
+  .map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v]))).sort((a: any, b: any) => String(a.sandbox_id).localeCompare(String(b.sandbox_id))));
 
 for (const site of SITES) {
   dbTest(`${site.name}: the latest command per sandbox is the one the old DISTINCT ON picked`, async () => {
