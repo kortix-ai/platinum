@@ -42,17 +42,41 @@ export const STACK = {
   tip: 148,
 };
 export const TOWER = { cx: -19, cz: 0, w: 12, h: 150 };
+const ARM_FACE = TOWER.cx + TOWER.w / 2; // x = -13, the face the arms ride
+export const ARM_Z = 5.6; // catch arms sit at z = ±ARM_Z
+export const ARM_PIVOT_X = ARM_FACE + 1.6;
+export const QD_PIVOT_X = ARM_FACE + 0.4;
 // the exhaust column: engines → flame deflector. Its nearest point is the
 // light source for the smoke, the fills and the lines.
 export const PLUME = { top: [0, STACK.boosterBot - 0.4, 0] as V3, bot: [0, 1.2, 0] as V3 };
 // the left vapour column (deluge steam pushed up beside the tower)
 export const COLUMN_BASE: V3 = [-33, 2, -3];
 
+// Vertex ranges of one independently transformed part (site, an arm, the
+// vehicle), in vertices, for drawArrays(first, count).
+export interface Group { line0: number; lineN: number; fill0: number; fillN: number }
+
 export class Geo {
   lp: number[] = [];
   lc: number[] = [];
   fp: number[] = [];
   label: number[] = [];
+  groups: Record<string, Group> = {};
+  private open: string | null = null;
+
+  begin(name: string) {
+    this.end();
+    this.open = name;
+    this.groups[name] = { line0: this.lp.length / 4, lineN: 0, fill0: this.fp.length / 4, fillN: 0 };
+  }
+
+  end() {
+    if (!this.open) return;
+    const gr = this.groups[this.open];
+    gr.lineN = this.lp.length / 4 - gr.line0;
+    gr.fillN = this.fp.length / 4 - gr.fill0;
+    this.open = null;
+  }
 
   seg(a: V3, b: V3, c: RGBA, silA = 0, silB = silA, aA = 1, aB = aA) {
     this.lp.push(a[0], a[1], a[2], silA, b[0], b[1], b[2], silB);
@@ -238,48 +262,47 @@ function buildTower(g: Geo) {
   }
 }
 
-function buildArms(g: Geo) {
-  const { cx, w } = TOWER;
-  const fx = cx + w / 2; // arm face, x = -13
-  // carriage sleeve riding the arm face
+// the carriage the catch arms hang from — part of the fixed site
+function buildCarriage(g: Geo) {
+  const { w } = TOWER;
+  const fx = ARM_FACE;
   const c0 = 122.5, c1 = 136.5;
   g.box([fx + 1.2, (c0 + c1) / 2, 0], [3.4, c1 - c0, w + 1.6], INK.line);
   for (const z of [-4.2, -1.4, 1.4, 4.2]) g.seg([fx + 2.95, c0 + 0.6, z], [fx + 2.95, c1 - 0.6, z], INK.dim);
   g.seg([fx + 2.95, (c0 + c1) / 2, -6.6], [fx + 2.95, (c0 + c1) / 2, 6.6], INK.dim);
-
-  for (const z of [5.6, -5.6]) {
-    const xr = fx + 3.5; // root at the carriage
-    const xt = 22.5; // tip, past the ship
-    const yTop = 134;
-    const yBr = 125.8, yBt = 130.8;
-    const xBack = cx - 8.6; // rear counterweight end, past the tower's far face
-    g.beam([xBack, yTop, z], [xt, yTop, z], 1.5, 1.1, INK.line);
-    g.beam([xr, yBr, z], [xt, yBt, z], 1.3, 0.9, INK.line);
-    g.seg([xt, yTop, z], [xt, yBt, z], INK.line);
-    const n = 8;
-    for (let i = 0; i <= n; i++) {
-      const t = i / n;
-      const x = xr + (xt - xr) * t;
-      const yb = yBr + (yBt - yBr) * t;
-      if (i < n) g.seg([x, yb, z], [x, yTop, z], INK.mid);
-      if (i < n) {
-        const t1 = (i + 1) / n;
-        const x1 = xr + (xt - xr) * t1;
-        const yb1 = yBr + (yBt - yBr) * t1;
-        if (i % 2 === 0) g.seg([x, yb, z], [x1, yTop, z], INK.mid);
-        else g.seg([x, yTop, z], [x1, yb1, z], INK.mid);
-      }
-    }
-    // catch rail on the inner face
-    const zi = z > 0 ? z - 1.15 : z + 1.15;
-    g.seg([xr + 6, yBr + 1.6, zi], [xt - 1, yBt - 0.4, zi], INK.dim);
-    // the diagonal strut from the tower face up to the arm
-    g.beam([fx + 0.6, 112.5, z], [fx + 10.5, 126.4, z], 0.9, 0.9, INK.line);
-  }
 }
 
+// One catch arm in the plane z = const, pivoting about ARM_PIVOT_X. On launch
+// both swing open (scene.ts) so the stack climbs clear of them.
+function buildArm(g: Geo, z: number) {
+  const fx = ARM_FACE;
+  const xr = fx + 3.5; // root at the carriage
+  const xt = 22.5; // tip, past the ship
+  const yTop = 134;
+  const yBr = 125.8, yBt = 130.8;
+  g.beam([fx + 0.6, yTop, z], [xt, yTop, z], 1.5, 1.1, INK.line);
+  g.beam([xr, yBr, z], [xt, yBt, z], 1.3, 0.9, INK.line);
+  g.seg([xt, yTop, z], [xt, yBt, z], INK.line);
+  const n = 8;
+  for (let i = 0; i < n; i++) {
+    const t = i / n, t1 = (i + 1) / n;
+    const x = xr + (xt - xr) * t, x1 = xr + (xt - xr) * t1;
+    const yb = yBr + (yBt - yBr) * t, yb1 = yBr + (yBt - yBr) * t1;
+    g.seg([x, yb, z], [x, yTop, z], INK.mid);
+    if (i % 2 === 0) g.seg([x, yb, z], [x1, yTop, z], INK.mid);
+    else g.seg([x, yTop, z], [x1, yb1, z], INK.mid);
+  }
+  // catch rail on the inner face
+  const zi = z > 0 ? z - 1.15 : z + 1.15;
+  g.seg([xr + 6, yBr + 1.6, zi], [xt - 1, yBt - 0.4, zi], INK.dim);
+  // the diagonal strut from the tower face up to the arm
+  g.beam([fx + 0.6, 112.5, z], [fx + 10.5, 126.4, z], 0.9, 0.9, INK.line);
+}
+
+// the ship quick-disconnect arm, pivoting about QD_PIVOT_X; it swings back
+// behind the tower before liftoff
 function buildQdArm(g: Geo) {
-  const fx = TOWER.cx + TOWER.w / 2;
+  const fx = ARM_FACE;
   const x0 = fx + 0.4, x1 = -6.6;
   const y0 = 99.5, y1 = 105.8, z0 = -1.7, z1 = 1.7;
   g.box([(x0 + x1) / 2, (y0 + y1) / 2, 0], [x1 - x0, y1 - y0, z1 - z0], INK.line, false);
@@ -490,41 +513,52 @@ function buildGround(g: Geo) {
   }
 }
 
-// curved strip on the booster for the PLATINUM stencil (texture-mapped);
-// centred on the meridian that faces the base camera.
+// PLATINUM stencil: upright letters stacked top → bottom down the booster's
+// upper half (clear of the cloud), on a curved strip centred on the meridian
+// that faces the base camera. LABEL is shared with the texture in scene.ts so
+// the letters keep square pixels.
+export const LABEL = { y0: 53.6, y1: 89.6, half: deg(22), r: STACK.r + 0.03 };
+
 function buildLabel(g: Geo) {
-  const r = STACK.r + 0.03;
-  const y0 = 41, y1 = 85;
-  const half = deg(13);
-  const segs = 10;
+  const { y0, y1, half, r } = LABEL;
+  const segs = 12;
   for (let i = 0; i < segs; i++) {
     const a0 = FACING - half + (2 * half * i) / segs;
     const a1 = FACING - half + (2 * half * (i + 1)) / segs;
-    const u0 = i / segs, u1 = (i + 1) / segs;
+    // azimuth grows toward screen-left, so u = 1 - i/segs runs left → right
+    const u0 = 1 - i / segs, u1 = 1 - (i + 1) / segs;
     const p00 = pol(r, a0, y0), p10 = pol(r, a1, y0), p01 = pol(r, a0, y1), p11 = pol(r, a1, y1);
-    // text runs bottom → top, so v follows y and u runs around the body
     g.label.push(
-      ...p00, 1 - u0, 0, ...p10, 1 - u1, 0, ...p11, 1 - u1, 1,
-      ...p00, 1 - u0, 0, ...p11, 1 - u1, 1, ...p01, 1 - u0, 1,
+      ...p00, u0, 0, ...p10, u1, 0, ...p11, u1, 1,
+      ...p00, u0, 0, ...p11, u1, 1, ...p01, u0, 1,
     );
   }
 }
 
 export function buildSite() {
   const g = new Geo();
+  g.begin('site');
   buildGround(g);
   buildMount(g);
   buildTower(g);
-  buildArms(g);
-  buildQdArm(g);
-  buildStack(g);
+  buildCarriage(g);
   buildFarm(g);
   buildMasts(g);
+  g.begin('armFront');
+  buildArm(g, ARM_Z);
+  g.begin('armBack');
+  buildArm(g, -ARM_Z);
+  g.begin('qd');
+  buildQdArm(g);
+  g.begin('vehicle');
+  buildStack(g);
   buildLabel(g);
+  g.end();
   return {
     linePos: new Float32Array(g.lp),
     lineCol: new Uint8Array(g.lc),
     fillPos: new Float32Array(g.fp),
     label: new Float32Array(g.label),
+    groups: g.groups as Record<'site' | 'armFront' | 'armBack' | 'qd' | 'vehicle', Group>,
   };
 }

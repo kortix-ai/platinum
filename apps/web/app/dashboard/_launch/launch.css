@@ -160,3 +160,53 @@
     margin-bottom: 22px !important;
   }
 }
+
+/* ── liftoff: sign-in → dashboard ────────────────────────────────────────
+ * On a successful sign-in the dashboard mounts underneath while the sign-in
+ * screen becomes a fixed overlay: the form fades out, the pane opens to the
+ * full viewport (its overflow clips the viewport-wide stage, so the canvas
+ * never resizes mid-animation), the scene flies timeline.ts, and the overlay
+ * goes transparent once the canvas starts dissolving into grain. */
+.pt-login.is-launching {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+}
+.pt-login.is-launching .pt-launch {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-right-color: transparent;
+  transition: width 0.9s cubic-bezier(0.65, 0, 0.35, 1), border-color 0.4s ease;
+}
+.pt-login.is-launching .pt-login-main {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 58%;
+  opacity: 0;
+  transform: translateX(32px);
+  pointer-events: none;
+  transition: opacity 0.35s ease, transform 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.pt-launch-stage.is-flying {
+  right: auto;
+  width: 100vw;
+}
+/* OAuth return: no form to leave — the full-screen burn fades straight in */
+.pt-login.is-cold .pt-launch { transition: none; }
+.pt-login.is-cold .pt-login-main { display: none; }
+.pt-login.is-cold .pt-launch-stage { transition-duration: 0.35s; }
+
+.pt-login.is-dissolving,
+.pt-login.is-dissolving .pt-launch { background: transparent; }
+.pt-login.is-dissolving .pt-launch-vignette,
+.pt-login.is-dissolving .pt-launch-head,
+.pt-login.is-dissolving .pt-launch-foot {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}

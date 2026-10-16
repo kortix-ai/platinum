@@ -38,7 +38,7 @@ void main() {
 export const LINE_VS = /* glsl */ `#version 300 es
 layout(location = 0) in vec4 aPos;   // xyz + silhouette offset
 layout(location = 1) in vec4 aCol;
-uniform mat4 uVP;
+uniform mat4 uVP, uModel;           // uModel moves a group (arm, vehicle)
 uniform vec3 uRight, uEye, uFwd;
 uniform vec2 uCue;                   // view depth where fading starts / ends
 ${FIRE_GLSL}
@@ -46,7 +46,7 @@ out vec4 vCol;
 out float vGlow;
 out float vCue;
 void main() {
-  vec3 p = aPos.xyz + uRight * aPos.w;
+  vec3 p = (uModel * vec4(aPos.xyz, 1.0)).xyz + uRight * aPos.w;
   gl_Position = uVP * vec4(p, 1.0);
   vCol = aCol;
   vGlow = fireAt(p);
@@ -72,13 +72,14 @@ void main() {
 
 export const FILL_VS = /* glsl */ `#version 300 es
 layout(location = 0) in vec4 aPos;   // xyz + shade
-uniform mat4 uVP;
+uniform mat4 uVP, uModel;
 ${FIRE_GLSL}
 out float vGlow;
 out float vShade;
 void main() {
-  gl_Position = uVP * vec4(aPos.xyz, 1.0);
-  vGlow = fireAt(aPos.xyz);
+  vec3 p = (uModel * vec4(aPos.xyz, 1.0)).xyz;
+  gl_Position = uVP * vec4(p, 1.0);
+  vGlow = fireAt(p);
   vShade = aPos.w;
 }
 `;
@@ -98,14 +99,15 @@ void main() {
 export const LABEL_VS = /* glsl */ `#version 300 es
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
-uniform mat4 uVP;
+uniform mat4 uVP, uModel;
 ${FIRE_GLSL}
 out vec2 vUv;
 out float vGlow;
 void main() {
-  gl_Position = uVP * vec4(aPos, 1.0);
+  vec3 p = (uModel * vec4(aPos, 1.0)).xyz;
+  gl_Position = uVP * vec4(p, 1.0);
   vUv = aUv;
-  vGlow = fireAt(aPos);
+  vGlow = fireAt(p);
 }
 `;
 
@@ -117,7 +119,8 @@ uniform sampler2D uTex;
 uniform vec3 uGlowCol;
 out vec4 o;
 void main() {
-  float a = texture(uTex, vec2(vUv.y, vUv.x)).a * 0.86;
+  // upright letters: u runs left → right around the body, v up the stack
+  float a = texture(uTex, vec2(vUv.x, 1.0 - vUv.y)).a * 0.88;
   vec3 c = vec3(0.91, 0.91, 0.925) + uGlowCol * clamp(vGlow, 0.0, 1.2) * 0.35;
   o = vec4(min(c, vec3(1.0)) * a, a);
 }
@@ -134,13 +137,14 @@ void main() {
 export const PUFF_VS = /* glsl */ `#version 300 es
 layout(location = 0) in vec2 aCorner;
 layout(location = 1) in vec4 aPR;    // xyz, radius
-layout(location = 2) in vec4 aP2;    // density, heat, rotation, seed
+layout(location = 2) in vec4 aP2;    // density, heat, rotation, fade·255 + seed
 uniform mat4 uVP;
 uniform vec3 uRight, uUp, uBack;
 out vec2 vQ;
-out vec2 vN1;
-out vec2 vN2;
+out vec2 vQr;
+out vec2 vOff;
 out vec3 vDHR;
+out vec2 vFadeSeed;
 out float vBase;
 const float OVER = 1.3;
 void main() {
@@ -148,10 +152,10 @@ void main() {
   gl_Position = uVP * vec4(wp, 1.0);
   vQ = aCorner * OVER;
   float c = cos(aP2.z), s = sin(aP2.z);
-  vec2 q = mat2(c, s, -s, c) * vQ;
-  vec2 off = vec2(fract(aP2.w * 17.13), fract(aP2.w * 7.71)) * 7.0;
-  vN1 = q * 0.25 + off;
-  vN2 = q * 0.58 + off.yx + 0.37;
+  vQr = mat2(c, s, -s, c) * vQ;
+  float seed = fract(aP2.w);
+  vFadeSeed = vec2(floor(aP2.w) / 255.0, seed);
+  vOff = vec2(fract(seed * 17.13), fract(seed * 7.71)) * 7.0;
   vDHR = vec3(aP2.xy, aPR.w);
   // nearer puffs sit a little higher in the height field
   vBase = clamp(dot(aPR.xyz, uBack) * 0.04 + 4.0, 0.0, 8.0);
@@ -161,9 +165,10 @@ void main() {
 export const PUFF_FS = /* glsl */ `#version 300 es
 precision highp float;
 in vec2 vQ;
-in vec2 vN1;
-in vec2 vN2;
+in vec2 vQr;
+in vec2 vOff;
 in vec3 vDHR;
+in vec2 vFadeSeed;
 in float vBase;
 uniform sampler2D uNoise;
 uniform float uTime;
@@ -171,21 +176,35 @@ out vec4 o;
 void main() {
   float d = length(vQ);
   if (d > 1.3) discard;
-  float n1 = texture(uNoise, vN1).r;
-  float n2 = texture(uNoise, vN2 + vec2(uTime * 0.011, -uTime * 0.007)).r;
-  float n = n1 * 0.74 + n2 * 0.26;
-  // lumpy cauliflower boundary: the billow noise pushes the radius in and out;
-  // the surface stays a smooth dome so every lobe shades as a volume
-  float rr = d - (n - 0.45) * 0.36;
-  if (rr >= 1.0) discard;
-  float k = 1.0 - rr * rr;
-  // dense puffs are opaque almost to the lumpy edge (cumulus heads, not
-  // mist); a fading puff dissolves with a soft profile instead of leaving a
-  // translucent disc behind
-  float edge = max(mix(0.75, 0.14, clamp(vDHR.x * 1.4, 0.0, 1.0)), vDHR.y * 0.6);
+  float fade = vFadeSeed.x;
+
+  // Toroidal roll: the lobe surface keeps flowing from the rim into the
+  // centre, so every billow turns in on itself like a smoke ring. Two phases
+  // half a cycle apart cross-fade, so the inflow never stretches unbounded.
+  float ph = fract(uTime * 0.22 + vFadeSeed.y);
+  float ph2 = fract(ph + 0.5);
+  float wa = 1.0 - abs(ph * 2.0 - 1.0);
+  float wb = 1.0 - wa;
+  float na = texture(uNoise, vQr * (0.25 * exp2(ph)) + vOff).r;
+  float nb = texture(uNoise, vQr * (0.25 * exp2(ph2)) + vOff + 0.41).r;
+  // renormalise contrast so the blend does not flatten mid-cycle
+  float n1 = 0.5 + ((na * wa + nb * wb) - 0.5) / sqrt(wa * wa + wb * wb);
+  float n2 = texture(uNoise, vQr * 0.58 + vOff.yx + 0.37 + vec2(uTime * 0.011, -uTime * 0.007)).r;
+  float n = clamp(n1, 0.0, 1.0) * 0.74 + n2 * 0.26;
+
+  // lumpy cauliflower boundary. As a puff fades (in at birth, out at the end
+  // of its life) it erodes from its noisy edge inward into wisps instead of
+  // going soft and fuzzy.
+  float rr = d - (n - 0.45) * mix(0.75, 0.36, fade);
+  float cut = mix(0.42, 1.0, fade);
+  if (rr >= cut) discard;
+  float qn = rr / cut;
+  float k = 1.0 - qn * qn;
+  float edge = max(0.14, vDHR.y * 0.6);
   float thick = vDHR.x * smoothstep(0.0, edge, k) * (0.55 + 0.45 * sqrt(k)) * (0.8 + 0.4 * n);
-  // a thinning puff sinks out of the height field as it fades
-  float h = vBase + vDHR.z * sqrt(k) * clamp(vDHR.x * 1.6, 0.2, 1.0);
+  // the surface stays a smooth dome so every lobe shades as a volume; a
+  // thinning puff sinks out of the height field as it fades
+  float h = vBase + vDHR.z * cut * sqrt(k) * clamp(vDHR.x * 1.6, 0.2, 1.0);
   // heat feathers out toward the rim so nothing downstream sees a puff edge
   o = vec4(h, vDHR.y * smoothstep(0.0, 0.6, k), 0.0, thick);
 }
@@ -296,18 +315,19 @@ void main() {
   float Tf = exp(-od * uFireExt);
   vec3 Ld = normalize(vec3(toLa, 0.06));
   float ndl = clamp(dot(N, Ld) * 0.85 + 0.15, 0.0, 1.0);
+  // q^1.5 falloff: the exhaust lights the whole bank, not just its core
   float q = dist / uFireR;
-  float fire = uFire * Tf * ndl / (1.0 + q * q);
+  float fire = uFire * Tf * ndl / (1.0 + q * sqrt(q));
 
   // dusk sky from above
   float ods = 0.0;
   for (int i = 1; i <= 5; i++) ods += T(vUv + vec2(0.0, uTexel.y * 7.0 * float(i)));
   ods *= uTexel.y * 7.0;
-  float sky = exp(-ods * uSkyExt) * (0.12 + 0.88 * clamp(N.y * 0.8 + 0.32, 0.0, 1.0));
+  float sky = exp(-ods * uSkyExt) * (0.26 + 0.74 * clamp(N.y * 0.8 + 0.32, 0.0, 1.0));
 
   float cov = 1.0 - exp(-th * uSigma);
   // silver lining: thin edges scatter the glow toward the camera
-  float rim = cov * (1.0 - cov) * 2.4 * (0.35 + uFire * 0.3);
+  float rim = cov * (1.0 - cov) * 1.3 * (0.35 + uFire * 0.3);
   float light = (fire * uKFire + sky * uKSky + uKAmb) * ao + heat * heat * uFire * uKHeat + rim;
   o = vec4(light, cov, E * exp(-th * 0.25), 0.0);
 }
@@ -397,5 +417,37 @@ void main() {
   float ao = clamp(a * m, 0.0, 1.0);
   ao = max(ao, clamp(s.b * 1.4, 0.0, 1.0));
   o = vec4(c * ao, ao);
+}
+`;
+
+// ── full-res: liftoff finish ─────────────────────────────────────────────
+// One pass, blended ONE / SRC_ALPHA (alpha ZERO / SRC_ALPHA): the frame gets
+// the exhaust bloom added, then each grain cell is kept or dropped, so
+// dst' = (dst + bloom) · keep. Cells drop centre-first (the exhaust burns
+// through to the dashboard mounting underneath); the canvas is
+// alpha-composited, so a dropped cell shows the page.
+export const FINAL_FS = /* glsl */ `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform float uDpr, uAspect, uFlash, uDissolve;
+uniform vec2 uCenter;
+${HASH_GLSL}
+out vec4 o;
+void main() {
+  float g = hash12(floor(gl_FragCoord.xy / uDpr) + 41.7);
+  vec2 d = (vUv - uCenter) * vec2(uAspect, 1.0);
+  float r = length(d);
+  // the exhaust's light, not a grey veil: white-hot at the jet, brand violet
+  // toward the edges, widening as the camera dives in
+  float core = exp(-r * r / (0.02 + 0.22 * uFlash));
+  vec3 bloom = mix(vec3(0.27, 0.2, 0.62), vec3(1.0, 0.98, 1.0), core) * uFlash * (0.35 + 0.65 * core);
+  // burn-through: a front grows out from the jet. Behind it the dashboard
+  // shows clean, across its width the frame breaks into grain, and its edge
+  // carries a thin glow — no full-frame static
+  const float W = 0.16;
+  float R = -W + uDissolve * (length(vec2(uAspect, 1.0)) + 0.1 + W);
+  float keep = step(R - 0.5 * W + g * W, r);
+  float rim = (1.0 - smoothstep(0.0, W, abs(r - R))) * step(0.001, uDissolve);
+  o = vec4((bloom + vec3(0.86, 0.8, 1.0) * rim * 0.85) * keep, keep);
 }
 `;

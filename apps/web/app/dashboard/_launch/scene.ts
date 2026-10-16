@@ -10,19 +10,34 @@
 //     resolution a rung if a frame ever costs more than 5 ms
 //
 // Per frame: 2 tiny half-res passes, 1 sky pass, the static CAD buffers, and
-// 1 composite — ~8 draw calls. Measured on an M2 at 30 fps: 0.5 ms/frame at
+// 1 composite — ~12 draw calls. Measured on an M2 at 30 fps: 0.5 ms/frame at
 // 1×, 1.4 ms at 2× (retina) — a few percent of the GPU.
+//
+// On a successful sign-in the same scene flies the transition: launch()
+// plays the timeline.ts choreography (arms open, liftoff, zoom, dive into
+// the exhaust) and ends by dissolving the canvas into grain over the
+// dashboard that mounted underneath — the canvas is alpha-composited for that.
 
-import { buildSite, PLUME } from './geometry';
-import { lookAt, mul, ortho, project, type V3 } from './math';
+import { ARM_PIVOT_X, ARM_Z, buildSite, LABEL, PLUME, QD_PIVOT_X } from './geometry';
+import { lookAt, mul, ortho, project, type Mat4, type V3 } from './math';
 import { CAP, STRIDE, Smoke } from './smoke';
 import * as SH from './shaders';
+import { DISSOLVE_AT, DISSOLVE_FOR, flight, type Flight } from './timeline';
+
+export interface LaunchFlightOptions {
+  anchorX0: number; // screen x (0..1) of the stack base when the flight starts
+  cold?: boolean; // no sign-in screen before it (OAuth return): start mid-burn
+  onTelemetry?: (altitude: number, dissolving: boolean) => void;
+  onDone: () => void;
+}
 
 export interface LaunchHandle {
   resize(cssW: number, cssH: number, dpr: number): void;
   setPointer(x: number, y: number): void; // -1..1, y up
   setThrottle(v: number): void; // 0 idle … 1 full (sign-in in flight)
   setRunning(on: boolean): void;
+  launch(o: LaunchFlightOptions): void; // liftoff → zoom → dissolve
+  skip(): void; // cut a flight short: straight to the dissolve
   dispose(): void;
   bench(frames: number): number; // tuning hook: ms/frame incl. GPU (readPixels sync)
 }
@@ -49,6 +64,16 @@ const LADDER = [
 ];
 const GPU_BUDGET_MS = 5;
 const IGNITE = 1.0; // seconds after mount
+const ARM_OPEN = 16 * DEG; // catch arms swing this far apart before liftoff
+const QD_SWING = 62 * DEG; // the QD arm swings back behind the tower
+
+const IDENTITY: Mat4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+// rotation about the vertical axis through (px, *, pz), column-major
+function yawAbout(px: number, pz: number, a: number): Mat4 {
+  const c = Math.cos(a), s = Math.sin(a);
+  return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, px - (c * px + s * pz), 0, pz - (-s * px + c * pz), 1]);
+}
+const liftBy = (y: number): Mat4 => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, y, 0, 1]);
 
 const FILL_RGB: [number, number, number] = [0x0d / 255, 0x0d / 255, 0x12 / 255];
 const GLOW_RGB: [number, number, number] = [0.74, 0.64, 1.0];
@@ -143,24 +168,33 @@ function makeNoise(size = 128) {
   return out;
 }
 
-// PLATINUM stencil, drawn sideways so it reads bottom → top on the booster
+// PLATINUM stencil: upright letters stacked top → bottom. The canvas has the
+// strip's own aspect (geometry.ts LABEL), so the glyphs keep square pixels.
 function drawLabel(): HTMLCanvasElement {
+  const stripH = LABEL.y1 - LABEL.y0;
+  const stripW = 2 * LABEL.half * LABEL.r;
+  const pxPerM = 64;
   const c = document.createElement('canvas');
-  c.width = 1024;
-  c.height = 128;
+  c.width = Math.round(stripW * pxPerM);
+  c.height = Math.round(stripH * pxPerM);
   const ctx = c.getContext('2d')!;
   const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
-  ctx.font = `600 84px ${fam ? fam + ', ' : ''}"JetBrains Mono", ui-monospace, Menlo, monospace`;
-  ctx.fillStyle = '#fff';
-  ctx.textBaseline = 'middle';
+  const face = `${fam ? fam + ', ' : ''}"JetBrains Mono", ui-monospace, Menlo, monospace`;
   const text = 'PLATINUM';
-  const adv = ctx.measureText('M').width;
-  const track = adv * 0.42;
-  const total = text.length * adv + (text.length - 1) * track;
-  let x = (c.width - total) / 2;
-  for (const ch of text) {
-    ctx.fillText(ch, x, c.height / 2 + 4);
-    x += adv + track;
+  const cap = 3.2; // metres per letter
+  const gap = (stripH - 1.6 - cap * text.length) / (text.length - 1);
+  // size the font so the measured cap height is exactly `cap` metres
+  let size = (cap * pxPerM) / 0.73;
+  ctx.font = `600 ${size}px ${face}`;
+  const capPx = ctx.measureText('M').actualBoundingBoxAscent || size * 0.73;
+  size *= (cap * pxPerM) / capPx;
+  ctx.font = `600 ${size}px ${face}`;
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  for (let i = 0; i < text.length; i++) {
+    const baseline = (0.8 + cap + i * (cap + gap)) * pxPerM;
+    ctx.fillText(text[i], c.width / 2, baseline);
   }
   return c;
 }
@@ -168,7 +202,8 @@ function drawLabel(): HTMLCanvasElement {
 export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {}): LaunchHandle | null {
   const gl = canvas.getContext('webgl2', {
     antialias: true,
-    alpha: false,
+    // alpha: the liftoff ends by dissolving the canvas onto the dashboard
+    alpha: true,
     depth: true,
     stencil: false,
     premultipliedAlpha: true,
@@ -187,13 +222,17 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
   let px = 0, py = 0, yaw = YAW, pitch = PITCH;
   let raf = 0, running = false, lastT = 0, firstDone = false, disposed = false;
 
+  // the flight (sign-in → dashboard); null while the stack sits on the pad
+  let fly: { L: number; o: LaunchFlightOptions; dissolveAt: number; dissolveFor: number; ended: boolean } | null = null;
+  let F: Flight | null = null;
+
   // ── GPU resources (rebuilt on context restore) ─────────────────────────
   let R: ReturnType<typeof init> | null = null;
 
   function init() {
     const g = gl!;
-    // the smoke buffers hold sums of exp() heights and thickness: they need
-    // float render targets (universal on desktop WebGL2)
+    // the smoke buffers hold heights and summed thickness: they need float
+    // render targets (universal on desktop WebGL2)
     if (!g.getExtension('EXT_color_buffer_float')) throw new Error('launch: EXT_color_buffer_float unavailable');
     const P = {
       line: program(g, SH.LINE_VS, SH.LINE_FS),
@@ -204,6 +243,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
       shade: program(g, SH.FULLSCREEN_VS, SH.SHADE_FS),
       bg: program(g, SH.FULLSCREEN_VS, SH.BG_FS),
       comp: program(g, SH.FULLSCREEN_VS, SH.COMP_FS),
+      final: program(g, SH.FULLSCREEN_VS, SH.FINAL_FS),
     };
 
     const empty = g.createVertexArray()!;
@@ -221,7 +261,6 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.bufferData(g.ARRAY_BUFFER, site.lineCol, g.STATIC_DRAW);
     g.enableVertexAttribArray(1);
     g.vertexAttribPointer(1, 4, g.UNSIGNED_BYTE, true, 4, 0);
-    const lineCount = site.linePos.length / 4;
 
     const fillVao = g.createVertexArray()!;
     g.bindVertexArray(fillVao);
@@ -230,7 +269,6 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.bufferData(g.ARRAY_BUFFER, site.fillPos, g.STATIC_DRAW);
     g.enableVertexAttribArray(0);
     g.vertexAttribPointer(0, 4, g.FLOAT, false, 16, 0);
-    const fillCount = site.fillPos.length / 4;
 
     const labelVao = g.createVertexArray()!;
     g.bindVertexArray(labelVao);
@@ -243,7 +281,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.vertexAttribPointer(1, 2, g.FLOAT, false, 20, 12);
     const labelCount = site.label.length / 5;
 
-    // puffs: unit quad strip + per-instance (xyz r)(dens heat rot seed)
+    // puffs: unit quad strip + per-instance (xyz r)(dens heat rot fade·seed)
     const puffVao = g.createVertexArray()!;
     g.bindVertexArray(puffVao);
     const qb = g.createBuffer()!;
@@ -294,6 +332,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.activeTexture(g.TEXTURE3);
     g.bindTexture(g.TEXTURE_2D, label);
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA8, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4));
+    const aniso = g.getExtension('EXT_texture_filter_anisotropic');
     const uploadLabel = () => {
       if (!R || g.isContextLost()) return;
       g.activeTexture(g.TEXTURE3);
@@ -305,10 +344,12 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
       g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
       g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE);
       g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+      // the strip wraps the cylinder: its edges are seen at a grazing angle
+      if (aniso) g.texParameterf(g.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, g.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
       if (!running) draw();
     };
     const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
-    (document.fonts?.load ? document.fonts.load(`600 84px ${fam || '"JetBrains Mono"'}`) : Promise.resolve())
+    (document.fonts?.load ? document.fonts.load(`600 200px ${fam || '"JetBrains Mono"'}`) : Promise.resolve())
       .catch(() => undefined)
       .then(uploadLabel);
 
@@ -326,7 +367,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     const den = target(1);
     const shade = target(2);
 
-    return { P, empty, lineVao, lineCount, fillVao, fillCount, labelVao, labelCount, puffVao, ib, plumeVao, plumeCount, noise, label, den, shade };
+    return { P, empty, lineVao, fillVao, labelVao, labelCount, puffVao, ib, plumeVao, plumeCount, noise, label, den, shade };
   }
 
   function allocTargets() {
@@ -345,28 +386,48 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
   // ── simulation ─────────────────────────────────────────────────────────
   function step(dt: number) {
     simT += dt;
+    if (fly) {
+      // a hitch (the dashboard mounting underneath) slows the flight down
+      // instead of making it jump
+      fly.L += Math.min(dt, 1 / 24);
+      F = flight(fly.L, fly.o.anchorX0, fly.dissolveAt, fly.dissolveFor);
+    }
     // a beat of quiet on the pad while the canvas fades in, then ignition
     const ign = smooth(IGNITE, IGNITE + 0.4, simT);
-    const burst = simT > IGNITE + 0.02 && simT < IGNITE + 1.4 ? 1 : 0;
+    const burst = (simT > IGNITE + 0.02 && simT < IGNITE + 1.4) || F ? 1 : 0;
     throttle += (throttleTarget - throttle) * (1 - Math.exp(-dt * 2.6));
-    const thr = 1 + 0.6 * throttle;
-    smoke.update(simT, dt, [(burst ? 115 : 24) * ign * thr, 6.5 * ign * thr], burst);
+    const thr = (1 + 0.6 * throttle) * (F ? F.throttle : 1);
+    smoke.update(simT, dt, [(burst && !F ? 115 : 24) * ign * thr, 6.5 * ign * thr], burst);
     const flash = 0.55 * Math.exp(-(((simT - IGNITE - 0.22) / 0.2) ** 2));
     const flicker = 1 + 0.045 * Math.sin(simT * 29.3) + 0.035 * Math.sin(simT * 17.1 + 1.7) + 0.025 * Math.sin(simT * 47.9);
-    fire = (ign * flicker + flash) * (1 + 0.32 * throttle);
+    fire = (ign * flicker + flash) * (1 + 0.32 * throttle) * (F ? 0.75 + 0.25 * F.throttle : 1);
     const k = 1 - Math.exp(-dt * 2.2);
     yaw += (YAW + px * 0.065 - yaw) * k;
     pitch += (PITCH + py * 0.022 - pitch) * k;
+
+    if (fly && F) {
+      fly.o.onTelemetry?.(F.alt, F.dissolve > 0);
+      if (F.done && !fly.ended) {
+        fly.ended = true;
+        const done = fly.o.onDone;
+        setRunning(false);
+        done();
+      }
+    }
   }
 
   function camera() {
     const aspect = cssW / cssH;
-    const H = VIEW_H, W = H * aspect;
+    const H = F ? F.viewH : VIEW_H;
+    const W = H * aspect;
+    const ax = F ? F.anchorX : ANCHOR_X;
+    const ay = F ? F.anchorY : ANCHOR_Y;
+    const tgt: V3 = [0, F ? F.targetY : 0, 0];
     const back: V3 = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
-    const eye: V3 = [back[0] * 900, back[1] * 900, back[2] * 900];
-    const { view, right, up } = lookAt(eye, [0, 0, 0], [0, 1, 0]);
-    const proj = ortho(-ANCHOR_X * W, (1 - ANCHOR_X) * W, -ANCHOR_Y * H, (1 - ANCHOR_Y) * H, 1, 1900);
-    return { vp: mul(proj, view), right, up, back, eye, fwd: [-back[0], -back[1], -back[2]] as V3 };
+    const eye: V3 = [tgt[0] + back[0] * 900, tgt[1] + back[1] * 900, tgt[2] + back[2] * 900];
+    const { view, right, up } = lookAt(eye, tgt, [0, 1, 0]);
+    const proj = ortho(-ax * W, (1 - ax) * W, -ay * H, (1 - ay) * H, 1, 1900);
+    return { vp: mul(proj, view), right, up, back, eye, fwd: [-back[0], -back[1], -back[2]] as V3, viewH: H };
   }
 
   // ── render ─────────────────────────────────────────────────────────────
@@ -375,14 +436,27 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     const g = gl!;
     const { P } = R;
     const cam = camera();
-    const pa = project(cam.vp, PLUME.top), pb = project(cam.vp, PLUME.bot);
+    const alt = F ? F.alt : 0;
+    const plumeTop: V3 = [PLUME.top[0], PLUME.top[1] + alt, PLUME.top[2]];
+    const pa = project(cam.vp, plumeTop), pb = project(cam.vp, PLUME.bot);
     const fireUni = (p: Prog) => {
-      g.uniform3fv(p.loc('uFireA'), PLUME.top);
+      g.uniform3fv(p.loc('uFireA'), plumeTop);
       g.uniform3fv(p.loc('uFireB'), PLUME.bot);
       g.uniform1f(p.loc('uFire'), fire);
     };
+    // moving parts: the catch arms swing open, the QD arm swings back, the
+    // vehicle climbs (all identity while the stack sits on the pad)
+    const arms = (F ? F.arms : 0) * ARM_OPEN;
+    const M = {
+      site: IDENTITY,
+      armFront: yawAbout(ARM_PIVOT_X, ARM_Z, -arms),
+      armBack: yawAbout(ARM_PIVOT_X, -ARM_Z, arms),
+      qd: yawAbout(QD_PIVOT_X, 0, (F ? F.qd : 0) * QD_SWING),
+      vehicle: alt > 0 ? liftBy(alt) : IDENTITY,
+    };
+    const parts = ['site', 'armFront', 'armBack', 'qd', 'vehicle'] as const;
 
-    // 1) density (half res, additive)
+    // 1) density (half res)
     g.bindFramebuffer(g.FRAMEBUFFER, R.den.fb);
     g.viewport(0, 0, sw, sh);
     g.clearColor(0, 0, 0, 0);
@@ -412,7 +486,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
       g.uniformMatrix4fv(P.plume.loc('uVP'), false, cam.vp);
       g.uniform3fv(P.plume.loc('uRight'), cam.right);
       g.uniform3fv(P.plume.loc('uUp'), cam.up);
-      g.uniform3fv(P.plume.loc('uTop'), PLUME.top);
+      g.uniform3fv(P.plume.loc('uTop'), plumeTop);
       g.uniform3fv(P.plume.loc('uBot'), PLUME.bot);
       g.uniform1i(P.plume.loc('uNoise'), 0);
       g.uniform1f(P.plume.loc('uTime'), simT);
@@ -432,12 +506,13 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.uniform2f(P.shade.loc('uPA'), pa[0], pa[1]);
     g.uniform2f(P.shade.loc('uPB'), pb[0], pb[1]);
     g.uniform1f(P.shade.loc('uFire'), fire);
-    g.uniform1f(P.shade.loc('uMpt'), VIEW_H / sh);
+    g.uniform1f(P.shade.loc('uMpt'), cam.viewH / sh);
     g.uniform1f(P.shade.loc('uSigma'), 1.8);
-    g.uniform1f(P.shade.loc('uFireExt'), 2.6);
-    g.uniform1f(P.shade.loc('uSkyExt'), 6.0);
-    g.uniform1f(P.shade.loc('uFireR'), 0.2);
-    g.uniform1f(P.shade.loc('uKFire'), 4.0);
+    g.uniform1f(P.shade.loc('uFireExt'), 1.7);
+    g.uniform1f(P.shade.loc('uSkyExt'), 2.2);
+    // the fire's reach is a world distance: keep it constant while zooming
+    g.uniform1f(P.shade.loc('uFireR'), 0.3 * (VIEW_H / cam.viewH));
+    g.uniform1f(P.shade.loc('uKFire'), 4.8);
     g.uniform1f(P.shade.loc('uKSky'), 1.45);
     g.uniform1f(P.shade.loc('uKAmb'), 0.12);
     g.uniform1f(P.shade.loc('uKHeat'), 0.9);
@@ -473,7 +548,12 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.uniform3fv(P.fill.loc('uFill'), FILL_RGB);
     g.uniform3fv(P.fill.loc('uGlowCol'), GLOW_RGB);
     g.bindVertexArray(R.fillVao);
-    g.drawArrays(g.TRIANGLES, 0, R.fillCount);
+    for (const k of parts) {
+      const gr = site.groups[k];
+      if (!gr.fillN) continue;
+      g.uniformMatrix4fv(P.fill.loc('uModel'), false, M[k]);
+      g.drawArrays(g.TRIANGLES, gr.fill0, gr.fillN);
+    }
     g.disable(g.POLYGON_OFFSET_FILL);
 
     g.depthMask(false);
@@ -483,6 +563,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
 
     g.useProgram(P.label.p);
     g.uniformMatrix4fv(P.label.loc('uVP'), false, cam.vp);
+    g.uniformMatrix4fv(P.label.loc('uModel'), false, M.vehicle);
     fireUni(P.label);
     g.uniform1i(P.label.loc('uTex'), 3);
     g.uniform3fv(P.label.loc('uGlowCol'), GLOW_RGB);
@@ -498,7 +579,11 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     fireUni(P.line);
     g.uniform3fv(P.line.loc('uGlowCol'), GLOW_RGB);
     g.bindVertexArray(R.lineVao);
-    g.drawArrays(g.LINES, 0, R.lineCount);
+    for (const k of parts) {
+      const gr = site.groups[k];
+      g.uniformMatrix4fv(P.line.loc('uModel'), false, M[k]);
+      g.drawArrays(g.LINES, gr.line0, gr.lineN);
+    }
 
     // smoke over everything
     g.disable(g.DEPTH_TEST);
@@ -510,6 +595,20 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.uniform1f(P.comp.loc('uStip'), 0.62);
     g.bindVertexArray(R.empty);
     g.drawArrays(g.TRIANGLES, 0, 3);
+
+    // liftoff finish: exhaust bloom + the grain dissolve onto the page
+    if (F && (F.flash > 0.001 || F.dissolve > 0)) {
+      // the burn-through starts at the jet, just under the nozzles
+      const mid = project(cam.vp, [0, plumeTop[1] - 7, 0]);
+      g.blendFuncSeparate(g.ONE, g.SRC_ALPHA, g.ZERO, g.SRC_ALPHA);
+      g.useProgram(P.final.p);
+      g.uniform1f(P.final.loc('uDpr'), dpr);
+      g.uniform1f(P.final.loc('uAspect'), cssW / cssH);
+      g.uniform1f(P.final.loc('uFlash'), F.flash);
+      g.uniform1f(P.final.loc('uDissolve'), F.dissolve);
+      g.uniform2f(P.final.loc('uCenter'), Math.min(1, Math.max(0, mid[0])), Math.min(1, Math.max(0, mid[1])));
+      g.drawArrays(g.TRIANGLES, 0, 3);
+    }
     g.disable(g.BLEND);
     g.bindVertexArray(null);
 
@@ -549,6 +648,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     const dt = lastT ? Math.min(0.1, (now - lastT) / 1000) : 1 / FPS;
     lastT = now;
     step(dt);
+    if (!running) return; // the flight just ended inside step()
     pollTimer();
     const measure = !!timer && !pendingQ && frameNo++ % 8 === 0;
     if (measure) {
@@ -561,6 +661,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
 
   function setRunning(on: boolean) {
     if (disposed || reduced || on === running) return;
+    if (on && fly?.ended) return; // a finished flight leaves the canvas dissolved
     running = on;
     if (on) {
       lastT = 0;
@@ -584,7 +685,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     sh = Math.max(16, Math.round(cssH * q.smoke));
     allocTargets();
     // a resize clears the drawing buffer — repaint now if the loop is idle
-    if (!running) draw();
+    if (!running && !fly?.ended) draw();
   }
 
   const onLost = (e: Event) => {
@@ -611,10 +712,9 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     return null;
   }
 
-  if (reduced) {
-    // a settled frame, no loop: ignition done, clouds fully rolled out
-    for (let i = 0; i < 360; i++) step(1 / 30);
-  }
+  // a settled frame: ignition done, the cloud fully rolled out
+  const settle = () => { for (let i = 0; i < 300; i++) step(1 / 30); };
+  if (reduced) settle();
 
   return {
     resize,
@@ -625,6 +725,22 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     },
     setThrottle(v) {
       throttleTarget = Math.max(0, Math.min(1, v));
+    },
+    launch(o) {
+      if (fly) return;
+      if (reduced || disposed || !R) { o.onDone(); return; }
+      // OAuth return: no pad scene before this, so start with the cloud
+      // already rolled out and the engines at full burn
+      if (o.cold && simT < IGNITE + 6) settle();
+      throttleTarget = 1;
+      fly = { L: 0, o, dissolveAt: DISSOLVE_AT, dissolveFor: DISSOLVE_FOR, ended: false };
+      F = flight(0, o.anchorX0);
+      setRunning(true);
+    },
+    skip() {
+      if (!fly || fly.ended || fly.L >= fly.dissolveAt) return;
+      fly.dissolveAt = fly.L;
+      fly.dissolveFor = 0.32;
     },
     bench(frames) {
       const t0 = performance.now();

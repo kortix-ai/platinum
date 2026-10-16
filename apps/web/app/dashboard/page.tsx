@@ -1333,8 +1333,29 @@ function useApi(onAuthFail) {
   }, [onAuthFail]);
 }
 
+// ── sign-in → dashboard liftoff (app/dashboard/_launch) ──────────
+// A successful sign-in flies the launch scene into the dashboard instead of
+// cutting to it. An OAuth sign-in leaves the page, so it drops a timestamp
+// before the redirect; the dashboard flies a cold liftoff when the round trip
+// lands back signed in within LIFTOFF_TTL (split-screen desktop, motion on).
+const LIFTOFF_KEY = 'pt-liftoff';
+const LIFTOFF_TTL = 10 * 60 * 1000;
+const prefersReducedMotion = () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const markLiftoff = () => { try { sessionStorage.setItem(LIFTOFF_KEY, String(Date.now())); } catch {} };
+const clearLiftoff = () => { try { sessionStorage.removeItem(LIFTOFF_KEY); } catch {} };
+const takeLiftoff = () => {
+  try {
+    const at = Number(sessionStorage.getItem(LIFTOFF_KEY) || 0);
+    sessionStorage.removeItem(LIFTOFF_KEY);
+    return at > 0 && Date.now() - at < LIFTOFF_TTL
+      && window.matchMedia('(min-width: 1024px)').matches && !prefersReducedMotion();
+  } catch { return false; }
+};
+
 // ── login / signup ────────────────────────────────────────────────
-function Login({ onAuthed }) {
+// `launching`: signed in, the dashboard is mounting underneath and this
+// screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
+function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
@@ -1348,6 +1369,12 @@ function Login({ onAuthed }) {
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  // The launch scene reports whether it is up; with it, a sign-in flies the
+  // liftoff rather than cutting to the dashboard.
+  const [sceneOk, setSceneOk] = useState(false);
+  const [dissolving, setDissolving] = useState(false);
+  // Landing here signed-out means a pending OAuth liftoff never came back.
+  useEffect(() => { if (!launching) clearLiftoff(); }, []);
 
   // Invite-aware login banner. If the URL carries ?invite=<id> the visitor
   // arrived from an email invite — fetch the public preview so we can show
@@ -1414,7 +1441,7 @@ function Login({ onAuthed }) {
         return;
       }
       // Cookie set by server. Subsequent requests use credentials:'include'.
-      onAuthed();
+      onAuthed({ launch: sceneOk && !prefersReducedMotion() });
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
@@ -1439,7 +1466,7 @@ function Login({ onAuthed }) {
         }),
       });
       const j = await r.json();
-      if (j?.url) { window.location.href = j.url; return; }
+      if (j?.url) { markLiftoff(); window.location.href = j.url; return; }
       setErr(j?.message || j?.error || 'oauth init failed');
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
@@ -1492,9 +1519,15 @@ function Login({ onAuthed }) {
   // Split screen: the launch scene (same 42% pane as the landing's journey)
   // on the left, the form on the right. The engines throttle up while a
   // sign-in is in flight. Below 1024px the pane is hidden and never loads.
-  return h('div', { className: 'pt-login' },
-    h(LaunchPane, { throttle: busy ? 1 : 0 }),
-    h('main', { className: 'pt-login-main' },
+  return h('div', { className: 'pt-login' + (launching ? ' is-launching' : '') + (cold ? ' is-cold' : '') + (dissolving ? ' is-dissolving' : '') },
+    h(LaunchPane, {
+      throttle: busy || launching ? 1 : 0,
+      launch: launching, cold,
+      onReady: setSceneOk,
+      onDissolve: () => setDissolving(true),
+      onLaunchEnd: onLaunchDone,
+    }),
+    h('main', { className: 'pt-login-main', 'aria-hidden': launching ? true : undefined },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
       h('div', { className: 'pt-login-mark flex items-center mb-1 text-zinc-100' },
         h(PtLogo),
@@ -9400,6 +9433,10 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
 
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
+  // Liftoff: while true, Login stays mounted as an overlay flying the
+  // sign-in → dashboard transition over the freshly mounted dashboard.
+  const [launching, setLaunching] = useState(false);
+  const [launchCold, setLaunchCold] = useState(false);
   const [tab, setTab] = useState(() => {
     // SSR-safe: window/location only exist in the browser. Initial render on
     // the server falls back to 'sandboxes'; a useEffect below re-syncs from
@@ -9454,7 +9491,12 @@ function App() {
       try {
         const r = await fetch(API + '/v1/auth/me', { credentials: 'include' });
         const body = r.ok ? await r.json().catch(() => null) : null;
-        if (!cancelled) { setBootMe({ at: authedAt, me: body }); setSessionAuthed(r.ok); }
+        if (!cancelled) {
+          // first probe after an OAuth round trip that landed signed in:
+          // fly the cold liftoff over the dashboard
+          if (r.ok && authedAt === 0 && takeLiftoff()) { setLaunchCold(true); setLaunching(true); }
+          setBootMe({ at: authedAt, me: body }); setSessionAuthed(r.ok);
+        }
       } catch { if (!cancelled) { setBootMe({ at: authedAt, me: null }); setSessionAuthed(false); } }
     })();
     return () => { cancelled = true; };
@@ -9622,12 +9664,31 @@ function App() {
     }
   }, [sessionAuthed]);
 
+  // Never let the overlay outlive a stalled animation.
+  useEffect(() => {
+    if (!launching) return;
+    const t = setTimeout(() => { setLaunching(false); setLaunchCold(false); }, 9000);
+    return () => clearTimeout(t);
+  }, [launching]);
+
+  // The sign-in screen is the keyed SECOND child of a fragment in both the
+  // signed-out and the signed-in return, so a successful sign-in keeps the
+  // same Login instance — and its running launch scene — alive while the
+  // dashboard mounts underneath it.
+  const loginEl = (!sessionAuthed || launching) ? h(Login, {
+    key: 'login',
+    launching, cold: launchCold,
+    onAuthed: (o) => {
+      if (o?.launch) { setLaunchCold(false); setLaunching(true); }
+      setSessionAuthed(true); setAuthedAt(Date.now());
+    },
+    onLaunchDone: () => { setLaunching(false); setLaunchCold(false); },
+  }) : null;
+
   if (sessionAuthed === null) {
     return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }
-  if (!sessionAuthed) {
-    return h(Login, { onAuthed: () => { setSessionAuthed(true); setAuthedAt(Date.now()); } });
-  }
+  if (!sessionAuthed) return h(React.Fragment, null, null, loginEl);
 
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
@@ -9718,7 +9779,7 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h(ChartThemeCtx.Provider, { value: resolvedTheme },
+  return h(React.Fragment, null, h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: (k) => { setTab(k); setNavOpen(false); }, onLogout: logout, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false) }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
@@ -9756,7 +9817,7 @@ function App() {
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
-  ));
+  )), loginEl);
 }
 
 
