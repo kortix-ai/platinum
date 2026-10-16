@@ -63,6 +63,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
+import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -6158,6 +6159,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // resume; the plain reservation further down must then not book it again,
     // and an early return in between must give it back.
     let reservedOnSource = false;
+    // WEDGED VMM (wedgedSandbox.ts): the source host reports that this box's
+    // previous cloud-hypervisor survived SIGKILL and still holds its IP, tap and
+    // disk. A box with no S3 stop-snap cannot move: answer now, instead of
+    // queueing a start behind the wedged stop until the 5-min timeout (prod
+    // 2026-10-16: 38 such starts in 24 h). One that has refs is decided below.
+    if (!needsUnarchive && sbx.hostId && !(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)) {
+      const [srcHost] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const d = wedgedStartDecision({
+        wedged: hostReportsWedged(srcHost, id), hasRefs: false, refsFresh: false, immutableRefs: false,
+        volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
+      });
+      if (d.action === 'refuse') {
+        await dropStartClaim(id, claim);
+        console.warn(`[start] ${id}: VMM wedged on host ${sbx.hostId} and ${d.reason} — refused, not queued`);
+        return c.json(wedgedRefusalBody(d.reason), 503, { 'Retry-After': String(WEDGED_RETRY_AFTER_S) });
+      }
+    }
     if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
       const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
       const origAlive = origHost && origHost.state === 'ready'
@@ -6167,6 +6185,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && hostMeetsVol(origHost, volNeeds);
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
+      // A wedged VMM on the source: the box must leave, like a dead host, and
+      // only through a current, generation-bound stop-snap (wedgedSandbox.ts).
+      const wedgedDecision = wedgedStartDecision({
+        wedged: hostReportsWedged(origHost, id), hasRefs: true, refsFresh, immutableRefs,
+        volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
+      });
+      if (wedgedDecision.action === 'refuse') {
+        await dropStartClaim(id, claim);
+        console.warn(`[start] ${id}: VMM wedged on host ${sbx.hostId} and ${wedgedDecision.reason} — refused, not queued`);
+        return c.json(wedgedRefusalBody(wedgedDecision.reason), 503, { 'Retry-After': String(WEDGED_RETRY_AFTER_S) });
+      }
+      const wedged = wedgedDecision.action === 'relocate';
 
       // A LIVE host can still be unable to resume this box: another sandbox may
       // now hold the guest address baked into its memory snapshot, and the host
@@ -6235,7 +6265,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // relocate through the S3 stop-snap only when it refuses and relocation is
       // provably lossless (startCapacityRelocation.ts).
       let capacityRefused = false;
-      if (capacityRelocationEligible({
+      // Never book a wedged source: the box is leaving it regardless.
+      if (!wedged && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
       })) {
@@ -6250,7 +6281,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           console.warn(`[start] ${id}: source host ${sbx.hostId} is full — re-placing from its S3 stop-snap`);
         }
       }
-      const mustRelocate = !origAlive || ipConflict || capacityRefused;
+      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged;
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -6363,7 +6394,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           reservedTarget = null; // the sandbox now owns schedule()'s booking
           invalidateSbx(id);
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
-            + `(${capacityRefused ? 'source host full' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
+            + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
           if (reservedTarget) {
             await releaseCapacity(reservedTarget, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});

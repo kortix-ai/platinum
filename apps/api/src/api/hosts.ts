@@ -578,6 +578,12 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
+  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
+  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // relocates a listed box through its S3 stop-snap, or refuses it with
+  // host_wedged_for_sandbox, instead of sending it a start this host can never
+  // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
+  wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
@@ -1843,6 +1849,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // already handled — the gate COALESCEs it to 0 and places.
       if (body.memUsedPct !== undefined) md.mem_used_pct = Math.round(body.memUsedPct * 10) / 10;
       else delete md.mem_used_pct;
+      // Same load-bearing delete: an agent that stops reporting (rolled back, or
+      // the VMM finally exited and the list is empty) must not leave a box marked
+      // wedged, i.e. unstartable here, forever.
+      if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
+      else delete md.wedgedSandboxes;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
       // Written under the name the cordon reads (reconciler.ts). The last time
