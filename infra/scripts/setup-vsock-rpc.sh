@@ -24,7 +24,19 @@
 #   PT_BOOTSTRAP_TOKEN  (for auto-trust) bootstrap token authenticating the POST
 #   PUBLIC_IP           (optional) this host's public IP for the cert SAN; auto-detected if unset
 #   PT_INTERNAL_IP      (optional) private-net IP, added to the SAN when set (CP may dial it)
+#   PT_MIGRATE_NFTABLES_CONF=1  same as --migrate-nftables-conf (below)
+#
+# --migrate-nftables-conf: back up an /etc/nftables.conf that starts with `flush
+#   ruleset` but is NOT this script's old full dump, and replace it with the include
+#   of Platinum's tables. Without it such a file is left untouched and the run fails.
 set -euo pipefail
+MIGRATE_NFT_CONF="${PT_MIGRATE_NFTABLES_CONF:-}"
+for arg in "$@"; do
+  case "$arg" in
+    --migrate-nftables-conf) MIGRATE_NFT_CONF=1 ;;
+    *) echo "setup-vsock-rpc: unknown argument $arg (only --migrate-nftables-conf)" >&2; exit 2 ;;
+  esac
+done
 [ "$(id -u)" = 0 ] || { echo "setup-vsock-rpc: must run as root"; exit 1; }
 : "${PT_VSOCK_RPC_TOKEN:?need PT_VSOCK_RPC_TOKEN = the CP PT_VSOCK_PROXY_TOKEN}"
 : "${PT_CP_IP:?need PT_CP_IP = control-plane IP allowed to reach :18048}"
@@ -117,6 +129,34 @@ persist_fail() {
   echo "setup-vsock-rpc: ERROR $2 failed \`nft -c -f\` — kept the previous file; the :18048 rule is live but will NOT survive a reboot" >&2
   return 1
 }
+# First statement (comments and blank lines skipped) is `flush ruleset`.
+starts_with_flush() {
+  awk '!/^[[:space:]]*(#|$)/ { seen = 1; exit !($1 == "flush" && $2 == "ruleset") } END { if (!seen) exit 1 }' "$1"
+}
+# The distro's unmodified /etc/nftables.conf (Debian/Ubuntu: `flush ruleset` + an
+# empty accept-all inet filter), proven by the nftables package's conffile md5.
+is_stock_nftables_conf() {
+  local want
+  # shellcheck disable=SC2016  # ${Conffiles} is a dpkg-query field, not a shell expansion
+  want="$(dpkg-query -W -f='${Conffiles}\n' nftables 2>/dev/null | awk '$1 == "/etc/nftables.conf" { print $2 }')" || true
+  [ -n "$want" ] && [ "$(md5sum < "$1" | awk '{ print $1 }')" = "$want" ]
+}
+# Exactly what the old writer produced: `#!/usr/sbin/nft -f`, `flush ruleset`, then
+# an unedited `nft list ruleset` (top-level `table … {`, tab-indented body, `}`) that
+# holds this script's own chain vsock_rpc in inet platinum_filter and its 18048 jump.
+is_old_vsock_dump() {
+  awk '
+    NR == 1 { if ($0 != "#!/usr/sbin/nft -f") { bad = 1; exit } next }
+    NR == 2 { if ($0 != "flush ruleset") { bad = 1; exit } next }
+    /^table / { pf = ($0 == "table inet platinum_filter {") }
+    pf && $0 == "\tchain vsock_rpc {" { vr = 1 }
+    pf && $0 == "\t\ttcp dport 18048 jump vsock_rpc" { jmp = 1 }
+    /^(table [^ ]+ [^ ]+ \{|\t.*|\}|)$/ { next }
+    /^# Warning: table [^ ]+ [^ ]+ is managed by iptables-nft, do not touch!$/ { next }
+    { bad = 1; exit }
+    END { exit (bad || !vr || !jmp) }
+  ' "$1"
+}
 persist_platinum_nft() {
   local t tmp bak include
   mkdir -p "$ETC_DIR/nftables.d" || return 1
@@ -133,14 +173,22 @@ persist_platinum_nft() {
   chmod 600 "$tmp"; mv -f "$tmp" "$PLATINUM_NFT" || return 1
 
   # /etc/nftables.conf (what nftables.service loads) only has to include that file.
-  # Kept as is if it already does. An old-style one (this script's former `flush
-  # ruleset` + full dump) is backed up and replaced by the include alone. Any other
-  # (01-bootstrap's static base, an operator's) keeps its content, include appended
-  # last so Platinum's persisted tables win.
+  # Kept as is if it already does. One without `flush ruleset` first (01-bootstrap's
+  # static base, an operator's) keeps its content, include appended last so
+  # Platinum's persisted tables win. One that starts with `flush ruleset` is
+  # replaced by the include alone (after a backup) only when it is provably this
+  # script's old output or the untouched distro default, or with
+  # --migrate-nftables-conf; a hand-written firewall can start the same way, and
+  # replacing it would drop its rules at boot.
   include="include \"$PLATINUM_NFT\""
   [ -f "$NFT_CONF" ] && grep -qxF "$include" "$NFT_CONF" && return 0
+  if [ -s "$NFT_CONF" ] && starts_with_flush "$NFT_CONF" && [ "$MIGRATE_NFT_CONF" != 1 ] \
+     && ! is_old_vsock_dump "$NFT_CONF" && ! is_stock_nftables_conf "$NFT_CONF"; then
+    echo "setup-vsock-rpc: ERROR $NFT_CONF starts with \`flush ruleset\` but is neither the full dump the old setup-vsock-rpc.sh wrote nor the distro default, so it was left untouched and Platinum's firewall is NOT loaded from it at boot. Either add this line at its end: $include (and drop its \`flush ruleset\` if other tables, e.g. Tailscale's, must survive a reload), or rerun with --migrate-nftables-conf to back it up and replace it with that include." >&2
+    return 1
+  fi
   tmp="$(mktemp "$NFT_CONF.XXXXXX")" || return 1
-  if [ -s "$NFT_CONF" ] && ! awk '!/^[[:space:]]*(#|$)/ { exit !($1 == "flush" && $2 == "ruleset") }' "$NFT_CONF"; then
+  if [ -s "$NFT_CONF" ] && ! starts_with_flush "$NFT_CONF"; then
     { cat "$NFT_CONF"; printf '%s\n' "$include"; } > "$tmp"
   else
     printf '#!/usr/sbin/nft -f\n# Platinum persists only its own tables; see infra/scripts/setup-vsock-rpc.sh.\n%s\n' "$include" > "$tmp"
