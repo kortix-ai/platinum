@@ -98,7 +98,7 @@ jobs:
           # line hung until the job died). stat, comm, wchan and stack never
           # block, and every probe below is bounded, so one wedged task cannot
           # take the diagnosis down with it.
-          echo "cloud_hypervisor_processes=$(timeout 20 sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -cx 'cloud-hypervisor' || true)"
+          echo "cloud_hypervisor_processes=$(timeout 20 sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -cx 'cloud-hyperviso' || true)  # comm is truncated to 15 chars"
           echo "bridge_ports=$(find /sys/class/net/ptbr0/brif -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
 
           echo "uninterruptible_tasks:"
