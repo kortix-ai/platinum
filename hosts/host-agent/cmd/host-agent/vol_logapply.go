@@ -152,6 +152,20 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		for k, v := range n {
 			total[k] += v
 		}
+		if err != nil && !errors.Is(err, errVolMountGone) {
+			// A failure of a mount that ended under the run (its sandbox
+			// stopped, deleted or reaped, so the guest's vsock socket went with
+			// the VM; or the mount was detached or moved to a new generation)
+			// is not one: the close committed what the mount held, and whatever
+			// serves the volume next mounts at head. As volSync does.
+			gen := 0
+			if st.a != nil {
+				gen = st.a.gen
+			}
+			if volMountEnded(p.SandboxID, p.MountID, gen) {
+				err = fmt.Errorf("%w (%v)", errVolMountGone, err)
+			}
+		}
 		if errors.Is(err, errVolMountGone) {
 			volLogMu.Lock()
 			delete(volLogPending, p.MountID)
