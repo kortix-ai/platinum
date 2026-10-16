@@ -1140,6 +1140,12 @@ export interface components {
             public_port?: number;
             /** @description tcp only: the guest receives a PROXY v1 line with the client address. */
             proxy_protocol?: boolean;
+            /** @description tcp only: the port is also open on the host that runs the sandbox. */
+            direct?: boolean;
+            /** @description tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable. */
+            direct_host?: string;
+            /** @description tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path. */
+            direct_url?: string;
         };
         ExecResult: {
             stdout: string;
@@ -1230,6 +1236,12 @@ export interface components {
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
             worker?: string | null;
+            /** @description Host pool the create asked for (`pool`); null = none, the general fleet only. */
+            pool?: string | null;
+            /** @description The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox. */
+            poolFallback?: string | null;
+            /** @description Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed. */
+            placedPool?: string | null;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
@@ -1253,6 +1265,12 @@ export interface components {
             host_id?: string;
             via?: string;
             warm?: boolean;
+            /** @description Host pool requested; null = none. */
+            pool?: string | null;
+            /** @description 'any' | 'none'; null without a pool. */
+            pool_fallback?: string | null;
+            /** @description Host pool it landed in ('general' or the requested pool). */
+            placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
         };
@@ -2646,6 +2664,14 @@ export interface operations {
                     /** @enum {string} */
                     type?: "persistent" | "ephemeral";
                     region?: string;
+                    /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
+                    pool?: string;
+                    /**
+                     * @description When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`.
+                     * @default any
+                     * @enum {string}
+                     */
+                    pool_fallback?: "any" | "none";
                     cpu?: number;
                     ram_mb?: number;
                     disk_gb?: number;
@@ -2681,6 +2707,8 @@ export interface operations {
                         protocol?: "http" | "tcp";
                         /** @description tcp only: prepend a PROXY v1 line with the client address. */
                         proxy_protocol?: boolean;
+                        /** @description tcp only: also open the port on the host that runs the sandbox (see `direct_url`). */
+                        direct?: boolean;
                     }[];
                     /** @description Volume mounts keyed by absolute guest path, e.g. {"/data": {"volume": "data"}}. At most 8; paths must not nest. The legacy array [{volume_id, mount_path, subpath, mode}] is also accepted. */
                     volumes?: {
@@ -3341,9 +3369,12 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        max_volumes: number;
+                        /** @description null = unlimited. */
+                        max_volumes: number | null;
                         max_bytes_per_volume: number;
                         commits_per_minute?: number;
+                        /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
+                        max_stored_bytes?: number | null;
                         max_mounts_per_sandbox?: number;
                         subdir_max_bytes?: number;
                         used_volumes: number;
@@ -3484,7 +3515,10 @@ export interface operations {
                 overwrite?: boolean;
                 mode?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */
+                "If-Match"?: string;
+            };
             path: {
                 v: string;
             };
@@ -3518,6 +3552,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4026,6 +4069,8 @@ export interface operations {
                     protocol?: "http" | "tcp";
                     /** @description tcp only: the guest receives a HAProxy PROXY v1 line with the client address before the first byte, so it sees the real player IP instead of the host (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`). Only enable it for a server that expects the line. */
                     proxy_protocol?: boolean;
+                    /** @description tcp only: also accept connections on the same `public_port` of the host that runs the sandbox, returned as `direct_url`. One hop and no control plane in the byte path, for latency-sensitive clients such as games. The region address (`host:public_port`) keeps working and stays stable; the direct address follows the host and changes if the sandbox moves, so re-read it after a migration. */
+                    direct?: boolean;
                 };
             };
         };

@@ -189,7 +189,7 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
       // A root filesystem is never synced into from head: one writer, explicit pulls only.
       syncMode: 'git',
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
-      temporary: false, volFormat: 1, updatedAt: now,
+      temporary: false, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
     }).returning();
     init = await appendHead(tx, v, {
       id: commitId, kind: 'init', ref: { ...seed, commitId }, logicalBytes: 0, fileCount: 0,

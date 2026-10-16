@@ -1,0 +1,134 @@
+// Six reconciler passes join a sandbox to its newest host_command among some
+// ops. They computed it as DISTINCT ON (sandbox_id) over every matching command
+// in the table; prod 2026-10-16 that read ~186k rows (median 9.2 s) to serve 13
+// sandboxes, in front of every user's placement query. latestCmdCte drives the
+// same CTE from the sandboxes in the pass's own state(s) instead, one index probe
+// each. This pins that it returns the SAME rows as the old query for every call
+// site, on a fixture with long, interleaved command histories, and that the plan
+// is the per-sandbox probe rather than a sort of the whole table.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { sql, type SQL } from 'drizzle-orm';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from './test/factories';
+
+const pg = intPg();
+let orgId = '';
+let hostId = '';
+let templateId = '';
+const made: string[] = [];
+const BULK = 'cmd_lcbulk_';
+
+const CREATE = ['sandbox.create', 'sandbox.restore_clone', 'sandbox.restore_from_backup', 'sandbox.fork'];
+const LIFECYCLE = ['sandbox.stop', 'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.restore'];
+const OTHER = ['sandbox.unarchive', 'sandbox.archive', 'sandbox.delete', 'sandbox.fetch_snap', 'sandbox.exec_env'];
+const STATUSES = ['pending', 'in_progress', 'done', 'failed', 'timeout', 'cancelled'];
+
+// Every call site in reconciler.ts, as (states, ops, columns).
+const SITES: Array<{ name: string; states: string[]; ops: string[]; cols: string[] }> = [
+  { name: 'reconcileProvisioningRows', states: ['provisioning'], ops: CREATE, cols: ['status'] },
+  { name: 'selectStuckTransitionRows', states: ['stopping', 'starting', 'resuming'], ops: LIFECYCLE, cols: ['op', 'status', 'created_at', 'finished_at'] },
+  { name: 'reconcileStuckArchive(unarchive)', states: ['unarchiving'], ops: ['sandbox.unarchive'], cols: ['host_id', 'created_at', 'status'] },
+  { name: 'reconcileStuckArchive(archive)', states: ['archiving'], ops: ['sandbox.archive'], cols: ['host_id', 'created_at', 'status', 'error_message'] },
+  { name: 'reconcileRestoringFailures', states: ['restoring'], ops: ['sandbox.restore_from_backup'], cols: ['status', 'error_message'] },
+  { name: 'reconcileFailedColdBoots', states: ['failed-start'], ops: ['sandbox.create', 'sandbox.restore_clone'], cols: ['op', 'status', 'error_message'] },
+];
+const STATES = [...new Set(SITES.flatMap(s => s.states)), 'running', 'stopped', 'archived'];
+
+const list = (xs: string[]): SQL => sql`(${sql.join(xs.map(x => sql`${x}`), sql`, `)})`;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  templateId = await makeTemplate(pg, {});
+  // Deterministic pseudo-random histories: every state, live and tombstoned,
+  // 20-60 commands each over all op families, distinct timestamps per sandbox.
+  let seed = 7;
+  const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const ops = [...CREATE, ...LIFECYCLE, ...OTHER];
+  for (const state of STATES) {
+    for (let k = 0; k < 4; k++) {
+      const id = await makeSandbox(pg, { orgId, templateId, hostId }, { state });
+      made.push(id);
+      if (k === 3) await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
+      const n = 20 + rnd(41);
+      const used = new Set<number>();
+      for (let i = 0; i < n; i++) {
+        let sec = rnd(30 * 86400);
+        while (used.has(sec)) sec++;
+        used.add(sec);
+        await makeHostCommand(pg, { hostId, sandboxId: id }, {
+          op: ops[rnd(ops.length)], status: STATUSES[rnd(STATUSES.length)],
+          createdAt: new Date(Date.now() - sec * 1000),
+          finishedAt: rnd(2) ? new Date(Date.now() - sec * 1000 + 5000) : null,
+          errorMessage: rnd(3) ? null : `err ${i}`,
+        });
+      }
+    }
+  }
+  // Bulk history for sandboxes outside the fixture (no FK on sandbox_id), so the
+  // planner sees a table where the old shape is a whole-table sort.
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, attempts, max_attempts)
+           SELECT ${BULK} || g, ${hostId}, 'sbx_lcbulk_' || (g % 2000),
+                  (ARRAY['sandbox.stop','sandbox.start','sandbox.create','sandbox.archive'])[1 + g % 4],
+                  '{}'::jsonb, 'done', now() - (g || ' seconds')::interval, 0, 1
+             FROM generate_series(1, 40000) g`;
+  await pg`ANALYZE host_commands`;
+  await pg`ANALYZE sandboxes`;
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await pg`DELETE FROM host_commands WHERE id LIKE ${BULK + '%'}`;
+  for (const s of made) {
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${s}`;
+  }
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+const norm = (rows: any[]) => JSON.stringify(rows.map(r => Object.fromEntries(Object.entries(r)
+  .map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v]))).sort((a: any, b: any) => String(a.sandbox_id).localeCompare(String(b.sandbox_id))));
+
+for (const site of SITES) {
+  dbTest(`${site.name}: the latest command per sandbox is the one the old DISTINCT ON picked`, async () => {
+    const { latestCmdCte } = await import('./reconciler');
+    const { dbControl: db } = await import('./db/client');
+    const cols = sql.raw(site.cols.join(', '));
+    const ids = list(made);
+    // The old CTE, verbatim in shape, restricted to the rows each pass's WHERE then keeps.
+    const old = await db.execute(sql`
+      WITH latest AS (
+        SELECT DISTINCT ON (sandbox_id) sandbox_id, ${cols}
+          FROM host_commands
+         WHERE sandbox_id IS NOT NULL AND op IN ${list(site.ops)}
+         ORDER BY sandbox_id, created_at DESC, id DESC)
+      SELECT l.* FROM latest l JOIN sandboxes s ON s.id = l.sandbox_id
+       WHERE s.state IN ${list(site.states)} AND s.deleted_at IS NULL AND s.id IN ${ids}`) as any[];
+    const now = await db.execute(sql`
+      WITH latest AS (${latestCmdCte(list(site.states), list(site.ops), site.cols)})
+      SELECT * FROM latest WHERE sandbox_id IN ${ids}`) as any[];
+    expect(old.length).toBeGreaterThan(0);                     // the fixture exercises this site
+    expect(norm(now)).toBe(norm(old));
+  });
+}
+
+dbTest('the plan probes host_commands per sandbox instead of sorting the table', async () => {
+  const { latestCmdCte } = await import('./reconciler');
+  const { dbControl: db } = await import('./db/client');
+  const site = SITES[1];
+  const plan = (await db.execute(sql`EXPLAIN SELECT * FROM (${latestCmdCte(list(site.states), list(site.ops), site.cols)}) x`) as any[])
+    .map(r => r['QUERY PLAN']).join('\n');
+  expect(plan).toContain('host_commands_sbx_idx');
+  expect(plan).toMatch(/Index Cond: \(sandbox_id = cs\.id\)/);
+  expect(plan).not.toContain('Unique');                        // no DISTINCT over the table
+});
+
+dbTest('a column name is never interpolated unchecked', async () => {
+  const { latestCmdCte } = await import('./reconciler');
+  expect(() => latestCmdCte(sql`('running')`, sql`('sandbox.stop')`, ['status; DROP TABLE x'])).toThrow('bad column');
+});

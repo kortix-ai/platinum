@@ -181,7 +181,7 @@ func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*voli
 		case 'K':
 			mode, owner := uint32(0o755), "-"
 			if d := dirs[s.e.Path]; d != nil {
-				if m := d.Mode & 0o7777; m != 0 {
+				if m := volGuestMode(d.Mode); m != 0 {
 					mode = m
 				}
 				if d.UID != 0 || d.GID != 0 {
@@ -245,7 +245,7 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	// its mode and owner. One that does not check out is the merge's.
 	var check []*volLogEff
 	for _, e := range s.ns {
-		if e.Op == "mv" || e.Op == "mkdir" {
+		if e.Op == "mv" || e.Op == "mkdir" && e.inlineEntry() == nil {
 			check = append(check, e)
 		}
 	}
@@ -260,7 +260,9 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 			n["skipped"]++
 			continue
 		}
-		if e.Op == "mv" || e.Op == "mkdir" {
+		if ie := e.inlineEntry(); ie != nil && e.Op == "mkdir" {
+			dirs[e.Path] = ie // its mode and owner came with it
+		} else if e.Op == "mv" || e.Op == "mkdir" {
 			src := a.srcs[e.Commit.CommitID]
 			var we *volimg.Entry
 			if src.err != nil {

@@ -83,3 +83,34 @@ export function warnStaleGate(scope: string, key: string, ageMs: number, policy:
 
 /** Test seam. */
 export function __resetStaleGateWarnings(): void { lastWarnAt.clear(); }
+
+/**
+ * Writes an over-limit org may still make, because they can only LOWER spend
+ * (or never raise it). The gate treats every POST/PUT/PATCH as spend-increasing,
+ * which 402'd stop and archive: an org at its cap could delete a sandbox but
+ * not stop it, so the only way to stop paying for compute was to destroy the
+ * work. Same reasoning as leaving DELETE open.
+ *
+ * An explicit allowlist, not a heuristic: anything not named here stays gated,
+ * so start/resume/create/exec/fork/restore can never slip through. Matched on
+ * the RAW pathname; a percent-encoded segment never matches, so a path the
+ * router could decode into a different route stays gated.
+ *
+ *   sandboxes/:id/stop, /pause         VM stops; compute billing ends
+ *   sandboxes/:id/archive              stopped disk moves to the cheaper tier
+ *   sandboxes/:id/processes/:h/signal  kill a runaway process
+ *   sandboxes/:id/expose/revoke        revoke a leaked preview token
+ *   sandboxes/sweep-failed             bulk delete of failed sandboxes
+ *   apps/:id/stop                      stops the app's VM (native /stop)
+ *   templates/:id/cancel               kills an in-flight build
+ */
+const SPEND_REDUCING_WRITE_RE = new RegExp('^/v1/(?:' + [
+  'sandboxes/[^/%]+/(?:stop|pause|archive|expose/revoke|processes/[^/%]+/signal)',
+  'sandboxes/sweep-failed',
+  'apps/[^/%]+/stop',
+  'templates/[^/%]+/cancel',
+].join('|') + ')$');
+
+export function spendReducingWrite(method: string, path: string): boolean {
+  return method === 'POST' && SPEND_REDUCING_WRITE_RE.test(path);
+}

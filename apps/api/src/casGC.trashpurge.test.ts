@@ -71,7 +71,7 @@ const manyTrash = (() => {
   }
   return out.sort((a, b) => (a.key < b.key ? -1 : 1));
 })();
-mock.module('./db/client', () => ({ sql }));
+mock.module('./db/client', () => ({ sql, db: {} }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
 mock.module('./leader', () => ({ isLeader: () => true }));
 mock.module('./capabilityLoss', () => ({ capabilityLost: () => {} }));

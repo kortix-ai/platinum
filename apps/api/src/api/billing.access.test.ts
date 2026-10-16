@@ -56,6 +56,7 @@ mock.module('../billing', () => ({
 mock.module('../spendLimits', () => ({
   // the routes refresh the gate AFTER their transaction commits
   refreshOrgOverLimit: async () => {},
+  otherRegionsUsageMicros: async () => 0,
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-06-01' }),
   setUsageLimits: async () => { setUsageLimitsCalls++; },
   // Re-exported for ../userSpendLimits (pulled in via billing.ts) — the mock

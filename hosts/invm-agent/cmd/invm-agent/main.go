@@ -50,6 +50,11 @@ type req struct {
 	Gateway string `json:"gateway,omitempty"`
 	Iface   string `json:"iface,omitempty"`
 	Mac     string `json:"mac,omitempty"` // unique per-clone MAC; restore clones share the baked one otherwise
+	// IPv6 half (netconf.go). Both absent: an older host agent, and the
+	// guest's IPv6 is left alone.
+	IP6      string `json:"ip6,omitempty"`       // cidr, e.g. fd11:17ec:184c::a2a:105/64
+	Gateway6 string `json:"gateway6,omitempty"`  // on-link next hop
+	ClearIP6 bool   `json:"clear_ip6,omitempty"` // drop any global IPv6 (a clone the host gives none)
 	// file ops
 	Path    string `json:"path,omitempty"`
 	Size    int64  `json:"size,omitempty"`
@@ -76,6 +81,10 @@ type req struct {
 	Data         string   `json:"data,omitempty"`          // proc_stdin: BASE64, never raw text
 	CloseStdin   bool     `json:"close_stdin,omitempty"`
 	Signal       int      `json:"signal,omitempty"`
+	// clock_set (clock.go): the host's time in ns, and the drift below which an
+	// in-sync guest is left alone (0 = always set).
+	UnixNs     int64 `json:"unix_ns,omitempty"`
+	MinDriftNs int64 `json:"min_drift_ns,omitempty"`
 	// Group is a POINTER because its default is true: absent must mean "signal
 	// the whole process group", which is the only form that stops a shell's
 	// children, while an explicit false must still mean the direct child only.
@@ -194,6 +203,10 @@ type resp struct {
 	ViewPath string `json:"view_path,omitempty"`
 	// vol_apply: one entry per op, "" for done, else why it failed.
 	Results []string `json:"results,omitempty"`
+	// clock_set (clock.go): the guest's wall clock before and after, in ns.
+	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
+	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
+	ClockStepped  *bool `json:"clock_stepped,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -235,6 +248,10 @@ func main() {
 	// (legacy.go). Also before any side effect.
 	maybeRunLegacyEntry()
 
+	// Every child inherits these from the agent (childenv.go). Only the agent
+	// itself: the helpers above are short-lived commands a user may ^C.
+	handleJobControlSignals()
+	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
@@ -289,6 +306,7 @@ func coldListen() net.Listener {
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
+	openFuseDevice()
 	// Bring up eth0 from the kernel cmdline if pt-init's userland tools
 	// (ip / pt-ip / python) all failed — slim images ship none of them.
 	// Native netlink, idempotent (no-op when an IPv4 is already present).
@@ -373,6 +391,15 @@ func loadKernelModules() {
 			// (e.g. ENOEXEC means we got a .ko.zst that wasn't pre-decompressed).
 			log.Printf("[invm-agent] init_module %s: %v", p, errno)
 		}
+	}
+}
+
+// openFuseDevice gives /dev/fuse the 0666 udev gives it on every distribution;
+// devtmpfs creates it 0600, so a non-root user could not mount FUSE (sshfs,
+// rclone mount, AppImage). Only a node still at the devtmpfs mode is touched.
+func openFuseDevice() {
+	if st, err := os.Stat("/dev/fuse"); err == nil && st.Mode()&os.ModeCharDevice != 0 && st.Mode().Perm() == 0o600 {
+		_ = os.Chmod("/dev/fuse", 0o666)
 	}
 }
 
@@ -473,6 +500,8 @@ func handle(c net.Conn) {
 			out = doDiskStats()
 		case "free_temp_space":
 			out = doFreeTempSpace()
+		case "grow_rootfs":
+			out = doGrowRootfs() // growfs.go
 		// Managed processes. Unlike exec, these outlive the connection that
 		// started them — the registry owns them, not this socket. See
 		// procmgr.go and docs/internal/guest-proc-protocol.md.
@@ -494,6 +523,8 @@ func handle(c net.Conn) {
 			out = doProcWait(r)
 		case "agent_info":
 			out = doAgentInfo()
+		case "clock_set":
+			out = doClockSet(r)
 		// Volume disks, addressed by serial. See vol.go.
 		case "vol_mount":
 			out = doVolMount(r)
@@ -527,7 +558,7 @@ func handlePTY(c net.Conn, r req) {
 	if len(r.Cmd) > 0 {
 		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	} // caller-specified command overrides the default shell
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		writeJSON(c, resp{OK: false, Error: err.Error()})
@@ -589,6 +620,7 @@ func doExec(args []string, timeoutMs int) resp {
 		timeoutMs = 30000
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = childEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	outR, outW, e1 := os.Pipe()
@@ -715,26 +747,16 @@ func doPrepSnapshot(r req) resp {
 		// (tmpfs may have been freshly mounted).
 		_ = exec.Command("sh", "-c", "rm -rf /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* 2>/dev/null").Run()
 	}
+	// Both fail the op when they could not remove what was asked: the host then
+	// refuses the snapshot rather than capture the secret (snapscrub.go).
 	if r.ClearSSHKeys {
-		_ = os.Truncate("/root/.ssh/authorized_keys", 0)
+		if err := clearSSHKeysOnDisk(scrubRoot); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot clear_ssh_keys: %v", err)}
+		}
 	}
 	if len(r.ScrubEnv) > 0 {
-		// Filter /etc/environment in-place: drop any line whose KEY matches.
-		raw, err := os.ReadFile("/etc/environment")
-		if err == nil {
-			lines := strings.Split(string(raw), "\n")
-			drop := map[string]bool{}
-			for _, k := range r.ScrubEnv {
-				drop[k] = true
-			}
-			kept := make([]string, 0, len(lines))
-			for _, l := range lines {
-				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] {
-					continue
-				}
-				kept = append(kept, l)
-			}
-			_ = os.WriteFile("/etc/environment", []byte(strings.Join(kept, "\n")), 0644)
+		if err := scrubEnvOnDisk(scrubRoot, r.ScrubEnv); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot scrub_env: %v", err)}
 		}
 	}
 
@@ -858,6 +880,9 @@ func doReconfigureNet(r req) resp {
 				}
 			}
 		}
+		// IPv6 after IPv4, never instead of it: the host's verify gate and every
+		// ingress path are IPv4.
+		netconf6Reconfigure(iface, r)
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
@@ -977,7 +1002,17 @@ func handleWriteFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
-	if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
+	// Root (volume sync): no symlink below the mount is followed (beneath.go).
+	dir := plainDir()
+	if r.Root != "" {
+		d, err := beneathDir(r.Root, r.Path, true)
+		if err != nil {
+			_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+			return
+		}
+		defer d.close()
+		dir = d
+	} else if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
@@ -985,7 +1020,7 @@ func handleWriteFile(c net.Conn, r req) {
 	if mode == 0 {
 		mode = 0644
 	}
-	f, err := os.OpenFile(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	f, err := dir.open(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
@@ -1101,7 +1136,18 @@ func handleReplaceFile(c net.Conn, r req) {
 		return
 	}
 	dir := filepathDir(r.Path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	// Root (volume sync): the temp file and the rename are both relative to
+	// the directory resolved beneath the mount, never through a symlink.
+	at := plainDir()
+	if r.Root != "" {
+		d, err := beneathDir(r.Root, r.Path, true)
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer d.close()
+		at = d
+	} else if err := os.MkdirAll(dir, 0755); err != nil {
 		fail(err)
 		return
 	}
@@ -1122,7 +1168,7 @@ func handleReplaceFile(c net.Conn, r req) {
 			return
 		}
 		candidate := replaceTempName(dir, filepath.Base(r.Path), nonce)
-		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		f, err := at.open(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err == nil {
 			tmp, tmpPath = f, candidate
 			break
@@ -1143,7 +1189,7 @@ func handleReplaceFile(c net.Conn, r req) {
 	if r.Size > 0 {
 		if _, err := io.CopyN(tmp, c, r.Size); err != nil {
 			tmp.Close()
-			_ = os.Remove(tmpPath)
+			_ = at.remove(tmpPath)
 			fail(err)
 			return
 		}
@@ -1153,17 +1199,17 @@ func handleReplaceFile(c net.Conn, r req) {
 	// other order can leave a renamed file full of zeroes after a crash.
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
-	if err := os.Rename(tmpPath, r.Path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := at.rename(tmpPath, r.Path); err != nil {
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}

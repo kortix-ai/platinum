@@ -17,6 +17,7 @@ import { initObservability, captureException, flushSentry } from './observabilit
 import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
+import { createDirectTcp, type DirectBinding } from './directTcp';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -297,6 +298,44 @@ process.on('uncaughtException', (err) => {
   console.error('[edge] uncaughtException — keeping process alive:', (err as any)?.stack ?? err);
   try { captureException(err, { source: 'uncaughtException' }); } catch {}
 });
+// ── Direct TCP ingress (directTcp.ts) ──
+// `direct: true` tcp exposures of the sandboxes on THIS host, accepted here on
+// their public port. The edge asks the control plane as `self`: its per-host key
+// names the host, so no id has to be configured (or can be stale). A legacy host
+// on the shared admin token sets HOST_ID instead (render-edge-env.sh).
+// PT_DIRECT_TCP=0 turns it off.
+const HOST_ID = (process.env.HOST_ID ?? '').trim() || 'self';
+const directTcp = process.env.PT_DIRECT_TCP === '0' ? null : createDirectTcp({
+  async fetchBindings(report) {
+    const res = await fetch(`${CP_BASE}/internal/hosts/${encodeURIComponent(HOST_ID)}/tcp-bindings`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${CP_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(report),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) throw new Error(`control plane ${res.status}`);
+    return ((await res.json()) as { bindings: DirectBinding[] }).bindings;
+  },
+  async wake(b) {
+    const shortId = b.sbx_id.replace(/^sbx_/, '').toLowerCase();
+    const woke = await wakeIfNeeded(shortId, {
+      fullId: b.sbx_id, internalIp: b.internal_ip ?? '', ports: [b.port], orgId: '', state: b.state,
+      deleted: false, exposures: {}, autoResume: b.auto_resume,
+    });
+    return woke?.internalIp || null;
+  },
+  maxConnsPerPort: Number(process.env.PT_TCP_MAX_CONNS_PER_PORT ?? 256),
+  maxConnsPerIp: Number(process.env.PT_TCP_MAX_CONNS_PER_IP ?? 64),
+});
+if (directTcp) {
+  const tick = () => directTcp.refresh().catch((e) => console.error('[edge-direct] refresh failed:', e?.message ?? e));
+  tick();
+  setInterval(tick, Number(process.env.PT_DIRECT_TCP_REFRESH_MS ?? 5_000)).unref?.();
+  console.log(`[edge-direct] on for host ${HOST_ID}`);
+} else {
+  console.log('[edge-direct] off (PT_DIRECT_TCP=0)');
+}
+
 // Drain buffered error events on shutdown, then exit (edge has no other
 // graceful-shutdown path; default signal handling would exit immediately).
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
@@ -344,7 +383,8 @@ const server = Bun.serve<WSData>({
     // sandbox is woken on the first inbound HTTP (E2B's "auto-resume on
     // tunneled port"), bounded by AUTO_RESUME_MS, unless its owner turned
     // auto_resume off. The order is the contract; it lives in ./previewGate.
-    // The token arrives as `?t=`, `x-pt-token`, or `x-pt-preview-token`
+    // The token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` or the
+    // Daytona SDKs' `x-daytona-preview-token`
     // (./previewToken, extractPreviewToken).
     const gate = await gatePreviewRequest({
       route, port: parsed.port,

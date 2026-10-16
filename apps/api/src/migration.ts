@@ -14,12 +14,14 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands } from './db/schema';
+import { sandboxes, hosts, hostCommands, templates } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { guestKernelCompatible } from './guestKernel';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
+import { GENERAL_POOL } from './hostPools';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -124,7 +126,9 @@ export function snapRefsPayloadFor(row: ImmutableResumeRefs & {
 }
 
 // Minimal host shape the compatibility check needs.
-export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
+// `pool` is optional so a caller that only knows the snapshot fields still
+// type-checks; absent reads as 'general' (src/hostPools.ts).
+export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown; pool?: string | null };
 
 // Migration compatibility predicate — the single source of truth for "will CH
 // restore a snapshot from `src` on `tgt`?". Returns null if compatible, else a
@@ -258,6 +262,19 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
       `CPUID. Pick a ${a} target.`;
   }
+  // Host-pool fence (src/hostPools.ts). A drain, a rebalance or an operator
+  // migrate moves a sandbox WITHOUT going through schedule(), so this is the
+  // only place those paths learn that a dedicated pool is reserved: evacuating
+  // a general host onto a fast one would hand the reserved capacity to boxes
+  // that never asked for it, and the reverse would silently drop a pooled box
+  // out of its pool. Same pool only; a drain with no same-pool target waits.
+  const pa = (src.pool ?? '') || GENERAL_POOL;
+  const pb = (tgt.pool ?? '') || GENERAL_POOL;
+  if (pa !== pb) {
+    return `cross-pool migration refused: source ${src.id} is in host pool '${pa}' but target ${tgt.id} ` +
+      `is in '${pb}'. Dedicated pools are reserved for the sandboxes that ask for them. Pick a '${pa}' target, ` +
+      `or move the host between pools (PATCH /v1/admin/hosts/:id/pool).`;
+  }
   return null;
 }
 
@@ -304,6 +321,18 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   {
     const reason = migrationCompatReason(src, tgt);
     if (reason) throw new Error(reason);
+  }
+  // Guest-kernel gate, the one schedule() applies (guestKernel.ts): the rootfs
+  // carries its template's guest-kernel modules and boots on no other kernel.
+  if (sbx.templateId) {
+    const [t] = await db.select({ guestKernel: templates.guestKernel })
+      .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    if (!guestKernelCompatible(t?.guestKernel, tgt.guestKernel)) {
+      throw new Error(
+        `guest-kernel migration refused: this sandbox's template was built for guest kernel ${t?.guestKernel} ` +
+        `but target ${tgt.id} boots ${tgt.guestKernel}. Pick a target with guest kernel ${t?.guestKernel}.`,
+      );
+    }
   }
   const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/platinum/data';
   const tgtRoot = (tgt.metadata as any)?.dataRoot ?? '/var/platinum/data';
@@ -540,7 +569,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     fastPathOk = await waitCommand(fetchCmd, 600000);
     fetchMs = Date.now() - tFetch;
     if (!fastPathOk) {
-      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd} after=${fetchMs}ms), falling back to rsync`);
+      // Name the host's reason: without it a fetch that fails the same way on
+      // every retry is indistinguishable from a transient one.
+      const [f] = await db.execute(sql`SELECT error_message FROM ${hostCommands} WHERE id = ${fetchCmd} LIMIT 1`) as any[];
+      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd} after=${fetchMs}ms: ${f?.error_message ?? 'no result'}), falling back to rsync`);
     } else {
       // Pull the fetch_snap result for the warm-vs-cold breakdown.
       // Used in the summary log line below + future Grafana panels.

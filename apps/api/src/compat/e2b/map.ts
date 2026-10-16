@@ -4,6 +4,7 @@
 import type { NeutralCreateSpec, NeutralSandbox } from '../core/types';
 import type { AuthCtx } from '../core/types';
 import { mintEnvdAccessToken } from './accessToken';
+import { callerMetadata } from '../core/userMetadata';
 
 // e2b default template aliases → Platinum template names. `base` and the
 // code-interpreter default map onto our equivalents. Unknown aliases pass
@@ -55,7 +56,8 @@ export function toE2bSandbox(sbx: NeutralSandbox): Record<string, unknown> {
     templateID: sbx.template ?? 'unknown',
     alias: sbx.name ?? undefined,
     clientID: '',
-    metadata: sbx.metadata,
+    // Dict[str, str] of what the caller set (both e2b SDKs type it so).
+    metadata: callerMetadata(sbx.metadata),
     state: e2bState,
     cpuCount: sbx.cpu ?? 0,
     memoryMB: sbx.ramMb ?? 0,

@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { cfgBool, cfgJson, cfgNumber } from '../config';
+import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
@@ -28,7 +28,7 @@ import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getVolumeUsage } from '../volumeMeteringUsage';
-import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
+import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
 import { listInvoices, type InvoiceStatus } from '../billingInvoices';
@@ -289,6 +289,12 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       grace_minutes: cfgNumber(K.NEGATIVE_GRACE_MINUTES),
       enforced,
       low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
+      // Deployment-level: false means usage is metered but no wallet is debited,
+      // so the dashboard must not present the 30-day figure as money spent.
+      billing_live: billingMode() === 'live',
+      // Same gate as POST /promotions/redeem, so the redeem link only shows
+      // where a code can actually be redeemed.
+      promotions_available: cfgBool(K.PROMOTIONS),
     });
   })
 
@@ -848,7 +854,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let s: any;
     try {
-      s = await getStripe().checkout.sessions.retrieve(id, {}, { timeout: 5000, maxNetworkRetries: 0 });
+      s = await getStripe().checkout.sessions.retrieve(
+        id, { expand: ['payment_intent'] }, { timeout: 5000, maxNetworkRetries: 0 },
+      );
     } catch (e: any) {
       if (e?.code === 'resource_missing') {
         // Negative-cache it. Every bogus `cs_…` used to be an uncached upstream
@@ -888,7 +896,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rotated signing secret, broken endpoint. Audit it (deduped hourly per
       // session by the WHERE NOT EXISTS) so an operator sees it before the
       // customer does.
-      const paidAgeS = Math.floor(Date.now() / 1000) - Number(s.created ?? 0);
+      // Measured from the PAYMENT, not from when checkout opened: a customer who
+      // spent ten minutes on the checkout page used to raise this alert on the
+      // first poll after paying, before the webhook could possibly have landed.
+      // Checkout creates the PaymentIntent when the customer pays.
+      const paidAt = Number(typeof s.payment_intent === 'object' && s.payment_intent?.created
+        ? s.payment_intent.created : s.created ?? 0);
+      const paidAgeS = Math.floor(Date.now() / 1000) - paidAt;
       if (paidAgeS > 600) {
         await db.execute(sql`
           INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
@@ -1389,7 +1403,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const limit = finiteInt(c.req.query('limit'), { min: 1, max: 1000, fallback: undefined });
       return c.json(await getOrgUsageBySandbox(orgId, since, limit));
     }
-    return c.json(await getOrgUsage(orgId, since));
+    // The roll-up reads this region's database. Money settled in another region
+    // is only in the global period rows, so it is added as its own line rather
+    // than dropped (see otherRegionsUsageMicros for what it can and cannot cover).
+    const usage = await getOrgUsage(orgId, since);
+    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
+    if (other > 0) {
+      usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
+      usage.total_micros += other;
+      usage.total_usd = usage.total_micros / 1_000_000;
+    }
+    return c.json(usage);
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

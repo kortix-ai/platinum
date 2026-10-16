@@ -28,14 +28,20 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { schedule } from './scheduler';
+import { poolPlacementOf } from './hostPools';
 
 /**
  * Sandbox states whose row claims its guest IP on its host: everything the
- * host tracks live, plus 'stopped' (a stop-snap hold), plus 'failed-start'
+ * host tracks live, plus 'stopped' (a stop-snap hold), plus 'archived' (its memory image carries the address), plus 'failed-start'
  * (the host keeps the jail and the address until the row is resolved).
  */
 export const GUEST_IP_CLAIMING_STATES = [
   'running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating', 'stopped', 'failed-start',
+  // An archived box has no stop-meta on the host, but it unarchives and resumes
+  // onto the address baked into its memory image: it claims that address exactly
+  // like a stopped one. Leaving it out let allocIP and the relocation pick
+  // re-issue those addresses (prod 2026-10: ~8% of starts refused).
+  'archived',
 ] as const;
 
 /**
@@ -81,10 +87,13 @@ export function pickTargetAvoidingGuestIp<T extends { id: string }>(
  * only if that finds no capacity — the caller's request as given.
  */
 export async function scheduleAvoidingGuestIp(
-  req: Parameters<typeof schedule>[0],
-  sbx: { id: string; internalIp?: string | null; hostId?: string | null },
+  reqIn: Parameters<typeof schedule>[0],
+  sbx: { id: string; internalIp?: string | null; hostId?: string | null; pool?: string | null; poolFallback?: string | null },
   tag: string,
 ): Promise<Awaited<ReturnType<typeof schedule>>> {
+  // Every caller re-places an EXISTING sandbox, so it stays in that sandbox's
+  // host pool (src/hostPools.ts) unless the caller already decided the pool.
+  const req = reqIn.pool !== undefined ? reqIn : { ...reqIn, ...poolPlacementOf(sbx) };
   const holders = (await hostsHoldingGuestIp(sbx.internalIp, sbx.id)).filter((h) => h !== sbx.hostId);
   if (holders.length) {
     const sched = await schedule({ ...req, excludeHostIds: [...(req.excludeHostIds ?? []), ...holders] });

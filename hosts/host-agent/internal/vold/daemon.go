@@ -47,6 +47,9 @@ type Config struct {
 	// Lane tags a context so the store queues its requests fairly per lane
 	// (volimg.WithLane). Optional.
 	Lane func(ctx context.Context, lane string) context.Context
+	// CacheAdmit is asked before a block enters the block cache (L1); a
+	// refusal serves the block without keeping it. Optional.
+	CacheAdmit func() bool
 }
 
 // lane tags ctx with a store lane.
@@ -85,7 +88,10 @@ type Daemon struct {
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
 	commitUploads atomic.Int64
-	wb            *writeBehind
+	// devNearLimit is set while the host's ublk devices are near the cap
+	// (checkDeviceHeadroom), so the page fires once per crossing.
+	devNearLimit atomic.Bool
+	wb           *writeBehind
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -123,6 +129,7 @@ func New(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
 		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024)}
@@ -631,7 +638,7 @@ func (d *Daemon) readBlock(ctx context.Context, org string, sha Sha, p []byte, o
 // prefetch warms one block from S3 in the background, bounded.
 func (d *Daemon) prefetch(org string, sha Sha) {
 	h := sha.String()
-	if d.l1.Has(org, h) {
+	if d.l1.Has(org, h) || !d.l1.admits() {
 		return
 	}
 	select {
@@ -672,18 +679,19 @@ func (m *Mount) startDevice(recover bool) error {
 			dev, err = ublk.Recover(devID, m.handle, 10*time.Second)
 			if err != nil {
 				log.Printf("[vold] %s recover dev %d: %v; re-creating", m.key(), devID, err)
-				_ = ublk.Delete(devID)
+				m.dropDevice(devID)
 				dev = nil
 			}
 		case ierr == nil:
 			// A live device this process does not serve, or a dead one:
 			// nothing else may own it, so replace it.
-			_ = ublk.Delete(devID)
+			m.dropDevice(devID)
 		}
 	}
 	if dev == nil {
 		dev, err = ublk.Create(ublk.Config{DevID: -1, Queues: m.d.cfg.Queues, Depth: m.d.cfg.Depth, MaxIO: m.d.cfg.MaxIO,
 			Size: size, ReadOnly: !m.st.writable(), Recovery: true}, m.handle)
+		m.d.checkDeviceHeadroom()
 		if err != nil {
 			return err
 		}
@@ -705,6 +713,39 @@ func (m *Mount) startDevice(recover bool) error {
 		return err
 	}
 	return m.ensureNode()
+}
+
+// checkDeviceHeadroom pages once when the host's ublk devices pass
+// ublk.NearLimitPct of the driver's cap, and re-arms once they drop back:
+// past the cap every new mount on the host fails.
+func (d *Daemon) checkDeviceHeadroom() {
+	n, limit, near := ublk.NearLimit()
+	if !near {
+		if limit > 0 {
+			d.devNearLimit.Store(false)
+		}
+		return
+	}
+	if d.devNearLimit.Swap(true) {
+		return
+	}
+	d.alert("vold.ublk_devices_near_limit",
+		fmt.Errorf("host has %d of its %d ublk devices; past the cap every volume mount on it fails", n, limit),
+		map[string]string{"devices": fmt.Sprint(n), "limit": fmt.Sprint(limit)})
+}
+
+// deviceDeleteWait bounds deleting a device the mount is replacing.
+const deviceDeleteWait = 5 * time.Second
+
+// dropDevice deletes a device the mount is about to replace with a new one.
+// The kernel holds DEL_DEV until the device's last reference is gone, and a
+// leftover with no node can keep one for good: recovery used to wait there
+// forever, the agent killed the unanswering daemon every 60 s, and no mount
+// on the host came back. The new device gets a fresh id either way.
+func (m *Mount) dropDevice(id int) {
+	if err := ublk.DeleteWithin(id, deviceDeleteWait); err != nil {
+		log.Printf("[vold] %s: delete old dev %d: %v; leaving it and creating a new one", m.key(), id, err)
+	}
 }
 
 // ensureNode (re)creates the block node CH opens, at the stable path.

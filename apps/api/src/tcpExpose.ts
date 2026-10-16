@@ -10,7 +10,9 @@
 //                                   protocol: 'tcp', public_port: 20001 }
 //
 // tcpIngress.ts listens on every stored public_port and pipes each connection
-// through the host edge to the guest.
+// through the host edge to the guest. A `direct: true` exposure is also accepted
+// by the edge on the sandbox's own host, on the same public_port (directTcp.ts):
+// one hop, no control plane in the byte path.
 import { z } from 'zod';
 import { sql } from 'drizzle-orm';
 
@@ -19,18 +21,26 @@ import { sql } from 'drizzle-orm';
 // `proxy_protocol: true` prepends a PROXY v1 line so the guest sees the real
 // client address (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`);
 // without it every connection arrives from the host.
+// `direct: true` also opens the port on the host that runs the sandbox, so a
+// latency-sensitive client (a game) can skip the control-plane hop. That
+// address belongs to the host: it changes if the sandbox moves to another one,
+// so the region address stays the stable one.
 export const exposeReqSchema = z.object({
   port:           z.number().int().min(1).max(65535),
   public:         z.boolean().optional(),
   ttl_seconds:    z.number().int().positive().max(31536000).optional(),
   protocol:       z.enum(['http', 'tcp']).default('http'),
   proxy_protocol: z.boolean().optional(),
+  direct:         z.boolean().optional(),
 }).refine((r) => r.protocol !== 'tcp' || r.public !== false, {
   message: 'a tcp exposure is always public: a raw TCP client cannot carry a preview token. Omit `public` or send true.',
   path: ['public'],
 }).refine((r) => r.protocol === 'tcp' || r.proxy_protocol === undefined, {
   message: '`proxy_protocol` applies to `protocol: "tcp"` only.',
   path: ['proxy_protocol'],
+}).refine((r) => r.protocol === 'tcp' || r.direct === undefined, {
+  message: '`direct` applies to `protocol: "tcp"` only.',
+  path: ['direct'],
 });
 
 export class TcpPortsExhausted extends Error {

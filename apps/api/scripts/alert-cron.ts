@@ -23,6 +23,7 @@ import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
+import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 
 export type Severity = 'critical' | 'warning';
@@ -385,6 +386,16 @@ export interface Metrics {
   heavyStalledHosts: number;
   /** Ready hosts whose cas.gc failed 3+ times in 12 h and succeeded none: the chunk GC is stuck, not blipping. */
   casGcStuckHosts: number;
+  // Added 2026-10-16. Prod's database runs max_slot_wal_keep_size = -1: a logical
+  // replication slot whose subscriber stops consuming (pt_us_east today, the EU
+  // regional move's seed and global-copy slots next) holds WAL back FOREVER, until
+  // the database disk is full and every write in every region fails. Nothing
+  // watched the publisher side; replicationHealth.ts watches a subscriber's lag
+  // as a metric, and only from the region that subscribes.
+  /** MB of WAL the worst logical slot on this database still retains (restart_lsn). */
+  walSlotRetainedMb: number;
+  /** Minutes the longest-inactive logical slot has had no consumer (PG 17+ inactive_since; 0 before 17 or when all are active). */
+  walSlotInactiveMin: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1338,12 +1349,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
             -- with the pool VM's age on a fleet whose settlement is healthy.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
+        -- An archived box is settled every ARCHIVED_SETTLE_SECS, so it is
+        -- credited that long before it counts as behind.
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
-                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int
+                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through))
+                                                + CASE WHEN s.state = 'archived'
+                                                       THEN make_interval(secs => ${ARCHIVED_SETTLE_SECS}::int)
+                                                       ELSE interval '0' END)))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id, f
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
-            AND s.state IN ('running', 'stopping', 'stopped')
+            AND s.state IN ('running', 'stopping', 'stopped', 'archived')
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND COALESCE(s.disk_gb, 0) > 0)
       ), 0)::int AS n`],
@@ -1492,10 +1508,18 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
          GROUP BY c.host_id
         HAVING count(*) FILTER (WHERE c.status = 'failed') >= 3
            AND count(*) FILTER (WHERE c.status = 'done') = 0) s`],
+    // Publisher-side WAL held by logical slots (see Metrics.walSlotRetainedMb).
+    // inactive_since is PG 17+; read through to_jsonb so the query also runs on
+    // older servers (CI's postgres:16), where it is simply NULL.
+    ['walSlotRetainedMb', sql`SELECT COALESCE(max(pg_wal_lsn_diff(pg_current_wal_lsn(), s.restart_lsn)) / 1048576, 0)::int AS n
+        FROM pg_replication_slots s WHERE s.slot_type = 'logical'`],
+    ['walSlotInactiveMin', sql`SELECT COALESCE(max(EXTRACT(EPOCH FROM now() - (to_jsonb(s)->>'inactive_since')::timestamptz) / 60)
+          FILTER (WHERE NOT s.active), 0)::int AS n
+        FROM pg_replication_slots s WHERE s.slot_type = 'logical'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1605,6 +1629,12 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
 // consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
 // defaults to "long enough" so callers without state keep threshold semantics.
+// WAL a logical slot may hold back on the database before it warns / pages, and
+// how long a slot may sit without a consumer. pt_us_east holds ~6 MB in steady
+// state (2026-10-16), so 2 GB is far from noise and 5 GB is still far from full.
+export const WAL_SLOT_WARN_MB = 2048, WAL_SLOT_CRIT_MB = 5120;
+export const WAL_SLOT_INACTIVE_WARN_MIN = 10, WAL_SLOT_INACTIVE_CRIT_MIN = 60;
+
 export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
@@ -1662,6 +1692,26 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.casGcStuckHosts} host(s) have failed cas.gc 3+ times in 12h with no success: the local chunk cache is not being `
         + `reclaimed (fail-closed, so nothing was deleted). SELECT host_id, status, left(error_message, 160), finished_at FROM host_commands `
         + `WHERE op = 'cas.gc' AND finished_at > now() - interval '12 hours' ORDER BY finished_at DESC` });
+  // A slot that holds WAL back grows until the database disk is full: with
+  // max_slot_wal_keep_size = -1 (prod) nothing caps it. Warn early, page before
+  // a few GB, and say how to stop the bleed (dropping the slot loses that
+  // subscription's position: it must be re-seeded, but the database survives).
+  const walFix = `SELECT slot_name, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained, `
+    + `to_jsonb(s)->>'inactive_since' AS inactive_since FROM pg_replication_slots s WHERE slot_type = 'logical'. Fix the subscriber; `
+    + `if it cannot catch up, SELECT pg_drop_replication_slot('<slot>') (then re-seed that subscription).`;
+  if (m.walSlotRetainedMb >= WAL_SLOT_CRIT_MB)
+    alerts.push({ key: 'wal_slot_retention', severity: 'critical', count: m.walSlotRetainedMb,
+      message: `a logical replication slot holds back ${m.walSlotRetainedMb} MB of WAL on this database (max_slot_wal_keep_size is unlimited): `
+        + `the disk fills until every write fails. ${walFix}` });
+  else if (m.walSlotRetainedMb >= WAL_SLOT_WARN_MB)
+    alerts.push({ key: 'wal_slot_retention', severity: 'warning', count: m.walSlotRetainedMb,
+      message: `a logical replication slot holds back ${m.walSlotRetainedMb} MB of WAL and growing means its subscriber is not consuming. ${walFix}` });
+  if (m.walSlotInactiveMin >= WAL_SLOT_INACTIVE_CRIT_MIN)
+    alerts.push({ key: 'wal_slot_inactive', severity: 'critical', count: m.walSlotInactiveMin,
+      message: `a logical replication slot has had no consumer for ${m.walSlotInactiveMin} min: its subscriber is down and the slot is retaining WAL. ${walFix}` });
+  else if (m.walSlotInactiveMin >= WAL_SLOT_INACTIVE_WARN_MIN)
+    alerts.push({ key: 'wal_slot_inactive', severity: 'warning', count: m.walSlotInactiveMin,
+      message: `a logical replication slot has had no consumer for ${m.walSlotInactiveMin} min. ${walFix}` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });

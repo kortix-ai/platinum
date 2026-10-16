@@ -132,7 +132,7 @@ func funcBody(t *testing.T, src, decl string) string {
 // there the gate is the bridge join.
 func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testing.T) {
 	for _, tc := range []struct{ file, decl, gate string }{
-		{"main.go", "func startVM(", "launchCH("},
+		{"main.go", "func startVMAt(", "launchCH("},
 		{"pause.go", "func loadAndResumeLocked(", "launchCH("},
 		{"snapshot.go", "func restoreVM(", "launchCH("},
 		{"snapshot.go", "func restoreClone(", "attachTAPBridge("},

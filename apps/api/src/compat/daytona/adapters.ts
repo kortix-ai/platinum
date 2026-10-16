@@ -6,6 +6,7 @@
 // the network surface actually writes (metadata.network AND legacy metadata.egress).
 import { ALL_TRAFFIC, isSecretBootstrapPolicy, storedPolicy } from '../../api/network';
 import type { NeutralCreateSpec, NeutralSandbox, NeutralState } from '../core/types';
+import { callerMetadata } from '../core/userMetadata';
 
 /** The create spec as this surface builds it. */
 export type DaytonaCreateSpec = NeutralCreateSpec;
@@ -191,14 +192,11 @@ const GUEST_USER = 'root';
 export function toDaytonaSandbox(
   sbx: DaytonaSandboxView, runnerDomain: string, toolboxProxyUrl: string, orgId: string,
 ): Record<string, unknown> {
-  // Daytona `labels` is Dict[str,str] — coerce every metadata value to a string
-  // (Platinum metadata can hold nested telemetry objects like res/agent/vmDisk).
-  // Nothing is injected: a label we did not receive is a label we do not know,
-  // and guessing one (a toolbox language, say) misreports the sandbox's runtime.
-  const labels: Record<string, string> = {};
-  for (const [k, v] of Object.entries(sbx.metadata ?? {})) {
-    labels[k] = typeof v === 'string' ? v : JSON.stringify(v);
-  }
+  // Daytona `labels` is Dict[str,str] and means what the caller set: the
+  // platform's own keys (res/agent/vmDisk/exposures/…) are not labels.
+  // Nothing is injected either: a label we did not receive is a label we do not
+  // know, and guessing one (a toolbox language, say) misreports the runtime.
+  const labels = callerMetadata(sbx.metadata);
 
   return {
     id: sbx.id,
@@ -216,6 +214,10 @@ export function toDaytonaSandbox(
     memory: sbx.ramMb != null ? Math.round(sbx.ramMb / 1024) : 0,
     disk: sbx.diskGb ?? 0,
     networkBlockAll: isNetworkBlockAll(sbx),
+    // Required by the Python SDK's Sandbox model (daytona >= 0.22x rejects a
+    // response without it). Guests are microVMs without nested virtualization:
+    // no /dev/kvm inside, ever.
+    kvm: false,
     ...networkLists(sbx),
     autoStopInterval: sbx.autoStopMinutes ?? 0,
     autoArchiveInterval: sbx.autoArchiveDays != null ? sbx.autoArchiveDays * 1440 : 0,

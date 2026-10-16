@@ -26,7 +26,7 @@ const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   if (query.includes('FROM hosts')) return [{ id: 'test-host', cas_trash_v: 1 }];
   throw new Error(`unexpected fixture query: ${query}`);
 };
-mock.module('./db/client', () => ({ sql }));
+mock.module('./db/client', () => ({ sql, db: {} }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
 mock.module('./leader', () => ({ isLeader: () => true }));
 mock.module('./capabilityLoss', () => ({ capabilityLost: () => {} }));

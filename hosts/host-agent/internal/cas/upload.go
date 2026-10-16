@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // S3Uploader is the minimal slice of an S3 client we need. The host-agent's
@@ -156,6 +158,10 @@ type UploadOptions struct {
 	// ChunkAndUpload for why re-offering content S3 already holds was ~99% of
 	// this host's L2 write traffic and stored almost nothing.
 	ProducerEncodedChunkCache ProducerEncodedChunkCache
+	// Class is the chunk class (chunkclass.Template, SnapMem, SnapRootfs) the
+	// producer PUTs carry to L2, so a node can tell what it holds. Empty
+	// sends none, as before.
+	Class string
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -213,9 +219,18 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	// tells us whether this fix is working, and there is no other place a
 	// per-upload count of it survives.
 	var refreshed, refreshErrs atomic.Int64
+	// reuploaded = dedup hits whose refresh failed AND whose read-back did not
+	// return these bytes, so the chunk was PUT again (see the refresh branch).
+	var reuploaded atomic.Int64
 	var firstErr atomic.Value // first error encountered, returned to caller
 	var producerFills, producerFillErrors atomic.Int64
 	var producerFillAttempted sync.Map
+	uploadAttempted := make(map[string]struct{})
+	dupSkipped := 0 // repeats of a sha already owned by a worker in this upload (producer goroutine only)
+	fillCtx := ctx
+	if opts.Class != "" {
+		fillCtx = chunkclass.WithClass(ctx, opts.Class)
+	}
 	fillProducerCache := func(sha string, encoded []byte) {
 		if opts.ProducerEncodedChunkCache == nil {
 			return
@@ -226,7 +241,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		if _, loaded := producerFillAttempted.LoadOrStore(sha, struct{}{}); loaded {
 			return
 		}
-		if err := opts.ProducerEncodedChunkCache.PutProducer(ctx, sha, encoded); err != nil {
+		if err := opts.ProducerEncodedChunkCache.PutProducer(fillCtx, sha, encoded); err != nil {
 			producerFillErrors.Add(1)
 			return
 		}
@@ -276,6 +291,15 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		h := sha256.Sum256(chunk)
 		shaHex := hex.EncodeToString(h[:])
 		manifest.Chunks[i] = shaHex
+		// Memory snapshots repeat the zero-page SHA thousands of times. Prod saw
+		// 2,151 cancelled chunk PUTs in two hours and one zero SHA PUT 387 times;
+		// one S3 worker per distinct SHA preserves every manifest position while
+		// making exactly one worker responsible for storing that content.
+		if _, attempted := uploadAttempted[shaHex]; attempted {
+			dupSkipped++
+			continue
+		}
+		uploadAttempted[shaHex] = struct{}{}
 
 		wg.Add(1)
 		sem <- struct{}{}
@@ -331,11 +355,23 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 						// claimed already happened by accident.
 						dedup = false
 					default:
-						// Anything else — throttle, 5xx, timeout — leaves the chunk
-						// where it was and the dedup skip is still correct bytes-wise.
-						// Proceed as before: the control-plane guards and the reader's
-						// trash fallback both still stand behind this.
+						// Anything else — throttle, 5xx, timeout — USUALLY leaves the
+						// chunk where it was, and the dedup skip stays correct
+						// bytes-wise. Usually is not always: a self-copy also fails
+						// when the store can no longer read the source's bytes, and a
+						// HEAD cannot tell. PROD 2026-10-14: chunk c6a050d2… (written
+						// 2026-09-13, HEAD fine, ETag = the content MD5) answered every
+						// GET with 0 bytes. Two builds on node-2 held its correct bytes,
+						// failed exactly this refresh, deduped anyway and published
+						// manifests that no other host could ever materialize: ~420
+						// failed materializations, creates and resumes in a day. So read
+						// it back; if it does not come back as these bytes, PUT them.
 						refreshErrs.Add(1)
+						if verr := verifyChunkReadable(ctx, mc, bucket, key, sha); verr != nil {
+							log.Printf("[cas] chunk %s: refresh failed (%v) and read-back failed (%v) — re-uploading the bytes this upload holds", sha, rerr, verr)
+							reuploaded.Add(1)
+							dedup = false
+						}
 					}
 				}
 				if dedup {
@@ -431,8 +467,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d refreshed=%d refresh_errs=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), refreshed.Load(), refreshErrs.Load(), bytesUploaded.Load(),
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), dupSkipped, refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
 		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }
@@ -511,6 +547,43 @@ func refreshChunkMTime(ctx context.Context, mc *minio.Client, bucket, key string
 		},
 		minio.CopySrcOptions{Bucket: bucket, Object: key})
 	return err
+}
+
+// dedupVerifyTimeout bounds the read-back of a chunk whose refresh failed. A
+// full 1 MiB GET, rarer than the refresh itself, so it can afford longer.
+const dedupVerifyTimeout = 30 * time.Second
+
+// verifyChunkReadable GETs a chunk and checks that it decodes to the bytes its
+// key names. nil only when it does: any read error, a short body, or a hash
+// mismatch means a manifest must not depend on this object as it stands.
+func verifyChunkReadable(ctx context.Context, mc *minio.Client, bucket, key, sha string) error {
+	select {
+	case hostInflight <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-hostInflight }()
+
+	cctx, cancel := context.WithTimeout(ctx, dedupVerifyTimeout)
+	defer cancel()
+	obj, err := mc.GetObject(cctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return err
+	}
+	defer obj.Close()
+	blob, err := io.ReadAll(obj)
+	if err != nil {
+		return err
+	}
+	raw, err := decodeChunk(blob)
+	if err != nil {
+		return err
+	}
+	h := sha256.Sum256(raw)
+	if got := hex.EncodeToString(h[:]); got != sha {
+		return fmt.Errorf("read back %d bytes hashing to %s", len(raw), got)
+	}
+	return nil
 }
 
 // isNoSuchKey reports whether an S3 error means the object is not there, as

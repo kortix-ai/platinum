@@ -6,10 +6,19 @@
  *
  * A v1 volume (driver 'vold') bills its UNIQUE STORED BYTES: the compressed
  * size of the distinct objects its retained commits reach, which only the daily
- * block sweep writes (vol/gc.ts), so commits never fragment an interval. Rows
+ * block sweep measures and writes (vol/service.ts recordSweep), so commits
+ * never fragment an interval. The measured growth is billed back to when its
+ * commits landed through closed catch-up intervals, one per UTC day and price
+ * epoch; upload sizes are estimates and are never billed. Rows
  * of the retired engines bill nothing (migration 0112 ended their intervals).
  * The interval trigger (volume_billing_record) makes that choice; this module
  * only settles intervals into daily receipts and debits.
+ *
+ * The receipts are REGIONAL; the money is not. credit_ledger and
+ * billing_usage_period_org are global tables (db/ownership.ts), which a regional
+ * database holds as read-only copies, so the debit and the period accrual leave
+ * the settlement as billing_settlement_outbox rows committed with the receipts
+ * and are shipped home by billingSettlementShip, like every other meter's.
  */
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -17,7 +26,8 @@ import { db } from './db/client';
 import { lockBillingConfig, REGISTRY, configValidationError } from './config';
 import { billingEnforcedFor } from './billingGate';
 import { ledgerDedupReady } from './billingGuard';
-import { useCredits } from './credits';
+import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
+import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
 export type VolumeBillingKind = 'volume' | 'volume_snapshot';
 type Settings = Record<string, unknown>;
@@ -26,6 +36,8 @@ type Interval = {
   id: string; org_id: string; resource_id: string; resource_kind: VolumeBillingKind;
   billable_bytes: string; started_at: Date | string; ended_at: Date | string | null;
   settled_through: Date | string;
+  /** The member the volume is attributed to (volumes.created_by); NULL bills the org alone. */
+  created_by?: string | null;
 };
 
 const ms = (v: Date | string) => new Date(v).getTime();
@@ -120,11 +132,13 @@ async function enrollExisting(limit: number): Promise<void> {
   });
 }
 
+/** debitedMicros: taken from wallets by this call, not merely charged on the receipts. */
 export type VolumeBillingSample = { intervals: number; usageMicros: number; debitedMicros: number; deferred: number };
 
 /** Suitable for the leader billing loop. Concurrent or replayed invocations are
- *  fenced by one advisory transaction lock, and a failed debit rolls the whole
- *  settlement back, so a receipt never outlives the debit that paid for it.
+ *  fenced by one advisory transaction lock. A receipt commits together with the
+ *  outbox rows that pay for it, so it never outlives its debit: the debit is
+ *  shipped right after the commit, or by the region's shipper loop.
  *  At most one day per selected interval is settled per invocation. */
 export async function sampleVolumeBilling(
   opts: { now?: Date; limit?: number } = {},
@@ -133,12 +147,12 @@ export async function sampleVolumeBilling(
   const result: VolumeBillingSample = { intervals: 0, usageMicros: 0, debitedMicros: 0, deferred: 0 };
   await enrollExisting(limit);
   const guardsReady = await ledgerDedupReady();
-  return db.transaction(async (tx) => {
+  const settled = await db.transaction(async (tx) => {
     // Preserve lock ordering with admin changes to billing.write_mode.
     const billing = await lockBillingConfig(tx, 'shared');
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${LOCK}))`);
     const epochs = await tx.execute(sql`SELECT id::text,effective_at,settings FROM volume_billing_config_epochs ORDER BY effective_at,id`) as unknown as Epoch[];
-    if (billing?.mode === 'disabled' || !epochs.length || !enabled(epochs[epochs.length - 1]!.settings)) return result;
+    if (billing?.mode === 'disabled' || !epochs.length || !enabled(epochs[epochs.length - 1]!.settings)) return { result, keys: [] as string[] };
     const [{ at }] = await tx.execute(sql`SELECT date_trunc('milliseconds',clock_timestamp()) AS at`) as any[];
     const end = opts.now ? opts.now.getTime() : ms(at);
     if (!Number.isFinite(end)) throw new Error('Invalid volume settlement time');
@@ -151,11 +165,16 @@ export async function sampleVolumeBilling(
       if (volumeBillingSettingsError(epochs[i]!.settings)) epochs[i] = { ...epochs[i]!, settings: { 'flags.bill_volumes': false } };
     }
     const rows = await tx.execute(sql`
-      SELECT id::text,org_id,resource_id,resource_kind,billable_bytes::text,started_at,ended_at,settled_through
-      FROM volume_billing_intervals WHERE settled_through < ${new Date(end).toISOString()}::timestamptz
-      ORDER BY last_attempt_at,settled_through,id LIMIT ${limit} FOR UPDATE
+      SELECT i.id::text,i.org_id,i.resource_id,i.resource_kind,i.billable_bytes::text,i.started_at,i.ended_at,i.settled_through,
+             (SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id) AS created_by
+      FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
+      ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${limit} FOR UPDATE OF i
     `) as unknown as Interval[];
     const amounts = new Map<string, { org: string; period: string; accrued: number; debit: number }>();
+    // The same accruals split by the member each volume is attributed to, for
+    // that member's period total (per-member caps). The org wallet still pays.
+    const userAmounts = new Map<string, { org: string; period: string; user: string; accrued: number }>();
+    const owed: SettlementRow[] = [];
     const enforceCache = new Map<string, boolean>();
     const batch = ulid();
     for (const row of rows) {
@@ -175,10 +194,12 @@ export async function sampleVolumeBilling(
         let historicalEnforce = enforceCache.get(enforcementKey);
         if (historicalEnforce === undefined) {
           const allow = value(settings, 'billing.enforce_org_allowlist', []);
+          // 'throw': a failed lookup rolls this sweep back and the next tick
+          // retries it. Fail-open would settle the slice as never debited.
           historicalEnforce = await billingEnforcedFor(row.org_id, tx, {
             enforced: value(settings, 'flags.billing_enforced', false) === true,
             allowlist: Array.isArray(allow) ? allow : null,
-          });
+          }, 'throw');
           enforceCache.set(enforcementKey, historicalEnforce);
         }
         if (historicalEnforce && !currentScope && slice.rate > 0) mustDefer = true;
@@ -229,6 +250,12 @@ export async function sampleVolumeBilling(
         amount.accrued += Number(delta.accrued); amount.debit += Number(delta.debit);
         if (!Number.isSafeInteger(amount.accrued) || !Number.isSafeInteger(amount.debit)) throw new Error('Volume charge exceeds safe integer range');
         amounts.set(key, amount);
+        if (row.created_by) {
+          const ukey = `${key}:${row.created_by}`;
+          const u = userAmounts.get(ukey) ?? { org: row.org_id, period: amount.period, user: row.created_by, accrued: 0 };
+          u.accrued += Number(delta.accrued);
+          userAmounts.set(ukey, u);
+        }
       }
       await tx.execute(sql`UPDATE volume_billing_intervals SET settled_through=${new Date(through).toISOString()}::timestamptz WHERE id=${row.id}::bigint`);
       if (row.ended_at && through >= ms(row.ended_at)) {
@@ -237,15 +264,30 @@ export async function sampleVolumeBilling(
       result.intervals++;
     }
     for (const amount of [...amounts.values()].sort((a, b) => a.org.localeCompare(b.org) || a.period.localeCompare(b.period))) {
-      if (amount.debit > 0) {
-        if (!guardsReady) throw new Error('Volume debit deferred: credit ledger uniqueness guard unavailable');
-        const debit = await useCredits({ orgId: amount.org, amountMicros: amount.debit,
-          idempotencyKey: `volume-storage:${batch}:${amount.org}:${amount.period}`,
-          description: 'Volume storage usage', metadata: { meter: 'volume_storage', period: amount.period }, tx });
-        if (!debit.applied) throw new Error('Volume debit unexpectedly deduplicated; settlement rolled back');
+      if (amount.debit > 0 && !guardsReady) throw new Error('Volume debit deferred: credit ledger uniqueness guard unavailable');
+      // The debit key is the ledger idempotency key the in-place debit used.
+      // The region is stamped so each region's reconcile matches its own
+      // receipts (billingReconcile.ts).
+      const key = `volume-storage:${batch}:${amount.org}:${amount.period}`;
+      // Accrual first: shipKeys stops at the first failure, so a debit never
+      // lands without the accrual it pays for. settles: 0 keeps settle_count
+      // the sandbox meters' own.
+      owed.push({ key: `${key}#org`, kind: 'volume', target: 'org', orgId: amount.org,
+        periodStart: amount.period, micros: amount.accrued, settles: 0 });
+      for (const u of userAmounts.values()) {
+        if (u.org !== amount.org || u.period !== amount.period) continue;
+        owed.push({ key: `${key}#user:${u.user}`, kind: 'volume', target: 'user', orgId: u.org, userId: u.user,
+          periodStart: u.period, micros: u.accrued, settles: 0 });
       }
-      result.usageMicros += amount.accrued; result.debitedMicros += amount.debit;
+      owed.push({ key, kind: 'volume', target: 'debit', orgId: amount.org, periodStart: amount.period,
+        micros: amount.debit, metadata: { meter: 'volume_storage', period: amount.period, region: PT_REGION || PT_HOME_REGION } });
+      result.usageMicros += amount.accrued;
     }
-    return result;
+    return { result, keys: await recordSettlementRows(tx, owed) };
   });
+  // What actually left wallets in this call. A debit the shipper could not
+  // land (a held wallet row, the home database away) is still owed in the
+  // outbox and is not reported as debited until it ships.
+  if (settled.keys.length) settled.result.debitedMicros = (await shipKeys(settled.keys)).debitedMicros;
+  return settled.result;
 }

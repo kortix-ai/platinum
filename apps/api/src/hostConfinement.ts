@@ -39,6 +39,15 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/complete',
   // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
   'POST /internal/hosts/:hostId/evictable-stop-snaps',
+  // The host's claimed guest-IP set, for the CP to diff against its own view and
+  // clear stale claims (claimedGuestIps.ts, added with #1533). Missing here it
+  // 403'd every refresh, so the guest-IP RECONCILIATION half of #1533 never ran
+  // in prod and stale claims kept bouncing resumes across hosts (network.go
+  // posts it as "/internal/hosts/"+hostID+"/claimed-ips", a concatenated path
+  // the hostposts scanner did not catch — see hostConfinement.hostposts.test.ts).
+  'POST /internal/hosts/:hostId/claimed-ips',
+  // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
+  'POST /internal/hosts/:hostId/net-usage',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
@@ -77,6 +86,10 @@ const ALLOWED: Route[] = [
   // does NOT fail loudly — the host leaves every recovered sandbox marked
   // unhydrated and every substituting request for it fails closed, forever.
   'POST /internal/hosts/:hostId/egress-policies',
+  // Direct tcp ingress (directTcp.ts): the host's EDGE, not the agent, polls the
+  // direct tcp exposures of the sandboxes placed on it and reports their
+  // activity. Pinned to the caller's own id by hostSelfGuard.
+  'POST /internal/hosts/:hostId/tcp-bindings',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
   // Volumes v1 (vold and the volume gateway). Each handler additionally pins

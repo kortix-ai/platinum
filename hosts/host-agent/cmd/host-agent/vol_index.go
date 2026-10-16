@@ -178,7 +178,8 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 				gone[a.Path] = true
 			}
 		}
-		res.LogChanges = volLogChanges(ctx, base, ops, r.CommitID, gone)
+		res.LogChanges = volLogChanges(ctx, base, volIgnoreOps(ops, volIgnoreOfImage(ctx, fs, r.Image)), r.CommitID, gone)
+		volLogInline(ctx, r.Image, ops, res.LogChanges)
 	}
 	if r.NoUpload {
 		// The commit sends the pages inline or uploads them in its own wave.

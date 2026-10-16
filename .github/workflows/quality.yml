@@ -318,11 +318,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install nftables
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables
+        run: sudo apt-get -o DPkg::Lock::Timeout=300 update -qq && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables
       - name: check the agent-generated guard ruleset
         run: sudo nft --check -f hosts/host-agent/internal/netguard/testdata/guard.nft
       - name: check the agent-generated cross-tenant isolation ruleset
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/l2iso.nft
+      - name: check the agent-generated guest-to-host input ruleset
+        run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/guestinput.nft
       - name: check the /etc/nftables.conf template from 01-bootstrap.sh
         run: |
           awk "/^cat > \/etc\/nftables.conf << 'EOF'\$/{flag=1;next} /^EOF\$/{flag=0} flag" \

@@ -66,3 +66,7 @@
   .cas-tier-label { display: block; }
 }
 .pt-light .cas-tier-segment + .cas-tier-segment { box-shadow: inset 2px 0 #ffffff; }
+
+/* L2 contents: one hue, no motion beyond the shared bar transition. */
+.l2-col { width: 100%; transition: height 240ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .l2-col { transition: none; } }

@@ -51,7 +51,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
 /**
@@ -133,19 +133,44 @@ const scopeCache = new Map<string, { v: boolean; exp: number }>();
  * DB rows without mutating the process-global config cache. An explicit `flags`
  * bypasses the cache; the live path uses it.
  *
- * MUST be resolved BEFORE the settlement transaction opens: billingEnforcedFor
- * swallows its own lookup errors, and a statement that errored inside an open
- * transaction poisons it (25P02), which would turn a fail-open scope lookup
- * into a whole batch of lost metering.
+ * MUST be resolved BEFORE the settlement transaction opens: a statement that
+ * errored inside an open transaction poisons it (25P02).
+ *
+ * NEVER FAILS OPEN. A settlement that read "not enforced" off a failed lookup
+ * committed its usage with no debit and finalized, so one transient error
+ * forgave that interval for good. The lookup is retried briefly; if it still
+ * fails, the org's last known answer (an expired cache entry) is used, since
+ * scope changes rarely; with no answer at all this THROWS, and every caller
+ * leaves the interval unsettled: the sampler and the egress/snapshot sweeps
+ * retry it next cycle, a terminal flush is retried by the reconciler's
+ * close-out, and the failure is counted like any other settlement error.
  */
 export async function debitEnabledFor(orgId: string, flags?: GateFlags): Promise<boolean> {
-  if (flags) return billingEnforcedFor(orgId, db, flags);
+  if (flags) return lookupDebitScope(orgId, flags);
   if (!cfgBool(K.BILLING_ENFORCED)) return false;   // fast path, no query
   const hit = scopeCache.get(orgId);
   if (hit && hit.exp > Date.now()) return hit.v;
-  const v = await billingEnforcedFor(orgId);
+  let v: boolean;
+  try {
+    v = await lookupDebitScope(orgId);
+  } catch (e) {
+    if (!hit) throw e;
+    console.warn(`[billing] debit scope lookup failed for ${orgId}; using its last known answer (${hit.v}): ` +
+      `${(e as Error)?.message ?? e}`);
+    return hit.v;
+  }
   scopeCache.set(orgId, { v, exp: Date.now() + 60_000 });
   return v;
+}
+
+const SCOPE_RETRY_MS = [0, 100, 400];
+async function lookupDebitScope(orgId: string, flags?: GateFlags): Promise<boolean> {
+  let last: unknown;
+  for (const wait of SCOPE_RETRY_MS) {
+    if (wait) await Bun.sleep(wait);
+    try { return await billingEnforcedFor(orgId, db, flags, 'throw'); } catch (e) { last = e; }
+  }
+  throw new Error(`debit scope unknown for org ${orgId}, settlement not finalized: ${(last as Error)?.message ?? last}`);
 }
 
 /**
@@ -238,6 +263,8 @@ export function buildRows(
      * only exercise the quantities.
      */
     computeToMs?: number; storageToMs?: number;
+    /** The tier the storage row is filed under; the sampler's 'archive' for an archived disk. */
+    storageTier?: string;
   },
 ): BillRow[] {
   const { computeSecs, storageSecs, prices } = opts;
@@ -264,7 +291,7 @@ export function buildRows(
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
     const qty = meterStorageGibSecs(storageSecs, spec);   // GiB-seconds
-    rows.push({ ...common, ...storageTs, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
+    rows.push({ ...common, ...storageTs, sizeClass: 'storage', storageTier: opts.storageTier ?? 'local-nvme', quantity: qty,
                 unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
   }
 
@@ -464,9 +491,35 @@ export async function finalizeInterval(args: {
    * request. The rows are committed with the claim regardless.
    */
   shipLater?: boolean;
+  /**
+   * The sandbox is leaving 'stopped' for the archive. The sampler skips
+   * 'archiving' and floors the first archived settlement at billable_since, so
+   * no later settlement owns stopped storage past endAt: it settles through
+   * endAt here, never deferred. The storage segment stays open; the first
+   * archived settlement closes it and opens the archived-price one.
+   */
+  archive?: boolean;
+  /**
+   * The sandbox was ARCHIVED for this interval: a delete or an unarchive of
+   * an archived box. Its storage is settled at the archived price, filed under
+   * the 'archive' tier, exactly as the sampler settles it. `since` is the
+   * instant it became archived, i.e. its billable_since BEFORE it left:
+   * leaving 'archived' for anything but a tombstone re-stamps billable_since
+   * (trg_sandbox_billable_since), which would floor the base at the exit
+   * itself and bill the tail since the last archived settlement (up to
+   * ARCHIVED_SETTLE_SECS) as nothing. Storage only; the caller passes
+   * computeUntil=false.
+   */
+  fromArchived?: { since: Date | null };
 }): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
-  const prices = args.prices ?? livePrices();
+  const archive = !!args.archive && !terminal;
+  const fromArchived = args.fromArchived ?? null;
+  const basePrices = args.prices ?? livePrices();
+  const prices: SamplePrices = fromArchived
+    ? { ...basePrices, storage: storagePriceFor('archived', {
+        ...basePrices, archivedStorage: basePrices.archivedStorage ?? Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)) }) }
+    : basePrices;
   const billStorage = cfgBool(K.BILL_STORAGE);
   const endMs = endAt.getTime();
   if (!Number.isFinite(endMs)) return NONE;
@@ -527,8 +580,14 @@ export async function finalizeInterval(args: {
          WHERE sandbox_id = ${spec.sandboxId}
          FOR UPDATE
       `) as Promise<any[]>,
+      // root_volume: the sandbox boots from a root volume, whose bytes the
+      // volume meter bills, so its disk_gb is not billed here (see the sampler).
+      // Any root mount counts, ended or not: a delete may end the mount before
+      // this flush runs, and the disk was the volume's for the whole interval.
       tx.execute(sql`
-        SELECT 1 AS ok, billable_since FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
+        SELECT 1 AS ok, billable_since,
+               EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
+          FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
     ]);
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
@@ -617,6 +676,7 @@ export async function finalizeInterval(args: {
         + 'finalized. Something is still holding this id — find it.');
       return NONE;
     }
+    const shape: Spec = alive.root_volume ? { ...spec, diskGb: 0 } : spec;
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -691,8 +751,11 @@ export async function finalizeInterval(args: {
     // spent in a state the sampler does not bill (failed-start, archived, ...)
     // is not billed by a flush either. Without it a /resize of a failed-start
     // box, or a stop after returning from one, bills the parked gap.
-    const lo = parkedFloorMs(resumeMs,
-      alive.billable_since == null ? null : new Date(alive.billable_since).getTime());
+    //
+    // An archived box's floor is the instant it was archived, captured by the
+    // caller: the row's own billable_since may already be re-stamped by the exit.
+    const sinceRaw = fromArchived ? fromArchived.since : alive.billable_since;
+    const lo = parkedFloorMs(resumeMs, sinceRaw == null ? null : new Date(sinceRaw).getTime());
     const computeBaseMs = lo == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, lo);
     const storageBaseMs = lo == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, lo);
 
@@ -716,7 +779,9 @@ export async function finalizeInterval(args: {
     // Those seconds are genuinely forgiven, so they are counted into
     // platinum_billing_forgiven_secs_total and named in the log rather than
     // quietly dropped.
-    const canDeferStorage = !terminal && billStorage;
+    // Nor on an archive flush: storage stops accruing at endAt, so no later
+    // settlement owns anything past it.
+    const canDeferStorage = !terminal && !archive && billStorage;
     const newStorageMs = canDeferStorage
       ? settledThroughMs(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
       : endMs;
@@ -726,7 +791,7 @@ export async function finalizeInterval(args: {
           ? Math.max(0, Math.floor((endMs - storageBaseMs) / 1000) - storageSecs) : 0);
     if (forgiven > 0) {
       noteForgiven(forgiven);
-      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : 'stop'} flush of `
+      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : archive ? 'archive' : 'stop'} flush of `
         + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than MAX_SAMPLE_SECS and no later `
         + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
         + 'the sampler was not keeping this sandbox current while it ran.');
@@ -753,9 +818,10 @@ export async function finalizeInterval(args: {
     // about which interval was settled. Deriving them a second time here is
     // exactly how the sampler and the flushes drifted apart before
     // billingMeter.ts existed, so they are read, not recomputed.
-    const rows = buildRows(spec, {
+    const rows = buildRows(shape, {
       computeSecs, storageSecs, prices,
       computeToMs: endMs, storageToMs: newStorageMs,
+      ...(fromArchived ? { storageTier: 'archive' } : {}),
     });
     // A stop or delete must not try to settle anything while metering is off.
     // Returning NONE leaves the watermark untouched. The resume epoch floors
@@ -823,7 +889,7 @@ export async function finalizeInterval(args: {
       // are separate.
       const billable = terminal
         ? { compute: false, storage: false }
-        : { compute: !computeUntil, storage: billStorage && num(spec.diskGb) > 0 };
+        : { compute: !computeUntil, storage: billStorage && num(shape.diskGb) > 0 };
       const plan = planSegments({
         sandboxId: spec.sandboxId,
         orgId: spec.orgId,
@@ -840,7 +906,7 @@ export async function finalizeInterval(args: {
           // Matches newStorageMs above. A segment whose settled_through ran past
           // the watermark would make the next settlement's base look like a gap.
           storageToMs: newStorageMs,
-          shape: { cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb },
+          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,

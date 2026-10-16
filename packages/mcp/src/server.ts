@@ -404,7 +404,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
             await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
           } else if (st.state !== 'running') {
             // Transitional (starting/resuming/…): a slow boot, not a stopped box.
-            // start() would 409 here; just wait for it to come up.
+            // A start is already in flight; waiting is cheaper than another call
+            // (POST /start now joins it, it no longer 409s).
             await sbx.waitRunning({ timeoutMs: 60_000 });
           }
         } catch (resumeErr) { throw resumeFailed(resumeErr); }

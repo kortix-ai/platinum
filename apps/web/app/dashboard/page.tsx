@@ -25,6 +25,7 @@ import { AppsTab } from './AppsTab';
 import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
+import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
@@ -557,6 +558,104 @@ function CodeBlock({ code, lang }) {
   );
 }
 
+// Inference tab — flag-gated (flags.inference_enabled → me.features.inferenceEnabled).
+// Minimal: live status for the one served model, a 30-day token-usage row, and an
+// OpenAI-compatible quickstart. The endpoint IS the product; the page shows how to
+// reach it and what it has cost.
+function Inference({ api, authedAt }) {
+  const apiUrl = publicApiUrl();
+  const [model, setModel] = useState(null);
+  const [status, setStatus] = useState('loading');   // loading | online | offline
+  const [usage, setUsage] = useState(null);
+  const [example, setExample] = useState('py');       // py | js | curl
+  useEffect(() => {
+    let live = true;
+    api.get('/v1/inference/models')
+      .then(r => { if (!live) return; const m = r?.data?.[0]; setModel(m || null); setStatus(m ? 'online' : 'offline'); })
+      .catch(() => { if (live) setStatus('offline'); });
+    api.get('/v1/billing/usage')
+      .then(u => { if (live) setUsage(u); })
+      .catch(() => { if (live) setUsage({}); });
+    return () => { live = false; };
+  }, [authedAt]);
+  const id = model?.id || 'glm53-exl3-4bpw';
+  const ctx = Number(model?.meta?.n_ctx) || 0;
+  // Token usage (last 30 days) from the same /v1/billing/usage roll-up the Billing
+  // tab uses: inference.tokens events, split input/output by size_class.
+  const be = (usage && (usage.by_event || usage.byEvent)) || {};
+  const inTok = be['inference.tokens/input_tokens']?.units || 0;
+  const outTok = be['inference.tokens/output_tokens']?.units || 0;
+  const costUsd = ((be['inference.tokens/input_tokens']?.micros || 0) + (be['inference.tokens/output_tokens']?.micros || 0)) / 1e6;
+  const uReady = usage != null;
+  const py = `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${apiUrl}/v1/inference",
+    api_key="pt_live_...",            # a key with the "inference" scope
+)
+r = client.chat.completions.create(
+    model="${id}",
+    messages=[{"role": "user", "content": "Hello"}],
+    max_tokens=512,
+)
+print(r.choices[0].message.content)`;
+  const js = `import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "${apiUrl}/v1/inference",
+  apiKey: "pt_live_...",            // a key with the "inference" scope
+});
+const r = await client.chat.completions.create({
+  model: "${id}",
+  messages: [{ role: "user", content: "Hello" }],
+  max_tokens: 512,
+});
+console.log(r.choices[0].message.content);`;
+  const curl = `curl ${apiUrl}/v1/inference/chat/completions \\
+  -H "Authorization: Bearer $PT_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${id}","messages":[{"role":"user","content":"Hello"}],"max_tokens":512}'`;
+  const dot = status === 'online' ? 'bg-emerald-500' : status === 'offline' ? 'bg-red-500' : 'bg-zinc-600';
+  const tab = (k, label) => h('button', {
+    onClick: () => setExample(k),
+    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
+      (example === k ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+  }, label);
+  return h('div', { className: 'max-w-3xl space-y-4' },
+    h('div', { className: 'frame p-4 flex items-center justify-between' },
+      h('div', { className: 'flex items-center gap-2.5 min-w-0' },
+        h('span', { className: 'w-2 h-2 rounded-full shrink-0 ' + dot }),
+        h('span', { className: 'text-[14px] text-zinc-100' }, 'GLM-5.3-Flash'),
+        h('code', { className: 'text-[11px] text-zinc-500 truncate' }, id),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-500 shrink-0' },
+        status === 'online' ? ((ctx ? Math.round(ctx / 1024) + 'k context · ' : '') + 'OpenAI-compatible') : status),
+    ),
+    h('div', null,
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Usage · last 30 days'),
+      h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame' },
+        h(BillingStat, { label: 'Input tokens',  value: uReady ? inTok.toLocaleString() : null }),
+        h(BillingStat, { label: 'Output tokens', value: uReady ? outTok.toLocaleString() : null }),
+        h(BillingStat, { label: 'Total tokens',  value: uReady ? (inTok + outTok).toLocaleString() : null }),
+        h(BillingStat, { label: 'Cost',          value: uReady ? '$' + costUsd.toFixed(4) : null, tone: 'text-brand-400' }),
+      ),
+    ),
+    h('div', { className: 'frame p-4' },
+      h('div', { className: 'flex items-center justify-between mb-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Quickstart'),
+        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
+          tab('py', 'python'), tab('js', 'js / ts'), tab('curl', 'curl')),
+      ),
+      h(CodeBlock, { code: example === 'py' ? py : example === 'js' ? js : curl, lang: example === 'py' ? 'python' : example }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+        'Needs a key with the ', h('code', { className: 'text-zinc-400' }, 'inference'), ' scope — create one in ',
+        h('a', { href: '#apikeys', className: 'text-zinc-400 hover:text-zinc-200' }, 'API Keys'),
+        '. Token usage shows in ',
+        h('a', { href: '#billing', className: 'text-zinc-400 hover:text-zinc-200' }, 'Billing'), '.'),
+    ),
+  );
+}
+
 // Drop-in panel shown right after a fresh API key is minted. Combines the
 // raw token (must copy NOW), the public API URL, and ready-to-paste curl +
 // JS examples so the user goes from "click create" → "first API call works"
@@ -838,6 +937,11 @@ const Ico = {
     h('rect', { width: 20, height: 14, x: 2, y: 5, rx: 2 }),
     h('line', { x1: 2, x2: 22, y1: 10, y2: 10 }),
   ]),
+  // wallet (Lucide "Wallet") — the credit balance
+  wallet: () => _icoSvg([
+    h('path', { d: 'M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1' }),
+    h('path', { d: 'M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4' }),
+  ]),
   // gauge (Lucide "Gauge") — Limits
   gauge: () => _icoSvg([
     h('path', { d: 'm12 14 4-4' }),
@@ -855,6 +959,15 @@ const Ico = {
     h('path', { d: 'M15 8h-5' }),
     h('path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }),
     h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
+  ]),
+  // cpu (Lucide "Cpu") — Inference
+  inference: () => _icoSvg([
+    h('rect', { width: 16, height: 16, x: 4, y: 4, rx: 2 }),
+    h('rect', { width: 6, height: 6, x: 9, y: 9, rx: 1 }),
+    h('path', { d: 'M15 2v2' }), h('path', { d: 'M15 20v2' }),
+    h('path', { d: 'M2 15h2' }), h('path', { d: 'M2 9h2' }),
+    h('path', { d: 'M20 15h2' }), h('path', { d: 'M20 9h2' }),
+    h('path', { d: 'M9 2v2' }), h('path', { d: 'M9 20v2' }),
   ]),
 };
 
@@ -881,9 +994,10 @@ const _eaStyle = (fill, stroke, w) => ({
 // silhouette underlay (only its outer edge survives) below shaded faces with
 // no internal grid lines. Geometry is verbatim from the design project.
 // `extra` is painted last, in the same viewBox, for marks engraved onto a
-// finished face (see the padlock's keyhole).
-function eaVoxelSvg(cells, maxH, extra) {
-  const w = 13, vh2 = 7, z = 13;
+// finished face (see the padlock's keyhole). `z` is the cube height; a thinner
+// cell makes a slab (see the billing card).
+function eaVoxelSvg(cells, maxH, extra, z = 13) {
+  const w = 13, vh2 = 7;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
   const faces = sorted.map((c) => {
@@ -898,11 +1012,13 @@ function eaVoxelSvg(cells, maxH, extra) {
       right: `${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx + w},${cy + vh2}`,
     };
   });
-  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw } });
+  // Round joins: a mitred join spikes at every cube corner, and with one
+  // silhouette per cube those spikes read as a jagged, dotted outline.
+  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw, strokeLinejoin: 'round' } });
   const under = faces.map((f, i) => h('g', { key: 'u' + i },
-    face(f.left,  f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
-    face(f.right, f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
-    face(f.top,   f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.left,  f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
+    face(f.right, f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
+    face(f.top,   f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
   ));
   const over = faces.map((f, i) => h('g', { key: 'o' + i },
     face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1),
@@ -917,6 +1033,24 @@ function eaVoxelSvg(cells, maxH, extra) {
     viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
   }, under.concat(over, extra || []));
 }
+
+// The balance card's wallet is lit in the card's own colour: purple, or red
+// once an enforced org is out of credits. Same token names the renderer reads,
+// so this is a palette swap, not a second renderer.
+const WALLET_TONES = {
+  ok: {
+    '--ea-vox-l': '#24173f', '--ea-vox-r': '#2e1d52', '--ea-vox-t': '#43297a',
+    '--ea-vox-l-p': '#3a2766', '--ea-vox-r-p': '#46307d', '--ea-vox-t-p': '#6448a8',
+    '--ea-vox-rim': '#4e3590', '--ea-vox-rim-p': '#7a5cc8', '--ea-accent': '#c4b5fd',
+    '--ea-vox-edge': '#4e3590', '--ea-vox-edge-p': '#7a5cc8',
+  },
+  alarm: {
+    '--ea-vox-l': '#3b1515', '--ea-vox-r': '#4a1a1a', '--ea-vox-t': '#6b2424',
+    '--ea-vox-l-p': '#5a2020', '--ea-vox-r-p': '#6e2828', '--ea-vox-t-p': '#8f3434',
+    '--ea-vox-rim': '#7f2d2d', '--ea-vox-rim-p': '#a33c3c', '--ea-accent': '#fca5a5',
+    '--ea-vox-edge': '#7f2d2d', '--ea-vox-edge-p': '#a33c3c',
+  },
+};
 
 const EaArt = {
   // sandboxes — isometric cube, purple right face
@@ -949,15 +1083,71 @@ const EaArt = {
     h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
     h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
   ),
-  // billing — tilted card with masked lines and an accent dot
-  card: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('g', { transform: 'rotate(12 70 44)' },
-      h('rect', { x: 34, y: 20, width: 72, height: 46, rx: 6, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
-      h('rect', { x: 42, y: 30, width: 34, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
-      h('rect', { x: 42, y: 43, width: 56, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
-      h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
-    ),
-  ),
+  // billing — a voxel card in the key and padlock's family: an 8 x 5 slab of
+  // half-height cells with the chip inlaid one tonal step brighter, its
+  // contacts, a masked number and the accent dot engraved on the top face.
+  card: () => {
+    const cells = [];
+    for (let x = 0; x < 8; x++) for (let y = 0; y < 5; y++) {
+      cells.push({ x, y, p: x >= 1 && x <= 2 && y >= 1 && y <= 2 ? 1 : 0 });
+    }
+    // The top face is spanned by +x (13, 7) and +y (-13, 7) and sits z = 6
+    // above the origin, so one matrix maps cell units onto it.
+    const dots = [];
+    for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) {
+      dots.push(h('circle', { key: `d${k}${d}`, cx: 1 + k * 1.62 + d * 0.36, cy: 3.85, r: 0.12 }));
+    }
+    const face = h('g', { key: 'face', transform: 'matrix(13 7 -13 7 0 -6)' },
+      h('g', { style: { fill: 'var(--ea-vox-edge-p)' } },
+        h('rect', { x: 1.15, y: 1.62, width: 1.7, height: 0.09 }),
+        h('rect', { x: 1.15, y: 2.29, width: 1.7, height: 0.09 }),
+        h('rect', { x: 1.96, y: 1.15, width: 0.09, height: 1.7 }),
+      ),
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } }, dots),
+      h('circle', { cx: 6.75, cy: 1.25, r: 0.32, style: { fill: 'var(--ea-accent)' } }),
+    );
+    return eaVoxelSvg(cells, 118, [face], 6);
+  },
+  // invoices — a receipt slip from the card's half-height slab: line items,
+  // a tear line, the total and the accent dot engraved on its top face.
+  receipt: () => {
+    const cells = [];
+    for (let x = 0; x < 4; x++) for (let y = 0; y < 7; y++) cells.push({ x, y });
+    const lines = [[0.9, 1.6], [1.6, 2.6], [2.3, 2.0], [3.0, 2.4]].map(([y, w], i) =>
+      h('rect', { key: 'l' + i, x: 0.6, y, width: w, height: 0.14, rx: 0.07 }));
+    const tear = [];
+    for (let k = 0; k < 9; k++) tear.push(h('rect', { key: 't' + k, x: 0.25 + k * 0.4, y: 5.8, width: 0.22, height: 0.06 }));
+    const face = h('g', { key: 'face', transform: 'matrix(13 7 -13 7 0 -6)' },
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } }, lines, tear,
+        h('rect', { x: 0.6, y: 4.1, width: 2.8, height: 0.06 })),
+      h('rect', { x: 0.6, y: 4.6, width: 1.4, height: 0.2, rx: 0.1, style: { fill: 'var(--ea-vox-edge-p)' } }),
+      h('circle', { cx: 3.1, cy: 4.7, r: 0.26, style: { fill: 'var(--ea-accent)' } }),
+    );
+    return eaVoxelSvg(cells, 118, [face], 6);
+  },
+  // cost by resource — a voxel bar chart, the tallest bar a tonal step
+  // brighter with the accent dot on its top.
+  meter: () => {
+    const cells = [];
+    [1, 3, 2, 4, 2].forEach((n, i) => { for (let l = 0; l < n; l++) cells.push({ x: i * 2, y: 0, l, p: i === 3 ? 1 : 0 }); });
+    // Top face centre of the cube at x = 6, l = 3: (78, 42 - 4 * 13 + 7).
+    const dot = h('ellipse', { key: 'dot', cx: 78, cy: -3, rx: 3.6, ry: 2, style: { fill: 'var(--ea-accent)' } });
+    return eaVoxelSvg(cells, 118, [dot]);
+  },
+  // billing balance — a voxel wallet: two-cell-high body, the flap folded
+  // over its front half, a clasp over the front edge with the accent dot, and
+  // cards standing proud at the back. Half-height-ish cells (z = 8) keep it a
+  // wallet, not a crate. Tones come from the wrapper (see WALLET_TONES).
+  wallet: () => {
+    const cells = [];
+    for (let x = 0; x < 7; x++) for (let y = 0; y < 4; y++) for (let l = 0; l < 3; l++) cells.push({ x, y, l });
+    for (let x = 1; x < 5; x++) for (let l = 3; l < 5; l++) cells.push({ x, y: 0, l });
+    for (let x = 0; x < 7; x++) for (let y = 2; y < 4; y++) cells.push({ x, y, l: 3, p: 1 });
+    cells.push({ x: 3, y: 4, l: 2, p: 1 }, { x: 3, y: 4, l: 3, p: 1 });
+    // Top-face centre of the clasp's upper cube (3, 4, l = 3): (-13, 49 - 32 + 7).
+    const dot = h('ellipse', { key: 'dot', cx: -13, cy: 24, rx: 3.4, ry: 1.9, style: { fill: 'var(--ea-accent)' } });
+    return eaVoxelSvg(cells, 84, [dot], 8);
+  },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the
   // old piece stacked a flat plinth, a 2D padlock and the ground shadow into
@@ -1143,8 +1333,29 @@ function useApi(onAuthFail) {
   }, [onAuthFail]);
 }
 
+// ── sign-in → dashboard liftoff (app/dashboard/_launch) ──────────
+// A successful sign-in flies the launch scene into the dashboard instead of
+// cutting to it. An OAuth sign-in leaves the page, so it drops a timestamp
+// before the redirect; the dashboard flies a cold liftoff when the round trip
+// lands back signed in within LIFTOFF_TTL (split-screen desktop, motion on).
+const LIFTOFF_KEY = 'pt-liftoff';
+const LIFTOFF_TTL = 10 * 60 * 1000;
+const prefersReducedMotion = () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const markLiftoff = () => { try { sessionStorage.setItem(LIFTOFF_KEY, String(Date.now())); } catch {} };
+const clearLiftoff = () => { try { sessionStorage.removeItem(LIFTOFF_KEY); } catch {} };
+const takeLiftoff = () => {
+  try {
+    const at = Number(sessionStorage.getItem(LIFTOFF_KEY) || 0);
+    sessionStorage.removeItem(LIFTOFF_KEY);
+    return at > 0 && Date.now() - at < LIFTOFF_TTL
+      && window.matchMedia('(min-width: 1024px)').matches && !prefersReducedMotion();
+  } catch { return false; }
+};
+
 // ── login / signup ────────────────────────────────────────────────
-function Login({ onAuthed }) {
+// `launching`: signed in, the dashboard is mounting underneath and this
+// screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
+function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
@@ -1158,6 +1369,12 @@ function Login({ onAuthed }) {
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  // The launch scene reports whether it is up; with it, a sign-in flies the
+  // liftoff rather than cutting to the dashboard.
+  const [sceneOk, setSceneOk] = useState(false);
+  const [dissolving, setDissolving] = useState(false);
+  // Landing here signed-out means a pending OAuth liftoff never came back.
+  useEffect(() => { if (!launching) clearLiftoff(); }, []);
 
   // Invite-aware login banner. If the URL carries ?invite=<id> the visitor
   // arrived from an email invite — fetch the public preview so we can show
@@ -1224,7 +1441,7 @@ function Login({ onAuthed }) {
         return;
       }
       // Cookie set by server. Subsequent requests use credentials:'include'.
-      onAuthed();
+      onAuthed({ launch: sceneOk && !prefersReducedMotion() });
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
@@ -1249,7 +1466,7 @@ function Login({ onAuthed }) {
         }),
       });
       const j = await r.json();
-      if (j?.url) { window.location.href = j.url; return; }
+      if (j?.url) { markLiftoff(); window.location.href = j.url; return; }
       setErr(j?.message || j?.error || 'oauth init failed');
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
@@ -1299,12 +1516,23 @@ function Login({ onAuthed }) {
   const pwMismatch = mode === 'signup' && confirmPw !== '' && confirmPw !== password;
   const canCreds = email && password && (mode !== 'signup' || (password.length >= 8 && confirmPw === password));
 
-  return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
+  // Split screen: the launch scene (same 42% pane as the landing's journey)
+  // on the left, the form on the right. The engines throttle up while a
+  // sign-in is in flight. Below 1024px the pane is hidden and never loads.
+  return h('div', { className: 'pt-login' + (launching ? ' is-launching' : '') + (cold ? ' is-cold' : '') + (dissolving ? ' is-dissolving' : '') },
+    h(LaunchPane, {
+      throttle: busy || launching ? 1 : 0,
+      launch: launching, cold,
+      onReady: setSceneOk,
+      onDissolve: () => setDissolving(true),
+      onLaunchEnd: onLaunchDone,
+    }),
+    h('main', { className: 'pt-login-main', 'aria-hidden': launching ? true : undefined },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
-      h('div', { className: 'flex items-center mb-1 text-zinc-100' },
+      h('div', { className: 'pt-login-mark flex items-center mb-1 text-zinc-100' },
         h(PtLogo),
       ),
-      h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
+      h('div', { className: 'pt-login-lede text-[13px] text-zinc-500 mb-5' },
         invitePreview
           ? h('span', null,
               'You were invited to ',
@@ -1406,6 +1634,7 @@ function Login({ onAuthed }) {
           className: 'text-zinc-300 hover:text-zinc-100',
         }, 'Sign in'),
       ),
+    ),
     ),
   );
 }
@@ -1541,6 +1770,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // a deployment with the runtime off still advertised the tab and every
     // create behind it answered 501 runtime_not_enabled.
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
+    // LLM inference (flags.inference_enabled → me.features.inferenceEnabled). Its
+    // own section so it reads as a distinct capability; hidden entirely when off.
+    ...(me?.features?.inferenceEnabled ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -4634,8 +4866,8 @@ function BillingCard({ title, desc, meta, actions, children, className = '', car
 
 // A labelled figure. `value == null` skeletons at the final height so the row
 // never jumps when the number lands.
-function BillingStat({ label, value, hint, tone = 'text-zinc-100' }) {
-  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0' },
+function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '' }) {
+  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0 ' + className },
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 truncate' }, label),
     value == null
       ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.5rem', marginTop: '0.35rem' } })
@@ -4724,6 +4956,14 @@ const LEDGER_TYPE_LABEL = {
   purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Sandbox usage', grant: 'Free credits',
   promotion: 'Promo code', admin_adjustment: 'Account adjustment', refund: 'Refund', dispute: 'Payment dispute',
 };
+// A usage debit names the meter it settles; volumes, egress, template builds
+// and snapshots are debited apart from sandboxes.
+const LEDGER_METER_LABEL = {
+  volume_storage: 'Volume storage', egress: 'Network egress',
+  template_build: 'Template build', snapshot_storage: 'Snapshot storage',
+};
+const ledgerLabel = (r) => (r.type === 'usage' && LEDGER_METER_LABEL[r.meter])
+  || LEDGER_TYPE_LABEL[r.type] || 'Other';
 const fmtLedgerWhen = (v) => {
   const ms = parseTsMs(v);
   if (!Number.isFinite(ms)) return '—';
@@ -4798,7 +5038,7 @@ function LedgerPanel({ api, authedAt, reloadKey }) {
                   h('tbody', { className: 'divide-y divide-zinc-900' },
                     list.map(r => h('tr', { key: r.id },
                       h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(r.created_at)),
-                      h('td', { className: 'text-zinc-300 text-[13px] whitespace-nowrap' }, LEDGER_TYPE_LABEL[r.type] || 'Other'),
+                      h('td', { className: 'text-zinc-300 text-[13px] whitespace-nowrap' }, ledgerLabel(r)),
                       h('td', { className: 'text-right tabular-nums whitespace-nowrap ' + (Number(r.amount_usd) >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
                         fmtLedgerUsd(r.amount_usd, r.type)),
                       h('td', { className: 'text-right tabular-nums whitespace-nowrap text-zinc-500' },
@@ -5074,7 +5314,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   const atErr = (() => {
     if (bothZero) return '';
     // The server REFUSES to enable without a saved card (409), so say it here.
-    if (noCardKnown) return 'Add credits once to save a card. Auto top-up cannot be turned on without one.';
+    if (noCardKnown) return 'Add a card under Payment methods first. Auto top-up needs one.';
     if (thrNum == null) return 'Set the balance threshold to top up below.';
     if (Number.isNaN(thrNum)) return 'Threshold must be a dollar amount.';
     if (!(thrNum > 0)) return 'Threshold must be above $0.';
@@ -5110,7 +5350,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       threshold = thrNum;
       target = tgtNum;
       if (!(threshold === 0 && target === 0)) {
-        if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
+        if (noCardKnown) { toast.error('Add a card under Payment methods first. Auto top-up needs one.'); return; }
         const gap = (threshold != null && target != null) ? target - threshold : NaN;
         const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
           || target == null || Number.isNaN(target) || Number.isNaN(gap)
@@ -5380,6 +5620,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       : atState === 'off' ? 'text-zinc-500' : 'text-amber-400';
   const showMoney = canManage && !payUnavailable;
   const spendTotal = spend?.total;
+  // Metered but not debited (billing not live here): the figure is an estimate,
+  // never money spent. An older server without the field keeps the old label.
+  const notCharged = account?.billing_live === false;
   const fmtSpend = (n) => '$' + (n > 0 && n < 1 ? n.toFixed(4) : fmtUsd(n));
   const cellLabel = (t, extra) => h('div', { className: 'flex items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, t, extra);
   const skel = (w) => h('span', { className: 'skeleton', style: { display: 'inline-block', width: w, height: '0.9em', verticalAlign: 'bottom' } });
@@ -5388,9 +5631,22 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // cell names its window because it is ROLLING while Limits counts the
   // calendar month (UTC): on the 2nd of the month the two differ by ~30x.
   const strip = h('div', { className: 'frame grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-900 mb-4' },
-    h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel('Credit balance', alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
-      h('div', { className: 'text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-zinc-100') },
+    // The wallet cell is the one the eye should land on: a purple wash (red
+    // when out of credits counts) with an oversized wallet mark bleeding off
+    // its right edge.
+    h('div', {
+      className: 'relative overflow-hidden px-5 py-4 min-w-0',
+      style: { background: alarm
+        ? 'linear-gradient(135deg, rgba(239,68,68,0.20), rgba(239,68,68,0.04))'
+        : 'linear-gradient(135deg, rgba(124,58,237,0.32), rgba(124,58,237,0.08))' },
+    },
+      h('span', {
+        'aria-hidden': 'true',
+        className: 'ea pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 hidden sm:block',
+        style: alarm ? WALLET_TONES.alarm : WALLET_TONES.ok,
+      }, EaArt.wallet()),
+      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
+      h('div', { className: 'relative text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-300' : 'text-white') },
         balanceUsd == null
           ? (acctErr ? '—' : skel('160px'))
           : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
@@ -5398,8 +5654,10 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
     ),
     h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel('Spent, last 30 days', h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
-      h('div', { className: 'text-3xl tabular-nums leading-none text-zinc-100' },
+      cellLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
+        notCharged && h('span', { className: 'badge b-mut text-[10px] normal-case tracking-normal' }, 'not charged yet'),
+        h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
+      h('div', { className: 'text-3xl tabular-nums leading-none ' + (notCharged ? 'text-zinc-400' : 'text-zinc-100') },
         spendTotal == null ? (spend?.err ? '—' : skel('120px')) : fmtSpend(spendTotal)),
       spend?.onView && h('button', { type: 'button', onClick: spend.onView, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2' }, 'View usage →'),
     ),
@@ -5471,7 +5729,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
           ),
         )),
     // ── promotional code (owner/admin only, like add-credits).
-    canManage && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
+    canManage && account?.promotions_available !== false && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
       !promoOpen && !promoErr
         ? h('button', { type: 'button', onClick: () => setPromoOpen(true), className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors' }, 'Have a promo code?')
         : h('div', { className: 'flex items-center gap-2' },
@@ -5768,7 +6026,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       h(BillingCard, {
         title: 'Usage limit',
         meta: data && h('span', { className: 'badge b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
-        desc: 'Blocks new sandboxes and starts once reached.',
+        desc: 'Once reached, blocks changes (creates, starts, writes). Reads still work.',
       },
         data ? field('limit', limitInput, setLimitInput, 'no limit') : fieldSkel,
         h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' }, 'Team is emailed at 50%, 80%, 90% and 100%.'),
@@ -6225,6 +6483,15 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // sitting there until the next full page load.
   const [cardSignal, setCardSignal] = useState(0);
   const onCardsChanged = useCallback(() => setCardSignal(n => n + 1), []);
+  // The balance for the tab bar. Re-read on every sub-tab switch: a purchase
+  // made on Overview has to show the moment you leave it.
+  const [wallet, setWallet] = useState(null);
+  useEffect(() => {
+    if (!canManage) return;
+    let alive = true;
+    api.get('/v1/billing/account').then(a => { if (alive) setWallet(a); }).catch(() => {});
+    return () => { alive = false; };
+  }, [api, authedAt, canManage, sub, cardSignal]);
   // The usage roll-up is light and needed by BOTH Overview (estimated cost) and
   // Usage (stat grid) — fetch on open. The per-sandbox breakdown (up to 200 rows)
   // is only shown on the Usage sub-tab, so fetch it LAZILY the first time that tab
@@ -6280,7 +6547,18 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   }
 
   // Sub-tabs. Only one section shows at a time so Billing isn't an
-  // overwhelming stack; each tab says in one line what lives behind it.
+  // overwhelming stack; each tab says in one line what lives behind it. The
+  // wallet balance rides on the right of the bar on every sub-tab except
+  // Overview, which already leads with it; clicking it goes there.
+  const balanceUsd = wallet ? Number(wallet.balance_usd || 0) : null;
+  const walletAlarm = !!wallet?.enforced && balanceUsd != null && balanceUsd <= 0;
+  const balanceChip = sub !== 'overview' && balanceUsd != null && h('button', {
+    type: 'button', onClick: () => setSub('overview'), title: 'Credit balance. Open Overview to add credits.',
+    className: 'ml-auto self-center flex items-center gap-2 px-2.5 py-1 text-[12px] tabular-nums whitespace-nowrap transition-colors '
+      + (walletAlarm ? 'text-red-400' : 'text-zinc-300 hover:text-zinc-100'),
+  },
+    h('span', { className: walletAlarm ? '' : 'text-zinc-500' }, Ico.wallet()),
+    balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd));
   const tabBar = h('div', { className: 'flex items-stretch gap-1 border-b border-zinc-900 mb-5 overflow-x-auto', role: 'tablist', 'aria-label': 'Billing sections' },
     BILLING_TABS.map(([id, label, hint]) =>
       h('button', {
@@ -6288,7 +6566,8 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
         onClick: () => setSub(id),
         className: 'px-3 py-2.5 text-[13px] whitespace-nowrap transition-colors ' + (sub === id ? 'text-zinc-100 font-medium' : 'text-zinc-500 hover:text-zinc-300'),
         style: sub === id ? { boxShadow: 'inset 0 -2px 0 currentColor' } : undefined,
-      }, label)));
+      }, label)),
+    balanceChip);
 
   // Two quiet, actionable strips ABOVE the sub-tabs, so they are the first thing
   // read on every Billing sub-tab and never scroll away under a section.
@@ -6326,7 +6605,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // (`rows` is a record count for operators; the customer view never shows it.)
   // Roll up uptime events into per-resource totals, leave create as a count.
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
-  let cpuSec = 0, ramGibSec = 0, sbxCreated = 0;
+  let cpuSec = 0, ramGibSec = 0, diskGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
     if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
@@ -6334,6 +6613,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
     if (k.startsWith('sandbox.uptime/ram_gib')) ramGibSec += v.units || 0;
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
+    if (k === 'sandbox.uptime/storage') diskGibSec += v.units || 0;
   }
   const ready = usage != null;
 
@@ -6351,11 +6631,12 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
-          h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame mb-4' },
-            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400' }),
+          h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame mb-4' },
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
             h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
+            h(BillingStat, { label: 'Disk · GiB-hours', value: ready ? fmtQty(diskGibSec / 3600) : null }),
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
@@ -6376,6 +6657,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
     sandbox_name: r.sandbox_name || null,
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
+    disk_gb_hours: r.disk_gb_hours || 0,
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);
@@ -6387,18 +6669,18 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Network requests', 'Cost (USD)'],
-    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.requests, r.cost_usd]));
+    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
 
   const body = error
     ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, error)
     : rows == null
       ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
           h('tbody', { className: 'divide-y divide-zinc-900' },
-            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
+            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
       : !list.length
         ? h('div', { className: 'py-8' }, h(EmptyState, {
-            art: EaArt.card(), delay: -3,
+            art: EaArt.cube(), delay: -3,
             title: 'No usage yet.',
             hint: 'per-sandbox costs appear here',
           }))
@@ -6413,6 +6695,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                       h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
                       h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'disk_gb_hours', label: 'disk · GiB-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
                     ),
@@ -6426,6 +6709,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                           r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.disk_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
                         h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
                       ),
@@ -6457,9 +6741,16 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.uptime/cpu',     label: 'CPU',               unit: 'core-hours', qty: u => u / 3600 },
   { match: k => k === 'sandbox.uptime/ram_gib', label: 'Memory',            unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
+  // Before the generic '/storage' line: snapshot rows are storage rows too.
+  { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
+  { match: k => k === 'template.build/build_seconds', label: 'Template builds', unit: 'minutes', qty: u => u / 60 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
+  // Volume lines already carry GiB-hours.
+  { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
+  { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },
 ];
 // Anything newer than this map still shows, named from its event, never as a raw key.
 const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {
@@ -6499,7 +6790,7 @@ function BillingByEventTable({ byEvent }) {
         SkelRows([{ w: 160 }, { w: 120, num: true }, { w: 80, num: true }], 4)))
     : !rows.length
       ? h('div', { className: 'py-8' }, h(EmptyState, {
-          art: EaArt.card(), delay: -1,
+          art: EaArt.meter(), delay: -1,
           title: 'Nothing metered yet.',
           hint: 'costs appear here once sandboxes run',
         }))
@@ -6660,7 +6951,7 @@ function InvoicesPanel({ api, authedAt }) {
               SkelRows([{ w: 150 }, { w: 90 }, { w: 90 }, { w: 70, num: true }, { w: 60 }, { w: 100 }], 5)))
           : !invoiceRows.length
             ? h('div', { className: 'py-8' }, h(EmptyState, {
-                art: EaArt.card(), delay: -2,
+                art: EaArt.receipt(), delay: -2,
                 title: q || status ? 'No invoices match.' : 'No invoices yet.',
                 hint: q || status ? 'try another status or the invoice number' : 'one is issued each time you add credits',
               }))
@@ -8847,6 +9138,7 @@ const TAB_META = {
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
+  inference:    ['Inference',    'Run GLM-5.3 over an OpenAI-compatible API.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -9141,6 +9433,10 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
 
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
+  // Liftoff: while true, Login stays mounted as an overlay flying the
+  // sign-in → dashboard transition over the freshly mounted dashboard.
+  const [launching, setLaunching] = useState(false);
+  const [launchCold, setLaunchCold] = useState(false);
   const [tab, setTab] = useState(() => {
     // SSR-safe: window/location only exist in the browser. Initial render on
     // the server falls back to 'sandboxes'; a useEffect below re-syncs from
@@ -9195,7 +9491,12 @@ function App() {
       try {
         const r = await fetch(API + '/v1/auth/me', { credentials: 'include' });
         const body = r.ok ? await r.json().catch(() => null) : null;
-        if (!cancelled) { setBootMe({ at: authedAt, me: body }); setSessionAuthed(r.ok); }
+        if (!cancelled) {
+          // first probe after an OAuth round trip that landed signed in:
+          // fly the cold liftoff over the dashboard
+          if (r.ok && authedAt === 0 && takeLiftoff()) { setLaunchCold(true); setLaunching(true); }
+          setBootMe({ at: authedAt, me: body }); setSessionAuthed(r.ok);
+        }
       } catch { if (!cancelled) { setBootMe({ at: authedAt, me: null }); setSessionAuthed(false); } }
     })();
     return () => { cancelled = true; };
@@ -9363,12 +9664,31 @@ function App() {
     }
   }, [sessionAuthed]);
 
+  // Never let the overlay outlive a stalled animation.
+  useEffect(() => {
+    if (!launching) return;
+    const t = setTimeout(() => { setLaunching(false); setLaunchCold(false); }, 9000);
+    return () => clearTimeout(t);
+  }, [launching]);
+
+  // The sign-in screen is the keyed SECOND child of a fragment in both the
+  // signed-out and the signed-in return, so a successful sign-in keeps the
+  // same Login instance — and its running launch scene — alive while the
+  // dashboard mounts underneath it.
+  const loginEl = (!sessionAuthed || launching) ? h(Login, {
+    key: 'login',
+    launching, cold: launchCold,
+    onAuthed: (o) => {
+      if (o?.launch) { setLaunchCold(false); setLaunching(true); }
+      setSessionAuthed(true); setAuthedAt(Date.now());
+    },
+    onLaunchDone: () => { setLaunching(false); setLaunchCold(false); },
+  }) : null;
+
   if (sessionAuthed === null) {
     return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }
-  if (!sessionAuthed) {
-    return h(Login, { onAuthed: () => { setSessionAuthed(true); setAuthedAt(Date.now()); } });
-  }
+  if (!sessionAuthed) return h(React.Fragment, null, null, loginEl);
 
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
@@ -9418,6 +9738,17 @@ function App() {
       body = h(VolumesTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, Drawer, Modal } });
     }
   }
+  else if (tab === 'inference') {
+    // Flag-gated like #apps/#workers/#volumes, same pre-probe `!me` guard.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.inferenceEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Inference is not enabled for this organization.');
+    } else {
+      body = h(Inference, { api, authedAt });
+    }
+  }
   else if (tab === 'cluster')   {
     // Anyone deep-linking #cluster gets bounced — the tab is gone, and host
     // fleet management has moved to the operator panel at /_admin/.
@@ -9448,7 +9779,7 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h(ChartThemeCtx.Provider, { value: resolvedTheme },
+  return h(React.Fragment, null, h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: (k) => { setTab(k); setNavOpen(false); }, onLogout: logout, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false) }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
@@ -9486,7 +9817,7 @@ function App() {
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
-  ));
+  )), loginEl);
 }
 
 

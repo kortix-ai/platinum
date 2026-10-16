@@ -30,6 +30,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
+import { K, resetConfig, setConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -394,6 +395,104 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
   });
 });
 
+describe('cross-host resume: a LIVE but full source, and a snapshot that is not off-host yet', () => {
+  // DEV 2026-10-16, lifecycle.pause_resume, 1 run in 4: pause → 200, resume one
+  // second later → 200 'migrating' (the source was full), then
+  //   [resume] async migrate+start …: sandbox … has no usable cross-host snapshot
+  // 30 s later and the box was back in 'stopped'. The caller had its 200 and
+  // waited for a 'running' that could never come. A box paused a moment ago has
+  // not uploaded its stop-snapshot yet, and S3 is the only way between hosts.
+  const saturate = (hostId: string) =>
+    pg!`UPDATE hosts SET metadata = metadata || '{"cpu_used_pct": 99}'::jsonb WHERE id = ${hostId}`;
+
+  dbTest('no off-host snapshot and no upload in flight: 503 relocation_snapshot_pending, nothing moves', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src, { refs: false, cpu: 2, ram: 4096, disk: 10 });
+    await saturate(src);
+    const before = await hostAlloc(tgt);
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      const res = await resume(id);
+      expect(res.status, 'a move that cannot happen must not be answered 200').toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'relocation_snapshot_pending', state: 'stopped' });
+      expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+      const row = await sbxRow(id);
+      expect(row).toMatchObject({ host_id: src, state: 'stopped' });
+      expect(row.metadata?.migratingSince, 'migrateSandbox must never have claimed it').toBeUndefined();
+      expect(await hostAlloc(tgt)).toMatchObject(before);
+      expect(await cmdOps(tgt)).toEqual([]);
+    } finally {
+      await agent();
+    }
+  });
+
+  dbTest('an upload that lands during the bounded wait: the move proceeds with the refs as they are now', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });
+    const tgt = await readyHost(fam, { alive: true });
+    // A real stop-snapshot generation, then make it look like the upload of the
+    // stop that just happened has not landed yet.
+    const id = await stoppedSbx(src, { cpu: 2, ram: 4096, disk: 10 });
+    const refs = (await pg!`SELECT snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_descriptor_key
+                              FROM sandboxes WHERE id = ${id}`)[0] as any;
+    await pg!`UPDATE sandboxes SET stopped_at = now() - interval '5 seconds',
+                     snap_refs_uploaded_at = now() - interval '1 hour' WHERE id = ${id}`;
+    await saturate(src);
+    const agent = fakeAgent([src, tgt], 'done');
+    const landed = (async () => {
+      await Bun.sleep(400);
+      await pg!`UPDATE sandboxes SET snap_refs_uploaded_at = now() WHERE id = ${id}`;
+    })();
+    try {
+      await arm(tgt);
+      const res = await resume(id);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ state: 'migrating', host_id: tgt });
+      await waitUntil('the start to be queued on the target', async () =>
+        (await cmdOps(tgt)).includes('sandbox.start'));
+      const start = await commandPayload(tgt, 'sandbox.start');
+      expect(start?.snapRefs, 'the start must carry the refs that landed during the wait').toMatchObject({
+        rootfsManifestKey: refs.snap_refs_rootfs_key, memManifestKey: refs.snap_refs_mem_key,
+        descriptorKey: refs.snap_refs_descriptor_key,
+      });
+    } finally {
+      await landed;
+      await agent();
+    }
+  });
+
+  dbTest('a source past its RAW ram line but inside the ram_alloc_ratio headroom takes its own box back', async () => {
+    // reserveCapacity() admits a resident start up to ram_total × ram_alloc_ratio
+    // when measured memory is healthy (#1596). /resume compared against the raw
+    // total, so a box living on such a host was pushed across hosts for nothing.
+    await setConfig(K.RAM_ALLOC_RATIO, 1.3, 'sandboxes.resume-migrate.int');
+    try {
+      const fam = uniqFamily();
+      const src = await readyHost(fam, { alive: true });
+      const tgt = await readyHost(fam, { alive: true });
+      await neighbour(src, 1, 260_000, 1);   // raw free 2,144 MB; at 1.3 there are ~80 GB
+      await pg!`UPDATE hosts SET metadata = metadata || '{"mem_used_pct": 40}'::jsonb WHERE id = ${src}`;
+      const id = await stoppedSbx(src, { cpu: 2, ram: 8192, disk: 10 });
+      const agent = fakeAgent([src, tgt], 'done');
+      try {
+        await arm(tgt);
+        const res = await resume(id);
+        expect(res.status).toBe(200);
+        await Bun.sleep(200);   // past the decision window of a (wrong) fire-and-forget move
+        expect((await sbxRow(id)).host_id, 'the source can take it: no move').toBe(src);
+        expect(await cmdOps(tgt)).not.toContain('sandbox.fetch_snap');
+      } finally {
+        await agent();
+      }
+    } finally {
+      await resetConfig(K.RAM_ALLOC_RATIO, 'sandboxes.resume-migrate.int');
+    }
+  });
+});
+
 describe('cross-host resume: a failed migrate must not eat the target', () => {
   dbTest('a dead source without fresh off-host refs stays stopped', async () => {
     const fam = uniqFamily();
@@ -531,7 +630,23 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
 });
 
 describe('cross-host resume: concurrency', () => {
-  for (const state of ['starting', 'unarchiving', 'migrating']) {
+  // A start already in flight is joined (202), not refused: /resume and /start are idempotent.
+  for (const state of ['starting', 'unarchiving']) {
+    dbTest(`a resume observing an existing ${state} claim joins it`, async () => {
+      const src = await readyHost(uniqFamily());
+      const id = await stoppedSbx(src);
+      await pg!`UPDATE sandboxes SET state = ${state} WHERE id = ${id}`;
+      const before = await hostAlloc(src);
+      const response = await resume(id);
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({ id, state });
+      expect((await sbxRow(id)).state).toBe(state);
+      expect(await hostAlloc(src)).toEqual(before);
+      expect(await cmdOps(src)).toEqual([]);
+    });
+  }
+
+  for (const state of ['migrating']) {
     dbTest(`a resume observing an existing ${state} claim returns the typed conflict`, async () => {
       const src = await readyHost(uniqFamily());
       const id = await stoppedSbx(src);
@@ -548,7 +663,8 @@ describe('cross-host resume: concurrency', () => {
 
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
-    // fail-closed decision; the other gets 409, and neither books the invalid
+    // fail-closed decision; the other joins it (202) or, if the winner already
+    // gave the claim back, is refused (409), and neither books the invalid
     // non-S3 target.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false, s3: false });
@@ -559,12 +675,12 @@ describe('cross-host resume: concurrency', () => {
 
     await arm(tgt);
     const [a, b] = await Promise.all([resume(id), resume(id)]);
-    const codes = [a.status, b.status].sort();
-    expect(codes).toEqual([409, 503]);
-    const loser = a.status === 409 ? a : b;
-    expect((await loser.json() as any).code).toBe('in_progress');
-
     const winner = a.status === 503 ? a : b;
+    const loser = winner === a ? b : a;
+    expect(winner.status).toBe(503);
+    expect([202, 409]).toContain(loser.status);
+    if (loser.status === 409) expect((await loser.json() as any).code).toBe('in_progress');
+
     expect(await winner.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     expect(await hostAlloc(tgt)).toMatchObject(before);
     expect((await sbxRow(id)).host_id).toBe(src);

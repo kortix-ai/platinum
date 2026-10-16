@@ -115,3 +115,87 @@ test.skipIf(!DB_READY)("inside a caller's transaction: the row waits for the shi
   const claimsAgain = await q`SELECT count(*)::int AS n FROM billing_settlement_claims WHERE key = ${key}`;
   expect(claimsAgain[0].n).toBe(1);
 });
+
+// A debit must not land before the accrual it pays for. When the #org row's
+// first ship fails it backs off, while the debit beside it is still at
+// attempts 0 — so the loop's next pass took the debit alone. With no period
+// row yet, its debited_micros bump matched nothing and was lost for good.
+test.skipIf(!DB_READY)('a debit waits for its accrual when the accrual is backing off', async () => {
+  const { recordSettlementRows } = await import('./billingSettlementShip');
+  const period = '2020-01-01T00:00:00.000Z';
+  const key = `ship-order:${orgId}:${Date.now()}`;
+  try {
+    await db.transaction((tx) => recordSettlementRows(tx as any, [
+      { key: `${key}#org`, kind: 'flush', target: 'org', orgId, periodStart: period, micros: 700 },
+      { key, kind: 'flush', target: 'debit', orgId, periodStart: period, micros: 700, bumpDebited: true, metadata: { period } },
+    ]));
+    // The accrual's first attempt failed (a lock timeout, a home-database blip).
+    await q`UPDATE billing_settlement_outbox SET attempts = 1 WHERE key = ${`${key}#org`}`;
+    await shipPendingSettlements();
+    await shipPendingSettlements(500, { ignoreBackoff: true });
+
+    const [ob] = await q`SELECT count(*)::int AS n FROM billing_settlement_outbox WHERE key IN (${key}, ${`${key}#org`}) AND shipped_at IS NULL`;
+    expect(ob.n).toBe(0);
+    const [p] = await q`SELECT accrued_micros, debited_micros FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`;
+    expect(Number(p.accrued_micros)).toBe(700);
+    expect(Number(p.debited_micros)).toBe(700);
+  } finally {
+    await q`DELETE FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`;
+  }
+});
+
+// Rows that can never ship must not hold the queue. The shipper takes the
+// first 200 due rows; when "due" was measured from creation, 200 old failing
+// rows were due on every pass forever and a healthy newer settlement behind
+// them never shipped.
+test.skipIf(!DB_READY)('failing rows back off by attempt and stop starving a newer healthy row', async () => {
+  const { recordSettlementRows } = await import('./billingSettlementShip');
+  const period = '2020-02-01T00:00:00.000Z';
+  const tag = `starve:${Date.now()}`;
+  try {
+    // An org that does not exist: the accrual's foreign key rejects every attempt.
+    await q`INSERT INTO billing_settlement_outbox (key, kind, target, org_id, period_start, micros, created_at)
+            SELECT ${tag} || ':poison:' || i, 'sampler', 'org', ${tag} || ':no-such-org', ${period}::timestamptz, 10, now() - interval '1 hour'
+              FROM generate_series(1, 200) i`;
+    await db.transaction((tx) => recordSettlementRows(tx as any, [
+      { key: `${tag}:healthy`, kind: 'sampler', target: 'org', orgId, periodStart: period, micros: 100 },
+    ]));
+    await shipPendingSettlements();
+    await shipPendingSettlements();
+    const [healthy] = await q`SELECT shipped_at FROM billing_settlement_outbox WHERE key = ${`${tag}:healthy`}`;
+    expect(healthy.shipped_at).not.toBeNull();
+    // The failures are rescheduled, not dropped.
+    const [poison] = await q`SELECT count(*)::int AS n, min(attempts)::int AS a, bool_and(next_attempt_at > now()) AS later
+                               FROM billing_settlement_outbox WHERE key LIKE ${`${tag}:poison:%`} AND shipped_at IS NULL`;
+    expect(poison.n).toBe(200);
+    expect(poison.a).toBe(1);
+    expect(poison.later).toBe(true);
+  } finally {
+    await q`DELETE FROM billing_settlement_outbox WHERE key LIKE ${`${tag}:%`}`;
+    await q`DELETE FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`;
+  }
+});
+
+// Retention: only rows shipped past the horizon go, each with its claim. An
+// unshipped row is money owed and is never pruned however old it is.
+test.skipIf(!DB_READY)('retention prunes old shipped rows and their claims, never a pending row', async () => {
+  const { pruneShippedSettlements } = await import('./billingSettlementShip');
+  const tag = `prune:${Date.now()}`;
+  const period = '2020-03-01T00:00:00.000Z';
+  try {
+    await q`INSERT INTO billing_settlement_outbox (key, kind, target, org_id, period_start, micros, created_at, shipped_at)
+            VALUES (${`${tag}:old`},    'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '40 days', now() - interval '40 days'),
+                   (${`${tag}:recent`}, 'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '40 days', now() - interval '1 day'),
+                   (${`${tag}:owed`},   'sampler', 'org', ${orgId}, ${period}::timestamptz, 10, now() - interval '90 days', NULL)`;
+    await q`INSERT INTO billing_settlement_claims (key, org_id) VALUES (${`${tag}:old`}, ${orgId}), (${`${tag}:recent`}, ${orgId})`;
+    // The fixed number of batches is the bound; the shared database may hold other suites' old rows.
+    await pruneShippedSettlements({ batch: 1000, maxBatches: 50 });
+    const left = (await q`SELECT key FROM billing_settlement_outbox WHERE key LIKE ${`${tag}:%`} ORDER BY key`).map((r) => r.key);
+    expect(left).toEqual([`${tag}:owed`, `${tag}:recent`]);
+    const claims = (await q`SELECT key FROM billing_settlement_claims WHERE key LIKE ${`${tag}:%`}`).map((r) => r.key);
+    expect(claims).toEqual([`${tag}:recent`]);
+  } finally {
+    await q`DELETE FROM billing_settlement_outbox WHERE key LIKE ${`${tag}:%`}`;
+    await q`DELETE FROM billing_settlement_claims WHERE key LIKE ${`${tag}:%`}`;
+  }
+});

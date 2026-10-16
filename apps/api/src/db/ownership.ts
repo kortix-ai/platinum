@@ -67,7 +67,7 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
 export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // the fleet
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
-  'cache_nodes', 'cache_node_bootstrap_tokens',
+  'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
@@ -75,7 +75,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
   // storage
-  'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases',
+  'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases', 'volume_org_usage',
   'local_volume_quota_reservations', 'local_volume_rate_events',
   'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
   'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',
@@ -105,7 +105,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'billing_usage_export_rollup', 'billing_usage_export_gaps',
   // per-region scratch state (the sampler cursor)
   'region_state',
-  'billing_request_watermarks', 'billing_writer_fence_hits', 'status_samples',
+  'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
   // coordination among this region's control planes
   // Volume metering. Written by triggers on volumes / volume_snapshots
   // (migration 0108), which are regional, so a trigger cannot place them
@@ -116,6 +116,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'storage_nodes', 'storage_node_bootstrap_tokens',
   // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.
   'host_cas_tier_hourly', 'host_cas_tier_cursor',
+  // Network egress metering: reported by this region's hosts for this region's
+  // sandboxes, settled into the global ledger through the settlement outbox.
+  'sandbox_egress_cursor', 'sandbox_egress_hourly',
   'leader_lease',
 ]);
 

@@ -1,0 +1,33 @@
+-- Functional index for case-insensitive sandbox lookup by id.
+--
+-- The hot path `WHERE lower(id) = lower($1)` (edge sandbox resolution in
+-- directTcp/proxy + several CP lookups) could NOT use the primary key: sandbox
+-- ids are mixed-case ULIDs (`sbx_01M4...`), so lower(id) <> id for every row,
+-- and a btree on `id` cannot serve `lower(id)`. The planner fell back to a
+-- Seq Scan of the whole sandboxes heap (1.3 GB / ~94k rows) on EVERY lookup.
+--
+-- Prod 2026-10-14: this was the dominant source of database disk I/O — every
+-- request connection sat in AioIoCompletion/DataFileRead for 4-7 s, which
+-- STARVED the request pool (db.pool.req.saturated, 5-9 s connection acquires)
+-- and surfaced to users as proxy CONNECT_TIMEOUTs and ~20 s new-session waits
+-- (the create's placement query was one of the disk-bound scanners). EXPLAIN
+-- after: Index Scan, cost 26841 -> 1.53.
+--
+-- Lives here rather than in drizzle/migrations/ because `sandboxes` is a HOT
+-- table (see src/db/lint-migrations.ts): a plain CREATE INDEX inside the
+-- transactional migrator holds a write-blocking lock for the whole build, and
+-- CONCURRENTLY is illegal inside a transaction (25001). This dir is applied by
+-- psql outside any transaction. IDEMPOTENT + expand-only; safe to re-run.
+-- (Already created live on prod 2026-10-14; IF NOT EXISTS makes prod a no-op
+-- and builds it on dev/staging/other regions.)
+--
+-- OPERATIONAL NOTE: an interrupted CREATE INDEX CONCURRENTLY can leave an
+-- INVALID index that a later `IF NOT EXISTS` silently skips. Before/after
+-- deploy, check and recover:
+--   SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+--   -- if sandboxes_lower_id_idx is listed:
+--   DROP INDEX CONCURRENTLY IF EXISTS sandboxes_lower_id_idx;
+--   -- then re-run this file.
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS sandboxes_lower_id_idx
+    ON sandboxes (lower(id));

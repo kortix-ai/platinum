@@ -17,7 +17,9 @@ func TestFailedSnapshotStartMarksTheRestoreAsStaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := string(src)
-	lifecycle := strings.Index(body, "startLifecycle, err := runSnapshotStartLifecycle(")
+	// Prefix: the handler calls runSnapshotStartLifecycleBy (the deadline-aware
+	// form, start_deadline.go); the guard is about the staged lifecycle, not the name.
+	lifecycle := strings.Index(body, "startLifecycle, err := runSnapshotStartLifecycle")
 	if lifecycle < 0 {
 		t.Fatal("the sandbox.start handler no longer runs the staged start lifecycle")
 	}

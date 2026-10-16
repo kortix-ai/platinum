@@ -966,7 +966,7 @@ func doProcStart(r req) resp {
 
 	cmd := exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), r.Env...)
+	cmd.Env = append(childEnv(os.Environ()), r.Env...)
 
 	if r.PTY {
 		cols, rows := r.Cols, r.Rows
@@ -1356,7 +1356,7 @@ func doAgentInfo() resp {
 		ImageSHA256:  currentAgentImageSHA256(),
 		// Coarse feature tags, not a version number. Add tags, never remove or
 		// repurpose them — a caller gates behaviour on membership.
-		Caps:      []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview", "vol1.stage"},
+		Caps:      []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview", "vol1.stage", "clock_set", scrubCap},
 		Pid:       os.Getpid(),
 		UptimeSec: int64(time.Since(agentStartedAt).Seconds()),
 		ProcCount: procReg.count(),

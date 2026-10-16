@@ -28,7 +28,8 @@ const state: any = {
   createOrderImpl: null as null | ((a: any) => Promise<any>),
   sessionCreate: [] as any[],
   sessionCreateImpl: null as null | ((a: any) => Promise<any>),
-  sessionRetrieve: null as null | ((id: string) => Promise<any>),
+  sessionRetrieve: null as null | ((id: string, params?: any) => Promise<any>),
+  executed: [] as any[],
   retrieveCount: 0,
   ledgerRows: [] as any[],
   ledgerCalls: [] as any[],
@@ -49,7 +50,10 @@ const state: any = {
 
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([{ orgId: 'org_a', stripeCustomerId: 'cus_1' }]); } };
-  return { db: { select: () => chain, execute: async () => state.ledgerRows }, sql: (s: any) => s, url: '' };
+  return {
+    db: { select: () => chain, execute: async (q: any) => { state.executed.push(q); return state.ledgerRows; } },
+    sql: (s: any) => s, url: '',
+  };
 });
 
 // SNAPSHOT the real module before mocking it. `{ ...(await import(...)) }` copies
@@ -83,9 +87,9 @@ mock.module('../stripe', () => ({
           if (state.sessionCreateImpl) return state.sessionCreateImpl(a);
           return { id: 'cs_new', url: 'https://checkout.stripe.com/c/pay/cs_new' };
         },
-        retrieve: async (id: string) => {
+        retrieve: async (id: string, params?: any) => {
           state.retrieveCount++;
-          if (state.sessionRetrieve) return state.sessionRetrieve(id);
+          if (state.sessionRetrieve) return state.sessionRetrieve(id, params);
           return { id, status: 'open', url: 'https://checkout.stripe.com/RESUME', metadata: { org_id: 'org_a' } };
         },
       },
@@ -134,6 +138,7 @@ mock.module('../spendLimits', () => ({
   refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
   setUsageLimits: async () => {},
+  otherRegionsUsageMicros: async () => 0,
   monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
 }));
 
@@ -233,6 +238,7 @@ beforeEach(() => {
   state.sessionCreateImpl = null;
   state.sessionRetrieve = null;
   state.retrieveCount = 0;
+  state.executed = [];
   state.ledgerRows = [];
   state.ledgerCalls = [];
   state.usageCalls = [];
@@ -452,6 +458,29 @@ test('a bogus cs_ id is negative-cached so a loop cannot burn the Stripe read bu
   expect(state.retrieveCount).toBe(after);
 });
 
+test('a session paid moments ago does not report a delayed grant, however long checkout stayed open', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  // Opened 15 minutes ago, paid 20 seconds ago: the webhook has barely had time.
+  state.sessionRetrieve = async (id: string, params?: any) => ({
+    id, status: 'complete', payment_status: 'paid', created: now - 900, metadata: { org_id: 'org_a' },
+    payment_intent: params?.expand?.includes('payment_intent') ? { id: 'pi_1', created: now - 20 } : 'pi_1',
+  });
+  const r = await get('/checkout-session/cs_test_slowpay01');
+  expect(((await r.json()) as any).state).toBe('processing');
+  const alerted = state.executed.some((q: any) => JSON.stringify(q?.queryChunks ?? q ?? '').includes('grant_delayed'));
+  expect(alerted).toBe(false);
+});
+
+test('a session paid more than ten minutes ago with no grant still reports the delay', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  state.sessionRetrieve = async (id: string) => ({
+    id, status: 'complete', payment_status: 'paid', created: now - 1200, metadata: { org_id: 'org_a' },
+    payment_intent: { id: 'pi_2', created: now - 900 },
+  });
+  await get('/checkout-session/cs_test_lostwebhook');
+  expect(state.executed.some((q: any) => JSON.stringify(q?.queryChunks ?? q ?? '').includes('grant_delayed'))).toBe(true);
+});
+
 test('the SAME org reading its own session twice hits the cache (the collapse still works)', async () => {
   state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x', metadata: { org_id: 'org_a' } });
   await get('/checkout-session/cs_test_mine0001');
@@ -520,6 +549,9 @@ test('GET /account returns the full contract the dashboard codes against', async
     grace_minutes: 60,
     enforced: false,
     low_balance_warn_usd: 5,
+    // Shadow by default: metered, nothing debited, no promo redemption.
+    billing_live: false,
+    promotions_available: false,
   });
 });
 

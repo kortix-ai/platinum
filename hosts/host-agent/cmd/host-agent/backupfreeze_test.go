@@ -116,7 +116,11 @@ func TestTheBackupThawsBeforeItCanBailOut(t *testing.T) {
 		t.Fatal("the backup never thaws the guest — its root filesystem would stay frozen until " +
 			"the in-guest watchdog fires, and the watchdog is a backstop, not the plan")
 	}
-	for _, bail := range []string{"errors.Is(cpErr, errReflinkBusy)", "backup reflink copy: reflink unavailable"} {
+	// The second bail-out's diagnosis string now lives in backupCloneFailureMsg
+	// (so a rootfs swept mid-backup stops paging as a reflink fault); the bail
+	// itself — the `break` on a failed clone — stays in the handler as the call
+	// to that helper, and the thaw must still precede it.
+	for _, bail := range []string{"errors.Is(cpErr, errReflinkBusy)", "backupCloneFailureMsg("} {
 		at := strings.Index(body, bail)
 		if at < 0 {
 			t.Fatalf("bail-out %q is gone — this ordering check is stale", bail)

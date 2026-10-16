@@ -13,6 +13,7 @@ import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
 import { actorTypeOf, auditRaw } from '../../audit';
 import { scopeAllows } from '../../scopes';
+import { displayTemplateName } from '../../defaultTemplate';
 
 const shortId = (fullId: string) => fullId.replace(/^sbx_/, '').toLowerCase();
 const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
@@ -39,7 +40,7 @@ export function rowToNeutral(row: any): NeutralSandbox {
     id: shortId(id),
     fullId: candidateId(id),
     name: row.name ?? null,
-    template: row.templateName ?? row.template ?? null,
+    template: displayTemplateName(row.templateName ?? row.template ?? null),
     state: toNeutralState(row.state),
     cpu: row.cpu ?? null,
     ramMb: row.ramMb ?? row.ram_mb ?? null,
@@ -171,9 +172,11 @@ export async function renameSandbox(auth: AuthCtx, id: string, name: string | nu
 }
 
 // Lifecycle passthroughs — each maps to a native sub-route.
-async function lifecycle(auth: AuthCtx, id: string, action: string, body?: unknown): Promise<NeutralSandbox> {
+async function lifecycle(
+  auth: AuthCtx, id: string, action: string, body?: unknown, query?: Record<string, string | number | undefined>,
+): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
-  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}));
+  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}, query));
   // Some lifecycle endpoints return {id,state}; re-fetch for a full neutral row.
   try { return await getSandbox(auth, full); } catch { return rowToNeutral({ id: full, ...res }); }
 }
@@ -181,7 +184,12 @@ async function lifecycle(auth: AuthCtx, id: string, action: string, body?: unkno
 export const startSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'start');
 export const stopSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'stop');
 export const pauseSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'pause');
-export const resumeSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'resume');
+/** `waitForRunning` holds the answer until the host confirms (native
+ *  ?wait_for_state=running, capped at 60 s there): a vendor whose resume or
+ *  connect hands back a usable sandbox must not answer while it is `starting`. */
+export const resumeSandbox = (auth: AuthCtx, id: string, opts?: { waitForRunning?: boolean }) =>
+  lifecycle(auth, id, 'resume', undefined,
+    opts?.waitForRunning ? { wait_for_state: 'running', wait_timeout_ms: 60_000 } : undefined);
 
 /** Freeze a STOPPED sandbox to cold storage (native POST /:id/archive).
  *

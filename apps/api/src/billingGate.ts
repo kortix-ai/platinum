@@ -16,10 +16,11 @@
 // function's own comment for why the check lives there and not in
 // billingEnforcedFor.
 //
-// Fail-open on lookup errors: a transient DB blip must not turn into a
-// platform-wide 402 outage. The debit side is equally fail-open (billing.ts),
-// so the failure modes match: worst case is a short window of free spend,
-// never a wrongly-blocked customer.
+// Fail-open on lookup errors for ADMISSION: a transient DB blip must not turn
+// into a platform-wide 402 outage; worst case is a short window of free spend,
+// never a wrongly-blocked customer. The debit side does NOT fail open (see
+// billingEnforcedFor's onLookupError): a settlement that cannot tell whether
+// it owes a debit is retried, not finalized without one.
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
@@ -41,7 +42,17 @@ function liveFlags(): GateFlags {
 }
 
 // Is enforcement live for THIS org? (flag + allowlist scope + internal bypass)
-export async function billingEnforcedFor(orgId: string, ex: Executor = db, flags: GateFlags = liveFlags()): Promise<boolean> {
+//
+// `onLookupError` separates the two questions this answers. ADMISSION ('open',
+// the default) may fail open: the worst case is a short window of free spend.
+// A DEBIT may not: the settlement that asks commits its usage and moves its
+// watermark for good, so a fail-open answer there forgives that interval's
+// charge permanently. Debit callers ('throw', via billingFinalize.debitEnabledFor)
+// get the error and leave the interval unsettled for a retry.
+export async function billingEnforcedFor(
+  orgId: string, ex: Executor = db, flags: GateFlags = liveFlags(),
+  onLookupError: 'open' | 'throw' = 'open',
+): Promise<boolean> {
   if (!flags.enforced) return false;
   const allow = flags.allowlist;
   if (Array.isArray(allow) && allow.length > 0 && !allow.includes(orgId)) return false;
@@ -52,6 +63,7 @@ export async function billingEnforcedFor(orgId: string, ex: Executor = db, flags
     `) as any[];
     if (rows[0]?.internal === 'true') return false;
   } catch (e: any) {
+    if (onLookupError === 'throw') throw e;
     console.warn(`[billing] internal-org lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
     return false;
   }

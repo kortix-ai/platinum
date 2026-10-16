@@ -19,6 +19,21 @@ const testSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 func newTestClient(t *testing.T, cfg Config) *Client {
 	t.Helper()
+	// The CI controller runs many test lanes on one box, so a local httptest
+	// request can take far longer than the 200ms PRODUCTION RequestTimeout — that
+	// load-sensitivity flaked TestRankedEviction…'s PUT on the deploy controller
+	// (2026-10-13, "context deadline exceeded") and gated CP deploys. Give tests a
+	// generous budget unless one pins a timeout on purpose to exercise it.
+	if cfg.RequestTimeout == 0 {
+		cfg.RequestTimeout = 10 * time.Second
+	}
+	// Producer PUTs (PutProducer) run under FillTimeout, not RequestTimeout: its 2s
+	// production default flaked the same test the same way on a loaded controller
+	// (2026-10-15 23:02, "put t1: … context deadline exceeded" after 4.3 s). Tests
+	// that exercise the fill budget pin FillTimeout themselves.
+	if cfg.FillTimeout == 0 {
+		cfg.FillTimeout = 10 * time.Second
+	}
 	c, err := NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -866,5 +881,72 @@ func TestValidationAndEndpointSafety(t *testing.T) {
 	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: "https://example.test"}}, BearerToken: "x"})
 	if _, err := c.Get(context.Background(), strings.ToUpper(testSHA)); err == nil {
 		t.Fatal("uppercase sha accepted")
+	}
+}
+
+// PROD 2026-10-15: GC-starved nodes ran past the 200 ms read budget, three
+// timeouts stood each endpoint down for the full 30 s window, and ~72k timeouts
+// became ~10.9M reads sent to S3. A slow node is busy, not gone: once it answers
+// in time again, reads must reach it within the short busy window.
+func TestReadTimeoutsOpenOnlyTheShortBusyWindow(t *testing.T) {
+	var slow atomic.Bool
+	slow.Store(true)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if slow.Load() {
+			select {
+			case <-time.After(5 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	// The production budget, so the recovered read has room to answer even
+	// under -race on a loaded machine; slow reads still overrun it by seconds.
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", RequestTimeout: defaultRequestTimeout,
+	})
+	for i := 0; i < defaultOpenAfter; i++ {
+		if _, err := c.Get(context.Background(), testSHA); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("read %d err=%v, want a timeout", i, err)
+		}
+	}
+	slow.Store(false)
+	time.Sleep(longestJitteredWindow(defaultReadSlowOpenFor) + 100*time.Millisecond)
+	before := calls.Load()
+	if _, err := c.Get(context.Background(), testSHA); !errors.Is(err, ErrMiss) {
+		t.Fatalf("read after the node recovered err=%v, want it to reach the node (ErrMiss); "+
+			"metrics=%+v", err, c.Snapshot())
+	}
+	if calls.Load() == before {
+		t.Fatal("the recovered node was never asked: three timeouts are still standing it down")
+	}
+}
+
+// A dead node with pooled connections times out instead of refusing, so it
+// must not keep the 1 s busy window forever: each probe that also times out
+// doubles the window up to the full one, and any answered read resets it.
+func TestSlowWindowBacksOffToFullWhenNothingAnswers(t *testing.T) {
+	ep := &endpointState{}
+	now := time.Now()
+	for i := 0; i < defaultOpenAfter-1; i++ {
+		ep.slowFailure(now, defaultOpenAfter, time.Second, 30*time.Second, noJitter)
+	}
+	want := []time.Duration{1, 2, 4, 8, 16, 30, 30}
+	for i, w := range want {
+		ep.slowFailure(now, defaultOpenAfter, time.Second, 30*time.Second, noJitter)
+		if got := ep.openUntil.Sub(now); got != w*time.Second {
+			t.Fatalf("slow window %d = %s, want %s", i, got, w*time.Second)
+		}
+	}
+	ep.success()
+	for i := 0; i < defaultOpenAfter; i++ {
+		ep.slowFailure(now, defaultOpenAfter, time.Second, 30*time.Second, noJitter)
+	}
+	if got := ep.openUntil.Sub(now); got != time.Second {
+		t.Fatalf("after an answered read the next slow window = %s, want 1s", got)
 	}
 }

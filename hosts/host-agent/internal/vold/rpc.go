@@ -174,6 +174,8 @@ type genReq struct {
 	Toward bool       `json:"toward,omitempty"`
 	// Holder names whose hold HoldMs sets or releases ("" is the unnamed one).
 	Holder string `json:"holder,omitempty"`
+	// ReleaseAll (POST mounts/<id>/hold) ends every holder's hold.
+	ReleaseAll bool `json:"releaseAll,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -358,7 +360,11 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		m.Placed(req.Placed)
 		writeJSON(w, 200, map[string]any{})
 	case "hold":
-		m.HoldFor(req.Holder, time.Duration(req.HoldMs)*time.Millisecond)
+		if req.ReleaseAll {
+			m.ReleaseHolds()
+		} else {
+			m.HoldFor(req.Holder, time.Duration(req.HoldMs)*time.Millisecond)
+		}
 		writeJSON(w, 200, map[string]any{})
 	case "mounted":
 		if req.Ref == nil {
@@ -391,7 +397,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"flushed": m.isClean()})
+		writeJSON(w, 200, map[string]any{"flushed": m.isClean(), "dropped": m.Dropped()})
 	default:
 		writeJSON(w, 404, rpcError{Error: "no such route"})
 	}
@@ -570,6 +576,11 @@ func (c *Client) HoldAs(ctx context.Context, id string, gen int, holder string, 
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds(), Holder: holder}, nil)
 }
 
+// ReleaseHolds ends every holder's hold on the mount (Mount.ReleaseHolds).
+func (c *Client) ReleaseHolds(ctx context.Context, id string, gen int) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, ReleaseAll: true}, nil)
+}
+
 // Adopt records files a drive-mode sync copied into the guest from head. A
 // big tree's records go in batches: one request carrying thousands of them
 // passed the daemon's body limit, arrived cut short, and failed every sync
@@ -648,11 +659,26 @@ func (c *Client) AddToward(ctx context.Context, id string, gen int, ref CommitRe
 }
 
 func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error) {
-	var out struct {
-		Flushed bool `json:"flushed"`
-	}
+	r, err := c.closeFull(ctx, req, id)
+	return r.Flushed, err
+}
+
+// CloseResult is a close's answer. Dropped is the warning of a close that
+// dropped changes no commit could save (a tree too large to index).
+type CloseResult struct {
+	Flushed bool   `json:"flushed"`
+	Dropped string `json:"dropped,omitempty"`
+}
+
+// CloseFull is Close or, with noGuest, CloseStopped, with the full answer.
+func (c *Client) CloseFull(ctx context.Context, id string, gen int, discard, orphan, noGuest bool) (CloseResult, error) {
+	return c.closeFull(ctx, genReq{Gen: gen, Discard: discard, Orphan: orphan, NoGuest: noGuest}, id)
+}
+
+func (c *Client) closeFull(ctx context.Context, req genReq, id string) (CloseResult, error) {
+	var out CloseResult
 	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/close", req, &out)
-	return out.Flushed, err
+	return out, err
 }
 
 // Stats is the daemon's overview.

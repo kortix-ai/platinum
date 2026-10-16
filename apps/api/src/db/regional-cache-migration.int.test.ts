@@ -561,9 +561,63 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0121 (sandboxes.region backfill for fork and clone rows):
   // 1791124606387.
   //
+  // Moved for 0122 (volume_drive_log inline_meta and inline_data, small files
+  // carried in the drive change log): 1791324348746.
+  //
+  // Moved for 0123 (snapshot-only: the volumes (org_id, id) index is built
+  // CONCURRENTLY from migrations/2026-10-08-volumes-org-live-id-index.sql):
+  // 1791415652894.
+  //
+  // Moved for 0124 (volume_org_usage, the trigger-kept per-org sum of
+  // unique_bytes the stored-bytes budget reads): 1791416526844.
+  //
+  // Moved for 0125 (cache_node_insight, what each L2 cache node holds):
+  // 1791417000000. Numbered after 0123-0124 (volumes), which land first.
+  //
+  // Moved for 0126 (host_cas_tier_hourly/_cursor per chunk class, fetch cause
+  // and snapshot age): 1791418000000.
+  //
+  // Moved for 0127 (volumes.swept_bytes / swept_at, the last sweep's
+  // measurement and its clock): 1791467603349.
+  //
+  // Moved for 0128 (data only: archived sandboxes' billable_since floored at
+  // the migration, so archived storage billing starts there): 1791499542697.
+  //
+  // Moved for 0129 (billing_usage_period_org.volume_accrued_micros, volume
+  // storage metered in any region, shipped by the settlement outbox):
+  // 1791572774824.
+  //
+  // Moved for 0130 (volumes.created_by and billing_usage_period_user
+  // .volume_accrued_micros, volume spend attributed to the member who created
+  // the volume): 1791660828115.
+  //
+  // Moved for 0131 (trigger only: a tombstoned archived box keeps
+  // billable_since, so its close-out can floor the archived tail):
+  // 1791661000000.
+  //
+  // Moved for 0132 (billing_request_journal, the crash journal of the
+  // in-memory request meter): 1791661300000.
+  //
+  // Moved for 0133 (egress cursor + hourly tables, snapshots.kind/billed_through
+  // and templates.created_by for the egress, snapshot and build meters):
+  // 1791668371281.
+  //
+  // Moved for 0134 (billing_settlement_outbox.next_attempt_at, per-row retry
+  // scheduling for the settlement shipper): 1791692053258.
+  //
+  // Moved for 0135 (host pools: hosts.pool, host_bootstrap_tokens.pool,
+  // sandboxes.pool/pool_fallback/placed_pool and the placed_pool trigger):
+  // 1791925760793.
+  //
+  // Moved for 0136 (guest kernel placement: hosts.guest_kernel,
+  // templates.guest_kernel): 1791996566372.
+  //
+  // Moved for 0137 (sandboxes.env_var_keys/env_version and the
+  // sandboxes_env_derived trigger, env_vars off the hot path): 1792152651662.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791124606387);
+  expect(finalMigration.folderMillis).toBe(1792152651662);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

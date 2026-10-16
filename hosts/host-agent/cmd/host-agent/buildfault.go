@@ -66,7 +66,12 @@ func isDeferredNotFailed(op, errMsg string) bool {
 // above. Narrow like the CP's rule: only the background-copy ops a user never
 // waits on; a failed exec or archive still pages.
 func isSubjectGoneFailure(op, errMsg string) bool {
-	if op != "sandbox.backup" && op != "sandbox.egress_policy" {
+	// A live disk grow the guest cannot take is final for that box, and the
+	// control plane stops asking (disk_grow.go); nobody can act on a page.
+	if op == "sandbox.grow_disk" && strings.HasPrefix(errMsg, growDiskUnsupported) {
+		return true
+	}
+	if op != "sandbox.backup" && op != "sandbox.egress_policy" && op != "sandbox.grow_disk" {
 		return false
 	}
 	return strings.Contains(errMsg, "not running on this host")
@@ -116,7 +121,66 @@ func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if logs == "" {
 		return false
 	}
-	return tenantInputUnusable.MatchString(errMsg + "\n" + logs)
+	return tenantInputUnusable.MatchString(errMsg+"\n"+logs) || tenantRunStepFailed(logs)
+}
+
+// tenantRunStepFailed reports a build that died because a RUN step of the
+// tenant's Dockerfile exited non-zero, for a reason of its own.
+//
+// The control plane files every RUN-step exit as the tenant's
+// (buildRetry.ts TENANT_RUN_STEP_FAILURE, severity warn) while this host paged
+// on it. Prod 2026-10-07: a tenant's Dockerfile saved a download as
+// /tmp/nuclei.zip and then ran sha256sum -c against the checksum file's own
+// name for it, nuclei_3.11.1_linux_amd64.zip, which did not exist. Every curl
+// had succeeded; the build failed identically on each of three attempts and
+// paged three times for a typo in someone else's script.
+//
+// The mirror stays narrower than the control plane's on purpose. A RUN step
+// also fails when THIS host cannot reach the network (lost DNS upstreams, a
+// broken route, the build network down), and the tenant cannot fix that: when
+// the builder's own output shows a reachability failure, or the step was
+// killed (137, the build OOM or a kill) or ran out of disk, it still pages.
+func tenantRunStepFailed(logs string) bool {
+	m := runStepExit.FindStringSubmatch(logs)
+	if m == nil || m[1] == "137" {
+		return false
+	}
+	return !hostSideStepFailure.MatchString(failedStepOutput(logs))
+}
+
+// runStepExit is the builder's one line for a RUN step that exited non-zero.
+var runStepExit = regexp.MustCompile(`(?m)^Error: building at STEP "RUN .*: while running runtime: exit status (\d+)\s*$`)
+
+// hostSideStepFailure is output that says the step failed under the host, not
+// in the tenant's logic: name resolution, routing, timeouts, disk.
+var hostSideStepFailure = regexp.MustCompile(`(?i)could not resolve|temporary failure (in name resolution|resolving)|` +
+	`name or service not known|no such host|network is unreachable|no route to host|connection timed out|` +
+	`i/o timeout|tls handshake timeout|eai_again|failed to establish a new connection|no space left on device`)
+
+// failedStepOutput is what the failing step printed: the lines after the last
+// STEP header (earlier steps succeeded, so a retried download or a warning in
+// one of them says nothing about this failure), less the lines that echo the
+// tenant's Dockerfile rather than report what ran: a shell's set -x trace and
+// the builder's closing error line, which quotes the whole RUN instruction. A
+// Dockerfile that merely mentions "could not resolve" must not page.
+func failedStepOutput(logs string) string {
+	lines := strings.Split(logs, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "STEP ") {
+			lines = lines[i+1:]
+			break
+		}
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "+ ") || strings.HasPrefix(t, "Error: building at STEP ") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // isTemplateVolumeRefusal: a create refused because the tenant's template
@@ -134,6 +198,25 @@ func isTemplateVolumeRefusal(result any) bool {
 func isVolumeBusyRefusal(result any) bool {
 	r, ok := result.(map[string]any)
 	return ok && r["code"] == "volume_busy"
+}
+
+// volCallerRefusalCodes: guest refusals of the mount path the caller chose.
+// The CP answers the caller 409/400 naming the path and files the failure
+// benign; nothing on the host is broken, so it does not page.
+var volCallerRefusalCodes = map[string]bool{
+	"mount_path_in_use":        true,
+	"mount_path_not_directory": true,
+	"mount_path_invalid":       true,
+}
+
+// isVolumeCallerRefusal: a volume op refused with a caller-validation code.
+func isVolumeCallerRefusal(op string, result any) bool {
+	r, ok := result.(map[string]any)
+	if !ok || !strings.HasPrefix(op, "volume.") {
+		return false
+	}
+	code, _ := r["code"].(string)
+	return volCallerRefusalCodes[code]
 }
 
 // isVolumeSubjectGone: a volume op whose mount or sandbox ended while it

@@ -47,7 +47,12 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorizat
 ```
 
 - A restore deletes files created after the snapshot. Files deleted after the snapshot come back.
-- Scrub flags (`scrub_env`, `clear_tmp`, `clear_ssh_keys`) wipe secrets before a snapshot goes into a clone or fork.
+- Scrub flags wipe secrets from the sandbox's disk before the snapshot is taken, so a clone of it never sees them. They change the running sandbox too.
+  - `scrub_env: ["KEY", …]` removes those variables from `/etc/pt-env` and `/etc/environment`, and from s6's envdir when it is on disk. A clone boots without them.
+  - `clear_ssh_keys: true` empties every user's `authorized_keys` and deletes their private keys (`~/.ssh/id_*` and any other file in `.ssh` holding a private key). Public keys, `known_hosts` and `config` stay.
+  - `clear_tmp: true` empties `/tmp` and `/var/tmp`.
+  - The snapshot fails instead of capturing a secret it could not remove.
+  - A sandbox whose template predates the agent that can scrub gets `409 scrub_unsupported_agent`: rebuild the template and snapshot a sandbox created from it. If the agent does not answer its capability probe, the answer is `503 scrub_unverifiable`; retry.
 - Each snapshot is a full disk copy. It stays until you delete it.
 
 ## Clone or fork a sandbox

@@ -145,6 +145,9 @@ export function publicSandbox(s: any): Record<string, unknown> {
   };
   const gpus = pick('gpus');
   if (gpus) out.gpus = gpus;
+  // Host pool: only for a sandbox that asked for one, so the common view is unchanged.
+  const pool = pick('pool');
+  if (pool) { out.pool = pool; out.placed_pool = pick('placedPool', 'placed_pool'); }
   const mounts = pick('volume_mounts', 'volumeMounts');
   if (mounts) out.volume_mounts = mounts;
   if (s?.recoverable) out.recoverable = true;
@@ -173,6 +176,8 @@ const create = defineCommand({
     runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
     worker: { type: 'string', description: "A cell's Worker: its folder under the org's storage prefix. Only with --runtime cell" },
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
+    pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
+    'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
@@ -199,6 +204,8 @@ const create = defineCommand({
     if (args.runtime) body.runtime = args.runtime;
     if (args.worker) body.worker = args.worker;
     if (args.parent) body.parent_id = args.parent;
+    if (args.pool) body.pool = args.pool;
+    if (args['pool-fallback']) body.pool_fallback = args['pool-fallback'];
     if (args.env) {
       const env: Record<string, string> = {};
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -390,11 +397,13 @@ const expose = defineCommand({
     ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true },
     tcp: { type: 'boolean', description: 'Raw TCP (game server, database, SSH): always public, printed as host:port' },
     'proxy-protocol': { type: 'boolean', description: 'With --tcp: send the guest a PROXY v1 line with the client address' },
+    direct: { type: 'boolean', description: 'With --tcp: also open the port on the sandbox\'s host (one hop, no control plane in the path); prints that address' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}) });
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}), ...(args.direct ? { direct: true } : {}) });
     if (ctx.output !== 'table') return render(r, ctx.output);
     process.stdout.write((r.protocol === 'tcp' ? `${r.host}:${r.public_port}` : r.url || '') + '\n');
+    if (r.direct_host) process.stdout.write(`${r.direct_host}:${r.public_port}  (direct, follows the host)\n`);
   }),
 });
 
@@ -752,7 +761,7 @@ const clone = defineCommand({
 
 // ── resize / lifecycle / metrics ──────────────────────────────────────────
 const resize = defineCommand({
-  meta: { name: 'resize', description: 'Resize a stopped sandbox (cpu / ram / disk).' },
+  meta: { name: 'resize', description: 'Resize a stopped sandbox (cpu / ram / disk), or grow a running sandbox\'s disk in place.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' }, disk: { type: 'string', description: 'Disk in GB' } },
   run: handler(async (ctx, args) => {
     const body: Record<string, number> = {};

@@ -119,8 +119,9 @@ dbTest('the window is honoured and bounded', async () => {
 });
 
 // ── the config write path, end to end ──────────────────────────────────────
-// Billing has exactly three operator knobs. Prices, packs and the rest of the
-// money policy are code constants, and the rows billing.mode projects are owned
+// Billing has exactly three operator knobs plus the three runtime prices of the
+// egress, template build and snapshot meters. The other prices, packs and the
+// rest of the money policy are code constants, and the rows billing.mode projects are owned
 // by code; the API must refuse to store any of them, by name, and keep refusing
 // the fat-finger values on the knobs that remain. (Only reject paths are
 // exercised — this suite runs against the shared dev database and must not
@@ -141,10 +142,11 @@ const rowsFor = async (keys: string[]) =>
   (await pg!`SELECT key, value, updated_at FROM app_config WHERE key = ANY(${keys}) ORDER BY key`)
     .map((r: any) => ({ key: r.key, value: r.value, at: new Date(r.updated_at).getTime() }));
 
-dbTest('the billing category lists exactly the three operator knobs, and no internal key', async () => {
+dbTest('the billing category lists exactly the operator knobs and meter prices, and no internal key', async () => {
   const cfg = await (await admin.request('/internal/admin/config.json')).json() as any;
   const billing = cfg.config.filter((e: any) => e.category === 'billing').map((e: any) => e.key).sort();
-  expect(billing).toEqual(['billing.mode', 'billing.trial_credit_usd', 'flags.tier_auto_upgrade']);
+  expect(billing).toEqual(['billing.mode', 'billing.trial_credit_usd', 'flags.tier_auto_upgrade',
+    'pricing.egress_gib_micros', 'pricing.snapshot_gib_hour_micros', 'pricing.template_build_minute_micros']);
   const byKey = new Map(cfg.config.map((e: any) => [e.key, e]));
   // billing.mode is computed from the rows it projects; it has no row of its own.
   expect((byKey.get('billing.mode') as any).source).toBe('derived');
@@ -223,7 +225,9 @@ test('the aggregate SQL handles ram_gib and scales legacy ram_mb', () => {
 
 test('the aggregate SQL divides the storage class by 3600', () => {
   const q = ADMIN_TS.slice(ADMIN_TS.indexOf(".get('/billing.json'"), ADMIN_TS.indexOf("// ── Billing rescue levers"));
-  expect(/size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600\.0/.test(q)).toBe(true);
+  // Priced through the shared usageMicros expression, which carries the /3600
+  // (billing.storage.test.ts fences the expression itself).
+  expect(q).toContain('SUM(${usageMicros()})');
   // And no un-divided total survives anywhere in the file's CODE (the fix's own
   // comment quotes the old expression, so strip line comments before checking).
   const code = ADMIN_TS.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');

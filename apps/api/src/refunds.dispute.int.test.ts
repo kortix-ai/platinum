@@ -677,6 +677,40 @@ dbTest('a refund that later FAILS gives its clawback back once, and a stale succ
   stripeState.refund = (id) => ({ id });
 });
 
+dbTest('a succeeded handler that read Stripe before a concurrent failure finished cannot claw the refund back', async () => {
+  const org = await newOrg();
+  const { piId, sessionId } = await purchase(org, { chargeCents: 500, creditMicros: 5_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 500 });
+  const reId = uid('re');
+
+  // The 'succeeded' handler reads Stripe while the refund still reads succeeded,
+  // then stalls. The refund fails, and the 'failed' handler runs to completion.
+  let status = 'succeeded';
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let firstRead = true;
+  stripeState.refund = (id) => {
+    const seen = { id, status, failure_reason: 'expired_or_canceled_card' };
+    if (!firstRead) return seen;
+    firstRead = false;
+    return gate.then(() => seen);
+  };
+  const stale = handleRefund(refund(piId, 500, reId));
+  await Bun.sleep(20);
+  status = 'failed';
+  const failedEvt = { ...refund(piId, 500, reId), type: 'refund.failed',
+    data: { object: { ...refund(piId, 500, reId).data.object, status: 'failed' } } };
+  const failed = handleRefund(failedEvt);
+  await Promise.race([failed, Bun.sleep(300)]);
+  release();
+  await Promise.all([stale, failed]);
+
+  // The refund failed: the customer got no money back, so keeps the credit.
+  expect(await balance(org)).toBe(5_000_000);
+  expect(await ledgerSum(org)).toBe(5_000_000);
+  stripeState.refund = (id) => ({ id });
+});
+
 dbTest('a dispute puts auto top-up on a hold that a later decline does not downgrade', async () => {
   const org = await newOrg();
   const { piId, sessionId } = await purchase(org, { chargeCents: 500, creditMicros: 5_000_000 });

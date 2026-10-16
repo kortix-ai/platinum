@@ -120,3 +120,21 @@ dbTest('an archive fenced behind a delete does not take a slot from one that can
   expect(got).toEqual([runnable]);
   for (const id of fenced) expect(got).not.toContain(id);
 });
+
+// A user-facing boot (someone is waiting on the box) is handed out before OLDER
+// background byte-movers. Pure oldest-first made a create/start queue behind a
+// host's backup/fetch_snap/archive churn — the dominant cold-start tail
+// (2026-10-13). This fails on the pre-fix tree: oldest-first picks the two
+// oldest backups; the priority class must beat age within one agent cycle.
+dbTest('a user-facing boot is handed out before older background byte-movers', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  const bg: string[] = [];
+  for (let i = 0; i < 6; i++) bg.push(await enqueue(i % 2 ? 'sandbox.backup' : 'sandbox.fetch_snap', 600 - i));
+  const start = await enqueue('sandbox.start', 100);   // newer, but a user waits
+  const create = await enqueue('sandbox.create', 50);  // newest, a user waits
+
+  // One agent cycle, max=2. Priority beats age: the two boots win the two slots.
+  const got = (await poll(2)).map((r) => r.id).sort();
+  expect(got).toEqual([start, create].sort());
+  for (const id of bg) expect(got).not.toContain(id);
+});

@@ -15,8 +15,8 @@ func journalTestImage(t *testing.T, mkfsArgs ...string) string {
 		}
 	}
 	img := filepath.Join(t.TempDir(), "rootfs.ext4")
-	args := append([]string{"-q", "-F"}, mkfsArgs...)
-	if out, err := exec.Command("mkfs.ext4", append(args, img, "64M")...).CombinedOutput(); err != nil {
+	args := append([]string{"-q", "-F", "-b", "4096"}, mkfsArgs...)
+	if out, err := exec.Command("mkfs.ext4", append(args, img, "256M")...).CombinedOutput(); err != nil {
 		t.Fatalf("mkfs: %v: %s", err, out)
 	}
 	return img
@@ -39,11 +39,47 @@ func TestRootfsJournalIsAddedToACleanImage(t *testing.T) {
 		t.Fatal("fixture already has a journal")
 	}
 	ensureRootfsJournal("sbx_test", img)
-	if !superblockOf(t, img).hasJournal() {
-		t.Fatal("no journal after ensureRootfsJournal")
+	if jb, ok := superblockOf(t, img).journalBytes(); !ok || jb != rootfsJournalMB<<20 {
+		t.Fatalf("journal after ensureRootfsJournal: %d bytes, ok=%v", jb, ok)
 	}
 	if out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput(); err != nil {
 		t.Fatalf("e2fsck after adding the journal: %v: %s", err, out)
+	}
+}
+
+// What #1449 gave every sandbox: a 16 MB journal, too small for a live grow.
+// A cold boot replaces it, and the filesystem still checks clean.
+func TestRootfsJournalReplacesASmallOne(t *testing.T) {
+	img := journalTestImage(t, "-J", "size=16")
+	if jb, _ := superblockOf(t, img).journalBytes(); jb != 16<<20 {
+		t.Fatalf("fixture journal is %d bytes", jb)
+	}
+	ensureRootfsJournal("sbx_test", img)
+	if jb, ok := superblockOf(t, img).journalBytes(); !ok || jb != rootfsJournalMB<<20 {
+		t.Fatalf("journal after ensureRootfsJournal: %d bytes, ok=%v", jb, ok)
+	}
+	if out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput(); err != nil {
+		t.Fatalf("e2fsck after replacing the journal: %v: %s", err, out)
+	}
+}
+
+// A stopped sandbox's filesystem was frozen, never unmounted, so its journal
+// is flagged for recovery. It is replayed, then replaced.
+func TestRootfsJournalReplaysBeforeReplacing(t *testing.T) {
+	img := journalTestImage(t, "-J", "size=16")
+	if out, err := exec.Command("debugfs", "-w", "-R", "feature needs_recovery", img).CombinedOutput(); err != nil {
+		t.Fatalf("debugfs: %v: %s", err, out)
+	}
+	if !superblockOf(t, img).needsRecovery() {
+		t.Fatal("fixture does not need recovery")
+	}
+	ensureRootfsJournal("sbx_test", img)
+	sb := superblockOf(t, img)
+	if jb, _ := sb.journalBytes(); jb != rootfsJournalMB<<20 || sb.needsRecovery() {
+		t.Fatalf("after ensureRootfsJournal: journal %d bytes, needs recovery %v", jb, sb.needsRecovery())
+	}
+	if out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput(); err != nil {
+		t.Fatalf("e2fsck after replaying and replacing the journal: %v: %s", err, out)
 	}
 }
 
@@ -61,7 +97,7 @@ func TestRootfsJournalSkipsAnUncleanImage(t *testing.T) {
 }
 
 func TestRootfsJournalLeavesOtherImagesAlone(t *testing.T) {
-	img := journalTestImage(t) // mkfs default: already journaled
+	img := journalTestImage(t, "-J", "size=64") // already journaled, big enough
 	before, _ := os.ReadFile(img)
 	ensureRootfsJournal("sbx_test", img)
 	if after, _ := os.ReadFile(img); string(after) != string(before) {

@@ -221,6 +221,11 @@ type Mount struct {
 	lastErr  atomic.Pointer[string]
 	// lastAlert throttles this mount's unflushed alert (unix nanos).
 	lastAlert atomic.Int64
+	// tooLarge: the last commit failed because the folder tree is too large
+	// to index (treeTooLarge). Commits back off to every 15 minutes, and a
+	// close drops the changes no commit can save (dropped says so).
+	tooLarge atomic.Bool
+	dropped  atomic.Pointer[string]
 
 	ra readahead
 	wb mountWB
@@ -1189,6 +1194,25 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 		}
 	}
 	m.holdMu.Unlock()
+}
+
+// ReleaseHolds ends every holder's hold. The host agent calls it once when it
+// adopts this daemon after a restart: every hold was taken by the process
+// that died, and none of them is ever released otherwise, so the mount's
+// commits (and the change-log edits they carry) waited out the full lease,
+// a minute after every agent kill.
+func (m *Mount) ReleaseHolds() {
+	m.holdMu.Lock()
+	defer m.holdMu.Unlock()
+	if m.holdSeq == nil {
+		m.holdSeq = map[string]uint64{}
+	}
+	for h := range m.holds {
+		m.holdSeq[h]++ // a hold still waiting for the commit in flight does not come back
+		delete(m.holds, h)
+		delete(m.stepping, h)
+	}
+	m.storeHoldUntilLocked()
 }
 
 // StepHolderPrefix names the holds of a step that records copies and then

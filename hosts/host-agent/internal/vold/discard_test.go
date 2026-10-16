@@ -88,3 +88,20 @@ func TestHoldsAreReleasedByTheirOwnHolderOnly(t *testing.T) {
 		t.Fatal("an unnamed hold neither holds nor expires as before")
 	}
 }
+
+// A host agent killed mid-sync never releases its holds: the next agent ends
+// them all, and a commit is no longer held back by any.
+func TestReleaseHoldsEndsEveryHolder(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.HoldFor("sync:7", MaxHold)
+	m.HoldFor(StepHolderPrefix+"3", MaxHold)
+	m.Hold(MaxHold)
+	m.ReleaseHolds()
+	if m.held(time.Now()) {
+		t.Fatal("a hold of the dead agent outlived ReleaseHolds")
+	}
+	m.HoldFor("sync:1", MaxHold) // the new agent's own holds still work
+	if !m.held(time.Now()) {
+		t.Fatal("a hold taken after ReleaseHolds does not hold")
+	}
+}

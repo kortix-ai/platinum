@@ -31,7 +31,7 @@ import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverv
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
-import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -39,7 +39,7 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
-import { usageWindow, usageSeries } from '../usageSource';
+import { usageWindow, usageSeries, usageMicros } from '../usageSource';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
@@ -49,9 +49,12 @@ import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBac
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
+import { POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
-// billing.trial_credit_usd). Everything else billing-shaped is either a code
+// billing.trial_credit_usd) plus the egress, template build and snapshot
+// prices (pricing.egress_gib_micros, pricing.template_build_minute_micros,
+// pricing.snapshot_gib_hour_micros). Everything else billing-shaped is either a code
 // constant or a row that billing.mode owns, and is refused here by name rather
 // than failing as "unknown key" so the caller learns where it went.
 function notOperatorKey(key: string): string {
@@ -59,6 +62,10 @@ function notOperatorKey(key: string): string {
   if (REGISTRY[key]) return `${key} is owned by code and cannot be set directly${key === K.BILLING_ENFORCED || key === K.BILLING_WRITE_MODE ? `; use ${K.BILLING_MODE}` : ''}`;
   return `unknown config key: ${key}`;
 }
+
+// The event types of the egress, template build and snapshot meters: priced
+// at the rate each settlement stamped, so the P&L sums them as they are.
+const meterEventTypes = () => sql.raw(`'sandbox.egress','template.build','sandbox.snapshot'`);
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -478,8 +485,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
-             SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                      ELSE quantity * unit_price_micros END)::bigint AS micros_total
+             SUM(${usageMicros()})::bigint AS micros_total
       FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
@@ -1218,15 +1224,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
         COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                           WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+        COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
         COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
         -- Requests are priced per request, not per unit-second, so they cannot be
         -- recomputed from a quantity and a current rate the way cpu/ram/storage
         -- are. The µ$ the receipt froze is the only honest figure, and it is
         -- summed here rather than modelled.
-        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
+        -- Egress, template builds and user snapshots: likewise summed at the
+        -- price each settlement stamped, never modelled.
+        COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
       FROM ${usageWindow(fromMs)} usage_events
-      WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
     const useOf = (r: any) => ({
@@ -1234,6 +1243,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       requests: Number(r.requests ?? 0),
       // Already in µ$ at the price each receipt froze — never re-priced.
       requestMicros: Number(r.request_micros ?? 0),
+      meterMicros: Number(r.meter_micros ?? 0),
     });
     type Usage = ReturnType<typeof useOf>;
     const extUse = useOf(u), intUse = useOf(uin);
@@ -1244,7 +1254,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // moves the three unit-priced resources and leaves requests where they are —
     // which is honest: this panel has no request price to model against.
     const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros) / 1e6;
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros + us.meterMicros) / 1e6;
     const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
     const internalSpendUsd = costOf(intUse, cur);
     // per-internal-org spend at current rates, for the finance panel breakdown.
@@ -1253,11 +1263,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                                WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+             COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
+             COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
         FROM ${usageWindow(fromMs)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1273,10 +1284,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const bucket = hours <= 48 ? 'hour' : 'day';
     const seriesRows = (await db.execute(sql`
       SELECT date_trunc(${bucket}, ts) AS bucket,
-             SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
-                      ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
+             SUM(${usageMicros()})/1e6 AS revenue_usd
         FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND NOT ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
@@ -1615,6 +1625,28 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE t.org_id IS NOT NULL
            AND t.org_id != 'org_pool_warm_internal'
          GROUP BY t.org_id
+      ), region_breakdown AS (
+        -- Per-org running sandboxes split by the raw datacenter they're placed
+        -- on. Grouped by DC here (cheap, index-backed); the handler folds DC ->
+        -- public region for display. Only live rows — a region with zero running
+        -- sandboxes is noise in the per-org strip, so HAVING drops it.
+        SELECT ra.org_id,
+               jsonb_agg(
+                 jsonb_build_object('region', ra.region, 'running', ra.running, 'cpu', ra.cpu, 'ram', ra.ram)
+                 ORDER BY ra.running DESC
+               ) AS regions
+          FROM (
+            SELECT s.org_id,
+                   COALESCE(s.region, 'unknown') AS region,
+                   COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')::int AS running,
+                   COALESCE(SUM(s.cpu)    FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running'), 0)::bigint AS cpu,
+                   COALESCE(SUM(s.ram_mb) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running'), 0)::bigint AS ram
+              FROM sandboxes s
+             WHERE s.org_id != 'org_pool_warm_internal'
+             GROUP BY s.org_id, COALESCE(s.region, 'unknown')
+            HAVING COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running') > 0
+          ) ra
+         GROUP BY ra.org_id
       )
       SELECT COALESCE(s.org_id, t.org_id) AS org_id,
              o.name AS org_name,
@@ -1635,16 +1667,36 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(t.inactive_ready_templates_30d, 0)::int AS inactive_ready_templates_30d,
              COALESCE(t.never_used_ready_templates, 0)::int AS never_used_ready_templates,
              COALESCE(t.safe_inactive_ready_templates_7d, 0)::int AS safe_inactive_ready_templates_7d,
-             COALESCE(t.safe_inactive_ready_template_source_bytes, 0)::bigint AS safe_inactive_ready_template_source_bytes
+             COALESCE(t.safe_inactive_ready_template_source_bytes, 0)::bigint AS safe_inactive_ready_template_source_bytes,
+             COALESCE(r.regions, '[]'::jsonb) AS regions
         FROM sandbox_activity s
         FULL OUTER JOIN template_activity t ON t.org_id = s.org_id
         -- LEFT so an org whose row was deleted still shows its activity (with a
         -- null name) instead of vanishing from the very view you'd use to chase
         -- a capacity spike.
    LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, t.org_id)
+   LEFT JOIN region_breakdown r ON r.org_id = COALESCE(s.org_id, t.org_id)
        ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
        LIMIT 100
     `);
+    // Fold the raw per-datacenter running counts up to the public region a user
+    // sees (sandboxes.region stores a DC code like nl-ams; publicRegionForDatacenter
+    // maps it to eu-west). Summing per public region keeps the strip honest when a
+    // region spans several DCs. 'unknown' = placed before the region backfill.
+    const foldRegions = (raw: any): any[] => {
+      if (!Array.isArray(raw)) return [];
+      const m = new Map<string, { region: string; running: number; cpu: number; ram: number }>();
+      for (const e of raw) {
+        const dc = e?.region;
+        const pub = !dc || dc === 'unknown' ? 'unknown' : (publicRegionForDatacenter(dc) || dc);
+        const cur = m.get(pub) || { region: pub, running: 0, cpu: 0, ram: 0 };
+        cur.running += Number(e?.running) || 0;
+        cur.cpu += Number(e?.cpu) || 0;
+        cur.ram += Number(e?.ram) || 0;
+        m.set(pub, cur);
+      }
+      return [...m.values()].sort((a, b) => b.running - a.running);
+    };
     return c.json(camelizeAll(rows as any[]).map((row) => {
       // The shared snake_case converter intentionally only consumes letters,
       // so `_1h`/`_7d` survive. Normalize this route's numbered metrics rather
@@ -1656,6 +1708,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         inactiveReadyTemplates7d: row.inactiveReadyTemplates_7d,
         inactiveReadyTemplates30d: row.inactiveReadyTemplates_30d,
         safeInactiveReadyTemplates7d: row.safeInactiveReadyTemplates_7d,
+        regions: foldRegions(row.regions),
       };
       delete normalized.created_1h;
       delete normalized.created_24h;
@@ -1787,6 +1840,22 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         LIMIT 200
     `);
     return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id) })));
+  })
+
+  // One org's volume limits: the tier's values, the org's own overrides, the
+  // effective result, and current usage. Writes go through PATCH /org-overrides.
+  .get('/orgs/:id/volume-limits', async (c) => {
+    const id = c.req.param('id');
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ error: 'invalid organization id' }, 400);
+    const d = volLimitsDetail(id);
+    const [u] = await db.execute(sql`
+      SELECT count(*)::int AS volumes, COALESCE(sum(unique_bytes), 0)::bigint AS stored_bytes
+        FROM volumes WHERE org_id = ${id} AND driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/'
+    `) as any[];
+    return c.json({
+      org_id: id, tier: d.tier, effective: d.effective, tier_defaults: d.tierDefaults, override: d.override,
+      used: { volumes: Number(u?.volumes ?? 0), stored_bytes: Number(u?.stored_bytes ?? 0) },
+    });
   })
 
   // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
@@ -2372,6 +2441,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.set && Object.hasOwn(body.set, 'regions') &&
       (!Array.isArray(body.set.regions) || body.set.regions.some((r: unknown) => typeof r !== 'string' || !isPublicRegion(r)))) {
       return c.json({ error: 'regions must be an array of configured public region keys' }, 400);
+    }
+    // Host-pool grant (src/hostPools.ts): pool names in the same slug shape the
+    // create body accepts, so a grant can never name a pool no create can ask for.
+    if (body.set && Object.hasOwn(body.set, 'pools') &&
+      (!Array.isArray(body.set.pools) || body.set.pools.some((p: unknown) => typeof p !== 'string' || !POOL_NAME_RE.test(p)))) {
+      return c.json({ error: `pools must be an array of pool names (${POOL_NAME_MSG})` }, 400);
     }
     const auth = c.get('auth');
     try {

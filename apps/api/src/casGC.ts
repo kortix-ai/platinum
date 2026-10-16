@@ -57,7 +57,10 @@ import { sql } from './db/client';
 import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
 import { myDatacenters } from './regions';
+import { classifyCacheNodeSamples } from './cacheNodeInsight';
+import { publishCacheLiveset } from './cacheLiveset';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
+import { templateHotHours } from './templateHot';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -809,6 +812,52 @@ export function localGcHostId(auth: {
 export const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
 
 export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
+  const hostId = requestingHostId?.trim() || null;
+  return buildLiveSet(await readLiveSet(), hostId, await replicasHeldBy(hostId));
+}
+
+/**
+ * The live set for one host's local sweep, sharing an in-flight read with any
+ * other host asking at the same moment.
+ *
+ * A template delete enqueues cas.gc on every ready host at once, so the whole
+ * fleet asks for this list in the same second. Each answer is a full scan of
+ * every snapshotted sandbox (prod 2026-10-14: 69,780 rows, ~140k manifests,
+ * ~18 MB of JSON), and five of them at once on an already-busy database ran
+ * into the 30 s statement timeout together: every host's sweep aborted with
+ * "fetch live-manifest list from CP", once per delete. The rows do not depend
+ * on who is asking, only pinLocal does, so one read serves them all.
+ *
+ * Only the host route shares. A caller that joins a read already under way
+ * gets rows from slightly before it asked; the host sweep tolerates that by
+ * construction, since it walks its disk for tens of seconds after this list
+ * is taken, never sweeps a chunk younger than its safety window, and a wrong
+ * local delete is a re-fetch from S3. The S3 sweep keeps its own fresh read
+ * through liveManifestKeys(), where a stale set would be permanent loss.
+ */
+export async function liveManifestKeysForHost(requestingHostId: string | null): Promise<LiveManifest[]> {
+  const hostId = requestingHostId?.trim() || null;
+  if (!sharedLiveSetRead) {
+    sharedLiveSetRead = readLiveSet().finally(() => { sharedLiveSetRead = null; });
+  }
+  const [rows, replicas] = await Promise.all([sharedLiveSetRead, replicasHeldBy(hostId)]);
+  return buildLiveSet(rows, hostId, replicas);
+}
+
+let sharedLiveSetRead: Promise<LiveSetRows> | null = null;
+
+type LiveSnapRow = {
+  id: string; host_id: string | null; state: string; snap_version: string | null;
+  bucket: string | null; rootfs: string | null; mem: string | null;
+  idle_in_s3: boolean; published_at: string | Date | null;
+};
+type LiveSetRows = {
+  tpls: Array<{ key: string; hot: boolean | null }>;
+  snaps: LiveSnapRow[];
+  diskPressureHosts: Set<string>;
+};
+
+async function readLiveSet(): Promise<LiveSetRows> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
   // the chunks it references. Without this filter the sweep tries to fetch a
@@ -835,46 +884,70 @@ export async function liveManifestKeys(requestingHostId?: string | null): Promis
   // the argument and therefore keep the global live set exactly as before;
   // hosts whose authenticated identity is unavailable also over-pin rather
   // than risk sweeping chunks they may still be serving.
-  const hostId = requestingHostId?.trim() || null;
   const tpls = (await sql`
-    SELECT manifest_s3_key AS key FROM templates
+    SELECT manifest_s3_key AS key,
+           (state = 'building'
+            OR COALESCE(last_used_at, created_at) >= now() - make_interval(hours => ${templateHotHours()})) AS hot
+      FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
        AND name NOT LIKE '%__deleted%'
        AND (${dcs === null} OR region IS NULL OR region = ''
             OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+  // Host-independent on purpose, so one read can serve every host
+  // (liveManifestKeysForHost). Whether a row pins on a GIVEN host is decided
+  // in snapPinsLocal() from the facts selected here.
   const snaps = (await sql`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
-           CASE
-             WHEN s.state = 'archived' THEN false
-             WHEN ${hostId === null} THEN true
-             WHEN s.host_id = ${hostId} AND s.state = 'stopped'
-                  AND s.stopped_at IS NOT NULL AND s.snap_refs_uploaded_at >= s.stopped_at
-                  AND COALESCE(s.last_activity_at, s.stopped_at) < now() - make_interval(hours => ${DISK_PRESSURE_UNPIN_IDLE_HOURS})
-                  AND EXISTS (
-                    SELECT 1 FROM hosts h
-                     WHERE h.id = s.host_id
-                       AND (h.metadata->>'cordoned') = 'true'
-                       AND (h.metadata->>'cordonReason') = 'disk_pressure'
-                  ) THEN false
-             WHEN s.host_id = ${hostId} THEN true
-             WHEN EXISTS (
-               SELECT 1 FROM sandbox_replicas r
-                WHERE r.sandbox_id = s.id
-                  AND r.host_id = ${hostId}
-                  AND r.snap_version = s.snap_version
-             ) THEN true
-             ELSE false
-           END AS pin_local,
+    SELECT s.id, s.host_id, s.state, s.snap_version::text AS snap_version,
+           snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
+           (s.state = 'stopped'
+            AND s.stopped_at IS NOT NULL AND s.snap_refs_uploaded_at >= s.stopped_at
+            AND COALESCE(s.last_activity_at, s.stopped_at) < now() - make_interval(hours => ${DISK_PRESSURE_UNPIN_IDLE_HOURS})
+           ) IS TRUE AS idle_in_s3,
            snap_refs_uploaded_at AS published_at
       FROM sandboxes s
      WHERE s.deleted_at IS NULL
        AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
        AND (${dcs === null} OR s.region IS NULL OR s.region = ''
             OR s.region = ANY(${dcs ?? []}::text[]))`) as any[];
+  const pressured = (await sql`
+    SELECT id FROM hosts
+     WHERE (metadata->>'cordoned') = 'true'
+       AND (metadata->>'cordonReason') = 'disk_pressure'`) as any[];
+  return { tpls, snaps, diskPressureHosts: new Set(pressured.map((h) => h.id)) };
+}
+
+/** sandbox id → snap_version of every replica the host holds. Empty for an unidentified host. */
+async function replicasHeldBy(hostId: string | null): Promise<Map<string, string>> {
+  if (hostId === null) return new Map();
+  const rows = (await sql`
+    SELECT sandbox_id, snap_version::text AS snap_version
+      FROM sandbox_replicas
+     WHERE host_id = ${hostId}`) as any[];
+  return new Map(rows.map((r) => [r.sandbox_id, r.snap_version]));
+}
+
+/**
+ * Must THIS host keep a snapshot's chunks on its disk? Ordered exactly as the
+ * rules read in the comment above LiveManifest: archived never, an unknown host
+ * always, the owning host unless it is under disk pressure and the box is idle
+ * with its stop fully in S3, otherwise only a host holding a replica of the
+ * current snap_version.
+ */
+function snapPinsLocal(
+  s: LiveSnapRow, hostId: string | null, diskPressureHosts: Set<string>, replicas: Map<string, string>,
+): boolean {
+  if (s.state === 'archived') return false;
+  if (hostId === null) return true;
+  if (s.host_id === hostId) return !(s.idle_in_s3 && diskPressureHosts.has(hostId));
+  const held = replicas.get(s.id);
+  return held !== undefined && s.snap_version !== null && held === s.snap_version;
+}
+
+function buildLiveSet(rows: LiveSetRows, hostId: string | null, replicas: Map<string, string>): LiveManifest[] {
   const out: LiveManifest[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, kind: 'template', publishedAt: null });
-  for (const s of snaps) {
-    const pinLocal = s.pin_local !== false;
+  for (const t of rows.tpls) out.push({ bucket: null, key: t.key, pinLocal: t.hot !== false, kind: 'template', publishedAt: null });
+  for (const s of rows.snaps) {
+    const pinLocal = snapPinsLocal(s, hostId, rows.diskPressureHosts, replicas);
     // An unparseable/absent timestamp becomes null, which the revalidation
     // treats as "cannot prove it is unchanged" and re-reads. Over-reading a
     // manifest costs one GET; under-reading it deletes data.
@@ -1082,6 +1155,13 @@ export class ShaPrefixSet {
   }
 
   seal(): void { this.compact(); this.sealedAt = this.n; }
+
+  /** The sealed set's prefixes, ascending and distinct — a view, not a copy.
+   *  The L2 liveset is exactly this array (cacheLiveset.ts). */
+  sortedPrefixes(): BigUint64Array {
+    if (this.sealedAt !== this.n) throw new Error('ShaPrefixSet.sortedPrefixes() before seal()');
+    return this.buf.subarray(0, this.n);
+  }
 
   get size(): number { return this.n + this.odd.size; }
 
@@ -1797,6 +1877,12 @@ async function runCasChunkGcInner(
   if (live.size === 0) {
     return { ...base, liveManifests: manifests.length, reason: 'live chunk set empty — refusing to sweep', ms: Date.now() - t0 };
   }
+  // The same live set, asked of the L2 cache nodes' object samples: which
+  // cached chunks nothing references any more. Telemetry; never throws.
+  await classifyCacheNodeSamples(live, t0);
+  // ...and handed to the cache nodes themselves, so they can evict what no
+  // manifest references before anything that one does. Never throws.
+  await publishCacheLiveset(defClient, cfg, live, t0);
   // 3) List the single configured chunk store and classify orphans. Sweep ONLY
   //    PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every host
   //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a

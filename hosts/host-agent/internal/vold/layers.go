@@ -38,6 +38,10 @@ type epoch struct {
 	// records at each attempt.
 	adopt      []AdoptEntry
 	adoptTaken bool
+	// logEarly: the index sha of the attempt whose self-contained change
+	// log entries were queued before its commit (commitEpoch). A retry
+	// with the same image sends them again only if its index differs.
+	logEarly string
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

@@ -214,11 +214,33 @@ export function createTcpIngress(deps: TcpIngressDeps) {
 
 /** The tcp exposures this control plane serves: its region's, or all of them
  *  on a single-region deployment (PT_REGION unset). */
-async function listBindingsFromDb(): Promise<TcpBinding[]> {
+export async function listBindingsFromDb(): Promise<TcpBinding[]> {
   const rows = await sql`
     SELECT s.id AS sbx_id, s.region AS region, e.key AS port, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
-     WHERE s.deleted_at IS NULL AND e.value->>'protocol' = 'tcp'
+     WHERE s.deleted_at IS NULL
+       -- Skip archived/archiving BEFORE the LATERAL jsonb_each. An archived box
+       -- has no VM on its host (its memory image is off-host in S3), so a
+       -- connection to its public port cannot be served and cannot wake it:
+       -- resolveSandboxTcpUpstream() only proxies to the host edge, which can
+       -- resume a stopped+auto_resume box but never drives the multi-minute
+       -- unarchive an archived box would need. So an archived row contributes a
+       -- dead listener and nothing else, yet without this clause the scan still
+       -- jsonb_each-expands and de-TOASTs every archived row's wide exposures
+       -- metadata every refresh tick (REFRESH_MS). On prod 2026-10-14 that was
+       -- ~85% of ~70k de-TOASTed rows (59k archived; 0 archived rows even HAD a
+       -- tcp exposure), wasted DataFileRead I/O on the shared request pool whose
+       -- saturation inflates sandbox.create's pre-commit pickup time. EXPLAIN
+       -- ANALYZE on prod: 146 ms -> 72 ms, jsonb_each loops 69,740 -> 10,637,
+       -- same rows returned. 'stopped' stays (wake-on-connect at the host edge).
+       --
+       -- SCOPE: the LISTENER scan only. The public_port ALLOCATOR
+       -- (tcpExpose.ts) runs the same shape but MUST keep archived rows — an
+       -- archived box's port stays reserved so unarchive gets it back — so it is
+       -- deliberately left unchanged. Dropping archived here cannot free a port:
+       -- the allocator, not this query, owns reservation.
+       AND s.state NOT IN ('archived', 'archiving')
+       AND e.value->>'protocol' = 'tcp'
      ORDER BY s.created_at, s.id` as Array<{ sbx_id: string; region: string | null; port: string; public_port: number | null }>;
   // The allocator never hands one port to two sandboxes; if rows ever disagree,
   // the oldest claim keeps it rather than whichever row the scan saw last.

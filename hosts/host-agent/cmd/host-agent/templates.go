@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // redactSecrets best-effort masks credentials that podman / docker / git
@@ -232,6 +233,7 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
 		LowerIOPriority:           ioprioSetIdleSelf,
 		ProducerEncodedChunkCache: regionalProducerCache(),
+		Class:                     chunkclass.Template,
 	})
 	stopHB()
 	if err != nil {
@@ -318,7 +320,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
-	acquireBuildSlot()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
@@ -384,7 +386,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// slot is released — the prune skips itself while any slot is held.
 	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
-	acquireBuildSlot()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
@@ -598,7 +600,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// prune skips itself while any slot is held.
 	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
-	acquireBuildSlot()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
@@ -717,7 +719,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
-	acquireBuildSlot()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err

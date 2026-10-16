@@ -24,6 +24,16 @@
 // also contested when another mount removed one of its parent folders, or
 // put a file where one of them should be; an rmdir is contested when another
 // mount has logged something still present inside the folder.
+//
+// Inline entries. A small file's put carries its bytes (at most 64 KiB) with
+// its mode, owner and mtime, and a new folder's mkdir its metadata: a
+// receiver applies them without the writer's commit. A writer appends its
+// self-contained entries (those, removals, rmdirs) while its commit still
+// uploads, before the commit is recorded: an append naming a commit not
+// recorded yet is taken only when every entry is self-contained (the commit
+// lands later under the same id). Its other entries follow once the commit
+// is recorded, with the inline ones named again (without data): keyed by
+// commit and path, those reuse the rows the first append wrote.
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -32,7 +42,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
 import { hostVolV } from './fastack';
-import { VOL_V_DRIVE_LOG } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_VIEW } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
 import type { HostReply } from './hostApi';
 
@@ -41,7 +51,29 @@ type Tx = any;
 /** Hosts from this vol_v on run volume.logapply. */
 export const DRIVE_LOG_MIN_VOL_V = VOL_V_DRIVE_LOG;
 export const DRIVE_LOG_MAX_ENTRIES = 2000;
+/**
+ * The conflict check reads every entry path and each of its parent folders,
+ * so an append's cost is the sum of its paths' depths, not its entry count:
+ * 2000 entries at the 4096-byte path limit come to millions of ancestor
+ * strings and a query far past Postgres's 65,535 bind parameters. Both are
+ * counted before anything is built or locked, and an append over either
+ * bound is refused with 413 (the writer leaves that commit to the merge).
+ */
+export const DRIVE_LOG_MAX_PATH_KEYS = 32_000;
+export const DRIVE_LOG_MAX_PATH_BYTES = 8 << 20;
+/** Paths per conflict query: two IN lists of this many stay far under the bind-parameter limit. */
+const PATH_QUERY_CHUNK = 5000;
+const DIR_QUERY_CHUNK = 1000;
 export const DRIVE_LOG_READ_DEFAULT = 500;
+/** An inline file's bytes, at most. */
+export const DRIVE_LOG_INLINE_MAX = 64 << 10;
+/** Inline bytes one append carries, at most (413 past it). */
+export const DRIVE_LOG_APPEND_INLINE_MAX = 8 << 20;
+/**
+ * Inline bytes one read page carries: a page stops after the row that
+ * reaches this (more is then true). The host reads at most 16 MiB of JSON.
+ */
+export const DRIVE_LOG_PAGE_INLINE_MAX = 4 << 20;
 /** Rows older than this are compacted (the newest row of a volume stays). */
 export const DRIVE_LOG_TTL_MIN = 30;
 const MAX_VID = 256;
@@ -61,7 +93,20 @@ const LOG_OPS: readonly string[] = ['put', 'del', 'mv', 'mkdir', 'rmdir'];
 export type DriveLogEntryIn = {
   path: string; op: DriveLogOp; vid: string; baseVid: string; size: number;
   srcPath?: string; srcBaseVid?: string;
+  /** put/mkdir that a receiver applies from the entry alone; data: a put's bytes. */
+  inline?: InlineMeta; data?: Uint8Array;
 };
+/** mtimeNs is a decimal string: nanoseconds run past 2^53. */
+export type InlineMeta = { mode: number; uid: number; gid: number; mtimeNs: string; holes: boolean };
+
+/** A receiver applies the entry without the writer's commit. */
+export function selfContained(e: DriveLogEntryIn): boolean {
+  return e.op === 'del' || e.op === 'rmdir' || ((e.op === 'put' || e.op === 'mkdir') && !!e.inline);
+}
+
+const U32 = 0xffff_ffff;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const u32 = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= U32);
 export type DriveLogCommit = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number };
 
 /** A path as the log keys it: relative, no leading slash, no '.' or '..' parts. */
@@ -79,7 +124,23 @@ function str(v: unknown, max: number): v is string {
   return typeof v === 'string' && v.length <= max;
 }
 
-export function parseAppend(body: any): { commit: DriveLogCommit; entries: DriveLogEntryIn[] } | string {
+/**
+ * What one path costs the conflict check: itself and each parent folder
+ * (keys), and their combined length (bytes). Counted without building them.
+ */
+export function pathKeyCost(p: string): { keys: number; bytes: number } {
+  let keys = 1;
+  let bytes = p.length;
+  for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) { keys++; bytes += i; }
+  return { keys, bytes };
+}
+
+/** An append refused as a whole: 413 when it is valid but too costly to check. */
+export class AppendTooLarge {
+  constructor(readonly error: string) {}
+}
+
+export function parseAppend(body: any): { commit: DriveLogCommit; entries: DriveLogEntryIn[] } | string | AppendTooLarge {
   if (!body || typeof body !== 'object') return 'body must be a JSON object';
   const c = body.commit;
   if (!c || typeof c !== 'object') return 'commit is required';
@@ -91,9 +152,22 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
   if (!Array.isArray(body.entries)) return 'entries must be an array';
   if (body.entries.length > DRIVE_LOG_MAX_ENTRIES) return `at most ${DRIVE_LOG_MAX_ENTRIES} entries`;
   const entries: DriveLogEntryIn[] = [];
+  let keys = 0;
+  let bytes = 0;
+  let inlineBytes = 0;
+  const charge = (p: string): AppendTooLarge | null => {
+    const c = pathKeyCost(p);
+    keys += c.keys;
+    bytes += c.bytes;
+    return keys > DRIVE_LOG_MAX_PATH_KEYS || bytes > DRIVE_LOG_MAX_PATH_BYTES
+      ? new AppendTooLarge(`the entries' paths and parent folders exceed ${DRIVE_LOG_MAX_PATH_KEYS} paths or ${DRIVE_LOG_MAX_PATH_BYTES} bytes; leave this commit to the merge`)
+      : null;
+  };
   for (const [i, e] of body.entries.entries()) {
     if (!e || typeof e !== 'object') return `entries[${i}] must be an object`;
     if (!validLogPath(e.path)) return `entries[${i}].path must be relative, without '.' or '..' parts`;
+    const over = charge(e.path);
+    if (over) return over;
     if (!LOG_OPS.includes(e.op)) return `entries[${i}].op must be one of ${LOG_OPS.join(', ')}`;
     const vid = e.vid ?? '';
     const baseVid = e.baseVid ?? '';
@@ -103,10 +177,40 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
     const out: DriveLogEntryIn = { path: e.path, op: e.op, vid, baseVid, size };
     if (e.op === 'mv') {
       if (!validLogPath(e.srcPath) || e.srcPath === e.path) return `entries[${i}].srcPath must be another relative path`;
+      const overSrc = charge(e.srcPath);
+      if (overSrc) return overSrc;
       const srcBaseVid = e.srcBaseVid ?? '';
       if (!str(srcBaseVid, MAX_VID) || !srcBaseVid) return `entries[${i}].srcBaseVid is required for mv`;
       out.srcPath = e.srcPath;
       out.srcBaseVid = srcBaseVid;
+    }
+    if (e.inline === true) {
+      if (e.op !== 'put' && e.op !== 'mkdir') return `entries[${i}]: only a put or a mkdir is inline`;
+      if (!u32(e.mode) || !u32(e.uid) || !u32(e.gid)) return `entries[${i}].mode, uid and gid must be 32-bit unsigned integers`;
+      const mtimeNs = e.mtimeNs ?? '0';
+      if (typeof mtimeNs !== 'string' || !/^-?[0-9]{1,19}$/.test(mtimeNs)) return `entries[${i}].mtimeNs must be a decimal string`;
+      if (e.holes !== undefined && typeof e.holes !== 'boolean') return `entries[${i}].holes must be a boolean`;
+      out.inline = { mode: e.mode ?? 0, uid: e.uid ?? 0, gid: e.gid ?? 0, mtimeNs, holes: e.holes === true };
+      if (e.op === 'put') {
+        if (size > DRIVE_LOG_INLINE_MAX) return `entries[${i}]: an inline file is at most ${DRIVE_LOG_INLINE_MAX} bytes`;
+        const data = e.data ?? '';
+        if (typeof data !== 'string' || data.length > 4 * Math.ceil(DRIVE_LOG_INLINE_MAX / 3) || !BASE64.test(data)) {
+          return `entries[${i}].data must be base64`;
+        }
+        const raw = new Uint8Array(Buffer.from(data, 'base64'));
+        if (raw.length !== size) return `entries[${i}].data must be exactly size bytes`;
+        inlineBytes += raw.length;
+        if (inlineBytes > DRIVE_LOG_APPEND_INLINE_MAX) {
+          return new AppendTooLarge(`the entries' inline data exceeds ${DRIVE_LOG_APPEND_INLINE_MAX} bytes; leave this commit to the merge`);
+        }
+        out.data = raw;
+      } else if (e.data !== undefined) {
+        return `entries[${i}]: only a put carries data`;
+      }
+    } else if (e.inline !== undefined && e.inline !== false) {
+      return `entries[${i}].inline must be a boolean`;
+    } else if (e.data !== undefined) {
+      return `entries[${i}]: data needs inline`;
     }
     entries.push(out);
   }
@@ -225,38 +329,36 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   if (await hostVolV(hostId) < DRIVE_LOG_MIN_VOL_V) return ok({ enabled: false });
   const parsed = parseAppend(body);
   if (typeof parsed === 'string') return bad(parsed);
+  if (parsed instanceof AppendTooLarge) {
+    return { status: 413, body: { error: parsed.error, code: 'log_append_too_large', max_entries: DRIVE_LOG_MAX_ENTRIES, max_path_keys: DRIVE_LOG_MAX_PATH_KEYS } };
+  }
   const { commit, entries } = parsed;
-  // Every entry names a durable commit of this volume.
+  // Every entry names a durable commit of this volume, or is one a receiver
+  // applies from the entry alone: the writer's commit, still uploading, is
+  // recorded later under this id.
   const c = await commitById(commit.commitId);
-  if (!c || c.volumeId !== v.id) return { status: 409, body: { error: 'that commit is not on this volume', code: 'commit_unknown' } };
-  if (c.imageSha !== commit.imageSha || c.indexSha !== commit.indexSha) {
+  if (c ? c.volumeId !== v.id : !entries.every(selfContained)) {
+    return { status: 409, body: { error: 'that commit is not on this volume', code: 'commit_unknown' } };
+  }
+  if (c && (c.imageSha !== commit.imageSha || c.indexSha !== commit.indexSha)) {
     return { status: 409, body: { error: 'the commit does not match its recorded image', code: 'commit_mismatch' } };
   }
   if (!entries.length) return ok({ enabled: true, seqs: [], last: await maxSeq(v.id) });
 
+  // Everything the conflict check reads is worked out before the lock: each
+  // entry's paths and their parent folders (bounded by parseAppend), and an
+  // rmdir's folder, whose contents are read too.
+  const opIds = [...new Set(entries.map((e) => `${commit.commitId}:${e.path}`))];
+  const paths = [...new Set(entries.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
+  const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
   const res = await db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${v.id}`}))`);
-    const opIds = [...new Set(entries.map((e) => `${commit.commitId}:${e.path}`))];
-    // Each entry's paths and their parent folders; an rmdir's folder contents
-    // are read below.
-    const paths = [...new Set(entries.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
-    const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
     const existing = new Map<string, number>();
     for (const r of await tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
       .where(and(eq(volumeDriveLog.volumeId, v.id), inArray(volumeDriveLog.opId, opIds)))) existing.set(r.opId, Number(r.seq));
     const top = await maxSeq(v.id, tx);
     const state = new Map<string, PathState>();
-    // A move's row is keyed by where it went: one from a path is found by
-    // src_path.
-    const inDirs = dirs.length
-      ? sql` OR ${sql.join(dirs.map((d) => sql`starts_with(${volumeDriveLog.path}, ${d}) OR starts_with(${volumeDriveLog.srcPath}, ${d})`), sql` OR `)}`
-      : sql``;
-    const served = await tx.select({ path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, srcPath: volumeDriveLog.srcPath, mountId: volumeDriveLog.mountId })
-      .from(volumeDriveLog)
-      .where(and(eq(volumeDriveLog.volumeId, v.id), eq(volumeDriveLog.contested, false),
-        sql`(${inArray(volumeDriveLog.path, paths)} OR (${volumeDriveLog.srcPath} <> '' AND ${inArray(volumeDriveLog.srcPath, paths)})${inDirs})`))
-      .orderBy(volumeDriveLog.seq);
-    for (const r of served) applyServed(state, r.mountId, r);
+    for (const r of await servedAt(tx, v.id, paths, dirs)) applyServed(state, r.mountId, r);
     const plan = planAppend({ mountId, commitId: commit.commitId, entries, existing, maxSeq: top, paths: state });
     for (let i = 0; i < plan.rows.length; i += 500) {
       await tx.insert(volumeDriveLog).values(plan.rows.slice(i, i + 500).map((p) => ({
@@ -264,6 +366,8 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
         commitId: commit.commitId, imageSha: commit.imageSha, indexSha: commit.indexSha, commitSizeBytes: commit.sizeBytes,
         vid: p.entry.vid, baseVid: p.entry.baseVid, fileSize: p.entry.size, mountId, contested: p.contested,
         srcPath: p.entry.srcPath ?? '', srcBaseVid: p.entry.srcBaseVid ?? '',
+        inlineMeta: p.entry.inline ?? null,
+        inlineData: p.entry.op === 'put' && p.entry.inline ? (p.entry.data ?? new Uint8Array()) : null,
       })));
     }
     const fresh = plan.rows.filter((p) => !p.contested);
@@ -273,12 +377,43 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   return ok({ enabled: true, seqs: res.seqs, last: res.last });
 }
 
+type ServedRow = { seq: number; path: string; op: string; vid: string; srcPath: string | null; mountId: string };
+
+/**
+ * The served rows at these paths (a move's row is keyed by where it went: one
+ * from a path is found by src_path) or inside these folders, in seq order.
+ * Read in chunks, so no query nears the bind-parameter limit.
+ */
+async function servedAt(tx: Tx, volumeId: string, paths: string[], dirs: string[]): Promise<ServedRow[]> {
+  const cols = { seq: volumeDriveLog.seq, path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, srcPath: volumeDriveLog.srcPath, mountId: volumeDriveLog.mountId };
+  const bySeq = new Map<number, ServedRow>();
+  const read = async (match: any) => {
+    const rows = await tx.select(cols).from(volumeDriveLog)
+      .where(and(eq(volumeDriveLog.volumeId, volumeId), eq(volumeDriveLog.contested, false), match));
+    for (const r of rows) bySeq.set(Number(r.seq), { ...r, seq: Number(r.seq) });
+  };
+  for (let i = 0; i < paths.length; i += PATH_QUERY_CHUNK) {
+    const part = paths.slice(i, i + PATH_QUERY_CHUNK);
+    await read(sql`(${inArray(volumeDriveLog.path, part)} OR (${volumeDriveLog.srcPath} <> '' AND ${inArray(volumeDriveLog.srcPath, part)}))`);
+  }
+  for (let i = 0; i < dirs.length; i += DIR_QUERY_CHUNK) {
+    const part = dirs.slice(i, i + DIR_QUERY_CHUNK);
+    await read(sql`(${sql.join(part.map((d) => sql`starts_with(${volumeDriveLog.path}, ${d}) OR starts_with(${volumeDriveLog.srcPath}, ${d})`), sql` OR `)})`);
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
 async function maxSeq(volumeId: string, ex: Tx = db): Promise<number> {
   const [r] = await ex.select({ s: sql<string | null>`max(${volumeDriveLog.seq})` }).from(volumeDriveLog).where(eq(volumeDriveLog.volumeId, volumeId));
   return Number(r?.s ?? 0);
 }
 
-/** Every other live writable drive mount gets a volume.logapply. Never throws. */
+/**
+ * Every other live whole-volume drive mount gets a volume.logapply: the
+ * writable ones, and the read-only ones (views) on hosts that apply the log
+ * to a view (vol_v >= VOL_V_DRIVE_LOG_VIEW). A read-only mount only ever
+ * reads the log: its appends are refused (hostAppendDriveLog). Never throws.
+ */
 export async function fanOutLogApply(volumeId: string, writerMountId: string, from: number): Promise<number> {
   try {
     const rows = await db.execute(sql`
@@ -288,9 +423,10 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
        WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
-         AND NOT m.read_only AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.sub_path = '' AND m.mount_path <> '/'
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+         AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
          AND NOT EXISTS (
            SELECT 1 FROM host_commands c
             WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
@@ -329,17 +465,42 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   // row this one query saw: a row appended after it (a later seq) is the next
   // read's. Reading the newest seq separately skipped a row appended between
   // the two reads.
-  const page = await db.select().from(volumeDriveLog)
+  type Row = typeof volumeDriveLog.$inferSelect;
+  let page: Row[] = await db.select().from(volumeDriveLog)
     .where(and(eq(volumeDriveLog.volumeId, volumeId), sql`${volumeDriveLog.seq} > ${after}`))
     .orderBy(volumeDriveLog.seq).limit(limit);
-  const more = page.length === limit;
+  let more = page.length === limit;
+  // Inline bytes bound the page too: it stops after the row that reaches
+  // the bound, and the cursor moves only that far.
+  const served = (r: Row) => !r.contested && r.mountId !== mountId;
+  let data = 0;
+  for (let i = 0; i < page.length - 1; i++) {
+    if (served(page[i]) && page[i].inlineData) data += page[i].inlineData!.length;
+    if (data >= DRIVE_LOG_PAGE_INLINE_MAX) {
+      page = page.slice(0, i + 1);
+      more = true;
+      break;
+    }
+  }
   const last = page.length ? Number(page[page.length - 1].seq) : after;
-  const entries = page.filter((r: typeof volumeDriveLog.$inferSelect) => !r.contested && r.mountId !== mountId).map((r: typeof volumeDriveLog.$inferSelect) => ({
+  const entries = page.filter(served).map((r: Row) => ({
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
+    at: r.createdAt instanceof Date ? r.createdAt.getTime() : 0,
     ...(r.op === 'mv' ? { srcPath: r.srcPath, srcBaseVid: r.srcBaseVid } : {}),
+    ...inlineOut(r),
     commit: { commitId: r.commitId, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.commitSizeBytes) },
   }));
   return ok({ entries, last, more });
+}
+
+/** A row's inline fields as served: a put's only with its bytes, a mkdir's with its metadata. */
+function inlineOut(r: { op: string; inlineMeta: unknown; inlineData: Uint8Array | null }): Record<string, unknown> {
+  const m = r.inlineMeta as InlineMeta | null;
+  if (!m || (r.op === 'put' && !r.inlineData) || (r.op !== 'put' && r.op !== 'mkdir')) return {};
+  const out: Record<string, unknown> = { inline: true, mode: m.mode, uid: m.uid, gid: m.gid, mtimeNs: m.mtimeNs };
+  if (m.holes) out.holes = true;
+  if (r.op === 'put' && r.inlineData!.length) out.data = Buffer.from(r.inlineData!).toString('base64');
+  return out;
 }
 
 /**
@@ -364,6 +525,12 @@ export async function compactDriveLog(batches = 10, batch = 5000): Promise<numbe
       total += res.length;
       if (res.length < batch) break;
     }
+    // The newest row a volume keeps past the TTL needs no bytes: a reader
+    // that late reads the writer's commit.
+    await db.execute(sql`
+      UPDATE volume_drive_log SET inline_data = NULL, inline_meta = NULL
+       WHERE inline_meta IS NOT NULL AND created_at < now() - make_interval(mins => ${DRIVE_LOG_TTL_MIN})
+    `);
   } catch (e: any) {
     console.warn(`[vol] drive log compaction: ${e?.message ?? e}`);
   }

@@ -135,6 +135,66 @@ func requireUploadPrimersComplete(t *testing.T, manifest *Manifest) {
 	}
 }
 
+func TestChunkUploadDeduplicatesRepeatedSHAWork(t *testing.T) {
+	withChunkCache(t, filepath.Join(t.TempDir(), "chunks"))
+	logs := captureLog(t)
+	store, uploader := newUploadTestStore(t)
+	const chunks = 8
+	source := chunkFile(t, filepath.Join(t.TempDir(), "repeated.ext4"),
+		0, 0, 0, 0, 0, 0, 0, 0)
+
+	first, err := ChunkAndUpload(context.Background(), uploader, source, "first", UploadOptions{
+		Parallelism: chunks,
+	})
+	if err != nil {
+		t.Fatalf("first upload: %v", err)
+	}
+	if got := store.headCount(); got != 1 {
+		t.Fatalf("first upload HEADs = %d, want exactly 1", got)
+	}
+	if got := store.putCount(); got > 2 {
+		t.Fatalf("first upload PUTs = %d, want at most 2 (one chunk and one manifest)", got)
+	}
+	if got := len(first.Chunks); got != chunks {
+		t.Fatalf("first manifest positions = %d, want %d", got, chunks)
+	}
+	for i, sha := range first.Chunks {
+		if sha != first.Chunks[0] {
+			t.Fatalf("first manifest position %d = %s, want repeated SHA %s", i, sha, first.Chunks[0])
+		}
+	}
+	if !store.has(ChunkKey(uploader.prefix, first.Chunks[0])) {
+		t.Fatal("first upload published a manifest without storing its repeated chunk")
+	}
+	// The skipped repeats are only visible in the summary line; pin that they surface.
+	if !strings.Contains(logs.String(), "dup_skipped=7 ") {
+		t.Fatalf("summary line does not report the 7 skipped repeats:\n%s", logs.String())
+	}
+
+	headsBefore := store.headCount()
+	putsBefore := store.putCount()
+	second, err := ChunkAndUpload(context.Background(), uploader, source, "second", UploadOptions{
+		Parallelism: chunks,
+	})
+	if err != nil {
+		t.Fatalf("second upload: %v", err)
+	}
+	if got := store.headCount() - headsBefore; got != 1 {
+		t.Fatalf("second upload HEADs = %d, want exactly 1", got)
+	}
+	if got := store.putCount() - putsBefore; got != 1 {
+		t.Fatalf("second upload PUTs = %d, want exactly 1 (manifest only)", got)
+	}
+	if got := len(second.Chunks); got != chunks {
+		t.Fatalf("second manifest positions = %d, want %d", got, chunks)
+	}
+	for i, sha := range second.Chunks {
+		if sha != first.Chunks[0] {
+			t.Fatalf("second manifest position %d = %s, want repeated SHA %s", i, sha, first.Chunks[0])
+		}
+	}
+}
+
 func TestChunkUploadFillsProducerCacheAfterS3AndBeforeManifest(t *testing.T) {
 	withChunkCache(t, filepath.Join(t.TempDir(), "chunks"))
 	store, uploader := newUploadTestStore(t)

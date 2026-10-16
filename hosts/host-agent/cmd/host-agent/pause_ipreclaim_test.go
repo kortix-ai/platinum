@@ -27,8 +27,9 @@ import (
 func withCleanIPPool(t *testing.T) {
 	t.Helper()
 	ipMu.Lock()
-	savedUsed, savedNext := usedIPs, nextIPNum
+	savedUsed, savedNext, savedClaims, savedClaimOf := usedIPs, nextIPNum, stopClaims, stopClaimOf
 	usedIPs, nextIPNum = map[int]bool{}, ipMinNum
+	stopClaims, stopClaimOf = map[int]map[string]struct{}{}, map[string]int{}
 	ipMu.Unlock()
 	vmsMu.Lock()
 	savedVMs := vms
@@ -36,7 +37,7 @@ func withCleanIPPool(t *testing.T) {
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		ipMu.Lock()
-		usedIPs, nextIPNum = savedUsed, savedNext
+		usedIPs, nextIPNum, stopClaims, stopClaimOf = savedUsed, savedNext, savedClaims, savedClaimOf
 		ipMu.Unlock()
 		vmsMu.Lock()
 		vms = savedVMs

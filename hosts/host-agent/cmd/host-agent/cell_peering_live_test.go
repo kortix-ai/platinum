@@ -210,7 +210,7 @@ func liveTopology(t *testing.T) {
 		liveMust(t, "ip", "netns", "exec", g.ns, "ip", "route", "add", "default", "via", hostGwIP)
 	}
 	exec.Command("modprobe", "nf_tables_bridge").Run()
-	for _, script := range []string{l2iso.L2Ruleset(), l2iso.L3Ruleset()} {
+	for _, script := range []string{l2iso.L2Ruleset(), l2iso.L3Ruleset(l2iso.IP6Egress{})} {
 		cmd := exec.Command("nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -317,7 +317,7 @@ func TestL2PeeringOnARealKernel(t *testing.T) {
 	}
 	exec.Command("modprobe", "nf_tables_bridge").Run()
 	applyScript(l2iso.L2Ruleset())
-	applyScript(l2iso.L3Ruleset())
+	applyScript(l2iso.L3Ruleset(l2iso.IP6Egress{}))
 
 	// 1. THE DEFAULT. Guest-to-guest must be dropped with the sets empty —
 	//    today's behaviour on every host in the fleet.
@@ -455,7 +455,7 @@ func runCelldBoundary(t *testing.T, peered bool) {
 		}
 	}
 	applyLive(l2iso.L2Ruleset())
-	applyLive(l2iso.L3Ruleset())
+	applyLive(l2iso.L3Ruleset(l2iso.IP6Egress{}))
 
 	// ── the storage gateway, on the bridge address ──────────────────────────
 	resetCellS3(t)

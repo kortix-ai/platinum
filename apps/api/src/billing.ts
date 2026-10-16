@@ -18,7 +18,7 @@ import { flushRequestUsage } from './requestMeter';
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
@@ -34,6 +34,9 @@ import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFina
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
+import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
+import { sampleSnapshotBilling } from './snapshotMetering';
+import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
@@ -73,7 +76,8 @@ const SPEND_LIMIT_REFRESH_JITTER_MS = 12_000;
  *
  * This pass is refresh-only (notify:false) — no emails, no alerted_mask writes,
  * no period rollover — so running it everywhere adds no duplicate side effects.
- * It no-ops on the leader, whose full sweep already refreshes the same caches.
+ * It runs on the leader too (server.ts passes () => false): the sampler that
+ * also refreshes these caches runs on the REGION leader, elected separately.
  *
  * The leadership predicate is INJECTED rather than imported: leader.ts pulls in
  * the dedicated control pool (sqlControl), and importing it here would drag that
@@ -90,12 +94,11 @@ export function startSpendLimitRefresher(
 ): void {
   if (refresherStarted) return;
   refresherStarted = true;
-  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s, followers only)`);
+  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s)`);
   (async () => {
     while (true) {
-      // The leader already refreshes its own cache as a side effect of the full
-      // sweep in startBillingSampler, so skip there rather than run the same two
-      // aggregates twice on the busiest process in the fleet.
+      // Skipped only where the caller says this process's own sweep already
+      // refreshes the caches. server.ts never does (see the doc comment).
       if (!isLeader()) {
         try { await evaluateSpendLimits(undefined, { notify: false, ex: scanPool }); }
         catch (e: any) { console.warn(`[spend-limits] refresh err: ${e.message}`); }
@@ -106,6 +109,9 @@ export function startSpendLimitRefresher(
     }
   })();
 }
+
+const METER_SWEEP_MS = 10 * 60_000;
+let lastMeterSweepAt = 0;
 
 export function startBillingSampler(): void {
   if (started) return;
@@ -157,6 +163,15 @@ export function startBillingSampler(): void {
         // Volumes keep their own interval ledger (behind flags.bill_volumes), so
         // this neither reads nor writes usage_events.
         try { await sampleVolumeBilling(); } catch (e: any) { console.warn(`[billing] volume-metering err: ${e.message}`); }
+        // Egress and user snapshots settle every 10 minutes, not every cycle:
+        // each settlement is a billing_events row, and per-minute rows for a
+        // byte counter or a stored snapshot would only multiply the table.
+        if (Date.now() - lastMeterSweepAt >= METER_SWEEP_MS) {
+          lastMeterSweepAt = Date.now();
+          try { await sampleEgressBilling(); } catch (e: any) { console.warn(`[billing] egress-metering err: ${e.message}`); }
+          try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
+          try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
+        }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
@@ -344,9 +359,9 @@ import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
-         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
+         boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
@@ -582,6 +597,8 @@ export function buildSampleRows(
   storageSecs: number;
   computeFromMs: number;
   storageFromMs: number;
+  /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
+  storagePrice: number;
 } {
   const { sampledAtMs, prices, billStorage } = opts;
   const maxArrearsSecs = opts.maxArrearsSecs ?? MAX_ARREARS_SECS_DEFAULT;
@@ -610,6 +627,7 @@ export function buildSampleRows(
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
   const common = { orgId: c.orgId, sandboxId: c.id, userId: c.userId ?? null };
+  const storagePrice = storagePriceFor(c.state, prices);
 
   // 'stopping' bills compute too: the guest is alive until the host confirms, and
   // prod has had rows wedged there for ~11h. This MUST agree with
@@ -648,20 +666,24 @@ export function buildSampleRows(
     const secs = boundedSecs(storageFromMs, sampledAtMs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     storageSecs = secs;
-    storageToMs = settledThroughMs(storageFromMs, secs, sampledAtMs,
+    // Advanced by exactly the seconds billed, like compute: settling through the
+    // sample instant stepped over the 0-999 ms floor() remainder every cycle
+    // (~0.8% of all storage seconds). The remainder rolls into the next cycle.
+    storageToMs = computeSettledThroughMs(storageFromMs, secs, sampledAtMs,
       sb.forgivenSecs > 0 ? 0 : (c.storageAnchorSubMs ?? 0));
     const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {
       // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (the readers' scaling).
-      rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                  unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices), tsMs: storageToMs });
+      rows.push({ ...common, sizeClass: 'storage', storageTier: c.state === 'archived' ? 'archive' : 'local-nvme',
+                  quantity: qty, unitPriceMicros: storagePrice,
+                  micros: meterStorageMicros(qty, { ...prices, storage: storagePrice }), tsMs: storageToMs });
     }
   }
 
   return {
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
     capped, forgivenSecs, computeSecs, storageSecs,
-    computeFromMs, storageFromMs, computeToMs, storageToMs,
+    computeFromMs, storageFromMs, computeToMs, storageToMs, storagePrice,
   };
 }
 
@@ -726,6 +748,15 @@ export async function sampleUptime(
   // their rootfs.ext4 still occupies host NVMe (standby storage).
   // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
   const billStorage = cfgBool(K.BILL_STORAGE);
+  // A sandbox that boots from a root volume (vol/rootVolume.ts) keeps its disk
+  // in that volume, which the volume meter already bills by stored bytes; its
+  // disk_gb is not billed a second time. The live root mount is the marker: it
+  // is written by the create itself and lasts until the sandbox is deleted.
+  // Its storage is still SETTLED, at zero: the storage watermark advances every
+  // cycle exactly as if the disk were billed, so the oldest-unsettled gauges
+  // keep watching it and nothing is owed if the mount ever goes away.
+  const rootVolumeSbx = sql`EXISTS (SELECT 1 FROM volume_mounts m
+                                     WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)`;
   // Prices read ONCE per cycle: a mid-cycle price change applies next cycle,
   // same as before. Rounded because quantity/unit_price_micros are bigint
   // columns and a fractional price would abort the whole insert.
@@ -734,6 +765,7 @@ export async function sampleUptime(
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
+    archivedStorage: Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)),
   };
   // Read ONCE per cycle, like the prices and for the same reason: a knob that
   // decides whether a customer is charged for an interval must not change
@@ -846,7 +878,9 @@ export async function sampleUptime(
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
     const found = await db.execute(sql`
-      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
+             CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
+             ${rootVolumeSbx} AS root_volume,
              s.started_at, s.created_at, s.billable_since,
              w.billed_through         AS anchor_ts,
              w.storage_billed_through AS storage_anchor_ts,
@@ -870,7 +904,12 @@ export async function sampleUptime(
         JOIN sandbox_billing_watermark w
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
         ${segJoin}
-       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped')` : sql`IN ('running', 'stopping')`}
+       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped', 'archived')` : sql`IN ('running', 'stopping')`}
+         -- An archived box is settled every ARCHIVED_SETTLE_SECS, not every
+         -- cycle: there are far more of them and nothing about them changes.
+         AND (s.state <> 'archived'
+              OR COALESCE(w.storage_billed_through, w.billed_through)
+                   <= now() - ${sql.raw(`interval '${ARCHIVED_SETTLE_SECS} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
@@ -997,7 +1036,11 @@ export async function sampleUptime(
           + 'These seconds are NOT billed and will never be. This bounds catch-up after a settlement '
           + 'outage; if it is firing in steady state, settlement is broken, not slow.');
       }
-      if (built.rows.length === 0) { zeroSecs++; continue; }
+      // A root-volume sandbox's storage settles at zero (see rootVolumeSbx): no
+      // row, but the storage watermark still advances, so a stopped one with
+      // nothing else to bill is still claimed.
+      const settleStorageAtZero = billStorage && r.root_volume === true;
+      if (built.rows.length === 0 && !settleStorageAtZero) { zeroSecs++; continue; }
       rowsBySandbox.set(r.id, built.rows);
       if (accWrite) {
         segCtx.set(r.id, {
@@ -1050,7 +1093,7 @@ export async function sampleUptime(
         observed,
         storageObserved,
         next: billedCompute ? computeIso : observed,
-        nextStorage: billedStorage ? storageIso : storageObserved,
+        nextStorage: (billedStorage || settleStorageAtZero) ? storageIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
         needsResumeFence: resumeMs != null && (
           new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
@@ -1267,8 +1310,10 @@ export async function sampleUptime(
           const winners = new Set(claimedIds);
           const toWrite: SampleRow[] = [];
           for (const id of winners) toWrite.push(...(rowsBySandbox.get(id) ?? []));
-          if (toWrite.length === 0) return;
-          if (rowWrite) await tx.insert(billingEvents).values(toWrite.map((r) => ({
+          // A winner can carry no rows: a root-volume sandbox settling its
+          // storage at zero. It still gets its segment plan and resume fence
+          // below; only the insert needs something to write.
+          if (rowWrite && toWrite.length > 0) await tx.insert(billingEvents).values(toWrite.map((r) => ({
             id: `bill_${ulid()}`,
             orgId: r.orgId,
             sandboxId: r.sandboxId,
@@ -1326,7 +1371,7 @@ export async function sampleUptime(
                   storageToMs: ctx.built.storageToMs,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
-                  prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
+                  prices: { cpu: prices.cpu, ram: prices.ram, storage: ctx.built.storagePrice },
                 }),
                 billable: ctx.billable,
                 newOpenVer: wonVer.get(id) ?? 0,
@@ -1524,9 +1569,9 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$
+      -- (usageMicros carries every class's divisor).
+      SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${usageWindow(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1539,8 +1584,19 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since.getTime(), ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
+}
+
+// Volumes keep their own receipts (volumeMetering.ts) and never write
+// usage_events, so the org readers add them as their own resource lines:
+// `units` is GiB-hours, `rows` is receipt-days.
+function addVolumeSpend(out: { by_event: Record<string, any>; total_micros: number }, spend: VolumeSpend[]): void {
+  for (const v of spend) {
+    out.by_event[volumeUsageKey(v.resource_kind)] = { units: v.gib_hours, micros: v.micros, rows: v.days };
+    out.total_micros += v.micros;
+  }
 }
 
 // EXACT period-to-date usage — the enforcement/invoice counterpart of
@@ -1555,9 +1611,9 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$
+      -- (usageMicros carries every class's divisor).
+      SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1570,6 +1626,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumePeriodSpend(orgId, periodStartMs, ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
 }
@@ -1581,10 +1638,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
 export async function getUserSpendMicros(orgId: string, userId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
-    SELECT COALESCE(SUM(
-      CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-           ELSE quantity * unit_price_micros END
-    ), 0) AS micros
+    SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
     FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
@@ -1675,8 +1729,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
-                             ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
+           COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
      WHERE be.org_id = ${orgId}
@@ -1697,6 +1751,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       requests: Number(r.requests ?? 0),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
+      disk_gb_hours: +Number(r.disk_gib_hours ?? 0).toFixed(4),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
     })),
   };
@@ -1724,22 +1779,29 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
                              WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
-           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0) AS micros
+           COALESCE(SUM(${usageMicros()}), 0) AS micros
       FROM ${usageSeries(since, Date.now(), b)} usage_events
      WHERE org_id = ${orgId}
      GROUP BY 1
      ORDER BY 1
   `);
-  return {
-    since: since.toISOString(),
-    bucket: b,
-    points: (rows as any[]).map((r) => ({
-      bucket: new Date(r.bucket).toISOString(),
+  // Volume cost joins the cost line only; it has no cpu/ram/request shape.
+  const vols = await volumeSeriesSpend(orgId, since.getTime(), b);
+  const points = (rows as any[]).map((r) => {
+    const bucketIso = new Date(r.bucket).toISOString();
+    const micros = Number(r.micros ?? 0) + (vols.get(bucketIso) ?? 0);
+    vols.delete(bucketIso);
+    return {
+      bucket: bucketIso,
       cpu_seconds: Number(r.cpu_seconds ?? 0),
       ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
       requests: Number(r.requests ?? 0),
-      cost_usd: +(Number(r.micros ?? 0) / 1_000_000).toFixed(6),
-    })),
-  };
+      cost_usd: +(micros / 1_000_000).toFixed(6),
+    };
+  });
+  for (const [bucketIso, micros] of vols) {
+    points.push({ bucket: bucketIso, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, cost_usd: +(micros / 1_000_000).toFixed(6) });
+  }
+  points.sort((x, y) => x.bucket.localeCompare(y.bucket));
+  return { since: since.toISOString(), bucket: b, points };
 }

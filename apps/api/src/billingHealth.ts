@@ -28,6 +28,7 @@
 // error for a full TTL.
 
 import { sql } from 'drizzle-orm';
+import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 
 export type Executor = { execute: (q: any) => Promise<any> };
 
@@ -86,13 +87,22 @@ export async function readBillingHealth(
         -- simply measures how long storage has not been billed, which is true),
         -- and a gauge that silently disappears when a flag flips is worse than
         -- one an operator has to interpret.
-        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
-                                                                 COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int, 0)
+        --
+        -- Archived boxes are settled only every ARCHIVED_SETTLE_SECS (billing.ts),
+        -- so their watermark is credited with that cadence: a healthy archived
+        -- box reads as current, not as ten minutes behind.
+        (SELECT COALESCE(GREATEST(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                                 COALESCE(s.billable_since, w.storage_billed_through, w.billed_through))
+                                                        + CASE WHEN s.state = 'archived'
+                                                               THEN ${sql.raw(`interval '${ARCHIVED_SETTLE_SECS} seconds'`)}
+                                                               ELSE interval '0' END))), 0)::int, 0)
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
-            AND s.state IN ('running', 'stopping', 'stopped')
+            AND s.state IN ('running', 'stopping', 'stopped', 'archived')
             AND COALESCE(s.disk_gb, 0) > 0
+            -- Root-volume sandboxes stay in: the sampler settles their storage
+            -- at zero (billing.ts rootVolumeSbx), so their watermark moves too.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_storage_s,
         -- GREATEST(...,0): since PG14 reltuples is -1 on a relation that has never
         -- been analysed, and a gauge that reports -1 rows reads as a bug in the

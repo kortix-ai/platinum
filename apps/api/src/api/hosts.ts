@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
+import { templateHotHours } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -16,6 +17,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
+import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
@@ -49,21 +51,38 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
+import { touchActivity } from '../sandboxProxy';
+import { bumpRequests } from '../requestMeter';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNodeInsight';
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
 
-// Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
+// Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
 // always ends in a normal empty response rather than a timeout the agent has to treat as
-// an error. It is also the worst-case delivery delay if a wakeup is ever missed — e.g. a
-// command enqueued by the other blue-green colour during a swap.
-const MAX_POLL_WAIT_MS = 25_000;
+// an error. It is ALSO the worst-case delivery delay when a wakeup is missed — a command
+// enqueued by the other blue-green colour during a swap (or by a different CP process)
+// wakes only its OWN in-process long-poll waiters (commandWake.wakeLocal), so a host
+// holding THIS poll elsewhere finds the row only when the poll returns.
+//
+// Lowered 25 s -> 8 s on 2026-10-14. That missed-wake path was the dominant sandbox.create
+// PICKUP tail: prod create queue-wait p90 ~17 s / max ~22 s (≈ this window) while boot was
+// 2-4 s and sandbox.start — which goes to the box's own, usually-waiting host — was ~0.
+// 8 s bounds a miss to 8 s. The cost is a few more empty re-polls (~0.6/s fleet-wide,
+// negligible, and the lower(id) index removed the poll claim's heavy DB cost); the host's
+// idleBackoff treats an 8 s return as "the CP waited minus a hair" (threshold pollWaitMs/2
+// = 10 s) and adds only a harmless 25 ms sleep. The real fix — make the wake reach the
+// right waiter (cross-process / place onto an idle-waiting host) — is a follow-up; this
+// bounds the user-visible damage now without a host roll.
+const MAX_POLL_WAIT_MS = 8_000;
 
 const RegisterBody = z.object({
   id: z.string().optional(),
@@ -89,6 +108,11 @@ const RegisterBody = z.object({
   // host-agents older than this column — those keep no-cross-host-
   // migration legacy behaviour.
   family: z.string().max(64).optional(),
+  // The guest kernel this host boots VMs with (its staged _kernel/vmlinux), e.g.
+  // "6.8.0-100-generic". Placement only puts a template on a host with the guest
+  // kernel it was built with (guestKernel.ts). A malformed value is dropped, not
+  // a rejected register: it can only make this host "unknown", never block it.
+  guestKernel: z.string().max(256).optional().catch(undefined),
   // Org-secret DELIVERY wire version this agent implements and has running.
   // Absent = an agent that predates the datapath ⇒ 0 ⇒ no credential-carrying
   // sandbox is ever placed here. A register always writes it (0 included), so a
@@ -466,6 +490,9 @@ const HeartbeatBody = z.object({
   // only writes when the column is currently empty so an operator
   // override (manual UPDATE for testing) isn't clobbered.
   family: z.string().max(64).optional(),
+  // See RegisterBody.guestKernel. On every beat, so a host that re-stages its
+  // guest kernel stops being offered templates built for the old one within a beat.
+  guestKernel: z.string().max(256).optional().catch(undefined),
   // Raw CPU model string ("…E5-2620 v3 @ 2.40GHz"). Stamped into
   // hosts.metadata.cpuModel and used by the migration gate as the
   // compatibility key — it pins vendor + microarch + TSC clock, all of which
@@ -502,7 +529,8 @@ const HeartbeatBody = z.object({
   volV: z.number().int().min(0).max(1_000_000).optional(),
   // Lenient on purpose: a malformed value must never fail the whole beat (a
   // host that cannot beat is declared lost). It is only ever compared for equality.
-  volConfigFingerprint: z.string().max(128).optional(),
+  // host-agent sends null when volume S3 is unset (vol_daemon.go), so null must parse.
+  volConfigFingerprint: z.string().max(128).nullish(),
   volL1Bytes: z.number().min(0).optional(),
   // The L1 cache's limit and the bytes in read/write overlays; placement
   // counts both as committed disk (scheduler.ts diskOverProvisionGate).
@@ -518,6 +546,29 @@ const HeartbeatBody = z.object({
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
   chPrefaultHoleAware: z.boolean().optional(),
+  // Whether this host forwards guest IPv6 (host-agent guestip6.go): on, the
+  // uplink it leaves by, or why it is off. Observability only.
+  guestIPv6: z.object({
+    on: z.boolean(),
+    uplink: z.string().max(32).optional(),
+    reason: z.string().max(200).optional(),
+  }).optional(),
+  // The guest-to-host INPUT chain (host-agent guestinput.go, inet
+  // platinum_filter pt_guest_in): enforce or audit, the generation tag, the
+  // operator's extra host ports, settings it skipped, and why it failed if it
+  // did. Observability only (the gate lives on the host). Tolerant on purpose:
+  // .passthrough() keeps fields a newer agent adds, every field is optional and
+  // null is accepted, and a block that still does not parse is dropped
+  // (.catch) rather than failing the beat: a host that cannot beat is declared
+  // lost, and this is not worth losing a host over.
+  guestInput: z.object({
+    mode: z.string().max(32).nullish(),
+    tag: z.string().max(64).nullish(),
+    extraTcp: z.array(z.string().max(16)).max(256).nullish(),
+    skipped: z.array(z.string().max(256)).max(64).nullish(),
+    error: z.string().max(512).nullish(),
+    counters: z.record(z.number()).nullish(),
+  }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
   // Omission from an older agent preserves the last known version; unlike a
@@ -527,6 +578,12 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
+  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
+  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // relocates a listed box through its S3 stop-snap, or refuses it with
+  // host_wedged_for_sandbox, instead of sending it a start this host can never
+  // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
+  wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
@@ -541,11 +598,14 @@ const HeartbeatBody = z.object({
   // since the agent started, on the 30 s branch. Absent = an agent that
   // predates it or has S3 off: no data, never zero. See hostCasTierStats.ts.
   casTierTotals: CasTierTotalsBody.optional(),
+  // Which objects of one L2 node's sample this host holds in its own chunk
+  // cache, answering an l2Probe from an earlier response. See cacheNodeInsight.ts.
+  l2Probe: L2ProbeResultBody.optional(),
 });
 
 // Pure telemetry blocks. A malformed one skips that beat's sample, and the
 // next well-formed cumulative beat carries everything it had.
-const HEARTBEAT_TELEMETRY_KEYS = ['casTierTotals'] as const;
+const HEARTBEAT_TELEMETRY_KEYS = ['casTierTotals', 'l2Probe'] as const;
 
 /** One warning per key per host per interval — a 5s beat would otherwise log
  * 720 identical lines an hour, and the point is to be noticed, not buried. */
@@ -856,9 +916,6 @@ async function warmCandidates(region: string | null): Promise<any[]> {
   if (c && Date.now() - c.at < 60_000) return c.rows;
   const rows = (await db.execute(sql`
     SELECT t.id, t.name, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
-           (SELECT count(*)::int FROM sandboxes s
-              WHERE s.template_id = t.id AND s.deleted_at IS NULL
-                AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
            (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used
       FROM templates t
      WHERE t.state = 'ready' AND t.manifest_s3_key IS NOT NULL
@@ -1195,6 +1252,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: denied.error }, denied.status);
       }
     }
+    // The host pool this enrollment joins (src/hostPools.ts) — read from the
+    // ADMIN-MINTED bootstrap token, never from the request body: which pool a
+    // host serves is a placement policy, and a host must not be able to enrol
+    // itself into a reserved pool. Applied on first insert only; a re-register
+    // never touches hosts.pool (PATCH /v1/admin/hosts/:id/pool owns it after).
+    const enrollPool = bs
+      ? ((await db.execute(sql`SELECT pool FROM host_bootstrap_tokens WHERE id = ${bs}`)) as any[])[0]?.pool ?? null
+      : null;
 
     // ── Early-install ping ──────────────────────────────────────────────
     // install.sh fires phase='installing' BEFORE doing the heavy bootstrap
@@ -1219,6 +1284,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         id,
         region: body.region, zone: body.zone,
         publicIp: body.publicIp, internalIp: body.internalIp,
+        ...(enrollPool ? { pool: enrollPool } : {}),
         state: 'installing',
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
@@ -1263,6 +1329,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id,
       region: body.region, zone: body.zone,
       publicIp: body.publicIp, internalIp: body.internalIp,
+      ...(enrollPool ? { pool: enrollPool } : {}),
       state: initialState,
       cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
       gpuTotal: body.gpuTotal,
@@ -1277,6 +1344,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providerRegion:     body.providerRegion     ?? '',
       providerId:         body.providerId         ?? null,
       family:             body.family             ?? '',
+      guestKernel:        normalizeGuestKernel(body.guestKernel),
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
@@ -1325,6 +1393,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // agent that can no longer rebuild from refs must stop the tarball
         // reaper within one beat, because what it deletes is unrecoverable.
         unarchiveRefsV: body.unarchiveRefsV ?? 0,
+        // REPLACED, written even when absent (⇒ NULL = unknown = compatible): a
+        // re-staged guest kernel must stop matching the old one at once, and an
+        // agent that cannot read its vmlinux must not keep a stale claim.
+        guestKernel: normalizeGuestKernel(body.guestKernel),
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1406,6 +1478,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // but we do NOT mint a second key. The winner's response carried it.
         return c.json({ id });
       }
+      // The winning claim is the enrollment: make sure the row is in the
+      // token's pool even when it was first inserted by a path that did not
+      // carry it (an installing-phase ping minted before the column existed).
+      if (enrollPool) await db.update(hosts).set({ pool: enrollPool }).where(eq(hosts.id, id));
       // Mint a pt_live_… key scoped to this host. Same token shape the rest
       // of the CP issues, so authenticate() recognises it without any new
       // code path. Returned exactly once in the response — host-agent must
@@ -1540,8 +1616,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // operator quarantine landing in that window is still clobbered by the
       // host's promotion — which is the whole bug. The predicate travels in the
       // WHERE, so the database decides and there is no window.
-      const promoted = await db.update(hosts).set({ state: 'ready' })
-        .where(and(eq(hosts.id, id), sql`${hosts.state} NOT IN ('draining', 'quarantined')`))
+      //
+      // The one quarantine a host may lift is its OWN: the capability probe
+      // quarantines on a runtime failure (a full data disk fails its write
+      // test) and posts ready once the probe passes again. Without this a
+      // transient ENOSPC left the host out of rotation until a human noticed.
+      const promoted = await db.update(hosts)
+        .set({ state: 'ready', metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` })
+        .where(and(eq(hosts.id, id), sql`(${hosts.state} NOT IN ('draining', 'quarantined')
+          OR (${hosts.state} = 'quarantined' AND ${hosts.metadata}->>'selfQuarantined' = 'true'))`))
         .returning({ id: hosts.id, state: hosts.state });
       if (promoted[0]) return c.json({ id, state: promoted[0].state });
       // Matched no row: the host is either absent or in an operator-set state.
@@ -1552,6 +1635,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!cur) return c.json({ error: 'host not found' }, 404);
       console.log(`[hosts] ${id} self-reported ready; keeping operator-set state=${cur.state}`);
       return c.json({ id, state: cur.state, ignored: 'operator-set state preserved' });
+    }
+    if (auth.role === 'host' && body.state === 'quarantined') {
+      // Mark the quarantine as the host's own so its recovery above may lift
+      // it, unless an operator already holds the host (draining/quarantined):
+      // a self-quarantine must never become a way out of an operator's state.
+      await db.update(hosts).set({
+        state: 'quarantined',
+        metadata: sql`CASE WHEN state IN ('draining', 'quarantined') THEN metadata
+          ELSE COALESCE(metadata, '{}'::jsonb) || '{"selfQuarantined": true}'::jsonb END`,
+      }).where(eq(hosts.id, id));
+      return c.json({ id, state: 'quarantined' });
     }
     await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
     return c.json({ id, state: body.state });
@@ -1638,6 +1732,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // beat, so a rollback stops the reaper rather than stranding it.
     upd.unarchiveRefsV = body.unarchiveRefsV ?? 0;
 
+    // ── Guest kernel ─────────────────────────────────────────────────────────
+    // hosts.guest_kernel, from the beat itself, on EVERY beat, absent ⇒ NULL.
+    // Placement matches it against templates.guest_kernel (guestKernel.ts), so it
+    // has to follow a host that re-stages its kernel, in either direction.
+    upd.guestKernel = normalizeGuestKernel(body.guestKernel);
+
     // ── Volumes v1 capability ────────────────────────────────────────────────
     // Same discipline: columns, every beat, absent ⇒ 0 / null, so a rollback
     // stops mounts and gateway work landing here within one beat.
@@ -1662,7 +1762,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1679,6 +1779,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Host can re-push a stopped sandbox's memory image on request (snapRepush.ts).
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
+      if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
+      // Absent (an older agent) leaves the last value alone; null clears it.
+      if (body.guestInput !== undefined) {
+        if (body.guestInput === null) { delete md.guestInput; delete md.guestInputAt; }
+        else {
+          md.guestInput = body.guestInput;
+          md.guestInputAt = new Date().toISOString();
+        }
+      }
       if (body.volUnflushed !== undefined) {
         const { volUnflushedList } = await import('../vol/hostApi');
         md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);
@@ -1740,6 +1849,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // already handled — the gate COALESCEs it to 0 and places.
       if (body.memUsedPct !== undefined) md.mem_used_pct = Math.round(body.memUsedPct * 10) / 10;
       else delete md.mem_used_pct;
+      // Same load-bearing delete: an agent that stops reporting (rolled back, or
+      // the VMM finally exited and the list is empty) must not leave a box marked
+      // wedged, i.e. unstartable here, forever.
+      if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
+      else delete md.wedgedSandboxes;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
       // Written under the name the cordon reads (reconciler.ts). The last time
@@ -1826,6 +1940,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.casTierTotals && body.agentInstanceId) {
       await ingestHostCasTierTotals(id, body.agentInstanceId, body.casTierTotals)
         .catch((error: unknown) => console.warn(`[hosts] cas tier stats ingest failed for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
+    }
+    if (body.l2Probe) {
+      await ingestL1ProbeResult(id, body.l2Probe)
+        .catch((error: unknown) => console.warn(`[hosts] l2 probe ingest failed for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
     }
     // ROLLBACK. An agent that predates advertisedRunnerKinds() omits the field
     // entirely, and the metadata merge above only writes keys that are PRESENT —
@@ -2219,12 +2337,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
     //
-    // Popularity filter: only pre-warm templates that are demonstrably USED.
-    // A template counts as popular if any of:
-    //   (a) at least one sandbox is currently active on it
-    //       (running|provisioning|stopped|paused)
-    //   (b) at least one sandbox was created from it in the last 7 days
-    //       (including soft-deleted ones — recent activity counts)
+    // Popularity filter: only pre-warm templates that are demonstrably USED:
+    // a sandbox was created from it within TEMPLATE_HOT_HOURS (casGC.ts), the
+    // same window the host sweep keeps a template's chunks for. A wider window
+    // here would warm what the sweep deletes, and the two would trade the same
+    // chunks back and forth. Prod 2026-10-07: the old rule (any stopped or
+    // running sandbox, or a create within 7 days) copied every Kortix Dev CI
+    // template to all five hosts and kept 8.66 TiB of cold template chunks
+    // across the fleet. A stopped box never needs its template's chunks; it
+    // resumes from its own snapshot.
     //
     // Cold/unused chunked templates are left alone — the spawn path can
     // still materialize them on demand if anyone actually tries to use
@@ -2257,10 +2378,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         for (const t of cand) {
           if (alreadyWarmed.has(t.id)) continue;
           // Popularity gate: skip unused templates.
-          const liveSbx = Number(t.live_sbx ?? 0);
           const lastUsedMs = t.last_used ? new Date(t.last_used as any).getTime() : 0;
-          const recent = lastUsedMs > Date.now() - 7 * 24 * 3600 * 1000;
-          if (liveSbx === 0 && !recent) continue;
+          if (lastUsedMs <= Date.now() - templateHotHours() * 3600 * 1000) continue;
           // Pull the on-disk dir name out of rootfs_path so we can match
           // against the host's templatePresence heartbeat.
           const m = String(t.rootfs_path || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
@@ -2455,6 +2574,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
     }
+    // One L2 node's object sample to check against this host's L1, at most
+    // once per sample. Telemetry only: any failure just skips it.
+    let l2Probe: Awaited<ReturnType<typeof nextL1Probe>> = null;
+    if (prevStateRow?.regionalCacheEnabled && prevStateRow.region) {
+      l2Probe = await nextL1Probe(id, prevStateRow.region)
+        .catch((e: any) => { console.warn(`[cache-insight] l1 probe unavailable for host ${id}: ${e?.message ?? e}`); return null; });
+    }
 
     // Peer groups: which sandboxes on THIS host the CP authorises to talk to
     // each other on the guest bridge (infra/celld/PEERING.md). Fleet-wide read,
@@ -2489,6 +2615,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
       ...(regionalCacheConfig === undefined ? {} : { regionalCacheConfig }),
       ...(volGrantKeys === undefined ? {} : { volGrantKeys }),
+      ...(l2Probe ? { l2Probe } : {}),
     });
   })
 
@@ -2603,6 +2730,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // POST /internal/hosts/:id/net-usage {agentInstanceId, records: [{sandboxId, epoch, egressBytes, final?}]}
+  //
+  // Cumulative egress counters per (sandbox, epoch) from this host's network
+  // accounting (egressMetering.ts). Answers with every record applied now or
+  // earlier; the host keeps (and resends) anything not acked. A malformed record
+  // is skipped rather than failing the batch, so one bad entry cannot wedge the
+  // host's spool.
+  .post('/:id/net-usage', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { NetUsageBody, ingestNetUsage } = await import('../egressMetering');
+    const parsed = NetUsageBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid net-usage body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    const { acked, skipped } = await ingestNetUsage(id, parsed.data.records);
+    if (skipped) console.warn(`[egress] host ${id} sent ${skipped} malformed net-usage record(s); not acked`);
+    return c.json({ acked });
+  })
+
   // POST /internal/hosts/:id/evictable-stop-snaps {olderThanMin, limit}
   //
   // Which of this host's stopped sandboxes may drop their LOCAL memory image.
@@ -2713,12 +2858,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       olderThanMin: z.number().int().min(5).max(60 * 24 * 30).default(180),
       limit: z.number().int().min(1).max(5000).default(500),
+      // The host's steady-state sweep: this side sets the lifetime
+      // (stopsnap.local_ttl_min). The host only sends it while its data disk
+      // has room; the disk-pressure path asks for an exact age instead.
+      steady: z.boolean().optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const olderThanMin = body.steady
+      ? Math.min(60 * 24, Math.max(5, Math.floor(cfgNumber(K.STOP_SNAP_LOCAL_TTL_MIN))))
+      : body.olderThanMin;
     const rows = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${hostId} AND deleted_at IS NULL AND state = 'stopped'
          AND stopped_at IS NOT NULL
-         AND stopped_at < now() - make_interval(mins => ${body.olderThanMin})
+         AND stopped_at < now() - make_interval(mins => ${olderThanMin})
          AND snap_refs_uploaded_at IS NOT NULL
          AND (snap_refs_uploaded_at >= stopped_at OR snap_refs_capture_token = snap_capture_token)
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -2728,7 +2880,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          AND COALESCE(snap_refs_mem_size, 0) > 0
        ORDER BY stopped_at ASC
        LIMIT ${body.limit}`) as any[];
-    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin: body.olderThanMin });
+    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin });
   })
 
   .post('/:id/commands/complete', async (c) => {
@@ -3741,6 +3893,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // but couldn't be restored (DB had no manifest entry). Now the row
     // appears as soon as the host-agent reports success, regardless of
     // whether the original HTTP request is still waiting.
+    if (origCmd?.op === 'sandbox.grow_disk' && origCmd.sandboxId) {
+      const { settleDiskGrow } = await import('../diskGrow');
+      await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)
+        .catch((e: any) => console.warn(`[hosts] grow_disk settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
+    }
+
     if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
       const r = (body.result ?? {}) as any;
       const payload = (origCmd.payload ?? {}) as any;
@@ -3748,6 +3906,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (snapId) {
         const { snapshots } = await import('../db/schema');
         const { sign: sigSign } = await import('../snapshotSig');
+        const { snapshotMeterFields } = await import('../snapshotMetering');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
         const envelope = manifestHash
@@ -3765,7 +3924,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           manifestKey: r.path ?? `local://${origCmd.sandboxId}/${snapId}`,
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
-          uniqueBytes: r.sizeBytes ?? 0,
+          // Only POST /:id/snapshot marks its command; a fork's source
+          // snapshot runs the same op unmarked and is never billed.
+          ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
         }).onConflictDoNothing();
       }
     }
@@ -3903,6 +4064,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           updateSet.buildLogs = `${updateSet.buildLogs ?? ''}\n[ratify] the rootfs never reached object storage, and this region cannot pin a template to host ${hostId} in the global catalogue — check PT_S3_* on the host, then rebuild`;
         }
       }
+      // The guest kernel this rootfs was built for: template-from-docker.sh
+      // embeds the modules of the builder's staged vmlinux and nothing else, so
+      // the template only boots on hosts with that guest kernel (guestKernel.ts).
+      // A fresh build only — a patch inherits its source's kernel (set when its
+      // row was admitted), and chunkify/boot_test re-ratify an existing build.
+      // NULL when the builder's agent does not report one: no constraint.
+      if (isDone && isBuildOp(origCmd?.op)) {
+        const [builder] = await db.select({ guestKernel: hosts.guestKernel })
+          .from(hosts).where(eq(hosts.id, hostId)).limit(1);
+        updateSet.guestKernel = builder?.guestKernel ?? null;
+      }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the
       // in-use check passes); an unconditional write here then RESURRECTED it:
@@ -3917,7 +4089,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // once, in the home database, and reaches every region by replication.
       const ratified = await dbGlobal.update(templates).set(updateSet)
         .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
-        .returning({ id: templates.id });
+        .returning({ id: templates.id, orgId: templates.orgId, createdBy: templates.createdBy });
+      // Build minutes: the final attempt of a build or patch that ended ready,
+      // or failed on the tenant's own input. Platform faults are forgiven, and
+      // so is a build deleted mid-way (nothing ratified). buildMetering.ts.
+      const billedOp = isBuildOp(origCmd?.op) || origCmd?.op === 'template.patch';
+      const outcome = updateSet.state === 'ready' ? 'ready' as const
+        : body.status === 'failed' && isTenantBuildFault(body.errorMessage, r.buildLogs) ? 'tenant_fault' as const : null;
+      // Off the response path: the meter retries a failed write in process
+      // (a lookup failure throws rather than forgive), and nothing it does can
+      // fail this completion.
+      if (billedOp && outcome && ratified.length && origCmd) {
+        const charge = {
+          commandId: origCmd.id, op: origCmd.op, templateId: boundTemplateId!,
+          orgId: ratified[0].orgId ?? null, userId: ratified[0].createdBy ?? null,
+          pickedAt: origCmd.pickedAt ?? null, finishedAt: new Date(), outcome,
+          activeMs: (body.result as any)?.buildActiveMs,
+        };
+        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild(charge))
+          .catch((e: any) => console.error(`[build-billing] ${charge.commandId} not metered: ${e?.message ?? e}`));
+      }
       // A build that reaches 'failed' here has already exhausted its transient-retry
       // budget OR was classified terminal (buildRetry.ts) — record it distinctly from
       // a first-blip cmd_failed so the timeline shows "we actually gave up", with the
@@ -4202,6 +4393,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, recorded: true });
   })
 
+  // The guest addresses claimed on this host by any resumable row, including
+  // archived ones the host cannot see (claimedGuestIps.ts). The agent sends the
+  // hash it holds; an unchanged set costs a few bytes. Read-only.
+  .post('/:id/claimed-ips', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = (await c.req.json().catch(() => null)) as null | { have?: string };
+    const set = await claimedGuestIps(hostId);
+    if (body?.have && body.have === set.hash) {
+      return c.json({ v: CLAIMED_IPS_VERSION, hash: set.hash, count: set.count, unchanged: true });
+    }
+    return c.json({ v: CLAIMED_IPS_VERSION, ...set });
+  })
+
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
     const auth = c.get('auth');
     // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.
@@ -4374,7 +4581,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Source host family — peers in the same family are the ones
         // whose CPUID can satisfy CH /restore on this snap. Anything
         // else is wasted bytes.
-        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region })
+        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region, pool: hostsTable.pool })
           .from(hostsTable).where(eq(hostsTable.id, hostId)).limit(1);
         if (!src || !src.family) return;
         const fanout = Math.max(0, Math.floor(cfgNumber(K.PEER_REPLICA_FANOUT)));
@@ -4385,19 +4592,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           );
           return;
         }
-        const peers = await db.select({
+        // And only peers that boot the template's guest kernel: a replica on any
+        // other host can never be resumed there (guestKernel.ts).
+        const { templates } = await import('../db/schema');
+        const [tk] = await db.select({ guestKernel: templates.guestKernel })
+          .from(sandboxes).innerJoin(templates, eq(templates.id, sandboxes.templateId))
+          .where(eq(sandboxes.id, sbxId)).limit(1);
+        const peers = (await db.select({
           id: hostsTable.id,
           region: hostsTable.region,
           lastHeartbeat: hostsTable.lastHeartbeat,
           metadata: hostsTable.metadata,
+          guestKernel: hostsTable.guestKernel,
         })
           .from(hostsTable)
           .where(and(
             eq(hostsTable.family, src.family),
             eq(hostsTable.region, src.region),
+            // Same host pool as the source (src/hostPools.ts): a replica is a
+            // future resume target, and a general box must never be warmed
+            // onto — and so resumed onto — a dedicated host.
+            eq(hostsTable.pool, src.pool),
             ne(hostsTable.id, hostId),
             eq(hostsTable.state, 'ready'),
-          ));
+          ))).filter((p) => guestKernelCompatible(tk?.guestKernel, p.guestKernel));
         if (peers.length === 0) return; // single-host family; nothing to warm
         let expectedReplicaBytes = 0;
         for (const raw of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {
@@ -5101,6 +5319,44 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // layer up. There is a test that compares the two byte for byte.
   //
   // MUST be listed in hostConfinement.ts ALLOWED (see the lease route).
+  // DIRECT TCP BINDINGS (directTcp.ts): the tcp exposures with `direct: true`
+  // of the sandboxes placed on this host, which the host's edge accepts itself.
+  // The edge polls this every few seconds with the host's own key and reports
+  // back activity and opened connections for those same sandboxes — the work
+  // the control-plane ingress does per connection when it is in the path.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/tcp-bindings', async (c) => {
+    const auth = c.get('auth');
+    // A host key acts only as its own host; an admin token (legacy shared-token
+    // fleets, operators) may ask for any host.
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    // `self`: the host this key is bound to. The edge polls as `self` with the
+    // per-host key, so it never has to know (or mis-know) its own id; a stale
+    // host-id file on a legacy host cannot send it to the wrong bindings.
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key; poll /internal/hosts/<host id>/tcp-bindings' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    if (!rateAllow(`tcp-bindings:${hostId}`, envFloat('PT_TCP_BINDINGS_RATE_PER_S', 2), envInt('PT_TCP_BINDINGS_BURST', 8))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = TcpBindingsBody.parse(await c.req.json().catch(() => ({})));
+    const rows = await directTcpRows(db, hostId);
+    // Activity and metering apply only to sandboxes this host actually holds:
+    // an id the SQL did not return is ignored, whatever the body claims.
+    const placed = new Map(rows.map((r) => [r.sbx_id, r]));
+    for (const id of new Set(body.active)) if (placed.has(id)) touchActivity(id);
+    for (const [id, n] of Object.entries(body.opened)) {
+      const r = placed.get(id);
+      if (!r) continue;
+      for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
+    }
+    return c.json({ bindings: bindingsFromRows(rows) });
+  })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');
     // HOST ONLY, and pinned to its own id, in the same fail-closed order as the

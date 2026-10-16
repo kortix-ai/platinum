@@ -76,7 +76,28 @@ export const MAX_SAMPLE_REQUESTS = 10_000_000;
  * is the whole reason a cell runtime wants it: a hibernated cell burns no CPU
  * and no RAM, so any time-based unit bills it at zero while it is doing work.
  */
-export type SamplePrices = { cpu: number; ram: number; storage: number; requests: number };
+export type SamplePrices = {
+  cpu: number; ram: number; storage: number; requests: number;
+  /** Per GB-HOUR for an archived sandbox's disk. Absent = the ordinary storage price. */
+  archivedStorage?: number;
+};
+
+/**
+ * How often an ARCHIVED sandbox's storage is settled, in seconds.
+ *
+ * Archived boxes outnumber live ones by two orders of magnitude and their shape
+ * never changes, so settling each one every 60s cycle would multiply the
+ * sampler's write load for nothing. They are picked up once their storage
+ * watermark is this old instead. Must stay below MAX_SAMPLE_SECS: a settlement
+ * that reaches the cap closes its segment as non-uniform, so a cadence at or
+ * past it would close and reopen every archived segment on every settlement.
+ */
+export const ARCHIVED_SETTLE_SECS = 600;
+
+/** The per-GB-hour price this state's disk is billed at. */
+export function storagePriceFor(state: string | null | undefined, prices: SamplePrices): number {
+  return state === 'archived' ? (prices.archivedStorage ?? prices.storage) : prices.storage;
+}
 
 /** The billable shape of a sandbox for one interval. */
 export type MeterShape = {
@@ -238,15 +259,15 @@ export function settledThroughMs(
 }
 
 /**
- * Where a running sandbox's COMPUTE is settled through after a sampler cycle.
+ * Where the sampler settles a resource (compute or storage) through after a cycle.
  *
  * `secs` is floor(elapsed), so settling through the sample instant stepped over
  * the 0-999 ms remainder every cycle and it was never billed (measured locally:
- * ~0.45% of all metered compute). Advancing by exactly the seconds billed carries
- * the remainder into the next cycle instead, where it is billed. Compute only:
- * the flushes and storage keep their exact-to-the-instant settlement, which
+ * ~0.45% of metered compute, ~0.8% of storage). Advancing by exactly the seconds
+ * billed carries the remainder into the next cycle instead, where it is billed.
+ * Sampler only: the flushes keep their exact-to-the-instant settlement, which
  * the stop/crash paths and the cutover boundary depend on; a remainder still
- * open when the sandbox stops is settled by that stop's flush.
+ * open when the sandbox stops (or is archived) is settled by that flush.
  */
 export function computeSettledThroughMs(
   baseMs: number, secs: number, sampledAtMs: number, baseSubMs: 0 | 1 = 0,

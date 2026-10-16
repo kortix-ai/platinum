@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -74,6 +75,43 @@ var snapshotRestorePublishHook = func(string) error { return nil }
 func lockSnapLifecycle(sandboxID string) func() {
 	mu := getSnapStagingLock(sandboxID)
 	mu.Lock()
+	return mu.Unlock
+}
+
+// How often a start still waiting for a sandbox's snapshot-lifecycle fence says
+// so. A var so tests need not wait it out.
+var snapLifecycleWaitLogEvery = 30 * time.Second
+
+// lockSnapLifecycleLogged is lockSnapLifecycle for sandbox.start: the same
+// fence, but a wait for it is never silent. A stop holds the fence for its whole
+// critical section, and a stop parked behind a hypervisor that cannot exit held
+// it for over a day (prod 2026-10-15/16): each start of that box logged
+// "op=sandbox.start" and then nothing until the control plane timed it out 5
+// minutes later. The wait itself is unchanged; it now names itself, and how
+// long it lasted.
+func lockSnapLifecycleLogged(sandboxID, what string) func() {
+	mu := getSnapStagingLock(sandboxID)
+	if mu.TryLock() {
+		return mu.Unlock
+	}
+	start := time.Now()
+	log.Printf("[host-agent] sandbox %s: %s waits for the snapshot lifecycle fence (another stop, upload or restore of this sandbox holds it)", sandboxID, what)
+	acquired := make(chan struct{})
+	go func() {
+		t := time.NewTicker(snapLifecycleWaitLogEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-acquired:
+				return
+			case <-t.C:
+				log.Printf("[host-agent] sandbox %s: %s STILL waiting for the snapshot lifecycle fence after %s", sandboxID, what, time.Since(start).Round(time.Second))
+			}
+		}
+	}()
+	mu.Lock()
+	close(acquired)
+	log.Printf("[host-agent] sandbox %s: %s got the snapshot lifecycle fence after %s", sandboxID, what, time.Since(start).Round(time.Millisecond))
 	return mu.Unlock
 }
 
@@ -495,7 +533,26 @@ func runSnapshotStartLifecycle(
 	fetchAuthoritative func() error,
 	resume func() (string, error),
 ) (snapshotStartLifecycleResult, error) {
-	unlock := lockSnapLifecycle(sandboxID)
+	return runSnapshotStartLifecycleBy(time.Time{}, sandboxID, jailDir, refs, fetchAuthoritative, resume)
+}
+
+// runSnapshotStartLifecycleBy is runSnapshotStartLifecycle for a command with a
+// control-plane deadline (start_deadline.go): once the fence is held, a start
+// whose deadline passed while it waited is refused without touching the VM. A
+// zero deadline (older control plane, tests) never expires.
+func runSnapshotStartLifecycleBy(
+	deadline time.Time,
+	sandboxID, jailDir string,
+	refs *SnapRefs,
+	fetchAuthoritative func() error,
+	resume func() (string, error),
+) (snapshotStartLifecycleResult, error) {
+	asked := time.Now()
+	unlock := lockSnapLifecycleLogged(sandboxID, "start")
+	if err := startDeadlineSpent(sandboxID, deadline, asked, time.Now()); err != nil {
+		unlock()
+		return snapshotStartLifecycleResult{}, err
+	}
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		unlock()
 		return snapshotStartLifecycleResult{}, fmt.Errorf("recover interrupted stop snapshot restore: %w", err)

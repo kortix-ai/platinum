@@ -62,6 +62,12 @@ test('top-orgs attributes lifecycle, logical storage, and safe inactive template
     inactive_ready_templates_7d: 4, inactive_ready_templates_30d: 2,
     never_used_ready_templates: 1, safe_inactive_ready_templates_7d: 3,
     safe_inactive_ready_template_source_bytes: 4000,
+    // Raw per-datacenter rows (jsonb_agg output): two DCs fold into eu-west.
+    regions: [
+      { region: 'us-east', running: 2, cpu: 4, ram: 2048 },
+      { region: 'nl-ams', running: 1, cpu: 2, ram: 1024 },
+      { region: 'fr-par', running: 1, cpu: 2, ram: 1024 },
+    ],
   }];
 
   const res = await app.request('/top-orgs.json');
@@ -76,6 +82,12 @@ test('top-orgs attributes lifecycle, logical storage, and safe inactive template
     safeInactiveReadyTemplates7d: 3, safeInactiveReadyTemplateSourceBytes: 4000,
   });
 
+  // DC codes fold up to the public region the admin UI shows, summed per region.
+  expect(body[0].regions).toEqual([
+    { region: 'us-east', running: 2, cpu: 4, ram: 2048 },
+    { region: 'eu-west', running: 2, cpu: 4, ram: 2048 },
+  ]);
+
   expect(renderedSql).toContain("s.state = 'failed-start'");
   expect(renderedSql).toContain("s.state != 'archived'");
   expect(renderedSql).toContain('snap_refs_rootfs_size');
@@ -83,6 +95,10 @@ test('top-orgs attributes lifecycle, logical storage, and safe inactive template
   expect(renderedSql).toContain("NOW() - INTERVAL '7 days'");
   expect(renderedSql).toContain("NOW() - INTERVAL '30 days'");
   expect(renderedSql).toContain('ref.template_id = t.id AND ref.deleted_at IS NULL');
-  expect(renderedSql.match(/org_pool_warm_internal/g)?.length).toBe(2);
+  // Three warm-pool guards now: sandbox_activity, template_activity, region_breakdown.
+  expect(renderedSql.match(/org_pool_warm_internal/g)?.length).toBe(3);
   expect(renderedSql).toContain('FULL OUTER JOIN template_activity');
+  expect(renderedSql).toContain('region_breakdown');
+  expect(renderedSql).toContain("GROUP BY s.org_id, COALESCE(s.region, 'unknown')");
+  expect(renderedSql).toContain('jsonb_agg');
 });

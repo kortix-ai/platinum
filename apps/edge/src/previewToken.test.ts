@@ -1,9 +1,8 @@
 // Proves the edge accepts platinum's preview header (`x-pt-preview-token`) plus
 // `x-pt-token` and `?t=`, that each carries a token which passes the real HMAC
-// verify, and that the retired `x-daytona-preview-token` header is NO LONGER
-// accepted (nothing sends it to platinum — comp exposes platinum previews with
-// `public:true` + a serviceKey bearer, never a preview token — so dropping it
-// breaks nothing).
+// verify, and that the Daytona SDKs' `x-daytona-preview-token` authenticates
+// too (the Daytona-compat API hands out these tokens; giga
+// compat.daytona_preview_token), at the lowest precedence.
 //
 // The token extraction under test is the real production one
 // (extractPreviewToken from ./previewToken, imported by src/server.ts). Mint +
@@ -65,12 +64,19 @@ test('x-pt-preview-token (platinum-branded, new) authenticates', async () => {
   expect(await verify(extracted!, SBX, PORT)).toBe(true);
 });
 
-test('retired x-daytona-preview-token is NOT accepted (returns null)', async () => {
+test('x-daytona-preview-token (what the Daytona SDKs send) authenticates', async () => {
   const token = await mint(SBX, PORT);
-  // The header carries a perfectly valid token, but the extractor no longer
-  // reads it — so the edge sees no token and returns `token-required`.
   const extracted = extractPreviewToken(new Headers({ 'x-daytona-preview-token': token }), url());
-  expect(extracted).toBeNull();
+  expect(extracted).toBe(token);
+  expect(await verify(extracted!, SBX, PORT)).toBe(true);
+});
+
+test('x-daytona-preview-token is read last: every Platinum carrier wins over it', async () => {
+  const day = await mint(SBX, PORT), ptp = await mint(SBX, PORT);
+  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': day, 'x-pt-preview-token': ptp }), url())).toBe(ptp);
+  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': day, 'x-pt-token': ptp }), url())).toBe(ptp);
+  const u = url(); u.searchParams.set('t', ptp);
+  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': day }), u)).toBe(ptp);
 });
 
 test('x-pt-token header authenticates', async () => {

@@ -141,6 +141,14 @@ func TestArchive_SkipsTheTarballOnlyAfterVerifyingRefs(t *testing.T) {
 	if !strings.Contains(body, "os.RemoveAll(src)") {
 		t.Fatal("the skip path does not drop the local jail — archive exists to free that disk")
 	}
+	// So must a tarball an earlier, interrupted attempt staged: the staging
+	// sweep keeps one with no S3 copy and no jail forever (320 GiB on prod,
+	// 2026-10-07).
+	skip := body[:strings.Index(body, "tarballSkipped")]
+	if !strings.Contains(skip[strings.LastIndex(skip, "os.RemoveAll(src)"):],
+		`os.Remove(filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst"))`) {
+		t.Fatal("the skip path leaves an earlier attempt's staging tarball behind — nothing else frees it")
+	}
 }
 
 //  5. Every refusal falls through to the tarball. This is what makes the change

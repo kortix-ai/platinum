@@ -77,6 +77,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	if c == nil {
 		return errVolUnavailable
 	}
+	volNoteSandbox(sandboxID)
 	disks := make([]volBootDisk, 0, len(mounts))
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volPrepareBoot mounts=%d%s", sandboxID, len(mounts), steps) }()
@@ -617,6 +618,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.mount %s%s", p.SandboxID, p.Mount.MountID, steps) }()
+	volNoteSandbox(p.SandboxID)
 	mi, err := c.Open(ctx, volSpec(p.SandboxID, p.Mount))
 	steps.mark("open")
 	if err != nil {
@@ -756,8 +758,15 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 					log.Printf("[host-agent] %s: %v", p.SandboxID, rerr)
 				}
 			}
-			if _, cerr := c.Close(ctx, p.MountID, mi.Generation, false, false); cerr != nil {
+			cr, cerr := c.CloseFull(ctx, p.MountID, mi.Generation, false, false, false)
+			if cerr != nil {
 				log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, cerr)
+			}
+			if cr.Dropped != "" {
+				// A tree too large to index: no retry saves it, so the detach
+				// goes through and the volume keeps its last commit.
+				volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted", Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+				return map[string]any{"finalCommit": nil, "warning": cr.Dropped}, nil
 			}
 			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
 			return nil, &vold.CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: true}
@@ -772,6 +781,9 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	if _, err := c.Close(ctx, p.MountID, mi.Generation, discard, false); err != nil {
 		log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, err)
+	}
+	if mi.ReadOnly {
+		volViewLogForget(p.MountID)
 	}
 	volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted"})
 	return map[string]any{"finalCommit": final}, nil
@@ -964,6 +976,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	next := vold.VolMount{MountID: mountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: mi.ReadOnly, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
 		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view), Drive: mi.Drive}
+	volNoteSandbox(sandboxID)
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		remount()
@@ -1010,6 +1023,7 @@ func volSwapReadOnly(ctx context.Context, sandboxID, apiSock string, mi vold.Mou
 	next := vold.VolMount{MountID: mi.MountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: true, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
 		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.View || view}
+	volNoteSandbox(sandboxID)
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		return nmi, next, err
@@ -1107,17 +1121,28 @@ type volPauseState struct {
 	notFrozen map[string]bool
 }
 
+// volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
+// never opened a device for is answered without asking the daemon.
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
+	mark, known := volKnownMark(sandboxID)
+	if !known {
+		return nil
+	}
 	c := volClient()
 	if c == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
 	defer cancel()
 	ms, err := c.Mounts(ctx, sandboxID)
 	if err != nil {
+		volDaemonSlow.Store(true)
 		log.Printf("[host-agent] %s: list volume mounts: %v", sandboxID, err)
 		return nil
+	}
+	volDaemonSlow.Store(false)
+	if len(ms) == 0 {
+		volForget(sandboxID, mark)
 	}
 	out := ms[:0]
 	for _, m := range ms {
@@ -1269,13 +1294,16 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			// has it: the overlay stays here, and only this host resumes it.
 			portable = false
 		}
+		dropped := ""
 		if c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			var err error
 			if m.View {
 				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
 			} else {
-				_, err = c.CloseStopped(ctx, m.MountID, m.Generation, false)
+				var cr vold.CloseResult
+				cr, err = c.CloseFull(ctx, m.MountID, m.Generation, false, false, true)
+				dropped = cr.Dropped
 			}
 			cancel()
 			if err != nil {
@@ -1289,6 +1317,12 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		// that no commit holds: the memory image cannot be paired with any
 		// commit of it, here or anywhere (resume cold-boots).
 		notFrozen := s.notFrozen[m.MountID]
+		if dropped != "" {
+			// The close dropped the writes no commit could save (a tree too
+			// large to index): the memory image holds them, the volume does
+			// not, so the resume cold-boots.
+			notFrozen, flushed = true, true
+		}
 		if notFrozen {
 			portable = false
 		}
@@ -1300,6 +1334,9 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		// already retired), and only the memory image is unusable, which
 		// vol-meta's NotFrozen says. Reported unflushed, the row stayed so
 		// for good, refusing the volume's delete and paging.
+		if dropped != "" {
+			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: dropped})
+		}
 		if !flushed {
 			why := "final commit at stop failed; retrying"
 			if notFrozen {
@@ -1346,15 +1383,21 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 // gone, so the retry goes through the merge path.
 func volCloseAll(sandboxID string, orphan bool) {
 	c := volClient()
-	if c == nil {
+	if c == nil || !volMayHaveMounts(sandboxID) {
+		volStopHelperListener(sandboxID)
 		return
 	}
 	for _, m := range volSandboxMounts(sandboxID) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		flushed, err := c.CloseStopped(ctx, m.MountID, m.Generation, orphan)
+		cr, err := c.CloseFull(ctx, m.MountID, m.Generation, false, orphan, true)
 		cancel()
+		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
+		}
+		if cr.Dropped != "" {
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+			continue
 		}
 		// The generation rides along: a boot that already re-pointed the
 		// mount at the next one (restore_from_backup on this host) must not
@@ -1368,11 +1411,14 @@ func volCloseAll(sandboxID string, orphan bool) {
 	if orphan {
 		// The sandbox is gone: a read-only view kept closed for its memory
 		// resume never will be.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
 		if ms, err := c.Mounts(ctx, sandboxID); err == nil {
 			for _, m := range ms {
 				if m.Closed && m.View {
 					_, _ = c.Close(ctx, m.MountID, m.Generation, true, false)
+				}
+				if m.ReadOnly {
+					volViewLogForget(m.MountID)
 				}
 			}
 		}
@@ -1442,6 +1488,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	if c == nil {
 		return false, errVolUnavailable
 	}
+	volNoteSandbox(sandboxID)
 	var opened []vold.VolMount
 	// Mounts reopened before one refused are closed again, never discarded:
 	// a reopened generation may carry overlays still waiting for S3.
@@ -1620,15 +1667,39 @@ func volPullToHead(sandboxID string, mounts []vold.VolMount) {
 	}
 }
 
-// volStashStart keeps a start's volMounts for the resume path.
+// volStashStart keeps a start's volMounts for the resume path. An empty list
+// is kept too: it says the sandbox has no mounts now, which a memory image
+// that still carries one must hear (volDetachedFromImage).
 func volStashStart(sandboxID string, mounts []vold.VolMount) {
 	volBootMu.Lock()
 	defer volBootMu.Unlock()
-	if len(mounts) == 0 {
-		delete(volPendingStart, sandboxID)
-		return
-	}
 	volPendingStart[sandboxID] = mounts
+}
+
+// volDetachedFromImage names a mount the memory image carries that the
+// start's mount set no longer has ("" when every one is still there, or when
+// no start set is known). The control plane ends a mount detached while the
+// sandbox is stopped, but the image still has it mounted in the guest:
+// restored, the guest keeps serving the detached volume at its path, its
+// writes still commit into the volume, and the path cannot be mounted again.
+// Such an image cannot be resumed; the start cold-boots on what is mounted now.
+func volDetachedFromImage(sandboxID string, metas []volMeta) string {
+	volBootMu.Lock()
+	start, known := volPendingStart[sandboxID]
+	volBootMu.Unlock()
+	if !known {
+		return ""
+	}
+	have := make(map[string]bool, len(start))
+	for _, m := range start {
+		have[m.MountID] = true
+	}
+	for _, m := range metas {
+		if !have[m.Mount.MountID] {
+			return m.Mount.MountID
+		}
+	}
+	return ""
 }
 
 func volTakeStart(sandboxID string) []vold.VolMount {

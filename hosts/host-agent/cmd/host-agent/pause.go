@@ -711,6 +711,21 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 	return out, err
 }
 
+// snapshotVsockCid reads the vsock cid out of a CH snapshot config, 0 when it
+// has none. For a stop-meta written before the meta carried the cid.
+func snapshotVsockCid(configPath string) uint32 {
+	var cfg struct {
+		Vsock *struct {
+			Cid uint32 `json:"cid"`
+		} `json:"vsock"`
+	}
+	b, err := os.ReadFile(configPath)
+	if err != nil || json.Unmarshal(b, &cfg) != nil || cfg.Vsock == nil {
+		return 0
+	}
+	return cfg.Vsock.Cid
+}
+
 // stopDiskOnly is the shared degraded-stop path: flush the guest fs, keep
 // the rootfs, take NO memory snapshot, and write a DiskOnly stop-meta so
 // /start cold-boots the kept disk. Used by warm-fork clones (always) and
@@ -1185,6 +1200,18 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start", token)
 	}
 
+	// RESERVE GATE. A memory image is written in full to the data disk. Writing
+	// it into the reserve takes the space running guests need for their own
+	// writes, so a stop that would do that stops disk-only instead.
+	ramForSnap := v.ramMb
+	if ramForSnap <= 0 {
+		ramForSnap = ramMbFromStopMeta(v.jailDir)
+	}
+	if reason := stopSnapshotReserveRefusal(ramForSnap); reason != "" {
+		log.Printf("[host-agent] sandbox %s: %s", sandboxID, reason)
+		return stopDiskOnly(sandboxID, v, reason, token)
+	}
+
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil {
 		return err
@@ -1283,7 +1310,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return fmt.Errorf("strip snapshot fs devices: %w", err)
 	}
 
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, FsFrozen: fsFrozen}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, Cid: v.vsockCid, FsFrozen: fsFrozen}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		// Keep the guest runnable; returning while CH stays paused would strand
@@ -1443,6 +1470,7 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 			}
 			defer release()
 			refs, err := uploadVMDirToS3(ctx, sandboxID, uploadDir)
+			uploaded, _ := takeUploadedChunks(refs.Generation)
 			if err != nil {
 				if errors.Is(ctx.Err(), context.Canceled) {
 					// Not a failure: a newer stop owns this sandbox now and our
@@ -1484,6 +1512,9 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				return
 			}
 			snapPushRetryForget(sandboxID)
+			if len(uploaded.memory) > 0 {
+				publishColdHints(sandboxID, jailDirSnap, uploaded)
+			}
 		}()
 		return true
 	}
@@ -1657,6 +1688,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 // It reports off-host rather than only logging: an unkillable VMM is not
 // self-correcting, and the address stays out of the pool until it dies.
 func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where string) {
+	noteWedgedVMM(sandboxID, survivors, where) // reported off-host on every heartbeat (wedged_vmm.go)
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
 		oct := (hi << 8) | lo
@@ -1705,13 +1737,54 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 // guest would sit on the OLD address anyway: the collision we are refusing, plus
 // a second slot burned. A failed-start naming the conflict is recoverable in one
 // /start (the scheduler can place it on another host); an invisible ARP fight
-// cost prod hours. The disk-only branch above is unaffected: it cold-boots
-// through startVM, which allocates a fresh address and boots the guest with it.
+// cost prod hours. A disk-only resume has no such constraint: it cold-boots, so
+// on a refusal it takes a fresh address instead of failing.
 //
 // Re-entrant on purpose: at-least-once command delivery makes a redelivered
 // sandbox.start normal, so a box already tracked at this address finds its OWN
 // reservation and proceeds rather than reporting a collision with itself.
 func reclaimGuestIP(sandboxID, ip string) (int, error) {
+	return claimGuestIP(sandboxID, ip, true, false)
+}
+
+// precheckResumeIP runs reclaimGuestIP's verdict WITHOUT taking the address.
+// The sandbox.start handler calls it before anything slow (the lifecycle lock,
+// the S3 snap fetch, volume reopen), so a start that reclaimGuestIP is going to
+// refuse is refused in microseconds instead of after the fetch.
+func precheckResumeIP(sandboxID, ip string) error {
+	_, err := claimGuestIP(sandboxID, ip, false, false)
+	return err
+}
+
+// precheckArrivingResumeIP is precheckResumeIP for a box whose memory image is
+// about to be fetched here from S3. Its image carries ip, so once the fetch
+// lands and registers that (reserveStoppedIPFromJail) it is a claimant like
+// any sibling, and an address only STOPPED boxes hold is no reason to refuse it.
+// Asked with the plain rule instead, it was refused for not yet having a claim
+// the fetch it was deciding on would have given it.
+//
+// PROD 2026-10-15 (24 h, five hosts): 242 starts refused "already reserved on
+// this host (live hypervisor or in-flight allocation)", 241 of them Kortix. In
+// every one the address was held by a stopped or archived box on that host,
+// never a live VM: 195 came after a sandbox.fetch_snap that registered no
+// claim, and 39 were this precheck refusing before the fetch. 31 of the boxes
+// never started again.
+//
+// Only the precheck relaxes. The real claim (reclaimGuestIP) still requires the
+// registered stop-meta, so a stale hint costs a wasted fetch, never a duplicate
+// address; a live occupant (no stopped owner set) is refused as before.
+func precheckArrivingResumeIP(sandboxID, ip string) error {
+	_, err := claimGuestIP(sandboxID, ip, false, true)
+	return err
+}
+
+// claimGuestIP is the one decision behind reclaimGuestIP (commit=true: take the
+// address) and precheckResumeIP (commit=false: only answer). One function so
+// the early refusal and the real one can never disagree. arriving is
+// precheckArrivingResumeIP's: answer as if the box already held the claim its
+// fetched stop-meta will register. It never takes an address.
+func claimGuestIP(sandboxID, ip string, commit, arriving bool) (int, error) {
+	arriving = arriving && !commit
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 {
 		return -1, nil
@@ -1741,7 +1814,16 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 	// 2026-08-05 outage, where DNS resolves, TCP dies, and the user reads it as
 	// "no internet".
 	if owners, ok := stoppedIPOwner[idx]; ok {
-		if _, mine := owners[sandboxID]; mine {
+		// A SIBLING counts as mine. owners is the set of STOPPED boxes holding the
+		// address, and a non-empty set proves no VM is on it (the takeover below
+		// wipes it). Every other box whose stop-snap carries the address
+		// (stopClaims) may therefore take it from a stopped holder. Refusing it
+		// was the prod symptom of 2026-10: after one sibling resumed and stopped,
+		// the hold named only that sibling, the rest read "reserved ... no tracked
+		// owner" and were re-placed across hosts (S3 fetch_snap, up to ~53 s).
+		_, mine := owners[sandboxID]
+		_, sibling := stopClaims[idx][sandboxID]
+		if mine || sibling || arriving {
 			// A RESERVATION IS NOT AN EVICTION ORDER. It means "no new create may
 			// take this address"; it never meant "I may take it back from a VM
 			// that is running on it right now".
@@ -1763,9 +1845,13 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 			if holder != "" {
 				return -1, fmt.Errorf("resume %s: guest IP %s was reserved for this sandbox but %s is running on it now — refusing to double-allocate", sandboxID, ip, holder)
 			}
-			// Taken for real now: drop every claimant, so a sibling that also
-			// carries this address in its stop-meta hits the normal refusal and
-			// is re-placed rather than colliding with the VM now using it.
+			if !commit {
+				return idx, nil
+			}
+			// Taken for real now: the stopped holders stop being holders, so a
+			// sibling that also carries this address hits the normal refusal
+			// while this VM runs on it. Their CLAIMS (stopClaims) stay: when this
+			// VM goes away allocIP must still not hand the address to a new box.
 			delete(stoppedIPOwner, idx)
 			usedIPs[idx] = true
 			return idx, nil
@@ -1780,7 +1866,9 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 		// mid-launch. Both are real occupants; neither is ours to take.
 		return -1, fmt.Errorf("resume %s: guest IP %s is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate", sandboxID, ip)
 	}
-	usedIPs[idx] = true
+	if commit {
+		usedIPs[idx] = true
+	}
 	return idx, nil
 }
 
@@ -1839,6 +1927,20 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		if img := guestKmodDiskMissing(filepath.Join(snapDir, "config.json")); img != "" {
 			log.Printf("[host-agent] sandbox %s: guest module disk %s is not on this host; cold-booting on head (memory image discarded)", sandboxID, img)
 			meta.DiskOnly = true
+		}
+	}
+	if !meta.DiskOnly {
+		if gone := volDetachedFromImage(sandboxID, volReadMetas(snapDir)); gone != "" {
+			log.Printf("[host-agent] sandbox %s: volume mount %s was detached while stopped but the memory image still has it mounted; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
+			meta.DiskOnly = true
+		}
+	}
+	// Refuse a doomed memory resume BEFORE the volume reopen below: reclaimGuestIP
+	// further down would refuse it too, but only after volumes were prepared
+	// and (on a cross-host start) after the whole snapshot was fetched.
+	if !meta.DiskOnly {
+		if err := precheckResumeIP(sandboxID, meta.IP); err != nil {
+			return "", err
 		}
 	}
 	if !meta.DiskOnly {
@@ -1901,18 +2003,37 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		if cid < 3 || cid > 99999999 {
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
+		// Boot on the address the box stopped with. settleStoppedIP held it for
+		// this sandbox at the stop, and only a resume onto it consumes that hold:
+		// a cold boot on a fresh allocIP address left the old one reserved for a
+		// box that no longer uses it, until the jail was deleted or the agent
+		// restarted. When it is no longer ours (a live VM took it), drop this
+		// box's claim and take a fresh one.
+		ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
+		if ipErr != nil {
+			log.Printf("[host-agent] sandbox %s: %v; cold-booting on a fresh address", sandboxID, ipErr)
+			dropStoppedIPClaim(sandboxID)
+			ipIdx = -1
+		}
+		rehold := func() {
+			if ipIdx >= 0 {
+				holdStoppedIP(sandboxID, ipIdx)
+			}
+		}
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		verr := volPrepareBoot(vctx, sandboxID, volTakeStart(sandboxID))
 		vcancel()
 		if verr != nil {
 			_ = os.Rename(src, live)
+			rehold()
 			return "", fmt.Errorf("disk-only resume: %w", verr)
 		}
 		timing.begin("disk_only_boot")
-		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, egress)
+		ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, ipIdx, egress)
 		if err != nil {
 			volAbortBoot(sandboxID)
 			_ = os.Rename(src, live) // restore the disk for a retry
+			rehold()
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
 		}
 		timing.begin("guest_ready")
@@ -1966,6 +2087,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
+	meterBindTap(sandboxID, meta.Tap, meta.IP)
 	// Re-apply the network policy onto the fresh TAP, before CH is relaunched.
 	//
 	// teardownTAP deletes the per-sandbox nft chain, so WITHOUT this a stop→start
@@ -2048,6 +2170,22 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 		return "", fmt.Errorf("mark stop snapshot memory image consumed: %w", cerr)
 	}
+	// Bulk-warm the memory image into the host page cache IN PARALLEL with the
+	// CH spawn/resume below. The UFFD restore otherwise faults the guest's
+	// working set page-by-page off disk; when the image has been evicted that
+	// cold demand-paging is the whole resume tail (prod 2026-10-14: local resume
+	// p50 2704 ms / p90 11.3 s, vs ~511 ms when the image is already hot, which
+	// is the only reason relocation-via-fetch_snap resumes are fast). This
+	// reproduces that warm cache locally. Fire-and-forget: it never blocks or
+	// fails the resume, no-ops when there is no local image to warm, and backs
+	// off under memory pressure (resume_prefault.go / _linux.go).
+	// …but the async warm alone loses the race to the guest: resume=true starts
+	// the vCPUs ~100-300 ms from here, and a freshly stopped image is 0 % resident
+	// (resume_warm_sync_linux.go). Read the cold image's data first, within a
+	// budget; the async WILLNEED below covers whatever the budget leaves.
+	timing.begin("memory_pagecache_warm")
+	warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+	warmStopSnapMemoryAsync(sandboxID, snapDir)
 	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
 	chLog := openLogShared(jailDir, "ch.log")
@@ -2074,10 +2212,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
 	}
 	// Track immediately so sweepOrphanCH doesn't reap us during the
-	// api.sock-wait + resume window.
+	// api.sock-wait + resume window. The cid rides along so this VM's next stop
+	// can persist it: a disk-only stop that loses it cold-boots on a random one.
+	cid := meta.Cid
+	if cid == 0 {
+		cid = snapshotVsockCid(filepath.Join(snapDir, "config.json"))
+	}
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, epoch: epoch}
+	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, vsockCid: cid, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, epoch: epoch}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd, epoch)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
@@ -2154,6 +2297,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	go startGuestNetKeepalive(sandboxID)
 	// A guest booted before the disk-backed /tmp moves onto it (guest_tmp.go).
 	go migrateGuestTmp(sandboxID)
+	go applyGuestBaseline(sandboxID)
 	timing.begin("post_ready")
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil

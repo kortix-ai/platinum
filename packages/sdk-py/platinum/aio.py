@@ -68,6 +68,13 @@ from . import (
     _to_sandbox_secrets,
     _to_secret,
     _to_secret_page,
+    # waited lifecycle calls — one definition of the continuation past the
+    # server's 60s hold, shared with the sync client.
+    _WAIT_CONTINUE_INTERVAL,
+    _poll_timeout,
+    _settled,
+    _terminal_message,
+    _wait_timeout_message,
 )
 
 from ._volumes import (
@@ -211,6 +218,8 @@ class _AsyncSandboxes:
                      region: Optional[str] = None,
                      runtime: Optional[str] = None,
                      worker: Optional[str] = None,
+                     pool: Optional[str] = None,
+                     pool_fallback: Optional[str] = None,
                      name: Optional[str] = None,
                      cpu: Optional[int] = None,
                      ram_mb: Optional[int] = None,
@@ -248,6 +257,7 @@ class _AsyncSandboxes:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
@@ -275,9 +285,14 @@ class _AsyncSandboxes:
             query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
+        started = time.time()
         r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                            host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
+                           host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+        if query is not None and r.get("state") != "running":
+            await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                  poll_past_deadline=False, last=r)
+        return sbx
 
     async def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
@@ -587,20 +602,46 @@ class AsyncSandbox:
         return await self.wait_state("running", timeout=timeout, interval=interval)
 
     async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+        """Async twin of ``Sandbox.wait_state``. Each poll is bounded by the
+        time left (and cancelled at the deadline), so the whole wait is bounded
+        by ``timeout``; cancelling the awaiting task stops it at once."""
+        return await self._wait_until(target, time.time() + timeout, interval)
+
+    async def _wait_until(self, target: str, deadline: float, interval: float, *,
+                          poll_past_deadline: bool = True,
+                          last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """See ``Sandbox._wait_until``."""
         if target == "paused":
             target = "stopped"  # a paused sandbox is reported as stopped
-        deadline = time.time() + timeout
+        path = f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}"
+        first = True
         while True:
-            last = await self.refresh()
-            st = last.get("state")
+            left = deadline - time.time()
+            if left <= 0 and not (first and poll_past_deadline):
+                break
+            first = False
+            poll = self._c.request("GET", path, timeout=_poll_timeout(self._c._http, left))
+            try:
+                # wait_for hard-cancels the poll at the deadline even if the
+                # transport would not time out on its own.
+                s = cast("dict[str, Any]", await (asyncio.wait_for(poll, left) if left > 0 else poll))
+            except (PlatinumTimeoutError, asyncio.TimeoutError):
+                if time.time() >= deadline:
+                    break  # the poll was cut because the budget ran out
+                raise
+            self.host_id = s.get("hostId", self.host_id)
+            self.name = s.get("name")
+            last = s
+            st = s.get("state")
             if st == target:
-                return last
+                return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
+                raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
             if time.time() + interval >= deadline:
                 break
             await asyncio.sleep(interval)
-        raise PlatinumTimeoutError(last, f"timeout waiting for {target} ({last.get('state')})")
+        last = last or {}
+        raise PlatinumTimeoutError(last, _wait_timeout_message(self.id, target, last))
 
     async def delete(self) -> None:
         await self._c.sandboxes.delete(self.id)
@@ -627,19 +668,31 @@ class AsyncSandbox:
                    wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", await self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
+            return r
+        s = await self._wait_until("stopped", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                   poll_past_deadline=False, last=r)
+        return _settled(r, s, self.id)
 
     async def start(self, wait_for_running: bool = False,
                     wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return cast("dict[str, Any]", await self._c.request(
+        started = time.time()
+        r = cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
+        if not wait or (isinstance(r, dict) and r.get("state") == "running"):
+            return r
+        s = await self._wait_until("running", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                   poll_past_deadline=False, last=r)
+        return _settled(r, s, self.id)
 
     async def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
                      disk_gb: Optional[int] = None) -> dict[str, Any]:
@@ -730,12 +783,14 @@ class AsyncSandbox:
     async def expose(self, port: int, public: Optional[bool] = None,
                      ttl_seconds: Optional[int] = None,
                      protocol: Optional[str] = None,
-                     proxy_protocol: Optional[bool] = None) -> dict[str, Any]:
+                     proxy_protocol: Optional[bool] = None,
+                     direct: Optional[bool] = None) -> dict[str, Any]:
         res = cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose",
                                      json=_compact({"port": port, "public": public,
                                                     "ttl_seconds": ttl_seconds,
                                                     "protocol": protocol,
-                                                    "proxy_protocol": proxy_protocol})))
+                                                    "proxy_protocol": proxy_protocol,
+                                                    "direct": direct})))
         # keep the local cache (and exposed_url()) in sync with this post-create expose
         entry: dict[str, Any] = {"port": port, "url": res.get("url"),
                                  "token": res.get("token"), "public": res.get("token") is None}

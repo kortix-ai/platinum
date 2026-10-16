@@ -1494,7 +1494,7 @@ func cpPostStatusCtx(ctx context.Context, path string, body, out any, timeout ti
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{Transport: cpTransport}).Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -2056,6 +2056,20 @@ func hydrationPendingLocked(id string) (bool, string) {
 	default:
 		return true, "unhydrated after restart (lease)"
 	}
+}
+
+// policyHydrationPending reports whether any recovered sandbox is still waiting
+// for its egress policy. Only that half matters to the network: guest IPv6
+// stays off until it is false (guestip6.go).
+func policyHydrationPending() bool {
+	hydration.RLock()
+	defer hydration.RUnlock()
+	for _, st := range hydration.m {
+		if !st.policy {
+			return true
+		}
+	}
+	return false
 }
 
 // pendingHydrationIDs lists the sandboxes still waiting on either half.

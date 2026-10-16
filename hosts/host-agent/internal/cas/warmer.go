@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // Warmer pre-fetches a chunked template's chunks into /var/platinum/data/cas-chunks/
@@ -222,7 +224,9 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 		}
 		// Pause inside the loop too — if a spawn burst starts we stop
 		// adding new S3 GETs but let in-flight ones finish.
-		if w.throttle() {
+		// A refused cache write would fetch the chunk and drop it, and the
+		// target would then be advertised as warmed with nothing cached.
+		if w.throttle() || (CacheAdmit != nil && !CacheAdmit()) {
 			throttled = true
 			break
 		}
@@ -269,6 +273,7 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 func (w *Warmer) fetchAndCache(ctx context.Context, chunkPrefix, sha string, expectedLen int) error {
 	gctx, gcancel := context.WithTimeout(ctx, 60*time.Second)
 	defer gcancel()
+	gctx = chunkclass.With(gctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseWarm})
 	_, _, err := w.materializer.fetchChunk(gctx, w.bucket, sha, expectedLen, chunkPrefix)
 	return err
 }

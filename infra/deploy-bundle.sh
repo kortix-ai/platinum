@@ -240,8 +240,15 @@ fi
 # without depending on a public mirror (azureedge has 404'd). The --filter
 # 'protect dist' rsync above means new files in dist/ don't sync — install
 # it explicitly here so a re-deploy refreshes it.
+# Its module set (dist/modules-<kver>.tar.zst — the durable bundle get-vmlinux.sh
+# writes on any host that staged that kernel) rides along, so a host whose apt
+# archive lacks the exact kernel can still stage it; see the installer's
+# "4b/10 guest kernel" stage in apps/api/src/server.ts.
 if [ -s /tmp/platinum-deploy/dist/vmlinux ]; then
   install -m 0644 /tmp/platinum-deploy/dist/vmlinux /opt/platinum/dist/vmlinux
+  for m in /tmp/platinum-deploy/dist/modules-*.tar.zst; do
+    if [ -s "\$m" ]; then install -m 0644 "\$m" /opt/platinum/dist/; fi
+  done
 fi
 
 # Always reconcile the preserved dependency tree with the committed lockfile.

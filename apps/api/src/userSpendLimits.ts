@@ -18,7 +18,8 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
-import { usagePeriod } from './usageSource';
+import { volumeUserPeriodSpend, volumeUserPeriodSql } from './volumeMeteringUsage';
+import { usagePeriod, usageMicros } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate } from './spendGatePolicy';
@@ -95,6 +96,54 @@ export function isUserOverLimit(orgId: string, userId: string, now = Date.now())
   return true;
 }
 
+// A member's period spend across every region: the larger of what this
+// database metered for them and the global billing_usage_period_user, which
+// every region's settlement outbox writes while the accumulator sink is on.
+// The org-level counterpart, and why it is the larger, is
+// spendLimits.orgPeriodSpendMicros. The volume side is the same pair for the
+// volumes this member created (volumes.created_by): this region's receipts
+// against volume_accrued_micros, each the larger on its own. The global side
+// includes this region's 'user' accruals still waiting in the settlement
+// outbox, exactly as the org figure does (pendingUserAccrualSql).
+export async function userPeriodSpendMicros(
+  orgId: string, userId: string, periodStartMs: number, ex: Executor = db,
+): Promise<number> {
+  const [local, localVolume, rows] = await Promise.all([
+    getUserSpendMicros(orgId, userId, periodStartMs, ex),
+    volumeUserPeriodSpend(orgId, periodStartMs, ex, userId),
+    ex.execute(sql`
+      WITH pend AS (${pendingUserAccrualSql(orgId, periodStartMs, userId)})
+      SELECT COALESCE(g.accrued_micros, 0) + COALESCE(p.micros, 0)            AS accrued_micros,
+             COALESCE(g.volume_accrued_micros, 0) + COALESCE(p.vol_micros, 0) AS volume_accrued_micros
+        FROM (SELECT 1) one
+        LEFT JOIN billing_usage_period_user g
+          ON g.org_id = ${orgId} AND g.user_id = ${userId}
+         AND g.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+        LEFT JOIN pend p ON p.user_id = ${userId}
+    `) as Promise<any[]>,
+  ]);
+  const g = rows[0];
+  return Math.round(Math.max(Number(local ?? 0), Number(g?.accrued_micros ?? 0))
+    + Math.max(localVolume.get(userId) ?? 0, Number(g?.volume_accrued_micros ?? 0)));
+}
+
+// This region's 'user' accruals not yet applied to billing_usage_period_user,
+// per member, split the way the shipper applies them (kind 'volume' to the
+// volume column). Same rule as spendLimits.pendingOrgAccruals: a claimed row is
+// already applied, and only unshipped rows are read.
+function pendingUserAccrualSql(orgId: string, periodStartMs: number, userId?: string) {
+  return sql`
+    SELECT o.user_id,
+           COALESCE(SUM(o.micros) FILTER (WHERE o.kind <> 'volume'), 0) AS micros,
+           COALESCE(SUM(o.micros) FILTER (WHERE o.kind = 'volume'), 0)  AS vol_micros
+      FROM billing_settlement_outbox o
+     WHERE o.shipped_at IS NULL AND o.target = 'user' AND o.org_id = ${orgId} AND o.user_id IS NOT NULL
+       ${userId === undefined ? sql`` : sql`AND o.user_id = ${userId}`}
+       AND o.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM billing_settlement_claims c WHERE c.key = o.key)
+     GROUP BY o.user_id`;
+}
+
 // Read a user's cap + their spend so far this period.
 export async function getUserLimit(orgId: string, userId: string): Promise<UserLimit> {
   const rows = (await db.execute(sql`
@@ -102,7 +151,7 @@ export async function getUserLimit(orgId: string, userId: string): Promise<UserL
      WHERE org_id = ${orgId} AND user_id = ${userId} LIMIT 1
   `)) as any[];
   const startMs = monthStartMs();
-  const spend = await getUserSpendMicros(orgId, userId, startMs);
+  const spend = await userPeriodSpendMicros(orgId, userId, startMs);
   const lim = rows[0]?.usage_limit_micros;
   return {
     usageLimitMicros: lim == null ? null : Number(lim),
@@ -168,7 +217,7 @@ export async function refreshUserOverLimit(
   }
   if (limit == null) { userOverLimitCache.delete(ck(orgId, userId)); return; }
   const startMs = monthStartMs();
-  const spend = await getUserSpendMicros(orgId, userId, startMs).catch(() => 0);
+  const spend = await userPeriodSpendMicros(orgId, userId, startMs).catch(() => 0);
   userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: startMs, at: Date.now() });
 }
 
@@ -208,17 +257,40 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
     // cpu/ram rows are not. A reader that forgets the divisor over-counts storage
     // by 3600x (see billing.storage.test.ts, which fences every reader). This is
     // enforcement (per-member cap), so it reads usagePeriod — EXACT, not
-    // apportioned — the same as getUserSpendMicros.
+    // apportioned — the same as getUserSpendMicros. Then, per member, the larger
+    // of that and every region's accruals, as userPeriodSpendMicros does.
     db.execute(sql`
-      SELECT user_id,
-             COALESCE(SUM(
-               CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                    ELSE quantity * unit_price_micros END
-             ), 0) AS micros
-        FROM ${usagePeriod(startMs)} usage_events
-       WHERE org_id = ${orgId}
-         AND user_id IS NOT NULL
-       GROUP BY user_id
+      WITH loc AS (
+        SELECT user_id,
+               COALESCE(SUM(${usageMicros()}), 0) AS micros
+          FROM ${usagePeriod(startMs)} usage_events
+         WHERE org_id = ${orgId}
+           AND user_id IS NOT NULL
+         GROUP BY user_id
+      ), gship AS (
+        SELECT user_id, accrued_micros AS micros, volume_accrued_micros AS vol_micros FROM billing_usage_period_user
+         WHERE org_id = ${orgId} AND period_start = ${new Date(startMs).toISOString()}::timestamptz
+      ), pend AS (
+        ${pendingUserAccrualSql(orgId, startMs)}
+      ), glob AS (
+        -- Every region's shipped accruals plus this region's still in the outbox.
+        SELECT COALESCE(gship.user_id, pend.user_id) AS user_id,
+               COALESCE(gship.micros, 0) + COALESCE(pend.micros, 0)         AS micros,
+               COALESCE(gship.vol_micros, 0) + COALESCE(pend.vol_micros, 0) AS vol_micros
+          FROM gship FULL JOIN pend ON pend.user_id = gship.user_id
+      ), vloc AS (
+        -- Volume receipts, by the member who created each volume. Per member,
+        -- the larger of these and glob.vol_micros, as userPeriodSpendMicros does.
+        ${volumeUserPeriodSql(orgId, startMs)}
+      ), sb AS (
+        SELECT COALESCE(loc.user_id, glob.user_id) AS user_id,
+               GREATEST(COALESCE(loc.micros, 0), COALESCE(glob.micros, 0)) AS micros,
+               COALESCE(glob.vol_micros, 0) AS vol_micros
+          FROM loc FULL JOIN glob ON glob.user_id = loc.user_id
+      )
+      SELECT COALESCE(sb.user_id, vloc.user_id) AS user_id,
+             COALESCE(sb.micros, 0) + GREATEST(COALESCE(vloc.micros, 0), COALESCE(sb.vol_micros, 0)) AS micros
+        FROM sb FULL JOIN vloc ON vloc.user_id = sb.user_id
     `) as Promise<any[]>,
   ]);
 
@@ -324,7 +396,7 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const spend = await getUserSpendMicros(orgId, userId, periodStartMs, ex);
+  const spend = await userPeriodSpendMicros(orgId, userId, periodStartMs, ex);
   // Stamped with the period it was computed for, so it cannot be served against
   // a different one.
   userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
@@ -334,6 +406,7 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
   if (!notify) return;
 
   let newMask = mask;
+  const sends: Array<{ bit: number; sent: Promise<boolean> }> = [];
   if (limit > 0) {
     for (const t of LIMIT_THRESHOLDS) {
       const at = Math.floor((limit * t.pct) / 100);
@@ -341,13 +414,49 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
         newMask |= t.bit;
         // Dispatched, not awaited: this loop runs inside the 60s billing sampler,
         // once per capped user, and awaiting a mail-provider round trip here put
-        // network latency on the fleet's billing cadence. Best-effort either way.
-        void notifyUserLimit(userId, t.pct, spend, limit).catch(() => {});
+        // network latency on the fleet's billing cadence. A failed send hands its
+        // claim back (releaseFailedUserAlerts) so a later sweep sends it again.
+        sends.push({ bit: t.bit, sent: notifyUserLimit(userId, t.pct, spend, limit).catch(() => false) });
       }
     }
   }
   if (newMask !== mask) {
     await db.execute(sql`UPDATE user_spend_limits SET alerted_mask = ${newMask} WHERE org_id = ${orgId} AND user_id = ${userId}`);
+  }
+  // Released only after the claim above is written, so a fast failure cannot be
+  // overwritten by it.
+  if (sends.length) void releaseFailedUserAlerts(orgId, userId, periodStartMs, sends);
+}
+
+// A failed send clears its own bit again, so the next sweep re-claims and
+// re-sends it, up to ALERT_MAX_ATTEMPTS per process; past that it stays claimed
+// and is logged. Same rule as spendLimits.ts releaseFailedAlerts.
+const ALERT_MAX_ATTEMPTS = 3;
+const alertAttempts = new Map<string, number>();
+
+async function releaseFailedUserAlerts(
+  orgId: string, userId: string, periodStartMs: number, sends: Array<{ bit: number; sent: Promise<boolean> }>,
+): Promise<void> {
+  for (const s of sends) {
+    const key = `${orgId}:${userId}:${periodStartMs}:${s.bit}`;
+    if (await s.sent) { alertAttempts.delete(key); continue; }
+    const attempts = (alertAttempts.get(key) ?? 0) + 1;
+    if (attempts >= ALERT_MAX_ATTEMPTS) {
+      alertAttempts.delete(key);
+      console.error(`[user-spend-limits] usage alert ${s.bit} for ${userId} in ${orgId} NOT delivered after ${attempts} attempts — giving up`);
+      continue;
+    }
+    alertAttempts.set(key, attempts);
+    try {
+      // Scoped to the period it was claimed in: a rollover in between has
+      // already reset the mask, and must not be touched.
+      await db.execute(sql`UPDATE user_spend_limits SET alerted_mask = alerted_mask & ~${s.bit}::int
+                            WHERE org_id = ${orgId} AND user_id = ${userId}
+                              AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz`);
+      console.warn(`[user-spend-limits] usage alert ${s.bit} for ${userId} in ${orgId} not delivered (attempt ${attempts}) — next sweep retries`);
+    } catch (e: any) {
+      console.warn(`[user-spend-limits] usage alert ${s.bit} for ${userId} in ${orgId}: release failed: ${e?.message ?? e}`);
+    }
   }
 }
 
@@ -361,9 +470,13 @@ async function userEmail(userId: string): Promise<string | null> {
   } catch { return null; }
 }
 
-async function notifyUserLimit(userId: string, pct: number, spend: number, limit: number): Promise<void> {
+// True when delivered, or when retrying cannot change the outcome (no address,
+// a deploy with no mail provider).
+async function notifyUserLimit(userId: string, pct: number, spend: number, limit: number): Promise<boolean> {
   const to = await userEmail(userId);
-  if (!to) return;
+  if (!to) return true;
   const m = renderUsageEmail({ kind: 'limit', pct, spendUsd: spend / 1_000_000, limitUsd: limit / 1_000_000, manageUrl: manageUrl(), recipientEmail: to });
-  await sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' }).catch(() => ({ sent: false }));
+  const r: { sent: boolean; skipped?: boolean } = await sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' })
+    .catch(() => ({ sent: false }));
+  return r.sent || !!r.skipped;
 }

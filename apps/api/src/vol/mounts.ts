@@ -6,7 +6,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -142,23 +142,35 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
     return hit;
   }
   const { ensureGateway } = await import('./gateway');
-  const { enqueueNow } = await import('./service');
+  const { enqueueHostCommand } = await import('../hostCommandPolicy');
+  const { wakeHost } = await import('../commandWake');
   const gw = await ensureGateway(vol);
-  const existing = await db.execute(sql`
-    SELECT id, status, result FROM host_commands
-     WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
-       AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
-       AND created_at > now() - interval '1 hour'
-     ORDER BY created_at DESC LIMIT 1
-  `) as any[];
-  let cmdId: string = existing[0]?.id;
-  if (!cmdId || existing[0].status === 'failed') {
-    const tooLarge = existing[0]?.result?.code === 'sub_path_too_large';
-    if (tooLarge) throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
-    cmdId = await enqueueNow(gw.id, 'volume.gateway.subimage', {
-      volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES),
-    });
-  }
+  // One derivation per (commit, subPath). Every mount of that folder asks at
+  // once after a new head (and each host retries while it is derived), and a
+  // look-then-enqueue without the lock let two callers both enqueue. The two
+  // builds then wrote different bytes to the same sub/ key, and a host that
+  // read the first one's sha got the second one's index.bin.
+  const lockKey = `vol-subimage:${vol.id}:${commit.id}:${subPath}`;
+  const { cmdId, enqueued } = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+    const existing = await tx.execute(sql`
+      SELECT id, status, result FROM host_commands
+       WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
+         AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
+         AND created_at > now() - interval '1 hour'
+       ORDER BY created_at DESC LIMIT 1
+    `) as any[];
+    if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
+    if (existing[0]?.result?.code === 'sub_path_too_large') {
+      throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
+    }
+    const id = await enqueueHostCommand({
+      hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES) },
+    }, tx);
+    return { cmdId: id, enqueued: true };
+  });
+  if (enqueued) wakeHost(gw.id);
   return waitUntil(subimageKey(vol.id), waitMs, async () => {
     const got = await subimageOf(vol.id, commit.id, subPath);
     if (got) return got;
@@ -229,8 +241,13 @@ async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: nu
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
   if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);
-  // An expired commit is still whole until it is purged: a mount pins it again.
-  if (c.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, c.id));
+  // A commit retention let go is refused, not revived: mounting it would take
+  // it back out of retention (and storage billing) before any mount exists,
+  // and the sweep may already have reclaimed its blocks. A tag or a restore
+  // claims its data back first and keeps it on purpose.
+  if (c.expiredAt) {
+    throw new VolConflict(409, 'ref_expired', `commit ${c.id} has expired under volume ${vol.name}'s retention; tag or restore it to mount it again`, { volume: vol.name, ref: s.ref });
+  }
   let commit: CommitRef = refOf(c);
   if (s.subdir) {
     const derived = await ensureSubimage(vol, c, s.subdir, subimageWaitMs);
@@ -570,7 +587,7 @@ async function headRefFor(row: MountRow, ex: Tx): Promise<{ ref: CommitRef; base
 /** A pinned mount's image: its own commit (the derived image for a sub_path mount), never the head. */
 export async function pinnedRefFor(row: MountRow, ex: Tx = db): Promise<{ ref: CommitRef; base: string } | null> {
   const c = row.pinnedCommitId ? await commitById(row.pinnedCommitId, ex) : null;
-  if (!c || c.purgedAt) return null;
+  if (!c || c.volumeId !== row.volumeId || c.purgedAt) return null;
   if (!row.subPath) return { ref: refOf(c), base: c.id };
   const derived = await subimageOf(row.volumeId, c.id, row.subPath, ex);
   return derived ? { ref: derived, base: c.id } : null;

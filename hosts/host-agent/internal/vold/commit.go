@@ -159,6 +159,11 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 	base := m.BaseRef().CommitID
 	res := CommitResult{CommitID: base, Outcome: "noop", HeadCommitID: base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	for {
+		if m.tooLarge.Load() {
+			if err := m.foldStuck(); err != nil {
+				return res, err
+			}
+		}
 		e := m.oldestFrozen()
 		if e == nil {
 			if res.Ref == nil {
@@ -383,13 +388,45 @@ func (m *Mount) probeGuest() {
 // with the merge's pace instead of queueing behind it.
 const driveMergesInFlight = 3
 
+// driveLogMergesInFlight is the same bound for a mount on the drive change
+// log. Its commits are what put its edits on the log, so pacing them by the
+// merge put the merge's latency (seconds, and minutes while a gateway
+// restarts or S3 is away) back in front of every edit the log carries. The
+// gateway folds a mount's chain of jobs into one apply, so the merge's work
+// grows with the paths changed, not with the commits: one merge batch's worth
+// may wait before the mount's commits slow to the merge's pace.
+const driveLogMergesInFlight = 64
+
+// driveLogFlushGap spaces a drive-log mount's flush commits by how far its
+// merges are behind: half a second per side commit still waiting for its
+// merge (at least one), at most driveLogFlushGapMax (a merge outage, when
+// the jobs pile up, costs an edit at most two seconds more). They no longer stop
+// for the merge (driveLogMergesInFlight), and a busy guest flushes all the
+// time: committing at every flush doubled the volume's merge jobs, the merge
+// fell behind (6.8 s p50 from commit to head on the rig, against 1.5 s), and
+// every sync settling against head held the mount's commits longer. Spaced
+// by the backlog, a mount's commits keep its edits flowing onto the log
+// while the merge keeps up, and slow down with it when it does not.
+func (m *Mount) driveLogFlushGap() time.Duration {
+	return min(driveLogFlushGapMin*time.Duration(max(1, len(m.pendingJobs()))), driveLogFlushGapMax)
+}
+
+const (
+	driveLogFlushGapMin = 500 * time.Millisecond
+	driveLogFlushGapMax = 2 * time.Second
+)
+
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
 func (m *Mount) mergeBehind() bool {
 	if !m.st.Drive || m.closed.Load() {
 		return false
 	}
-	return len(m.pendingJobs()) >= driveMergesInFlight
+	limit := driveMergesInFlight
+	if m.st.Policy.DriveLog {
+		limit = driveLogMergesInFlight
+	}
+	return len(m.pendingJobs()) >= limit
 }
 
 // awaitOldestJob follows the mount's oldest queued side commit until its
@@ -445,8 +482,15 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
 	}
 	res, err = m.drainFrozen(ctx)
+	var stuck error
 	if err != nil {
-		return res, err
+		if !treeTooLarge(err) || !o.syncsGuest() && m.activeClean(true) {
+			return res, err
+		}
+		// The oldest epoch holds a tree too large to index, and no newer
+		// one to fold it into: take the guest as it is now (it may have
+		// shrunk the tree), which drainFrozen then folds that epoch into.
+		stuck = err
 	}
 	// A background commit looks at the active epoch as it stands. An explicit
 	// one, and a drive sync's, must not: whatever the guest wrote may still
@@ -455,7 +499,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// A clean device may still owe a removed copy (carrierWanted): only a
 	// guest sync or freeze can say it is clean as of now.
 	if !o.syncsGuest() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
-		return res, nil
+		return res, stuck
 	}
 	t0 := time.Now()
 	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
@@ -469,6 +513,13 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	if err != nil {
 		m.noteFailure(err)
 		return res, err
+	}
+	if stuck != nil {
+		if e == nil {
+			return res, stuck
+		}
+		e.pause = pause
+		return m.drainFrozen(ctx)
 	}
 	if e != nil {
 		e.pause = pause
@@ -760,6 +811,23 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
+	if idxErr == nil && st.Policy.DriveLog && st.SubPath == "" && !e.carrier && e.logEarly != indexSha {
+		// The entries a receiver applies from the entry alone (a small
+		// file's bytes, a removal, a folder made or removed) go on the log
+		// now, while the blocks still upload: the control plane holds them
+		// durably, and takes them before the commit it has not recorded yet.
+		// Everything else waits for the commit, below.
+		var early []LogChange
+		for _, c := range idx.LogChanges {
+			if c.SelfContained() {
+				early = append(early, c)
+			}
+		}
+		if len(early) > 0 {
+			e.logEarly = indexSha
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, Entries: early})
+		}
+	}
 	var meta []MetaObject // sent inline
 	if idxErr == nil && e.carrier && len(idx.Removed) == 0 {
 		// The guest still has every copy: settled, and nothing to carry.
@@ -906,6 +974,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	m.st.LastCommitAt = now
 	wasUnflushed := !m.st.UnflushedAt.IsZero()
 	m.st.UnflushedAt = time.Time{}
+	if m.tooLarge.Swap(false) {
+		log.Printf("[vold] %s commit %s saved the folder tree again: no longer degraded", m.key(), e.commitID)
+	}
 	baseImage := m.st.BaseRef.ImageSha
 	_ = m.saveStateLocked()
 	m.stMu.Unlock()
@@ -936,7 +1007,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			// Only on L1/L2 until the PUTs land: the merge carries it.
 			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))
 		} else {
-			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: idx.LogChanges})
+			// The early append's rows are reused (keyed by commit and path);
+			// one it could not deliver lands now, through the commit.
+			entries := make([]LogChange, len(idx.LogChanges))
+			for i, c := range idx.LogChanges {
+				entries[i] = c.plain()
+			}
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: entries})
 		}
 	}
 	return res, nil
@@ -1486,14 +1563,23 @@ func (m *Mount) noteFailure(err error) {
 	since := time.Since(m.st.UnflushedAt)
 	m.stMu.Unlock()
 	log.Printf("[vold] %s commit failed (%s unflushed): %v", m.key(), since.Round(time.Second), err)
-	if since > time.Minute {
+	tooLarge := treeTooLarge(err)
+	first := tooLarge && m.tooLarge.CompareAndSwap(false, true)
+	if first {
+		// No retry fixes this on its own: say so now, once, not after 15
+		// minutes and every hour.
+		st := m.snapshotState()
+		m.d.alert("vold.mount_tree_too_large", fmt.Errorf("a volume mount's folder tree is too large to save; its changes are not saved until the tree shrinks: %w", err),
+			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID})
+	}
+	if since > time.Minute || first {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			m.report(ctx)
 		}()
 	}
-	if since > 15*time.Minute {
+	if since > 15*time.Minute && !tooLarge {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
 		now := time.Now().UnixNano()
@@ -1549,6 +1635,10 @@ func (m *Mount) report(ctx context.Context) {
 	}
 	s := m.Stats()
 	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError, Generation: s.Generation}
+	if m.tooLarge.Load() {
+		r.Code = TreeTooLargeCode
+		r.Error = treeTooLargeMsg + ": " + r.Error
+	}
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
 	}
@@ -1556,6 +1646,11 @@ func (m *Mount) report(ctx context.Context) {
 		r.LastCommitAt = s.LastCommitAt.UTC().Format(time.RFC3339Nano)
 	}
 	switch {
+	case s.Unflushed && m.tooLarge.Load() && !s.Closed:
+		// Degraded, still attached: the error says so, and the mount stays
+		// one an API commit (the way out once the guest shrank the tree)
+		// is taken for.
+		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
 	case s.Closed:
@@ -1631,6 +1726,10 @@ func (m *Mount) loop() {
 		// probeAt is when a drive-log mount's guest is asked for its
 		// unsynced writes next (driveProbeEvery).
 		probeAt time.Time
+		// What a commit waited for since the device went dirty (the
+		// cadence line): a sync's hold, or the mount's merges.
+		waitFrom, lastIter time.Time
+		heldFor, behindFor time.Duration
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -1658,6 +1757,9 @@ func (m *Mount) loop() {
 			if next := lastStart.Add(minInterval()); next.After(at) {
 				at = next
 			}
+			if next := lastStart.Add(m.driveLogFlushGap()); m.st.Policy.DriveLog && next.After(at) {
+				at = next
+			}
 			if flushAt.IsZero() || at.Before(flushAt) {
 				flushAt = at
 				// The tick is too coarse for the debounce: wake at flushAt.
@@ -1670,6 +1772,14 @@ func (m *Mount) loop() {
 		now := time.Now()
 		ls := m.ls.Load()
 		pending := len(ls.frozen) > 0
+		if !waitFrom.IsZero() {
+			if dt := now.Sub(lastIter); m.held(now) {
+				heldFor += dt
+			} else if m.mergeBehind() {
+				behindFor += dt
+			}
+		}
+		lastIter = now
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
@@ -1678,6 +1788,9 @@ func (m *Mount) loop() {
 			dirtySince = time.Time{}
 		} else if dirtySince.IsZero() {
 			dirtySince = now
+		}
+		if realDirty && waitFrom.IsZero() {
+			waitFrom = now
 		}
 		if m.closed.Load() && len(waiters) == 0 && m.settled() {
 			m.closeStop()
@@ -1696,10 +1809,23 @@ func (m *Mount) loop() {
 			}
 			continue
 		}
+		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
+			// A drive-log mount's flush gap follows its merges
+			// (driveLogFlushGap): its oldest one is followed as it lands.
+			m.awaitOldestJob()
+		}
 		due := false
 		reason := "background"
 		o := CommitOpts{NoFreeze: m.closed.Load()}
 		switch {
+		case m.tooLarge.Load() && !m.closed.Load() && now.Before(retryAt) && !anyExplicit(waiters):
+			// Backing off a tree too large to index: only an explicit
+			// commit (the API, a pull, a detach or stop) tries before
+			// retryAt. A sync's waiter is answered now, not held for minutes.
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrTreeTooLarge}
+			}
+			waiters = nil
 		case m.held(now):
 			// A sync is writing into the guest; the waiters keep.
 		case len(waiters) > 0 && (now.After(lastStart.Add(minInterval())) || anyFinal(waiters)):
@@ -1711,6 +1837,9 @@ func (m *Mount) loop() {
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
 				o.Unmounted = o.Unmounted || w.opts.Unmounted
 			}
+		case m.closed.Load() && m.tooLarge.Load():
+			// Closed: one more try now, then the changes are dropped below.
+			due, reason = true, "close"
 		case pending && !retryAt.IsZero() && now.After(retryAt):
 			due, reason = true, "retry"
 		case pending && retryAt.IsZero():
@@ -1778,8 +1907,14 @@ func (m *Mount) loop() {
 		ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "c/"+m.key()), 10*time.Minute)
 		res, err := m.runCommit(ctx, o)
 		cancel()
+		if !waitFrom.IsZero() && m.st.Drive {
+			log.Printf("[perf] vold %s cadence %s: dirty=%s held=%s behind=%s commit=%s %s", m.key(), reason,
+				now.Sub(waitFrom).Round(time.Millisecond), heldFor.Round(time.Millisecond), behindFor.Round(time.Millisecond),
+				time.Since(now).Round(time.Millisecond), res.Outcome)
+		}
+		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
-			backoff = min(max(2*backoff, time.Second), 30*time.Second)
+			backoff = commitBackoff(backoff, treeTooLarge(err))
 			retryAt = time.Now().Add(backoff)
 			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, backoff)
 		} else {
@@ -1826,6 +1961,23 @@ func (m *Mount) loop() {
 				return
 			}
 		}
+		if err != nil && m.closed.Load() && treeTooLarge(err) {
+			// The VM is gone and the tree still cannot be indexed: no retry
+			// will save these changes, and keeping them kept the volume busy
+			// for good. The volume stays at its last commit.
+			msg := m.dropTooLarge()
+			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if m.d.cfg.CP != nil && !m.reopened.Load() {
+				st := m.snapshotState()
+				if rerr := m.d.cfg.CP.ReportMount(rctx, st.MountID, MountReport{State: "unmounted", Generation: st.Generation, Code: TreeTooLargeCode, Error: msg}); rerr != nil {
+					log.Printf("[vold] %s report the drop: %v", m.key(), rerr)
+				}
+			}
+			rcancel()
+			m.closeStop()
+			m.d.retire(m)
+			return
+		}
 		if err != nil && m.closed.Load() && volumeGone(err) {
 			// The control plane deleted the volume: this closed mount's data
 			// has nowhere to land, ever. Retrying kept its overlays on disk,
@@ -1839,6 +1991,57 @@ func (m *Mount) loop() {
 			return
 		}
 	}
+}
+
+// TreeTooLargeCode classifies a mount whose folder tree is too large to index.
+const TreeTooLargeCode = "tree_too_large"
+
+const treeTooLargeMsg = "tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover)"
+
+// ErrTreeTooLarge answers a sync's commit while the mount backs off.
+var ErrTreeTooLarge = coded(TreeTooLargeCode, "the volume's folder tree is too large to save")
+
+// treeTooLarge reports a commit the index refused because the folder tree is
+// too large to walk (volimg.ErrWalkTooLarge, whose text crosses the index).
+func treeTooLarge(err error) bool {
+	return err != nil && (errors.Is(err, ErrTreeTooLarge) || strings.Contains(err.Error(), "too large to index"))
+}
+
+// commitBackoff is the wait before retrying a failed commit: up to 30 s,
+// or, for a tree too large to index (which only the guest deleting files
+// fixes), 30 s doubling to 15 minutes.
+func commitBackoff(prev time.Duration, tooLarge bool) time.Duration {
+	if tooLarge {
+		return min(max(2*prev, 30*time.Second), 15*time.Minute)
+	}
+	return min(max(2*prev, time.Second), 30*time.Second)
+}
+
+func anyExplicit(ws []*commitWaiter) bool {
+	for _, w := range ws {
+		if w.opts.explicit() {
+			return true
+		}
+	}
+	return false
+}
+
+// dropTooLarge records that the changes since the last commit are dropped
+// because the tree is too large to save, and returns the warning.
+func (m *Mount) dropTooLarge() string {
+	st := m.snapshotState()
+	msg := fmt.Sprintf("tree_too_large: the folder tree was too large to save; the changes since commit %s were dropped and the volume keeps that commit", st.LastCommitID)
+	m.dropped.Store(&msg)
+	log.Printf("[vold] %s WARNING: %s", m.key(), msg)
+	return msg
+}
+
+// Dropped is the warning of a close that dropped unsaveable changes, or "".
+func (m *Mount) Dropped() string {
+	if p := m.dropped.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // volumeGone reports a control plane answer that the mount's volume no
@@ -1984,6 +2187,13 @@ func (m *Mount) makeDurable() error {
 // Close stops the device. A clean (or discarded) mount's state is removed;
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	if !o.Discard && !o.KeepView && !m.st.ReadOnly && m.tooLarge.Load() {
+		// The last commit (a detach's or a stop's final one) could not index
+		// the tree: keeping the overlays would retry for good and hold the
+		// volume busy. They go; the volume keeps its last commit.
+		m.dropTooLarge()
+		o.Discard = true
+	}
 	if o.Discard && !m.closed.Load() {
 		// Stop the commit loop before the mount reads as closed: a closed
 		// mount is never held, so a flush left by the guest unmount's

@@ -138,7 +138,7 @@ func TestEvictSkipsSandboxWithCommandInFlight(t *testing.T) {
 	defer func() { evictableStopSnaps = prevFn }()
 	const id = "sbx_ev_busy"
 	snap := stagedStopped(t, id, true)
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{id}, nil }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return []string{id}, nil }
 
 	// A sandbox.start past its resume has released the lifecycle lock but is
 	// still in flight: eviction must leave the snapshot alone.
@@ -157,7 +157,9 @@ func TestEvictSkipsSandboxWithCommandInFlight(t *testing.T) {
 
 	// The busy check is repeated under both locks, after the TryLocks.
 	src := strippedSrc(t, "stopsnap_evict.go")
-	fn := src[strings.Index(src, "func evictPushedStopSnaps("):]
+	// evictPushedStopSnaps and evictSteadyStateStopSnaps are thin entry points;
+	// the locking and the busy re-check live in evictStopSnaps.
+	fn := src[strings.Index(src, "func evictStopSnaps("):]
 	fn = fn[:strings.Index(fn, "\n}")]
 	lifecycleLock := strings.Index(fn, "lifecycle.TryLock()")
 	recheck := strings.LastIndex(fn, "sandboxBusy(id)")
@@ -300,6 +302,47 @@ func TestCopyHandlersPrepareTheJailUnderTheLifecycleLock(t *testing.T) {
 	}
 	if !strings.Contains(sourceCase(t, "sandbox.transfer"), "transferRsyncArgs(") {
 		t.Fatal("sandbox.transfer does not apply the candidate excludes")
+	}
+}
+
+// Regression guard for the restore/extract I/O-priority gap (2026-10-13). The
+// COMPRESS side (archiveTarArgs) was ioniced to the idle class so archiving a
+// box could not CPU/disk-starve serving VMs; the EXTRACT side — sandbox.unarchive
+// and sandbox.restore_from_backup — wrote a multi-GB rootfs with a bare
+// `tar -I "zstd -T0" -xf` at the DEFAULT best-effort I/O class, the same class a
+// co-resident guest's cold-boot virtio-blk reads use. A box being loaded onto a
+// host therefore stomped every boot already running there — the dominant tail on
+// archived-session loads and on new sessions that land on a receiving host. Both
+// extracts must go through restoreTarArgs, the idle-ionice mirror of
+// archiveTarArgs.
+func TestRestoreAndUnarchiveExtractAtIdleIOPriority(t *testing.T) {
+	for _, op := range []string{"sandbox.unarchive", "sandbox.restore_from_backup"} {
+		body := sourceCase(t, op)
+		if !strings.Contains(body, "restoreTarArgs(") {
+			t.Fatalf("%s extracts without restoreTarArgs — a boot-priority extract starves co-resident guest boots", op)
+		}
+		if strings.Contains(body, `"zstd -T0", "-xf"`) {
+			t.Fatalf("%s still extracts with a bare default-I/O `tar -I \"zstd -T0\" -xf`", op)
+		}
+	}
+	args := strings.Join(restoreTarArgs("/x.tar.zst", "/dst"), " ")
+	for _, want := range []string{"ionice -c 3", "zstd -T2", "-xf /x.tar.zst", "-C /dst"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("restoreTarArgs missing %q: got %q", want, args)
+		}
+	}
+}
+
+// A FOREGROUND user create/resume must NOT idle its own CAS materialize — that
+// fetch is exactly what the user is waiting on. Only a BACKGROUND materialize
+// (warm/prewarm/rebalance-migrate target-pull) idles its I/O so it yields to a
+// co-resident guest boot. backgroundLowerIO encodes that split (2026-10-13).
+func TestBackgroundLowerIOOnlyIdlesBackground(t *testing.T) {
+	if backgroundLowerIO(false) != nil {
+		t.Fatal("foreground materialize must not lower I/O priority — it is the boot the user is waiting on")
+	}
+	if backgroundLowerIO(true) == nil {
+		t.Fatal("background materialize must idle its I/O so it yields to co-resident guest boots")
 	}
 }
 

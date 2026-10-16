@@ -55,6 +55,9 @@ class ExposedPort(BaseModel):
     host: str | None = Field(None, description='tcp only: the hostname to connect to.')
     public_port: int | None = Field(None, description='tcp only: the port to connect to. Stable across re-exposes of the same port.')
     proxy_protocol: bool | None = Field(None, description='tcp only: the guest receives a PROXY v1 line with the client address.')
+    direct: bool | None = Field(None, description='tcp only: the port is also open on the host that runs the sandbox.')
+    direct_host: str | None = Field(None, description='tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.')
+    direct_url: str | None = Field(None, description='tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.')
 
 
 class ExecResult(BaseModel):
@@ -570,6 +573,9 @@ class SandboxState(BaseModel):
     diskGb: int
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
+    pool: str | None = Field(None, description='Host pool the create asked for (`pool`); null = none, the general fleet only.')
+    poolFallback: str | None = Field(None, description="The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox.")
+    placedPool: str | None = Field(None, description="Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed.")
     vsockCid: int | None = None
     internalIp: str | None = None
     exposedPorts: list[int] | None = None
@@ -590,5 +596,8 @@ class SandboxCreated(BaseModel):
     host_id: str | None = None
     via: str | None = None
     warm: bool | None = None
+    pool: str | None = Field(None, description='Host pool requested; null = none.')
+    pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
+    placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
     exposed: list[ExposedPort] | None = None
     volume_mounts: list[VolumeMount] | None = None

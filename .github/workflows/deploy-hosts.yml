@@ -78,6 +78,8 @@ on:
       - 'infra/test/verify-fleet-list.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
+      - 'infra/scripts/ensure-direct-tcp-firewall.sh'
+      - 'infra/test/ensure-direct-tcp-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'
       - 'infra/test/promote-host-secret-carrier.test.sh'
@@ -117,6 +119,12 @@ on:
         default: false
       roll_token:
         description: 'Opaque control-plane correlation token for an exact one-host roll; leave blank for an operator-initiated run.'
+        required: false
+      ch:
+        description: 'Cloud Hypervisor: none (leave it), patched (build infra/ch patches 0001-0005 and install before the agent restart), prev (roll back to the binary the last install replaced). Use with hosts=<one ip> for a canary.'
+        type: choice
+        options: [none, patched, prev]
+        default: none
         required: false
 
 concurrency:
@@ -322,6 +330,18 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' }}
         run: infra/build-host-binaries.sh
 
+      - name: Build the patched Cloud Hypervisor (ch=patched)
+        # deploy-hosts.sh never replaces CH, so a CH fix had no path to a running
+        # fleet (prod 2026-10-16: patches/0005, the uffd unregister-before-close
+        # fix for VMMs wedged forever in exit_mm). build-patched-ch.sh hard-gates
+        # every patch; deploy-ch.sh re-checks the markers before and after install.
+        if: ${{ github.event.inputs.edge_only != 'true' && inputs.ch == 'patched' }}
+        run: |
+          set -euo pipefail
+          bash infra/ch/build-patched-ch.sh
+          test -x infra/ch/cloud-hypervisor
+          sha256sum infra/ch/cloud-hypervisor
+
       - name: Verify exact control-plane candidate before host mutation
         # The host bundle/config must not outrun the control-plane protocol.
         # Read the active listener's manifest, never branch state or an
@@ -368,6 +388,8 @@ jobs:
           # Retired volume units are stopped only on an explicit dispatch; a
           # push roll never touches them.
           PT_LEGACY_VOLUME_CLEANUP: ${{ (github.event_name == 'workflow_dispatch' && inputs.legacy_volume_cleanup) && '1' || '0' }}
+          # A push roll never touches CH; only an explicit dispatch does.
+          CH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.ch || 'none' }}
         run: |
           set -euo pipefail
           read -r -a target_hosts <<< "$HOSTS_INPUT"
@@ -391,7 +413,15 @@ jobs:
             cp_target=$(printf '%s' "$owner" | jq -er '.target')
             expected_origin=$(printf '%s' "$owner" | jq -er '.origin')
             rollout_started_at=$(date +%s)
+            # CH first: the agent probes its hypervisor once per process
+            # (pause.go chHasHoleAwarePrefault, uffd_livelock.go), so the restart
+            # in deploy-hosts.sh is what makes the host report the new binary.
+            case "${CH_MODE:-none}" in
+              patched) infra/deploy-ch.sh patched "$host" infra/ch/cloud-hypervisor ;;
+              prev)    infra/deploy-ch.sh prev "$host" ;;
+            esac
             PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "$host"
+            [ "${CH_MODE:-none}" = none ] || infra/deploy-ch.sh verify "$host"
             verify_all_cp
             CP_TARGET="$cp_target" HOST_TARGET="$host" EXPECTED_AGENT_VERSION="$expected_agent" \
               ROLLOUT_STARTED_AT="$rollout_started_at" \

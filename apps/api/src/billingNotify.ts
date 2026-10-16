@@ -72,6 +72,10 @@ const MAX_CLAIMS_PER_SWEEP = 100;
 // Concurrent recipient sends. The provider call is ~100-300ms; 5 at a time keeps
 // a 200-member org from opening 200 sockets.
 const SEND_CONCURRENCY = 5;
+// A claimed notice whose send failed is retried by later sweeps while its
+// condition stands, for at most a day, with the gap doubling from 5 minutes
+// (5, 10, 20, 40 … minutes: about nine attempts). Notices retried per sweep:
+const MAX_RETRIES_PER_SWEEP = 50;
 
 export interface BalanceStateInput {
   balanceMicros: number;
@@ -144,10 +148,12 @@ export interface SweepDeps {
   enforcedFor?: (orgId: string) => Promise<boolean>;
   /**
    * Delivery hook. When supplied it is AWAITED (deterministic for tests and for
-   * a caller that wants to know the mail went out). When absent, production
-   * delivery is fired in the background so a slow mail provider can never stall
-   * the 60s billing loop — the claim is already committed, so a lost send is a
-   * missed mail, never a duplicate.
+   * a caller that wants to know the mail went out); a throw is a failed send.
+   * When absent, production delivery is fired in the background so a slow mail
+   * provider can never stall the 60s billing loop. Either way the claim records
+   * the attempt and only a successful send marks the notice delivered, so a
+   * failed send is retried by a later sweep (bounded, see retryBalanceNotices)
+   * and a delivered one is never sent again.
    */
   notify?: (n: BalanceNotification) => Promise<void>;
 }
@@ -157,6 +163,8 @@ export interface SweepResult {
   candidates: number;
   /** Notifications claimed (and therefore dispatched). */
   notified: number;
+  /** Earlier notices whose send had failed, dispatched again this cycle. */
+  retried: number;
   /** Rows re-armed because the balance recovered. */
   cleared: number;
   /** Orgs in a notifiable state that enforcement is not live for (nothing sent). */
@@ -170,7 +178,7 @@ export interface SweepResult {
 }
 
 const EMPTY: SweepResult = {
-  candidates: 0, notified: 0, cleared: 0, skippedNotEnforced: 0,
+  candidates: 0, notified: 0, retried: 0, cleared: 0, skippedNotEnforced: 0,
   errors: 0, clamped: false, disabled: false,
 };
 
@@ -196,6 +204,9 @@ export async function sweepBalanceNotifications(deps: SweepDeps = {}): Promise<S
     if (!rows.length) return res;
 
     const enforcedFor = deps.enforcedFor ?? ((orgId: string) => billingEnforcedFor(orgId));
+    // Captured before this cycle claims anything, so a notice claimed below is
+    // not also picked up as a retry in the same pass.
+    const retryCutoff = new Date();
 
     for (const row of rows) {
       try {
@@ -229,15 +240,16 @@ export async function sweepBalanceNotifications(deps: SweepDeps = {}): Promise<S
           balanceMicros,
           negativeSince: row.negative_since ? new Date(row.negative_since) : null,
         };
-        if (deps.notify) await deps.notify(n).catch((e: any) => { throw e; });
-        else void deliver(n).catch((e: any) => console.warn(`[billing-notify] deliver ${n.orgId}/${n.kind}: ${e?.message ?? e}`));
+        if (deps.notify) { if (!(await dispatch(n, deps.notify, true))) res.errors++; }
+        else void dispatch(n, undefined, true);
       } catch (e: any) {
         res.errors++;
         console.warn(`[billing-notify] ${row?.org_id}: ${e?.message ?? e}`);
       }
     }
-    if (res.notified || res.cleared || res.errors) {
-      console.log(`[billing-notify] candidates=${res.candidates} notified=${res.notified} cleared=${res.cleared} skipped_not_enforced=${res.skippedNotEnforced} errors=${res.errors}${res.clamped ? ' (clamped)' : ''}`);
+    await retryBalanceNotices(res, deps, enforcedFor, retryCutoff);
+    if (res.notified || res.retried || res.cleared || res.errors) {
+      console.log(`[billing-notify] candidates=${res.candidates} notified=${res.notified} retried=${res.retried} cleared=${res.cleared} skipped_not_enforced=${res.skippedNotEnforced} errors=${res.errors}${res.clamped ? ' (clamped)' : ''}`);
     }
     return res;
   } catch (e: any) {
@@ -332,15 +344,114 @@ function allowlistScope() {
  * a duplicate send is impossible even with concurrent sweeps.
  */
 async function claimNotification(orgId: string, kind: BalanceNotifyKind, balanceMicros: number): Promise<boolean> {
+  // The claim also opens the delivery record: undelivered, attempted now. Only a
+  // successful send sets delivered_at (markDelivered), so a send that fails
+  // leaves the notice for retryBalanceNotices instead of losing it.
   const claimed = await db.execute(sql`
-    INSERT INTO billing_notifications (org_id, kind, notified_at, balance_at_notify, cleared_at)
-    VALUES (${orgId}, ${kind}, now(), ${balanceMicros}, NULL)
+    INSERT INTO billing_notifications
+      (org_id, kind, notified_at, balance_at_notify, cleared_at, delivered_at, delivery_attempted_at)
+    VALUES (${orgId}, ${kind}, now(), ${balanceMicros}, NULL, NULL, now())
     ON CONFLICT (org_id, kind) DO UPDATE
-       SET notified_at = now(), balance_at_notify = ${balanceMicros}, cleared_at = NULL
+       SET notified_at = now(), balance_at_notify = ${balanceMicros}, cleared_at = NULL,
+           delivered_at = NULL, delivery_attempted_at = now()
      WHERE billing_notifications.cleared_at IS NOT NULL
     RETURNING org_id
   `) as any[];
   return claimed.length > 0;
+}
+
+/** Send one claimed notice and record the outcome. Never throws. */
+async function dispatch(
+  n: BalanceNotification, hook: SweepDeps['notify'], webhook: boolean,
+): Promise<boolean> {
+  let ok: boolean;
+  try {
+    if (hook) { await hook(n); ok = true; }
+    else ok = await deliver(n, webhook);
+  } catch (e: any) {
+    console.warn(`[billing-notify] deliver ${n.orgId}/${n.kind}: ${e?.message ?? e}`);
+    ok = false;
+  }
+  if (!ok) {
+    console.warn(`[billing-notify] ${n.orgId}/${n.kind} not delivered — a later sweep retries it`);
+    return false;
+  }
+  try {
+    await db.execute(sql`
+      UPDATE billing_notifications SET delivered_at = now()
+       WHERE org_id = ${n.orgId} AND kind = ${n.kind} AND cleared_at IS NULL AND delivered_at IS NULL
+    `);
+  } catch (e: any) {
+    console.warn(`[billing-notify] ${n.orgId}/${n.kind} delivered but not recorded: ${e?.message ?? e}`);
+  }
+  return true;
+}
+
+/**
+ * Re-send balance notices whose send failed. Eligible while the condition still
+ * stands (not cleared), for a day after the claim, with the gap since the last
+ * attempt doubling (never under 5 minutes): bounded, and spaced out enough that
+ * a provider outage does not turn into a retry storm. The conditional UPDATE is
+ * the claim, so two control planes sweeping together cannot both re-send.
+ *
+ * `delivery_attempted_at IS NOT NULL` keeps rows claimed before delivery was
+ * recorded out of it: those were sent fire-and-forget and must not be re-sent.
+ * The webhook is not re-fired; the webhook subsystem retries on its own.
+ */
+async function retryBalanceNotices(
+  res: SweepResult, deps: SweepDeps, enforcedFor: (orgId: string) => Promise<boolean>, cutoff: Date,
+): Promise<void> {
+  const scope = deps.only ? onlyScope(deps.only) : allowlistScope();
+  let due: any[];
+  try {
+    due = await db.execute(sql`
+      UPDATE billing_notifications n
+         SET delivery_attempted_at = now()
+        FROM (
+          SELECT o.id AS org_id, b.kind
+            FROM billing_notifications b
+            JOIN bauth_organization o ON o.id = b.org_id
+           WHERE b.kind IN ('balance_low', 'credits_exhausted')
+             AND b.cleared_at IS NULL AND b.delivered_at IS NULL
+             AND b.delivery_attempted_at IS NOT NULL
+             AND b.delivery_attempted_at < ${cutoff.toISOString()}::timestamptz
+             AND b.notified_at > now() - interval '24 hours'
+             AND b.delivery_attempted_at < now()
+                 - GREATEST(interval '5 minutes', b.delivery_attempted_at - b.notified_at)
+             ${scope}
+           ORDER BY b.notified_at
+           LIMIT ${MAX_RETRIES_PER_SWEEP}
+           FOR UPDATE OF b SKIP LOCKED
+        ) d
+       WHERE n.org_id = d.org_id AND n.kind = d.kind
+      RETURNING n.org_id, n.kind
+    `) as any[];
+  } catch (e: any) {
+    res.errors++;
+    console.warn(`[billing-notify] retry scan failed: ${e?.message ?? e}`);
+    return;
+  }
+  for (const row of due) {
+    try {
+      if (!(await enforcedFor(row.org_id))) continue;
+      const acct = (await db.execute(sql`
+        SELECT COALESCE(balance_micros, 0)::bigint AS balance_micros, negative_since
+          FROM credit_accounts WHERE org_id = ${row.org_id}
+      `) as any[])[0];
+      res.retried++;
+      const n: BalanceNotification = {
+        orgId: row.org_id,
+        kind: row.kind,
+        balanceMicros: Number(acct?.balance_micros ?? 0),
+        negativeSince: acct?.negative_since ? new Date(acct.negative_since) : null,
+      };
+      if (deps.notify) { if (!(await dispatch(n, deps.notify, false))) res.errors++; }
+      else void dispatch(n, undefined, false);
+    } catch (e: any) {
+      res.errors++;
+      console.warn(`[billing-notify] retry ${row.org_id}/${row.kind}: ${e?.message ?? e}`);
+    }
+  }
 }
 
 /** Re-arm: mark the condition recovered. Idempotent; true when it actually moved. */
@@ -381,8 +492,12 @@ export async function billingContactEmails(orgId: string): Promise<string[]> {
   }
 }
 
-/** Fire the webhook, then mail the billing contacts. Never throws. */
-async function deliver(n: BalanceNotification): Promise<void> {
+/**
+ * Fire the webhook (first attempt only), then mail the billing contacts.
+ * Resolves true only when every owner/admin email was accepted (or there is
+ * nobody to email), so a mail outage leaves the notice to be retried.
+ */
+async function deliver(n: BalanceNotification, webhook = true): Promise<boolean> {
   const graceMinutes = cfgNumber(K.NEGATIVE_GRACE_MINUTES);
   const graceDeadlineIso = n.negativeSince
     ? new Date(n.negativeSince.getTime() + graceMinutes * 60_000).toISOString()
@@ -390,7 +505,7 @@ async function deliver(n: BalanceNotification): Promise<void> {
   const balanceUsd = n.balanceMicros / 1_000_000;
 
   // fireWebhook is itself fire-and-forget and swallows its own errors.
-  fireWebhook(n.orgId, BALANCE_WEBHOOK_EVENT[n.kind] as any, {
+  if (webhook) fireWebhook(n.orgId, BALANCE_WEBHOOK_EVENT[n.kind] as any, {
     balance_micros: n.balanceMicros,
     balance_usd: balanceUsd,
     threshold_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
@@ -409,7 +524,7 @@ async function deliver(n: BalanceNotification): Promise<void> {
   const emails = await billingContactEmails(n.orgId);
   if (!emails.length) {
     console.warn(`[billing-notify] ${n.orgId}/${n.kind}: no owner/admin email — webhook only`);
-    return;
+    return true;
   }
   const build = (to: string) =>
     n.kind === 'credits_exhausted'
@@ -418,14 +533,18 @@ async function deliver(n: BalanceNotification): Promise<void> {
 
   // Bounded fan-out: a 200-member org must not open 200 provider sockets, and a
   // hung provider must not hold the whole list open at once.
+  let allSent = true;
   for (let i = 0; i < emails.length; i += SEND_CONCURRENCY) {
     const slice = emails.slice(i, i + SEND_CONCURRENCY);
-    await Promise.all(slice.map((to) => {
+    const results = await Promise.all(slice.map((to) => {
       const m = build(to);
       return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'billing-balance' })
         .catch(() => ({ sent: false }));
     }));
+    // `skipped` is a deploy with no mail provider: retrying cannot change that.
+    if (results.some((r: { sent: boolean; skipped?: boolean }) => !r.sent && !r.skipped)) allSent = false;
   }
+  return allSent;
 }
 
 // ── auto top-up pauses ──────────────────────────────────────────────────────

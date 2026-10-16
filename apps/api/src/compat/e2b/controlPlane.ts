@@ -12,6 +12,7 @@ import { AuthOverloadedError } from '../../authSemaphore';
 import { CompatError } from '../core/sandboxService';
 import * as svc from '../core/sandboxService';
 import { e2bDomainConfigured } from './host';
+import { envdTokenSecretConfigured } from './accessToken';
 import { toE2bCreateResponse, toE2bSandbox, toNeutralCreate } from './map';
 import type { AuthCtx } from '../core/types';
 import { decodeCursor, encodeCursor, pageSize, paginationFingerprint } from '../core/pagination';
@@ -61,14 +62,37 @@ e2bControlPlane.use('*', async (c, next) => {
   await next();
 });
 
+// A deployment without PT_COMPAT_TOKEN_SECRET cannot mint the envd access token
+// every create and connect response carries. Answer that BEFORE doing anything:
+// a create that boots the sandbox and then fails on the token leaves a running,
+// billed box the caller never learns the id of (giga C1: one Dev run left 10).
+function notConfigured(c: any) {
+  return c.json({
+    ...e2bError(503, 'e2b compatibility is not configured on this deployment (no envd token secret); nothing was created'),
+    reason: 'e2b_compat_not_configured',
+  }, 503);
+}
+
 // Create — blocks until running (e2b's Sandbox.create() returns a ready sandbox).
-e2bControlPlane.post('/sandboxes', async (c) => {
+// Current SDKs post to /v2/sandboxes (Python e2b >= 2.x), older ones to
+// /sandboxes; the body is the same NewSandbox shape on both.
+const createHandler = async (c: any) => {
+  if (!envdTokenSecretConfigured()) return notConfigured(c);
+  const auth = c.get('auth');
+  let created: Awaited<ReturnType<typeof svc.createSandbox>> | undefined;
   try {
     const body = await c.req.json().catch(() => ({}));
-    const sbx = await svc.createSandbox(c.get('auth'), toNeutralCreate(body));
-    return c.json(toE2bCreateResponse(sbx, e2bDomainConfigured(), c.get('auth')), 201);
-  } catch (e) { return fail(c, e); }
-});
+    created = await svc.createSandbox(auth, toNeutralCreate(body));
+    return c.json(toE2bCreateResponse(created, e2bDomainConfigured(), auth), 201);
+  } catch (e) {
+    // The caller gets an error and no id, so nothing it owns may outlive this
+    // request: destroy what was made before answering.
+    if (created) await svc.deleteSandbox(auth, created.id).catch(() => {});
+    return fail(c, e);
+  }
+};
+e2bControlPlane.post('/sandboxes', createHandler);
+e2bControlPlane.post('/v2/sandboxes', createHandler);
 
 // List — e2b uses GET /v2/sandboxes (running by default). We serve both /v1 and
 // /v2 paths for SDK-version tolerance.
@@ -104,13 +128,28 @@ e2bControlPlane.get('/sandboxes/:id', async (c) => {
   } catch (e) { return fail(c, e); }
 });
 
-// Current SDKs refresh connection credentials through this endpoint.
-e2bControlPlane.post('/sandboxes/:id/connect', async (c) => {
+// connect — Sandbox.connect(id) is the SDK's documented way back to a PAUSED
+// sandbox, so a paused one is resumed here (201), a running one only gets fresh
+// credentials (200). `timeout` (seconds) resets the idle stop, as on create.
+// Python e2b posts to /v2/sandboxes/:id/connect, TS e2b 2.x to the v1 path.
+const PAUSED: ReadonlySet<string> = new Set(['stopping', 'stopped', 'archived']);
+const connectHandler = async (c: any) => {
+  if (!envdTokenSecretConfigured()) return notConfigured(c);
   try {
-    const sbx = await svc.getSandbox(c.get('auth'), c.req.param('id'));
-    return c.json(toE2bCreateResponse(sbx, e2bDomainConfigured(), c.get('auth')));
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    let sbx = await svc.getSandbox(auth, id);
+    const resumed = PAUSED.has(sbx.state);
+    if (resumed) sbx = await svc.resumeSandbox(auth, id, { waitForRunning: true });
+    if (typeof body?.timeout === 'number' && body.timeout > 0) {
+      await svc.setLifecycleTimers(auth, id, { autoStopMinutes: Math.max(1, Math.ceil(body.timeout / 60)) });
+    }
+    return c.json(toE2bCreateResponse(sbx, e2bDomainConfigured(), auth), resumed ? 201 : 200);
   } catch (e) { return fail(c, e); }
-});
+};
+e2bControlPlane.post('/sandboxes/:id/connect', connectHandler);
+e2bControlPlane.post('/v2/sandboxes/:id/connect', connectHandler);
 
 // kill
 e2bControlPlane.delete('/sandboxes/:id', async (c) => {
@@ -139,7 +178,7 @@ e2bControlPlane.post('/sandboxes/:id/pause', async (c) => {
 });
 e2bControlPlane.post('/sandboxes/:id/resume', async (c) => {
   try {
-    const sbx = await svc.resumeSandbox(c.get('auth'), c.req.param('id'));
+    const sbx = await svc.resumeSandbox(c.get('auth'), c.req.param('id'), { waitForRunning: true });
     return c.json(toE2bSandbox(sbx));
   } catch (e) { return fail(c, e); }
 });

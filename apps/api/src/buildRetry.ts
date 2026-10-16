@@ -381,10 +381,15 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // mount_gone: the mount's sandbox stopped or was deleted, or the mount was
   // detached, while the op waited; the close committed what it held.
   //
+  // mount_path_in_use / mount_path_not_directory / mount_path_invalid: the
+  // guest refused the mount path the caller chose (another volume already
+  // sits there, it is a file, or it is not a usable path). The caller gets a
+  // 409/400 naming the path; prod 2026-10-09 21:36 paged on one of these.
+  //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging
@@ -409,7 +414,10 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // for a single stopped sandbox. The backup arm of this predicate had covered
   // the identical message since it was written; egress_policy simply was not in
   // the list, so the same race paged on one op and was silent on the other.
-  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy') return false;
+  // A live disk grow the guest cannot take is final for that box (diskGrow.ts
+  // stops asking), and one whose box stopped first is the same race as above.
+  if (op === 'sandbox.grow_disk' && msg.startsWith('grow_disk unsupported: ')) return true;
+  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy' && op !== 'sandbox.grow_disk') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
 }
 

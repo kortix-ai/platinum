@@ -403,17 +403,70 @@ func (ca *sandboxCA) leafFor(host string) (*tls.Certificate, error) {
 // the runtimes that carry their own bundle and ignore the system store
 // entirely — Node and Python/requests being the two that matter in practice.
 func installCAInGuest(sandboxID string, ca *sandboxCA) error {
-	b64 := base64.StdEncoding.EncodeToString(ca.pemCert)
-	script := `set -e
+	script := guestCAInstallScript(base64.StdEncoding.EncodeToString(ca.pemCert))
+	out, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("install CA in guest: %w", err)
+	}
+	if err := recordGuestCAReady(sandboxID, ca); err != nil {
+		return fmt.Errorf("record installed guest CA: %w", err)
+	}
+	log.Printf("[egress-ca] %s: trust store updated (%v)", sandboxID, out)
+	return nil
+}
+
+// guestCAInstallScript installs the authority into a RUNNING guest.
+//
+// Three places, because clients find their trust in three different ways:
+//
+//  1. The system store, which clients that use OpenSSL's defaults read with no
+//     environment at all (Python's ssl/urllib, curl, wget, git). Debian, Ubuntu
+//     and Alpine's update-ca-certificates only adds what is staged in
+//     /usr/local/share/ca-certificates/ — this script used to call it WITHOUT
+//     staging the certificate, so the hashed directory OpenSSL searches
+//     (capath, <subject-hash>.N) never received it. An image whose OpenSSL has a
+//     capath but no default bundle file — mcr.microsoft.com/devcontainers/
+//     universal, the Kortix template the bench twin mirrors — then rejected the
+//     proxy for every such client (giga secrets.binding_injects_on_egress,
+//     2026-10-16). Where no tool exists, the hash link is made directly.
+//  2. The distro bundle FILE, appended behind caMarker, for clients that read it.
+//  3. A stable copy of that bundle at guestCABundlePath, which the environment
+//     variables point at — the same path the create-time install uses, so a
+//     sandbox's trust settings do not depend on how its secret was bound. The
+//     in-VM agent gives every new command these variables from /etc/pt-env as it
+//     is now (invm-agent hosttrust.go); Node and Python requests read only them.
+func guestCAInstallScript(b64 string) string {
+	return `set -e
 mkdir -p /usr/local/share/ca-certificates /etc/ssl/certs
 printf '%s' '` + b64 + `' | base64 -d > ` + guestCAPath + `
 chmod 0644 ` + guestCAPath + `
 if command -v update-ca-certificates >/dev/null 2>&1; then
+  cp ` + guestCAPath + ` /usr/local/share/ca-certificates/pt-egress.crt
   update-ca-certificates >/dev/null 2>&1 || true
 elif command -v update-ca-trust >/dev/null 2>&1; then
   mkdir -p /etc/pki/ca-trust/source/anchors
   cp ` + guestCAPath + ` /etc/pki/ca-trust/source/anchors/pt-egress.crt
   update-ca-trust extract >/dev/null 2>&1 || true
+fi
+# OpenSSL's hashed directory finds a CA only as <subject-hash>.N. Done here as
+# well for images whose trust tool did not run or does not exist.
+if command -v openssl >/dev/null 2>&1; then
+  h=$(openssl x509 -hash -noout -in ` + guestCAPath + ` 2>/dev/null || true)
+  if [ -n "$h" ]; then
+    for d in /etc/ssl/certs /usr/lib/ssl/certs; do
+      [ -d "$d" ] || continue
+      i=0
+      while [ "$i" -lt 10 ]; do
+        f="$d/$h.$i"
+        if [ -e "$f" ]; then
+          cmp -s "$f" ` + guestCAPath + ` && break
+        else
+          ln -s ` + guestCAPath + ` "$f" && break
+        fi
+        i=$((i+1))
+      done
+    done
+  fi
 fi
 BUNDLE=""
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
@@ -426,27 +479,22 @@ fi
 if ! grep -qF '` + caMarker + `' "$BUNDLE" 2>/dev/null; then
   { printf '\n%s\n' '` + caMarker + `'; cat ` + guestCAPath + `; } >> "$BUNDLE"
 fi
+# The stable copy the environment points at (see above). Fatal when it fails:
+# variables pointing at a missing bundle break every TLS client that reads them.
+cp "$BUNDLE" ` + guestCABundlePath + `.pt
+chmod 0644 ` + guestCABundlePath + `.pt
+mv -f ` + guestCABundlePath + `.pt ` + guestCABundlePath + `
 # Runtimes that ship their own trust store and ignore the system one.
 for f in /etc/pt-env /etc/environment; do
   [ -f "$f" ] || : > "$f"
   sed -i '/^NODE_EXTRA_CA_CERTS=/d;/^REQUESTS_CA_BUNDLE=/d;/^SSL_CERT_FILE=/d;/^CURL_CA_BUNDLE=/d' "$f" 2>/dev/null || true
   printf 'NODE_EXTRA_CA_CERTS=%s\nREQUESTS_CA_BUNDLE=%s\nSSL_CERT_FILE=%s\nCURL_CA_BUNDLE=%s\n' \
-    '` + guestCAPath + `' "$BUNDLE" "$BUNDLE" "$BUNDLE" >> "$f"
+    '` + guestCAPath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' >> "$f"
 done
 mkdir -p /etc/profile.d
 printf 'export NODE_EXTRA_CA_CERTS=%s\nexport REQUESTS_CA_BUNDLE=%s\nexport SSL_CERT_FILE=%s\nexport CURL_CA_BUNDLE=%s\n' \
-  '` + guestCAPath + `' "$BUNDLE" "$BUNDLE" "$BUNDLE" > /etc/profile.d/pt-egress-ca.sh
+  '` + guestCAPath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' > /etc/profile.d/pt-egress-ca.sh
 printf 'ok %s' "$BUNDLE"`
-
-	out, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second)
-	if err != nil {
-		return fmt.Errorf("install CA in guest: %w", err)
-	}
-	if err := recordGuestCAReady(sandboxID, ca); err != nil {
-		return fmt.Errorf("record installed guest CA: %w", err)
-	}
-	log.Printf("[egress-ca] %s: trust store updated (%v)", sandboxID, out)
-	return nil
 }
 
 // removeCAFromGuest revokes the trust when a policy stops needing it. Without
@@ -457,6 +505,12 @@ func removeCAFromGuest(sandboxID string) {
 	script := `set +e
 rm -f ` + guestCAPath + ` /etc/pki/ca-trust/source/anchors/pt-egress.crt /etc/profile.d/pt-egress-ca.sh
 rm -f /usr/local/share/ca-certificates/pt-egress.crt
+for d in /etc/ssl/certs /usr/lib/ssl/certs; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*.[0-9]; do
+    [ -L "$f" ] && [ "$(readlink "$f")" = ` + guestCAPath + ` ] && rm -f "$f"
+  done
+done
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
   [ -f "$b" ] || continue
   grep -qF '` + caMarker + `' "$b" || continue

@@ -298,7 +298,16 @@ describe('the validation hook itself', () => {
       // one, a typo fell through to the defaults and looked applied.
       'limits.org_overrides',
       'limits.tiers',
-      // Prices, packs, the custom amount, the tier ladder/mode, the metering
+      // A placement predicate input: the kernel an unreported host or unstamped
+      // template is taken to stage. Anything that is not a kernel version would
+      // fence every host off from every legacy template.
+      'placement.unreported_guest_kernel',
+      // The egress, template build and snapshot prices: operator settings with
+      // the whole-µ$ validator every price carries.
+      'pricing.egress_gib_micros',
+      'pricing.snapshot_gib_hour_micros',
+      'pricing.template_build_minute_micros',
+      // The other prices, packs, the custom amount, the tier ladder/mode, the metering
       // source and the stale-gate policy are BILLING_POLICY constants now: not
       // in the registry, and checked against their validators below instead.
     ]);

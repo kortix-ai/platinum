@@ -2,11 +2,26 @@
 
 ## Unreleased
 
+### Fixed
+- `sandboxes.create(..., wait_for_running=True, wait_timeout_ms=...)` no longer returns
+  a sandbox that is not `running`. The API holds a wait for at most 60 s; past that
+  the SDK now polls until `running` or `wait_timeout_ms` elapses. On the deadline it
+  raises `PlatinumTimeoutError` naming the sandbox and its last state; on a failed,
+  lost or deleted sandbox it raises `PlatinumError` (code `terminal_state`) with the
+  server's error message. `start(wait_for_running=True)` and
+  `stop(wait_for_stopped=True)` behave the same way. Same on `AsyncSandbox`.
+- A waited create/start/stop (and `wait_state`) is bounded by its timeout in total:
+  each poll's request timeout is the time left, and on `AsyncSandbox` the poll is
+  cancelled at the deadline.
+
 ### Added
 - `sandbox.expose(port, protocol="tcp")` publishes a raw TCP port (a game server,
   a database, SSH) at `host:public_port`; the result carries `protocol`, `host` and
   `public_port`. A tcp exposure is always public. `proxy_protocol=True` hands the guest a
   PROXY v1 line with the client address. Same on `AsyncSandbox`.
+- `sandbox.expose(port, protocol="tcp", direct=True)` also opens the port on the
+  sandbox's host and returns `direct_host` / `direct_url`: one hop, no control plane
+  in the path. The direct address changes if the sandbox moves to another host.
 
 ## 0.6.0
 

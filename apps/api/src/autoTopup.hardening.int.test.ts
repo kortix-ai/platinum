@@ -26,8 +26,13 @@ let piSeq = 0;   // never reset: stripe_payment_intent_id is globally UNIQUE
 const stripeState: any = {
   piCreate: [] as any[],
   piStatus: 'succeeded' as string,
+  piCreateThrow: null as any,
   retrieved: null as any,
   invoice: null as any,
+  invoiceMode: false,
+  invoicePay: null as any,
+  voided: [] as string[],
+  upsertThrowOn: null as string | null,
 };
 
 mock.module('./stripe', () => ({
@@ -36,24 +41,42 @@ mock.module('./stripe', () => ({
     paymentIntents: {
       create: async (args: any, opts: any) => {
         stripeState.piCreate.push({ args, opts });
+        if (stripeState.piCreateThrow) throw stripeState.piCreateThrow;
         return { id: `pi_hard_${RUN}_${++piSeq}`, status: stripeState.piStatus };
       },
       retrieve: async (id: string) => ({ id, ...(stripeState.retrieved ?? { status: 'processing' }) }),
+      update: async (id: string) => ({ id }),
       // An exhausted history: nothing tagged with the attempt exists at Stripe.
       list: async () => ({ data: [], has_more: false }),
     },
     paymentMethods: { detach: async (id: string) => ({ id }) },
     invoices: {
+      create: async (args: any) => ({ id: `in_hard_${RUN}_${++piSeq}`, status: 'draft', metadata: args.metadata }),
+      finalizeInvoice: async (id: string) => ({ id, status: 'open', payment_intent: `pi_hard_${RUN}_inv_${id}` }),
+      pay: async (id: string) => ({
+        id, ...(stripeState.invoicePay ?? { status: 'paid', payment_intent: { id: `pi_hard_${RUN}_inv_${id}`, status: 'succeeded' } }),
+      }),
       retrieve: async (id: string) => ({ id, ...stripeState.invoice }),
-      voidInvoice: async (id: string) => ({ id, status: 'void' }),
+      voidInvoice: async (id: string) => { stripeState.voided.push(id); return { id, status: 'void' }; },
     },
+    invoiceItems: { create: async () => ({}) },
   }),
 }));
 
 // The invoice mirror table is not what these cases are about; keep the real
-// helpers and skip the mirror write.
+// helpers and skip the mirror write (or fail it, to stand in for a DB error).
 const invoices = { ...(await import('./billingInvoices')) };
-mock.module('./billingInvoices', () => ({ ...invoices, upsertInvoice: async () => undefined }));
+mock.module('./billingInvoices', () => ({
+  ...invoices,
+  upsertInvoice: async (inv: any) => {
+    if (stripeState.upsertThrowOn && inv?.status === stripeState.upsertThrowOn) {
+      const e: any = new Error('terminating connection due to administrator command');
+      e.code = '57P01';
+      throw e;
+    }
+    return undefined;
+  },
+}));
 
 // Capture outbound mail instead of sending it.
 const sent: any[] = [];
@@ -79,11 +102,14 @@ const cfgOverride: Record<string, number> = {
 };
 mock.module('./config', () => ({
   ...cfg,
-  cfgBool: (k: string) => (k === 'flags.auto_topup' ? true : cfg.cfgBool(k)),
+  cfgBool: (k: string) => (k === 'flags.auto_topup' ? true
+    : k === 'flags.topup_invoices' ? stripeState.invoiceMode : cfg.cfgBool(k)),
   cfgNumber: (k: string) => (k in cfgOverride ? cfgOverride[k] : cfg.cfgNumber(k)),
 }));
 
-const { sweepAutoTopups, reconcileTopupFailed, retryPauseNotices } = await import('./autoTopup');
+const {
+  sweepAutoTopups, reconcileTopupFailed, reconcileTopupSucceeded, retryPauseNotices, recoverAutoTopup,
+} = await import('./autoTopup');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const orgs: string[] = [];
@@ -142,7 +168,9 @@ afterAll(async () => {
 
 const reset = () => {
   stripeState.piCreate = []; stripeState.piStatus = 'succeeded'; stripeState.retrieved = null;
-  stripeState.invoice = null; mailDown = false;
+  stripeState.invoice = null; mailDown = false; stripeState.piCreateThrow = null;
+  stripeState.invoiceMode = false; stripeState.invoicePay = null; stripeState.voided = [];
+  stripeState.upsertThrowOn = null;
 };
 
 dbTest('a stranded attempt is NOT re-sent to Stripe once the customer has turned auto top-up off', async () => {
@@ -349,4 +377,125 @@ dbTest('a pause notice whose email failed is re-sent once mail recovers, and onl
 
   await pg!`DELETE FROM bauth_member WHERE user_id = ${uid}`;
   await pg!`DELETE FROM bauth_user WHERE id = ${uid}`;
+});
+
+const attemptOf = async (id: string) =>
+  ((await pg!`SELECT state, failure_code, stripe_payment_intent_id FROM topup_attempts WHERE id = ${id}`) as any[])[0];
+const notice = async (org: string, kind: string) =>
+  ((await pg!`SELECT cleared_at, delivered_at FROM billing_notifications WHERE org_id = ${org} AND kind = ${kind}`) as any[])[0] ?? null;
+
+dbTest('an invoice-mode charge Stripe collected is granted even when the mirror write after it fails', async () => {
+  reset();
+  stripeState.invoiceMode = true;
+  stripeState.upsertThrowOn = 'paid';           // the DB write AFTER the money moved
+  const { org } = await armedOrg(1 * M);
+
+  await sweepAutoTopups();
+
+  const [a] = (await pg!`SELECT id, state FROM topup_attempts WHERE org_id = ${org}`) as any[];
+  expect(a.state).toBe('succeeded');
+  expect(await balanceOf(org)).toBe(60 * M);
+  expect(stripeState.voided).toHaveLength(0);
+  expect(await suspendedOf(org)).toBe(false);
+});
+
+dbTest('re-enabling auto top-up does not release an attempt whose charge outcome is still unknown', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  // The Stripe call timed out 20 minutes ago: the charge may well exist.
+  const id = await strandedAttempt(org, card, 20);
+  await pg!`UPDATE topup_attempts SET failure_code = 'StripeConnectionError' WHERE id = ${id}`;
+  await pg!`UPDATE credit_accounts SET auto_topup_suspended_at = now(), auto_topup_suspended_reason = 'dispute:dp_1'
+             WHERE org_id = ${org}`;
+
+  await recoverAutoTopup(org);
+  await sweepAutoTopups();
+
+  expect((await attemptOf(id)).state).toBe('processing');
+  // No second charge under a fresh key while the first is unresolved.
+  expect(stripeState.piCreate.filter((c: any) => c.args.metadata.org_id === org)).toHaveLength(0);
+});
+
+dbTest('a 409 idempotency_key_in_use on the charge holds the slot instead of suspending', async () => {
+  reset();
+  const e: any = new Error('There is currently another in-progress request using this Idempotent Key');
+  e.type = 'StripeInvalidRequestError'; e.code = 'idempotency_key_in_use'; e.statusCode = 409;
+  e.raw = { type: 'invalid_request_error', code: 'idempotency_key_in_use' };
+  stripeState.piCreateThrow = e;
+  const { org } = await armedOrg(1 * M);
+
+  await sweepAutoTopups();
+
+  const [a] = (await pg!`SELECT state FROM topup_attempts WHERE org_id = ${org}`) as any[];
+  expect(a.state).toBe('processing');
+  expect(await suspendedOf(org)).toBe(false);
+});
+
+dbTest('an invoice whose payment was never attempted is abandoned, not reported as needing authentication', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  // The CP died between finalizing the invoice and paying it.
+  const id = await strandedAttempt(org, card, 31);
+  const invId = `in_hard_${RUN}_${Math.random().toString(36).slice(2, 8)}`;
+  await pg!`UPDATE topup_attempts SET charge_mode = 'invoice', stripe_invoice_id = ${invId} WHERE id = ${id}`;
+  stripeState.invoice = {
+    status: 'open', attempted: false, attempt_count: 0,
+    payment_intent: { id: `pi_hard_${RUN}_never`, status: 'requires_payment_method', last_payment_error: null },
+  };
+
+  await sweepAutoTopups();
+
+  const a = await attemptOf(id);
+  expect(a.state).toBe('failed');
+  expect(a.failure_code).not.toBe('authentication_required');
+  expect(await suspendedOf(org)).toBe(false);
+  expect(stripeState.voided).toContain(invId);
+});
+
+dbTest('a redelivered success for an old top-up does not clear a newer pause notice', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  const first = await strandedAttempt(org, card, 120);
+  const firstPi = `pi_hard_${RUN}_old_${Math.random().toString(36).slice(2, 8)}`;
+  await pg!`UPDATE topup_attempts SET stripe_payment_intent_id = ${firstPi} WHERE id = ${first}`;
+  const success = { id: firstPi, metadata: { org_id: org, topup_attempt_id: first } };
+  await reconcileTopupSucceeded(success, 'evt_old_ok');
+
+  // A later attempt is declined: auto top-up pauses and the notice is armed.
+  await reconcileTopupFailed({
+    id: `pi_hard_${RUN}_new_${Math.random().toString(36).slice(2, 8)}`,
+    metadata: { org_id: org, topup_attempt_id: await strandedAttempt(org, card, 1) },
+    last_payment_error: { code: 'card_declined', decline_code: 'insufficient_funds' },
+  }, 'evt_new_fail');
+  expect((await notice(org, 'topup_failed'))?.cleared_at).toBeNull();
+
+  // Stripe redelivers the OLD success.
+  await reconcileTopupSucceeded(success, 'evt_old_ok');
+
+  expect(await suspendedOf(org)).toBe(true);
+  expect((await notice(org, 'topup_failed'))?.cleared_at).toBeNull();
+  expect(await balanceOf(org)).toBe(60 * M);
+});
+
+dbTest('a top-up clamped to the daily cap and settled by webhook still sends the daily-limit notice', async () => {
+  reset();
+  stripeState.piStatus = 'processing';          // async capture: the webhook settles it
+  const { org, card } = await armedOrg(1 * M);
+  // $480 of the $500 cap already charged today.
+  await pg!`INSERT INTO topup_attempts (id, org_id, state, trigger_balance_micros, threshold_micros, target_micros,
+              charge_cents, credit_micros, stripe_idempotency_key, payment_method_id, created_at, updated_at, settled_at)
+            VALUES (${'tua_cap_prev_' + org}, ${org}, 'succeeded', 0, ${10 * M}, ${60 * M}, 48000, ${480 * M},
+                    ${'k_cap_prev_' + org}, ${card}, now() - interval '2 hours', now() - interval '2 hours', now())`;
+
+  await sweepAutoTopups();
+  const [a] = (await pg!`SELECT id, charge_cents, stripe_payment_intent_id FROM topup_attempts
+                          WHERE org_id = ${org} AND state = 'processing'`) as any[];
+  expect(Number(a.charge_cents)).toBe(2000);                // the partial top-up
+  expect(await notice(org, 'topup_cap_reached')).toBeNull();
+
+  await reconcileTopupSucceeded({ id: a.stripe_payment_intent_id, metadata: { org_id: org, topup_attempt_id: a.id } }, 'evt_cap_ok');
+
+  const n = await notice(org, 'topup_cap_reached');
+  expect(n).not.toBeNull();
+  expect(n.cleared_at).toBeNull();
 });

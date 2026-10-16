@@ -382,7 +382,11 @@ Roadmap, ordered by priority:
    allowlist, and drop open connections on a control-plane deploy: the old
    colour's sockets end when it exits. Clients reconnect to the same address.
    Each connection is metered as one request; bytes are not metered. Without
-   `proxy_protocol` the guest sees every client as the host's address.
+   `proxy_protocol` the guest sees every client as the host's address. A
+   `direct: true` exposure's host address changes when the sandbox moves to
+   another host; only the region address is stable. Direct connections are
+   metered and recorded as activity in the edge's next bindings poll (≤5 s),
+   not per connection.
 9. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
    gRPC adds proto-gen ergonomics).
 10. Per-org Postgres roles + per-org rate limits (one org can drain the warm

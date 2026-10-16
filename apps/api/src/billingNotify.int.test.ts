@@ -191,9 +191,46 @@ dbTest('a throwing delivery hook is contained: counted, logged, never propagated
     notify: async () => { throw new Error('mail provider exploded'); },
   });
   expect(r.errors).toBe(1);
-  // The claim already committed, so the org is not re-mailed on the next cycle:
-  // at-most-once is the deliberate choice over at-least-once for money warnings.
-  expect((await rowFor(ORG, 'balance_low')).cleared_at).toBeNull();
+  // The claim stands (no second claim, no duplicate webhook), but the notice is
+  // recorded as NOT delivered.
+  const row = await rowFor(ORG, 'balance_low');
+  expect(row.cleared_at).toBeNull();
+  expect(row.delivered_at).toBeNull();
+});
+
+// A failed send used to be the only attempt: the claim committed first, so the
+// next healthy sweep saw an active row and sent nothing, ever.
+dbTest('a failed send is retried by a later sweep, once, and never after it is delivered', async () => {
+  await pg!`DELETE FROM billing_notifications WHERE org_id = ${ORG}`;
+  await setBalance(ORG, 1);
+  let attempts = 0;
+  const failing = await sweepBalanceNotifications({
+    only: [ORG], enforcedFor: async () => true,
+    notify: async () => { attempts++; throw new Error('mail provider unavailable'); },
+  });
+  expect(failing.notified).toBe(1);
+  expect(attempts).toBe(1);
+
+  // Inside the backoff: nothing yet.
+  expect((await sweep([ORG])).retried).toBe(0);
+  expect(sent).toEqual([]);
+
+  // Past it: the healthy sweep delivers the notice it owes, and records it.
+  await pg!`UPDATE billing_notifications
+               SET notified_at = notified_at - interval '6 minutes',
+                   delivery_attempted_at = delivery_attempted_at - interval '6 minutes'
+             WHERE org_id = ${ORG}`;
+  const healthy = await sweep([ORG]);
+  expect(healthy.retried).toBe(1);
+  expect(healthy.notified).toBe(0);
+  expect(sent.map((s) => s.kind)).toEqual(['balance_low']);
+  expect((await rowFor(ORG, 'balance_low')).delivered_at).not.toBeNull();
+
+  // Delivered is final, however long ago it was.
+  sent = [];
+  await pg!`UPDATE billing_notifications SET delivery_attempted_at = now() - interval '2 hours' WHERE org_id = ${ORG}`;
+  expect((await sweep([ORG])).retried).toBe(0);
+  expect(sent).toEqual([]);
 });
 
 dbTest('the global flag gates the sweep when no enforcement predicate is injected', async () => {

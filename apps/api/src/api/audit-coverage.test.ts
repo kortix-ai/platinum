@@ -42,8 +42,10 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/commands/poll': 'machine channel — tight poll loop',
   'hosts.ts:POST:/:id/commands/ack': 'machine channel — per command',
   'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
+  'hosts.ts:POST:/:id/claimed-ips': 'machine channel — a read-only query (the guest IPs claimed on this host by resumable rows, including archived ones the host cannot see); POST only so the agent can send the hash it holds for diffing (claimedGuestIps.ts). Added with #1533 without its exemption, which failed this test and blocked deploys.',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
+  'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
@@ -75,6 +77,11 @@ const EXEMPT: Record<string, string> = {
   // mutates nothing; a row per recovery batch would bury the log for a
   // credentialless read the host could equally have made 256 times as a GET.
   'hosts.ts:POST:/:id/egress-policies': 'machine channel — read-only batch fetch, mutates nothing',
+  // The host edge's direct-tcp poll, every few seconds per host (directTcp.ts).
+  // It reads the host's own bindings and records only what the CP ingress records
+  // per connection (activity, one metered request per opened connection), neither
+  // of which the CP path audits either.
+  'hosts.ts:POST:/:id/tcp-bindings': 'machine channel — the edge polls its direct tcp bindings; records activity + request counts only',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the

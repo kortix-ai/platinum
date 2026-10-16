@@ -69,8 +69,10 @@ type Policy struct {
 // sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
 // 4: sandbox.restore commits and closes the old guest's mounts and boots
 // the restored guest with the volMounts it carries. 5 adds the drive change
-// log (volume.logapply, policy.driveLog).
-const VolCapability = 5
+// log (volume.logapply, policy.driveLog). 6: read-only drive views apply the
+// change log too (volume.logapply on a view), and drive log entries may carry
+// small files' bytes inline.
+const VolCapability = 6
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -405,7 +407,8 @@ type IndexReq struct {
 	NoUpload bool
 	// Adopt are files a drive-mode sync copied in from head (see AdoptEntry).
 	Adopt []AdoptEntry
-	// DriveLog asks for IndexResult.LogChanges.
+	// DriveLog asks for IndexResult.LogChanges, small files and new folders
+	// with their content inline (LogChange.Inline).
 	DriveLog bool
 }
 
@@ -504,6 +507,45 @@ type LogChange struct {
 	Size       int64  `json:"size"`
 	SrcPath    string `json:"srcPath,omitempty"`
 	SrcBaseVid string `json:"srcBaseVid,omitempty"`
+	// Inline: the entry carries everything a receiver needs to apply it
+	// without reading the writer's commit: a small file's bytes (Data,
+	// exactly Size of them) and its mode, owner and mtime; a new folder's
+	// mode, owner and mtime. Holes: the file has unallocated ranges (a
+	// receiver stages it sparse, as a sync would).
+	Inline  bool   `json:"inline,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	UID     uint32 `json:"uid,omitempty"`
+	GID     uint32 `json:"gid,omitempty"`
+	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
+	Holes   bool   `json:"holes,omitempty"`
+	Data    []byte `json:"data,omitempty"`
+}
+
+// Inline log entries: a file at most LogInlineMax bytes long carries its
+// bytes, up to LogInlineCommitMax of them per commit (the rest go without,
+// through the writer's commit as before).
+const (
+	LogInlineMax       = 64 << 10
+	LogInlineCommitMax = 4 << 20
+)
+
+// SelfContained: a receiver applies the entry without the writer's commit,
+// so it may be appended before the commit is recorded.
+func (c LogChange) SelfContained() bool {
+	switch c.Op {
+	case "del", "rmdir":
+		return true
+	case "put", "mkdir":
+		return c.Inline
+	}
+	return false
+}
+
+// plain is the entry as an append after the commit sends it: no inline
+// data (the rows the early append wrote keep theirs).
+func (c LogChange) plain() LogChange {
+	c.Inline, c.Mode, c.UID, c.GID, c.MtimeNs, c.Holes, c.Data = false, 0, 0, 0, 0, false, nil
+	return c
 }
 
 // DriveLogReq is one commit's append to the drive change log.

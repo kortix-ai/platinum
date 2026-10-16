@@ -760,6 +760,8 @@ button.invite-banner { cursor: pointer; }
   /* ground shadow — soft + subtle so it grounds the art without a hard smudge */
   --ea-shadow: #000000; --ea-shadow-hi: 0.40; --ea-shadow-lo: 0.16;
   --ea-vox-edge: #565656;  --ea-vox-edge-p: #6c6c6c;
+  /* the voxel silhouette: one faint step above the faces, not a light outline */
+  --ea-vox-rim: #383838;   --ea-vox-rim-p: #454545;
   --ea-vox-l: #1b1b1b;     --ea-vox-r: #242424;     --ea-vox-t: #2f2f2f;
   --ea-vox-l-p: #2c2c2c;   --ea-vox-r-p: #383838;   --ea-vox-t-p: #444444;
 }
@@ -769,6 +771,7 @@ button.invite-banner { cursor: pointer; }
   --ea-accent: #7c3aed; --ea-p-face: #e8e8ea; --ea-p-line: #c8c8cd;
   --ea-shadow: #c8c8cd; --ea-shadow-hi: 0.9; --ea-shadow-lo: 0.5;
   --ea-vox-edge: #a1a1aa;  --ea-vox-edge-p: #b4b4b8;
+  --ea-vox-rim: #cbcbd0;   --ea-vox-rim-p: #c2c2c7;
   --ea-vox-l: #e4e4e7;     --ea-vox-r: #d4d4d8;     --ea-vox-t: #f4f4f5;
   --ea-vox-l-p: #dcdce0;   --ea-vox-r-p: #cccccf;   --ea-vox-t-p: #ececee;
 }

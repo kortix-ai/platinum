@@ -6,7 +6,7 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
-import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgNumber, K, volLimits } from '../config';
@@ -178,6 +178,7 @@ export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string)
 export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   const max = volLimits(orgId).volMaxCount;
+  if (max === null) return;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
        AND mount_path IS DISTINCT FROM '/'
@@ -189,7 +190,9 @@ function uniqueViolation(e: any): boolean {
   return e?.code === '23505' || e?.cause?.code === '23505';
 }
 
-export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null };
+/** userId: the member the caller resolves to (an API key's owner too), who a
+ *  volume this author creates is attributed to for per-member spend. */
+export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null; userId?: string | null };
 
 /**
  * Create a volume: a row plus an `init` commit whose image and index are byte
@@ -243,7 +246,7 @@ export async function createVolume(orgId: string, opts: {
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
-        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, updatedAt: now,
+        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, createdBy: opts.author.userId ?? null, updatedAt: now,
       }).returning();
       init = await appendHead(tx, v, {
         id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
@@ -282,7 +285,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
-        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, updatedAt: now,
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
       }).returning();
       head = await appendHead(tx, v, {
         id: commitId, kind: 'fork', ref: { ...refOf(at), commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),
@@ -377,14 +380,18 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
 
 // ── list / history / tags ─────────────────────────────────────────────────
 
-export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean }) {
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null }) {
   // The cursor is a volume id; anything else used to page past nothing and
   // answer an empty list as if the org had no volumes.
   if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
+  // q: a case-insensitive part of the name, or the start of the id.
+  const q = (opts.q ?? '').trim().slice(0, 100);
+  const like = q.replace(/[\\%_]/g, (m) => `\\${m}`);
   const rows = await db.select().from(volumes).where(and(
     eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
+    q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const counts = await liveMountCounts(page.map((r) => r.id));
@@ -511,33 +518,128 @@ export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Prom
  * plan reserves only the blocks the store lacked when it was planned, and a
  * cancelled or refused one only what it really stored (vol/files.ts).
  */
-const PENDING_RESERVED = sql`pending_bytes > 0 AND (
-      (state = 'active' AND lease_expires_at > now())
-   OR (upload_id IS NOT NULL AND state <> 'done' AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'))`;
+function pendingReserved(scope: SQL) {
+  // Two sums, each over an index that holds only rows it can count (open
+  // intents; upload plans not done), instead of one over every intent with
+  // bytes the org ever had: finished ones stay for weeks. A row counts once:
+  // the second sum skips what the first counted.
+  return sql`(SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+              WHERE ${scope} AND state = 'active' AND pending_bytes > 0 AND lease_expires_at > now())
+         + (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+              WHERE ${scope} AND upload_id IS NOT NULL AND state <> 'done' AND pending_bytes > 0
+                AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'
+                AND NOT (state = 'active' AND lease_expires_at > now()))`;
+}
+
+/** One commit's uploaded bytes: raw blocks, before compression and dedup. */
+const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'uploaded_bytes')::bigint, 0)`;
 
 /**
  * What a volume holds in object storage, as far as the control plane can
  * tell without listing it: the unique bytes the last sweep measured, plus
- * every byte commits uploaded since (dedup ignored, so this over-counts,
- * never under-counts), plus what writes and uploads have reserved.
+ * every byte commits uploaded since (dedup and compression ignored, so this
+ * over-counts, never under-counts), plus what writes and uploads have
+ * reserved. An estimate for budgets and display: it is never billed.
  */
 export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promise<number> {
   const [r] = await ex.execute(sql`
-    SELECT (SELECT COALESCE(sum(COALESCE((stats->>'uploadedBytes')::bigint, (stats->>'uploaded_bytes')::bigint, 0)), 0)::bigint
-              FROM volume_commits
-             WHERE volume_id = ${vol.id}
-               AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
-                                            FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')) AS b,
-           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
-             WHERE org_id = ${vol.orgId} AND volume_id = ${vol.id} AND ${PENDING_RESERVED}) AS p
+    SELECT (SELECT (v.swept_bytes + COALESCE((SELECT sum(${UPLOADED}) FROM volume_commits c
+                     WHERE c.volume_id = v.id AND c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)), 0))::bigint
+              FROM volumes v WHERE v.id = ${vol.id}) AS b,
+           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id = ${vol.id}`)} AS p
   `) as any[];
-  return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0) + Number(r?.p ?? 0);
+  return Number(r?.b ?? 0) + Number(r?.p ?? 0);
+}
+
+/**
+ * Record what a completed block sweep measured, as of its run's clock
+ * `sweptAt`, for a page of the org's volumes (live, and deleted within the
+ * trash window). Only measured bytes are billed:
+ *
+ * - A live volume's billed bytes (unique_bytes) become the measurement.
+ * - Growth since the last sweep is also billed back to when it landed: the
+ *   measured rise, capped at what the commits in between uploaded, is shared
+ *   among those commits in proportion to their uploads, and each UTC day and
+ *   price epoch's share is one closed interval from the byte-weighted mean
+ *   landing time of its commits to now (or the volume's delete). Within one
+ *   day and price that is the same byte-time as one interval per commit, and
+ *   no slice ever carries more than the measured rise.
+ * - A fall bills nothing back; it only lowers the bill from now.
+ *
+ * Idempotent per run: a volume already recorded at or after `sweptAt` is
+ * skipped, and the catch-up and swept_at move in one transaction.
+ */
+export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<void> {
+  if (!measured.length) return;
+  const rows = sql`${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)) })))}::jsonb`;
+  const swept = sql`${sweptAt.toISOString()}::timestamptz`;
+  await db.transaction(async (tx: Tx) => {
+    // One instant for the catch-ups and for the interval the new figure opens
+    // (volume_billing_record honours platinum.billing_at, 0114).
+    const [{ at }] = await tx.execute(sql`SELECT set_config('platinum.billing_at',
+        date_trunc('milliseconds', clock_timestamp())::text, true) AS at`) as any[];
+    await tx.execute(sql`
+      WITH v AS MATERIALIZED (
+        SELECT v.id, v.org_id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
+          FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
+         WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
+         ORDER BY v.id FOR UPDATE OF v),
+      up AS (
+        SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
+               (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
+          FROM v JOIN volume_commits c ON c.volume_id = v.id
+         WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
+           AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+        -- A fork's inherited bytes upload nothing, so the rise they make would
+        -- bill only from the sweep on. They land when the fork starts paying
+        -- for them: never while its parent is live (the sweep bills a shared
+        -- block to the oldest live volume), from the parent's delete (its bill
+        -- ends there), or from the fork itself when there is no parent row.
+        -- Like an upload, only weight and a cap: what is billed back is still
+        -- the measured rise.
+        UNION ALL
+        SELECT v.id, l.at, c.size_bytes::numeric,
+               (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
+          FROM v JOIN volume_commits c ON c.volume_id = v.id AND c.kind = 'fork'
+          LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
+          CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
+                                          ELSE greatest(p.deleted_at, c.created_at) END AS at) l
+         WHERE (p.id IS NULL OR p.deleted_at IS NOT NULL)
+           AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
+           AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
+      tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
+      grp AS (
+        SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s
+          FROM up WHERE u > 0
+         GROUP BY volume_id, date_trunc('day', created_at AT TIME ZONE 'UTC'), epoch_at),
+      s AS (
+        SELECT v.org_id, v.id,
+               -- Rounded down, and the start rounded up: never above the measurement.
+               floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
+               date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at,
+               COALESCE(v.deleted_at, ${at}::timestamptz) AS to_at
+          FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
+      INSERT INTO volume_billing_intervals (org_id, resource_id, resource_kind, source_kind, billable_bytes, started_at, ended_at, settled_through)
+      SELECT s.org_id, s.id, 'volume', 'volumes', s.bytes, s.from_at, s.to_at, s.from_at FROM s
+       WHERE s.bytes > 0 AND s.to_at > s.from_at
+         -- Billing on, as volume_billing_record decides it.
+         AND COALESCE((SELECT COALESCE((e.settings->>'flags.bill_volumes')::boolean, false)
+                              AND COALESCE(e.settings->>'billing.write_mode', 'events') <> 'disabled'
+                         FROM volume_billing_config_epochs e ORDER BY e.id DESC LIMIT 1), false)`);
+    // The measurement, and the billed bytes of the volumes still live (a
+    // deleted volume's bill ended at its delete).
+    await tx.execute(sql`
+      UPDATE volumes v SET swept_bytes = x.bytes, swept_at = ${swept},
+             unique_bytes = CASE WHEN v.deleted_at IS NULL THEN x.bytes ELSE v.unique_bytes END
+        FROM jsonb_to_recordset(${rows}) AS x(id text, bytes bigint)
+       WHERE v.id = x.id AND v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})`);
+  });
 }
 
 /**
  * Refuse a file-API write or upload plan that would take a volume past its
  * stored-bytes budget (vol.stored_bytes_factor x its size cap), or its org
- * past the sum of its tier's volumes. History, tags and pending uploads all
+ * past its stored-bytes budget (volLimits().volMaxStoredGiB). History, tags and pending uploads all
  * count, which is what keeps a small volume from holding terabytes of
  * history. Mount commits are never refused here: they carry a guest's writes.
  */
@@ -550,14 +652,13 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
       `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
       { limit: 'stored_bytes', max: cap, bytes: est });
   }
-  const l = volLimits(vol.orgId);
-  const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
+  const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
+  if (storedGiB === null) return;
+  const orgCap = storedGiB * GIB;
   const [o] = await ex.execute(sql`
-    SELECT (SELECT COALESCE(sum(unique_bytes), 0)::bigint FROM volumes
-             WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
-               AND mount_path IS DISTINCT FROM '/') AS b,
-           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
-             WHERE org_id = ${vol.orgId} AND volume_id <> ${vol.id} AND ${PENDING_RESERVED}) AS p
+    -- b: the org's live volumes' unique_bytes, kept by triggers (volume_org_usage).
+    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${vol.orgId}) AS b,
+           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id <> ${vol.id}`)} AS p
   `) as any[];
   const orgEst = Number(o?.b ?? 0) + Number(o?.p ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
   if (orgEst + Math.max(0, adding) > orgCap) {

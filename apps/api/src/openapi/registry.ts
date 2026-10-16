@@ -75,6 +75,9 @@ export const COMPONENTS: Record<string, JSON> = {
       host: { type: 'string', description: 'tcp only: the hostname to connect to.' },
       public_port: { type: 'integer', description: 'tcp only: the port to connect to. Stable across re-exposes of the same port.' },
       proxy_protocol: { type: 'boolean', description: 'tcp only: the guest receives a PROXY v1 line with the client address.' },
+      direct: { type: 'boolean', description: 'tcp only: the port is also open on the host that runs the sandbox.' },
+      direct_host: { type: 'string', description: 'tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.' },
+      direct_url: { type: 'string', description: 'tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.' },
     },
     required: ['port', 'url', 'public'],
   },
@@ -169,6 +172,9 @@ export const COMPONENTS: Record<string, JSON> = {
       diskGb: { type: 'integer' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
+      pool: { type: ['string', 'null'], description: 'Host pool the create asked for (`pool`); null = none, the general fleet only.' },
+      poolFallback: { type: ['string', 'null'], description: "The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox." },
+      placedPool: { type: ['string', 'null'], description: "Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed." },
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
@@ -192,6 +198,9 @@ export const COMPONENTS: Record<string, JSON> = {
       host_id: { type: 'string' },
       via: { type: 'string' },
       warm: { type: 'boolean' },
+      pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
+      pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
+      placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },
       exposed: { type: 'array', items: ref('ExposedPort') },
       volume_mounts: { type: 'array', items: ref('VolumeMount') },
     },
@@ -559,6 +568,8 @@ const CreateRequest: JSON = {
     name: { type: 'string' },
     type: { type: 'string', enum: ['persistent', 'ephemeral'] },
     region: { type: 'string' },
+    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
+    pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
     cpu: { type: 'integer', minimum: 1, maximum: 16 },
     ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
     disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
@@ -582,6 +593,7 @@ const CreateRequest: JSON = {
           ttl_seconds: { type: 'integer' },
           protocol: { type: 'string', enum: ['http', 'tcp'], default: 'http', description: '`tcp` publishes a raw TCP port on its own public port; always public.' },
           proxy_protocol: { type: 'boolean', description: 'tcp only: prepend a PROXY v1 line with the client address.' },
+          direct: { type: 'boolean', description: 'tcp only: also open the port on the host that runs the sandbox (see `direct_url`).' },
         },
         required: ['port'],
       },
@@ -787,6 +799,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       proxy_protocol: {
         type: 'boolean',
         description: 'tcp only: the guest receives a HAProxy PROXY v1 line with the client address before the first byte, so it sees the real player IP instead of the host (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`). Only enable it for a server that expects the line.',
+      },
+      direct: {
+        type: 'boolean',
+        description: 'tcp only: also accept connections on the same `public_port` of the host that runs the sandbox, returned as `direct_url`. One hop and no control plane in the byte path, for latency-sensitive clients such as games. The region address (`host:public_port`) keeps working and stays stable; the direct address follows the host and changes if the sandbox moves, so re-read it after a migration.',
       },
     },
     required: ['port'],
@@ -1131,7 +1147,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': {
       type: 'object',
       properties: {
-        max_volumes: { type: 'integer' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
+        max_volumes: { type: ['integer', 'null'], description: 'null = unlimited.' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
+        max_stored_bytes: { type: ['integer', 'null'], description: 'Organization budget for stored volume bytes, history and pending uploads included. null = unlimited.' },
         max_mounts_per_sandbox: { type: 'integer' }, subdir_max_bytes: { type: 'integer' }, used_volumes: { type: 'integer' },
       },
       required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes'],
@@ -1166,7 +1183,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{v}/files/content': { '200': { type: 'string', format: 'binary' }, '206': { type: 'string', format: 'binary' } },
   'PUT /v1/volumes/{v}/files/content': {
     '201': { allOf: [ref('CommitResult'), { type: 'object', properties: { path: { type: 'string' }, size: { type: 'integer' }, version: { type: 'string' } } }] },
-    '409': ref('ApiError'), '413': ref('ApiError'),
+    '409': ref('ApiError'), '412': ref('ApiError'), '413': ref('ApiError'),
   },
   'POST /v1/volumes/{v}/files/upload': {
     '200': {
@@ -1292,4 +1309,5 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
+  'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
 };

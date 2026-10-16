@@ -529,14 +529,15 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
   // by Bun's WebSocket client itself.
   const fwd: Record<string, string> = {};
-  // x-pt-token / x-pt-preview-token are preview credentials the edge's HMAC gate
+  // x-pt-token / x-pt-preview-token (and the Daytona SDKs' x-daytona-preview-token)
+  // are preview credentials the edge's HMAC gate
   // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
   // token in the URL. They were missing from this allowlist, so a header-borne
   // token authenticated over HTTP but was silently dropped on the WS path and
   // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
   // correctness gap rather than a hole — but it made `?t=` the only carrier that
   // worked for WebSockets, which is precisely the case a browser cannot satisfy.
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token']) {
+  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) {
     const v = req.headers.get(h); if (v) fwd[h] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);

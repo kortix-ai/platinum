@@ -297,6 +297,17 @@ func (p *Policy) defaultDeny() bool {
 	return false
 }
 
+// Unrestricted reports whether the policy restricts nothing at all: no address
+// allow or deny, no domains, no transforms, no proxy. The control plane sends
+// this shape for an open network (an empty POST /network normalizes to it).
+// Guest IPv6 is refused for every OTHER policy, because each rule here and the
+// proxy redirect are IPv4 and IPv6 would route around them; an open policy has
+// nothing to route around.
+func (p *Policy) Unrestricted() bool {
+	return p != nil && len(p.Allow) == 0 && len(p.Deny) == 0 && len(p.Domains) == 0 &&
+		len(p.Rules) == 0 && !p.Proxy
+}
+
 // DefaultDeny reports whether the policy denies everything not explicitly
 // allowed. This is a network-posture property, independent of whether exact
 // HTTPS destinations carry host-injected credentials.

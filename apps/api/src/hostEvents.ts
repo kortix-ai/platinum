@@ -42,6 +42,7 @@ export type HostEventKind =
   | 'dev_decayed'            // host /dev lost most of its device nodes — builds stall, cgroup isolation drops
   | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
   | 'probation_failed'       // a host in the fleet cannot boot a guest
+  | 'probation_blocked'      // a probation-cordoned host has no template it could boot (no chunked template, none resident on it) → stays cordoned until a template exists there or an operator uncordons
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
   | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
@@ -49,6 +50,7 @@ export type HostEventKind =
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
   | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
   | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
+  | 'vm_disk_grown'           // a running sandbox's disk grew live (diskGrow.ts), or could not
   | 'proxy_unreachable'       // CP cannot reach host's vsock-rpc proxy (:18048) → host excluded from scheduling
   | 'proxy_reachable'         // CP->host:18048 reachable again → host returns to scheduling
   | 'boot_retry'              // cold-boot failed-start (in-VM agent never came up) → retrying on a different host

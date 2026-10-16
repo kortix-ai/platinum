@@ -81,6 +81,14 @@ describe('the badge', () => {
     expect(flagged).toEqual(['git:6e648aeefb49', 'git:6e648aeefb49']);
   });
 
+  test('cache nodes use the same set: a CP-only deploy does not flag them', () => {
+    // Prod, 2026-10-09: both cache nodes on be3ef23, CP on 81f28cea (apps/api
+    // billing only). be3ef23 is the last hosts/ commit, so the set is [be3ef23, 81f28cea].
+    const set = ['be3ef2333771', '81f28cea7d2c'];
+    expect(isBehind('git:be3ef2333771', set, 'git:81f28cea7d2c')).toBe(false);
+    expect(isBehind('git:0123456789ab', set, 'git:81f28cea7d2c')).toBe(true);
+  });
+
   test('an empty set AND no sourceVersion flags nothing', () => {
     // Degraded input must be silent, never a fleet-wide false alarm.
     expect(isBehind('git:anything', [], '')).toBe(false);

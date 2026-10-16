@@ -13,6 +13,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
+import { setConfig, cfgBool, K } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -20,6 +21,7 @@ const SBX: string[] = [];
 
 // makeSandbox seeds cpu=1, ram_mb=512, disk_gb=2.
 const CPU = 1;
+const DISK_GB = 2;
 
 async function seed(opts: { state?: string; anchorSecsAgo?: number | null; startedSecsAgo?: number | null; pool?: boolean; deleted?: boolean } = {}) {
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state: opts.state ?? 'running' });
@@ -151,4 +153,29 @@ dbTest('the sub-second remainder of a cycle is carried into the next cycle, not 
   // sub-millisecond, which settledThroughMs rounds past on purpose).
   expect(advancedMs).toBeGreaterThanOrEqual((billed / CPU) * 1000);
   expect(advancedMs).toBeLessThanOrEqual((billed / CPU) * 1000 + 1);
+});
+
+dbTest('storage carries its sub-second remainder into the next cycle too', async () => {
+  // A stopped box bills storage alone. 60.7 s since the storage watermark: this
+  // cycle bills 60 s, and the watermark must advance by exactly those 60 s so the
+  // 0.7 s is billed later. Settling through the sample instant dropped up to
+  // 999 ms of storage every cycle (~0.8% of all storage seconds).
+  const prior = cfgBool(K.BILL_STORAGE);
+  await setConfig(K.BILL_STORAGE, true, 'sampler-int-test');
+  try {
+    const id = await seed({ state: 'stopped', anchorSecsAgo: 60.7 });
+    const [before] = await pg!`SELECT storage_billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    await sampleUptime(undefined, { sandboxId: id });
+    const [after] = await pg!`SELECT storage_billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    const [row] = await pg!`SELECT COALESCE(SUM(quantity), 0)::bigint AS q FROM billing_events
+                             WHERE sandbox_id = ${id} AND event_type = 'sandbox.uptime' AND size_class = 'storage'`;
+    const secs = Number(row.q) / DISK_GB;
+    expect(secs).toBe(60);
+    const advancedMs = new Date(after.storage_billed_through).getTime()
+      - new Date(before.storage_billed_through).getTime();
+    expect(advancedMs).toBeGreaterThanOrEqual(secs * 1000);
+    expect(advancedMs).toBeLessThanOrEqual(secs * 1000 + 1);
+  } finally {
+    await setConfig(K.BILL_STORAGE, prior, 'sampler-int-test');
+  }
 });

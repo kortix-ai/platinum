@@ -218,6 +218,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // runtime_not_enabled, which reads as a broken product rather than an
       // unreleased one. No per-org override: the refusal has none either.
       cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME),
+      // LLM inference proxy (flags.inference_enabled) — gates the dashboard
+      // Inference tab. Same cfgBool the /v1/inference namespace 404s behind, so
+      // the tab and the route cannot disagree.
+      inferenceEnabled: cfgBool(K.INFERENCE_ENABLED),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
@@ -638,23 +642,26 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ever manage roles/members/billing again. Mirror the DELETE last-owner guard.
     // Count + write in ONE transaction behind the shared owner-row lock, so two
     // owners demoting each other at the same moment can't both pass the guard.
-    const demotedLastOwner = await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       if (body.role !== 'owner') {
         const [cur] = await tx.select({ role: bauthMember.role }).from(bauthMember).where(and(
           eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
         )).limit(1);
-        if (cur?.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) return true;
+        if (cur?.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) return 'last_owner' as const;
       }
       // The member row is cached (it supplies orgRole); a role change must not
       // wait out the TTL.
-      await tx.update(bauthMember).set({ role: body.role }).where(and(
+      const updated = await tx.update(bauthMember).set({ role: body.role }).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
-      ));
-      return false;
+      )).returning({ userId: bauthMember.userId });
+      return updated.length ? 'ok' as const : 'not_member' as const;
     });
-    if (demotedLastOwner) {
+    if (outcome === 'last_owner') {
       return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
     }
+    // Same answer as DELETE /orgs/members/:userId: no row was changed, so there
+    // is nothing to report as done and nothing to write to the audit log.
+    if (outcome === 'not_member') return c.json({ error: 'not a member', code: 'member_not_found' }, 404);
     evict(authCacheKey.member(auth.orgId, target));
     await audit(c, 'org.member_role_updated', {
       resourceType: 'user', resourceId: target, sync: true,
@@ -846,10 +853,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/orgs/invites/:id', async (c) => {
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
-    await db.delete(bauthInvitation).where(and(
+    const deleted = await db.delete(bauthInvitation).where(and(
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
-    ));
+    )).returning({ id: bauthInvitation.id });
+    // Another org's invite id reads as absent, as on PATCH below.
+    if (!deleted.length) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
     await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
   })
@@ -1164,6 +1173,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Evict immediately so THIS control plane never serves the revoked row
     // again — the cache TTL is a backstop for other processes, not for us.
     for (const r of revokedRows) evict(authCacheKey.apiKey(r.prefix));
+    // No row: the id is unknown or another org's. Answering 200 here told the
+    // caller a typo'd id was revoked, and wrote an audit row claiming this org
+    // revoked a key it does not own.
+    if (!revokedRows.length) return c.json({ error: 'api key not found', code: 'api_key_not_found' }, 404);
     // Audit credential REVOKE — a revoked key that an attacker re-enabled, or a
     // surprise revocation locking out a service, both need a trail.
     await audit(c, 'apikey.revoked', { resourceType: 'apikey', resourceId: keyId, sync: true });

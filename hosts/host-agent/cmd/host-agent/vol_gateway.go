@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -239,7 +240,7 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 		}
 		// A chunked template this host has not materialized yet.
 		if _, serr := os.Stat(req.Source); serr != nil && req.ManifestS3Key != "" && casMat != nil {
-			if err = casMat.MaterializeFrom(ctx, req.ManifestS3Bucket, req.TemplateID, req.ManifestS3Key, req.Source, req.TotalSizeBytes); err != nil {
+			if err = casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseVolume}), req.ManifestS3Bucket, req.TemplateID, req.ManifestS3Key, req.Source, req.TotalSizeBytes); err != nil {
 				err = fmt.Errorf("volume.gateway.mkrootfs: materialize template: %w", err)
 				break
 			}

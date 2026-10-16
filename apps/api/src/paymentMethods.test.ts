@@ -33,6 +33,7 @@ const state: any = {
   detachCalls: [] as string[],
   detachImpl: null as null | ((id: string) => Promise<any>),
   pmList: null as null | ((args: any) => Promise<any>),
+  pmRetrieve: null as null | ((id: string) => Promise<any>),
   customerUpdates: [] as any[],
 };
 
@@ -84,6 +85,7 @@ mock.module('./stripe', () => ({
         return { id };
       },
       list: async (args: any) => (state.pmList ? state.pmList(args) : { data: [], has_more: false }),
+      retrieve: async (id: string) => (state.pmRetrieve ? state.pmRetrieve(id) : { id, customer: 'cus_1' }),
     },
   }),
 }));
@@ -127,6 +129,7 @@ beforeEach(() => {
   state.detachCalls = [];
   state.detachImpl = null;
   state.pmList = null;
+  state.pmRetrieve = null;
   state.customerUpdates = [];
 });
 
@@ -518,6 +521,24 @@ test('any OTHER Stripe error aborts the detach (the local row must not diverge s
   state.detachImpl = async () => { const e: any = new Error('rate limited'); e.code = 'rate_limit'; throw e; };
   await expect(detachPaymentMethod('org_a', CARD)).rejects.toThrow('rate limited');
   expect(state.queries).toHaveLength(0);
+});
+
+test('removing the same card twice at once succeeds both times instead of failing the second', async () => {
+  // Stripe refuses to detach a payment method that is no longer attached.
+  let attached = true;
+  state.detachImpl = async () => {
+    if (!attached) {
+      const e: any = new Error('The payment method you provided is not attached to a customer so detachment is impossible.');
+      e.type = 'StripeInvalidRequestError'; e.code = 'payment_method_unexpected_state';
+      throw e;
+    }
+    attached = false;
+    await Bun.sleep(5);
+    return { id: 'pm_stripe1', customer: null };
+  };
+  state.pmRetrieve = async (id: string) => ({ id, customer: attached ? 'cus_1' : null });
+  const results = await Promise.allSettled([detachPaymentMethod('org_a', CARD), detachPaymentMethod('org_a', CARD)]);
+  expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
 });
 
 test('removing the default promotes a remaining card so the org is never default-less', async () => {

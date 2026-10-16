@@ -293,6 +293,9 @@ for H in "${HOSTS[@]}"; do
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
     sudo /opt/platinum/infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env
+    # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
+    # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
+    sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do
@@ -432,9 +435,15 @@ for H in "${HOSTS[@]}"; do
     # ── health-gated restart ──────────────────────────────────────────────
     # Session VMs by sandbox id, not just a count: the VM gate below needs to
     # know WHICH VMs went away, to tell a kill from a user's stop.
-    live_vms() { pgrep -af '[c]loud-hypervisor' 2>/dev/null | grep -oE '/vms/sbx_[A-Za-z0-9]+/api[.]sock' | sed -e 's#^/vms/##' -e 's#/api[.]sock##' | sort -u; }
+    # Never pgrep -f / -af for the VMMs: it reads every process's cmdline, and a
+    # VMM wedged in exit_mm (uffd release vs KVM async page fault on kernels
+    # before Ubuntu 6.8.0-98; prod 2026-10-16, 8 of them on 4 hosts) holds its
+    # mmap lock forever, so the read, and with it this roll, never returns.
+    # comm and cgroup are read without that lock. comm is 15 chars: 'cloud-hyperviso'.
+    ch_pids() { for f in /proc/[0-9]*/comm; do c=\$(cat \"\$f\" 2>/dev/null) || continue; [ \"\$c\" = cloud-hyperviso ] || continue; p=\${f#/proc/}; echo \${p%/comm}; done; }
+    live_vms() { for p in \$(ch_pids); do sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
     restart_epoch=\$(date +%s)
-    pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
@@ -460,7 +469,9 @@ for H in "${HOSTS[@]}"; do
       sleep 1
     done
     if [ \"\$agent_processes\" -ne 1 ]; then
-      pgrep -af '[h]ost-agent' || true
+      # Bounded: -f reads every process's cmdline, which blocks forever behind a VMM
+      # wedged in exit_mm (zombie VMs, 2026-10-16); a failing gate must still fail.
+      timeout 10 pgrep -af '[h]ost-agent' || true
       echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
     fi
     if [ -n \"\$expected_agent\" ]; then
@@ -529,7 +540,7 @@ for H in "${HOSTS[@]}"; do
     # after the gate had already sampled. Count after the recovered line plus
     # a window that covers the first background re-probes (+2 s, +10 s).
     sleep ${PT_RECOVERY_SETTLE_SECONDS:-30}
-    post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    post_ch=\$(ch_pids | grep -c . || true)
     post_vms=\$(live_vms)
     # Ten seconds of slack before the restart: a stop dispatched by the old
     # agent just before it went down still counts as a stop.
@@ -592,15 +603,22 @@ for H in "${HOSTS[@]}"; do
         fi
         sleep 4
       fi
-      carrier_post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+      carrier_post_ch=\$(ch_pids | grep -c . || true)
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
       carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
       carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
+      # Every anti-spoof rule must be enforcing: IPv4, ARP and MAC, plus the
+      # IPv6 source and neighbour-advert rules the agent always installs now.
+      carrier_missing=''
+      for carrier_counter in c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
+        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop$' | grep -qw \"\$carrier_counter\" \
+          || carrier_missing=\"\$carrier_missing \$carrier_counter\"
+      done
       if [ -z \"\$carrier_rec_line\" ]; then
         echo \"    GATE FAIL: VM recovery did not complete after secret-carrier restart\"; exit 18
       fi
-      if [ \"\$carrier_rule_count\" -ne 3 ]; then
+      if [ -n \"\$carrier_missing\" ]; then
         printf '%s\n' \"\$carrier_chain\"
         echo \"    anti-spoof diagnostics: bridge ports\"
         sudo find /sys/class/net/pt-br0/brif -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort || true
@@ -609,7 +627,7 @@ for H in "${HOSTS[@]}"; do
         echo \"    anti-spoof diagnostics: recent l2iso journal\"
         journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
           | grep 'l2iso:' | tail -20 || true
-        echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s), expected 3\"; exit 19
+        echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s); not dropping:\$carrier_missing\"; exit 19
       fi
       carrier_min_ch=\$((carrier_pre_ch - 1))
       if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
@@ -653,7 +671,7 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: protected-secret capability dropped during the first anti-spoof reconciliation\"; exit 22
       fi
       echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
-      echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
+      echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed \$carrier_rule_count drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"

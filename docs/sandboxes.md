@@ -46,10 +46,12 @@ Common create fields:
 | `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
 | `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
-| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables), which applies on the next cold boot. |
+| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables): new commands see the change at once, the boot environment on the next cold boot. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
 | `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
+| `pool` | — (general fleet) | Host pool to place on, e.g. `fast`. Without it the sandbox only ever lands on the general fleet; a dedicated pool is reserved for creates that name it, and must be enabled for your organization (`403 pool_not_enabled` otherwise). Region still applies within the pool. |
+| `pool_fallback` | `any` | With `pool`: `any` places on the general fleet when the pool has no room, `none` fails with the usual `503 no capacity`. The sandbox reports where it landed as `placedPool` (`placed_pool` on the create response) — `pool: "fast"` with `placedPool: "general"` is a spillover. |
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 | `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. |
@@ -237,9 +239,13 @@ curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKE
 Merge variables into a sandbox after it was created. A `null` value removes that
 key; keys you do not mention are left untouched.
 
-**This applies on the sandbox's next cold boot, not immediately.** A running
-guest keeps the environment it was started with, exactly like `docker run -e`.
-Stop and start the sandbox for the new value to take effect.
+**New commands see the change at once, removals included.** Every `exec`,
+`processes` start and `run-code` after the call runs with the new environment.
+Two things keep the old one until the sandbox's next cold boot: processes that
+are already running, and anything started from the guest's boot environment
+(`/etc/pt-env`), such as services started at boot and terminal shells. The
+response says which applies: `applies` is `next_exec` for a running sandbox and
+`next_start` for a stopped one.
 
 Use this to rotate a credential the sandbox holds. Before it existed, `env` was
 fixed at create for the sandbox's whole life: every cold boot re-seeded
@@ -251,8 +257,7 @@ Values are never echoed back — the response carries key names only.
 
 ```ts
 await sbx.setEnv({ API_TOKEN: "new-value", OLD_UNUSED: null });
-await sbx.stop();
-await sbx.start();   // the guest now sees API_TOKEN=new-value
+(await sbx.exec(["printenv", "API_TOKEN"])).stdout;   // new-value; OLD_UNUSED is unset
 ```
 
 ```curl
@@ -287,9 +292,26 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Aut
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+`POST /start` and `POST /resume` are idempotent. Call them again whenever you want the sandbox running:
+
+| Sandbox state | Answer |
+| --- | --- |
+| `running` | `200 {id, state: "running"}` |
+| `starting`, `unarchiving`, `resuming` | `202 {id, state}` joins the start in flight. `wait_for_state` and `wait_timeout_ms` apply. The status is `200` when the wait target is reached. |
+| `stopping` (`/start` waits up to 45 s for it to settle) | then as `stopped` |
+| `archiving`, `migrating`, `provisioning` | `409` with `code: "in_progress"` and `state`. Retry when it settles. |
+| `failed-start` that never ran, `lost` | `409` with `code: "sandbox_not_startable"` and `state` |
+
+A start that must copy the snapshot to another host can take longer than one request. It answers `202` with `code: "relocating"` and finishes in the background. Poll `state` or call `/start` again: the call joins the copy in flight.
+
 ## Resize
 
-Resize a `stopped` sandbox only. `disk_gb` can only grow. The resize cold-boots the sandbox: the disk survives, in-memory state does not.
+`disk_gb` can only grow.
+
+- A `running` sandbox can grow `disk_gb` in place, without a restart: the guest sees the bigger disk within a second. Changing `cpu` or `ram_mb` needs a stopped sandbox.
+- A `stopped` sandbox resizes by cold-booting: the disk survives, in-memory state does not.
+
+A running sandbox whose own disk passes 90% used can also grow by itself, by half and at least 10 GB, when the platform enables it (`limits.disk_autogrow_max_gb`). It is billed at the new size. A guest that cannot grow its filesystem online keeps its size, and a live resize of it answers `409 disk_grow_unsupported`. A sandbox started before 2026-10-08 can have a root filesystem journal too small for an online grow; stopping it and resizing it cold-boots it with one that can, and it grows live from then on.
 
 ```ts
 await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });
