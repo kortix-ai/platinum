@@ -355,11 +355,14 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		if ce.GuestCaps == nil {
 			ce.GuestCaps = []string{}
 		}
+		reports := make([]volMountReport, 0, len(disks))
 		for _, d := range disks {
 			log.Printf("[host-agent] %s: guest agent has no %s capability; volume %s at %s is not mounted", sandboxID, vold.GuestCap, d.Mount.MountID, d.Mount.MountPath)
-			volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
-				GuestCaps: caps, Error: volUnsupportedErr().Msg})
+			reports = append(reports, volMountReport{d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
+				GuestCaps: caps, Error: volUnsupportedErr().Msg}})
 		}
+		volReportAll(sandboxID, reports)
+		steps.mark("report")
 		return &volBootRefused{CodedError: ce, disks: disks}
 	}
 	errs := make([]error, len(disks))
@@ -389,6 +392,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
+	reports := make([]volMountReport, 0, len(disks))
 	for i, d := range disks {
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
@@ -408,9 +412,10 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			// guest is up (sandbox.resize_boot).
 			r.GuestCaps = caps
 		}
-		volReport(sandboxID, d.Mount.MountID, r)
-		steps.mark("report")
+		reports = append(reports, volMountReport{d.Mount.MountID, r})
 	}
+	volReportAll(sandboxID, reports)
+	steps.mark("report")
 	return refused
 }
 
@@ -442,6 +447,37 @@ func volAbortBootReport(sandboxID, why string) {
 	for _, d := range disks {
 		volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: why})
 	}
+}
+
+// volMountReport is one mount's report in a batch for volReportAll.
+type volMountReport struct {
+	mountID string
+	r       vold.MountReport
+}
+
+// volReportMaxInFlight bounds a boot's concurrent mount reports.
+const volReportMaxInFlight = 8
+
+// volReportAll sends a boot's mount reports concurrently and returns once all
+// are done. Each report updates only its own mount row on the CP, so their
+// order carries nothing; sending them one after another cost a CP round trip
+// per mount before the box could report running.
+func volReportAll(sandboxID string, reports []volMountReport) {
+	if len(reports) == 1 {
+		volReport(sandboxID, reports[0].mountID, reports[0].r)
+		return
+	}
+	sem := make(chan struct{}, volReportMaxInFlight)
+	var wg sync.WaitGroup
+	for _, rp := range reports {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(rp volMountReport) {
+			defer func() { <-sem; wg.Done() }()
+			volReport(sandboxID, rp.mountID, rp.r)
+		}(rp)
+	}
+	wg.Wait()
 }
 
 func volReport(sandboxID, mountID string, r vold.MountReport) {
