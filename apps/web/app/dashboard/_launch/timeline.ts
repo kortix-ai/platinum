@@ -57,7 +57,7 @@ export function flight(L: number, anchorX0: number, dissolveAt = DISSOLVE_AT, di
     qd: smooth(0.05, 0.5, L),
     throttle: 1 + 0.9 * smooth(0, 0.45, L),
     anchorX: lerp(anchorX0, 0.5, pan),
-    anchorY: lerp(lerp(0.22, 0.4, track), 0.5, dive),
+    anchorY: lerp(lerp(0.17, 0.4, track), 0.5, dive),
     targetY: lerp(lerp(0, engineY - 4, track), engineY - 12, dive),
     viewH: lerp(lerp(236, 118, zoom), 30, dive),
     flash: smooth(2.0, 2.6, L),

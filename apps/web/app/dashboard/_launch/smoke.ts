@@ -38,16 +38,36 @@ const RIGHT_AZ = (-17 * Math.PI) / 180;
 // the ring at rest: tube centre RING_R from the stack axis, tube radius TUBE_R
 // on the screen-left/right banks, thinning toward the camera and away from it
 // so the jet and the stack's foot stay visible
-export const RING_R = 48;
-export const TUBE_R = 21;
+export const RING_R = 52;
+export const TUBE_R = 24;
 const ROLL = 0.6; // rad/s the tube turns at
 // a dense core, big lobes, and a skin of small heads riding the silhouette —
 // three scales of cauliflower on one rolling body
-const RING_BODY = 40;
-const RING_LOBES = 110;
-const RING_HEADS = 170;
+const RING_BODY = 60;
+const RING_LOBES = 160;
+const RING_HEADS = 240;
 export const RING_N = RING_BODY + RING_LOBES + RING_HEADS;
-const tubeAt = (th: number) => TUBE_R * (0.45 + 0.55 * Math.pow(Math.abs(Math.cos(th - RIGHT_AZ)), 1.4));
+// Ring footprint by azimuth (rel = 0 screen-right, π/2 toward the camera):
+// fat banks left and right; the near arc swings out toward the viewer and
+// thickens so the cloud covers the foreground, dipping straight in front of
+// the stack so the jet's foot stays in view; the far arc is a wall behind the
+// stack (thinner, it showed as loose heads peeking over the near arc).
+function shapeAt(th: number) {
+  const rel = th - RIGHT_AZ;
+  const side = Math.abs(Math.cos(rel));
+  const front = Math.max(0, Math.sin(rel));
+  const back = Math.max(0, -Math.sin(rel));
+  const off = Math.atan2(Math.sin(rel - Math.PI / 2), Math.cos(rel - Math.PI / 2));
+  const notch = Math.exp(-((off / 0.3) ** 2));
+  return {
+    reach: RING_R * (1 + 0.55 * Math.pow(front, 1.6)),
+    tube: TUBE_R * Math.max(
+      0.42 + 0.58 * Math.pow(side, 1.4),
+      0.9 * Math.pow(front, 1.1) * (1 - 0.45 * notch),
+      0.62 * Math.pow(back, 0.8),
+    ),
+  };
+}
 // the tube's cross-section is an ellipse lying on the pad: wider than tall,
 // so the banks spread along the ground like the reference, not as two balls
 const SPREAD = 1.3;
@@ -75,6 +95,8 @@ export class Smoke {
   private rD = new Float32Array(RING_N);
   private rSeed = new Float32Array(RING_N);
   private rRot = new Float32Array(RING_N);
+  private rReach = new Float32Array(RING_N);
+  private rTube = new Float32Array(RING_N);
   private phase = 0; // ∫ roll speed dt
 
   // ── emitted puffs (slots [RING_N, CAP)) ────────────────────────────────
@@ -104,12 +126,16 @@ export class Smoke {
   constructor() {
     const R = this.rand;
     for (let i = 0; i < RING_N; i++) {
-      // more puffs where the tube is fat (the screen-left/right banks)
-      let th = 0;
-      for (let tries = 0; tries < 32; tries++) {
+      // puffs where there is cloud: weighted by the tube's cross-section and
+      // the arc's length at that azimuth
+      let th = 0, sh = shapeAt(0);
+      for (let tries = 0; tries < 48; tries++) {
         th = R() * Math.PI * 2;
-        if (R() < (tubeAt(th) / TUBE_R) ** 2) break;
+        sh = shapeAt(th);
+        if (R() < ((sh.tube / TUBE_R) ** 2 * sh.reach) / (RING_R * 1.55)) break;
       }
+      this.rReach[i] = sh.reach;
+      this.rTube[i] = sh.tube;
       const body = i < RING_BODY;
       const lobe = !body && i < RING_BODY + RING_LOBES;
       this.rTh[i] = th;
@@ -165,14 +191,17 @@ export class Smoke {
       this.ox[i] = (R() - 0.5) * 4;
       this.oy[i] = 2 + R() * 2;
       this.oz[i] = (R() - 0.5) * 4;
-      this.v0[i] = boil ? 6 + R() * 8 : 46 + R() * 34;
+      this.v0[i] = boil ? 7 + R() * 9 : 46 + R() * 34;
       this.k[i] = boil ? 0.9 : 0.62 + R() * 0.2;
-      this.vy[i] = boil ? 1 + R() * 3 : 0.5 + R() * 3;
-      this.buoy[i] = boil ? 1.2 + R() * 1.4 : 0.8 + R() * 1.2;
-      this.r0[i] = boil ? 3 + R() * 2.4 : 4 + R() * 3;
-      this.r1[i] = this.r0[i] + (boil ? 3 + R() * 4 : 6 + R() * 7);
-      this.d0[i] = boil ? 1.1 + R() * 0.5 : 1.0 + R() * 0.5;
-      this.life[i] = boil ? 2 + R() * 1.4 : 3.4 + R() * 2.2;
+      // the boil churns at the base — it never floats up as a loose ball
+      this.vy[i] = boil ? 0.4 + R() * 1.4 : 0.5 + R() * 3;
+      this.buoy[i] = boil ? 0.3 + R() * 0.6 : 0.8 + R() * 1.2;
+      // the boil is many small short-lived puffs, so most of them are mid
+      // erosion at any moment: turbulent exhaust, not a string of beads
+      this.r0[i] = boil ? 2 + R() * 1.4 : 4 + R() * 3;
+      this.r1[i] = this.r0[i] + (boil ? 2.5 + R() * 2.5 : 6 + R() * 7);
+      this.d0[i] = boil ? 0.9 + R() * 0.4 : 1.0 + R() * 0.5;
+      this.life[i] = boil ? 1.2 + R() * 0.8 : 3.4 + R() * 2.2;
       // spin with the ring's roll: the top of a billow moves back toward the
       // stack — counter-clockwise on the right-hand bank (a negative angle in
       // the noise frame), clockwise on the left
@@ -225,11 +254,12 @@ export class Smoke {
       // it blows out of the ignition blast (form = seconds since ignition):
       // radius and tube grow out with the let-go, then hold
       const grow = 1 - Math.exp(-form * 1.8);
-      const ringR = RING_R * ring.scale * (0.3 + 0.7 * grow);
+      const reachK = ring.scale * (0.3 + 0.7 * grow);
       const presence = smooth(0.15, 1.1, form);
       for (let i = 0; i < RING_N; i++) {
         const th = this.rTh[i];
-        const tube = tubeAt(th) * ring.scale * (0.45 + 0.55 * grow);
+        const ringR = this.rReach[i] * reachK;
+        const tube = this.rTube[i] * ring.scale * (0.45 + 0.55 * grow);
         const turn = this.phase * this.rW[i];
         const ph = this.rPh[i] + turn;
         // breathing, so the skin never reads as a rigid rotating shape
@@ -240,7 +270,8 @@ export class Smoke {
         // a lobe is crushed flat as it rolls under against the pad and swells
         // back out as it climbs the outer face — the body turning in on itself
         const swell = i < RING_BODY ? 1 : 0.35 + 0.65 * smooth(-0.95, -0.15, Math.sin(ph));
-        const r = this.rSize[i] * tube * swell;
+        // no head smaller than 3 m: anything less reads as a loose speck
+        const r = Math.max(this.rSize[i] * tube * swell, i < RING_BODY + RING_LOBES ? 0 : 3);
         const sx = Math.cos(th - RIGHT_AZ);
         // the inner-bottom quarter is the fresh exhaust coming off the jet
         const heat = 0.42 * Math.max(0, -Math.cos(ph)) * Math.max(0, -Math.sin(ph));
@@ -277,12 +308,13 @@ export class Smoke {
         y = this.oy[i] + (this.vy[i] * e) / k + (0.5 * this.buoy[i] * a * a) / (1 + a);
         r = this.r0[i] + (this.r1[i] - this.r0[i]) * (1 - Math.exp(-a / 1.6));
         y = Math.max(y, r * 0.42); // billows sit on the pad, never sink into it
-        heat = Math.exp(-a / (kind === BOIL ? 1.6 : 1.1));
+        heat = kind === BOIL ? 0.65 * Math.exp(-a / 0.8) : Math.exp(-a / 1.1);
       }
 
       const fade = smooth(0, Math.min(0.45, life * 0.12), a) * (1 - smooth(life * 0.5, life, a));
       const dens = this.d0[i] * fade * Math.pow(this.r0[i] / r, 0.42);
-      if (dens < 0.004) continue;
+      // a puff this thin would erode to a lone stray fragment: drop it
+      if (dens < 0.03) continue;
       put(x, y, z, r, dens, heat, this.rot0[i] + this.rotV[i] * a, fade, this.seed[i]);
     }
     this.count = n;

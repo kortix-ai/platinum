@@ -52,7 +52,7 @@ const YAW = 17 * DEG;
 const PITCH = 9 * DEG;
 const VIEW_H = 236; // metres of world visible top to bottom
 const ANCHOR_X = 0.56; // stack base position in the pane (from left)
-const ANCHOR_Y = 0.22; // … and from the bottom
+const ANCHOR_Y = 0.17; // … and from the bottom
 const MAX_PIXELS = 3.4e6;
 const FPS = 30;
 // Quality ladder. Starts at the top; if the GPU timer says a frame costs more
@@ -168,8 +168,10 @@ function makeNoise(size = 128) {
   return out;
 }
 
-// PLATINUM stencil: upright letters stacked top → bottom. The canvas has the
-// strip's own aspect (geometry.ts LABEL), so the glyphs keep square pixels.
+// PLATINUM stencil: delicate upright letters (the wordmark's weight 400),
+// one per seam panel down the booster — geometry.ts puts a weld seam every
+// LABEL.pitch metres, and each letter is centred between two of them. The
+// canvas has the strip's own aspect, so the glyphs keep square pixels.
 function drawLabel(): HTMLCanvasElement {
   const stripH = LABEL.y1 - LABEL.y0;
   const stripW = 2 * LABEL.half * LABEL.r;
@@ -181,20 +183,19 @@ function drawLabel(): HTMLCanvasElement {
   const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
   const face = `${fam ? fam + ', ' : ''}"JetBrains Mono", ui-monospace, Menlo, monospace`;
   const text = 'PLATINUM';
-  const cap = 2.5; // metres per letter
-  const gap = (stripH - 1.6 - cap * text.length) / (text.length - 1);
+  const cap = 2.0; // metres per letter, inside a LABEL.pitch panel
   // size the font so the measured cap height is exactly `cap` metres
   let size = (cap * pxPerM) / 0.73;
-  ctx.font = `600 ${size}px ${face}`;
+  ctx.font = `400 ${size}px ${face}`;
   const capPx = ctx.measureText('M').actualBoundingBoxAscent || size * 0.73;
   size *= (cap * pxPerM) / capPx;
-  ctx.font = `600 ${size}px ${face}`;
+  ctx.font = `400 ${size}px ${face}`;
   ctx.fillStyle = '#fff';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
   for (let i = 0; i < text.length; i++) {
-    const baseline = (0.8 + cap + i * (cap + gap)) * pxPerM;
-    ctx.fillText(text[i], c.width / 2, baseline);
+    const centre = (i + 0.5) * LABEL.pitch;
+    ctx.fillText(text[i], c.width / 2, (centre + cap / 2) * pxPerM);
   }
   return c;
 }
@@ -349,7 +350,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
       if (!running) draw();
     };
     const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
-    (document.fonts?.load ? document.fonts.load(`600 200px ${fam || '"JetBrains Mono"'}`) : Promise.resolve())
+    (document.fonts?.load ? document.fonts.load(`400 200px ${fam || '"JetBrains Mono"'}`) : Promise.resolve())
       .catch(() => undefined)
       .then(uploadLabel);
 
@@ -401,7 +402,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     const lift = fly ? smooth(LIFTOFF, 2.4, fly.L) : 0;
     smoke.update(
       simT, dt,
-      [letGo ? 110 : F ? 70 : 0, 12 * ign * thr, 7 * ign * thr],
+      [letGo ? 110 : F ? 70 : 0, 12 * ign * thr, 16 * ign * thr],
       { form: Math.max(0, simT - IGNITE - 0.1), scale: 1 + 0.3 * lift, spin: (1 + 0.35 * throttle) * (F ? F.throttle : 1) },
     );
     const flash = 0.55 * Math.exp(-(((simT - IGNITE - 0.22) / 0.2) ** 2));
@@ -521,7 +522,7 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
     g.uniform1f(P.shade.loc('uKFire'), 4.8);
     g.uniform1f(P.shade.loc('uKSky'), 1.65);
     g.uniform1f(P.shade.loc('uKAmb'), 0.28);
-    g.uniform1f(P.shade.loc('uKHeat'), 0.9);
+    g.uniform1f(P.shade.loc('uKHeat'), 0.6);
     g.bindVertexArray(R.empty);
     g.drawArrays(g.TRIANGLES, 0, 3);
 

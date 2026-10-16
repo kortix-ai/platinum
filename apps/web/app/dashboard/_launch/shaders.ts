@@ -120,7 +120,7 @@ uniform vec3 uGlowCol;
 out vec4 o;
 void main() {
   // upright letters: u runs left → right around the body, v up the stack
-  float a = texture(uTex, vec2(vUv.x, 1.0 - vUv.y)).a * 0.88;
+  float a = texture(uTex, vec2(vUv.x, 1.0 - vUv.y)).a * 0.8;
   vec3 c = vec3(0.91, 0.91, 0.925) + uGlowCol * clamp(vGlow, 0.0, 1.2) * 0.35;
   o = vec4(min(c, vec3(1.0)) * a, a);
 }
@@ -201,7 +201,7 @@ void main() {
   // of its life) it erodes from its noisy edge inward into wisps instead of
   // going soft and fuzzy.
   float rr = d - (n - 0.45) * mix(0.75, 0.36, fade);
-  float cut = mix(0.42, 1.0, fade);
+  float cut = mix(0.52, 1.0, fade);
   if (rr >= cut) discard;
   float qn = rr / cut;
   float k = 1.0 - qn * qn;
@@ -222,26 +222,30 @@ layout(location = 0) in vec3 aA;     // s (-1..1 across), t (0 nozzle → 1 pad)
 uniform mat4 uVP;
 uniform vec3 uRight, uUp, uTop, uBot;
 out vec3 vA;
+out float vWy;
 void main() {
   vec3 wp;
   if (aA.z < 0.5) {
     float hw = mix(3.9, 7.6, pow(aA.y, 0.8));
     wp = mix(uTop, uBot, aA.y) + uRight * aA.x * hw;
   } else {
-    wp = vec3(0.0, 3.0, 0.0) + uRight * aA.x * 30.0 + uUp * (aA.y * 2.0 - 1.0) * 8.0;
+    wp = vec3(0.0, 4.0, 0.0) + uRight * aA.x * 30.0 + uUp * (aA.y * 2.0 - 1.0) * 8.0;
   }
   gl_Position = uVP * vec4(wp, 1.0);
   vA = aA;
+  vWy = wp.y;
 }
 `;
 
 export const PLUME_FS = /* glsl */ `#version 300 es
 precision highp float;
 in vec3 vA;
+in float vWy;
 uniform sampler2D uNoise;
 uniform float uTime, uFire;
 out vec4 o;
 void main() {
+  if (vWy < 0.0) discard; // the flare spreads ON the pad, never under it
   float e;
   if (vA.z < 0.5) {
     float s = vA.x, t = vA.y;
@@ -308,7 +312,7 @@ void main() {
   float gx = (s20 + 2.0 * s21 + s22) - (s00 + 2.0 * s01 + s02);
   float gy = (s02 + 2.0 * s12 + s22) - (s00 + 2.0 * s10 + s20);
   vec3 N = normalize(vec3(-gx, -gy, 8.0 * 1.6 * uMpt * 1.15));
-  N = normalize(mix(N, vec3(0.0, 0.0, 1.0), heat * 0.85));
+  N = normalize(mix(N, vec3(0.0, 0.0, 1.0), heat * 0.5));
 
   // crevice occlusion: how far the neighbourhood rises above this point
   float occ = 0.0;
@@ -320,7 +324,7 @@ void main() {
     float rise = H(vUv + off) - h0;
     occ += clamp(rise / 7.0, 0.0, 1.0) * (1.0 - smoothstep(10.0, 26.0, rise));
   }
-  float ao = 1.0 - occ / 6.0 * 0.88 * (1.0 - heat * 0.85);
+  float ao = 1.0 - occ / 6.0 * 0.88 * (1.0 - heat * 0.55);
 
   // the plume is a line light: light from its nearest point
   vec2 ab = uPB - uPA;

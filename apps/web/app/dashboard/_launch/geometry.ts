@@ -348,8 +348,9 @@ function buildStack(g: Geo) {
 
   // ── booster ───────────────────────────────────────────────────────────
   const rings: [number, RGBA][] = [[b0, INK.line], [b0 + 2.6, INK.mid], [b1, INK.line]];
-  for (let y = b0 + 8.6; y < b1 - 3; y += 6) rings.push([y, INK.faint]);
-  rings.push([63.4, INK.dim]); // common dome
+  // weld seams on the stencil's pitch, phased so each PLATINUM letter sits
+  // in its own panel between two seams — no seam ever crosses a letter
+  for (let y = LABEL.y1; y > b0 + 4.5; y -= LABEL.pitch) rings.push([y, INK.faint]);
   g.cyl(0, 0, r, b0, b1, INK.white, rings);
 
   // raceway + chine
@@ -517,7 +518,7 @@ function buildGround(g: Geo) {
 // upper half (clear of the cloud), on a curved strip centred on the meridian
 // that faces the base camera. LABEL is shared with the texture in scene.ts so
 // the letters keep square pixels.
-export const LABEL = { y0: 60.6, y1: 89.6, half: deg(18), r: STACK.r + 0.03 };
+export const LABEL = { y0: 62.4, y1: 91.2, pitch: 3.6, half: deg(13), r: STACK.r + 0.03 };
 
 function buildLabel(g: Geo) {
   const { y0, y1, half, r } = LABEL;
