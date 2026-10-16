@@ -194,41 +194,70 @@ const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MA
  * read-only mount or not, gets a 404 and the volume is left untouched.
  */
 export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {
-  const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
-  for (const s of specs) {
-    let vol = await resolveVolume(orgId, s.volume);
-    if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
-    if (s.ref) {
-      out.push(await preparePinned(vol, s, opts.subimageWaitMs));
-      continue;
-    }
-    // The head is read below: let a writer that is leaving land first, then
-    // re-read the volume whether or not there was anything to wait for. A
-    // departing writer can land between the read above and the check, which
-    // then finds nothing in flight while `vol` still holds the older head.
-    await waitForDepartingWriters(vol, settleBy - Date.now());
-    vol = (await resolveVolume(orgId, s.volume)) ?? vol;
-    if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
-    const [rootUse] = await db.execute(sql`
-      SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
-    `) as any[];
-    if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
-    if (s.subdir) {
-      const { ensureDir } = await import('./files');
-      vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
-    }
-    const head = await commitById(vol.headCommitId!);
-    if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
-    let commit: CommitRef = refOf(head);
-    if (s.subdir) {
-      const derived = await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
-      if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
-      commit = derived;
-    }
-    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id });
+  const one = (s: MountSpec) => prepareMount(orgId, s, opts, settleBy);
+  if (!mountsAreReadsOnly(specs)) {
+    // A subdir may commit a mkdirs or derive an image: in order, so a later
+    // spec of the same volume reads the head an earlier one moved, and a
+    // refused spec stops every later one before it writes anything.
+    const out: PreparedMount[] = [];
+    for (const s of specs) out.push(await one(s));
+    return out;
   }
+  // Nothing here writes, so the specs resolve at once. The first spec (in
+  // order) that fails is the one reported, the same as one at a time.
+  return settleInOrder(specs.map(one));
+}
+
+/** True when preparing `specs` only reads: no subdir, so no mkdirs commit and no sub_path image. */
+export function mountsAreReadsOnly(specs: MountSpec[]): boolean {
+  return specs.every((s) => !s.subdir);
+}
+
+/**
+ * Await `promises` in order and throw the first rejection in that order, as a
+ * sequential loop would; a later rejection that is never reported is handled.
+ */
+export async function settleInOrder<T>(promises: Promise<T>[]): Promise<T[]> {
+  for (const p of promises) p.catch(() => {});
+  const out: T[] = [];
+  for (const p of promises) out.push(await p);
   return out;
+}
+
+async function prepareMount(orgId: string, s: MountSpec, opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }, settleBy: number): Promise<PreparedMount> {
+  let vol = await resolveVolume(orgId, s.volume);
+  if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+  if (s.ref) return preparePinned(vol, s, opts.subimageWaitMs);
+  // The head is read below: let a writer that is leaving land first, then
+  // re-read the volume whether or not there was anything to wait for. A
+  // departing writer can land between the read above and the check, which
+  // then finds nothing in flight while `vol` still holds the older head.
+  await waitForDepartingWriters(vol, settleBy - Date.now());
+  // The root-disk check needs only the id, which never changes: it rides
+  // along with the re-read instead of waiting for it.
+  const [reread, rootRows] = await Promise.all([
+    resolveVolume(orgId, s.volume),
+    db.execute(sql`
+      SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
+    `) as Promise<any[]>,
+  ]);
+  vol = reread ?? vol;
+  if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+  if (rootRows[0]) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
+  if (s.subdir) {
+    const { ensureDir } = await import('./files');
+    vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
+  }
+  const head = await commitById(vol.headCommitId!);
+  if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
+  let commit: CommitRef = refOf(head);
+  if (s.subdir) {
+    const derived = await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
+    if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
+    commit = derived;
+  }
+  return { vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id };
 }
 
 /**
