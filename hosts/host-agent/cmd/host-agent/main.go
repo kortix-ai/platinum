@@ -1291,7 +1291,8 @@ func main() {
 	// valve now (disk_reserve.go).
 	go func() { defer guard("diskReserveGuard"); reserveGuardLoop() }()
 	// The steady-state twin: a stopped sandbox's pushed memory image lives on
-	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
+	// this host for the CP's stopsnap.local_ttl_min (stopSnapLocalTTL once the
+	// disk is at stopSnapLongTTLMaxDiskPct) and is then dropped, so the disk settles
 	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
 	go func() { defer guard("stopSnapSweep"); stopSnapSweepLoop() }()
 	// Bound every VM's ch.log (chlog.go).
@@ -1692,6 +1693,11 @@ func heartbeatLoop(ctx context.Context) {
 				return true
 			})
 			body["heldCommands"] = held
+			// Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive
+			// (wedged_vmm.go). Every beat, empty included, so the CP clears a box as
+			// soon as its VMM is gone; /start relocates or refuses a listed box
+			// instead of sending it a start this host can never complete.
+			body["wedgedSandboxes"] = wedgedSandboxIDs()
 			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 			// scheduler handed out; this is what the filesystem actually reports
 			// after templates, CAS chunks and guest writes. Omitted entirely when
@@ -4463,7 +4469,11 @@ func handle(ctx context.Context, c hostCommand) {
 			return nil
 		}
 		recoveredStopMeta := false
-		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
+		// The control plane's deadline for this start: if the fence below is held
+		// past it (a long transfer or stop of the same box), the start is refused
+		// as expired instead of resuming a box the CP already failed (start_deadline.go).
+		startDeadline, _ := cmdExecDeadline(c)
+		startLifecycle, err := runSnapshotStartLifecycleBy(startDeadline, p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
 			// After the source decision, so an authoritative fetch always wins
 			// over booting whatever disk was left behind.
 			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)

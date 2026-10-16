@@ -595,6 +595,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // derived files have a lifecycle-safe byte ledger and automatic eviction.
   // S3 remains authoritative. The registry hard-fences this at zero until the
   // missing byte ledger, reservations and automatic reclamation are shipped.
+  'stopsnap.local_ttl_min': { type: 'number', default: 60, min: 5, max: 1440, category: 'storage', description: 'Minutes a stopped sandbox keeps its pushed memory image on its host before the steady-state sweep drops it (POST /internal/hosts/:id/evictable-stop-snaps with steady: true). The host only lets this apply while its data disk is below 75%; above that it falls back to 15 min by itself, and at 85% the pressure path drops anything pushed and older than 5 min. 15 (the old constant) sent ~96% of starts through the S3 fetch; 60 keeps 91% of next-starts local at +195-245 GiB average per host (24 h replay, 2026-10-16). Lower it to shed disk in seconds, no host roll. Read per call.' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
@@ -993,6 +994,7 @@ export const K = {
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
+  STOP_SNAP_LOCAL_TTL_MIN: 'stopsnap.local_ttl_min',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',

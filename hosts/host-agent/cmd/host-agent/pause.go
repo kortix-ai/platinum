@@ -1696,6 +1696,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 // It reports off-host rather than only logging: an unkillable VMM is not
 // self-correcting, and the address stays out of the pool until it dies.
 func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where string) {
+	noteWedgedVMM(sandboxID, survivors, where) // reported off-host on every heartbeat (wedged_vmm.go)
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
 		oct := (hi << 8) | lo
@@ -2186,6 +2187,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// reproduces that warm cache locally. Fire-and-forget: it never blocks or
 	// fails the resume, no-ops when there is no local image to warm, and backs
 	// off under memory pressure (resume_prefault.go / _linux.go).
+	// …but the async warm alone loses the race to the guest: resume=true starts
+	// the vCPUs ~100-300 ms from here, and a freshly stopped image is 0 % resident
+	// (resume_warm_sync_linux.go). Read the cold image's data first, within a
+	// budget; the async WILLNEED below covers whatever the budget leaves.
+	timing.begin("memory_pagecache_warm")
+	warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
 	warmStopSnapMemoryAsync(sandboxID, snapDir)
 	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)

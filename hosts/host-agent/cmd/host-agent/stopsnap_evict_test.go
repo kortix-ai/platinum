@@ -45,7 +45,7 @@ func TestEvictsOnlyWhatTheControlPlaneOffersAndNothingRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) {
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) {
 		return []string{"sbx_ev_pushed", "sbx_ev_diskonly", "sbx_ev_running", "sbx_ev_missing"}, nil
 	}
 	n, freed := evictPushedStopSnaps(time.Hour, "test")
@@ -82,7 +82,7 @@ func TestAStopInFlightIsNeverEvictedUnderneath(t *testing.T) {
 	mu := getSnapUploadLock("sbx_ev_locked")
 	mu.Lock() // a stop or its push owns the sandbox
 	defer mu.Unlock()
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{"sbx_ev_locked"}, nil }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return []string{"sbx_ev_locked"}, nil }
 	if n, _ := evictPushedStopSnaps(time.Hour, "test"); n != 0 {
 		t.Fatalf("evicted %d while the upload lock was held", n)
 	}
@@ -102,7 +102,7 @@ func TestARestoreLifecycleCriticalSectionIsNeverEvictedUnderneath(t *testing.T) 
 	lifecycle := getSnapStagingLock(id)
 	lifecycle.Lock()
 	defer lifecycle.Unlock()
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{id}, nil }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return []string{id}, nil }
 	if n, _ := evictPushedStopSnaps(time.Hour, "test"); n != 0 {
 		t.Fatalf("evicted %d while restore/start owned the lifecycle lock", n)
 	}
@@ -118,7 +118,7 @@ func TestNoControlPlaneAnswerEvictsNothing(t *testing.T) {
 	prevFn := evictableStopSnaps
 	defer func() { evictableStopSnaps = prevFn }()
 	snap := stagedStopped(t, "sbx_ev_cpdown", true)
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return nil, os.ErrDeadlineExceeded }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return nil, os.ErrDeadlineExceeded }
 	if n, _ := evictPushedStopSnaps(time.Hour, "test"); n != 0 {
 		t.Fatalf("evicted %d with no authoritative answer", n)
 	}

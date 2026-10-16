@@ -533,7 +533,26 @@ func runSnapshotStartLifecycle(
 	fetchAuthoritative func() error,
 	resume func() (string, error),
 ) (snapshotStartLifecycleResult, error) {
+	return runSnapshotStartLifecycleBy(time.Time{}, sandboxID, jailDir, refs, fetchAuthoritative, resume)
+}
+
+// runSnapshotStartLifecycleBy is runSnapshotStartLifecycle for a command with a
+// control-plane deadline (start_deadline.go): once the fence is held, a start
+// whose deadline passed while it waited is refused without touching the VM. A
+// zero deadline (older control plane, tests) never expires.
+func runSnapshotStartLifecycleBy(
+	deadline time.Time,
+	sandboxID, jailDir string,
+	refs *SnapRefs,
+	fetchAuthoritative func() error,
+	resume func() (string, error),
+) (snapshotStartLifecycleResult, error) {
+	asked := time.Now()
 	unlock := lockSnapLifecycleLogged(sandboxID, "start")
+	if err := startDeadlineSpent(sandboxID, deadline, asked, time.Now()); err != nil {
+		unlock()
+		return snapshotStartLifecycleResult{}, err
+	}
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		unlock()
 		return snapshotStartLifecycleResult{}, fmt.Errorf("recover interrupted stop snapshot restore: %w", err)

@@ -125,8 +125,15 @@ describe('the live-disk reads use the partial indexes', () => {
        AND id <> COALESCE($2, '__none__')`;
     const [sum] = await pg!.unsafe(text, [orgId, null]) as any[];
     expect(sum.cpu).toBe(5);
+    // The property is "never walk every non-deleted row": a few dozen blocks through
+    // an index, no sequential scan. Which index the planner picks depends on the
+    // shared CI database's statistics (other suites' rows land in it), so naming one
+    // flaked #1601's run; ANALYZE pins the fixture's stats first.
+    await pg!.unsafe('ANALYZE sandboxes');
     const { nodes, blocks } = await explain(text, [orgId, null]);
-    expect(nodes.some((n) => n['Index Name'] === 'sandboxes_live_disk_org_idx')).toBe(true);
+    const reads = nodes.filter((n) => n['Relation Name'] === 'sandboxes');
+    expect(reads.length).toBeGreaterThan(0);
+    for (const n of reads) expect(n['Node Type']).not.toBe('Seq Scan');
     expect(blocks).toBeLessThan(60);
   });
 });

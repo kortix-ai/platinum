@@ -578,6 +578,12 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
+  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
+  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // relocates a listed box through its S3 stop-snap, or refuses it with
+  // host_wedged_for_sandbox, instead of sending it a start this host can never
+  // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
+  wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
@@ -1843,6 +1849,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // already handled — the gate COALESCEs it to 0 and places.
       if (body.memUsedPct !== undefined) md.mem_used_pct = Math.round(body.memUsedPct * 10) / 10;
       else delete md.mem_used_pct;
+      // Same load-bearing delete: an agent that stops reporting (rolled back, or
+      // the VMM finally exited and the list is empty) must not leave a box marked
+      // wedged, i.e. unstartable here, forever.
+      if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
+      else delete md.wedgedSandboxes;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
       // Written under the name the cordon reads (reconciler.ts). The last time
@@ -2847,12 +2858,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       olderThanMin: z.number().int().min(5).max(60 * 24 * 30).default(180),
       limit: z.number().int().min(1).max(5000).default(500),
+      // The host's steady-state sweep: this side sets the lifetime
+      // (stopsnap.local_ttl_min). The host only sends it while its data disk
+      // has room; the disk-pressure path asks for an exact age instead.
+      steady: z.boolean().optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const olderThanMin = body.steady
+      ? Math.min(60 * 24, Math.max(5, Math.floor(cfgNumber(K.STOP_SNAP_LOCAL_TTL_MIN))))
+      : body.olderThanMin;
     const rows = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${hostId} AND deleted_at IS NULL AND state = 'stopped'
          AND stopped_at IS NOT NULL
-         AND stopped_at < now() - make_interval(mins => ${body.olderThanMin})
+         AND stopped_at < now() - make_interval(mins => ${olderThanMin})
          AND snap_refs_uploaded_at IS NOT NULL
          AND (snap_refs_uploaded_at >= stopped_at OR snap_refs_capture_token = snap_capture_token)
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -2862,7 +2880,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          AND COALESCE(snap_refs_mem_size, 0) > 0
        ORDER BY stopped_at ASC
        LIMIT ${body.limit}`) as any[];
-    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin: body.olderThanMin });
+    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin });
   })
 
   .post('/:id/commands/complete', async (c) => {

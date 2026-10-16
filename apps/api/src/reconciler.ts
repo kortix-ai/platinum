@@ -652,6 +652,38 @@ const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // a live migration).
 const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone','sandbox.restore')`;
 
+// THE LATEST COMMAND OF EACH SANDBOX THAT COULD MATCH, NOT OF EVERY SANDBOX.
+//
+// Six passes here join a sandbox to its newest host_command among some ops. They
+// used to compute that as DISTINCT ON (sandbox_id) over EVERY matching command in
+// the table and then keep the handful of rows whose sandbox was in the pass's
+// state. Prod 2026-10-16: selectStuckTransitionRows walked host_commands_sbx_idx
+// across ~186k lifecycle rows, a random heap fetch each, to serve 13 transitional
+// sandboxes. Median 9.2 s, max 17.6 s, in flight in half of 40 pg_stat_activity
+// samples, on a database whose 335 MB of shared_buffers hold a fraction of
+// host_commands. That read stood in front of every user's placement query.
+//
+// This drives the CTE from the sandboxes in the pass's own state(s), which each
+// pass's WHERE then requires anyway (state + deleted_at IS NULL), and probes the
+// same index once per sandbox: at most 365 commands per sandbox, p99 52. EXPLAIN
+// cost 40,984 -> 534. The rows are the same: per sandbox, its newest command
+// among `ops`. Two commands with the same created_at, which DISTINCT ON left to
+// chance, now resolve to the larger id. Pinned against the old query by
+// reconcilerLatestCmd.int.test.ts.
+export function latestCmdCte(states: SQL, ops: SQL, cols: readonly string[]): SQL {
+  for (const c of cols) if (!/^[a-z_]+$/.test(c)) throw new Error(`latestCmdCte: bad column ${c}`);
+  const pick = sql.raw(cols.map(c => `hc.${c}`).join(', '));
+  return sql`
+      SELECT cs.id AS sandbox_id, lc.*
+        FROM ${sandboxes} cs
+        CROSS JOIN LATERAL (
+          SELECT ${pick} FROM ${hostCommands} hc
+           WHERE hc.sandbox_id = cs.id AND hc.op IN ${ops}
+           ORDER BY hc.created_at DESC, hc.id DESC
+           LIMIT 1) lc
+       WHERE cs.state IN ${states} AND cs.deleted_at IS NULL`;
+}
+
 // The subset of LIFECYCLE_OPS that can put a row into 'starting'/'resuming'.
 // Everything else in that list is a STOP, and a row in 'starting' whose latest
 // lifecycle command is a stop has no start in existence to be stuck in.
@@ -3792,13 +3824,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
 // to free the capacity, which is all this pass ever needed to do.
 async function reconcileProvisioningRows(): Promise<void> {
   const flipped = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL
-         AND op IN ${CREATE_OPS_SQL}
-       ORDER BY sandbox_id, created_at DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('provisioning')`, CREATE_OPS_SQL, ['status'])})
     UPDATE ${sandboxes} s
        SET state = 'failed-start',
            error_message = COALESCE(error_message, 'reconcile: creating cmd terminal, state never transitioned'),
@@ -4541,12 +4567,7 @@ export async function reapSupersededTemplates(
 export async function selectStuckTransitionRows(sandboxId?: string): Promise<any[]> {
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, created_at, finished_at
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
-       ORDER BY sandbox_id, created_at DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('stopping','starting','resuming')`, LIFECYCLE_OPS_SQL, ['op', 'status', 'created_at', 'finished_at'])})
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
            -- Billing attribution for the residual flush on the 'stopping' converge.
            s.org_id, s.created_by, (s.metadata->>'pool') AS pool,
@@ -4793,11 +4814,7 @@ const RESTORABLE_S = restorable('s');
 
 export async function reconcileStuckArchive(): Promise<void> {
   const un = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, host_id, created_at, status FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL AND op = 'sandbox.unarchive'
-        ORDER BY sandbox_id, created_at DESC, id DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('unarchiving')`, sql`('sandbox.unarchive')`, ['host_id', 'created_at', 'status'])})
     UPDATE ${sandboxes} s
        SET state = CASE WHEN l.status = 'done' THEN 'stopped' ELSE 'archived' END
       FROM latest l
@@ -4810,11 +4827,7 @@ export async function reconcileStuckArchive(): Promise<void> {
     RETURNING s.id, s.state
   `) as any[];
   const ar = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, host_id, created_at, status, error_message FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL AND op = 'sandbox.archive'
-        ORDER BY sandbox_id, created_at DESC, id DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('archiving')`, sql`('sandbox.archive')`, ['host_id', 'created_at', 'status', 'error_message'])})
     UPDATE ${sandboxes} s
        SET state = CASE
              WHEN l.status = 'done' THEN 'archived'
@@ -5026,13 +5039,7 @@ export async function reconcileDriftedTombstones(): Promise<void> {
 export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, error_message
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL
-         AND op = 'sandbox.restore_from_backup'
-       ORDER BY sandbox_id, created_at DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['status', 'error_message'])})
     SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
            s.metadata, l.error_message
@@ -5214,13 +5221,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   // yet user-deleted-for-good (we set deleted_at ourselves only on exhaustion,
   // and we scan a bounded recent window so we never resurrect an old row).
   const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, error_message
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL
-         AND op IN ('sandbox.create','sandbox.restore_clone')
-       ORDER BY sandbox_id, created_at DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
     SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
            s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,

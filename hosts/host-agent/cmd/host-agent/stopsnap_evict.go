@@ -19,8 +19,10 @@ package main
 //
 // So the local memory image is a CACHE with a lifetime, not the copy of
 // record:
-//   - steady state: evicted once the box has been stopped stopSnapLocalTTL
-//     (15 min). Measured the same night: a resume from the local image takes
+//   - steady state: evicted once the box has been stopped for the lifetime
+//     the control plane sets (stopsnap.local_ttl_min, 60 min by default since
+//     2026-10-16; see "THE LIFETIME" below), never less than stopSnapLocalTTL
+//     (15 min) unless the CP config says so. Measured the same night: a resume from the local image takes
 //     1.9 s, a resume from S3 through the CAS cache 1.0-2.2 s - the push
 //     already leaves the memory chunks in the local chunk cache, so the raw
 //     4 GiB file buys nothing past the first few minutes. And the churn is
@@ -30,6 +32,20 @@ package main
 //     images per host - the line, not an equilibrium.
 //   - under disk pressure: evicted from 5 minutes, BEFORE the reclaimer
 //     touches templates or chunks, which the fleet needs and re-pulls.
+//
+// THE LIFETIME (2026-10-16): 15 min sent ~96% of starts through the S3 fetch,
+// the path behind ~70% of all prod user wait. Boxes that fetched had been
+// stopped p50 34 min, p90 53 min; 91% came back within an hour. A 24 h replay
+// of every stop and next start per host (prod 2026-10-15/16): 60 min serves
+// ~1,000-1,250 more starts a day locally per host (~5,200 fleet) and holds
+// +195-245 GiB more on average, +200-316 GiB at the worst 5-minute peak (.121:
+// 301 -> 617 GiB), ~3.1 GiB allocated per image, on 7.45 TB disks at 57-69%.
+// The 2026-09-15 churn (~300 stops/h/host at 4 GiB, 1.2 TB/h) is not today's
+// (142-179 stops/h). The lifetime is the CP's (app_config, live, no host roll)
+// so it can be lowered in seconds; and the host only lets the CP lengthen it
+// while its data disk is below stopSnapLongTTLMaxDiskPct. At or above that it
+// falls back to stopSnapLocalTTL by itself, oldest stop first, and at the 85%
+// line the pressure path drops anything pushed and older than 5 min.
 //
 // WHO DECIDES WHAT IS DROPPABLE: the control plane. Only it knows whether the
 // push for THIS stop landed (snap_refs_uploaded_at >= stopped_at) and whether
@@ -45,9 +61,21 @@ import (
 	"time"
 )
 
-// stopSnapLocalTTL: how long a pushed memory image stays on the host after its
-// stop before the steady-state sweep drops it.
+// stopSnapLocalTTL: the floor lifetime of a pushed memory image after its stop:
+// what the steady-state sweep asks for when the control plane may not lengthen
+// it (an older CP ignores the steady flag; a disk at or above
+// stopSnapLongTTLMaxDiskPct never sends it).
 const stopSnapLocalTTL = 15 * time.Minute
+
+// stopSnapLongTTLMaxDiskPct: below this data-disk use the steady sweep lets the
+// control plane choose the lifetime (stopsnap.local_ttl_min). At or above it,
+// or with an unreadable disk, the floor applies. 75% leaves the worst measured
+// 60-min peak (+316 GiB on a 7.45 TB disk, ~4 points) under the 85% reclaim
+// line with room to spare.
+const stopSnapLongTTLMaxDiskPct = 75
+
+// stopSnapDiskUsedPct is dataDiskUsedPct; a var so tests can set the disk.
+var stopSnapDiskUsedPct = dataDiskUsedPct
 
 // stopSnapPressureAge: under disk pressure, anything pushed and stopped longer
 // than this goes first.
@@ -62,13 +90,19 @@ const stopSnapOfferLimit = 5000
 
 // evictableStopSnaps asks the control plane which of THIS host's stopped
 // sandboxes have a complete, fresh S3 snapshot and have been stopped longer
-// than olderThan. A var so tests can answer without a control plane.
-var evictableStopSnaps = func(olderThan time.Duration, limit int) ([]string, error) {
+// than olderThan. steady lets the CP replace olderThan with its configured
+// steady-state lifetime (stopsnap.local_ttl_min); a CP that predates the flag
+// ignores it and answers for olderThan. A var so tests can answer without a
+// control plane.
+var evictableStopSnaps = func(olderThan time.Duration, limit int, steady bool) ([]string, error) {
 	var out struct {
 		IDs []string `json:"ids"`
 	}
-	err := postJSON(fmt.Sprintf("/internal/hosts/%s/evictable-stop-snaps", hostID),
-		map[string]any{"olderThanMin": int(olderThan.Minutes()), "limit": limit}, &out)
+	body := map[string]any{"olderThanMin": int(olderThan.Minutes()), "limit": limit}
+	if steady {
+		body["steady"] = true
+	}
+	err := postJSON(fmt.Sprintf("/internal/hosts/%s/evictable-stop-snaps", hostID), body, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -100,9 +134,33 @@ func stopSnapEvictable(id string) (snapDir string, memBytes int64, ok bool) {
 	return snapDir, fi.Size(), true
 }
 
+// steadyStopSnapLifetimeFromCP reports whether this steady-state sweep may let
+// the control plane lengthen the lifetime: only with a readable data disk below
+// stopSnapLongTTLMaxDiskPct. It also returns the disk use it read.
+func steadyStopSnapLifetimeFromCP() (bool, int) {
+	usedPct, ok := stopSnapDiskUsedPct()
+	return ok && usedPct < stopSnapLongTTLMaxDiskPct, usedPct
+}
+
+// evictSteadyStateStopSnaps is one steady-state sweep: the CP's lifetime while
+// the disk has room, the stopSnapLocalTTL floor once it does not.
+func evictSteadyStateStopSnaps() (int, int64) {
+	cpLifetime, usedPct := steadyStopSnapLifetimeFromCP()
+	reason := "steady-state"
+	if !cpLifetime {
+		reason = fmt.Sprintf("steady-state (data disk %d%% >= %d%%: %s floor)", usedPct, stopSnapLongTTLMaxDiskPct, stopSnapLocalTTL)
+	}
+	return evictStopSnaps(stopSnapLocalTTL, cpLifetime, reason)
+}
+
 // evictPushedStopSnaps drops the local memory images the control plane says
-// are in S3. Returns how many were evicted and the logical bytes released.
+// are in S3 and stopped longer than olderThan, exactly (the disk-pressure path).
+// Returns how many were evicted and the logical bytes released.
 func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
+	return evictStopSnaps(olderThan, false, reason)
+}
+
+func evictStopSnaps(olderThan time.Duration, steady bool, reason string) (int, int64) {
 	// Ask for the whole eligible population, not the 500 OLDEST. The CP orders
 	// by stopped_at and knows nothing about local state, so once the oldest 500
 	// had been evicted (by an earlier sweep, or by hand on 2026-09-15) every
@@ -111,7 +169,7 @@ func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
 	// 93 %, node-4 89 %, "skipped 500 of 500 offered" on every sweep while the
 	// disk-pressure cordon held. 5000 is the endpoint's ceiling and comfortably
 	// above any host's stopped population (≤ 2,000 today).
-	ids, err := evictableStopSnaps(olderThan, stopSnapOfferLimit)
+	ids, err := evictableStopSnaps(olderThan, stopSnapOfferLimit, steady)
 	if err != nil {
 		log.Printf("[stopsnap-evict] %s: could not ask the control plane which snapshots are in S3 — evicting nothing: %v", reason, err)
 		return 0, 0
@@ -171,8 +229,12 @@ func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
 		}()
 	}
 	if evicted > 0 || len(ids) > 0 {
-		log.Printf("[stopsnap-evict] %s: evicted %d pushed memory image(s) stopped >%s (%d MiB logical), skipped %d of %d offered",
-			reason, evicted, olderThan, freed>>20, skipped, len(ids))
+		lifetime := olderThan.String()
+		if steady {
+			lifetime = "the control plane's stopsnap.local_ttl_min"
+		}
+		log.Printf("[stopsnap-evict] %s: evicted %d pushed memory image(s) stopped > %s (%d MiB logical), skipped %d of %d offered",
+			reason, evicted, lifetime, freed>>20, skipped, len(ids))
 	}
 	return evicted, freed
 }
@@ -215,7 +277,8 @@ func sweepOrphanSnapStaging() int {
 }
 
 // stopSnapSweepLoop is the steady-state half: every stopSnapSweepInterval,
-// drop pushed images older than stopSnapLocalTTL and any orphan staging.
+// drop pushed images past their lifetime (evictSteadyStateStopSnaps) and any
+// orphan staging.
 //
 // Orphaned stop snapshot restore candidates are swept on the same loop, but
 // only every snapshotRestoreSweepInterval: a candidate becomes removable after
@@ -225,7 +288,7 @@ func stopSnapSweepLoop() {
 	defer t.Stop()
 	var lastRestoreSweep time.Time
 	for now := range t.C {
-		evictPushedStopSnaps(stopSnapLocalTTL, "steady-state")
+		evictSteadyStateStopSnaps()
 		sweepOrphanSnapStaging()
 		lastRestoreSweep = sweepSnapshotRestoreLeftoversIfDue(now, lastRestoreSweep)
 	}

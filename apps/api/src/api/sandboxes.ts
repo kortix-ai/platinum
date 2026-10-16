@@ -63,6 +63,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
+import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -1631,6 +1632,66 @@ async function exposePorts(
   // record and no certificate, so the preview would resolve nowhere. Only label
   // with a value that is genuinely a public region; anything else degrades to
   // the flat shape, which always resolves.
+  const regionLabelOf = (region: string | null | undefined): string => {
+    const r = publicRegionForDatacenter(region ?? null);
+    return r && isPublicRegion(r) ? `.${r}` : '';
+  };
+  const hostFor = (port: number, regionLabel: string): string => sbxDomain
+    ? `${port}-${shortId}${regionLabel}.${sbxDomain}`
+    : `${port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+  const httpBaseUrl = (host: string): string => sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
+
+  // FAST PATH: a re-expose that changes nothing. Prod 2026-10-16: 12,270
+  // exposes an hour on 260 sandboxes, the SAME port every ~5 s (median gap),
+  // each one a locked read, an UPDATE writing back identical values, and an
+  // awaited audit insert: ~24k database writes an hour that change nothing, on
+  // a database reading at ~17 ms per random block (p50 106 ms per call).
+  //
+  // An HTTP port already exposed with the same public/token shape and a
+  // generation no revoke has passed needs no write at all: the token is a
+  // stateless HMAC, so mint it and answer from a plain read. Anything else (a
+  // new port, a flipped public flag, a revoked generation, any tcp, a legacy
+  // exposure record) takes the locked path below, unchanged.
+  //
+  // No lock here on purpose. The only writer that can race this read is a
+  // revoke, and the worst it can do is make the token minted below carry the
+  // pre-revoke generation, which the edge already refuses: the same outcome as
+  // a token minted a moment before the revoke.
+  if (!reqs.some((r) => r.protocol === 'tcp')) {
+    const [cur] = await db.select({
+      metadata: sandboxes.metadata,
+      exposedPorts: sandboxes.exposedPorts,
+      region: sandboxes.region,
+    }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    const m: any = cur?.metadata ?? {};
+    const have = new Set<number>(cur?.exposedPorts ?? []);
+    const unchanged = !!cur && reqs.every((req) => {
+      const prev = m.exposures?.[String(req.port)];
+      if (!have.has(req.port) || !prev || typeof prev !== 'object') return false;
+      // Exactly the record the locked path writes, so skipping its write is a no-op.
+      if (Object.keys(prev).sort().join(',') !== 'generation,has_token,public') return false;
+      const isPublic = req.public ?? false;
+      const revokedGen = m.revoked_generations?.[String(req.port)] ?? 0;
+      return prev.public === isPublic && prev.has_token === !isPublic
+        && Number.isInteger(prev.generation) && prev.generation >= revokedGen;
+    });
+    if (unchanged) {
+      const regionLabel = regionLabelOf(cur!.region);
+      const out: ExposedPort[] = [];
+      for (const req of reqs) {
+        const isPublic = req.public ?? false;
+        let url = httpBaseUrl(hostFor(req.port, regionLabel));
+        let token: string | undefined;
+        if (!isPublic) {
+          token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, m.exposures[String(req.port)].generation);
+          url = `${url}?t=${token}`;
+        }
+        out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
+      }
+      return out;
+    }
+  }
+
   return db.transaction(async (tx) => {
     // FOR NO KEY UPDATE: serialises concurrent exposes (and the revoke below)
     // on this row. Re-read inside the lock — the caller's snapshot is never
@@ -1662,8 +1723,7 @@ async function exposePorts(
       region: sandboxes.region,
       orgId: sandboxes.orgId,
     }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('no key update');
-    const resolvedRegion = publicRegionForDatacenter(row?.region ?? null);
-    const regionLabel = resolvedRegion && isPublicRegion(resolvedRegion) ? `.${resolvedRegion}` : '';
+    const regionLabel = regionLabelOf(row?.region);
     const meta: any = { ...(row?.metadata ?? {}) };
     meta.exposures = { ...(meta.exposures ?? {}) };
     const ports = new Set<number>(row?.exposedPorts ?? []);
@@ -1684,9 +1744,7 @@ async function exposePorts(
       const prev = meta.exposures[String(req.port)] ?? {};
       const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
       const generation = Math.max(prev.generation ?? 0, revokedGen);
-      const host = sbxDomain
-        ? `${req.port}-${shortId}${regionLabel}.${sbxDomain}`
-        : `${req.port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+      const host = hostFor(req.port, regionLabel);
       if (req.protocol === 'tcp') {
         // Re-exposing keeps the address: a game server's players keep theirs.
         let publicPort: number | undefined = prev.protocol === 'tcp' ? prev.public_port : undefined;
@@ -1724,7 +1782,7 @@ async function exposePorts(
         continue;
       }
       const isPublic = req.public ?? false;
-      let url = sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
+      let url = httpBaseUrl(host);
       let token: string | undefined;
       if (!isPublic) {
         token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
@@ -6158,6 +6216,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // resume; the plain reservation further down must then not book it again,
     // and an early return in between must give it back.
     let reservedOnSource = false;
+    // WEDGED VMM (wedgedSandbox.ts): the source host reports that this box's
+    // previous cloud-hypervisor survived SIGKILL and still holds its IP, tap and
+    // disk. A box with no S3 stop-snap cannot move: answer now, instead of
+    // queueing a start behind the wedged stop until the 5-min timeout (prod
+    // 2026-10-16: 38 such starts in 24 h). One that has refs is decided below.
+    if (!needsUnarchive && sbx.hostId && !(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)) {
+      const [srcHost] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const d = wedgedStartDecision({
+        wedged: hostReportsWedged(srcHost, id), hasRefs: false, refsFresh: false, immutableRefs: false,
+        volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
+      });
+      if (d.action === 'refuse') {
+        await dropStartClaim(id, claim);
+        console.warn(`[start] ${id}: VMM wedged on host ${sbx.hostId} and ${d.reason} — refused, not queued`);
+        return c.json(wedgedRefusalBody(d.reason), 503, { 'Retry-After': String(WEDGED_RETRY_AFTER_S) });
+      }
+    }
     if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
       const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
       const origAlive = origHost && origHost.state === 'ready'
@@ -6167,6 +6242,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && hostMeetsVol(origHost, volNeeds);
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
+      // A wedged VMM on the source: the box must leave, like a dead host, and
+      // only through a current, generation-bound stop-snap (wedgedSandbox.ts).
+      const wedgedDecision = wedgedStartDecision({
+        wedged: hostReportsWedged(origHost, id), hasRefs: true, refsFresh, immutableRefs,
+        volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
+      });
+      if (wedgedDecision.action === 'refuse') {
+        await dropStartClaim(id, claim);
+        console.warn(`[start] ${id}: VMM wedged on host ${sbx.hostId} and ${wedgedDecision.reason} — refused, not queued`);
+        return c.json(wedgedRefusalBody(wedgedDecision.reason), 503, { 'Retry-After': String(WEDGED_RETRY_AFTER_S) });
+      }
+      const wedged = wedgedDecision.action === 'relocate';
 
       // A LIVE host can still be unable to resume this box: another sandbox may
       // now hold the guest address baked into its memory snapshot, and the host
@@ -6235,7 +6322,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // relocate through the S3 stop-snap only when it refuses and relocation is
       // provably lossless (startCapacityRelocation.ts).
       let capacityRefused = false;
-      if (capacityRelocationEligible({
+      // Never book a wedged source: the box is leaving it regardless.
+      if (!wedged && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
       })) {
@@ -6250,7 +6338,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           console.warn(`[start] ${id}: source host ${sbx.hostId} is full — re-placing from its S3 stop-snap`);
         }
       }
-      const mustRelocate = !origAlive || ipConflict || capacityRefused;
+      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged;
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -6363,7 +6451,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           reservedTarget = null; // the sandbox now owns schedule()'s booking
           invalidateSbx(id);
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
-            + `(${capacityRefused ? 'source host full' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
+            + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
           if (reservedTarget) {
             await releaseCapacity(reservedTarget, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -8062,7 +8150,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
       throw e;
     }
-    await audit(auth, 'sandbox.expose', id, c);
+    // Recorded, but not waited for: /exec does the same. Clients re-expose every
+    // ~5 s, and an awaited insert put a second commit on every one of them.
+    fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
   })
