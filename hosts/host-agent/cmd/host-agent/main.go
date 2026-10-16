@@ -4460,7 +4460,11 @@ func handle(ctx context.Context, c hostCommand) {
 			return nil
 		}
 		recoveredStopMeta := false
-		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
+		// The control plane's deadline for this start: if the fence below is held
+		// past it (a long transfer or stop of the same box), the start is refused
+		// as expired instead of resuming a box the CP already failed (start_deadline.go).
+		startDeadline, _ := cmdExecDeadline(c)
+		startLifecycle, err := runSnapshotStartLifecycleBy(startDeadline, p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
 			// After the source decision, so an authoritative fetch always wins
 			// over booting whatever disk was left behind.
 			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)
