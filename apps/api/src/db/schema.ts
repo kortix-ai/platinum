@@ -1416,6 +1416,31 @@ export const volumes = pgTable('volumes', {
   `),
 }));
 
+// Where each volume lives. A volume's rows and blocks belong to one region's
+// database and bucket (volumes is REGIONAL); this GLOBAL copy of its name and
+// home is what lets another region's control plane answer "it lives in
+// eu-west" instead of "not found", and send a create that mounts it there.
+// Written by the owning region through dbGlobal, best effort, and kept true by
+// that region's reconcile (vol/directory.ts). No FK: the volume is in another
+// database. Not unique on name: two regions may already hold the same name,
+// and a local volume always wins a lookup.
+export const volumeDirectory = pgTable('volume_directory', {
+  volumeId: text('volume_id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  name: text('name').notNull(),
+  // The public region (eu-west, us-east) whose control planes own the volume.
+  region: text('region').notNull(),
+  // The storage namespace that holds its blocks (volumes.storage_config_fingerprint):
+  // the real mount boundary, finer than a region once a region has two buckets.
+  storageFingerprint: text('storage_fingerprint'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  orgNameIdx: index('volume_directory_org_name_idx').on(t.orgId, sql`lower(${t.name})`).where(sql`${t.deletedAt} is null`),
+  regionIdx: index('volume_directory_region_idx').on(t.region).where(sql`${t.deletedAt} is null`),
+}));
+
 // ── Volumes v1 ─────────────────────────────────────────────────────────────
 // One row per commit. The head chain is the on_head rows ordered by seq; side
 // commits (seq NULL) are what a writer produced against a stale base, folded

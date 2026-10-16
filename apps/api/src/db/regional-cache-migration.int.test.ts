@@ -618,9 +618,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0138/0139 (volume_drive_log.commit_sub_path,
   // volume_mounts.sub_current_commit_id): 1792200407774.
   //
+  // Moved for 0140 (volume_directory, the global record of where each volume
+  // lives): 1792264013264.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792200407774);
+  expect(finalMigration.folderMillis).toBe(1792264013264);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

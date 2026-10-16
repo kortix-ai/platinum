@@ -61,6 +61,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // whose trigger fills it. It is also fleet-wide pricing: a region with its own
   // epochs would price the same byte-hour differently.
   'volume_billing_config_epochs',
+  // Where each volume lives: name and home region only, so any region can
+  // route to it. The volume itself (rows, commits, blocks) stays regional.
+  // Written by the owning region through dbGlobal (vol/directory.ts).
+  'volume_directory',
 ]);
 
 /** Tables owned by each region's own database. Listed explicitly so the test can demand a decision for every table. */
