@@ -1631,6 +1631,66 @@ async function exposePorts(
   // record and no certificate, so the preview would resolve nowhere. Only label
   // with a value that is genuinely a public region; anything else degrades to
   // the flat shape, which always resolves.
+  const regionLabelOf = (region: string | null | undefined): string => {
+    const r = publicRegionForDatacenter(region ?? null);
+    return r && isPublicRegion(r) ? `.${r}` : '';
+  };
+  const hostFor = (port: number, regionLabel: string): string => sbxDomain
+    ? `${port}-${shortId}${regionLabel}.${sbxDomain}`
+    : `${port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+  const httpBaseUrl = (host: string): string => sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
+
+  // FAST PATH: a re-expose that changes nothing. Prod 2026-10-16: 12,270
+  // exposes an hour on 260 sandboxes, the SAME port every ~5 s (median gap),
+  // each one a locked read, an UPDATE writing back identical values, and an
+  // awaited audit insert: ~24k database writes an hour that change nothing, on
+  // a database reading at ~17 ms per random block (p50 106 ms per call).
+  //
+  // An HTTP port already exposed with the same public/token shape and a
+  // generation no revoke has passed needs no write at all: the token is a
+  // stateless HMAC, so mint it and answer from a plain read. Anything else (a
+  // new port, a flipped public flag, a revoked generation, any tcp, a legacy
+  // exposure record) takes the locked path below, unchanged.
+  //
+  // No lock here on purpose. The only writer that can race this read is a
+  // revoke, and the worst it can do is make the token minted below carry the
+  // pre-revoke generation, which the edge already refuses: the same outcome as
+  // a token minted a moment before the revoke.
+  if (!reqs.some((r) => r.protocol === 'tcp')) {
+    const [cur] = await db.select({
+      metadata: sandboxes.metadata,
+      exposedPorts: sandboxes.exposedPorts,
+      region: sandboxes.region,
+    }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    const m: any = cur?.metadata ?? {};
+    const have = new Set<number>(cur?.exposedPorts ?? []);
+    const unchanged = !!cur && reqs.every((req) => {
+      const prev = m.exposures?.[String(req.port)];
+      if (!have.has(req.port) || !prev || typeof prev !== 'object') return false;
+      // Exactly the record the locked path writes, so skipping its write is a no-op.
+      if (Object.keys(prev).sort().join(',') !== 'generation,has_token,public') return false;
+      const isPublic = req.public ?? false;
+      const revokedGen = m.revoked_generations?.[String(req.port)] ?? 0;
+      return prev.public === isPublic && prev.has_token === !isPublic
+        && Number.isInteger(prev.generation) && prev.generation >= revokedGen;
+    });
+    if (unchanged) {
+      const regionLabel = regionLabelOf(cur!.region);
+      const out: ExposedPort[] = [];
+      for (const req of reqs) {
+        const isPublic = req.public ?? false;
+        let url = httpBaseUrl(hostFor(req.port, regionLabel));
+        let token: string | undefined;
+        if (!isPublic) {
+          token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, m.exposures[String(req.port)].generation);
+          url = `${url}?t=${token}`;
+        }
+        out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
+      }
+      return out;
+    }
+  }
+
   return db.transaction(async (tx) => {
     // FOR NO KEY UPDATE: serialises concurrent exposes (and the revoke below)
     // on this row. Re-read inside the lock — the caller's snapshot is never
@@ -1662,8 +1722,7 @@ async function exposePorts(
       region: sandboxes.region,
       orgId: sandboxes.orgId,
     }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('no key update');
-    const resolvedRegion = publicRegionForDatacenter(row?.region ?? null);
-    const regionLabel = resolvedRegion && isPublicRegion(resolvedRegion) ? `.${resolvedRegion}` : '';
+    const regionLabel = regionLabelOf(row?.region);
     const meta: any = { ...(row?.metadata ?? {}) };
     meta.exposures = { ...(meta.exposures ?? {}) };
     const ports = new Set<number>(row?.exposedPorts ?? []);
@@ -1684,9 +1743,7 @@ async function exposePorts(
       const prev = meta.exposures[String(req.port)] ?? {};
       const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
       const generation = Math.max(prev.generation ?? 0, revokedGen);
-      const host = sbxDomain
-        ? `${req.port}-${shortId}${regionLabel}.${sbxDomain}`
-        : `${req.port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+      const host = hostFor(req.port, regionLabel);
       if (req.protocol === 'tcp') {
         // Re-exposing keeps the address: a game server's players keep theirs.
         let publicPort: number | undefined = prev.protocol === 'tcp' ? prev.public_port : undefined;
@@ -1724,7 +1781,7 @@ async function exposePorts(
         continue;
       }
       const isPublic = req.public ?? false;
-      let url = sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
+      let url = httpBaseUrl(host);
       let token: string | undefined;
       if (!isPublic) {
         token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
@@ -8062,7 +8119,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
       throw e;
     }
-    await audit(auth, 'sandbox.expose', id, c);
+    // Recorded, but not waited for: /exec does the same. Clients re-expose every
+    // ~5 s, and an awaited insert put a second commit on every one of them.
+    fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
   })
