@@ -30,8 +30,12 @@ set -euo pipefail
 : "${PT_CP_IP:?need PT_CP_IP = control-plane IP allowed to reach :18048}"
 
 # PT_VSOCK_TLS_DIR / PT_NFTABLES_CONF: test seams only (host.env hard-codes the paths).
+# The directory of PT_NFTABLES_CONF stands in for /etc: Platinum's persisted tables
+# go to <it>/nftables.d/platinum.nft (ensure-direct-tcp-firewall.sh derives the same).
 TLS_DIR="${PT_VSOCK_TLS_DIR:-/etc/platinum/tls}"
 NFT_CONF="${PT_NFTABLES_CONF:-/etc/nftables.conf}"
+ETC_DIR="$(dirname "$NFT_CONF")"
+PLATINUM_NFT="$ETC_DIR/nftables.d/platinum.nft"
 VSOCK_CERT="$TLS_DIR/host-vsock.crt"
 VSOCK_KEY="$TLS_DIR/host-vsock.key"
 mkdir -p "$TLS_DIR"
@@ -80,9 +84,8 @@ fi
 # 2. Firewall :18048 to the CP IP only. platinum_filter is built by 01-bootstrap;
 # put the rules in a dedicated chain we flush each run (idempotent even if PT_CP_IP
 # changed). Insert the jump BEFORE any default-deny in the input chain, else the
-# probe SYN is dropped first → proxy_reachable=false. Re-persist /etc/nftables.conf
-# (01-bootstrap wrote a static base-only one; these runtime rules would be lost on
-# reboot otherwise).
+# probe SYN is dropped first → proxy_reachable=false. Then persist (below), else
+# these runtime rules are lost on reboot.
 nft list chain inet platinum_filter input >/dev/null 2>&1 \
   || nft add chain inet platinum_filter input '{ type filter hook input priority 0; policy accept; }'
 nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
@@ -98,11 +101,77 @@ if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
 fi
 nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
 nft add rule inet platinum_filter vsock_rpc drop
-{ printf '#!/usr/sbin/nft -f\nflush ruleset\n'; nft list ruleset; } > "$NFT_CONF"
-chmod 600 "$NFT_CONF"
-nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
-  && echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted $NFT_CONF" \
-  || echo "setup-vsock-rpc: WARN $NFT_CONF failed validation — check before reboot"
+
+# Persist ONLY Platinum's own tables, never `nft list ruleset`. A full dump also
+# carries what Tailscale / podman-netavark installed through iptables-nft, as
+# `xt target MASQUERADE`-style lines `nft -f` cannot load: nftables.service then
+# fails at boot and the host comes up with NONE of this firewall (every port
+# open). And a dump behind `flush ruleset` wipes those other owners' tables on
+# every load. platinum_nat is host-install.sh's guest masquerade, which has no
+# other boot path. Each table is replaced, not merged: `table` makes sure it
+# exists, `delete table` drops it, the listing recreates it; nothing else is
+# touched. Each file is validated (`nft -c -f`) before it replaces the old one; a
+# failure keeps the old one, and the script still does step 3, then exits 1.
+persist_fail() {
+  rm -f "$1"
+  echo "setup-vsock-rpc: ERROR $2 failed \`nft -c -f\` — kept the previous file; the :18048 rule is live but will NOT survive a reboot" >&2
+  return 1
+}
+persist_platinum_nft() {
+  local t tmp bak include
+  mkdir -p "$ETC_DIR/nftables.d" || return 1
+  tmp="$(mktemp "$PLATINUM_NFT.XXXXXX")" || return 1
+  {
+    printf '#!/usr/sbin/nft -f\n# Platinum-owned tables only, written by infra/scripts/setup-vsock-rpc.sh.\n'
+    for t in platinum_filter platinum_nat; do
+      nft list table inet "$t" >/dev/null 2>&1 || continue
+      printf 'table inet %s\ndelete table inet %s\n' "$t" "$t"
+      nft list table inet "$t"
+    done
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  nft -c -f "$tmp" >/dev/null || { persist_fail "$tmp" "$PLATINUM_NFT"; return 1; }
+  chmod 600 "$tmp"; mv -f "$tmp" "$PLATINUM_NFT" || return 1
+
+  # /etc/nftables.conf (what nftables.service loads) only has to include that file.
+  # Kept as is if it already does. An old-style one (this script's former `flush
+  # ruleset` + full dump) is backed up and replaced by the include alone. Any other
+  # (01-bootstrap's static base, an operator's) keeps its content, include appended
+  # last so Platinum's persisted tables win.
+  include="include \"$PLATINUM_NFT\""
+  [ -f "$NFT_CONF" ] && grep -qxF "$include" "$NFT_CONF" && return 0
+  tmp="$(mktemp "$NFT_CONF.XXXXXX")" || return 1
+  if [ -s "$NFT_CONF" ] && ! awk '!/^[[:space:]]*(#|$)/ { exit !($1 == "flush" && $2 == "ruleset") }' "$NFT_CONF"; then
+    { cat "$NFT_CONF"; printf '%s\n' "$include"; } > "$tmp"
+  else
+    printf '#!/usr/sbin/nft -f\n# Platinum persists only its own tables; see infra/scripts/setup-vsock-rpc.sh.\n%s\n' "$include" > "$tmp"
+  fi
+  nft -c -f "$tmp" >/dev/null || { persist_fail "$tmp" "$NFT_CONF"; return 1; }
+  if [ -s "$NFT_CONF" ]; then
+    bak="$(mktemp "$NFT_CONF.pre-platinum-include.$(date +%Y%m%d%H%M%S).XXXX")" || return 1
+    cp -p "$NFT_CONF" "$bak" || return 1
+    echo "setup-vsock-rpc: backed up the previous $NFT_CONF to $bak"
+  fi
+  chmod 600 "$tmp"; mv -f "$tmp" "$NFT_CONF"
+}
+PERSIST_FAILED=""
+if persist_platinum_nft; then
+  echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted $PLATINUM_NFT (included from $NFT_CONF)"
+else
+  PERSIST_FAILED=1
+fi
+
+# The stock nftables.service stops with `nft flush ruleset`, so a restart would
+# still wipe other owners' tables: clear its ExecStop (start/reload re-apply the
+# file, which replaces only Platinum's tables), and enable it so the file loads at
+# boot. Real host only (the test seam's directory is not /etc), and only once the
+# file is good.
+if [ -z "$PERSIST_FAILED" ] && [ "$ETC_DIR" = /etc ] && command -v systemctl >/dev/null 2>&1; then
+  mkdir -p /etc/systemd/system/nftables.service.d
+  printf '%s\n' '# setup-vsock-rpc.sh: no "nft flush ruleset" on stop/restart; it wipes Tailscale/podman tables.' \
+    '[Service]' 'ExecStop=' > /etc/systemd/system/nftables.service.d/platinum-no-flush.conf
+  systemctl daemon-reload || true
+  systemctl enable nftables >/dev/null 2>&1 || echo "setup-vsock-rpc: WARN could not enable nftables.service — $NFT_CONF will not load at boot"
+fi
 
 # 3. Auto-trust: hand the cert to the CP so it trusts this host LIVE — no manual
 # PEM append, no CP restart (the CP's /vsock-cert endpoint appends it + reloads the
@@ -121,3 +190,4 @@ if [ -n "${PT_API_URL:-}" ] && [ -n "${HOST_ID:-}" ] && [ -n "${PT_BOOTSTRAP_TOK
 else
   echo "setup-vsock-rpc: PT_API_URL/HOST_ID/PT_BOOTSTRAP_TOKEN unset — skipping CP auto-trust (a manual cert append would be needed)"
 fi
+[ -z "$PERSIST_FAILED" ] || { echo "setup-vsock-rpc: ERROR the :18048 firewall was NOT persisted (see above) — fix before this host reboots" >&2; exit 1; }

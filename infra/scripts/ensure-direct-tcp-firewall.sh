@@ -5,7 +5,9 @@
 # the sandbox, on its public port from PT_TCP_PORT_RANGE. The host's input chain
 # (infra/01-bootstrap.sh) accepts new connections only on 22/80/443/3000/8080 and
 # drops the rest, so the range is opened here: one rule, tagged, idempotent, in
-# the running ruleset and in /etc/nftables.conf so it survives a reboot. Only the
+# the running ruleset and in the boot files so it survives a reboot: /etc/nftables.conf
+# (01-bootstrap's base) and /etc/nftables.d/platinum.nft (setup-vsock-rpc.sh's
+# persisted platinum_filter, loaded after it, so it must agree). Only the
 # edge listens in this range, and only on ports the control plane allocated.
 #
 #   ensure-direct-tcp-firewall.sh            # range from host.env, else 20000-29999
@@ -15,6 +17,7 @@ set -euo pipefail
 NFT="${PT_NFT_BIN:-nft}"
 HOST_ENV="${PT_HOST_ENV:-/etc/platinum/host.env}"
 CONF="${PT_NFTABLES_CONF:-/etc/nftables.conf}"
+PLATINUM_NFT="$(dirname "$CONF")/nftables.d/platinum.nft"
 TAG="pt-direct-tcp"
 
 RANGE="${PT_TCP_PORT_RANGE:-}"
@@ -45,16 +48,17 @@ else
 fi
 
 # Boot-time ruleset: the same line inside `chain input`, before its drop.
-if [ -f "$CONF" ] && grep -q 'chain input' "$CONF"; then
-  if grep -Fq "comment \"$TAG\"" "$CONF"; then
-    sed -i -E "s|tcp dport [0-9]+-[0-9]+ accept comment \"$TAG\"|$RULE|" "$CONF"
+for conf in "$CONF" "$PLATINUM_NFT"; do
+  if [ ! -f "$conf" ] || ! grep -q 'chain input' "$conf"; then continue; fi
+  if grep -Fq "comment \"$TAG\"" "$conf"; then
+    sed -i -E "s|tcp dport [0-9]+-[0-9]+ accept comment \"$TAG\"|$RULE|" "$conf"
   else
     awk -v rule="        $RULE" '
       /chain input/ { inp = 1 }
       inp && /ct state new drop/ && !done { print rule; done = 1 }
       { print }
       inp && /^[[:space:]]*}/ { inp = 0 }
-    ' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+    ' "$conf" > "$conf.new" && mv "$conf.new" "$conf"
   fi
-  echo "ensure-direct-tcp-firewall: $CONF accepts tcp $RANGE at boot"
-fi
+  echo "ensure-direct-tcp-firewall: $conf accepts tcp $RANGE at boot"
+done

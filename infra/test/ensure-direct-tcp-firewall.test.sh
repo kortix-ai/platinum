@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ensure-direct-tcp-firewall.sh against a fake nft: opens the range once, is a
-# no-op the second time, replaces a stale range, persists to nftables.conf, and
-# refuses a range outside 1024-65535.
+# no-op the second time, replaces a stale range, persists to nftables.conf and to
+# setup-vsock-rpc.sh's nftables.d/platinum.nft, and refuses a range outside 1024-65535.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -64,6 +64,13 @@ grep -Fq 'tcp dport 30000-30999 accept comment "pt-direct-tcp"' "$PT_FAKE_CHAIN"
 grep -Fq '20000-29999' "$PT_FAKE_CHAIN" && fail "stale range still live"
 grep -Fq 'tcp dport 30000-30999 accept comment "pt-direct-tcp"' "$PT_NFTABLES_CONF" || fail "new range not persisted"
 [ "$(grep -c pt-direct-tcp "$PT_NFTABLES_CONF")" = 1 ] || fail "duplicate persisted rules"
+
+# 3b. setup-vsock-rpc.sh's persisted platinum_filter (loaded after nftables.conf) is kept in step.
+mkdir -p "$TMP/nftables.d"
+printf 'table inet platinum_filter {\n\tchain input {\n\t\ttcp dport 20000-29999 accept comment "pt-direct-tcp"\n\t\tct state new drop\n\t}\n}\n' > "$TMP/nftables.d/platinum.nft"
+"$SCRIPT" >/dev/null
+grep -Fq 'tcp dport 30000-30999 accept comment "pt-direct-tcp"' "$TMP/nftables.d/platinum.nft" || fail "range not updated in platinum.nft"
+grep -Fq '20000-29999' "$TMP/nftables.d/platinum.nft" && fail "stale range left in platinum.nft"
 
 # 4. A range outside 1024-65535 is refused before anything changes.
 if PT_TCP_PORT_RANGE=80-90 "$SCRIPT" 2>/dev/null; then fail "accepted 80-90"; fi
