@@ -2178,6 +2178,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// reproduces that warm cache locally. Fire-and-forget: it never blocks or
 	// fails the resume, no-ops when there is no local image to warm, and backs
 	// off under memory pressure (resume_prefault.go / _linux.go).
+	// …but the async warm alone loses the race to the guest: resume=true starts
+	// the vCPUs ~100-300 ms from here, and a freshly stopped image is 0 % resident
+	// (resume_warm_sync_linux.go). Read the cold image's data first, within a
+	// budget; the async WILLNEED below covers whatever the budget leaves.
+	timing.begin("memory_pagecache_warm")
+	warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
 	warmStopSnapMemoryAsync(sandboxID, snapDir)
 	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)

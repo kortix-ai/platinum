@@ -1,0 +1,129 @@
+//go:build linux
+
+package main
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const mib = 1 << 20
+
+// coldSparseImage writes a sparse memory-ranges with three 8 MiB data extents in
+// a 256 MiB file and drops it from the page cache, like a freshly stopped image
+// whose memcg is gone. It skips the test where the cache cannot be dropped
+// (tmpfs keeps every page resident by definition).
+func coldSparseImage(t *testing.T) (dir string, dataBytes int64) {
+	t.Helper()
+	dir = t.TempDir()
+	path := filepath.Join(dir, "memory-ranges")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(256 * mib); err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 8*mib)
+	for i := range chunk {
+		chunk[i] = byte(i*7 + 1)
+	}
+	for _, off := range []int64{0, 64 * mib, 200 * mib} {
+		if _, err := f.WriteAt(chunk, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	exts, data := dataExtents(int(f.Fd()), 256*mib)
+	if data != 24*mib || len(exts) != 3 {
+		f.Close()
+		t.Skipf("filesystem does not report the holes (data=%d extents=%d)", data, len(exts))
+	}
+	if r := residentDataFraction(f, exts, data); r > 0.5 {
+		f.Close()
+		t.Skipf("page cache cannot be dropped here (resident %.0f%% after DONTNEED)", 100*r)
+	}
+	f.Close()
+	return dir, data
+}
+
+func residentOf(t *testing.T, dir string) float64 {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, _ := f.Stat()
+	exts, data := dataExtents(int(f.Fd()), fi.Size())
+	return residentDataFraction(f, exts, data)
+}
+
+func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
+	dir, data := coldSparseImage(t)
+	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+	if skipped != "" {
+		t.Fatalf("warm skipped a cold image: %q", skipped)
+	}
+	if before > 0.2 {
+		t.Fatalf("resident before = %.2f, want a cold image", before)
+	}
+	if read != data {
+		t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+	}
+	if after := residentOf(t, dir); after < 0.9 {
+		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
+	}
+}
+
+func TestSyncWarmLeavesAHotImageAlone(t *testing.T) {
+	dir, _ := coldSparseImage(t)
+	f, _ := os.Open(filepath.Join(dir, "memory-ranges"))
+	_, _ = io.Copy(io.Discard, f) // warm it the ordinary way
+	f.Close()
+	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+	if skipped != "hot" || read != 0 {
+		t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
+	}
+}
+
+func TestSyncWarmDisabledOrNoImageIsANoOp(t *testing.T) {
+	if read, _, why := warmStopSnapMemorySync("sbx_test", t.TempDir(), 0); read != 0 || why != "disabled" {
+		t.Fatalf("budget 0: read=%d why=%q", read, why)
+	}
+	if read, _, why := warmStopSnapMemorySync("sbx_test", t.TempDir(), time.Second); read != 0 || why != "no image" {
+		t.Fatalf("no image: read=%d why=%q", read, why)
+	}
+}
+
+func TestSyncWarmStopsAtItsBudget(t *testing.T) {
+	dir, data := coldSparseImage(t)
+	t0 := time.Now()
+	read, _, _ := warmStopSnapMemorySync("sbx_test", dir, time.Nanosecond)
+	if took := time.Since(t0); took > 2*time.Second {
+		t.Fatalf("a 1 ns budget took %s", took)
+	}
+	if read >= data {
+		t.Fatalf("a 1 ns budget read the whole image (%d bytes)", read)
+	}
+}
+
+func TestSyncWarmBudgetKnob(t *testing.T) {
+	for _, c := range []struct {
+		env  string
+		want time.Duration
+	}{{"", 3 * time.Second}, {"0", 0}, {"1500", 1500 * time.Millisecond}, {"garbage", 3 * time.Second}, {"-5", 3 * time.Second}} {
+		t.Setenv("PT_RESUME_SYNC_WARM_MS", c.env)
+		if got := stopSnapSyncWarmBudget(); got != c.want {
+			t.Fatalf("PT_RESUME_SYNC_WARM_MS=%q: %s, want %s", c.env, got, c.want)
+		}
+	}
+}
