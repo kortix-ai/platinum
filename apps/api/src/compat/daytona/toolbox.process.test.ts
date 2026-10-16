@@ -173,6 +173,19 @@ describe('daytona toolbox code-run argv/env', () => {
     expect(execCalls[0].opts.timeoutMs).toBe(5000);
   });
 
+  it('execute without a command is a 400 and runs nothing', async () => {
+    // giga toolbox.process.execute_requires_command: {cwd} alone and {command: ""}
+    // both answered 200 after running `sh -c ''` in the guest.
+    nextThrow = null;
+    execCalls.length = 0;
+    for (const body of [{ cwd: '/tmp' }, { command: '' }, { command: '   ' }, { command: 42 }]) {
+      const res = await execute(body);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as any).code).toBe('invalid_request');
+    }
+    expect(execCalls).toHaveLength(0);
+  });
+
   it('surfaces a service-level rejection with its own status, not a 500', async () => {
     nextThrow = new CompatError(400, 'argv must be an array of strings', 'invalid_request');
     const res = await codeRun({ code: 'x', argv: 'nope' });

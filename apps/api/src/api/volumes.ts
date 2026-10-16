@@ -11,6 +11,7 @@ import { db } from '../db/client';
 import { sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
+import { drainBeforeRefusal } from '../drainBody';
 import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
@@ -535,7 +536,7 @@ export const volumesRoute = new Hono<Env>()
     return contentResponse(upstream, headers);
   }))
 
-  .put('/:v/files/content', wrap(async (c) => {
+  .put('/:v/files/content', drainBeforeRefusal(wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
@@ -568,7 +569,7 @@ export const volumesRoute = new Hono<Env>()
     const version = r.extra.version ?? r.commit_id;
     if (r.extra.version) c.header('ETag', `"${r.extra.version}"`);
     return c.json({ ...withoutExtra(r), path: `/${path}`, size: Number(r.extra.size ?? len ?? 0), version }, 201);
-  }))
+  })))
 
   .post('/:v/files/upload', wrap(async (c) => {
     const vol = await loadVolume(c);

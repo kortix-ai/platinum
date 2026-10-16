@@ -48,6 +48,7 @@ let networkGetBody: any;
 let networkPostBodies: unknown[] = [];
 let metricsBody: any;
 let createSpecs: NeutralCreateSpec[] = [];
+let exposeCalls: Array<{ id: string; port: number }> = [];
 
 mock.module('../../config', () => ({
   ...actualConfig,
@@ -81,6 +82,10 @@ mock.module('../core/sandboxService', () => ({
   // network-settings answers with the Sandbox the client re-hydrates from
   // (processSandboxDto), not the policy, so the handler re-reads the row.
   getSandbox: async (_a: any, id: string) => neutral({ id }),
+  exposePort: async (_a: any, id: string, port: number) => {
+    exposeCalls.push({ id, port });
+    return { port, url: `https://${port}-${id}.example`, token: 'tok' };
+  },
 }));
 
 mock.module('../core/auth', () => ({
@@ -102,7 +107,7 @@ beforeEach(() => {
   forkCalls = []; forkThrow = null; renameCalls = []; renameThrow = null;
   archiveCalls = []; archiveThrow = null; timerCalls = [];
   networkGetBody = undefined; networkPostBodies = []; metricsBody = undefined;
-  createSpecs = [];
+  createSpecs = []; exposeCalls = [];
 });
 
 // ── fork ───────────────────────────────────────────────────────────────────
@@ -456,5 +461,24 @@ describe('POST / create gate', () => {
     const res = await post('/', { snapshot: 'pt-base', volumes: [] });
     expect(res.status).toBe(200);
     expect(createSpecs.length).toBe(1);
+  });
+});
+
+// ── preview url ────────────────────────────────────────────────────────────
+describe('GET /:id/ports/:port/preview-url', () => {
+  it('mints a link for a real port', async () => {
+    const res = await daytonaCompatRoute.request('/abc123/ports/8080/preview-url');
+    expect(res.status).toBe(200);
+    expect(exposeCalls).toEqual([{ id: 'abc123', port: 8080 }]);
+  });
+
+  it('400s a port that is not 1..65535, before exposing anything', async () => {
+    // giga network.port_param_validation: "abc" and 70000 answered 500.
+    for (const bad of ['abc', '0', '-1', '70000', '80abc']) {
+      const res = await daytonaCompatRoute.request(`/abc123/ports/${encodeURIComponent(bad)}/preview-url`);
+      expect(res.status).toBe(400);
+      expect((await res.json() as any).code).toBe('invalid_request');
+    }
+    expect(exposeCalls).toEqual([]);
   });
 });

@@ -41,6 +41,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
+import { terminalPreflight } from './terminalPreflight';
 import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
@@ -2211,39 +2212,12 @@ app.get('/v1/runtimes', (c) => c.json({ runtimes: listRuntimes() }));
 
 
 app.get('/v1/capacity', async (c) => {
-  const { sql: sqlExpr } = await import('drizzle-orm');
-  const r = await db.execute(sqlExpr`
-    SELECT
-      COUNT(*) FILTER (WHERE state='ready')::int  AS hosts,
-      COALESCE(SUM(cpu_total),0)::int             AS cpu_total,
-      COALESCE(SUM(cpu_allocated),0)::int         AS cpu_alloc,
-      COALESCE(SUM(ram_total_mb),0)::bigint       AS ram_total_mb,
-      COALESCE(SUM(ram_allocated_mb),0)::bigint   AS ram_alloc_mb,
-      COALESCE(SUM(disk_total_gb),0)::int         AS disk_total_gb,
-      COALESCE(SUM(disk_allocated_gb),0)::int     AS disk_alloc_gb,
-      COALESCE(SUM(gpu_total),0)::int             AS gpu_total,
-      COALESCE(SUM(gpu_allocated),0)::int         AS gpu_alloc,
-      COUNT(*) FILTER (WHERE state='ready' AND gpu_total > 0)::int AS gpu_hosts,
-      -- Largest single-host headroom per resource — what the scheduler will
-      -- actually fit. Sum-based "free" is misleading when capacity is split
-      -- across hosts (5 + 5 = "10 free" but no single host fits cpu=10).
-      COALESCE(MAX(cpu_total - cpu_allocated) FILTER (WHERE state='ready'),0)::int     AS cpu_max_one_host,
-      COALESCE(MAX(ram_total_mb - ram_allocated_mb) FILTER (WHERE state='ready'),0)::bigint AS ram_max_one_host_mb,
-      COALESCE(MAX(disk_total_gb - disk_allocated_gb) FILTER (WHERE state='ready'),0)::int  AS disk_max_one_host_gb,
-      COALESCE(MAX(gpu_total - gpu_allocated) FILTER (WHERE state='ready'),0)::int   AS gpu_max_one_host
-    FROM hosts
-  `);
-  const row = (r as any[])[0] ?? {};
-  const toN = (v: any) => Number(v ?? 0);
-  // Aggregate free/total + max-single-host slot are legit sizing signals. The
-  // explicit fleet host COUNT (row.hosts / gpu_hosts) is topology we don't hand
-  // to customers — operators read it from /internal/admin/capacity.json.
-  return c.json({
-    cpu:  { total: toN(row.cpu_total),  free: Math.max(toN(row.cpu_total)  - toN(row.cpu_alloc),  0), maxOneHost: toN(row.cpu_max_one_host) },
-    ramMb:{ total: toN(row.ram_total_mb), free: Math.max(toN(row.ram_total_mb) - toN(row.ram_alloc_mb), 0), maxOneHost: toN(row.ram_max_one_host_mb) },
-    diskGb:{ total: toN(row.disk_total_gb), free: Math.max(toN(row.disk_total_gb) - toN(row.disk_alloc_gb), 0), maxOneHost: toN(row.disk_max_one_host_gb) },
-    gpu:  { total: toN(row.gpu_total), free: Math.max(toN(row.gpu_total) - toN(row.gpu_alloc), 0), maxOneHost: toN(row.gpu_max_one_host) },
-  });
+  // Aggregate free/total + max-single-host slot are legit sizing signals; the
+  // host COUNT is topology we don't hand to customers (operators read it from
+  // /internal/admin/capacity.json). See publicCapacity.ts for what each number
+  // means — they are the scheduler's own admission predicates.
+  const { publicCapacity } = await import('./publicCapacity');
+  return c.json(await publicCapacity());
 });
 
 // (GET /v1/billing/usage moved into the /v1/billing router — see src/api/billing.ts)
@@ -3496,10 +3470,24 @@ const server = Bun.serve({
           return new Response('forbidden: this API key is scoped to another sandbox', { status: 403 });
         }
       }
-      // Sandbox ownership check — org callers can only terminal into their own
-      // sandboxes. Admin bypasses (sees every org).
+      // Ownership, runtime, state and the Upgrade header are all refused HERE,
+      // with an HTTP status, rather than as a close frame after the 101 — see
+      // terminalPreflight.ts. websocket.open re-reads the row and repeats the
+      // ownership and runtime checks for whatever changed in between.
+      {
+        const { sandboxes } = await import('./db/schema');
+        const { eq } = await import('drizzle-orm');
+        const [row] = await db.select({
+          orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+        }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+        const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
+        if (refused) return refused;
+      }
       const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
-      return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
+      // The Upgrade header was checked above, so a refused upgrade is a malformed
+      // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
+      return ok ? (undefined as any) : new Response(JSON.stringify({ error: 'invalid websocket handshake', code: 'bad_request' }),
+        { status: 400, headers: { 'content-type': 'application/json' } });
     }
     return app.fetch(reqWithPeer, srv);
   },

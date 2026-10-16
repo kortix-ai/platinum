@@ -1,7 +1,9 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
-import { guestDeleteErrorResponse } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
+import { sedSubstExpr } from './sedExpr';
+import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
 import { Hono } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
@@ -101,6 +103,7 @@ import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
@@ -2581,6 +2584,12 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
         + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
         { agent_error: 'unknown op: replace_file' });
     }
+    // A directory at `path`, or a regular file where a parent directory should
+    // be, is the caller's mistake: 409 with the volume API's codes, not a 500.
+    // Only those two: this message can also be the transport's (a missing vsock
+    // socket says "no such file or directory" too), which stays a 500.
+    const mapped = guestFileErrorResponse('write', path, e?.message ?? String(e));
+    if (mapped?.body.code === 'not_a_directory' || mapped?.body.code === 'not_a_file') return c.json(mapped.body, mapped.status);
     return c.json({ error: e?.message ?? String(e) }, 500);
   } finally {
     // A guest write that failed before draining the spool reader must not
@@ -5386,10 +5395,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: msg }, 404);
     }
   })
-  .put('/:id/files', (c) => putSandboxFile(c, false))
+  // A refusal (gone sandbox, over the transport cap) waits for the unread body
+  // to be discarded, or clients that send before they read never see it.
+  .put('/:id/files', drainBeforeRefusal((c) => putSandboxFile(c, false)))
   // Atomic whole-file replace. A control plane without this route 404s, which
   // is the point: an atomic request can never be answered by a non-atomic write.
-  .put('/:id/files/atomic', (c) => putSandboxFile(c, true))
+  .put('/:id/files/atomic', drainBeforeRefusal((c) => putSandboxFile(c, true)))
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
@@ -5417,6 +5428,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path')); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
+    // The agent refuses exactly "/", so "//" or "/./" would reach os.RemoveAll
+    // and empty the guest. Refuse every spelling of the root here.
+    if (isGuestRoot(path)) return err(c, 400, 'root_delete_refused', 'refusing to delete the root directory');
     const recurse = c.req.query('recurse') === 'true';
     const r = await deletePath(sbx.id, path, recurse);
     if (!r.ok) {
@@ -5473,15 +5487,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let path: string;
     try { path = sanitiseGuestPath(b.path, '/'); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
-    // Build a sed-safe expression: pick a delimiter unlikely to be in either
-    // operand. Falls back to `|`.
-    const delim = ['/', '#', '|', '!', '@', '%'].find(d => !b.find.includes(d) && !b.replace.includes(d)) ?? '|';
-    const expr = `s${delim}${b.find}${delim}${b.replace}${delim}g`;
+    const expr = sedSubstExpr(b.find, b.replace);
     const r = await execInvmRetry(sbx.id, ['sh', '-c',
       `find ${shellq(path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
     ], 60000);
     if (!r) return c.json({ ok: false, stdout: '', stderr: '', error: 'exec failed' }, 502);
-    return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
+    // `ok` is sed's verdict, not the transport's: xargs exits non-zero when any
+    // sed run failed (a bad expression, an unwritable file), and those files
+    // were left as they were. Answering ok:true there is silent data loss.
+    if (!r.ok || r.exit_code !== 0) {
+      const out = (r.stdout ?? '').trim();
+      return c.json({
+        ok: false, stdout: r.stdout ?? '', stderr: r.stderr ?? '', exit_code: r.exit_code ?? null,
+        error: r.ok ? `replace failed: ${out.slice(0, 500) || `exit ${r.exit_code}`}` : (r.error || 'replace timed out'),
+        code: 'replace_failed',
+      }, r.ok ? 422 : 504);
+    }
+    return c.json({ ok: true, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
 
   // GET /:id/files/watch?path=&interval_ms=&max_seconds=  — Server-Sent Events
@@ -5633,7 +5655,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0755', 8);
     const r = await mkdir(sbx.id, path, mode);
-    if (!r.ok) return c.json({ error: r.error }, 500);
+    if (!r.ok) {
+      const mapped = guestFileErrorResponse('mkdir', path, r.error);
+      return mapped ? c.json(mapped.body, mapped.status) : c.json({ error: r.error }, 500);
+    }
     return c.json({ ok: true });
   })
 
@@ -8224,7 +8249,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id/expose/:port', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const port = parseInt(c.req.param('port'));
+    const port = parsePortParam(c.req.param('port'));
+    if (port === null) return err(c, 400, 'bad_request', 'port must be an integer between 1 and 65535');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // `exposed_ports` is computed in SQL for the same reason `metadata` below
