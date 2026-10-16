@@ -45,6 +45,7 @@ import {
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, unpinCursor, usableRange } from '../vol/validate';
+import { throwIfElsewhere } from '../vol/directory';
 
 type Env = { Variables: { auth: AuthCtx } };
 
@@ -110,7 +111,10 @@ async function volumeSpendGate(c: any): Promise<Response | null> {
 async function loadVolume(c: any) {
   const auth = c.get('auth') as AuthCtx;
   const vol = await resolveVolume(auth.orgId, c.req.param('v'));
-  if (!vol) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+  if (!vol) {
+    await throwIfElsewhere(auth.orgId, c.req.param('v'));
+    throw new VolConflict(404, 'volume_not_found', 'volume not found');
+  }
   return vol;
 }
 
@@ -268,6 +272,9 @@ export const volumesRoute = new Hono<Env>()
       const counts = await liveMountCounts([existing.id]);
       return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
     }
+    // The name is taken in another region: opening it here would create a
+    // second, empty volume of the same name that the caller never asked for.
+    await throwIfElsewhere(auth.orgId, name);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     try {
@@ -314,6 +321,9 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await resolveVolume(auth.orgId, c.req.param('v'));
     if (!vol) {
+      // Even with missing_ok: a 204 here would report a delete of a volume
+      // that still exists, in the region that owns it.
+      await throwIfElsewhere(auth.orgId, c.req.param('v'));
       await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: c.req.param('v'), status: 'error', metadata: { missing: true } });
       if (boolQ(c.req.query('missing_ok'))) return c.body(null, 204);
       return err(c, 404, 'volume_not_found', 'volume not found');

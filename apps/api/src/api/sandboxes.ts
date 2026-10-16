@@ -89,6 +89,7 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
+import { volumeInOtherRegion } from '../vol/directory';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -110,7 +111,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -3224,7 +3225,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.region && !isPublicRegion(body.region) && !isKnownDatacenter(body.region)) {
       return c.json({ error: `unknown region '${body.region}'`, valid_regions: regionKeys() }, 400);
     }
-    const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
+    // A volume the create mounts that lives in another region decides the
+    // region: no host here can mount it. Unasked, the create goes there (the
+    // forward below); asked for a different region, it is refused with where
+    // the volume is rather than a not-found the caller cannot fix by retrying.
+    const volHome = mountSpecs.length ? await mountsHomeElsewhere(auth.orgId, mountSpecs) : null;
+    if (volHome) {
+      const asked = normalizeToPublicRegion(body.region);
+      if ((asked && asked !== volHome.entry.region) || c.req.header(PROXY_HEADER) === '1') {
+        const e = volumeInOtherRegion(volHome.entry, volHome.asked);
+        return err(c, e.status, e.code, e.message, e.extra);
+      }
+    }
+    const effectiveRegion = normalizeToPublicRegion(body.region) ?? volHome?.entry.region ?? normalizeToPublicRegion((tpl as any).region) ?? null;
 
     // Host pool. Normalized so 'general' is the same request as no pool, and
     // the fallback is only meaningful (and only stored) alongside a pool.

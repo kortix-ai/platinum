@@ -18,6 +18,7 @@ import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from
 import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
+import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -194,12 +195,30 @@ const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MA
  * for a caller that may write the volume (`mayCreateSubdirs`); anyone else,
  * read-only mount or not, gets a 404 and the volume is left untouched.
  */
+/**
+ * The directory entry of the first volume of a create that is not here but
+ * lives in another region, or null. Only that region's hosts can mount it, so
+ * it decides where the box goes (vol/directory.ts).
+ */
+export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[]) {
+  if (!directoryMatters()) return null;  // no extra lookups on a single-region create
+  for (const s of specs) {
+    if (await resolveVolume(orgId, s.volume)) continue;
+    const e = await volumeElsewhere(orgId, s.volume);
+    if (e) return { entry: e, asked: s.volume };
+  }
+  return null;
+}
+
 export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {
   const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
   for (const s of specs) {
     let vol = await resolveVolume(orgId, s.volume);
-    if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+    if (!vol) {
+      await throwIfElsewhere(orgId, s.volume);
+      throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+    }
     if (s.ref) {
       out.push(await preparePinned(vol, s, opts.subimageWaitMs));
       continue;

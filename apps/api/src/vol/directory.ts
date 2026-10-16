@@ -121,6 +121,9 @@ export async function reconcileVolumeDirectory(): Promise<{ upserted: number; to
   return { upserted: stale.length, tombstoned: gone.length };
 }
 
+/** False on a single-region deployment, where no volume can live anywhere else. */
+export function directoryMatters(): boolean { return !!myDatacenters(); }
+
 /** True when this control plane serves `region` (mirrors crossRegionProxy.servedHere). */
 function servedHere(region: string): boolean {
   const mine = myDatacenters();
@@ -136,7 +139,7 @@ function servedHere(region: string): boolean {
  * found nothing: a local volume always wins.
  */
 export async function volumeElsewhere(orgId: string, v: string): Promise<DirectoryRow | null> {
-  if (!myDatacenters()) return null;  // single region: nothing lives anywhere else
+  if (!directoryMatters()) return null;  // single region: nothing lives anywhere else
   const byId = VOLUME_ID_RE.test(v);
   const rows = await db.select().from(volumeDirectory).where(and(
     eq(volumeDirectory.orgId, orgId), isNull(volumeDirectory.deletedAt),
