@@ -1481,27 +1481,143 @@ func syncGuestClock(sandboxID string, minDrift int64) {
 		return
 	}
 	defer conn.Close()
-	// Read after the dial, so a slow dial does not land a stale time.
+	syncGuestClockOn(sandboxID, conn, minDrift)
+}
+
+// clockSyncOutcome is what one sync did, for the log line and for tests.
+type clockSyncOutcome struct {
+	mode    string // "native" (the guest's clock_set op) or "script" (an old guest)
+	stepped bool
+	skewNs  int64 // native: the guest's after-reading minus the host's clock at that moment
+	rttNs   int64
+	ok      bool
+	logged  bool
+}
+
+// clockNativeTolerance is how far a native set may land from the host's clock
+// and still count as precise. One vsock round trip is ~0.1-2 ms; the second
+// pass corrects for half of it.
+const clockNativeTolerance = int64(50 * time.Millisecond)
+
+// syncGuestClockOn runs one sync on an open guest connection.
+//
+// It first asks for the guest's clock_set op (invm-agent with the "clock_set"
+// cap): one clock_settime(2) with nanoseconds, a few ms instead of the ~223 ms
+// mean of the old `sh -lc` + three busybox `date` processes (prod 2026-10-16,
+// guest-ready-0216.md), and precise instead of up to 1 s behind. The guest
+// sets the time the host SENT, so it lands one one-way delay behind; when that
+// residual is over 1 ms a second pass sends now + half the measured round trip.
+//
+// A guest whose agent predates the op answers "unknown op" and gets the old
+// script on the SAME connection (no second dial), run with `sh -c`: a login
+// shell (`-lc`) sourced the template's profile, which on templates that print
+// from it (the twin's conda image) broke the output parse into result=FAILED
+// on every resume, and cost a profile's worth of time on all the others.
+func syncGuestClockOn(sandboxID string, conn net.Conn, minDrift int64) clockSyncOutcome {
+	if out, err := clockSetNative(conn, minDrift); err == nil {
+		if out.stepped || !out.ok {
+			result := "ok"
+			if !out.ok {
+				result = "FAILED"
+			}
+			log.Printf("[host-agent] %s clock-sync native skew_us=%d rtt_us=%d stepped=%t result=%s",
+				sandboxID, out.skewNs/1000, out.rttNs/1000, out.stepped, result)
+			out.logged = true
+		}
+		return out
+	} else if !strings.Contains(err.Error(), "unknown op") {
+		// A guest that knows the op but failed it (EPERM in an odd
+		// container, a read timeout) still gets the script.
+		log.Printf("[host-agent] %s clock-sync native: %v; falling back to the script", sandboxID, err)
+	}
+	out := clockSyncOutcome{mode: "script"}
+	// Read after the native attempt, so its round trip does not land a stale time.
 	now := time.Now().UTC().Unix()
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", clockSyncScript(now, minDrift)}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", clockSyncScript(now, minDrift)}}); err != nil {
 		log.Printf("[host-agent] %s clock-sync write: %v", sandboxID, err)
-		return
+		return out
 	}
 	var r guestResp
 	if err := readJSON(conn, &r, 3*time.Second); err != nil {
 		log.Printf("[host-agent] %s clock-sync read: %v", sandboxID, err)
-		return
+		return out
 	}
 	before, after, ok := parseClockSync(r.Stdout)
-	if ok && minDrift > 0 && now-before < minDrift && before-now < minDrift && clockSynced(now, after) {
-		return
+	out.ok = ok && clockSynced(now, after)
+	if ok && minDrift > 0 && now-before < minDrift && before-now < minDrift && out.ok {
+		return out
 	}
+	out.stepped = true
 	result := "ok"
-	if !ok || !clockSynced(now, after) {
+	if !out.ok {
 		result = "FAILED"
 	}
 	log.Printf("[host-agent] %s clock-sync host_now=%d guest[before after]=%q exit=%d err=%q stderr=%q result=%s",
 		sandboxID, now, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error, strings.TrimSpace(r.Stderr), result)
+	out.logged = true
+	return out
+}
+
+type clockSetReq struct {
+	Op         string `json:"op"`
+	UnixNs     int64  `json:"unix_ns"`
+	MinDriftNs int64  `json:"min_drift_ns,omitempty"`
+}
+
+type clockSetResp struct {
+	OK            bool   `json:"ok"`
+	Error         string `json:"error,omitempty"`
+	ClockBeforeNs int64  `json:"clock_before_ns,omitempty"`
+	ClockAfterNs  int64  `json:"clock_after_ns,omitempty"`
+	ClockStepped  *bool  `json:"clock_stepped,omitempty"`
+}
+
+// clockSetNative calls clock_set, then corrects once for the one-way delay.
+// The error is the guest's own when it does not know the op ("unknown op").
+func clockSetNative(conn net.Conn, minDrift int64) (clockSyncOutcome, error) {
+	call := func(target, minDriftNs int64) (clockSetResp, time.Time, time.Time, error) {
+		var r clockSetResp
+		t0 := time.Now()
+		if target == 0 {
+			target = t0.UnixNano()
+		}
+		if err := writeJSON(conn, clockSetReq{Op: "clock_set", UnixNs: target, MinDriftNs: minDriftNs}); err != nil {
+			return r, t0, t0, err
+		}
+		if err := readJSON(conn, &r, 3*time.Second); err != nil {
+			return r, t0, time.Now(), err
+		}
+		t1 := time.Now()
+		if !r.OK {
+			return r, t0, t1, fmt.Errorf("%s", r.Error)
+		}
+		return r, t0, t1, nil
+	}
+	out := clockSyncOutcome{mode: "native"}
+	r, t0, t1, err := call(0, minDrift*int64(time.Second))
+	if err != nil {
+		return out, err
+	}
+	rtt := t1.Sub(t0)
+	// The guest read its clock right after setting it, around the middle of
+	// the round trip on the host's clock.
+	skew := r.ClockAfterNs - t0.Add(rtt/2).UnixNano()
+	out.stepped = r.ClockStepped != nil && *r.ClockStepped
+	if out.stepped && (skew > int64(time.Millisecond) || skew < -int64(time.Millisecond)) {
+		// Second pass, forward only by design of the guest's rule: send the
+		// host's now plus the one-way delay this connection just showed.
+		if r2, u0, u1, err2 := call(time.Now().Add(rtt/2).UnixNano(), 0); err2 == nil {
+			rtt = u1.Sub(u0)
+			skew = r2.ClockAfterNs - u0.Add(rtt/2).UnixNano()
+		}
+	}
+	out.skewNs, out.rttNs = skew, rtt.Nanoseconds()
+	abs := skew
+	if abs < 0 {
+		abs = -abs
+	}
+	out.ok = abs <= clockNativeTolerance || !out.stepped && abs < int64(minDrift)*int64(time.Second)
+	return out, nil
 }
 
 // clockSyncTolerance is how far the guest's after-reading may sit from the

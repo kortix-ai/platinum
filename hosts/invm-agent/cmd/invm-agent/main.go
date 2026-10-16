@@ -81,6 +81,10 @@ type req struct {
 	Data         string   `json:"data,omitempty"`          // proc_stdin: BASE64, never raw text
 	CloseStdin   bool     `json:"close_stdin,omitempty"`
 	Signal       int      `json:"signal,omitempty"`
+	// clock_set (clock.go): the host's time in ns, and the drift below which an
+	// in-sync guest is left alone (0 = always set).
+	UnixNs     int64 `json:"unix_ns,omitempty"`
+	MinDriftNs int64 `json:"min_drift_ns,omitempty"`
 	// Group is a POINTER because its default is true: absent must mean "signal
 	// the whole process group", which is the only form that stops a shell's
 	// children, while an explicit false must still mean the direct child only.
@@ -199,6 +203,10 @@ type resp struct {
 	ViewPath string `json:"view_path,omitempty"`
 	// vol_apply: one entry per op, "" for done, else why it failed.
 	Results []string `json:"results,omitempty"`
+	// clock_set (clock.go): the guest's wall clock before and after, in ns.
+	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
+	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
+	ClockStepped  *bool `json:"clock_stepped,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -511,6 +519,8 @@ func handle(c net.Conn) {
 			out = doProcWait(r)
 		case "agent_info":
 			out = doAgentInfo()
+		case "clock_set":
+			out = doClockSet(r)
 		// Volume disks, addressed by serial. See vol.go.
 		case "vol_mount":
 			out = doVolMount(r)
