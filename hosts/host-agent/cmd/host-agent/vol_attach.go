@@ -481,6 +481,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.sync":     volCmdSync,
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
+
+	"volume.replica.open":  volCmdReplicaOpen,
+	"volume.replica.close": volCmdReplicaClose,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.
@@ -555,7 +558,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 	return res, "", true
 }
 
-var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()

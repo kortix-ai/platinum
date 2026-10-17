@@ -153,8 +153,10 @@ func TestForegroundMaterializeIsNotHeldByOneStalledChunkGet(t *testing.T) {
 	if !stalled.Load() {
 		t.Fatal("test bug: no chunk GET was stalled")
 	}
-	if el > 4*time.Second {
-		t.Fatalf("materialize took %v: one stalled chunk GET held the whole restore (want < 4 s; the first-attempt timeout is %v)", el, chunkGetTimeout(0))
+	// The claim is "a stalled GET is hedged, not waited out": the bound must sit clearly below the
+	// 8 s first-attempt timeout, not near the hedge delay — a loaded CI runner took 4.7 s (#1673).
+	if lim := chunkGetTimeout(0) * 3 / 4; el > lim {
+		t.Fatalf("materialize took %v: one stalled chunk GET held the whole restore (want < %v; the first-attempt timeout is %v)", el, lim, chunkGetTimeout(0))
 	}
 	if !bytes.Equal(r.rootfsBytes(), content) {
 		t.Fatal("materialized bytes differ from the published content")
