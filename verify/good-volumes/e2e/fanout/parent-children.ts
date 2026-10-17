@@ -106,6 +106,7 @@ async function watch() {
 let liveChildren = 0, peakChildren = 0; const childErrors: string[] = [];
 const taskVersions: { child: string; attachedAt: number; version: number }[] = [];
 let v2At = Infinity;
+let wave1Done = false;
 
 async function child(name: string) {
   let id = '';
@@ -164,11 +165,11 @@ try {
   const sampler = (async () => { while (sampling) { for (const v of [RES, TASKS]) liveMax[v] = Math.max(liveMax[v], await liveMounts(v).catch(() => 0)); await sleep(2000); } })();
   const midWave = (async () => {
     // a) at ~1/3: publish task v2 (1 writer -> N readers).
-    while (wrote.size < N1) await sleep(500);
+    while (wrote.size < N1 && !wave1Done) await sleep(500);
     await mustExec(parent, `echo '{"version":2,"job":"summarize-v2"}' > ${parentTasks}/task.json && sync`); v2At = now();
     log('parent published task v2');
     // b) at ~2/3: detach the read/write results mount and re-attach it at a brand-new path, mid-flight.
-    while (wrote.size < N1 * 2.2) await sleep(500);
+    while (wrote.size < N1 * 2.2 && !wave1Done) await sleep(500);
     switching = true; const old = parentRW; const s = now();
     await detach(parent, old); parentRW = rpath('results-moved'); await attach(parent, parentRW, { volume: RES });
     switching = false; out.parent_remount_ms = now() - s;
@@ -176,6 +177,9 @@ try {
   })();
   const w1 = now();
   await pool(Array.from({ length: N1 }, (_, i) => `c${String(i).padStart(3, '0')}`), X, child);
+  // A wave whose children failed early never writes enough to trigger the
+  // mid-wave steps: they then run now instead of waiting forever.
+  wave1Done = true;
   out.wave1_s = (now() - w1) / 1000;
   await midWave;
   const end = now() + 120_000;
