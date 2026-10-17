@@ -228,7 +228,7 @@ class VolumeMountSpec:
 def _share_mode(mode: Any) -> str:
     if mode not in ("node", "private"):
         raise _bad('share must be "node" or "private"', "share")
-    return mode
+    return str(mode)
 
 
 def _to_mount_spec(v: Any) -> VolumeMountSpec:
