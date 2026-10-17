@@ -373,3 +373,88 @@ is most of the remaining gap, and the throughput cost too.
 - An INTERRUPT queued behind a full `MaxQueued` waits.
 - go-fuse still prints "Short read" to the global logger when a session
   ends.
+
+## P1d: lifecycle on one node (October 2026, not yet deployed)
+
+P1d wires P1a (nodefs) and P1b (vold replicas) into the control plane and
+the host. It is behind `flags.vol_node_share_enabled` and the org override
+`volNodeShare`, both off by default.
+
+**Control plane** (`apps/api/src/vol/nodeReplicas.ts`). An attach whose
+share rule allows node places the volume's replica on the sandbox's host,
+in the attach transaction: the live replica there, the same replica row
+reopened one epoch on, or a new row at epoch 1, with `volume.replica.open`
+enqueued. The attachment is a `volume_mounts` row with `share_effective
+'node'`, `replica_id` and no device, and the host is told
+`volume.share.attach`. The last attachment to end closes the replica
+(`volume.replica.close {commit: true}`); an idle reaper closes any that the
+immediate paths missed. The replica is the commit participant: its intents,
+commits, reports, head waits, metadata reads and drive log appends arrive
+under its replica id with its epoch as the generation, and are authorized by
+`volume_node_replicas` (host, epoch, live). A stale epoch, another host or a
+closed replica gets `409 mount_fenced`.
+
+Command and payload contracts:
+
+| Command | Payload | Result |
+|---|---|---|
+| `volume.replica.open` | `{replica: {replicaId, volumeId, orgId, epoch, commit, baseCommitId, s3Prefix, policy}}` | `{replicaId, epoch, mountpoint, mountedCommitId}` |
+| `volume.replica.close` | `{replicaId, epoch, commit: true}` | `{commit}` |
+| `volume.share.attach` | `{sandboxId, attachmentId, replicaId, volumeId, mountPath, subPath, readOnly}` | `{attachmentId}` |
+| `volume.share.detach` | `{sandboxId, attachmentId, mountPath, convert?}` | `{}` |
+| boot `volMounts` entry | `{share: 'node', mountId, attachmentId, replicaId, volumeId, orgId, mountPath, subPath, readOnly, generation}` | |
+| guest `vol_share_mount` | `{attachment_id, mount_path, read_only}` | `{ok}` |
+| guest `vol_share_unmount` | `{attachment_id, mount_path}` | `{ok}`, or `busy` with holders |
+
+**Placement rule (P1).** A volume is node-shared on at most one host at a
+time. A node request on another host runs private
+(`share_fallback_reason: replica_elsewhere`), and so does one next to a
+replica that is closing (`replica_closing`).
+
+**Moves.** A boot on the replica's host lists the attachment as a share and
+never re-points it. A boot anywhere else places the attachment again: it
+opens a replica on the new host when the volume has no live replica
+elsewhere, and otherwise the row becomes private in place
+(`replica_elsewhere`) and mounts as a private disk. The old replica closes
+through the idle reaper. Every memory image records the shares its guest has
+mounted (`vol-shares.json` next to `vol-meta.json`). An image with a share
+that this boot no longer serves exactly (detached, drained, or on another
+replica) cold-boots, so a guest never comes back with a FUSE mount that
+nothing serves at a path that a private disk now needs.
+
+**Host** (`hosts/host-agent/cmd/host-agent/vol_share.go`). There is one
+`nodefs.Hub` per process and one listener per sandbox at
+`<jail>/vsock.sock_18050`. The listener path is the peer label, and the
+authorizer gives that sandbox only its own attachments, rooted at
+`<replica mnt root>/<volumeId>/mnt` and its subdir. The share registry is
+written to `<dataRoot>/vol-shares.json` on every change. Each boot's
+`volMounts` replaces that sandbox's set, and attach and detach change one
+entry. The host handles each stage this way:
+
+- Cold boot: it closes the old VM's sessions and mounts every share after the guest is up. A share that cannot be mounted refuses the boot, like a disk.
+- Pause: the shares stay registered and their sessions linger, then go dormant.
+- Memory resume on the same host: the relay resumes its session. Three seconds later the host re-issues `vol_share_mount`, which does nothing when the relay is alive and replaces it when it was aborted.
+- Agent restart: the host reloads the registry, rebinds the sockets and remounts the same way. The old sessions are gone, so the relays' resumes are refused and their mounts abort. Processes that held files there get `ENOTCONN`.
+- Replica close: the host first ends every session still rooted on the replica, dormant ones included, so the unmount is not busy.
+- Delete: the host ends the sandbox's sessions and drops it from the registry.
+
+**Guest** (`hosts/invm-agent/cmd/invm-agent/volshare.go`). The guest dials
+vsock CID 2, port 18050, and mounts with `nodefsrelay.Mount`. It refuses the
+same protected paths that `vol_mount` refuses, refuses to overlap a volume
+disk or another share, and never unmounts a share that a process still
+holds. It advertises `vol1.nodefs` only when `/dev/fuse` exists.
+
+**Drain.** When `flags.vol_node_share_drain` is on, the region leader
+converts node attachments back to private every 15 s
+(`POST /internal/admin/vol/node-share/drain {volume_id?, force?}` runs one
+pass on demand). On a running sandbox it first detaches the share in the
+guest (`convert: true`), then turns the same row private and mounts it at
+head once the replica's final commit is in. On a settled stopped sandbox it
+converts the row in place, and the next start mounts it as a disk.
+
+**Not in P1d.** The replica does not apply other writers' changes (P2). A
+private mount's commits reach node attachments only after the replica
+closes and reopens. Placement does not prefer the replica's host (P4).
+A parked attachment, one whose sandbox is stopped, keeps its replica open.
+An upgrade of the in-guest agent ends the relays that the old agent process
+held.
