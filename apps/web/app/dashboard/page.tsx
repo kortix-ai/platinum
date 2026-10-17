@@ -86,6 +86,8 @@ const chartTheme = (t) => t === 'light'
 const clearToken = () => { try { localStorage.removeItem('pt_org_token'); } catch {} };
 
 const API = ''; // same-origin
+// Closed-beta access requests from the sign-in screen.
+const ACCESS_MAILTO = `mailto:marko@kortix.ai?subject=${encodeURIComponent('Platinum access request')}`;
 const stateColour = (s) => ({
   running: 'b-run', creating: 'b-stop', starting: 'b-stop', stopping: 'b-stop',
   stopped: 'b-mut', archived: 'b-arch', archiving: 'b-arch', unarchiving: 'b-arch',
@@ -1622,9 +1624,12 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
           className: 'text-zinc-300 hover:text-zinc-100',
         }, 'Create an account'),
       ),
-      mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'text-center text-[12px] mt-4 frame border-amber-900/40 bg-amber-950/20 px-3 py-2' },
-        h('div', { className: 'text-amber-300' }, 'Sign-ups coming soon'),
-        h('div', { className: 'text-zinc-500 mt-1' }, 'We\'re onboarding teams in waves. Already invited? Sign in above.'),
+      mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900 text-[12px]' },
+        h('div', { className: 'text-zinc-300' }, 'Signups are closed.'),
+        h('div', { className: 'text-zinc-500 mt-1 leading-relaxed' },
+          'This is a closed beta. We\'re only using it internally and with friends & family right now. To request access, reach out to ',
+          h('a', { href: ACCESS_MAILTO, className: 'text-zinc-300 hover:text-zinc-100 underline underline-offset-2' }, 'marko@kortix.ai'),
+          '.'),
       ),
       mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
         'Have one? ',
