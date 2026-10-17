@@ -5,7 +5,7 @@
 //
 // Env: N1 (first wave, 96), N2 (second wave, 20), X (max live children, 40),
 // STEPS (progress writes per child, 3), MODE=subdir|whole (what each child
-// mounts). Prints one RESULT JSON with lag percentiles and a `checks` map;
+// mounts), RAM_MB (per sandbox; the template default when unset). Prints one RESULT JSON with lag percentiles and a `checks` map;
 // every check must be true. It deletes what it creates.
 //
 // One parent sandbox, N child sandboxes (max X live), all sharing
@@ -51,7 +51,10 @@ const mustExec = async (id: string, sh: string, timeout_ms?: number) => {
 let nextSpawn = 0;
 async function create(name: string) {
   const wait = Math.max(0, nextSpawn - now()); nextSpawn = Math.max(now(), nextSpawn) + 250; if (wait) await sleep(wait);
-  return call('POST', '/v1/sandboxes?wait_for_state=running', { template: 'pt-base', name });
+  // RAM_MB sizes each sandbox (the default when unset): a children-heavy run on
+  // a small lane fits in less, and the workload itself writes a few KiB.
+  const ram = process.env.RAM_MB ? { cpu: 1, ram_mb: Number(process.env.RAM_MB) } : {};
+  return call('POST', '/v1/sandboxes?wait_for_state=running', { template: 'pt-base', name, ...ram });
 }
 const attach = (id: string, mount_path: string, spec: Record<string, unknown>) => call('POST', `/v1/sandboxes/${id}/volumes/_`, { mount_path, ...spec }, 120_000);
 const mountsOf = async (id: string) => (await call('GET', `/v1/sandboxes/${id}/volumes`)).mounts as any[];
