@@ -46,14 +46,20 @@
 //
 // # Coherence between guests
 //
-// File attributes are never cached by a guest (attr timeout 0) and opens do
-// not keep the page cache, so a guest's open() and read() after another
-// guest's write and close always see the new size and bytes (close-to-open,
-// with no notification on the critical path; a read past the cached size
-// refreshes it, a short READ shrinks it). Names may be cached: an op on
-// a node whose path no longer names the same host inode answers ESTALE,
-// which makes the guest VFS redo the walk with LOOKUP_REVAL. The host also
-// pushes FUSE_NOTIFY_INVAL_* to every other guest sharing the root when a
-// path changes, asynchronously, so readers that keep a file open and cached
-// directory attributes catch up within one transport hop.
+// File attributes are never cached by a guest (attr timeout 0), so a
+// guest's open() and read() after another guest's write and close always
+// see the new size and bytes (close-to-open, with no notification on the
+// critical path; a read past the cached size refreshes it, a short READ
+// shrinks it). What a guest caches of a file's pages or a directory's
+// listing (FOPEN_CACHE_DIR) is validated by the host at every open: it is
+// kept only if the object's size, mtime and ctime are what they were when
+// the cache was filled, and only if that stamp was settled (the clock had
+// moved past ctime) and no older handle of the guest could still be
+// filling it (cache_linux.go). Otherwise the open drops it. Names may be
+// cached: an op on a node whose path no longer names the same host inode
+// answers ESTALE, which makes the guest VFS redo the walk with
+// LOOKUP_REVAL. The host also pushes FUSE_NOTIFY_INVAL_* to every other
+// guest sharing the root when a path changes, asynchronously, so readers
+// that keep a file open and cached directory attributes catch up within
+// one transport hop.
 package nodefs

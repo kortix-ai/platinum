@@ -31,28 +31,32 @@ const resolveFlags = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
 type node struct {
 	fs.Inode
 	s *Session
+
+	// cache validates what this session's guest caches of the object
+	// across opens (cache_linux.go).
+	cache cacheState
 }
 
 var (
-	_ fs.NodeLookuper      = (*node)(nil)
-	_ fs.NodeGetattrer     = (*node)(nil)
-	_ fs.NodeSetattrer     = (*node)(nil)
-	_ fs.NodeOpener        = (*node)(nil)
-	_ fs.NodeCreater       = (*node)(nil)
-	_ fs.NodeMkdirer       = (*node)(nil)
-	_ fs.NodeMknoder       = (*node)(nil)
-	_ fs.NodeSymlinker     = (*node)(nil)
-	_ fs.NodeLinker        = (*node)(nil)
-	_ fs.NodeUnlinker      = (*node)(nil)
-	_ fs.NodeRmdirer       = (*node)(nil)
-	_ fs.NodeRenamer       = (*node)(nil)
-	_ fs.NodeReadlinker    = (*node)(nil)
-	_ fs.NodeReaddirer     = (*node)(nil)
-	_ fs.NodeStatfser      = (*node)(nil)
-	_ fs.NodeGetxattrer    = (*node)(nil)
-	_ fs.NodeSetxattrer    = (*node)(nil)
-	_ fs.NodeListxattrer   = (*node)(nil)
-	_ fs.NodeRemovexattrer = (*node)(nil)
+	_ fs.NodeLookuper       = (*node)(nil)
+	_ fs.NodeGetattrer      = (*node)(nil)
+	_ fs.NodeSetattrer      = (*node)(nil)
+	_ fs.NodeOpener         = (*node)(nil)
+	_ fs.NodeCreater        = (*node)(nil)
+	_ fs.NodeMkdirer        = (*node)(nil)
+	_ fs.NodeMknoder        = (*node)(nil)
+	_ fs.NodeSymlinker      = (*node)(nil)
+	_ fs.NodeLinker         = (*node)(nil)
+	_ fs.NodeUnlinker       = (*node)(nil)
+	_ fs.NodeRmdirer        = (*node)(nil)
+	_ fs.NodeRenamer        = (*node)(nil)
+	_ fs.NodeReadlinker     = (*node)(nil)
+	_ fs.NodeOpendirHandler = (*node)(nil)
+	_ fs.NodeStatfser       = (*node)(nil)
+	_ fs.NodeGetxattrer     = (*node)(nil)
+	_ fs.NodeSetxattrer     = (*node)(nil)
+	_ fs.NodeListxattrer    = (*node)(nil)
+	_ fs.NodeRemovexattrer  = (*node)(nil)
 )
 
 // rel is n's path below the session root ("" for the root).
@@ -302,6 +306,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		return nil, 0, syscall.EROFS
 	}
 	var fh *file
+	keep := false
 	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
 		// Only regular files are opened for I/O on the host. The guest
 		// kernel serves FIFOs and device nodes itself and never sends OPEN
@@ -319,6 +324,11 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			return fs.ToErrno(err)
 		}
 		fh = newFile(n, hfd, flags)
+		if flags&syscall.O_APPEND == 0 {
+			// The stamp is the file's before an O_TRUNC: the truncation
+			// changes it, and the next open drops what this one cached.
+			fh.hold, keep, _ = n.cache.opened(st, flags&syscall.O_TRUNC == 0)
+		}
 		return 0
 	})
 	if errno != 0 {
@@ -331,7 +341,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if flags&syscall.O_TRUNC != 0 {
 		n.s.changedInode(n.volPath(), nil)
 	}
-	return fh, openReplyFlags(flags), 0
+	return fh, openReplyFlags(flags, keep), 0
 }
 
 // hostOpenFlags is what a guest's open flags become on the host fd. O_APPEND
@@ -343,16 +353,26 @@ func hostOpenFlags(flags uint32) int {
 	return f | syscall.O_CLOEXEC
 }
 
-// openReplyFlags never sets FOPEN_KEEP_CACHE, so every open drops the
-// guest's cached pages of the file (another guest may have changed them
-// within the same mtime tick). An O_APPEND handle bypasses the guest page
-// cache entirely: its WRITE lands wherever the host's append put it, and a
-// cached copy at the guest's guessed offset would be wrong.
-func openReplyFlags(flags uint32) uint32 {
+// openReplyFlags is the open reply for a file. KEEP_CACHE only when the
+// host validated the guest's cached pages (cache_linux.go); without it the
+// guest drops them. An O_APPEND handle bypasses the guest page cache
+// entirely: its WRITE lands wherever the host's append put it, and a cached
+// copy at the guest's guessed offset would be wrong. A read-only handle
+// skips FLUSH on close: no dirty pages can come from it, writes are
+// synchronous (no writeback cache), and locks are the host fd's OFD locks,
+// released at RELEASE, so FLUSH would be a round trip that does nothing.
+func openReplyFlags(flags uint32, keep bool) uint32 {
 	if flags&syscall.O_APPEND != 0 {
 		return fuse.FOPEN_DIRECT_IO
 	}
-	return 0
+	var out uint32
+	if keep {
+		out |= fuse.FOPEN_KEEP_CACHE
+	}
+	if flags&syscall.O_ACCMODE == syscall.O_RDONLY {
+		out |= fuse.FOPEN_NOFLUSH
+	}
+	return out
 }
 
 func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -393,7 +413,11 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		ch = n.child(ctx, hfd, &st, out)
 		// The handle belongs to the new file's node, not the directory's:
 		// its invalidations and its reopen after dormancy use that path.
-		fh = newFile(ch.Operations().(*node), hfd, flags)
+		cn := ch.Operations().(*node)
+		fh = newFile(cn, hfd, flags)
+		if flags&syscall.O_APPEND == 0 {
+			fh.hold, _, _ = cn.cache.opened(&st, false)
+		}
 		return 0
 	})
 	if errno != 0 {
@@ -404,7 +428,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		return nil, nil, 0, syscall.EIO
 	}
 	n.s.changedEntry(n.volPath(), name)
-	return ch, fh, openReplyFlags(flags), 0
+	return ch, fh, openReplyFlags(flags, false), 0
 }
 
 // makeEntry runs mk (which creates name in dfd), gives the new entry to the
@@ -559,22 +583,40 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	return target, errno
 }
 
-func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	var ds fs.DirStream
-	errno := n.withDir(func(dfd int) syscall.Errno {
-		fd, err := unix.Openat(dfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+// OpendirHandle opens the directory on the host and decides whether the
+// guest may keep the listing it cached (cache_linux.go): unchanged, the
+// guest lists it from its cache with no READDIR at all; changed, the
+// guest's cache is dropped and refilled from this handle.
+func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	var d *dirStream
+	var fuseFlags uint32
+	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			return syscall.ENOTDIR
+		}
+		dfd, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return fs.ToErrno(err)
 		}
-		d := newDirStream(n, fd)
-		if !n.s.addDir(d) {
-			d.close()
-			return syscall.EIO // torn down while the open was in flight
+		hold, keep, cacheable := n.cache.opened(st, true)
+		d = newDirStream(n, dfd, hold)
+		switch {
+		case keep:
+			fuseFlags = fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
+		case cacheable:
+			fuseFlags = fuse.FOPEN_CACHE_DIR
 		}
-		ds = d
 		return 0
 	})
-	return ds, errno
+	if errno != 0 {
+		return nil, 0, errno
+	}
+	if !n.s.addDir(d) {
+		d.close()
+		return nil, 0, syscall.EIO // torn down while the open was in flight
+	}
+	n.s.setOpendirFlags(ctx, fuseFlags)
+	return d, fuseFlags, 0
 }
 
 func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {

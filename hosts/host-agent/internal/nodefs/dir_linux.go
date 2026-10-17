@@ -18,7 +18,8 @@ import (
 // be unmounted), and dormancy releases their fds like a file's, the next
 // READDIR reopening the directory by path at the position it had reached.
 type dirStream struct {
-	n *node
+	n    *node
+	hold *cacheHold
 
 	mu        sync.Mutex
 	fd        int // -1 while suspended or closed
@@ -32,16 +33,20 @@ type dirStream struct {
 	pos uint64
 }
 
+// dirStream is the FileHandle go-fuse keeps for an OPENDIR (see
+// node.OpendirHandle).
 var (
-	_ fs.DirStream     = (*dirStream)(nil)
-	_ fs.FileSeekdirer = (*dirStream)(nil)
+	_ fs.FileReaddirenter = (*dirStream)(nil)
+	_ fs.FileSeekdirer    = (*dirStream)(nil)
+	_ fs.FileReleasedirer = (*dirStream)(nil)
+	_ fs.FileFsyncdirer   = (*dirStream)(nil)
 )
 
 // dirBufSize is one getdents call's buffer: a few hundred entries.
 const dirBufSize = 32 << 10
 
-func newDirStream(n *node, fd int) *dirStream {
-	return &dirStream{n: n, fd: fd}
+func newDirStream(n *node, fd int, hold *cacheHold) *dirStream {
+	return &dirStream{n: n, fd: fd, hold: hold}
 }
 
 // reopen opens the directory again by its node's path after a suspend.
@@ -98,25 +103,36 @@ func (d *dirStream) load() {
 	}
 }
 
-func (d *dirStream) HasNext() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.load()
-	return len(d.todo) > 0 || d.todoErrno != 0
-}
-
-func (d *dirStream) Next() (fuse.DirEntry, syscall.Errno) {
+// Readdirent returns the next entry, nil at the end.
+func (d *dirStream) Readdirent(ctx context.Context) (*fuse.DirEntry, syscall.Errno) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.load()
 	if d.todoErrno != 0 {
-		return fuse.DirEntry{}, d.todoErrno
+		return nil, d.todoErrno
 	}
-	var de fuse.DirEntry
+	if len(d.todo) == 0 {
+		return nil, 0
+	}
+	de := new(fuse.DirEntry)
 	k := de.Parse(d.todo)
 	d.todo = d.todo[k:]
 	d.pos = de.Off
 	return de, 0
+}
+
+func (d *dirStream) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return syscall.EBADF
+	}
+	if d.fd < 0 {
+		if errno := d.reopen(); errno != 0 {
+			return errno
+		}
+	}
+	return fs.ToErrno(unix.Fsync(d.fd))
 }
 
 func (d *dirStream) Seekdir(ctx context.Context, off uint64) syscall.Errno {
@@ -136,14 +152,15 @@ func (d *dirStream) Seekdir(ctx context.Context, off uint64) syscall.Errno {
 	return 0
 }
 
-// Close is RELEASEDIR (through go-fuse's handle) or the session's teardown,
-// whichever comes first.
-func (d *dirStream) Close() {
+// Releasedir is RELEASEDIR. The session's teardown closes what the guest
+// never released.
+func (d *dirStream) Releasedir(ctx context.Context, flags uint32) {
 	d.n.s.removeDir(d)
 	d.close()
 }
 
 func (d *dirStream) close() {
+	d.hold.release()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.closed = true

@@ -30,7 +30,8 @@ import (
 // an NFS server reboot without lock recovery.
 type file struct {
 	n     *node
-	flags uint32 // the guest's open flags
+	flags uint32     // the guest's open flags
+	hold  *cacheHold // the handle's place in n.cache; nil for O_APPEND
 
 	cur atomic.Pointer[hostFile] // nil while suspended
 
@@ -294,6 +295,7 @@ func (f *file) Release(ctx context.Context) syscall.Errno {
 // session tore down underneath it.
 func (f *file) close() syscall.Errno {
 	f.closeOnce.Do(func() {
+		f.hold.release()
 		f.mu.Lock()
 		f.released = true
 		h := f.cur.Swap(nil)

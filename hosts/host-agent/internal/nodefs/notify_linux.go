@@ -47,10 +47,14 @@ func (s *Session) changedEntry(dirVolPath, name string) {
 	s.publish(event{kind: evEntry, path: dirVolPath, name: name})
 }
 
+// notifyOff drops every invalidation (tests: coherence must not depend
+// on them).
+var notifyOff atomic.Bool
+
 func (s *Session) publish(ev event) {
 	g := s.group
 	queued := false
-	if g != nil {
+	if g != nil && !notifyOff.Load() {
 		g.mu.RLock()
 		for peer := range g.sessions {
 			if peer == s {
@@ -106,6 +110,15 @@ func (s *Session) notifier() {
 			case evInode:
 				in.NotifyContent(0, 0)
 			case evEntry:
+				// The guest kernel acts on FUSE_NOTIFY_INVAL_ENTRY only for
+				// a name it holds a dentry for, and every dentry it holds
+				// is a child here (a LOOKUP or CREATE through this session
+				// made it). For any other name it would only take the
+				// directory's i_rwsem exclusively, stalling this guest's
+				// lookups there, and do nothing.
+				if in.GetChild(ev.name) == nil {
+					continue
+				}
 				in.NotifyEntry(ev.name)
 			}
 		}

@@ -82,6 +82,8 @@ type channel struct {
 	ackedRecv atomic.Uint64 // last request Seq acknowledged to the guest
 	ackKick   chan struct{}
 
+	ops [64]atomic.Uint64 // requests received, by FUSE opcode
+
 	endOnce sync.Once
 	wg      sync.WaitGroup // pump and dispatcher
 }
@@ -283,6 +285,15 @@ func (s *Session) PeakInFlight() int {
 	return s.ch.peak
 }
 
+// Requests is how many requests with FUSE opcode op the guest has sent
+// (resends after a reconnect included).
+func (s *Session) Requests(op uint32) uint64 {
+	if op >= uint32(len(s.ch.ops)) {
+		return 0
+	}
+	return s.ch.ops[op].Load()
+}
+
 // Retained is how many replies the guest has not acknowledged yet.
 func (s *Session) Retained() int {
 	s.ch.rmu.Lock()
@@ -419,6 +430,9 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 	}
 	op := binary.LittleEndian.Uint32(p[4:])
 	unique := binary.LittleEndian.Uint64(p[8:])
+	if op < uint32(len(c.ops)) {
+		c.ops[op].Add(1)
+	}
 	if unique == 0 {
 		putBuf(p)
 		return false, "FUSE request without unique"
