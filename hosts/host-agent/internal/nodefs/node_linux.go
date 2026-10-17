@@ -1,0 +1,622 @@
+package nodefs
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
+)
+
+// resolveFlags confine every host path walk to the session root. The guest
+// kernel resolves symlinks itself (a symlink in the share points into the
+// guest's namespace, never the host's), so a legitimate request never needs
+// the host to follow one, and refusing them all closes the swap-a-directory-
+// for-a-symlink race as well as the plain escape. NO_XDEV keeps a mount
+// that appears under the root on the host out of reach.
+const resolveFlags = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
+	unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV
+
+// node is one file, directory or symlink a guest has looked up. It holds no
+// host fd: its host object is found again by its path in the session's
+// tree on every op and checked to still be the same inode. That keeps a
+// node's cost at zero fds (a guest can hold hundreds of thousands) and lets
+// a rename by another guest show up as ESTALE, which the guest VFS answers
+// by looking the path up again.
+type node struct {
+	fs.Inode
+	s *Session
+}
+
+var (
+	_ fs.NodeLookuper      = (*node)(nil)
+	_ fs.NodeGetattrer     = (*node)(nil)
+	_ fs.NodeSetattrer     = (*node)(nil)
+	_ fs.NodeOpener        = (*node)(nil)
+	_ fs.NodeCreater       = (*node)(nil)
+	_ fs.NodeMkdirer       = (*node)(nil)
+	_ fs.NodeMknoder       = (*node)(nil)
+	_ fs.NodeSymlinker     = (*node)(nil)
+	_ fs.NodeLinker        = (*node)(nil)
+	_ fs.NodeUnlinker      = (*node)(nil)
+	_ fs.NodeRmdirer       = (*node)(nil)
+	_ fs.NodeRenamer       = (*node)(nil)
+	_ fs.NodeReadlinker    = (*node)(nil)
+	_ fs.NodeReaddirer     = (*node)(nil)
+	_ fs.NodeStatfser      = (*node)(nil)
+	_ fs.NodeGetxattrer    = (*node)(nil)
+	_ fs.NodeSetxattrer    = (*node)(nil)
+	_ fs.NodeListxattrer   = (*node)(nil)
+	_ fs.NodeRemovexattrer = (*node)(nil)
+)
+
+// rel is n's path below the session root ("" for the root).
+func (n *node) rel() string {
+	if n.IsRoot() {
+		return ""
+	}
+	// Path(root) of a node that has lost its place in the tree (unlinked
+	// through this session) puts a random ".go-fuse.N/deleted" segment in;
+	// it resolves to nothing, and the inode check below catches the rest.
+	return n.Path(n.s.root.EmbeddedInode())
+}
+
+// volPath is n's path below Options.Root, the coordinate sessions of one
+// group share.
+func (n *node) volPath() string { return path.Join(n.s.subdir, n.rel()) }
+
+// withFd runs fn on an O_PATH fd of n's host object.
+func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
+	var st syscall.Stat_t
+	if n.IsRoot() {
+		if err := syscall.Fstat(n.s.rootFd, &st); err != nil {
+			return fs.ToErrno(err)
+		}
+		return fn(n.s.rootFd, &st)
+	}
+	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return stale(err)
+	}
+	defer unix.Close(fd)
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fs.ToErrno(err)
+	}
+	if id := n.StableAttr(); st.Ino != id.Ino || generation(fd) != id.Gen {
+		// The path now names another inode (rename over it, delete and
+		// recreate, or a recycled inode number). The guest's node is
+		// stale, not missing.
+		return syscall.ESTALE
+	}
+	return fn(fd, &st)
+}
+
+// generation tells apart two inodes that had the same number at different
+// times. The host file system hands a freed inode number to the next file
+// at once, and go-fuse merges nodes by (Ino, Gen): without a generation, a
+// new file would be merged into a node the guest still holds for an old,
+// deleted path, and an op on that node could land on the new file. The
+// inode's birth time is fixed for its life and differs across reuse except
+// within one coarse clock tick; ext4's i_generation (FS_IOC_GETVERSION)
+// would close that too but needs a non-O_PATH open per lookup (P1).
+func generation(fd int) uint64 {
+	var stx unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &stx); err != nil || stx.Mask&unix.STATX_BTIME == 0 {
+		return 0
+	}
+	return uint64(stx.Btime.Sec)*1_000_000_000 + uint64(stx.Btime.Nsec)
+}
+
+// withDir is withFd for a node that must be a directory.
+func (n *node) withDir(fn func(dfd int) syscall.Errno) syscall.Errno {
+	return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			return syscall.ENOTDIR
+		}
+		return fn(fd)
+	})
+}
+
+// stale maps a failed re-walk of a known node's path to ESTALE: the guest
+// holds the node, so "no such path" means the node went stale, and ESTALE
+// is the one error the guest VFS retries with a fresh lookup.
+func stale(err error) syscall.Errno {
+	switch err {
+	case unix.ENOENT, unix.ENOTDIR, unix.ELOOP, unix.EXDEV:
+		return syscall.ESTALE
+	}
+	return fs.ToErrno(err)
+}
+
+// validName accepts what a guest kernel can send as one directory entry
+// name. A hostile guest writes raw FUSE messages, so "..", "a/b" and
+// names with NUL are refused before any *at syscall sees them.
+func validName(name string) bool {
+	return name != "" && name != "." && name != ".." && len(name) <= 255 &&
+		!strings.ContainsAny(name, "/\x00")
+}
+
+func procFd(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
+
+// lookupAt resolves one entry of dfd and returns its inode, filling out.
+func (n *node) lookupAt(ctx context.Context, dfd int, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	fd, err := unix.Openat2(dfd, name, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err == unix.EXDEV {
+		// A mount point under the root: not part of the share.
+		return nil, syscall.EACCES
+	}
+	if err != nil {
+		return nil, fs.ToErrno(err)
+	}
+	defer unix.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return nil, fs.ToErrno(err)
+	}
+	return n.child(ctx, fd, &st, out), 0
+}
+
+// child makes the inode for a looked-up or created entry; fd is any fd on it.
+func (n *node) child(ctx context.Context, fd int, st *syscall.Stat_t, out *fuse.EntryOut) *fs.Inode {
+	n.s.fillEntry(st, out)
+	id := fs.StableAttr{Mode: st.Mode & syscall.S_IFMT, Ino: st.Ino, Gen: generation(fd)}
+	return n.NewInode(ctx, &node{s: n.s}, id)
+}
+
+func (s *Session) fillEntry(st *syscall.Stat_t, out *fuse.EntryOut) {
+	out.Attr.FromStat(st)
+	out.SetEntryTimeout(s.opts.EntryTimeout)
+	if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+		out.SetAttrTimeout(s.opts.DirAttrTimeout)
+	}
+	// A file's attributes are not cached at all (timeout 0): every stat
+	// asks the host, and a read past the cached size refreshes it, which
+	// (with the page cache dropped on every open) makes another guest's
+	// write visible to the next open+read without a notification on the
+	// critical path.
+}
+
+func (s *Session) fillAttr(st *syscall.Stat_t, out *fuse.AttrOut) {
+	out.FromStat(st)
+	if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+		out.SetTimeout(s.opts.DirAttrTimeout)
+	}
+}
+
+func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if !validName(name) {
+		return nil, syscall.EINVAL
+	}
+	var ch *fs.Inode
+	errno := n.withDir(func(dfd int) syscall.Errno {
+		var e syscall.Errno
+		ch, e = n.lookupAt(ctx, dfd, name, out)
+		return e
+	})
+	return ch, errno
+}
+
+func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	fh, _ := f.(*file)
+	if fh != nil && !n.s.getattrByPath(ctx) {
+		return fh.Getattr(ctx, out) // the kernel named the handle
+	}
+	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		n.s.fillAttr(st, out)
+		return 0
+	})
+	if errno == syscall.ESTALE && fh != nil {
+		// The path is gone but the guest has the file open. The kernel
+		// sends no handle for stat(2) or fstat(2), so the two look the
+		// same here. If the guest still reaches the node by a name, it
+		// may be a stat through a stale name (another guest removed it),
+		// which must fail: ESTALE makes the guest look the name up again
+		// and find it gone. If this guest unlinked it itself, no name is
+		// left and only fstat(2) can be asking: answer from the open fd.
+		if _, parent := n.Parent(); parent == nil {
+			return fh.Getattr(ctx, out)
+		}
+	}
+	return errno
+}
+
+func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	if fh, ok := f.(*file); ok && fh != nil {
+		return fh.Setattr(ctx, in, out)
+	}
+	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		typ := st.Mode & syscall.S_IFMT
+		// An O_PATH fd cannot be fchmod'ed or ftruncated; its /proc magic
+		// link reopens exactly that inode (no path walk, so no race). A
+		// symlink has no mode or size of its own to set.
+		if m, ok := in.GetMode(); ok && typ != syscall.S_IFLNK {
+			if err := unix.Fchmodat(unix.AT_FDCWD, procFd(fd), m&07777, 0); err != nil {
+				return fs.ToErrno(err)
+			}
+		}
+		uid, uok := in.GetUID()
+		gid, gok := in.GetGID()
+		if uok || gok {
+			su, sg := -1, -1
+			if uok {
+				su = int(uid)
+			}
+			if gok {
+				sg = int(gid)
+			}
+			if err := unix.Fchownat(fd, "", su, sg, unix.AT_EMPTY_PATH); err != nil {
+				return fs.ToErrno(err)
+			}
+		}
+		if sz, ok := in.GetSize(); ok {
+			if typ != syscall.S_IFREG {
+				return syscall.EINVAL
+			}
+			if err := unix.Truncate(procFd(fd), int64(sz)); err != nil {
+				return fs.ToErrno(err)
+			}
+		}
+		mtime, mok := in.GetMTime()
+		atime, aok := in.GetATime()
+		if (mok || aok) && typ != syscall.S_IFLNK {
+			ts := []unix.Timespec{{Nsec: unix.UTIME_OMIT}, {Nsec: unix.UTIME_OMIT}}
+			if aok {
+				ts[0] = unix.NsecToTimespec(atime.UnixNano())
+			}
+			if mok {
+				ts[1] = unix.NsecToTimespec(mtime.UnixNano())
+			}
+			if err := unix.UtimesNanoAt(unix.AT_FDCWD, procFd(fd), ts, 0); err != nil {
+				return fs.ToErrno(err)
+			}
+		}
+		var now syscall.Stat_t
+		if err := syscall.Fstat(fd, &now); err != nil {
+			return fs.ToErrno(err)
+		}
+		n.s.fillAttr(&now, out)
+		return 0
+	})
+	if errno == 0 {
+		n.s.changedInode(n.volPath(), nil)
+	}
+	return errno
+}
+
+func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if n.s.opts.ReadOnly && (flags&syscall.O_ACCMODE != syscall.O_RDONLY || flags&syscall.O_TRUNC != 0) {
+		return nil, 0, syscall.EROFS
+	}
+	var fh *file
+	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		// Only regular files are opened for I/O on the host. The guest
+		// kernel serves FIFOs and device nodes itself and never sends OPEN
+		// for them; a hostile guest that does must not get the host to
+		// open a device node (or block on a FIFO) on its behalf.
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFREG:
+		case syscall.S_IFDIR:
+			return syscall.EISDIR
+		default:
+			return syscall.EACCES
+		}
+		hfd, err := unix.Open(procFd(fd), hostOpenFlags(flags), 0)
+		if err != nil {
+			return fs.ToErrno(err)
+		}
+		fh = newFile(n, hfd)
+		return 0
+	})
+	if errno != 0 {
+		return nil, 0, errno
+	}
+	if !n.s.addFile(fh) {
+		fh.close()
+		return nil, 0, syscall.EIO
+	}
+	if flags&syscall.O_TRUNC != 0 {
+		n.s.changedInode(n.volPath(), nil)
+	}
+	return fh, openReplyFlags(flags), 0
+}
+
+// hostOpenFlags is what a guest's open flags become on the host fd. O_APPEND
+// stays: the host picks the append offset, so concurrent appenders from
+// different guests cannot overwrite each other.
+func hostOpenFlags(flags uint32) int {
+	f := int(flags) &^ (syscall.O_CREAT | syscall.O_EXCL | syscall.O_NOCTTY |
+		syscall.O_NOFOLLOW | syscall.O_DIRECTORY | unix.O_PATH | fuse.FMODE_EXEC)
+	return f | syscall.O_CLOEXEC
+}
+
+// openReplyFlags never sets FOPEN_KEEP_CACHE, so every open drops the
+// guest's cached pages of the file (another guest may have changed them
+// within the same mtime tick). An O_APPEND handle bypasses the guest page
+// cache entirely: its WRITE lands wherever the host's append put it, and a
+// cached copy at the guest's guessed offset would be wrong.
+func openReplyFlags(flags uint32) uint32 {
+	if flags&syscall.O_APPEND != 0 {
+		return fuse.FOPEN_DIRECT_IO
+	}
+	return 0
+}
+
+func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
+	if n.s.opts.ReadOnly {
+		return nil, nil, 0, syscall.EROFS
+	}
+	if !validName(name) {
+		return nil, nil, 0, syscall.EINVAL
+	}
+	var ch *fs.Inode
+	var fh *file
+	errno := n.withDir(func(dfd int) syscall.Errno {
+		// O_NONBLOCK: if a hostile guest raced a FIFO into this name, the
+		// open must not park a server thread; the type check rejects it.
+		hfd, err := unix.Openat(dfd, name, hostOpenFlags(flags)|int(flags&syscall.O_EXCL)|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode&07777)
+		if err != nil {
+			return fs.ToErrno(err)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(hfd, &st); err != nil {
+			unix.Close(hfd)
+			return fs.ToErrno(err)
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Dev != n.s.rootDev {
+			unix.Close(hfd)
+			return syscall.EACCES
+		}
+		if flags&syscall.O_NONBLOCK == 0 {
+			if fl, err := unix.FcntlInt(uintptr(hfd), unix.F_GETFL, 0); err == nil {
+				unix.FcntlInt(uintptr(hfd), unix.F_SETFL, fl&^syscall.O_NONBLOCK)
+			}
+		}
+		if err := n.s.chownToCaller(ctx, hfd, ""); err != nil {
+			unix.Close(hfd)
+			return fs.ToErrno(err)
+		}
+		syscall.Fstat(hfd, &st)
+		fh = newFile(n, hfd)
+		ch = n.child(ctx, hfd, &st, out)
+		return 0
+	})
+	if errno != 0 {
+		return nil, nil, 0, errno
+	}
+	if !n.s.addFile(fh) {
+		fh.close()
+		return nil, nil, 0, syscall.EIO
+	}
+	n.s.changedEntry(n.volPath(), name)
+	return ch, fh, openReplyFlags(flags), 0
+}
+
+// makeEntry runs mk (which creates name in dfd), gives the new entry to the
+// caller and returns its inode.
+func (n *node) makeEntry(ctx context.Context, name string, out *fuse.EntryOut, mk func(dfd int) error) (*fs.Inode, syscall.Errno) {
+	if n.s.opts.ReadOnly {
+		return nil, syscall.EROFS
+	}
+	if !validName(name) {
+		return nil, syscall.EINVAL
+	}
+	var ch *fs.Inode
+	errno := n.withDir(func(dfd int) syscall.Errno {
+		if err := mk(dfd); err != nil {
+			return fs.ToErrno(err)
+		}
+		if err := n.s.chownToCaller(ctx, dfd, name); err != nil {
+			unix.Unlinkat(dfd, name, 0)
+			unix.Unlinkat(dfd, name, unix.AT_REMOVEDIR)
+			return fs.ToErrno(err)
+		}
+		var e syscall.Errno
+		ch, e = n.lookupAt(ctx, dfd, name, out)
+		return e
+	})
+	if errno == 0 {
+		n.s.changedEntry(n.volPath(), name)
+	}
+	return ch, errno
+}
+
+func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	return n.makeEntry(ctx, name, out, func(dfd int) error {
+		return unix.Mkdirat(dfd, name, mode&07777)
+	})
+}
+
+func (n *node) Mknod(ctx context.Context, name string, mode, dev uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	switch mode & syscall.S_IFMT {
+	case syscall.S_IFREG, syscall.S_IFIFO, syscall.S_IFSOCK:
+	default:
+		// A device node in the share would be a host device node: the
+		// host-agent (root) could be made to open it.
+		return nil, syscall.EPERM
+	}
+	return n.makeEntry(ctx, name, out, func(dfd int) error {
+		return unix.Mknodat(dfd, name, mode, 0)
+	})
+}
+
+func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	return n.makeEntry(ctx, name, out, func(dfd int) error {
+		// The target is the guest's business: the host never follows a
+		// symlink in the share (resolveFlags).
+		return unix.Symlinkat(target, dfd, name)
+	})
+}
+
+func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	t, ok := target.(*node)
+	if !ok || t.s != n.s {
+		return nil, syscall.EXDEV
+	}
+	if n.s.opts.ReadOnly {
+		return nil, syscall.EROFS
+	}
+	if !validName(name) {
+		return nil, syscall.EINVAL
+	}
+	var ch *fs.Inode
+	errno := t.withFd(func(tfd int, st *syscall.Stat_t) syscall.Errno {
+		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+			return syscall.EPERM
+		}
+		return n.withDir(func(dfd int) syscall.Errno {
+			// AT_EMPTY_PATH links the O_PATH fd's inode itself, which is
+			// one the guest reached inside its own root.
+			if err := unix.Linkat(tfd, "", dfd, name, unix.AT_EMPTY_PATH); err != nil {
+				return fs.ToErrno(err)
+			}
+			var e syscall.Errno
+			ch, e = n.lookupAt(ctx, dfd, name, out)
+			return e
+		})
+	})
+	if errno == 0 {
+		n.s.changedEntry(n.volPath(), name)
+		n.s.changedInode(t.volPath(), nil) // nlink
+	}
+	return ch, errno
+}
+
+func (n *node) remove(name string, flags int) syscall.Errno {
+	if n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	if !validName(name) {
+		return syscall.EINVAL
+	}
+	errno := n.withDir(func(dfd int) syscall.Errno {
+		return fs.ToErrno(unix.Unlinkat(dfd, name, flags))
+	})
+	if errno == 0 {
+		n.s.changedEntry(n.volPath(), name)
+	}
+	return errno
+}
+
+func (n *node) Unlink(ctx context.Context, name string) syscall.Errno { return n.remove(name, 0) }
+
+func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
+	return n.remove(name, unix.AT_REMOVEDIR)
+}
+
+func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+	np, ok := newParent.(*node)
+	if !ok || np.s != n.s {
+		return syscall.EXDEV
+	}
+	if n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	if !validName(name) || !validName(newName) || flags&unix.RENAME_WHITEOUT != 0 {
+		return syscall.EINVAL
+	}
+	errno := n.withDir(func(odfd int) syscall.Errno {
+		return np.withDir(func(ndfd int) syscall.Errno {
+			return fs.ToErrno(unix.Renameat2(odfd, name, ndfd, newName, uint(flags)))
+		})
+	})
+	if errno == 0 {
+		n.s.changedEntry(n.volPath(), name)
+		n.s.changedEntry(np.volPath(), newName)
+	}
+	return errno
+}
+
+func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
+	var target []byte
+	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFLNK {
+			return syscall.EINVAL
+		}
+		buf := make([]byte, 4096)
+		k, err := unix.Readlinkat(fd, "", buf)
+		if err != nil {
+			return fs.ToErrno(err)
+		}
+		target = buf[:k]
+		return 0
+	})
+	return target, errno
+}
+
+func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	var ds fs.DirStream
+	errno := n.withDir(func(dfd int) syscall.Errno {
+		fd, err := unix.Openat(dfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fs.ToErrno(err)
+		}
+		var e syscall.Errno
+		ds, e = fs.NewLoopbackDirStreamFd(fd)
+		if e != 0 {
+			unix.Close(fd)
+		}
+		return e
+	})
+	return ds, errno
+}
+
+func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	var st syscall.Statfs_t
+	if err := syscall.Fstatfs(n.s.rootFd, &st); err != nil {
+		return fs.ToErrno(err)
+	}
+	out.FromStatfsT(&st)
+	return 0
+}
+
+// Extended attributes are not served in P0. ENOSYS (not ENODATA) makes the
+// guest kernel remember that and stop asking: otherwise every write would
+// cost a GETXATTR round trip for security.capability. Serving them later
+// needs a namespace filter (a guest must not set trusted.* or security.*
+// on host files through a root server).
+func (n *node) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
+	return 0, syscall.ENOSYS
+}
+
+func (n *node) Setxattr(ctx context.Context, attr string, data []byte, flags uint32) syscall.Errno {
+	return syscall.ENOSYS
+}
+
+func (n *node) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
+	return 0, syscall.ENOSYS
+}
+
+func (n *node) Removexattr(ctx context.Context, attr string) syscall.Errno {
+	return syscall.ENOSYS
+}
+
+// chownToCaller gives a new entry to the guest user who made it, as the
+// guest's own ext4 would. The server runs as root on the host, so without
+// this every file a guest creates would be root's.
+func (s *Session) chownToCaller(ctx context.Context, dfd int, name string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	caller, ok := fuse.FromContext(ctx)
+	if !ok || (caller.Uid == 0 && caller.Gid == 0) {
+		return nil
+	}
+	if name == "" {
+		return unix.Fchown(dfd, int(caller.Uid), int(caller.Gid))
+	}
+	return unix.Fchownat(dfd, name, int(caller.Uid), int(caller.Gid), unix.AT_SYMLINK_NOFOLLOW)
+}
