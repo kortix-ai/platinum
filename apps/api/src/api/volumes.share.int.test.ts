@@ -84,7 +84,9 @@ beforeAll(async () => {
   await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.share.int');
   ORG = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
+  // unarchive_refs_v: int files run in parallel and the archive fleet gate reads
+  // every ready host; a test host must not look like a lagging one.
+  await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id = ${hostId}`;
   tpl = await makeTemplate(pg);
   volId = await makeVolume('drive'); volName = volId.toLowerCase();
   gitVolId = await makeVolume('git');
@@ -94,11 +96,15 @@ afterAll(async () => {
   hostRunning = false; await hostLoop;
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(volIds)}`;
+  // A node attach now opens a replica on the test host: drop it, then the host,
+  // so no ready host without the fleet's other capabilities outlives this file.
+  await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volumes WHERE id IN ${pg(volIds)}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
   await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, ORG);
   await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
   for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.share.int')`;

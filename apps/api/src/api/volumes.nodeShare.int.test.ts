@@ -103,7 +103,9 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   hostA = await makeHost(pg, { state: 'ready' });
   hostB = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = ${VOL_V_NODE_REPLICA}, vol_config_fingerprint = ${FP} WHERE id IN (${hostA}, ${hostB})`;
+  // unarchive_refs_v: int files run in parallel and the archive fleet gate reads
+  // every ready host; a test host must not look like a lagging one.
+  await pg`UPDATE hosts SET vol_v = ${VOL_V_NODE_REPLICA}, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id IN (${hostA}, ${hostB})`;
   tpl = await makeTemplate(pg);
   await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
 });

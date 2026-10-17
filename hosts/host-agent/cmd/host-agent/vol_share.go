@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
@@ -75,7 +76,9 @@ var (
 	volShareListeners = map[string]*volShareListener{}
 
 	volShareHubOnce sync.Once
-	volShareHubV    *nodefs.Hub
+	// volShareHubV is set once by volShareHub; read without the Once by the
+	// paths that only act on a hub that already exists.
+	volShareHubV atomic.Pointer[nodefs.Hub]
 )
 
 type volShareListener struct {
@@ -95,9 +98,9 @@ func volShareRoot(volumeID string) string { return filepath.Join(volReplicaMntRo
 // volShareHub is the one Hub every sandbox's share connections are served by.
 func volShareHub() *nodefs.Hub {
 	volShareHubOnce.Do(func() {
-		volShareHubV = nodefs.NewHub(nodefs.Config{Authorize: volShareAuthorize})
+		volShareHubV.Store(nodefs.NewHub(nodefs.Config{Authorize: volShareAuthorize}))
 	})
-	return volShareHubV
+	return volShareHubV.Load()
 }
 
 // volShareAuthorize answers for the peer label of a listener: the sandbox's
@@ -304,7 +307,7 @@ const volShareSessionWait = 5 * time.Second
 
 // volShareColdBoot: a new VM for the sandbox, which no session can resume.
 func volShareColdBoot(sandboxID string) {
-	if volShareHubV != nil {
+	if volShareHubV.Load() != nil {
 		volShareHub().ClosePeer(volShareSocket(sandboxID), volShareSessionWait)
 	}
 	volShareEnsureListener(sandboxID)
@@ -314,7 +317,7 @@ func volShareColdBoot(sandboxID string) {
 // attachments leave the registry.
 func volShareDropSandbox(sandboxID string) {
 	volShareStopListener(sandboxID)
-	if volShareHubV != nil {
+	if volShareHubV.Load() != nil {
 		volShareHub().ClosePeer(volShareSocket(sandboxID), volShareSessionWait)
 	}
 	volShareSet(sandboxID, nil)
@@ -429,7 +432,7 @@ func volCmdShareAttach(ctx context.Context, payload json.RawMessage) (any, error
 	if err := volShareGuestMount(ctx, p.SandboxID, p.volShareAtt); err != nil {
 		// Nothing reads as attached: the control plane ends the row.
 		volShareDeregister(p.SandboxID, p.AttachmentID)
-		if volShareHubV != nil {
+		if volShareHubV.Load() != nil {
 			volShareHub().CloseAttachment(volShareSocket(p.SandboxID), p.AttachmentID, volShareSessionWait)
 		}
 		return nil, err
@@ -467,7 +470,7 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 		}
 	}
 	volShareDeregister(p.SandboxID, p.AttachmentID)
-	if volShareHubV != nil {
+	if volShareHubV.Load() != nil {
 		volShareHub().CloseAttachment(volShareSocket(p.SandboxID), p.AttachmentID, volShareSessionWait)
 	}
 	if len(volSharesOf(p.SandboxID)) == 0 {
@@ -481,7 +484,7 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 // once none of its attachments is live, and a dormant session would keep
 // the file system busy for a day.
 func volShareReleaseRoot(volumeID string) {
-	if volShareHubV != nil && volumeID != "" {
+	if volShareHubV.Load() != nil && volumeID != "" {
 		volShareHub().CloseRoot(volShareRoot(volumeID), volShareSessionWait)
 	}
 }
