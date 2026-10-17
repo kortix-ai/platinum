@@ -63,7 +63,14 @@ async function create(name: string) {
 const attach = (id: string, mount_path: string, spec: Record<string, unknown>) => call('POST', `/v1/sandboxes/${id}/volumes/_`, { mount_path, ...spec }, 120_000);
 const mountsOf = async (id: string) => (await call('GET', `/v1/sandboxes/${id}/volumes`)).mounts as any[];
 const detach = async (id: string, path: string) => { const m = (await mountsOf(id)).find((x) => x.mount_path === path); await call('DELETE', `/v1/sandboxes/${id}/volumes/${m.id}`, undefined, 180_000); };
-const del = (id: string) => call('DELETE', `/v1/sandboxes/${id}`).catch((e) => log('delete failed', id, e.message));
+// A delete that fails is retried for about a minute: a leaked child holds its
+// mounts, and with them the volume, past the run.
+const del = async (id: string) => {
+  for (let k = 0; ; k++) {
+    try { return await call('DELETE', `/v1/sandboxes/${id}`); }
+    catch (e: any) { if (e.status === 404) return; if (k >= 8) return log('delete failed', id, e.message); await sleep(1000 * 2 ** Math.min(k, 3)); }
+  }
+};
 const liveMounts = async (vol: string) => { const v = await call('GET', `/v1/volumes/${vol}`); return Number(v.live_mounts ?? v.mounts ?? v.mount_count ?? NaN); };
 async function waitState(id: string, want: string, ms = 300_000) { const end = now() + ms; for (;;) { const s = (await call('GET', `/v1/sandboxes/${id}`)).state; if (s === want) return; if (now() > end) throw new Error(`${id} stuck in ${s}`); await sleep(1500); } }
 async function pool<T>(items: T[], limit: number, fn: (t: T) => Promise<void>) { let i = 0; await Promise.all(Array.from({ length: limit }, async () => { while (i < items.length) await fn(items[i++]!); })); }
