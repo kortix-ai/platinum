@@ -502,7 +502,12 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/');
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/'
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
-  if (policy.driveLog) {
+  // Only a sub_path writer: its commits merge into a subtree no other child's
+  // mount is synced for (driveSync markSubCurrent), so committing sooner costs
+  // a merge and nothing else. A whole-volume writer's every merge syncs every
+  // other whole-volume mount; there more commits cost more than they save
+  // (dev, 28 writers: 150/750 ms took subdir p50 3.3 → 2.5 s, whole 4.8 → 5.2 s).
+  if (policy.driveLog && row.subPath) {
     const lo = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS), hi = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS);
     if (lo > 0) policy.driveLogFlushGapMinMs = lo;
     if (hi > 0) policy.driveLogFlushGapMaxMs = hi;

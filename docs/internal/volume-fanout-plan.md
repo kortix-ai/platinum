@@ -142,6 +142,8 @@ hold about 30 children next to their other tenants, so dev runs use X=28 and
 | 2026-10-17 dev, old code | ~35 | subdir | capacity failures | 6.7 s / 26 s (max) | 4.8 s | 122 retried |
 | 2026-10-17 dev, #1653 | 28 (peak 30-31 mounts) | subdir ×3 | all true | 2.9-3.7 s / 10.6-15.2 s | 0.9-4.5 s | 0 |
 | 2026-10-17 dev, #1653 | 28 (peak 29-30 mounts) | whole ×3 | all true | 4.0-5.6 s / 8.6-12.1 s | 2.2-2.5 s | 0 |
+| 2026-10-17 dev, #1658, gap 150/750 ms | 28 | subdir ×3 | all true | 2.3-2.7 s / 7.2-10.1 s | 2.6-3.4 s | 0 |
+| 2026-10-17 dev, #1658, gap 150/750 ms | 28 | whole ×3 | all true | 4.4-6.2 s / 11.5-13.4 s | 1.8-4.9 s | 0 |
 
 Where the remaining time goes, from the parent's host commands
 (`/internal/admin/commands.json`): fan-out → pickup p50 40-70 ms, pickup →
@@ -151,3 +153,8 @@ flush commits by `driveLogFlushGap` (500 ms per merge still waiting, at most
 commit starts. That spacing is now a control-plane setting
 (`vol.drive_log_flush_gap_min_ms` / `_max_ms`), to be tuned against merge load
 on dev.
+
+The tighter gap helps sub_path writers and hurts whole-volume ones: a sub_path
+commit's merge syncs nobody else (markSubCurrent), a whole-volume one syncs
+every other whole-volume mount, so more of them cost more than they save. The
+setting now applies to sub_path drive-log mounts only.

@@ -190,7 +190,9 @@ try {
   out.wave1_s = (now() - w1) / 1000;
   await midWave;
   const end = now() + 120_000;
-  while (now() < end && [...wrote.keys()].some((k) => !seenRW.has(k))) await sleep(1000);
+  // Both views: the read-only one trails the read/write one, and stopping at
+  // the first would count its tail as missing.
+  while (now() < end && [...wrote.keys()].some((k) => !seenRW.has(k) || !seenRO.has(k))) await sleep(1000);
   await sleep(4000);
   watching = false; sampling = false; await watcher; await sampler;
 

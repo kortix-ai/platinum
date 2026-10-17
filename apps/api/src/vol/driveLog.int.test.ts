@@ -359,8 +359,8 @@ dbTest('a sub_path writer appends volume-absolute paths, and an older reader get
 });
 
 // The flush-commit spacing is the control plane's to set: it rides in a
-// drive-log mount's policy when configured, and nowhere else.
-dbTest('vol.drive_log_flush_gap_* reach a drive-log mount\'s policy, and only when set', async () => {
+// sub_path drive-log mount's policy when configured, and nowhere else.
+dbTest('vol.drive_log_flush_gap_* reach a sub_path drive-log mount\'s policy, and only when set', async () => {
   const { volMountPayload } = await import('./mounts');
   const { K, resetConfig, setConfig } = await import('../config');
   const row = { id: newMountId(), orgId, volumeId: volumeId || newVolumeId(), subPath: '', readOnly: false, mountPath: '/data', generation: 1 } as any;
@@ -373,8 +373,10 @@ dbTest('vol.drive_log_flush_gap_* reach a drive-log mount\'s policy, and only wh
     expect(unset.driveLogFlushGapMaxMs).toBeUndefined();
     await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS, 100, by);
     await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS, 600, by);
-    const set = volMountPayload(row, ref, 7, 'drive').policy;
+    const set = volMountPayload({ ...row, subPath: 'children/c1' }, ref, 7, 'drive').policy;
     expect([set.driveLogFlushGapMinMs, set.driveLogFlushGapMaxMs]).toEqual([100, 600]);
+    // A whole-volume writer keeps the host's spacing: its merges sync every other mount.
+    expect(volMountPayload(row, ref, 7, 'drive').policy.driveLogFlushGapMinMs).toBeUndefined();
     // Not a drive-log mount: a read-only view, a git-mode volume, an old host.
     for (const p of [volMountPayload({ ...row, readOnly: true }, ref, 7, 'drive').policy, volMountPayload(row, ref, 7, 'git').policy, volMountPayload(row, ref, 4, 'drive').policy]) {
       expect(p.driveLogFlushGapMinMs).toBeUndefined();
