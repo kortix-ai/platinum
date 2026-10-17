@@ -14,7 +14,10 @@ const { cleanupOrg, makeCreditAccount, makeOrg, makeTemplate } = await import('.
 const { K, loadConfig, setConfig } = await import('../config');
 
 const pg = intPg();
-const RUN = `${process.pid}${Date.now().toString(36)}`.toUpperCase().replace(/[^0-9A-Z]/g, '').padEnd(26, '0').slice(0, 26);
+// Crockford base32, as VOLUME_ID_RE requires: an I, L, O or U would make the
+// ids below plain names and their lookups 404.
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const RUN = Array.from({ length: 26 }, () => CROCKFORD[Math.floor(Math.random() * 32)]).join('');
 const ACTOR = 'directory-int-test';
 const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.ORG_OVERRIDES, K.REGIONS] as const;
 let snapshot: any[] = [];
