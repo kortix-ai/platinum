@@ -238,6 +238,46 @@ dbTest('a new mount waits for a deleted writer\'s last commit, never for a live 
   expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(false);
 });
 
+// Prod E2E 2026-10-17: children kept being deleted while new ones attached,
+// so a wait for "no writer leaving" never ended and every attach rode the
+// 15 s bound. A wait follows only the departures it started with, and a
+// subdir mount only those that can change its folder.
+dbTest('a new mount waits only for the departures in flight when it asked, and only those that reach its folder', async () => {
+  const { waitForDepartingWriters } = await import('./mounts');
+  const { notifyVol, headKey } = await import('./events');
+  const v = await volume();
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const leaving = async (path: string, sub: string) => {
+    const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+    sandboxesMade.push(sbx);
+    const mount = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, ${path}, ${sub}, 1, ${v.head}, ${v.head}, 'mounted')`;
+    await pg`UPDATE sandboxes SET state = 'stopping', deleted_at = now() WHERE id = ${sbx}`;
+    return mount;
+  };
+  const gone = (mount: string) => pg`UPDATE volume_mounts SET unmounted_at = now(), state = 'unmounted' WHERE id = ${mount}`;
+
+  // A child leaving children/a does not hold up a mount of children/b, nor a
+  // sibling whose name only shares a prefix; it does hold up the whole volume.
+  const a = await leaving('/out', 'children/a');
+  let t0 = Date.now();
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 2_000, 'children/b')).toBe(false);
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 2_000, 'children/ab')).toBe(false);
+  expect(Date.now() - t0).toBeLessThan(500);
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 300, 'children')).toBe(true);
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 300, 'children/a/deeper')).toBe(true);
+
+  // The wait ends when the first departure lands, though another child
+  // started leaving in the meantime.
+  setTimeout(async () => { await leaving('/out2', 'children/c'); }, 100);
+  setTimeout(async () => { await gone(a); notifyVol(headKey(v.id)); }, 400);
+  t0 = Date.now();
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(true);
+  expect(Date.now() - t0).toBeLessThan(2_000);
+});
+
 dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
   const { markHostMountsLost } = await import('./mounts');
   const v = await volume();

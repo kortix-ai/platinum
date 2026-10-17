@@ -207,7 +207,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     // re-read the volume whether or not there was anything to wait for. A
     // departing writer can land between the read above and the check, which
     // then finds nothing in flight while `vol` still holds the older head.
-    await waitForDepartingWriters(vol, settleBy - Date.now());
+    await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir);
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
     const [rootUse] = await db.execute(sql`
@@ -274,44 +274,78 @@ export const departingWaits = { waited: 0, timedOut: 0 };
  * departing: a busy shared volume must never hold a mount up.
  */
 export async function departingWriters(volumeId: string): Promise<{ mounts: number; merges: number }> {
+  const d = await departingWriterIds(volumeId);
+  return { mounts: d.mounts.length, merges: d.merges.length };
+}
+
+/** The departing mounts and merge jobs of departingWriters, by id. */
+type Departing = { mounts: string[]; merges: string[] };
+
+/**
+ * departingWriters by id, narrowed for one new mount:
+ * - `subdir`: only writers whose data can land in that folder: whole-volume
+ *   writers, and subdir writers at, above or below it. A child leaving
+ *   children/a/ changes nothing a mount of children/b/ will ever read.
+ * - `among`: only these, so a wait follows the departures it started with.
+ */
+async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
+  const sub = opts.subdir ?? '';
+  const overlaps = (col: ReturnType<typeof sql.raw>) => sql`(${sub}::text = '' OR ${col} = '' OR ${col} = ${sub}::text
+    OR starts_with(${col}, ${sub}::text || '/') OR starts_with(${sub}::text, ${col} || '/'))`;
+  // One text parameter: drizzle spreads a JS array into a row constructor,
+  // which ANY() cannot take and an empty list turns into a syntax error.
+  const ids = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
+  const amongMounts = opts.among ? sql`AND m.id = ANY(${ids(opts.among.mounts)})` : sql``;
+  const amongMerges = opts.among ? sql`AND j.id = ANY(${ids(opts.among.merges)})` : sql``;
   const [r] = await db.execute(sql`
     SELECT
-      (SELECT count(*)::int FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
         WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
+          AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
           AND ((m.state IN ('unmounting', 'unflushed') AND m.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}))
             OR (m.state IN ('pending', 'mounted', 'pulling')
               AND (s.deleted_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
                 OR (s.deleted_at IS NULL AND s.state IN ('stopping', 'archiving')))))) AS mounts,
-      (SELECT count(*)::int FROM volume_merge_jobs j
+      (SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
          JOIN volume_commits c ON c.id = j.side_commit_id
          LEFT JOIN volume_mounts m ON m.id = c.mount_id
          LEFT JOIN sandboxes s ON s.id = m.sandbox_id
         WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id IS NOT NULL
+          AND ${overlaps(sql.raw('j.sub_path'))} ${amongMerges}
           AND j.created_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
           AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
             AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)) AS merges
   `) as any[];
-  return { mounts: Number(r?.mounts ?? 0), merges: Number(r?.merges ?? 0) };
+  return { mounts: (r?.mounts ?? []) as string[], merges: (r?.merges ?? []) as string[] };
 }
 
 /**
- * Wait, at most `timeoutMs`, until no writer is leaving `vol` (departingWriters).
- * True when it waited at all, so the caller re-reads the head. At the bound
- * the mount goes ahead at the head as it stands, logged and counted.
+ * Wait, at most `timeoutMs`, until the writers that were leaving `vol` when
+ * this mount asked have landed (departingWriters). True when it waited at
+ * all, so the caller re-reads the head. At the bound the mount goes ahead at
+ * the head as it stands, logged and counted.
+ *
+ * Only the departures in flight at the start are waited on. One that begins
+ * later belongs to a writer that was live while this mount opened, which
+ * drive sync or a pull brings in like any other writer's commit. Waiting for
+ * the set to be empty instead never ended on a volume whose children come and
+ * go: prod E2E 2026-10-17, 40 children on one volume, attaches rode the 15 s
+ * bound (p90 11 s, max 17 s). `subdir` narrows the set to writers that can
+ * change that folder.
  */
-export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number): Promise<boolean> {
-  const first = await departingWriters(vol.id);
-  if (!first.mounts && !first.merges) return false;
+export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = ''): Promise<boolean> {
+  const first = await departingWriterIds(vol.id, { subdir });
+  if (!first.mounts.length && !first.merges.length) return false;
   departingWaits.waited++;
   const started = Date.now();
   let last = first;
   const done = await waitUntil(headKey(vol.id), Math.max(0, timeoutMs), async () => {
-    last = await departingWriters(vol.id);
-    return !last.mounts && !last.merges ? true : null;
+    last = await departingWriterIds(vol.id, { subdir, among: last });
+    return !last.mounts.length && !last.merges.length ? true : null;
   }, 250);
   if (!done) {
     departingWaits.timedOut++;
-    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead after ${Date.now() - started} ms with ${last.mounts} departing mount(s) and ${last.merges} merge(s) still outstanding`);
+    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead after ${Date.now() - started} ms with ${last.mounts.length} departing mount(s) and ${last.merges.length} merge(s) still outstanding`);
   }
   return true;
 }
