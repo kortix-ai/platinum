@@ -51,7 +51,6 @@ import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
-import { releasePreviousAgentClaims } from '../hostCommandReaper';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -2723,6 +2722,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/commands/release-claims', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // Lazy: several hosts.ts unit tests mock db/client without dbControl.
+    const { releasePreviousAgentClaims } = await import('../hostCommandReaper');
     const { retried, failed } = await releasePreviousAgentClaims(id);
     if (retried.length + failed.length) {
       console.warn(`[hosts] ${id}: the restarted agent released ${retried.length + failed.length} claim(s) its predecessor never finished: ` +

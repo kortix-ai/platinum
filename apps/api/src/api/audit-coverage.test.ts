@@ -41,6 +41,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/state': 'machine channel — host self-report',
   'hosts.ts:POST:/:id/commands/poll': 'machine channel — tight poll loop',
   'hosts.ts:POST:/:id/commands/ack': 'machine channel — per command',
+  'hosts.ts:POST:/:id/commands/release-claims': 'machine channel — once per agent start; the CP logs what it released',
   'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/claimed-ips': 'machine channel — a read-only query (the guest IPs claimed on this host by resumable rows, including archived ones the host cannot see); POST only so the agent can send the hash it holds for diffing (claimedGuestIps.ts). Added with #1533 without its exemption, which failed this test and blocked deploys.',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
