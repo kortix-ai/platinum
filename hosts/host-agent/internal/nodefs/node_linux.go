@@ -318,7 +318,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		if err != nil {
 			return fs.ToErrno(err)
 		}
-		fh = newFile(n, hfd)
+		fh = newFile(n, hfd, flags)
 		return 0
 	})
 	if errno != 0 {
@@ -390,8 +390,10 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 			return fs.ToErrno(err)
 		}
 		syscall.Fstat(hfd, &st)
-		fh = newFile(n, hfd)
 		ch = n.child(ctx, hfd, &st, out)
+		// The handle belongs to the new file's node, not the directory's:
+		// its invalidations and its reopen after dormancy use that path.
+		fh = newFile(ch.Operations().(*node), hfd, flags)
 		return 0
 	})
 	if errno != 0 {
@@ -583,25 +585,120 @@ func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	return 0
 }
 
-// Extended attributes are not served in P0. ENOSYS (not ENODATA) makes the
-// guest kernel remember that and stop asking: otherwise every write would
-// cost a GETXATTR round trip for security.capability. Serving them later
-// needs a namespace filter (a guest must not set trusted.* or security.*
-// on host files through a root server).
+// Extended attributes: only the user.* namespace is served, on regular
+// files and directories (where Linux allows user.* at all). Every other
+// namespace answers EOPNOTSUPP: a guest must not set trusted.* or
+// security.* on host files through a root server, nor read the host's
+// labels. The guest relay answers a GETXATTR outside user.* itself with
+// the same EOPNOTSUPP, so the security.capability query the kernel makes
+// before every write costs no round trip. The host call goes through the
+// O_PATH fd's /proc magic link, which names exactly that inode; symlinks
+// are refused before that, since following a symlink's magic link would
+// follow the symlink.
+
+func userXattr(name string) bool {
+	return strings.HasPrefix(name, "user.") && len(name) > len("user.") && len(name) <= 255
+}
+
+// withXattrFd runs fn on the /proc path of n's inode if it may carry
+// user.* xattrs.
+func (n *node) withXattrFd(fn func(p string) syscall.Errno) syscall.Errno {
+	return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFREG, syscall.S_IFDIR:
+		default:
+			return syscall.EPERM // what Linux answers for user.* on these
+		}
+		return fn(procFd(fd))
+	})
+}
+
 func (n *node) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
-	return 0, syscall.ENOSYS
+	if !userXattr(attr) {
+		return 0, syscall.EOPNOTSUPP
+	}
+	var sz int
+	errno := n.withXattrFd(func(p string) syscall.Errno {
+		var err error
+		sz, err = unix.Getxattr(p, attr, dest)
+		return fs.ToErrno(err)
+	})
+	return uint32(sz), errno
 }
 
 func (n *node) Setxattr(ctx context.Context, attr string, data []byte, flags uint32) syscall.Errno {
-	return syscall.ENOSYS
-}
-
-func (n *node) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
-	return 0, syscall.ENOSYS
+	if !userXattr(attr) {
+		return syscall.EOPNOTSUPP
+	}
+	if n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	errno := n.withXattrFd(func(p string) syscall.Errno {
+		return fs.ToErrno(unix.Setxattr(p, attr, data, int(flags)))
+	})
+	if errno == 0 {
+		n.s.changedInode(n.volPath(), nil)
+	}
+	return errno
 }
 
 func (n *node) Removexattr(ctx context.Context, attr string) syscall.Errno {
-	return syscall.ENOSYS
+	if !userXattr(attr) {
+		return syscall.EOPNOTSUPP
+	}
+	if n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	errno := n.withXattrFd(func(p string) syscall.Errno {
+		return fs.ToErrno(unix.Removexattr(p, attr))
+	})
+	if errno == 0 {
+		n.s.changedInode(n.volPath(), nil)
+	}
+	return errno
+}
+
+// Listxattr lists the user.* names only. dest empty asks for the size.
+func (n *node) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
+	var names []byte
+	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFREG, syscall.S_IFDIR:
+		default:
+			return 0 // nothing listable
+		}
+		p := procFd(fd)
+		for {
+			sz, err := unix.Listxattr(p, nil)
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			buf := make([]byte, sz)
+			k, err := unix.Listxattr(p, buf)
+			if err == unix.ERANGE {
+				continue // grew in between
+			}
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			for _, name := range strings.Split(string(buf[:k]), "\x00") {
+				if userXattr(name) {
+					names = append(append(names, name...), 0)
+				}
+			}
+			return 0
+		}
+	})
+	if errno != 0 {
+		return 0, errno
+	}
+	if len(dest) == 0 {
+		return uint32(len(names)), 0
+	}
+	if len(names) > len(dest) {
+		return uint32(len(names)), syscall.ERANGE
+	}
+	return uint32(copy(dest, names)), 0
 }
 
 // chownToCaller gives a new entry to the guest user who made it, as the

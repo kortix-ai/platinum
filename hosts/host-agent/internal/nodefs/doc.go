@@ -2,19 +2,31 @@
 // system, so every sandbox on a node that shares a volume reads and writes
 // the same files (docs/internal/volume-node-share.md).
 //
-// The transport is the FUSE protocol itself, one FUSE message per
-// SOCK_SEQPACKET message: AF_VSOCK in production, where invm-agent's relay
-// (hosts/invm-agent/internal/nodefsrelay) copies between the guest's
-// /dev/fuse and the socket, and AF_UNIX socketpairs in tests. Nothing is
-// added to the VM, so there is no device for a snapshot to capture or a
-// restore to wedge on, which is what sank virtio-fs.
+// The transport is the FUSE protocol itself, each message in a
+// length-prefixed nodefswire frame on a stream connection: Cloud
+// Hypervisor's hybrid vsock in production (stream-only; the host end is a
+// unix socket per sandbox, <jail>/vsock.sock_<port>), where invm-agent's
+// relay (hosts/invm-agent/internal/nodefsrelay) copies between the guest's
+// /dev/fuse and the connection, and AF_UNIX stream socketpairs in tests.
+// Nothing is added to the VM, so there is no device for a snapshot to
+// capture or a restore to wedge on, which is what sank virtio-fs.
+//
+// A Session outlives its connections (channel_linux.go): requests and
+// replies are numbered and kept until acknowledged, so a guest that
+// reconnects resumes with every request applied exactly once, and the
+// handles and locks it holds intact. A guest that stays away past
+// Config.Linger loses its host fds and locks, and its open files are
+// reopened by path on their next use (file_linux.go). Which shares a
+// connection may have is the caller's Authorizer's decision, asked with
+// the peer label of the listener the connection came in on.
 //
 // # Why not go-fuse's loopback node
 //
 // go-fuse (v2.11.0) serves the protocol: fuse.NewServer accepts the magic
 // mountpoint "/dev/fd/N" and reads requests from fd N without mounting, which
 // works for a seqpacket socket because every read returns one whole message
-// and every reply is one writev. Its loopback file system does not fit a
+// and every reply is one writev; each session gives it one end of an
+// internal seqpacket pair. Its loopback file system does not fit a
 // hostile guest (a guest is root in its VM and can write any FUSE message,
 // not only what its kernel would send):
 //

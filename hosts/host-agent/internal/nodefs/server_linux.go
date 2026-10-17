@@ -2,9 +2,13 @@ package nodefs
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"path"
 	"path/filepath"
 	"strings"
@@ -14,16 +18,20 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs/nodefswire"
 	"golang.org/x/sys/unix"
 )
 
 // MaxWrite is the largest WRITE payload (and READ reply) a session
-// negotiates. One FUSE message is one seqpacket message, and a unix
-// seqpacket send larger than the socket's send buffer (default ~208 KiB)
-// fails with EMSGSIZE, as does a vsock one larger than its buffer size
-// (default 256 KiB). 128 KiB plus headers fits both. The guest relay sizes
-// its buffers from the same number.
+// negotiates. It bounds a frame (nodefswire.MaxPayload) and the messages
+// on the session's internal seqpacket pair to go-fuse, whose send buffer
+// must hold one whole. The guest relay sizes its buffers from the same
+// number.
 const MaxWrite = 128 << 10
+
+// bufSize holds any FUSE message either way: a WRITE request or READ reply
+// (headers plus MaxWrite) with room to spare.
+const bufSize = MaxWrite + 64<<10
 
 // Options says what one guest channel serves.
 type Options struct {
@@ -45,21 +53,84 @@ type Options struct {
 	// DirAttrTimeout is how long a guest may cache a directory's attributes
 	// (mtime, nlink). File attributes are never cached. Zero means one second.
 	DirAttrTimeout time.Duration
-	// Logger receives go-fuse's diagnostics. Nil discards them.
+	// Logger receives go-fuse's diagnostics and session events. Nil
+	// discards them.
 	Logger *log.Logger
 	// Debug logs every FUSE request and reply to Logger.
 	Debug bool
 }
 
-// Hub groups the sessions that serve the same roots, so a change made
-// through one session can invalidate what the others' guests cache.
+// Attachment is one share a peer may mount: what its HELLO names by ID.
+type Attachment struct {
+	ID string
+	Options
+}
+
+// Authorizer returns the attachments a peer may use. The peer label is
+// whatever the caller of ServeConn says the connection is (in production,
+// the per-sandbox listener it arrived on, e.g. the jail's vsock socket
+// path), never something the guest sends. It is asked on every HELLO, so a
+// revoked attachment cannot be resumed either.
+type Authorizer func(peer string) ([]Attachment, error)
+
+// Config is how a Hub serves.
+type Config struct {
+	// Authorize decides which attachments a peer may use. Nil refuses all.
+	Authorize Authorizer
+	// Linger is how long a session whose connection was lost keeps
+	// everything it holds (host fds, locks, files a peer deleted while this
+	// guest had them open) waiting for the guest to reconnect. After that
+	// it goes dormant: its host fds are closed, which releases its locks,
+	// and its open files are reopened by path on their next use. Zero means
+	// one minute.
+	Linger time.Duration
+	// DormantTTL is how long a dormant session may still be resumed. After
+	// that it is gone, and a guest that comes back is refused (its relay
+	// aborts the mount). Zero means 24 hours.
+	DormantTTL time.Duration
+	// MaxInFlight bounds the requests of one session being served at once,
+	// so one guest cannot take every server thread from the others on the
+	// same root. Zero means 64.
+	MaxInFlight int
+	// MaxQueued bounds the bytes of requests a session holds beyond
+	// MaxInFlight; past it the server stops reading that guest. Zero means
+	// 8 MiB.
+	MaxQueued int
+	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
+	// 10 seconds.
+	HandshakeTimeout time.Duration
+}
+
+// Hub serves guest channels and groups the sessions that serve the same
+// roots, so a change made through one session can invalidate what the
+// others' guests cache.
 type Hub struct {
-	mu     sync.Mutex
-	groups map[string]*group
+	cfg Config
+
+	mu       sync.Mutex
+	groups   map[string]*group
+	sessions map[uint64]*Session
 }
 
 // NewHub returns an empty Hub.
-func NewHub() *Hub { return &Hub{groups: make(map[string]*group)} }
+func NewHub(cfg Config) *Hub {
+	if cfg.Linger <= 0 {
+		cfg.Linger = time.Minute
+	}
+	if cfg.DormantTTL <= 0 {
+		cfg.DormantTTL = 24 * time.Hour
+	}
+	if cfg.MaxInFlight <= 0 {
+		cfg.MaxInFlight = 64
+	}
+	if cfg.MaxQueued <= 0 {
+		cfg.MaxQueued = 8 << 20
+	}
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = 10 * time.Second
+	}
+	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session)}
+}
 
 // group is the live sessions of one Root.
 type group struct {
@@ -67,7 +138,9 @@ type group struct {
 	sessions map[*Session]struct{}
 }
 
-// Session is one guest channel being served.
+// Session is one guest mount being served. It outlives connections: a
+// guest that reconnects within Linger (or DormantTTL) resumes it, with the
+// same nodes and handles its kernel knows.
 type Session struct {
 	hub      *Hub
 	group    *group
@@ -75,17 +148,17 @@ type Session struct {
 	opts     Options
 	subdir   string // cleaned Subdir, "" for the whole root
 
+	id       uint64
+	token    nodefswire.Token
+	peer     string
+	attachID string
+
 	rootFd  int    // O_PATH directory fd of Root/Subdir
 	rootDev uint64 // st_dev of the root: lookups never cross a mount
 	root    *node
 
 	server *fuse.Server
-
-	// ctl is a dup of the channel fd that go-fuse does not own: the
-	// monitor polls it for hangup and Close shuts the socket down through it.
-	ctlMu     sync.Mutex
-	ctl       int
-	ctlClosed bool
+	ch     channel
 
 	filesMu sync.Mutex
 	files   map[*file]struct{}
@@ -101,71 +174,131 @@ type Session struct {
 	teardown chan struct{}
 }
 
-// Serve serves one guest channel. fd is a connected SOCK_SEQPACKET socket
-// (vsock or unix); Serve takes ownership of it and switches it to blocking
-// mode, so the caller must not use it or anything sharing its file
-// description again. Serve returns once the guest's INIT is answered, and
-// the session then runs until the channel closes or Close is called. ctx
-// bounds only the wait for INIT.
-func (h *Hub) Serve(ctx context.Context, fd int, opts Options) (*Session, error) {
-	s, err := h.newSession(fd, opts)
+// ErrUnauthorized is a HELLO for an attachment the peer may not use.
+var ErrUnauthorized = errors.New("nodefs: attachment not allowed for this peer")
+
+// ErrUnknownSession is a resume of a session the hub does not have.
+var ErrUnknownSession = errors.New("nodefs: unknown session")
+
+// Serve accepts connections from ln until it fails, serving each as a
+// channel from peer (one listener per sandbox: the listener is the peer's
+// identity).
+func (h *Hub) Serve(ln net.Listener, peer string) error {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		go h.ServeConn(context.Background(), c, peer)
+	}
+}
+
+// ServeConn serves one connection from peer: it reads the HELLO, checks it
+// against the authorizer, and opens a new session or resumes the one the
+// HELLO names. It takes ownership of conn and returns once the session is
+// attached; the session then runs until it is closed or expires. ctx bounds
+// only the handshake.
+func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Session, error) {
+	deadline := time.Now().Add(h.cfg.HandshakeTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	buf := make([]byte, nodefswire.MaxPayload)
+	hd, p, err := nodefswire.ReadFrame(conn, buf)
+	stop()
+	if err == nil && hd.Type != nodefswire.Hello {
+		err = nodefswire.ErrMalformed
+	}
+	var hello nodefswire.HelloMsg
+	if err == nil {
+		hello, err = nodefswire.DecodeHello(p)
+	}
 	if err != nil {
-		unix.Close(fd)
+		code := nodefswire.RejectMalformed
+		if errors.Is(err, nodefswire.ErrVersion) {
+			code = nodefswire.RejectVersion
+		}
+		reject(conn, code, err.Error())
+		return nil, fmt.Errorf("nodefs: hello: %w", err)
+	}
+	conn.SetDeadline(time.Time{})
+
+	att, err := h.authorize(peer, hello.Attachment)
+	if err != nil {
+		reject(conn, nodefswire.RejectUnauthorized, "")
 		return nil, err
 	}
 
-	// fuse.NewServer reads and answers INIT synchronously. A guest that
-	// never sends it would block us forever, so wait in a goroutine and
-	// shut the socket down when ctx ends: the blocked read then sees EOF.
-	type result struct {
-		srv *fuse.Server
-		err error
+	if hello.Session != 0 {
+		h.mu.Lock()
+		s := h.sessions[hello.Session]
+		h.mu.Unlock()
+		// One answer for every mismatch: a guest learns nothing about
+		// sessions that are not its own.
+		if s == nil || s.peer != peer || s.attachID != att.ID || !s.token.Equal(hello.Token) {
+			reject(conn, nodefswire.RejectUnknownSession, "")
+			return nil, ErrUnknownSession
+		}
+		if !sameShare(s.opts, att.Options) {
+			// The attachment changed under the session (made read-only,
+			// another subdir): what the guest holds is no longer what it
+			// may have.
+			s.end(nodefswire.RejectUnauthorized, "attachment changed")
+			reject(conn, nodefswire.RejectUnauthorized, "attachment changed")
+			return nil, ErrUnauthorized
+		}
+		if err := s.attach(conn, hello.Recv, true); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
-	ch := make(chan result, 1)
-	go func() {
-		srv, err := fuse.NewServer(s.rawFS(), fmt.Sprintf("/dev/fd/%d", fd), s.mountOptions())
-		ch <- result{srv, err}
-	}()
-	var r result
-	lateInit := false
-	select {
-	case r = <-ch:
-	case <-ctx.Done():
-		s.shutdown()
-		r = <-ch
-		lateInit = r.err == nil
-	}
-	if r.err != nil {
-		// NewServer closes fd itself once it owns it.
-		s.closeCtl()
-		unix.Close(s.rootFd)
-		return nil, fmt.Errorf("nodefs: init: %w", r.err)
-	}
-	s.server = r.srv
-	h.join(s)
 
-	go s.notifier()
-	go s.monitor()
-	go func() {
-		s.server.Serve()
-		close(s.served)
-		s.tearDown()
-		// Only now is no handler running, so the root fd can no longer be
-		// in use by a resolve: closing it earlier could hand its number to
-		// another open and point a resolve somewhere else.
-		unix.Close(s.rootFd)
-		close(s.done)
-	}()
-	if lateInit {
-		// INIT raced ctx: the socket is already shut down, so this session
-		// ends at once; run it down through the normal path.
-		s.Close()
-		return nil, fmt.Errorf("nodefs: init: %w", ctx.Err())
+	s, err := h.newSession(att, peer)
+	if err != nil {
+		reject(conn, nodefswire.RejectUnauthorized, err.Error())
+		return nil, err
 	}
+	if err := s.attach(conn, 0, false); err != nil {
+		s.end(nodefswire.RejectClosed, "")
+		return nil, err
+	}
+	go s.start()
 	return s, nil
 }
 
-func (h *Hub) newSession(fd int, opts Options) (*Session, error) {
+func (h *Hub) authorize(peer, id string) (Attachment, error) {
+	if h.cfg.Authorize == nil {
+		return Attachment{}, ErrUnauthorized
+	}
+	atts, err := h.cfg.Authorize(peer)
+	if err != nil {
+		return Attachment{}, fmt.Errorf("nodefs: authorize %q: %w", peer, err)
+	}
+	for _, a := range atts {
+		if a.ID == id {
+			return a, nil
+		}
+	}
+	return Attachment{}, ErrUnauthorized
+}
+
+// sameShare says two attachments serve the same files the same way.
+func sameShare(a, b Options) bool {
+	sa, _ := cleanSubdir(a.Subdir)
+	sb, _ := cleanSubdir(b.Subdir)
+	return filepath.Clean(a.Root) == filepath.Clean(b.Root) && sa == sb && a.ReadOnly == b.ReadOnly
+}
+
+func reject(conn net.Conn, code nodefswire.RejectCode, msg string) {
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reject, 0, 0, nodefswire.EncodeReject(code, msg)))
+	conn.Close()
+}
+
+func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
+	opts := att.Options
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("nodefs: root %q must be an absolute path", opts.Root)
 	}
@@ -182,17 +315,6 @@ func (h *Hub) newSession(fd int, opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	// go-fuse reads with plain read(2) on a thread and treats EAGAIN as a
-	// dead channel, so the socket must block. A socket from Go's net
-	// package is non-blocking; that is why ownership moves to us.
-	if err := unix.SetNonblock(fd, false); err != nil {
-		return nil, fmt.Errorf("nodefs: channel fd: %w", err)
-	}
-	if typ, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE); err != nil || typ != unix.SOCK_SEQPACKET {
-		return nil, fmt.Errorf("nodefs: channel fd is not a SOCK_SEQPACKET socket")
-	}
-	growSocketBuffers(fd)
 
 	base, err := unix.Open(opts.Root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -214,20 +336,26 @@ func (h *Hub) newSession(fd int, opts Options) (*Session, error) {
 		unix.Close(rootFd)
 		return nil, fmt.Errorf("nodefs: stat root: %w", err)
 	}
-	ctl, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+	// go-fuse speaks to a SOCK_SEQPACKET pair, one FUSE message per socket
+	// message, exactly as on P0's seqpacket channel; the session's
+	// channel (channel_linux.go) moves messages between it and the stream.
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		unix.Close(rootFd)
-		return nil, fmt.Errorf("nodefs: dup channel: %w", err)
+		return nil, fmt.Errorf("nodefs: socketpair: %w", err)
 	}
+	growSocketBuffers(pair[0])
+	growSocketBuffers(pair[1])
 
 	s := &Session{
 		hub:      h,
 		groupKey: filepath.Clean(opts.Root),
 		opts:     opts,
 		subdir:   sub,
+		peer:     peer,
+		attachID: att.ID,
 		rootFd:   rootFd,
 		rootDev:  st.Dev,
-		ctl:      ctl,
 		files:    make(map[*file]struct{}),
 		events:   make(chan event, 4096),
 		done:     make(chan struct{}),
@@ -235,7 +363,69 @@ func (h *Hub) newSession(fd int, opts Options) (*Session, error) {
 		teardown: make(chan struct{}),
 	}
 	s.root = &node{s: s}
+	s.ch.init(s, pair[0], pair[1])
+	rand.Read(s.token[:])
+
+	h.mu.Lock()
+	for s.id == 0 || h.sessions[s.id] != nil {
+		var b [8]byte
+		rand.Read(b[:])
+		s.id = binary.LittleEndian.Uint64(b[:])
+	}
+	h.sessions[s.id] = s
+	h.mu.Unlock()
 	return s, nil
+}
+
+// start answers the guest's INIT and serves the session. fuse.NewServer
+// reads and answers INIT synchronously; a guest that never sends it ends
+// the session after HandshakeTimeout.
+func (s *Session) start() {
+	type result struct {
+		srv *fuse.Server
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		srv, err := fuse.NewServer(s.rawFS(), fmt.Sprintf("/dev/fd/%d", s.ch.fuseFd), s.mountOptions())
+		ch <- result{srv, err}
+	}()
+	var r result
+	select {
+	case r = <-ch:
+	case <-time.After(s.hub.cfg.HandshakeTimeout):
+		s.end(nodefswire.RejectMalformed, "no INIT")
+		r = <-ch
+		if r.err == nil {
+			r.err = errors.New("no INIT")
+		}
+	case <-s.teardown:
+		r = <-ch
+		if r.err == nil {
+			r.err = errors.New("closed before INIT")
+		}
+	}
+	if r.err != nil {
+		// NewServer closes the fd itself once it owns it.
+		s.opts.Logger.Printf("nodefs: session %x: init: %v", s.id, r.err)
+		s.end(nodefswire.RejectClosed, "init failed")
+		close(s.served)
+		unix.Close(s.rootFd)
+		close(s.done)
+		return
+	}
+	s.server = r.srv
+	s.hub.join(s)
+
+	go s.notifier()
+	s.server.Serve()
+	close(s.served)
+	s.tearDown()
+	// Only now is no handler running, so the root fd can no longer be in
+	// use by a resolve: closing it earlier could hand its number to another
+	// open and point a resolve somewhere else.
+	unix.Close(s.rootFd)
+	close(s.done)
 }
 
 func (s *Session) rawFS() fuse.RawFileSystem {
@@ -310,62 +500,28 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 	}
 }
 
-// Close ends the session: the guest sees its channel close (its relay
-// aborts the FUSE connection, so callers get ENOTCONN, never a hang), and
-// every host fd and lock the guest held is released.
+// Close ends the session: the guest is told (its relay aborts the FUSE
+// connection, so callers get ENOTCONN, never a hang), and every host fd
+// and lock the guest held is released.
 func (s *Session) Close() error {
-	s.shutdown()
-	s.tearDown()
+	s.end(nodefswire.RejectClosed, "closed by the host")
 	return nil
 }
 
 // Done is closed once the session has stopped serving.
 func (s *Session) Done() <-chan struct{} { return s.done }
 
+// ID is the session id the guest resumes with.
+func (s *Session) ID() uint64 { return s.id }
+
 // Dropped is how many invalidations this session's guest missed because
 // its queue was full (a paused or wedged guest). The guest's caches still
 // expire (EntryTimeout, DirAttrTimeout) and stale nodes answer ESTALE.
 func (s *Session) Dropped() uint64 { return s.dropped.Load() }
 
-func (s *Session) shutdown() {
-	s.ctlMu.Lock()
-	defer s.ctlMu.Unlock()
-	if !s.ctlClosed {
-		unix.Shutdown(s.ctl, unix.SHUT_RDWR)
-	}
-}
-
-func (s *Session) closeCtl() {
-	s.ctlMu.Lock()
-	defer s.ctlMu.Unlock()
-	if !s.ctlClosed {
-		s.ctlClosed = true
-		unix.Close(s.ctl)
-	}
-}
-
-// monitor notices the guest going away. go-fuse's Serve only returns when
-// every handler has returned, and a handler blocked in F_SETLKW waits for a
-// lock that may be held by another fd of the same dead guest, which only
-// our teardown closes. So hangup is detected here, independently of Serve.
-func (s *Session) monitor() {
-	fds := []unix.PollFd{{Fd: int32(s.ctl), Events: unix.POLLRDHUP}}
-	for {
-		_, err := unix.Poll(fds, -1)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil || fds[0].Revents&(unix.POLLRDHUP|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
-			break
-		}
-	}
-	s.shutdown()
-	s.tearDown()
-}
-
 // tearDown releases what the guest held: its open host fds (and with them
 // its flock and OFD locks) and its place in the group. It runs once,
-// whichever of hangup, Close or the end of Serve comes first.
+// whichever of end or the end of Serve comes first.
 func (s *Session) tearDown() {
 	s.torn.Do(func() {
 		s.hub.leave(s)
@@ -377,15 +533,15 @@ func (s *Session) tearDown() {
 		for f := range files {
 			f.close()
 		}
-		go func() {
-			<-s.served
-			s.closeCtl()
-		}()
 	})
 }
 
 func (h *Hub) join(s *Session) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessions[s.id] != s {
+		return // ended before INIT was answered
+	}
 	g := h.groups[s.groupKey]
 	if g == nil {
 		g = &group{sessions: make(map[*Session]struct{})}
@@ -395,12 +551,14 @@ func (h *Hub) join(s *Session) {
 	g.sessions[s] = struct{}{}
 	g.mu.Unlock()
 	s.group = g
-	h.mu.Unlock()
 }
 
 func (h *Hub) leave(s *Session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.sessions[s.id] == s {
+		delete(h.sessions, s.id)
+	}
 	g := s.group
 	if g == nil {
 		return
@@ -412,6 +570,14 @@ func (h *Hub) leave(s *Session) {
 	if empty && h.groups[s.groupKey] == g {
 		delete(h.groups, s.groupKey)
 	}
+}
+
+// Sessions is how many sessions the hub holds (attached, waiting or
+// dormant).
+func (h *Hub) Sessions() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.sessions)
 }
 
 func (s *Session) addFile(f *file) bool {
@@ -429,6 +595,20 @@ func (s *Session) removeFile(f *file) {
 	defer s.filesMu.Unlock()
 	if s.files != nil {
 		delete(s.files, f)
+	}
+}
+
+// suspendFiles closes the host fd of every open file (releasing its locks)
+// and leaves the file to be reopened by path on its next use.
+func (s *Session) suspendFiles() {
+	s.filesMu.Lock()
+	files := make([]*file, 0, len(s.files))
+	for f := range s.files {
+		files = append(files, f)
+	}
+	s.filesMu.Unlock()
+	for _, f := range files {
+		f.suspend()
 	}
 }
 

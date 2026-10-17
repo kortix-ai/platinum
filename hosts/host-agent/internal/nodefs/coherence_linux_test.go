@@ -335,7 +335,8 @@ func TestAGuestWhoseServerGoesAwayGetsENOTCONN(t *testing.T) {
 	go func() { _, err := readFile(a.path("f")); done <- err }()
 	select {
 	case err := <-done:
-		if !errors.Is(err, syscall.ENOTCONN) {
+		// ECONNABORTED: the read raced the abort in the kernel.
+		if !errors.Is(err, syscall.ENOTCONN) && !errors.Is(err, syscall.ECONNABORTED) {
 			t.Fatalf("read after the server went away: %v, want ENOTCONN", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -348,7 +349,7 @@ func TestReadOnlyRootRefusesEveryChange(t *testing.T) {
 	root := t.TempDir()
 	os.WriteFile(filepath.Join(root, "f"), []byte("data"), 0o644)
 	os.Mkdir(filepath.Join(root, "d"), 0o755)
-	g := mountGuest(t, NewHub(), Options{Root: root, ReadOnly: true})
+	g := mountGuest(t, newTestHub(), Options{Root: root, ReadOnly: true})
 
 	if got, err := readFile(g.path("f")); err != nil || string(got) != "data" {
 		t.Fatalf("read: %q, %v", got, err)
@@ -384,7 +385,7 @@ func TestSubdirSessionSeesOnlyItsSubdir(t *testing.T) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "children/a"), 0o755)
 	os.WriteFile(filepath.Join(root, "secret"), []byte("parent only"), 0o644)
-	hub := NewHub()
+	hub := newTestHub()
 	parent := mountGuest(t, hub, Options{Root: root})
 	child := mountGuest(t, hub, Options{Root: root, Subdir: "children/a"})
 
@@ -440,7 +441,7 @@ func TestOwnershipOfNewFilesIsTheCallers(t *testing.T) {
 
 func mustOpen(t *testing.T, p string, flags int) int {
 	t.Helper()
-	fd, err := openFd(p, flags, 0)
+	fd, err := openFd(p, flags, 0o644)
 	if err != nil {
 		t.Fatalf("open %s: %v", p, err)
 	}

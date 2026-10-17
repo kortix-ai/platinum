@@ -3,12 +3,15 @@ package nodefs
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs/nodefswire"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,8 +21,10 @@ import (
 
 type rawClient struct {
 	t      *testing.T
-	fd     int
+	conn   net.Conn
 	unique uint64
+	seq    uint64
+	buf    []byte
 }
 
 const (
@@ -36,24 +41,56 @@ const (
 	rawCreate  = 35
 )
 
+// grantRaw grants opts to a fresh peer and returns the peer and attachment.
+func grantRaw(t *testing.T, opts Options) (peer, id string) {
+	n := guestSeq.Add(1)
+	peer = fmt.Sprintf("/jail/raw%d/vsock.sock_18050", n)
+	id = fmt.Sprintf("raw-%d", n)
+	grants.Store(peer, []Attachment{{ID: id, Options: opts}})
+	t.Cleanup(func() { grants.Delete(peer) })
+	return peer, id
+}
+
+// hello sends a HELLO on conn and returns the reply frame type.
+func hello(t *testing.T, conn net.Conn, m nodefswire.HelloMsg) (nodefswire.Header, []byte) {
+	t.Helper()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer conn.SetDeadline(time.Time{})
+	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, m.Encode())); err != nil {
+		t.Fatal(err)
+	}
+	h, p, err := nodefswire.ReadFrame(conn, make([]byte, nodefswire.MaxPayload))
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	return h, p
+}
+
 func dialRaw(t *testing.T, opts Options) *rawClient {
 	t.Helper()
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	hub := newTestHub()
+	peer, id := grantRaw(t, opts)
+	srv, cli, err := streamPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &rawClient{t: t, fd: fds[1]}
 	type res struct {
 		s   *Session
 		err error
 	}
 	ch := make(chan res, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		s, err := NewHub().Serve(ctx, fds[0], opts)
+		s, err := hub.ServeConn(context.Background(), srv, peer)
 		ch <- res{s, err}
 	}()
+	c := &rawClient{t: t, conn: cli, buf: make([]byte, nodefswire.MaxPayload)}
+	if h, _ := hello(t, cli, nodefswire.HelloMsg{Attachment: id}); h.Type != nodefswire.Welcome {
+		t.Fatalf("HELLO answered with frame type %d", h.Type)
+	}
+	r := <-ch
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
 	init := make([]byte, 64)
 	binary.LittleEndian.PutUint32(init[0:], 7)
 	binary.LittleEndian.PutUint32(init[4:], 38)
@@ -61,16 +98,20 @@ func dialRaw(t *testing.T, opts Options) *rawClient {
 	if errno, _ := c.call(rawInit, 0, init); errno != 0 {
 		t.Fatalf("INIT: %v", errno)
 	}
-	r := <-ch
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
 	t.Cleanup(func() {
-		unix.Close(c.fd)
+		c.conn.Close()
 		r.s.Close()
 		<-r.s.Done()
 	})
 	return c
+}
+
+// send frames one raw FUSE request.
+func (c *rawClient) send(msg []byte) {
+	c.seq++
+	if _, err := c.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, c.seq, 0, msg)); err != nil {
+		c.t.Fatal(err)
+	}
 }
 
 // call sends one request and waits for its reply.
@@ -86,20 +127,18 @@ func (c *rawClient) call(op uint32, nodeid uint64, payload ...[]byte) (syscall.E
 	binary.LittleEndian.PutUint64(msg[8:], c.unique)
 	binary.LittleEndian.PutUint64(msg[16:], nodeid)
 	copy(msg[40:], body)
-	if _, err := unix.Write(c.fd, msg); err != nil {
-		c.t.Fatal(err)
-	}
-	buf := make([]byte, 256<<10)
+	c.send(msg)
 	for {
-		n, err := unix.Read(c.fd, buf)
-		if err != nil || n < 16 {
-			c.t.Fatalf("reply: %d bytes, %v", n, err)
+		c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		h, p, err := nodefswire.ReadFrame(c.conn, c.buf)
+		if err != nil {
+			c.t.Fatalf("reply: %v", err)
 		}
-		if binary.LittleEndian.Uint64(buf[8:]) != c.unique {
-			continue // a notification
+		if h.Type != nodefswire.Reply || len(p) < 16 || binary.LittleEndian.Uint64(p[8:]) != c.unique {
+			continue // a notification or an ack
 		}
-		errno := syscall.Errno(-int32(binary.LittleEndian.Uint32(buf[4:])))
-		return errno, append([]byte(nil), buf[16:n]...)
+		errno := syscall.Errno(-int32(binary.LittleEndian.Uint32(p[4:])))
+		return errno, append([]byte(nil), p[16:]...)
 	}
 }
 
@@ -245,13 +284,16 @@ func TestSubdirOptionMustStayBelowTheRoot(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
 	os.Symlink(outside, filepath.Join(root, "link"))
+	hub := newTestHub()
 	for _, sub := range []string{"..", "../x", "/etc", "link", "missing"} {
-		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+		peer, id := grantRaw(t, Options{Root: root, Subdir: sub})
+		srv, cli, err := streamPair()
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = NewHub().Serve(context.Background(), fds[0], Options{Root: root, Subdir: sub})
-		unix.Close(fds[1])
+		go cli.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, nodefswire.HelloMsg{Attachment: id}.Encode()))
+		_, err = hub.ServeConn(context.Background(), srv, peer)
+		cli.Close()
 		if err == nil {
 			t.Errorf("Subdir %q was accepted", sub)
 		}
