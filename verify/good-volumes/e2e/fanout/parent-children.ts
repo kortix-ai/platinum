@@ -204,7 +204,10 @@ try {
     task_versions_read: { v1: taskVersions.filter((t) => t.version === 1).length, v2: taskVersions.filter((t) => t.version === 2).length,
       stale_after_v2_plus_10s: taskVersions.filter((t) => t.attachedAt > v2At + 10_000 && t.version !== 2).length },
   };
-  checks.ge_32_sandboxes_on_one_volume = liveMax[RES] >= 32 && liveMax[TASKS] >= 32;
+  // MIN_SHARED lowers the bar only for a lane too small to hold 32 (dev: two
+  // hosts); the report says which bar a run was held to.
+  const minShared = Number(process.env.MIN_SHARED ?? 32); out.min_shared = minShared;
+  checks.ge_32_sandboxes_on_one_volume = liveMax[RES] >= minShared && liveMax[TASKS] >= minShared;
   checks.max_concurrency_respected = peakChildren <= X;
   checks.parent_saw_every_write_rw = missing(seenRW).length === 0;
   checks.parent_saw_every_write_ro = missing(seenRO).length === 0 || `${missing(seenRO).length} missing`;
