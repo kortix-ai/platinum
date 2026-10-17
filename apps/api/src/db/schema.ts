@@ -1576,6 +1576,10 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   srcPath: text('src_path').notNull().default(''),
   srcBaseVid: text('src_base_vid').notNull().default(''),
   mountId: text('mount_id').notNull(),
+  // The writer's sub_path ('' a whole-volume mount). path and src_path are
+  // always volume-absolute; the writer's commit indexes them with this prefix
+  // cut off, which is what a receiver looks them up by.
+  commitSubPath: text('commit_sub_path').notNull().default(''),
   contested: boolean('contested').notNull().default(false),
   // Inline entries (a small file's put, a new folder's mkdir): {mode, uid,
   // gid, mtimeNs (a decimal string), holes}, and a put's bytes (at most

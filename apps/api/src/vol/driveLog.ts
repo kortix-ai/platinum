@@ -34,6 +34,16 @@
 // lands later under the same id). Its other entries follow once the commit
 // is recorded, with the inline ones named again (without data): keyed by
 // commit and path, those reuse the rows the first append wrote.
+//
+// Sub_path writers. A writable sub_path mount on a host from
+// VOL_V_DRIVE_LOG_SUBDIR on appends too: its paths are relative to its
+// subdir, and the append puts the subdir in front of them, so the log only
+// ever holds volume-absolute paths and the conflict check sees a subdir
+// writer and a whole-volume writer of the same file as the same path. Its
+// commit is indexed from the subdir down, so a row says so (commit_sub_path)
+// and a receiver cuts that prefix off before it looks the path up there. A
+// host from before then would look the absolute path up as it is: a row it
+// needs that commit for is not served to it (its cursor still moves past).
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -42,7 +52,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
 import { hostVolV } from './fastack';
-import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_VIEW } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
 import type { HostReply } from './hostApi';
 
@@ -140,7 +150,14 @@ export class AppendTooLarge {
   constructor(readonly error: string) {}
 }
 
-export function parseAppend(body: any): { commit: DriveLogCommit; entries: DriveLogEntryIn[] } | string | AppendTooLarge {
+/**
+ * prefix: the writer's sub_path ('' a whole-volume mount). Each path is
+ * checked as the writer sent it, then made volume-absolute under prefix
+ * before it is charged, so the bounds hold for what the log stores. A path
+ * the prefix takes past the path limit is 413: the writer did nothing wrong,
+ * the merge carries that commit.
+ */
+export function parseAppend(body: any, prefix = ''): { commit: DriveLogCommit; entries: DriveLogEntryIn[] } | string | AppendTooLarge {
   if (!body || typeof body !== 'object') return 'body must be a JSON object';
   const c = body.commit;
   if (!c || typeof c !== 'object') return 'commit is required';
@@ -163,10 +180,17 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
       ? new AppendTooLarge(`the entries' paths and parent folders exceed ${DRIVE_LOG_MAX_PATH_KEYS} paths or ${DRIVE_LOG_MAX_PATH_BYTES} bytes; leave this commit to the merge`)
       : null;
   };
+  const abs = (p: string): string | AppendTooLarge => {
+    if (!prefix) return p;
+    const out = `${prefix}/${p}`;
+    return validLogPath(out) ? out : new AppendTooLarge("an entry's path under the mount's subdir is longer than the log takes; leave this commit to the merge");
+  };
   for (const [i, e] of body.entries.entries()) {
     if (!e || typeof e !== 'object') return `entries[${i}] must be an object`;
     if (!validLogPath(e.path)) return `entries[${i}].path must be relative, without '.' or '..' parts`;
-    const over = charge(e.path);
+    const path = abs(e.path);
+    if (path instanceof AppendTooLarge) return path;
+    const over = charge(path);
     if (over) return over;
     if (!LOG_OPS.includes(e.op)) return `entries[${i}].op must be one of ${LOG_OPS.join(', ')}`;
     const vid = e.vid ?? '';
@@ -174,14 +198,16 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
     if (!str(vid, MAX_VID) || !str(baseVid, MAX_VID)) return `entries[${i}].vid and baseVid must be strings`;
     const size = Number(e.size ?? 0);
     if (!Number.isSafeInteger(size) || size < 0) return `entries[${i}].size must be a non-negative integer`;
-    const out: DriveLogEntryIn = { path: e.path, op: e.op, vid, baseVid, size };
+    const out: DriveLogEntryIn = { path, op: e.op, vid, baseVid, size };
     if (e.op === 'mv') {
       if (!validLogPath(e.srcPath) || e.srcPath === e.path) return `entries[${i}].srcPath must be another relative path`;
-      const overSrc = charge(e.srcPath);
+      const srcPath = abs(e.srcPath);
+      if (srcPath instanceof AppendTooLarge) return srcPath;
+      const overSrc = charge(srcPath);
       if (overSrc) return overSrc;
       const srcBaseVid = e.srcBaseVid ?? '';
       if (!str(srcBaseVid, MAX_VID) || !srcBaseVid) return `entries[${i}].srcBaseVid is required for mv`;
-      out.srcPath = e.srcPath;
+      out.srcPath = srcPath;
       out.srcBaseVid = srcBaseVid;
     }
     if (e.inline === true) {
@@ -322,12 +348,13 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   if (!row) return deny('this host does not own that mount');
   const { m, v } = row;
   if (m.unmountedAt) return { status: 409, body: { error: 'the mount has ended', code: 'mount_ended' } };
-  if (m.readOnly || m.subPath || m.mountPath === '/' || v.syncMode !== 'drive' || v.deletedAt) {
-    return { status: 409, body: { error: 'only a writable whole-volume drive mount keeps a change log', code: 'not_drive_writer' } };
+  const volV = await hostVolV(hostId);
+  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || v.syncMode !== 'drive' || v.deletedAt) {
+    return { status: 409, body: { error: 'only a writable drive mount keeps a change log', code: 'not_drive_writer' } };
   }
   // Always on for a drive volume, but only for a host that can apply it back.
-  if (await hostVolV(hostId) < DRIVE_LOG_MIN_VOL_V) return ok({ enabled: false });
-  const parsed = parseAppend(body);
+  if (volV < DRIVE_LOG_MIN_VOL_V) return ok({ enabled: false });
+  const parsed = parseAppend(body, m.subPath);
   if (typeof parsed === 'string') return bad(parsed);
   if (parsed instanceof AppendTooLarge) {
     return { status: 413, body: { error: parsed.error, code: 'log_append_too_large', max_entries: DRIVE_LOG_MAX_ENTRIES, max_path_keys: DRIVE_LOG_MAX_PATH_KEYS } };
@@ -364,7 +391,7 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
       await tx.insert(volumeDriveLog).values(plan.rows.slice(i, i + 500).map((p) => ({
         volumeId: v.id, seq: p.seq, opId: p.opId, path: p.entry.path, op: p.entry.op,
         commitId: commit.commitId, imageSha: commit.imageSha, indexSha: commit.indexSha, commitSizeBytes: commit.sizeBytes,
-        vid: p.entry.vid, baseVid: p.entry.baseVid, fileSize: p.entry.size, mountId, contested: p.contested,
+        vid: p.entry.vid, baseVid: p.entry.baseVid, fileSize: p.entry.size, mountId, commitSubPath: m.subPath, contested: p.contested,
         srcPath: p.entry.srcPath ?? '', srcBaseVid: p.entry.srcBaseVid ?? '',
         inlineMeta: p.entry.inline ?? null,
         inlineData: p.entry.op === 'put' && p.entry.inline ? (p.entry.data ?? new Uint8Array()) : null,
@@ -452,7 +479,11 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
  * Entries after K in seq order, without contested rows or this mount's own.
  * `last` is where the cursor may move to: the newest seq read when the page
  * was full (`more` is then true), else the volume's newest seq. Served to
- * any mount of the volume, so a receiver can drain.
+ * any mount of the volume, so a receiver can drain. A sub_path writer's row
+ * that needs its commit goes only to a host that cuts commitSubPath off
+ * before the lookup (VOL_V_DRIVE_LOG_SUBDIR): an older one would look the
+ * absolute path up in an index rooted at the subdir, and could find a nested
+ * folder of the same name there.
  */
 export async function hostReadDriveLog(hostId: string, mountId: string, q: { after?: string; limit?: string }): Promise<HostReply> {
   const row = await ownMount(hostId, mountId);
@@ -472,7 +503,8 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   let more = page.length === limit;
   // Inline bytes bound the page too: it stops after the row that reaches
   // the bound, and the cursor moves only that far.
-  const served = (r: Row) => !r.contested && r.mountId !== mountId;
+  const rerooted = await hostVolV(hostId) >= VOL_V_DRIVE_LOG_SUBDIR;
+  const served = (r: Row) => !r.contested && r.mountId !== mountId && (rerooted || !r.commitSubPath || rowSelfContained(r));
   let data = 0;
   for (let i = 0; i < page.length - 1; i++) {
     if (served(page[i]) && page[i].inlineData) data += page[i].inlineData!.length;
@@ -488,9 +520,15 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
     at: r.createdAt instanceof Date ? r.createdAt.getTime() : 0,
     ...(r.op === 'mv' ? { srcPath: r.srcPath, srcBaseVid: r.srcBaseVid } : {}),
     ...inlineOut(r),
+    ...(r.commitSubPath ? { commitSubPath: r.commitSubPath } : {}),
     commit: { commitId: r.commitId, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.commitSizeBytes) },
   }));
   return ok({ entries, last, more });
+}
+
+/** A receiver applies the row as served without the writer's commit (a compacted row's bytes are gone). */
+function rowSelfContained(r: { op: string; inlineMeta: unknown; inlineData: Uint8Array | null }): boolean {
+  return r.op === 'del' || r.op === 'rmdir' || 'inline' in inlineOut(r);
 }
 
 /** A row's inline fields as served: a put's only with its bytes, a mkdir's with its metadata. */

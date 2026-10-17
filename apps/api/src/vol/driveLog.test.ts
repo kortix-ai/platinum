@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { planAppend, validLogPath, type DriveLogEntryIn, type PathState } from './driveLog';
+import { AppendTooLarge, DRIVE_LOG_MAX_PATH_KEYS, parseAppend, planAppend, validLogPath, type DriveLogEntryIn, type PathState } from './driveLog';
 
 const put = (path: string, vid: string, baseVid = ''): DriveLogEntryIn => ({ path, op: 'put', vid, baseVid, size: 1 });
 
@@ -99,5 +99,52 @@ describe('drive log append plan', () => {
   test('paths must be relative and clean', () => {
     expect(validLogPath('a/b.txt')).toBe(true);
     for (const p of ['', '/a', 'a/../b', '../a', 'a//b', './a', 'a/', 'a\0b']) expect(validLogPath(p)).toBe(false);
+  });
+
+  // A sub_path writer sends paths relative to its subdir; the log keeps them
+  // volume-absolute, so the bounds and the conflict check see what is stored.
+  describe('a sub_path writer', () => {
+    const commit = { commitId: 'vc_1', imageSha: 'i', indexSha: 'x', sizeBytes: 1 };
+    const parse = (entries: unknown[], prefix: string) => parseAppend({ commit, entries }, prefix);
+
+    test('its paths, and a move\'s source, go under its subdir', () => {
+      const r = parse([
+        { path: 'out/a.txt', op: 'put', vid: 'v1', baseVid: '', size: 1 },
+        { path: 'b.txt', op: 'mv', vid: 'v2', baseVid: '', size: 1, srcPath: 'out/a.txt', srcBaseVid: 'v1' },
+      ], 'children/c1');
+      if (typeof r === 'string' || r instanceof AppendTooLarge) throw new Error(String(r));
+      expect(r.entries.map((e) => [e.path, e.srcPath])).toEqual([['children/c1/out/a.txt', undefined], ['children/c1/b.txt', 'children/c1/out/a.txt']]);
+      // Still checked as sent: an absolute path is the writer's mistake.
+      expect(typeof parse([{ path: '/a', op: 'put', vid: 'v', baseVid: '', size: 0 }], 'children/c1')).toBe('string');
+    });
+
+    test('a path its subdir takes past a bound is 413, not 400', () => {
+      const prefix = 'p'.repeat(200);
+      const name = 'n'.repeat(250);
+      const long = Array.from({ length: 16 }, () => name).join('/'); // 4015 bytes: fits alone
+      expect(typeof parse([{ path: long, op: 'put', vid: 'v', baseVid: '', size: 0 }], '')).toBe('object');
+      expect(parse([{ path: long, op: 'put', vid: 'v', baseVid: '', size: 0 }], prefix)).toBeInstanceOf(AppendTooLarge);
+      expect(parse([{ path: 'b', op: 'mv', vid: 'v', baseVid: '', size: 0, srcPath: long, srcBaseVid: 'v0' }], prefix)).toBeInstanceOf(AppendTooLarge);
+      // The parent-folder budget counts the subdir's folders too.
+      const deep = Array.from({ length: 15 }, (_, i) => `d${i}`).join('/');
+      const files = (n: number) => Array.from({ length: n }, (_, i) => ({ path: `${deep}/f${i}`, op: 'put', vid: 'v', baseVid: '', size: 0 }));
+      const n = Math.floor(DRIVE_LOG_MAX_PATH_KEYS / 16);
+      expect(typeof parse(files(n), '')).toBe('object');
+      expect(parse(files(n), 'a/b/c/d')).toBeInstanceOf(AppendTooLarge);
+    });
+
+    test('it races a whole-volume writer of the same file', () => {
+      const existing = new Map<string, number>();
+      const paths = new Map<string, PathState>();
+      const sub = parse([{ path: 'f', op: 'put', vid: 'w1', baseVid: 'v0', size: 1 }], 'children/c1');
+      if (typeof sub === 'string' || sub instanceof AppendTooLarge) throw new Error(String(sub));
+      expect(planAppend({ mountId: 'P', commitId: 'c1', entries: [put('children/c1/f', 'v1', 'v0')], existing, maxSeq: 0, paths }).rows.map((r) => r.contested)).toEqual([false]);
+      expect(planAppend({ mountId: 'C', commitId: 'c2', entries: sub.entries, existing, maxSeq: 1, paths }).rows.map((r) => r.contested)).toEqual([true]);
+      // From the parent's version, the child's edit continues it.
+      const next = parse([{ path: 'f', op: 'put', vid: 'w2', baseVid: 'v1', size: 1 }], 'children/c1');
+      if (typeof next === 'string' || next instanceof AppendTooLarge) throw new Error(String(next));
+      expect(planAppend({ mountId: 'C', commitId: 'c3', entries: next.entries, existing, maxSeq: 2, paths }).rows.map((r) => r.contested)).toEqual([false]);
+      expect(paths.get('children/c1/f')!.current).toBe('w2');
+    });
   });
 });

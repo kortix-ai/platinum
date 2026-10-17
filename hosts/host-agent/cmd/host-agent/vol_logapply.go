@@ -903,8 +903,8 @@ func (a *volLogApplier) prepare(ctx context.Context, puts []*volLogEff) []*volLo
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			we, ok, err := s.idx.Lookup(ctx, e.Path)
-			if err != nil || !ok || we.Type != volimg.TypeFile || volimg.VidString(we.Vid) != e.Vid || we.Nlink > 1 {
+			we := volLogWriterEntry(ctx, s.idx, e.volLogEntry)
+			if we == nil || we.Type != volimg.TypeFile || we.Nlink > 1 {
 				return
 			}
 			p := &volLogPut{eff: e, we: we, src: s}

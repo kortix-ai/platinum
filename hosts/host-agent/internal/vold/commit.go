@@ -800,7 +800,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent, DriveLog: st.Policy.DriveLog && st.SubPath == ""})
+				Adopt: adoptSent, DriveLog: st.Policy.DriveLog})
 			return berr
 		})
 		if err != nil {
@@ -811,7 +811,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
-	if idxErr == nil && st.Policy.DriveLog && st.SubPath == "" && !e.carrier && e.logEarly != indexSha {
+	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
 		// file's bytes, a removal, a folder made or removed) go on the log
 		// now, while the blocks still upload: the control plane holds them
@@ -1002,7 +1002,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
 	m.adoptSettled(adoptSent, idx.Adopted)
-	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 && st.SubPath == "" {
+	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 {
 		if len(req.PendingBlocks) > 0 {
 			// Only on L1/L2 until the PUTs land: the merge carries it.
 			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))

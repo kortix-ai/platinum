@@ -71,8 +71,11 @@ type Policy struct {
 // the restored guest with the volMounts it carries. 5 adds the drive change
 // log (volume.logapply, policy.driveLog). 6: read-only drive views apply the
 // change log too (volume.logapply on a view), and drive log entries may carry
-// small files' bytes inline.
-const VolCapability = 6
+// small files' bytes inline. 7: a writable sub_path drive mount appends to the
+// change log too (its paths relative to its subdir; the control plane puts the
+// subdir in front), and a receiver cuts an entry's commitSubPath off before it
+// looks the path up in the writer's commit.
+const VolCapability = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's

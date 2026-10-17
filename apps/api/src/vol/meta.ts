@@ -27,6 +27,13 @@ export const VOL_V_DRIVE_LOG = 5;
 /** Hosts from this vol_v on also apply the drive change log to read-only drive views. */
 export const VOL_V_DRIVE_LOG_VIEW = 6;
 /**
+ * Hosts from this vol_v on also append the drive change log from a writable
+ * sub_path mount (policy.driveLog), and strip an entry's commitSubPath before
+ * they look its path up in the writer's commit, whose index is rooted at the
+ * subdir.
+ */
+export const VOL_V_DRIVE_LOG_SUBDIR = 7;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those
