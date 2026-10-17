@@ -458,3 +458,60 @@ closes and reopens. Placement does not prefer the replica's host (P4).
 A parked attachment, one whose sandbox is stopped, keeps its replica open.
 An upgrade of the in-guest agent ends the relays that the old agent process
 held.
+
+## P1d latency and handle fixes (October 2026)
+
+Measured on Development (two 1-vCPU guests sharing a node volume): a
+300-entry `listdir` took 18 ms, and simple ops had a p99 of 25–47 ms
+against a p50 of 0.2–2.5 ms. `volume.replica.close` also failed
+`volume_busy` for good after its sandboxes were deleted.
+
+**Leaked directory fds.** A guest's open directory was go-fuse's loopback
+dir stream, which is closed only on RELEASEDIR. A guest that goes away
+never sends one, and session teardown closed only regular files. So
+`CloseRoot`, `ClosePeer` and `CloseAttachment` left a directory fd under
+the replica mount. Directory handles now belong to the session
+(`dir_linux.go`): teardown closes them, dormancy releases them, and the
+next READDIR reopens them by path at the same offset. Test:
+`TestAnEndedSessionHoldsNoFdUnderItsRoot`.
+
+**Readdir.** READDIRPLUS did a host lookup and made an inode for every
+entry. About 22 entries fit a 4 KiB page, so 300 entries took OPENDIR plus
+14 READDIRPLUS. It saves nothing here: file attributes are never cached,
+so `ls -l` costs one GETATTR per entry either way. It is off, and a
+listing is now 4 READDIR pages. Listings and file pages are also cached
+in the guest and validated by the host at every open (`cache_linux.go`):
+`FOPEN_KEEP_CACHE` / `FOPEN_CACHE_DIR` are set only if the object's
+(size, mtime, ctime) stamp equals the one recorded when the cache was
+filled. That stamp must have been settled, meaning the coarse clock had
+passed its ctime, and no older handle may be open. Otherwise the open
+drops the cache. So close-to-open coherence does not depend on
+notifications. The cache tests run with notifications off, and a mutant
+that trusts unsettled stamps fails them.
+
+**Round trips.** Read-only opens set `FOPEN_NOFLUSH`. Locks are OFD locks
+released at RELEASE, so FLUSH did nothing. open+read of a small file is
+now GETATTR (`may_open`), OPEN, GETATTR, GETATTR when the file is
+unchanged, against 6 trips before. FUSE_NOTIFY_INVAL_ENTRY is no longer
+sent for a name the peer never looked up. The kernel ignores it, but
+first takes the directory's `i_rwsem` exclusively, which stalls the
+peer's lookups.
+
+**The tail.** Nothing on the request/reply path waits on a timer. Acks
+ride on requests and replies; the 1 ms ack coalescers only free retained
+messages. A guest's relay runs in invm-agent with GOMAXPROCS=1. In
+`TestNodefsGuestCPU`, each guest's relay and workload are processes pinned
+to one CPU. A busy agent (GC-heavy load,
+`NODEFS_GUEST_CHURN=1`) reproduces Development's tail exactly: stat p99
+4.9 ms, create p99 25 ms, open+read p99 16 ms, ping-pong p99 45 ms. The
+idle relay alone does not. Under 10% CPU bursts, raising the relay's
+GOMAXPROCS to 2–4 cut ping-pong p99 only from 7.9 to about 5.5 ms, so it
+is not changed. Fewer round trips per op is what reduces the exposure.
+
+| Runner (2 vCPU, kernel 6.8), in process | before p50 / p99 | after p50 / p99 |
+|---|---|---|
+| listdir 300, unchanged | 4.6–4.9 / 7.4–10.4 ms | 0.28–0.30 / 0.55–0.93 ms |
+| listdir 300, changed each time | 5.6–5.8 / 9.4–11.7 ms | 0.86–0.94 / 3.9–4.4 ms |
+| open+read 1 B | 0.57–0.58 / 1.8–1.9 ms | 0.45–0.66 / 1.8–2.2 ms |
+| 4 children → listdir-loop parent RTT | 48–50 / 149–150 ms | 9.8–10.3 / 28 ms |
+| ping-pong RTT | 1.9 / 3.7–3.8 ms | 1.6–1.7 / 3.3–3.6 ms |

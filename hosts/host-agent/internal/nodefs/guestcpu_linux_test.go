@@ -183,7 +183,11 @@ func childRelay(t *testing.T) {
 	if err := unix.Stat(os.Getenv("NODEFS_MNT"), &st); err != nil {
 		t.Fatal(err)
 	}
-	if os.Getenv("NODEFS_GUEST_CHURN") != "" {
+	switch os.Getenv("NODEFS_GUEST_CHURN") {
+	case "":
+	case "burst":
+		go agentBursts()
+	default:
 		go agentLoad()
 	}
 	var m0 runtime.MemStats
@@ -196,6 +200,23 @@ func childRelay(t *testing.T) {
 		os.Getenv("NODEFS_ATT"), m1.NumGC-m0.NumGC, float64(m1.TotalAlloc-m0.TotalAlloc)/(1<<20),
 		m1.Mallocs-m0.Mallocs, m1.GCCPUFraction*100)
 	r.Close()
+}
+
+// agentBursts stands in for invm-agent doing short bursts of Go work (a
+// process's output to encode and ship, a status report): 3 ms of CPU every
+// 30 ms, about 10% of the vCPU, too short for the scheduler to preempt.
+func agentBursts() {
+	x := 0
+	for {
+		t0 := time.Now()
+		for time.Since(t0) < 3*time.Millisecond {
+			for i := 0; i < 1000; i++ {
+				x += i * x
+			}
+		}
+		_ = x
+		time.Sleep(27 * time.Millisecond)
+	}
 }
 
 // agentLoad stands in for the rest of invm-agent: a live heap of pointers
