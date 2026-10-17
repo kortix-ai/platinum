@@ -369,8 +369,10 @@ dbTest('placement prefers the host of a live replica over the host that mounted 
   expect([201, 202]).toContain((await attach(s2, { mount_path: '/p', volume: v.name })).status);
   await until(async () => (await liveMount(s2))?.state === 'mounted');
   expect(await volumeAffinityHost([{ vol: { id: v.id } }])).toBe(hostA);
-  // With the replica gone, the newest mount wins again.
+  // With the replica gone, the newest mount row wins again (the detach itself
+  // just touched s1's row, so make s2's the newest).
   expect((await detach(s1, '/shared')).status).toBeLessThan(300);
   await until(async () => (await replicasOf(v.id)).every((r: any) => r.closed_at));
+  await pg`UPDATE volume_mounts SET updated_at = now() + interval '1 second' WHERE sandbox_id = ${s2}`;
   expect(await volumeAffinityHost([{ vol: { id: v.id } }])).toBe(hostB);
 });
