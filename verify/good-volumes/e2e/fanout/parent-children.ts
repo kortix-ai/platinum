@@ -45,7 +45,7 @@ const mustExec = async (id: string, sh: string, timeout_ms?: number) => {
   try {
     const r = await exec(id, sh, timeout_ms); if (r.exit_code !== 0) throw new Error(`exit ${r.exit_code}: ${r.stderr.slice(0, 300)}`); return r.stdout;
   } catch (e: any) { throw new Error(`after ${now() - s} ms: ${String(e.message).slice(0, 200)} [${sh.slice(0, 80)}]`); }
-  finally { const ms = now() - s; execMs.push(ms); if (ms > 10_000) slowExecs.push(`${(ms / 1000).toFixed(1)}s ${id.slice(-6)} ${sh.slice(0, 60)}`); }
+  finally { const ms = now() - s; execMs.push(ms); if (ms > 10_000) slowExecs.push(`${(ms / 1000).toFixed(1)}s ${id} from ${new Date(s).toISOString()} ${sh.slice(0, 60)}`); }
 };
 // Spawn pacing: the API allows 5 creates/s per IP (burst 20); stay under it instead of eating 429s.
 let nextSpawn = 0;
