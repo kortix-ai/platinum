@@ -423,6 +423,10 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, "FUSE request without unique"
 	}
+	if bad := checkRequest(p); bad != "" {
+		putBuf(p)
+		return false, bad
+	}
 
 	c.qmu.Lock()
 	if seq <= c.recvSeq {
