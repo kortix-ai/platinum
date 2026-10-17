@@ -300,7 +300,7 @@ export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string
   if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', 'root volume has no head');
   await tx.update(volumeMounts).set({
     state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: vol.headCommitId,
-    mountedCommitId: vol.headCommitId, error: null, updatedAt: new Date(),
+    mountedCommitId: vol.headCommitId, subCurrentCommitId: null, error: null, updatedAt: new Date(),
   }).where(eq(volumeMounts.id, row.id));
 }
 

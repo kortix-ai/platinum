@@ -15,8 +15,8 @@ import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
 import { volS3, commitDir, putObject } from './s3';
-import { headKey, notifyVol, mountKey } from './events';
-import { scheduleDriveSync } from './driveSync';
+import { appliedKey, headKey, notifyVol, mountKey } from './events';
+import { markSubCurrent, scheduleDriveSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
@@ -638,18 +638,33 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();
+    // Drive mode: what the batch changed, for the sub_path mounts it did
+    // not reach. Every job the command carried, not only those the body
+    // names: a job folded into this commit that the body left out still
+    // changed head. A sub_path job only ever writes under its sub_path (the
+    // gateway refuses any change that leaves it), so the batch's subtrees
+    // are the whole change; one whole-volume job and nothing is skipped.
+    const changed = vol.syncMode === 'drive'
+      ? (await tx.select({ subPath: volumeMergeJobs.subPath }).from(volumeMergeJobs)
+        .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { subPath: string }) => j.subPath)
+      : [];
     // The merged commit first (the rows below reference it), then the rest in one round trip.
-    await Promise.all([
-      ...settleJobs(tx, jobs, body.jobs, body.commitId, now),
-      tx.update(volumes).set({
-        headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
-        lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
-      }).where(eq(volumes.id, volumeId)),
+    const [, current] = await Promise.all([
+      Promise.all([
+        ...settleJobs(tx, jobs, body.jobs, body.commitId, now),
+        tx.update(volumes).set({
+          headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
+          lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
+        }).where(eq(volumes.id, volumeId)),
+      ]),
+      markSubCurrent(tx, volumeId, vol.headCommitId!, body.commitId, changed),
     ]);
-    return { headCommitId: body.commitId, seq, moved: false };
+    return { headCommitId: body.commitId, seq, moved: false, current };
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(volumeId));
+  // A mount marked current shows the new head now: a handoff wait on it ends.
+  if ('current' in res && res.current) notifyVol(appliedKey(volumeId));
   if (!('unchanged' in res && res.unchanged)) void scheduleDriveSync(volumeId);
   void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
   if (res.moved) {

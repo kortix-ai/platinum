@@ -6,7 +6,10 @@
 // the head it last applied (a drive sync reports it once head's files are in
 // the guest), so "applied" is mounted seq >= the seq of the first head that
 // contains the commit. A mount whose own commit landed on head as is (fast)
-// shows that head too: its base counts the same way.
+// shows that head too: its base counts the same way. So does a sub_path
+// mount a merge left current (sub_current_commit_id, driveSync.ts): no change
+// since its mounted commit reached its subtree, so it is sent no sync, and it
+// already shows that head.
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -46,10 +49,11 @@ export async function containingSeq(volumeId: string, commitId: string): Promise
 
 async function mountsApplied(volumeId: string, mountId: string | null, target: number | null): Promise<MountApplied[]> {
   const rows = await db.execute(sql`
-    SELECT m.id, m.sandbox_id, m.mounted_commit_id, m.state, m.unmounted_at, GREATEST(c.seq, b.seq) AS seq
+    SELECT m.id, m.sandbox_id, m.mounted_commit_id, m.state, m.unmounted_at, GREATEST(c.seq, b.seq, s.seq) AS seq
       FROM volume_mounts m
       LEFT JOIN volume_commits c ON c.id = m.mounted_commit_id AND c.on_head
       LEFT JOIN volume_commits b ON b.id = m.base_commit_id AND b.on_head
+      LEFT JOIN volume_commits s ON s.id = m.sub_current_commit_id AND s.on_head
      WHERE m.volume_id = ${volumeId} AND ${mountId ? sql`m.id = ${mountId}` : sql`m.unmounted_at IS NULL`}
   `) as Array<{ id: string; sandbox_id: string; mounted_commit_id: string | null; state: string; unmounted_at: unknown; seq: string | number | null }>;
   if (mountId && (!rows[0] || rows[0].unmounted_at)) {

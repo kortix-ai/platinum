@@ -12,9 +12,17 @@
 // sync runs queues the next. The reapers call reconcileDriveSync every minute
 // as the backstop for a missed trigger (a head moved by another control
 // plane, a failed sync, a host that just came back).
+//
+// A sub_path mount is only behind head when head changed inside its subtree.
+// A merge whose jobs all wrote other subtrees records the new head as current
+// for it (markSubCurrent), so 40 children each writing their own folder do
+// not send each other 39 syncs that each commit, wait for a merge and derive
+// a sub_path image, all for bytes that did not change.
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { volumeMounts } from '../db/schema';
+import { subPathsOverlap } from './paths';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 
@@ -34,7 +42,7 @@ async function enqueueStale(where: ReturnType<typeof sql>): Promise<number> {
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
-       AND m.mounted_commit_id IS DISTINCT FROM v.head_commit_id
+       AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
        AND m.last_commit_id IS DISTINCT FROM v.head_commit_id
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
@@ -49,6 +57,49 @@ async function enqueueStale(where: ReturnType<typeof sql>): Promise<number> {
   }
   for (const h of woken) wakeHost(h);
   return rows.length;
+}
+
+/**
+ * A merge moved head from `oldHead` to `newHead` and every job of the batch
+ * wrote under one of `changed` (each a job's sub_path, never ''). The live
+ * sub_path drive mounts that showed `oldHead` and whose subtree is none of
+ * those, nor inside or around one, show `newHead` as well: nothing in their
+ * subtree differs. Called in completeMerge's transaction, under the volume
+ * lock, so no other head move interleaves; the position predicate is in the
+ * UPDATE itself, so a host report racing it either landed first (and the
+ * row no longer matches) or lands after (and clears the column). Returns the
+ * mounts marked.
+ *
+ * A whole-volume job, or any other head move (a fast commit, a restore),
+ * never calls this: every mount is behind then, as before.
+ */
+export async function markSubCurrent(tx: any, volumeId: string, oldHead: string, newHead: string, changed: string[]): Promise<number> {
+  if (!changed.length || changed.some((p) => p === '')) return 0;
+  const rows = await tx.execute(sql`
+    SELECT id, sub_path FROM volume_mounts
+     WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND sub_path <> '' AND pinned_commit_id IS NULL
+       AND COALESCE(sub_current_commit_id, mounted_commit_id) = ${oldHead}
+  `) as Array<{ id: string; sub_path: string }>;
+  const ids = rows.filter((r) => !changed.some((c) => subPathsOverlap(r.sub_path, c))).map((r) => r.id);
+  if (!ids.length) return 0;
+  const done = await tx.execute(sql`
+    UPDATE volume_mounts SET sub_current_commit_id = ${newHead}
+     WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND unmounted_at IS NULL
+       AND COALESCE(sub_current_commit_id, mounted_commit_id) = ${oldHead}
+     RETURNING id
+  `) as any[];
+  return done.length;
+}
+
+/**
+ * The SET value of sub_current_commit_id for a write of `mounted` as the
+ * mounted commit: kept while the mounted commit stays what it was (a repeat
+ * report), cleared once it changes, since it only ever described the subtree
+ * relative to the commit it was set beside. Every write of mounted_commit_id
+ * on a live mount goes with this.
+ */
+export function clearSubCurrent(mounted: string): SQL {
+  return sql`CASE WHEN ${volumeMounts.mountedCommitId} IS DISTINCT FROM ${mounted} THEN NULL ELSE ${volumeMounts.subCurrentCommitId} END`;
 }
 
 /** After a head move. Never throws: the minute reconcile covers a failure. */

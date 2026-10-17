@@ -11,6 +11,7 @@ import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES } from './service';
+import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
@@ -594,7 +595,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     if (!at) continue;
     const [updated] = await ex.update(volumeMounts).set({
       state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
-      mountedCommitId: at.ref.commitId, error: null, updatedAt: new Date(),
+      mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
     out.push(volMountPayload(updated, at.ref, volV, mode));
   }
@@ -896,7 +897,10 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commits against must stay pinned for GC.
   if (r.state === 'mounted') {
     if (r.generation) set.generation = r.generation;
-    if (r.mountedCommitId) set.mountedCommitId = r.mountedCommitId;
+    if (r.mountedCommitId) {
+      set.mountedCommitId = r.mountedCommitId;
+      set.subCurrentCommitId = clearSubCurrent(r.mountedCommitId);
+    }
     if (r.baseCommitId) set.baseCommitId = r.baseCommitId;
     if (r.deviceId) set.deviceId = r.deviceId;
     if (r.serial) set.serial = r.serial;

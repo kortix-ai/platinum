@@ -17,7 +17,7 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
-import { scheduleMountSync } from './driveSync';
+import { clearSubCurrent, scheduleMountSync } from './driveSync';
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
@@ -480,7 +480,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           await db.update(volumeMounts).set({
             state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null,
             ...(r.generation ? { generation: Number(r.generation) } : {}),
-            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId } : {}), error: null, updatedAt: now,
+            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, updatedAt: now,
           }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
         } else {
           await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
@@ -520,6 +520,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           await db.update(volumeMounts).set({
             state: sql`CASE WHEN ${volumeMounts.state} = 'unmounting' THEN 'unmounting' ELSE 'mounted' END`,
             mountedCommitId: r.mountedCommitId ?? undefined,
+            ...(r.mountedCommitId ? { subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}),
             ...(r.generation ? { generation: Number(r.generation) } : {}),
             deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
             // What the device now serves: the head as of the request, or the
@@ -540,7 +541,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done' && r.mountedCommitId) {
-          const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
+          const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId), error: null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
           if (got[0]) notifyVol(appliedKey(got[0].v));
         } else if (body.status === 'done' && r.partial) {
