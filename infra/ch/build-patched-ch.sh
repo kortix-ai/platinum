@@ -67,6 +67,10 @@ for p in "$PATCH_DIR"/*.patch; do
   else
     echo "  • $(basename "$p") already on $CH_REF — skip"
   fi
+  # A stopgap says when it can go and when to look again; past that date
+  # infra/test/ch-patches.test.sh fails. Printed so every roll's log shows it.
+  temp=$(sed -n 's/^Platinum-Temporary: *//p' "$p" | head -1)
+  [ -z "$temp" ] || echo "    TEMPORARY until: $temp (review by $(sed -n 's/^Platinum-Review-By: *//p' "$p" | head -1))"
 done
 # HARD gate: the RX-stall fix MUST be present (in the branch or just applied), or
 # every restored VM stalls ~35% — don't ship a binary that silently lacks it.
