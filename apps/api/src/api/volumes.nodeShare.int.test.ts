@@ -357,3 +357,20 @@ dbTest('a deleted sandbox ends its attachment and closes the replica; the idle r
   expect(await reapIdleReplicas()).toBeGreaterThanOrEqual(1);
   expect((await cmdsOf('volume.replica.close', (p) => p.replicaId === rep2.id)).length).toBe(1);
 }, 30_000);
+
+dbTest('placement prefers the host of a live replica over the host that mounted last', async () => {
+  const { volumeAffinityHost } = await import('../vol/mounts');
+  const v = await makeVolume();
+  const s1 = await sandbox(hostA);
+  expect([201, 202]).toContain((await attach(s1, { mount_path: '/shared', volume: v.name, share: 'node' })).status);
+  await until(async () => (await replicasOf(v.id))[0]?.state === 'open');
+  // A private mount on the other host is the newest mount row.
+  const s2 = await sandbox(hostB);
+  expect([201, 202]).toContain((await attach(s2, { mount_path: '/p', volume: v.name })).status);
+  await until(async () => (await liveMount(s2))?.state === 'mounted');
+  expect(await volumeAffinityHost([{ vol: { id: v.id } }])).toBe(hostA);
+  // With the replica gone, the newest mount wins again.
+  expect((await detach(s1, '/shared')).status).toBeLessThan(300);
+  await until(async () => (await replicasOf(v.id)).every((r: any) => r.closed_at));
+  expect(await volumeAffinityHost([{ vol: { id: v.id } }])).toBe(hostB);
+});

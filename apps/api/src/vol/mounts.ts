@@ -6,7 +6,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -382,15 +382,22 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVol
 }
 
 /**
- * The host that most recently mounted any of these volumes. Its local cache
- * likely still holds their blocks, so the scheduler prefers it among the hosts
- * that pass every hard constraint; one that is full, cordoned or elsewhere
- * just loses the preference.
+ * The host a sandbox with these mounts should prefer: the host of a live node
+ * replica of any of them (a node attachment runs there and only there in P1,
+ * and its blocks are hot there), else the host that most recently mounted any
+ * of them, whose local cache likely still holds their blocks. The scheduler
+ * prefers it among the hosts that pass every hard constraint; one that is
+ * full, cordoned or elsewhere just loses the preference.
  */
 export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
   if (!prepared.length) return null;
+  const ids = [...new Set(prepared.map((p) => p.vol.id))];
+  const [replica] = await db.select({ hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
+    .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
+    .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(1);
+  if (replica) return replica.hostId;
   const [row] = await db.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, [...new Set(prepared.map((p) => p.vol.id))]), isNotNull(volumeMounts.hostId)))
+    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId)))
     .orderBy(desc(volumeMounts.updatedAt)).limit(1);
   return row?.hostId ?? null;
 }

@@ -19,6 +19,7 @@ const API = process.env.PT_API_URL ?? 'https://api-dev.platinum.dev';
 const TOKEN = process.env.PT_TOKEN!;
 const N = Number(process.env.N ?? 8), R = Number(process.env.R ?? 200), K = Number(process.env.K ?? 200);
 const run = `ns-${Date.now().toString(36)}`;
+const TEMPLATE = process.env.TEMPLATE ?? 'pt-base';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function call(method: string, path: string, body?: unknown, timeoutMs = 330_000): Promise<any> {
   for (let attempt = 0; ; attempt++) {
@@ -55,19 +56,31 @@ async function waitJob(id: string, job: string, limitMs = 900_000) {
 }
 const pct = (xs: number[], p: number) => { const s = [...xs].sort((a, b) => a - b); return s.length ? +s[Math.min(s.length - 1, Math.floor(p * s.length))].toFixed(2) : null; };
 
+// The responder stats each child's next request name, which is what a waiter that
+// knows the name does. LISTDIR=1 scans the directory instead, so the number
+// includes readdir cost (a 300-entry listdir was 18 ms on 2026-10-18).
 const RESPOND = String.raw`
 import os, time, sys
 d = "/shared/rtt"; os.makedirs(d, exist_ok=True)
-seen = set(); deadline = time.time() + float(sys.argv[1])
+deadline = time.time() + float(sys.argv[1]); kids = sys.argv[2].split(","); r = int(sys.argv[3]); scan = sys.argv[4] == "1"
+nxt = {k: 0 for k in kids}; seen = set(); n = 0
+def ack(name):
+    a = os.path.join(d, "ack-" + name[4:])
+    with open(a + ".t", "w") as f: f.write("1")
+    os.rename(a + ".t", a)
 open("/tmp/responder.ready", "w").close()
-while time.time() < deadline:
-    for n in os.listdir(d):
-        if n.startswith("req-") and n not in seen:
-            seen.add(n); a = os.path.join(d, "ack-" + n[4:])
-            with open(a + ".t", "w") as f: f.write("1")
-            os.rename(a + ".t", a)
-    time.sleep(0.0005)
-print(len(seen))
+while time.time() < deadline and n < len(kids) * r:
+    if scan:
+        for name in os.listdir(d):
+            if name.startswith("req-") and not name.endswith(".t") and name not in seen:
+                seen.add(name); ack(name); n += 1
+    else:
+        for k in kids:
+            name = "req-%s-%d" % (k, nxt[k])
+            if nxt[k] < r and os.path.exists(os.path.join(d, name)):
+                ack(name); nxt[k] += 1; n += 1
+    time.sleep(0.0002)
+print(n)
 `;
 const PING = String.raw`
 import os, time, sys, json
@@ -90,13 +103,13 @@ const owned: string[] = [];
 const spec = { '/shared': { volume: run, share: 'node' } };
 try {
   await call('PUT', `/v1/volumes/${run}`, {});
-  const parent = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: 'pt-base', cpu: 1, ram_mb: 1024, name: `${run}-p`, volumes: spec }); owned.push(parent.id);
+  const parent = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: 1024, name: `${run}-p`, volumes: spec }); owned.push(parent.id);
   const pm = (await call('GET', `/v1/volumes/${run}/mounts`)).mounts.find((x: any) => x.sandbox_id === parent.id) ?? {};
   out.parent = { id: parent.id, host: (await call('GET', `/v1/sandboxes/${parent.id}`)).host_id, share_effective: pm.share_effective, reason: pm.share_fallback_reason };
   if (pm.share_effective !== 'node') throw new Error(`parent runs private: ${pm.share_fallback_reason}`);
   const kids = await Promise.all(Array.from({ length: N }, async (_, i) => {
     const t0 = Date.now();
-    const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: 'pt-base', cpu: 1, ram_mb: 1024, name: `${run}-c${i}`, volumes: spec }); owned.push(b.id);
+    const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: 1024, name: `${run}-c${i}`, volumes: spec }); owned.push(b.id);
     const ms = await call('GET', `/v1/volumes/${run}/mounts`).catch(() => null);
     const g = await call('GET', `/v1/sandboxes/${b.id}`);
     const m = (ms?.mounts ?? ms?.data ?? []).find((x: any) => x.sandbox_id === b.id) ?? {};
@@ -110,7 +123,7 @@ try {
   if (!node.length) throw new Error('no child got a node share');
 
   // rtt: a responder in the parent, a pinger in every node child, all at once.
-  await startJob(parent.id, `python3 - ${R / 5 + 120} <<'EOF'\n${RESPOND}\nEOF`, '/tmp/resp');
+  await startJob(parent.id, `python3 - ${R / 5 + 120} ${node.map((k) => `c${k.i}`).join(',')} ${R} ${process.env.LISTDIR === '1' ? 1 : 0} <<'EOF'\n${RESPOND}\nEOF`, '/tmp/resp');
   for (let i = 0; i < 50; i++) { if ((await exec(parent.id, 'test -f /tmp/responder.ready && echo y')).out.trim() === 'y') break; await sleep(200); }
   await Promise.all(node.map((k) => startJob(k.id, `python3 - c${k.i} ${R} <<'EOF'\n${PING}\nEOF`, '/tmp/ping')));
   const rtts = (await Promise.all(node.map((k) => waitJob(k.id, '/tmp/ping')))).flatMap((s) => JSON.parse(s) as number[]);
