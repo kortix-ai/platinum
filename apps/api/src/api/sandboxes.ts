@@ -2284,8 +2284,7 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   // this protects has not been issued at this point.
   if (execFlood(id, auth)) {
     await brakeShed('ratelimit');
-    c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
-    return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    return sbxRpcRefusal(c, 'process I/O');
   }
   bumpActivity(id);
   return { sbx, auth, id };
@@ -2411,12 +2410,29 @@ function guestTransportError(c: any, e: any): Response {
 const spawnRatePerS = () => envFloat('PT_SPAWN_RATE_PER_S', 5);
 const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 
-// Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code): each
-// is a vsock RPC through the host-agent shared with co-tenants. 50/s sustained,
-// 100 burst — far above any real agent, so only a runaway flood trips it.
-// Per-sandbox (not per-org) so fan-out isn't penalised; admin-exempt.
+// Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code and the
+// /processes family): each is a vsock RPC through the host-agent shared with
+// co-tenants. PT_SBX_RPC_RATE / PT_SBX_RPC_BURST, default 50/s sustained, 100
+// burst — the busiest prod sandbox peaked at 54 stdin writes in one second over
+// a week (2026-10-17), inside the burst. Per-sandbox (not per-org) so fan-out
+// isn't penalised; admin-exempt. Since process I/O left the org mutation budget
+// (writeLimit.ts) this is the limiter that actually answers a per-sandbox flood.
+export const sbxRpcRatePerS = () => envFloat('PT_SBX_RPC_RATE', 50);
+export const sbxRpcBurst = () => envInt('PT_SBX_RPC_BURST', 100);
 export function execFlood(id: string, auth: AuthCtx): boolean {
-  return auth.role !== 'admin' && !rateAllow(`exec:${id}`, 50, 100);
+  if (auth.role === 'admin') return false;
+  const rate = sbxRpcRatePerS();
+  if (rate <= 0) return false;
+  return !rateAllow(`exec:${id}`, rate, sbxRpcBurst());
+}
+
+// The one refusal body every execFlood site answers with: a code SDKs can switch
+// on and the limit that refused (the /processes and /exec sites used to answer a
+// bare {error}, which a client could not tell from any other 429).
+function sbxRpcRefusal(c: any, what: string): Response {
+  c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+  return c.json({ error: `${what} rate limit exceeded for this sandbox`, code: 'rate_limited', bucket: 'sandbox_rpc',
+    limit_per_s: sbxRpcRatePerS(), burst: sbxRpcBurst() }, 429);
 }
 
 // Spawn admission for every endpoint that creates a brand-new billed VM.
@@ -4680,7 +4696,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -7590,7 +7606,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we

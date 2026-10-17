@@ -248,8 +248,12 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
 | `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
-| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
+| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*` — every write EXCEPT process I/O (below); `0` disables. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
+| `PT_ORG_PROC_IO_RATE` | 200 | per-org process I/O req/s: `POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}`. Its own budget so keystrokes do not compete with creates for the 20 write tokens (99.3% of a week's prod refusals were stdin, 2026-10-17; org peak 79/s, so 200 is 2.5x headroom). `0` disables. Admins exempt. 429 body `bucket: "org_proc_io"`. Gauges `platinum_org_proc_io_rate_per_s` / `_burst`. |
+| `PT_ORG_PROC_IO_BURST` | 400 | per-org process I/O burst |
+| `PT_SBX_RPC_RATE` | 50 | per-sandbox guest-RPC req/s, shared by `/exec`, `/run-code`, `/logs` and every `/processes` route (one vsock channel; one bucket so alternating verbs cannot double the budget). `0` disables. Admins exempt. 429 body `bucket: "sandbox_rpc"`. The busiest prod sandbox peaked at 54 stdin writes in one second over a week, inside the burst. |
+| `PT_SBX_RPC_BURST` | 100 | per-sandbox guest-RPC burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
 | `PT_AUTH_MAX_CONC_INTERNAL` | 8 | reserved lane for `/internal/*` + host bootstrap tokens, so a `/v1` flood cannot stop the fleet authenticating |
 | `PT_AUTH_MAX_CONC_SESSION` | 12 | lane for the better-auth session path (`/api/auth/*` and cookie auth) |

@@ -272,6 +272,35 @@ test('POST /stdin base64-encodes the body for the guest and reports the write', 
   expect(close).toBe(false);
 });
 
+test('a per-sandbox stdin flood is refused by the sandbox RPC bucket, with a code', async () => {
+  // Process I/O no longer draws from the org write budget (writeLimit.ts), so this
+  // per-sandbox bucket is now the one that answers a single-sandbox flood. It used
+  // to answer a bare {error} with no code; SDKs could not tell it from any 429.
+  process.env.PT_SBX_RPC_RATE = '1';
+  process.env.PT_SBX_RPC_BURST = '3';
+  try {
+    replies.procStdin = { ok: true, written: 1 };
+    const codes: number[] = [];
+    let refusal: any = null, retryAfter: string | null = null;
+    for (let i = 0; i < 5; i++) {
+      const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'x' });
+      codes.push(r.status);
+      if (r.status === 429 && !refusal) { refusal = await jsonOf(r); retryAfter = r.headers.get('retry-after'); }
+    }
+    expect(codes.filter((c) => c === 200).length).toBe(3);
+    expect(codes.filter((c) => c === 429).length).toBe(2);
+    expect(refusal.code).toBe('rate_limited');
+    expect(refusal.bucket).toBe('sandbox_rpc');
+    expect(refusal.limit_per_s).toBe(1);
+    expect(Number(retryAfter)).toBeGreaterThanOrEqual(1);
+    // a refused write never reached the guest
+    expect(nth('procStdin')).toBe(3);
+  } finally {
+    delete process.env.PT_SBX_RPC_RATE;
+    delete process.env.PT_SBX_RPC_BURST;
+  }
+});
+
 test('POST /signal accepts a name and forwards the number; group stays the guest’s default', async () => {
   replies.procSignal = { ok: true };
   const r = await req('POST', `/${ID}/processes/p_00112233445566aa/signal`, { signal: 'SIGTERM' });

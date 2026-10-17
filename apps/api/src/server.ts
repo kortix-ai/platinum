@@ -24,7 +24,8 @@ import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './auth
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
-import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
+import { orgMutationCounters } from './orgMutationLimit';
+import { orgWriteDecision, orgProcIoCounters } from './writeLimit';
 import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -1678,15 +1679,24 @@ app.use('/v1/*', async (c: any, next: any) => {
   // A volume upload's block PUTs are exempt: they are the bytes of one upload
   // the plan already admitted (each is hash-checked against it), and a 1 GB
   // upload is a thousand of them, which the ceiling would cap at 20 MiB/s.
+  //
+  // Process I/O on a sandbox the caller owns (stdin, resize, signal) draws from its
+  // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
+  // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))) {
-    const d = orgMutationCheck(auth.orgId);
+    const d = orgWriteDecision(auth.orgId, method, c.req.path);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
-      return c.json({
+      return c.json(d.class === 'proc_io' ? {
+        error: `too many process I/O requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
+        code: 'rate_limited',
+        bucket: 'org_proc_io',
+      } : {
         error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
+        bucket: 'org_mutation',
       }, 429);
     }
   }
@@ -2627,6 +2637,13 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_org_mut_burst gauge`,
     `platinum_org_mut_burst ${orgMutationCounters().burst}`,
     `platinum_ratelimit_denied_total{reason="org_mutation"} ${orgMutationCounters().denied}`,
+    `# HELP platinum_org_proc_io_rate_per_s Per-org sustained process I/O rate (stdin/resize/signal) this process is enforcing right now (0 = disabled).`,
+    `# TYPE platinum_org_proc_io_rate_per_s gauge`,
+    `platinum_org_proc_io_rate_per_s ${orgProcIoCounters().ratePerS}`,
+    `# HELP platinum_org_proc_io_burst Per-org process I/O burst this process is enforcing right now.`,
+    `# TYPE platinum_org_proc_io_burst gauge`,
+    `platinum_org_proc_io_burst ${orgProcIoCounters().burst}`,
+    `platinum_ratelimit_denied_total{reason="org_proc_io"} ${orgProcIoCounters().denied}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was

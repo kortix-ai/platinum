@@ -1,0 +1,96 @@
+// Which org-wide write budget a /v1 request draws from (writeLimit.ts).
+//
+// The defect: one 20/s org bucket for every write, so an org's own stdin
+// keystrokes were 99.3% of a week's prod refusals (170,860 of 171,989) and the
+// per-sandbox guard behind it never answered. These pin the new contract.
+//
+// Run: cd apps/api && bun test src/writeLimit.test.ts
+
+import { test, expect, beforeEach } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { orgWriteDecision, writeClass, orgProcIoCounters, __resetWriteLimitForTest } from './writeLimit';
+
+let n = 0;
+const org = () => `org_wl_${++n}_${Math.random().toString(36).slice(2, 8)}`;
+const STDIN = '/v1/sandboxes/sbx_01HZZZZZZZZZZZZZZZZZZZZZZZ/processes/p_0123456789abcdef/stdin';
+const CREATE = '/v1/sandboxes';
+
+beforeEach(() => {
+  for (const k of ['PT_ORG_MUT_RATE', 'PT_ORG_MUT_BURST', 'PT_ORG_PROC_IO_RATE', 'PT_ORG_PROC_IO_BURST']) delete process.env[k];
+  __resetWriteLimitForTest();
+});
+
+/** Send `perS` requests per second for `secs` seconds; return how many were refused. */
+function drive(orgId: string, method: string, path: string, perS: number, secs: number, t0 = 1_000_000): number {
+  let refused = 0;
+  for (let i = 0; i < perS * secs; i++) {
+    const now = t0 + Math.floor((i * 1000) / perS);
+    if (!orgWriteDecision(orgId, method, path, now).ok) refused++;
+  }
+  return refused;
+}
+
+test('process I/O is classified apart from mutations', () => {
+  expect(writeClass('POST', STDIN)).toBe('proc_io');
+  expect(writeClass('POST', STDIN.replace('/stdin', '/resize'))).toBe('proc_io');
+  expect(writeClass('POST', STDIN.replace('/stdin', '/signal'))).toBe('proc_io');
+  // a compat short id and a trailing slash are still process I/O
+  expect(writeClass('POST', '/v1/sandboxes/01hzzzzzzzzzzzzzzzzzzzzzzz/processes/p_ab/stdin/')).toBe('proc_io');
+  // starting or killing a process is a mutation, as is everything else that writes
+  expect(writeClass('POST', '/v1/sandboxes/sbx_x/processes')).toBe('mutation');
+  expect(writeClass('DELETE', '/v1/sandboxes/sbx_x/processes/p_ab')).toBe('mutation');
+  expect(writeClass('POST', '/v1/sandboxes/sbx_x/exec')).toBe('mutation');
+  expect(writeClass('POST', CREATE)).toBe('mutation');
+  expect(writeClass('PUT', '/v1/sandboxes/sbx_x/processes/p_ab/stdin')).toBe('mutation');
+  expect(writeClass('GET', STDIN)).toBe('none');
+});
+
+test('stdin at 60/s on one sandbox for 5 s is never refused by an org budget', () => {
+  // 3x the 20/s mutation rate: under the old single bucket this refused ~2/3.
+  expect(drive(org(), 'POST', STDIN, 60, 5)).toBe(0);
+});
+
+test('mutations are still limited at 20/s sustained, burst 60 (unchanged)', () => {
+  // 60/s for 5 s = 300 requests; the bucket admits 60 + ~20/s*5 = ~160.
+  const refused = drive(org(), 'POST', CREATE, 60, 5);
+  expect(refused).toBeGreaterThan(120);
+  expect(refused).toBeLessThan(160);
+});
+
+test('process I/O keeps an org-wide ceiling: 200/s sustained, burst 400', () => {
+  // 400/s for 5 s = 2000; admitted ~400 + 200*5 = ~1400, so ~600 refused.
+  const o = org();
+  const refused = drive(o, 'POST', STDIN, 400, 5);
+  expect(refused).toBeGreaterThan(450);
+  expect(refused).toBeLessThan(700);
+  expect(orgProcIoCounters().denied).toBe(refused);
+});
+
+test('the two budgets are separate: a stdin flood leaves the org able to create', () => {
+  const o = org();
+  drive(o, 'POST', STDIN, 400, 3);
+  expect(orgWriteDecision(o, 'POST', CREATE, 1_000_000 + 3000).ok).toBe(true);
+});
+
+test('PT_ORG_PROC_IO_RATE=0 disables the process I/O ceiling; garbage keeps the default', () => {
+  process.env.PT_ORG_PROC_IO_RATE = '0';
+  expect(drive(org(), 'POST', STDIN, 1000, 2)).toBe(0);
+  process.env.PT_ORG_PROC_IO_RATE = '200/s';
+  expect(orgProcIoCounters().ratePerS).toBe(200);
+});
+
+// The decision is applied in a Hono middleware no unit test reaches without the
+// control plane, so the call site is pinned by source.
+const SERVER = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+
+test('the /v1 write middleware decides through orgWriteDecision and names the bucket', () => {
+  const i = SERVER.indexOf('too many process I/O requests for this org');
+  expect(i, 'the process I/O refusal must exist').toBeGreaterThan(-1);
+  const site = SERVER.slice(Math.max(0, i - 1200), i + 400);
+  expect(site).toContain('orgWriteDecision(auth.orgId, method, c.req.path)');
+  expect(site).toContain("bucket: 'org_proc_io'");
+  expect(site).toContain("bucket: 'org_mutation'");
+  expect(site).toContain("await brakeShed('ratelimit')");
+  expect(SERVER).toContain('platinum_org_proc_io_rate_per_s');
+});
