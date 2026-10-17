@@ -8,6 +8,8 @@
 import { Hono } from 'hono';
 import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { withRetry } from '../db/retry';
+import { isTransientDbConnectionError } from '../dbErrors';
 import { sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
@@ -29,7 +31,7 @@ import {
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
 import { scheduleDriveSync } from '../vol/driveSync';
-import { templateVolumeSupport } from '../vol/mounts';
+import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { hostVolV } from '../vol/fastack';
 import {
   awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
@@ -698,6 +700,42 @@ function mountParam(c: any): string {
  * host's plumbing (the hypervisor, the volume daemon, the guest agent) and
  * stays in the command row for operators; the caller gets what to do next.
  */
+// ── attach replay ─────────────────────────────────────────────────────────
+
+type AttachSpec = { volumeId: string; mountPath: string; subPath: string; readOnly: boolean; pinnedCommitId: string | null };
+
+/** Attach states a replay answers with; one unmounting or unflushed is leaving, so a new attach is a clash. */
+const REPLAYABLE_STATES = new Set(['pending', 'mounted', 'pulling']);
+
+/** Whether a live mount row is exactly the attach being asked for. */
+export function sameMountSpec(row: Pick<MountRow, 'volumeId' | 'mountPath' | 'subPath' | 'readOnly' | 'pinnedCommitId' | 'state'>, want: AttachSpec): boolean {
+  return REPLAYABLE_STATES.has(row.state) && row.volumeId === want.volumeId && row.mountPath === want.mountPath
+    && (row.subPath ?? '') === want.subPath && row.readOnly === want.readOnly && (row.pinnedCommitId ?? null) === want.pinnedCommitId;
+}
+
+/**
+ * The pre-check before prepareMounts: resolves the request's volume and ref
+ * the way prepareMounts would, without its waits. A ref that has moved since
+ * the first attach (a retagged tag) is a different mount, so it still clashes.
+ */
+async function isSameAttach(orgId: string, row: MountRow, req: { volume: string; subdir: string; readOnly: boolean; ref?: string }): Promise<boolean> {
+  if (!REPLAYABLE_STATES.has(row.state)) return false;
+  const vol = await resolveVolume(orgId, req.volume);
+  if (!vol || vol.id !== row.volumeId) return false;
+  const pinned = req.ref ? (await resolveRef(vol, req.ref))?.id ?? null : null;
+  if (req.ref && !pinned) return false;
+  return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned });
+}
+
+/** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
+async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean) {
+  const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
+  if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
+  const [row] = await mountsWithNames(eq(volumeMounts.id, mountId));
+  const settled = cmd?.status === 'done' || (!cmdId && row?.state === 'mounted');
+  return c.json(row, settled ? (replayed ? 200 : 201) : 202);
+}
+
 function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
   const r = (cmd.result ?? {}) as Record<string, any>;
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
@@ -803,18 +841,35 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
     const ref = mountRef(body.ref, readOnly, 'ref');
-    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir: normalizeSubdir(body.subdir), ref }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
+    const subdir = normalizeSubdir(body.subdir);
+    // A retry of an attach that already landed (its response lost to a dropped
+    // connection, a timeout or a 503) answers with that mount, before
+    // prepareMounts pays the departing-writer and sub_path waits again.
+    const live = await findSandboxMount(sbx.id, mountPath);
+    if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref })) {
+      return answerAttach(c, live.id, live.commandId, true);
+    }
+    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir, ref }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
       return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
     }
     const limit = Math.min(MAX_MOUNTS_PER_SANDBOX, volLimits(auth.orgId).volMaxMountsPerSandbox);
     let hostId = '';
-    const out = await db.transaction(async (tx: any) => {
+    // Retrying the whole transaction on a dropped connection is safe because
+    // of the replay check inside it: a first try whose COMMIT landed before
+    // the drop leaves its row, and the second try answers with that row.
+    const out = await withRetry(() => db.transaction(async (tx: any) => {
       const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
-      const live = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
-      if (live.length >= limit) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${limit} volume mounts`, { limit: 'mounts', max: limit });
-      const clash = live.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+      const liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      if (liveRows.length >= limit) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${limit} volume mounts`, { limit: 'mounts', max: limit });
+      const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+      // The same attach racing itself (a client retry while the first is in
+      // flight): the sandbox row lock serialized them, so this one sees the
+      // first one's row and answers with it rather than a 409.
+      if (clash && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null })) {
+        return { row: clash, cmd: clash.commandId as string | null, replayed: true };
+      }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
@@ -824,14 +879,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
-      return { row, cmd };
-    });
+      return { row, cmd: cmd as string | null, replayed: false };
+    }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
+    if (out.replayed) return answerAttach(c, out.row.id, out.cmd, true);
     wakeHost(hostId);
     await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly } });
-    const cmd = await waitForCommand(out.cmd, MOUNT_WAIT_MS);
-    if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
-    const [row] = await mountsWithNames(eq(volumeMounts.id, out.row.id));
-    return c.json(row, cmd?.status === 'done' ? 201 : 202);
+    return answerAttach(c, out.row.id, out.cmd, false);
   }))
 
   .delete('/:id/volumes/:mount', wrap(async (c) => {
