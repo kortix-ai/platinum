@@ -249,3 +249,127 @@ git and npm.
 - **The first `POLL`** of each mount costs a guest Go program one
   non-preemptible round trip (the server answers ENOSYS once, and the
   kernel remembers).
+
+## P1a results (October 2026)
+
+nodefs is now built for a real node. It is still a library; the
+per-sandbox listener, vold and the control plane come in P1b to P1d.
+
+**Transport.** Cloud Hypervisor's hybrid vsock is stream-only, so every FUSE
+message now travels in a nodefswire frame: a 24-byte versioned header
+(length, type, seq, ack) and then the message. The two modules each carry a
+byte-identical copy (`hosts/invm-agent/internal/nodefswire`,
+`hosts/host-agent/internal/nodefs/nodefswire`), and
+`TestGuestRelayCopyIsCurrent` checks that they still match. go-fuse still
+reads one message at a time, from an internal seqpacket pair per session.
+After the handshake, both ends switch the socket to blocking calls on their
+own threads. Through Go's netpoller, every frame cost a park and a wakeup
+that had to wait for a free P. On a 2-vCPU node that added about 200 µs per
+round trip (stat took 255 µs instead of 60 µs).
+
+**Reconnect, exactly once.** A session outlives its connections:
+
+- Every request has a Seq. The server owns a request as soon as it reads
+  it, and it acknowledges it.
+- The relay keeps every request that is not yet acknowledged. After a
+  reconnect it resends only what follows the server's Seq in WELCOME, and
+  the server drops duplicates.
+- Replies work the same way in the other direction: the server keeps them
+  until the relay acknowledges them. These kept replies are the reply cache.
+- So no request reaches go-fuse twice. That covers CREATE, RENAME, UNLINK,
+  MKDIR, an O_APPEND WRITE, and FORGET, which has no reply.
+- A lost connection never fails a call. The relay redials with backoff for
+  `ReconnectWindow` (default 30 s). After that, or as soon as the server
+  refuses the session, it aborts the mount: callers get ENOTCONN.
+
+**What a guest keeps across a disconnect:**
+
+- Within `Linger` (default 60 s), everything: nodes, open handles, locks,
+  and files that a peer deleted while this guest had them open.
+- After `Linger` the session goes dormant. Its host fds close, which
+  releases its locks. On the next use, each open file is reopened by the
+  node's current path, and only if that path still names the same inode
+  (number and birth time). A file that was deleted or replaced in the
+  meantime answers ESTALE from then on. Locks are not reacquired, as after an
+  NFS server reboot without lock recovery.
+- After `DormantTTL` (default 24 h), or when the server restarts, the session
+  is gone. A resume is then refused and the relay aborts the mount, so P1d
+  must remount.
+
+**Auth.** `Config.Authorize(peer)` returns the attachments a peer may use,
+as (id, root, subdir, read-only). The peer label is whatever the caller
+says the connection is: in P1d, the per-sandbox listener it arrived on. The
+guest never supplies it. The HELLO names an attachment id, and anything not
+granted is refused. A resume must come from the same peer, with the
+session's 128-bit token, and must still be authorized. A changed grant ends
+the session.
+
+**Fairness.** At most `MaxInFlight` (default 64) requests per session are
+with go-fuse at once. The rest wait in the session's queue, which holds up
+to `MaxQueued` (8 MiB); past that, the guest's connection is not read. Under
+a flood of 64 readers from guest A with a limit of 4, A peaked at 4 in
+flight, and B's stat stayed answered (p50 3 ms, p99 under 120 ms on a
+2-vCPU VM where both guests share the CPU).
+
+**xattrs.** Only `user.*` is served, on files and directories. Every other
+namespace answers EOPNOTSUPP. The relay answers a GETXATTR outside `user.*`
+itself, so the security.capability query the kernel makes before every
+write costs no round trip.
+
+**Found and fixed:**
+
+- **go-fuse panics on a short request.** A request shorter than its
+  opcode's struct, or a READ or xattr request asking for a multi-GiB reply
+  buffer, crashed host-agent (`slice bounds out of range` in
+  `handleRequest`). It also crashed every other guest's session with it.
+  `guard_linux.go` checks each opcode's size and caps before go-fuse sees
+  the request. The framing fuzz found this bug.
+- **A created file's handle belonged to its directory's node** (P0). Its
+  invalidations named the directory, and a reopen would have opened the
+  directory's path.
+
+**Tests** (`go test ./internal/nodefs/...`, real FUSE in a VM):
+
+- All P0 tests pass over the stream framing. With the new tests, that is
+  27 tests and a fuzz seed corpus (plus the latency bench), and 8 in
+  nodefsrelay.
+- The suite passed 3× in a row and once under `-race`.
+- Disconnect fuzz: 4 workers ran create O_EXCL, pwrite, append, rename
+  NOREPLACE, unlink, mkdir, rmdir and fsync while the connection was cut at
+  random points from either side, including mid-handshake and mid-frame.
+  At **10 000 disconnects** (`NODEFS_FUZZ_DISCONNECTS=10000`; the default
+  is 300), the result was 10 649 ops, 0 lost, 0 duplicated, and no hung
+  caller. The host tree matched the model.
+- Framing fuzz: 300 hostile connections. Each one ended only its own
+  session. The server and a good guest on the same hub carried on.
+
+**Numbers.** These come from a 2-vCPU dev sandbox VM (kernel 6.8) over an
+AF_UNIX stream socketpair. P0's code was run on the same VM for comparison.
+The VM is noisy: runs vary by about 1.5×.
+
+| Measure | P1a stream p50 / p99 | P0 seqpacket p50 / p99 |
+|---|---|---|
+| A write+close 200 B → B open+read sees it | 1.25–1.9 ms / 2.3–3.3 ms | 1.0 ms / 1.9–2.2 ms |
+| B stat | 69–121 µs / 260–280 µs | 50–80 µs / 180–230 µs |
+| A create+write 200 B+close | 0.63–0.96 ms / 1.4–2.0 ms | 0.47–0.49 ms / ~1.0 ms |
+| B open+read 1 MiB | 165–210 MiB/s | 240–260 MiB/s |
+| B sequential read 64 MiB | 390–510 MiB/s | 730–790 MiB/s |
+| A sequential write 64 MiB | 310–400 MiB/s | 460–610 MiB/s |
+
+The P1a gate is write→read p50 < 2 ms and p99 < 20 ms on real vsock. This
+VM passes it over a socketpair. Each round trip now costs two more thread
+hops than P0: server reader to go-fuse, and go-fuse to the reply pump. That
+is most of the remaining gap, and the throughput cost too.
+
+**Not done in P1a:**
+
+- The real vsock listener per sandbox. `Hub.Serve(ln, peer)` exists; the
+  wiring is P1d.
+- Measuring on a real vsock node.
+- Pause handling. A paused guest whose connection stays open never
+  detaches, so it holds its locks until resume.
+- Session state does not survive a server restart.
+- No keepalive. A peer that is wedged but still connected is not noticed.
+- An INTERRUPT queued behind a full `MaxQueued` waits.
+- go-fuse still prints "Short read" to the global logger when a session
+  ends.
