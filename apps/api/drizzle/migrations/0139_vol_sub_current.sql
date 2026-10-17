@@ -16,8 +16,4 @@
 -- what the device serves (the host reports it, merges diff against it, GC
 -- pins it); every write of a different mounted commit clears this column.
 --
--- THIS LANE, NOT drizzle/migrations/: an expand-only ADD COLUMN IF NOT EXISTS,
--- no default and no NOT NULL, so no rewrite and only a catalogue lock; safe to
--- apply before the code that reads it, and re-runnable (db-migrations.yml
--- re-applies this lane).
-ALTER TABLE "volume_mounts" ADD COLUMN IF NOT EXISTS "sub_current_commit_id" text;
+ALTER TABLE "volume_mounts" ADD COLUMN "sub_current_commit_id" text;

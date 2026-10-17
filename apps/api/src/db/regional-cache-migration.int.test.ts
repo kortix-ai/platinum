@@ -615,9 +615,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0137 (sandboxes.env_var_keys/env_version and the
   // sandboxes_env_derived trigger, env_vars off the hot path): 1792152651662.
   //
+  // Moved for 0138/0139 (volume_drive_log.commit_sub_path,
+  // volume_mounts.sub_current_commit_id): 1792200407774.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792152651662);
+  expect(finalMigration.folderMillis).toBe(1792200407774);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
