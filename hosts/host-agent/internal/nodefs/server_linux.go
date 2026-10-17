@@ -161,7 +161,8 @@ type Session struct {
 	ch     channel
 
 	filesMu sync.Mutex
-	files   map[*file]struct{}
+	files   map[*file]struct{}      // nil once torn down
+	dirs    map[*dirStream]struct{} // nil once torn down
 
 	events  chan event
 	dropped atomic.Uint64
@@ -357,6 +358,7 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		rootFd:   rootFd,
 		rootDev:  st.Dev,
 		files:    make(map[*file]struct{}),
+		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
 		done:     make(chan struct{}),
 		served:   make(chan struct{}),
@@ -527,11 +529,16 @@ func (s *Session) tearDown() {
 		s.hub.leave(s)
 		close(s.teardown)
 		s.filesMu.Lock()
-		files := s.files
-		s.files = nil
+		files, dirs := s.files, s.dirs
+		s.files, s.dirs = nil, nil
 		s.filesMu.Unlock()
 		for f := range files {
 			f.close()
+		}
+		// go-fuse closes a directory stream only on RELEASEDIR, which a
+		// guest that went away never sends.
+		for d := range dirs {
+			d.close()
 		}
 	})
 }
@@ -643,17 +650,42 @@ func (s *Session) removeFile(f *file) {
 	}
 }
 
+func (s *Session) addDir(d *dirStream) bool {
+	s.filesMu.Lock()
+	defer s.filesMu.Unlock()
+	if s.dirs == nil {
+		return false
+	}
+	s.dirs[d] = struct{}{}
+	return true
+}
+
+func (s *Session) removeDir(d *dirStream) {
+	s.filesMu.Lock()
+	defer s.filesMu.Unlock()
+	if s.dirs != nil {
+		delete(s.dirs, d)
+	}
+}
+
 // suspendFiles closes the host fd of every open file (releasing its locks)
-// and leaves the file to be reopened by path on its next use.
+// and directory, and leaves each to be reopened by path on its next use.
 func (s *Session) suspendFiles() {
 	s.filesMu.Lock()
 	files := make([]*file, 0, len(s.files))
 	for f := range s.files {
 		files = append(files, f)
 	}
+	dirs := make([]*dirStream, 0, len(s.dirs))
+	for d := range s.dirs {
+		dirs = append(dirs, d)
+	}
 	s.filesMu.Unlock()
 	for _, f := range files {
 		f.suspend()
+	}
+	for _, d := range dirs {
+		d.suspend()
 	}
 }
 

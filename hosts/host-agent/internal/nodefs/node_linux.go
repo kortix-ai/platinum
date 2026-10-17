@@ -566,12 +566,13 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		if err != nil {
 			return fs.ToErrno(err)
 		}
-		var e syscall.Errno
-		ds, e = fs.NewLoopbackDirStreamFd(fd)
-		if e != 0 {
-			unix.Close(fd)
+		d := newDirStream(n, fd)
+		if !n.s.addDir(d) {
+			d.close()
+			return syscall.EIO // torn down while the open was in flight
 		}
-		return e
+		ds = d
+		return 0
 	})
 	return ds, errno
 }
