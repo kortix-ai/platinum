@@ -140,3 +140,112 @@ gated by the fan-out E2E (`verify/good-volumes/e2e/fanout/parent-children.ts`).
 - **FUSE metadata cost.** Small-file-heavy work (git, npm) is slower over any FUSE than on a local ext4; `share: "private"` stays for it. P0 measures it.
 - **Host server as a new failure point.** It runs inside host-agent's restart handoff like vold; a server restart is a channel reconnect, never a guest hang (no D-state: the guest FUSE daemon answers `EIO`/retries on a timeout, it does not block forever).
 - **Cross-node semantics stay eventual.** Same-node is strong; across nodes it is still per-file last-writer-wins. Placement makes the strong case the common one.
+
+## P0 results (October 2026)
+
+The nodefs spike exists as a library with tests. It is not yet wired into
+vold, the control plane or mount commands.
+
+- Guest: `hosts/invm-agent/internal/nodefsrelay`. It mounts `fuse.nodefs`
+  on the guest's own `/dev/fuse` and copies FUSE messages 1:1 to a
+  `SOCK_SEQPACKET` socket, with 4 copiers per direction. Notifications get a
+  writer of their own. A lost channel aborts the connection through fusectl,
+  so callers get `ENOTCONN` and never hang.
+- Host: `hosts/host-agent/internal/nodefs`. It runs on go-fuse v2.11.0
+  (`fuse.NewServer` with the magic mountpoint `/dev/fd/N` serves a socket
+  as-is, with splice and passthrough off). The node type is ours; file
+  handles are go-fuse's `LoopbackFile`.
+- Tests run the real relay against the real server over an `AF_UNIX`
+  seqpacket socketpair (the same message semantics as vsock seqpacket) in a
+  privileged container. They are `go test ./internal/nodefs/`
+  (`NODEFS_BENCH=1` for the numbers) and `go test ./internal/nodefsrelay/`.
+  Result: 18 + 4 tests, green 15× in a row and 5× under `-race`.
+
+**What works, tested between two guests on one root:**
+
+- write+close → open+read visibility: 0 stale reads in 2000 rounds, with
+  same-size rewrites, growing files, rename-over and delete/recreate.
+- `O_APPEND` from 8 writers across 2 guests: no lost or torn lines.
+- `flock`, `F_GETLK`, `F_SETLK`, `F_SETLKW` conflict across guests.
+- A vanished guest's locks are released.
+- A read-only root refuses 12 kinds of change with `EROFS`.
+- A subdir root survives a hostile raw-FUSE client: `..`, names containing
+  `/`, walking or opening through symlinks, a directory swapped for a
+  symlink, a bind mount under the root, device `MKNOD`, opening a FIFO,
+  `LINK` of a forged nodeid.
+- New files are owned by the calling guest uid.
+
+**Numbers.** These come from Docker Desktop on an Apple-silicon Mac (arm64,
+12 vCPU, kernel 6.10) over a unix socketpair, not vsock on a node, so treat
+them as the transport-free cost:
+
+| Measure (n = 2000 unless noted) | p50 | p99 |
+|---|---|---|
+| A write+close 200 B → B open+read sees it | 0.81 ms | 2.0–2.3 ms |
+| B `stat` (file attrs never cached) | 66 µs | 110 µs |
+| A create+write 200 B+close a new file | 0.43–0.48 ms | 0.7–1.4 ms |
+| B open+read 1 MiB+close (n = 200) | 1.25 ms (~790 MiB/s) | 3.2–3.6 ms |
+| B sequential read 64 MiB | ~1.8–1.9 GiB/s | |
+| A sequential write 64 MiB | 0.55–0.93 GiB/s | |
+
+The P0 gate is p50 < 2 ms and p99 < 20 ms, and both pass before vsock is
+added. Against the host file system directly, small-file create is about
+30× slower and stat goes from about 1 µs to about 65 µs. That is the FUSE
+metadata cost the Risks section predicts; `share: "private"` stays for
+git and npm.
+
+**What P0 learned and fixed:**
+
+- **Notification deadlock in the relay.** `FUSE_NOTIFY_INVAL_INODE` waits
+  for the page lock of a READ in flight. With every copier blocked in a
+  notification, that READ's reply could never be delivered. Notifications
+  now get a writer of their own.
+- **No `AUTO_INVAL_DATA`.** With file attrs uncached, it sent a GETATTR
+  before every `read(2)`, which made 1 MiB reads take 8 ms instead of
+  1 ms. Close-to-open holds without it.
+- **Inode numbers are recycled at once.** go-fuse merges nodes by
+  (ino, gen), so the node's generation is the inode's birth time.
+- **go-fuse substitutes handles.** For a GETATTR that carries no file
+  handle, go-fuse fills in any handle that is still open. That made a
+  just-deleted file stat as present while its RELEASE was still in flight.
+  Such GETATTRs are now answered by path.
+- **Test-only self-deadlock.** Go's `os.Open` of a FUSE file issues a FUSE
+  POLL from non-preemptible runtime code. In one process that is both
+  client and server, a GC stop-the-world then deadlocks. The tests use raw
+  syscalls on mounts. Guest programs talk to a server on another machine,
+  so production cannot hit this.
+
+**Open issues (P1 and later):**
+
+- **Reconnect after pause/resume or a host-agent restart.** The relay
+  aborts today. P1 must keep `/dev/fuse` open and reconnect, re-walking
+  nodes by path on the new session. The tree is path-based already and
+  holds no host fds, so a node survives a reconnect as long as its path
+  exists. Open file handles must be reopened by path, and locks are lost,
+  so they need a policy.
+- **Inode identity across hosts.** Replicas of one volume on two nodes
+  have the same paths but different inode numbers and birth times. Moving a
+  guest (cross-host resume) therefore means nodeids go stale, which ESTALE
+  plus re-lookup handles for names but not for open handles. Within a host,
+  a recycled inode number inside one coarse clock tick still aliases.
+  ext4's `FS_IOC_GETVERSION` fixes that but costs an open per lookup.
+- **Invalidations are asynchronous.** Correctness does not depend on them
+  (attrs uncached, ESTALE re-walks). A reader that keeps a file open sees an
+  in-place rewrite once the notification lands (≤ 3 ms in tests). A paused
+  guest's queue (4096) drops entries; the count is exposed as
+  `Session.Dropped`.
+- **`fstat(2)` of a file another guest deleted.** While this guest has the
+  file open, `fstat` returns `ESTALE`, as on NFS without silly rename. The
+  kernel sends no handle for `stat` or `fstat`, so the server cannot tell
+  them apart. Reads and writes through the fd keep working.
+- **Locks are OFD locks on the host fd.** Two opens of a file in one guest
+  process conflict, whereas POSIX locks would not. Closing one fd does not
+  drop the locks taken through another. A guest `F_SETLKW` that gets
+  interrupted keeps the host thread waiting until the lock is granted.
+- **Hardening still missing:** xattrs are not served (ENOSYS, which also
+  saves a GETXATTR per write); no per-org channel auth by CID; no limit on
+  inodes or handles per guest; go-fuse prints "Short read" to the global
+  logger on every channel close.
+- **The first `POLL`** of each mount costs a guest Go program one
+  non-preemptible round trip (the server answers ENOSYS once, and the
+  kernel remembers).
