@@ -693,7 +693,7 @@ async function settleStuckMountCommands(): Promise<void> {
        AND m.updated_at < now() - interval '2 minutes'
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
-          WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull')
+          WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull', 'volume.share.detach')
             AND c.status IN ('pending', 'in_progress') AND c.payload->>'mountId' = m.id)
     RETURNING m.id
   `) as Array<{ id: string }>;
