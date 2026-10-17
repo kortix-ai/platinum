@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -52,7 +53,16 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 	if res, err := g.cachedSub(ctx, dir, r.OrgID); err == nil {
 		return res, nil
 	}
-	unlock := g.lock(r.VolumeID)
+	// Locked on this one image, not on the volume. The volume lock is the one
+	// Merge holds for a whole batch, and a build only reads the commit (which
+	// is immutable) and writes its own sub/<commit>/<subPath> key and
+	// content-addressed blocks, so it has nothing to order against a merge.
+	// Under that lock, 40 children's derivations of a new head queued ahead
+	// of the next merge, and every child's write waited for all of them.
+	unlock, err := g.subs.lock(ctx, r.VolumeID, dir)
+	if err != nil {
+		return nil, batchFailed(err)
+	}
 	defer unlock()
 	// Looked again under the lock: a second request for the same image waits
 	// here while the first builds it. Building it again would rewrite the
@@ -152,6 +162,77 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 		return nil, err
 	}
 	return &SubImageResult{ImageSha: co.Commit.ImageSha, IndexSha: co.Commit.IndexSha, SizeBytes: co.Commit.SizeBytes, ContentBytes: content}, nil
+}
+
+// subBuildsPerVolume bounds one volume's concurrent sub_path builds: each
+// runs its own pt-volfs over a scratch copy, and a head move asks for one per
+// child mount at once.
+const subBuildsPerVolume = 4
+
+// subLocks hands out a mutex per derived image (its cache dir) and a slot of
+// its volume's build budget. Entries are dropped when the last holder or
+// waiter leaves, so a long-lived gateway does not keep one per commit.
+type subLocks struct {
+	mu    sync.Mutex
+	imgs  map[string]*subLock
+	slots map[string]*subSlots
+}
+
+type subLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type subSlots struct {
+	ch   chan struct{}
+	refs int
+}
+
+// lock waits for the image's mutex, then for a build slot of its volume. A
+// context that ends while waiting returns its error and holds nothing.
+func (l *subLocks) lock(ctx context.Context, volumeID, dir string) (func(), error) {
+	l.mu.Lock()
+	if l.imgs == nil {
+		l.imgs, l.slots = map[string]*subLock{}, map[string]*subSlots{}
+	}
+	im := l.imgs[dir]
+	if im == nil {
+		im = &subLock{}
+		l.imgs[dir] = im
+	}
+	im.refs++
+	sl := l.slots[volumeID]
+	if sl == nil {
+		sl = &subSlots{ch: make(chan struct{}, subBuildsPerVolume)}
+		l.slots[volumeID] = sl
+	}
+	sl.refs++
+	l.mu.Unlock()
+	release := func(slot bool) {
+		if slot {
+			<-sl.ch
+		}
+		l.mu.Lock()
+		if im.refs--; im.refs == 0 {
+			delete(l.imgs, dir)
+		}
+		if sl.refs--; sl.refs == 0 {
+			delete(l.slots, volumeID)
+		}
+		l.mu.Unlock()
+	}
+	im.mu.Lock()
+	select {
+	case sl.ch <- struct{}{}:
+	case <-ctx.Done():
+		im.mu.Unlock()
+		release(false)
+		return nil, ctx.Err()
+	}
+	return func() {
+		im.mu.Unlock()
+		release(true)
+	}, nil
 }
 
 func trimSub(p, sub string) string {
