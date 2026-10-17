@@ -213,6 +213,8 @@ try {
   checks.readable_with_no_sandbox = out.file_api_results >= total;
   await del(p2.id); owned.delete(p2.id);
   out.child_errors = childErrors;
+  // Every child must finish: one that failed is a sandbox an agent lost.
+  checks.every_child_succeeded = childErrors.length === 0 || `${childErrors.length} failed`;
 } catch (e: any) { out.fatal = e.message; log('FATAL', e.stack ?? e.message); }
 finally {
   watching = false;
