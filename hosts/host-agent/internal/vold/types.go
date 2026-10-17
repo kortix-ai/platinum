@@ -55,6 +55,12 @@ type Policy struct {
 	WriteBehind bool `json:"writeBehind,omitempty"`
 	// FlushDebounceMs overrides the host's guest-FLUSH debounce when set.
 	FlushDebounceMs int64 `json:"flushDebounceMs,omitempty"`
+	// DriveLogFlushGapMinMs and DriveLogFlushGapMaxMs override the spacing of
+	// a drive-log mount's flush commits (driveLogFlushGap) when set, so the
+	// control plane can trade edit latency against merge load per volume
+	// without a host rollout.
+	DriveLogFlushGapMinMs int64 `json:"driveLogFlushGapMinMs,omitempty"`
+	DriveLogFlushGapMaxMs int64 `json:"driveLogFlushGapMaxMs,omitempty"`
 	// SyncBudgetMs (a root disk's policy): a cadence commit whose guest sync
 	// took longer than this found a guest writing hard. Freezing it then
 	// would stall its writers behind everything still dirty, so the commit

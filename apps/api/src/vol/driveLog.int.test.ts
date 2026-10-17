@@ -357,3 +357,30 @@ dbTest('a sub_path writer appends volume-absolute paths, and an older reader get
     await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
   }
 });
+
+// The flush-commit spacing is the control plane's to set: it rides in a
+// drive-log mount's policy when configured, and nowhere else.
+dbTest('vol.drive_log_flush_gap_* reach a drive-log mount\'s policy, and only when set', async () => {
+  const { volMountPayload } = await import('./mounts');
+  const { K, resetConfig, setConfig } = await import('../config');
+  const row = { id: newMountId(), orgId, volumeId: volumeId || newVolumeId(), subPath: '', readOnly: false, mountPath: '/data', generation: 1 } as any;
+  const ref = { commitId: 'vc_x', imageSha: 'i', indexSha: 'x', sizeBytes: 1 };
+  const by = 'driveLog.int flush gap';
+  try {
+    const unset = volMountPayload(row, ref, 7, 'drive').policy;
+    expect(unset.driveLog).toBe(true);
+    expect(unset.driveLogFlushGapMinMs).toBeUndefined();
+    expect(unset.driveLogFlushGapMaxMs).toBeUndefined();
+    await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS, 100, by);
+    await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS, 600, by);
+    const set = volMountPayload(row, ref, 7, 'drive').policy;
+    expect([set.driveLogFlushGapMinMs, set.driveLogFlushGapMaxMs]).toEqual([100, 600]);
+    // Not a drive-log mount: a read-only view, a git-mode volume, an old host.
+    for (const p of [volMountPayload({ ...row, readOnly: true }, ref, 7, 'drive').policy, volMountPayload(row, ref, 7, 'git').policy, volMountPayload(row, ref, 4, 'drive').policy]) {
+      expect(p.driveLogFlushGapMinMs).toBeUndefined();
+    }
+  } finally {
+    await resetConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS, by);
+    await resetConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS, by);
+  }
+});

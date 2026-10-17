@@ -442,6 +442,8 @@ export type VolPolicy = {
   syncBudgetMs?: number; maxDeferMs?: number;
   /** A writable drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts); a sub_path one from VOL_V_DRIVE_LOG_SUBDIR. */
   driveLog?: boolean;
+  /** A drive-log mount's flush-commit spacing (vold driveLogFlushGap); absent = the host default. */
+  driveLogFlushGapMinMs?: number; driveLogFlushGapMaxMs?: number;
 };
 
 /**
@@ -500,6 +502,11 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/');
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/'
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
+  if (policy.driveLog) {
+    const lo = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS), hi = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS);
+    if (lo > 0) policy.driveLogFlushGapMinMs = lo;
+    if (hi > 0) policy.driveLogFlushGapMaxMs = hi;
+  }
   return {
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,

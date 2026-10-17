@@ -408,7 +408,14 @@ const driveLogMergesInFlight = 64
 // by the backlog, a mount's commits keep its edits flowing onto the log
 // while the merge keeps up, and slow down with it when it does not.
 func (m *Mount) driveLogFlushGap() time.Duration {
-	return min(driveLogFlushGapMin*time.Duration(max(1, len(m.pendingJobs()))), driveLogFlushGapMax)
+	lo, hi := driveLogFlushGapMin, driveLogFlushGapMax
+	if ms := m.st.Policy.DriveLogFlushGapMinMs; ms > 0 {
+		lo = time.Duration(ms) * time.Millisecond
+	}
+	if ms := m.st.Policy.DriveLogFlushGapMaxMs; ms > 0 {
+		hi = time.Duration(ms) * time.Millisecond
+	}
+	return min(lo*time.Duration(max(1, len(m.pendingJobs()))), max(hi, lo))
 }
 
 const (

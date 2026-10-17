@@ -129,3 +129,25 @@ locality without moving running VMs.
 
 At 40 concurrent subdir children: child write → parent sees it p50 ≤ 3 s, p99 ≤ 8 s;
 attach p90 ≤ 3 s; 0 attach 503s reaching the client; every E2E check true.
+
+## Results on Development (after #1653)
+
+The E2E runs from a driver sandbox on dev (a laptop that sleeps voids runs:
+the harness now reports `client_paused_ms` and voids them). Dev's two hosts
+hold about 30 children next to their other tenants, so dev runs use X=28 and
+`MIN_SHARED=28`; the 32+ bar needs Staging.
+
+| Date | Children | Mode | Checks | write → parent p50 / p99 | exec p99 | volume-API 503s |
+|---|---|---|---|---|---|---|
+| 2026-10-17 dev, old code | ~35 | subdir | capacity failures | 6.7 s / 26 s (max) | 4.8 s | 122 retried |
+| 2026-10-17 dev, #1653 | 28 (peak 30-31 mounts) | subdir ×3 | all true | 2.9-3.7 s / 10.6-15.2 s | 0.9-4.5 s | 0 |
+| 2026-10-17 dev, #1653 | 28 (peak 29-30 mounts) | whole ×3 | all true | 4.0-5.6 s / 8.6-12.1 s | 2.2-2.5 s | 0 |
+
+Where the remaining time goes, from the parent's host commands
+(`/internal/admin/commands.json`): fan-out → pickup p50 40-70 ms, pickup →
+applied p50 40-140 ms. The rest is on the writer: a drive-log mount spaces its
+flush commits by `driveLogFlushGap` (500 ms per merge still waiting, at most
+2 s), so with 1-4 merges pending a child's `sync` waits 0.5-2 s before its
+commit starts. That spacing is now a control-plane setting
+(`vol.drive_log_flush_gap_min_ms` / `_max_ms`), to be tuned against merge load
+on dev.
