@@ -1,0 +1,212 @@
+/* ───────────────────────────────────────────────────────────────────────
+ * Sign-in split screen. The left pane mirrors the landing's journey pane
+ * 1:1 — 42% wide, hairline divider, wordmark in the 60px top band, a SCALE
+ * readout mirrored across it, quiet link + quote on the bottom baseline —
+ * so "Sign in →" on the landing lands in the same world.
+ * Dark-only by design (the sign-in screen never takes the light theme).
+ * ─────────────────────────────────────────────────────────────────────── */
+
+.pt-login {
+  display: flex;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: #0a0a0c;
+}
+
+.pt-login-main {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 20px;
+}
+
+.pt-launch {
+  position: sticky;
+  top: 0;
+  width: 42%;
+  height: 100vh;
+  height: 100dvh;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #0a0a0c;
+  border-right: 1px solid #1e1e22;
+  font-family: var(--font-jetbrains), var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  letter-spacing: -0.005em;
+}
+
+/* the canvas fades in on its first painted frame — never a black flash */
+.pt-launch-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  opacity: 0;
+  transition: opacity 0.9s ease;
+}
+.pt-launch-stage.is-live { opacity: 1; }
+.pt-launch-stage canvas { display: block; width: 100%; height: 100%; }
+
+/* same subtle depth as the landing's .pt-vignette, plus a soft top fade so
+ * the wordmark band never fights the mast */
+.pt-launch-vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(10, 10, 12, 0.55) 0%, rgba(10, 10, 12, 0) 12%),
+    radial-gradient(ellipse at 50% 45%, rgba(167, 139, 250, 0.05) 0%, transparent 55%),
+    radial-gradient(ellipse at 50% 120%, rgba(10, 10, 12, 0) 40%, rgba(10, 10, 12, 0.6) 100%);
+}
+
+.pt-launch-head {
+  position: relative;
+  z-index: 3;
+  height: 60px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 28px 0 32px;
+}
+.pt-launch-mark { color: #f4f4f7; }
+
+.pt-launch-hud {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  text-align: right;
+  pointer-events: none;
+}
+.pt-launch-label {
+  margin-bottom: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: #a4a4ac;
+}
+.pt-launch-value {
+  font-size: 15px;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  color: #f4f4f7;
+}
+.pt-launch-value sup {
+  position: relative;
+  top: -0.42em;
+  font-size: 0.66em;
+  letter-spacing: 0.04em;
+  vertical-align: baseline;
+}
+.pt-launch-unit { color: #a4a4ac; }
+
+.pt-launch-foot {
+  position: relative;
+  z-index: 3;
+  margin-top: auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding: 0 48px 48px;
+}
+.pt-launch-cta {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  padding-bottom: 3px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  color: #c2c2c9;
+  border-bottom: 1px solid #3c3c42;
+  transition: color 0.16s ease, border-color 0.16s ease;
+}
+.pt-launch-cta:hover { color: #f4f4f7; border-color: #d6d6db; }
+.pt-launch-quote {
+  min-width: 0;
+  font-size: 15px;
+  line-height: 1.3;
+  letter-spacing: 0.005em;
+  color: #d6d6db;
+  text-align: right;
+  white-space: nowrap;
+  pointer-events: none;
+  text-shadow: 0 1px 6px rgba(7, 6, 13, 0.85), 0 0 2px rgba(7, 6, 13, 0.9);
+}
+
+/* the form column carries the wordmark only when the art pane is gone */
+@media (min-width: 1024px) {
+  .pt-login-mark { display: none !important; }
+}
+/* phones + small tablets: form only — the scene never loads (see launch-pane) */
+@media (max-width: 1023px) {
+  .pt-launch { display: none; }
+}
+
+/* desktop: the one-line lede becomes the card's headline (the wordmark
+ * moved to the pane), mono + platinum like the landing's section heads */
+@media (min-width: 1024px) {
+  .pt-login-lede {
+    font-size: 19px !important;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+    color: #e8e8ec !important;
+    margin-bottom: 22px !important;
+  }
+}
+
+/* ── liftoff: sign-in → dashboard ────────────────────────────────────────
+ * On a successful sign-in the dashboard mounts underneath while the sign-in
+ * screen becomes a fixed overlay: the form fades out, the pane opens to the
+ * full viewport (its overflow clips the viewport-wide stage, so the canvas
+ * never resizes mid-animation), the scene flies timeline.ts, and the overlay
+ * goes transparent once the canvas starts dissolving into grain. */
+.pt-login.is-launching {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+}
+.pt-login.is-launching .pt-launch {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-right-color: transparent;
+  transition: width 0.9s cubic-bezier(0.65, 0, 0.35, 1), border-color 0.4s ease;
+}
+.pt-login.is-launching .pt-login-main {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 58%;
+  opacity: 0;
+  transform: translateX(32px);
+  pointer-events: none;
+  transition: opacity 0.35s ease, transform 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.pt-launch-stage.is-flying {
+  right: auto;
+  width: 100vw;
+}
+/* OAuth return: no form to leave — the full-screen burn fades straight in */
+.pt-login.is-cold .pt-launch { transition: none; }
+.pt-login.is-cold .pt-login-main { display: none; }
+.pt-login.is-cold .pt-launch-stage { transition-duration: 0.35s; }
+
+.pt-login.is-dissolving,
+.pt-login.is-dissolving .pt-launch { background: transparent; }
+.pt-login.is-dissolving .pt-launch-vignette,
+.pt-login.is-dissolving .pt-launch-head,
+.pt-login.is-dissolving .pt-launch-foot {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}

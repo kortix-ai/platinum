@@ -557,6 +557,25 @@ func removeRedirectRules(vmIP string) {
 
 var proxyInputLogged bool
 
+// hostInputChain lists the host's `inet platinum_filter input` chain. filtered
+// is false only when nft says the chain (or its table) does not exist: a host
+// installed by host-install.sh, which builds forward and guard but no input
+// chain. Such a host filters no inbound traffic, so there is no drop for a
+// port to be opened past, and inserting into the missing chain would fail and
+// refuse every spawn that needs the port (ensure-direct-tcp-firewall.sh makes
+// the same call). Any other error reports filtered, so the caller still tries
+// the insert and surfaces what went wrong.
+func hostInputChain() (listing string, filtered bool) {
+	out, err := runNft("list", "chain", "inet", "platinum_filter", "input")
+	if err == nil {
+		return string(out), true
+	}
+	if bytes.Contains(out, []byte("No such file or directory")) {
+		return "", false
+	}
+	return "", true
+}
+
 // ensureProxyInput opens the proxy port to sandboxes on the host's INPUT chain.
 //
 // The base ruleset (01-bootstrap.sh) ends its input chain with `ct state new
@@ -575,11 +594,13 @@ var proxyInputLogged bool
 func ensureProxyInput() error {
 	// Cheap idempotence check. The port number appears in no other input rule,
 	// so its presence alongside an accept is a sufficient marker.
-	if out, err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", "input").Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.Contains(line, "dport "+strconv.Itoa(proxyPort)) && strings.Contains(line, "accept") {
-				return nil
-			}
+	listing, filtered := hostInputChain()
+	if !filtered {
+		return nil
+	}
+	for _, line := range strings.Split(listing, "\n") {
+		if strings.Contains(line, "dport "+strconv.Itoa(proxyPort)) && strings.Contains(line, "accept") {
+			return nil
 		}
 	}
 	// insert, not add: it has to precede the chain's terminal `ct state new drop`.
@@ -590,7 +611,7 @@ func ensureProxyInput() error {
 		"tcp", "dport", strconv.Itoa(proxyPort),
 		"ct", "state", "new", "accept",
 	}
-	if o, e := exec.Command("nft", args...).CombinedOutput(); e != nil {
+	if o, e := runNft(args...); e != nil {
 		return fmt.Errorf("proxy input rule: %w: %s", e, bytes.TrimSpace(o))
 	}
 	if !proxyInputLogged {

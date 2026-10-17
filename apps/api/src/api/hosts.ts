@@ -28,6 +28,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { LAST_START_KEY, lastStartRecord, startRestoreFromResult, type StartRestoreInfo } from '../startRestore';
 import { rateAllow } from '../rateLimit';
 import { peerGroupsForHost } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
@@ -313,6 +314,10 @@ const HeartbeatBody = z.object({
   // Optional, and absent from every host until the agent rolls; the gate
   // COALESCEs the missing key to 0 so an un-rolled fleet places as it does today.
   memUsedPct: z.number().min(0).max(100).optional(),
+  // pt-vms.slice non-reclaimable memory (anon + shmem) as a % of its MemoryHigh. Can pass 100:
+  // the slice is then above MemoryHigh and its tenants are being throttled. The agent clamps to
+  // 1000 because a value outside this bound rejects the WHOLE beat.
+  vmSliceMemPct: z.number().min(0).max(1000).optional(),
   // Per-host template materialization snapshot. Sent every ~30s alongside
   // diskJailDirs (same cadence — both are bounded-cost dir walks). Stashed
   // into hosts.metadata so the admin dashboard's topology view can render
@@ -1762,7 +1767,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1849,6 +1854,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // already handled — the gate COALESCEs it to 0 and places.
       if (body.memUsedPct !== undefined) md.mem_used_pct = Math.round(body.memUsedPct * 10) / 10;
       else delete md.mem_used_pct;
+      // The same load-bearing delete, for the same reason: hostHealthGate refuses on this key, so a
+      // value a rolled-back agent stopped sending must not refuse the host forever.
+      if (body.vmSliceMemPct !== undefined) md.vm_slice_mem_pct = Math.round(body.vmSliceMemPct * 10) / 10;
+      else delete md.vm_slice_mem_pct;
       // Same load-bearing delete: an agent that stops reporting (rolled back, or
       // the VMM finally exited and the list is empty) must not leave a box marked
       // wedged, i.e. unstartable here, forever.
@@ -2715,6 +2724,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // A host agent that just started gives back what its previous process held: acked
+  // claims that process never finished (hostCommandReaper.ts releasePreviousAgentClaims).
+  // Called once, before the agent's first poll.
+  .post('/:id/commands/release-claims', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // Lazy: several hosts.ts unit tests mock db/client without dbControl.
+    const { releasePreviousAgentClaims } = await import('../hostCommandReaper');
+    const { retried, failed } = await releasePreviousAgentClaims(id);
+    if (retried.length + failed.length) {
+      console.warn(`[hosts] ${id}: the restarted agent released ${retried.length + failed.length} claim(s) its predecessor never finished: ` +
+        `${retried.length} re-queued, ${failed.length} failed (${[...retried, ...failed].map((r) => r.op).join(', ')})`);
+    }
+    return c.json({ ok: true, retried: retried.length, failed: failed.length, ops: [...retried, ...failed].map((r) => r.op) });
+  })
+
   // Delivery receipt: the host-agent confirms it RECEIVED these commands.
   // Unacked commands get redelivered by the poll query above.
   .post('/:id/commands/ack', async (c) => {
@@ -3039,6 +3064,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
     let staleSnapshotStartCompletion = false;
     let snapshotEpochMismatch: SnapshotEpochMismatch | null = null;
+    // What a sandbox.start this completion records restored (startRestore.ts).
+    let startRestored: { sandboxId: string; info: StartRestoreInfo } | null = null;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
@@ -3440,6 +3467,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           upd.metadata = sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) - 'resize_prev'`;
         }
         if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
+        // What this start restored, memory or the disk only, kept on the row in the
+        // same write that makes it running so /start's answer can carry it.
+        if (u.state === 'running' && origCmd?.op === 'sandbox.start') {
+          const info = startRestoreFromResult(body.result);
+          if (info) {
+            startRestored = { sandboxId: u.sandboxId, info };
+            upd.metadata = sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + LAST_START_KEY + '}'}::text[], ${JSON.stringify(lastStartRecord(info, body.commandId))}::jsonb)`;
+          }
+        }
         // The guest runs again, so the disk moves on from the stop the refs were
         // published under. Mark that epoch consumed: 'ran:<token>' never equals
         // snap_capture_token, and the snap-refs POST will not re-bind it if the
@@ -3720,6 +3756,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         kind: 'snapshot_epoch_mismatch', severity: 'error',
         message: `${origCmd.op}: resumed capture ${m.reported} but the current stop is ${m.expected ?? 'none'}`,
         context: { commandId: origCmd.id, ...m },
+      });
+    }
+
+    // A start that cold-booted the kept disk lost the guest's processes. Queryable,
+    // never paging: it is the platform working as designed, but the tenant will
+    // notice, and until now nothing outside the host's journal recorded it.
+    const restored = startRestored as { sandboxId: string; info: StartRestoreInfo } | null;
+    if (restored && !restored.info.ramRestored) {
+      recordHostEvent({
+        hostId, sandboxId: restored.sandboxId, kind: 'start_ram_not_restored', severity: 'warn',
+        message: `started by cold-booting the kept disk (restore=${restored.info.restore}): files are intact, processes and memory from before the stop are gone`,
+        context: { commandId: body.commandId, restore: restored.info.restore },
       });
     }
 

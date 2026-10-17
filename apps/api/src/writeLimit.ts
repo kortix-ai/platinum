@@ -1,0 +1,92 @@
+// Which org-wide write budget a /v1 request draws from.
+//
+// THE DEFECT THIS FIXES (giga L19 `load.rate_limits`, 2026-10-17). Every
+// POST/PUT/PATCH/DELETE on /v1/* drew from ONE per-org bucket, 20/s sustained,
+// so process I/O on a sandbox the caller already owns — a keystroke on stdin, a
+// PTY resize, a signal — competed with creates and deletes for the same twenty
+// tokens. Measured on prod over 7 days (CP journal, 2026-10-10..17):
+//
+//   - 171,989 refusals in total; 170,860 of them (99.3%) were
+//     POST /v1/sandboxes/:id/processes/:handle/stdin;
+//   - 1.40 M stdin writes from one workspace across 1,077 sandboxes, 12.2% of
+//     them refused, while the busiest single sandbox peaked at 54/s — inside the
+//     per-sandbox guest-RPC guard's 100 burst, so that guard was never the one
+//     answering. The org total was >= 20/s for 40,608 seconds and peaked at 79/s.
+//
+// So an org running many interactive agents was throttled by its OWN typing,
+// and the per-sandbox guard (the limiter that actually protects the vsock path)
+// was dead code behind it.
+//
+// THE CONTRACT NOW.
+//
+//   mutation    — every other write: create/start/stop/expose/delete/env/files…
+//                 Unchanged: PT_ORG_MUT_RATE / PT_ORG_MUT_BURST (20 / 60).
+//   process I/O — POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}.
+//                 Governed per sandbox by the guest-RPC guard (execFlood,
+//                 PT_SBX_RPC_RATE / PT_SBX_RPC_BURST, 50 / 100) and, so a leaked
+//                 key cannot fan a flood across a thousand sandboxes, by an
+//                 org-wide process-I/O ceiling: PT_ORG_PROC_IO_RATE /
+//                 PT_ORG_PROC_IO_BURST, 200 / 400 — 2.5x the measured org peak
+//                 (79/s) and 10x the mutation rate. `0` disables.
+//
+// Process READS (the stream, logs, list) are GETs and were never in either org
+// budget; they stay under the per-sandbox guard only.
+
+import { envInt, rateCheck } from './rateLimit';
+import { orgMutationCheck } from './orgMutationLimit';
+
+/** Documented in OPS.md. */
+const DEFAULT_PROC_IO_RATE = 200;
+const DEFAULT_PROC_IO_BURST = 400;
+
+export const orgProcIoRatePerS = (): number => envInt('PT_ORG_PROC_IO_RATE', DEFAULT_PROC_IO_RATE);
+export const orgProcIoBurst = (): number => envInt('PT_ORG_PROC_IO_BURST', DEFAULT_PROC_IO_BURST);
+
+// Matches the id segments loosely on purpose: a sandbox id may arrive in its
+// canonical `sbx_…` form or as a compat short id (canonicalised later), and a
+// handle is opaque to the control plane.
+const PROC_IO_RE = /^\/v1\/sandboxes\/[^/]+\/processes\/[^/]+\/(stdin|resize|signal)\/?$/;
+
+export type WriteClass = 'proc_io' | 'mutation' | 'none';
+
+export function writeClass(method: string, path: string): WriteClass {
+  const m = method.toUpperCase();
+  if (m !== 'POST' && m !== 'PUT' && m !== 'PATCH' && m !== 'DELETE') return 'none';
+  if (m === 'POST' && PROC_IO_RE.test(path)) return 'proc_io';
+  return 'mutation';
+}
+
+let procIoDenied = 0;
+
+export type WriteDecision =
+  | { ok: true; class: WriteClass }
+  | { ok: false; class: 'proc_io' | 'mutation'; ratePerS: number; burst: number; retryAfterS: number };
+
+/**
+ * The org-wide write decision for one request. The caller keeps the exemptions
+ * that are policy about WHO is limited (admins, the volume block PUT).
+ */
+export function orgWriteDecision(orgId: string, method: string, path: string, now: number = Date.now()): WriteDecision {
+  const cls = writeClass(method, path);
+  if (cls === 'none') return { ok: true, class: cls };
+  if (cls === 'mutation') {
+    const d = orgMutationCheck(orgId, now);
+    return d.ok ? { ok: true, class: cls } : { ok: false, class: cls, ratePerS: d.ratePerS, burst: d.burst, retryAfterS: d.retryAfterS };
+  }
+  const ratePerS = orgProcIoRatePerS();
+  const burst = orgProcIoBurst();
+  if (ratePerS <= 0) return { ok: true, class: cls };
+  const r = rateCheck(`orgprocio:${orgId}`, ratePerS, burst, now);
+  if (r.ok) return { ok: true, class: cls };
+  procIoDenied += 1;
+  return { ok: false, class: cls, ratePerS, burst, retryAfterS: r.retryAfterS };
+}
+
+/** What this process enforces for process I/O, for /metrics. */
+export function orgProcIoCounters(): { ratePerS: number; burst: number; denied: number } {
+  return { ratePerS: orgProcIoRatePerS(), burst: orgProcIoBurst(), denied: procIoDenied };
+}
+
+export function __resetWriteLimitForTest(): void {
+  procIoDenied = 0;
+}

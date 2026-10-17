@@ -1,0 +1,306 @@
+package nodefs
+
+import (
+	"context"
+	"os"
+	"sync"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
+)
+
+// file is an open file of a guest. While its session is live it is one
+// host fd: reads and writes are pread/pwrite on it (pwrite on an O_APPEND fd
+// appends on the host), fcntl locks are OFD locks (owned by the host fd, so
+// they conflict across guests and across opens, and go away when the fd
+// closes) and flock is flock on the host fd, through go-fuse's LoopbackFile.
+//
+// When the session goes dormant (its guest stayed away past Config.Linger),
+// the host fd is closed, which releases the guest's locks. The handle the
+// guest kernel holds stays valid: its next use reopens the file by the
+// node's current path, with the open flags it had (less O_TRUNC), and only
+// if that path still names the same inode (number and birth time). If the
+// file was deleted, or replaced by another file under its name, meanwhile,
+// the handle answers ESTALE from then on: its data is gone (the host fd was
+// what kept an unlinked inode alive) or belongs to another file. Locks are
+// not taken again: a guest that held one must assume it lost it, as after
+// an NFS server reboot without lock recovery.
+type file struct {
+	n     *node
+	flags uint32 // the guest's open flags
+
+	cur atomic.Pointer[hostFile] // nil while suspended
+
+	mu       sync.Mutex // reopen, suspend and release
+	gone     bool       // a reopen failed: ESTALE for good
+	released bool
+
+	// pending is set while an invalidation for this file's writes is
+	// queued, so a stream of WRITEs costs one notification per drain of the
+	// peers' queues, not one per write.
+	pending atomic.Bool
+
+	closeOnce sync.Once
+	closeErr  syscall.Errno
+}
+
+// hostFile is one host fd. lf wraps f; both close together.
+type hostFile struct {
+	f  *os.File
+	lf *fs.LoopbackFile
+}
+
+func newHostFile(fd int) *hostFile {
+	f := os.NewFile(uintptr(fd), "")
+	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f)}
+}
+
+func newFile(n *node, fd int, flags uint32) *file {
+	f := &file{n: n, flags: flags}
+	f.cur.Store(newHostFile(fd))
+	return f
+}
+
+var (
+	_ fs.FileReader    = (*file)(nil)
+	_ fs.FileWriter    = (*file)(nil)
+	_ fs.FileReleaser  = (*file)(nil)
+	_ fs.FileFlusher   = (*file)(nil)
+	_ fs.FileFsyncer   = (*file)(nil)
+	_ fs.FileGetlker   = (*file)(nil)
+	_ fs.FileSetlker   = (*file)(nil)
+	_ fs.FileSetlkwer  = (*file)(nil)
+	_ fs.FileGetattrer = (*file)(nil)
+	_ fs.FileSetattrer = (*file)(nil)
+	_ fs.FileAllocater = (*file)(nil)
+	_ fs.FileLseeker   = (*file)(nil)
+	_ fs.FileIoctler   = (*file)(nil)
+	_ fs.FileStatxer   = (*file)(nil)
+)
+
+// host returns the live host fd, reopening it by path after dormancy.
+func (f *file) host() (*hostFile, syscall.Errno) {
+	if h := f.cur.Load(); h != nil {
+		return h, 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if h := f.cur.Load(); h != nil {
+		return h, 0
+	}
+	if f.released {
+		return nil, syscall.EBADF
+	}
+	if f.gone {
+		return nil, syscall.ESTALE
+	}
+	var h *hostFile
+	errno := f.n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			return syscall.ESTALE
+		}
+		hfd, err := unix.Open(procFd(fd), hostOpenFlags(f.flags)&^syscall.O_TRUNC, 0)
+		if err != nil {
+			return fs.ToErrno(err)
+		}
+		h = newHostFile(hfd)
+		return 0
+	})
+	if errno == syscall.ESTALE {
+		f.gone = true
+	}
+	if errno != 0 {
+		f.n.s.opts.Logger.Printf("nodefs: session %x: reopen %q: %v", f.n.s.id, f.n.rel(), errno)
+		return nil, errno
+	}
+	f.cur.Store(h)
+	return h, 0
+}
+
+// suspend closes the host fd (releasing its locks); the next use reopens.
+// An op running on the old fd keeps it open until it returns (os.File
+// defers the close), so no op ever lands on a reused fd number.
+func (f *file) suspend() {
+	f.mu.Lock()
+	h := f.cur.Swap(nil)
+	f.mu.Unlock()
+	if h != nil {
+		h.lf.Release(context.Background())
+	}
+}
+
+// withHostFd runs fn on the raw host fd, holding it open meanwhile.
+func (h *hostFile) withHostFd(fn func(fd int) syscall.Errno) syscall.Errno {
+	sc, err := h.f.SyscallConn()
+	if err != nil {
+		return syscall.EBADF
+	}
+	errno := syscall.EBADF
+	if err := sc.Control(func(fd uintptr) { errno = fn(int(fd)) }); err != nil {
+		return syscall.EBADF
+	}
+	return errno
+}
+
+// Read preads into buf now, rather than handing go-fuse an fd number to
+// read from later (LoopbackFile's ReadResultFd), which a concurrent
+// suspend could close and the number be reused.
+func (f *file) Read(ctx context.Context, buf []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	h, errno := f.host()
+	if errno != 0 {
+		return nil, errno
+	}
+	n := 0
+	errno = h.withHostFd(func(fd int) syscall.Errno {
+		for {
+			k, err := unix.Pread(fd, buf, off)
+			if err == unix.EINTR {
+				continue
+			}
+			n = k
+			return fs.ToErrno(err)
+		}
+	})
+	if errno != 0 {
+		return nil, errno
+	}
+	return fuse.ReadResultData(buf[:n]), 0
+}
+
+func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if f.n.s.opts.ReadOnly {
+		return 0, syscall.EROFS
+	}
+	h, errno := f.host()
+	if errno != 0 {
+		return 0, errno
+	}
+	w, errno := h.lf.Write(ctx, data, off)
+	if errno == 0 && w > 0 && f.pending.CompareAndSwap(false, true) {
+		f.n.s.changedInode(f.n.volPath(), &f.pending)
+	}
+	return w, errno
+}
+
+func (f *file) Flush(ctx context.Context) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Flush(ctx)
+}
+
+func (f *file) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Fsync(ctx, flags)
+}
+
+func (f *file) Getlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Getlk(ctx, owner, lk, flags, out)
+}
+
+func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Setlk(ctx, owner, lk, flags)
+}
+
+func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Setlkw(ctx, owner, lk, flags)
+}
+
+func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Getattr(ctx, out)
+}
+
+func (f *file) Statx(ctx context.Context, flags uint32, mask uint32, out *fuse.StatxOut) syscall.Errno {
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	return h.lf.Statx(ctx, flags, mask, out)
+}
+
+func (f *file) Lseek(ctx context.Context, off uint64, whence uint32) (uint64, syscall.Errno) {
+	h, errno := f.host()
+	if errno != 0 {
+		return 0, errno
+	}
+	return h.lf.Lseek(ctx, off, whence)
+}
+
+func (f *file) Setattr(ctx context.Context, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if f.n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	errno = h.lf.Setattr(ctx, in, out)
+	if errno == 0 {
+		f.n.s.changedInode(f.n.volPath(), nil)
+	}
+	return errno
+}
+
+func (f *file) Allocate(ctx context.Context, off uint64, size uint64, mode uint32) syscall.Errno {
+	if f.n.s.opts.ReadOnly {
+		return syscall.EROFS
+	}
+	h, errno := f.host()
+	if errno != 0 {
+		return errno
+	}
+	errno = h.lf.Allocate(ctx, off, size, mode)
+	if errno == 0 {
+		f.n.s.changedInode(f.n.volPath(), nil)
+	}
+	return errno
+}
+
+// Ioctl is refused: the guest would be issuing ioctls on a host fd as root
+// (chattr +i, FICLONE onto other files, ...).
+func (f *file) Ioctl(ctx context.Context, cmd uint32, arg uint64, input []byte, output []byte) (int32, syscall.Errno) {
+	return 0, syscall.ENOTTY
+}
+
+func (f *file) Release(ctx context.Context) syscall.Errno {
+	f.n.s.removeFile(f)
+	return f.close()
+}
+
+// close closes the host fd once, whether the guest released it or the
+// session tore down underneath it.
+func (f *file) close() syscall.Errno {
+	f.closeOnce.Do(func() {
+		f.mu.Lock()
+		f.released = true
+		h := f.cur.Swap(nil)
+		f.mu.Unlock()
+		if h != nil {
+			f.closeErr = h.lf.Release(context.Background())
+		}
+	})
+	return f.closeErr
+}

@@ -252,3 +252,77 @@ def test_volume_handle_semantics():
     assert fk.calls[-1].method == "GET"
     with pytest.raises(ValidationError):
         dn.volumes.create("v", sync_mode="bogus")
+
+
+def _flaky_attach():
+    """503 once (prod: "database connection reset, retry"), then the mount."""
+    calls = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": "database connection reset, retry", "code": "unavailable"})
+        return httpx.Response(200, json={"id": "vm_1", "mount_path": "/data", "state": "mounted"})
+    return h, calls
+
+
+def test_attach_retries_a_refused_request():
+    # The API replays an identical attach, so the retry returns the same mount.
+    h, calls = _flaky_attach()
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert Sandbox(dn, "sbx_1").volumes.attach("/data", "data")["id"] == "vm_1"
+    assert len(calls) == 2
+
+
+def test_async_attach_retries_a_refused_request():
+    from platinum import AsyncSandbox
+    h, calls = _flaky_attach()
+
+    async def go():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as dn:
+            return await AsyncSandbox(dn, "sbx_1").volumes.attach("/data", "data")
+
+    assert asyncio.run(go())["id"] == "vm_1"
+    assert len(calls) == 2
+
+
+def test_attach_does_not_retry_a_409():
+    calls = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(409, json={"error": "mount path /data is used by /data", "code": "path_exists"})
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    with pytest.raises(Exception):
+        Sandbox(dn, "sbx_1").volumes.attach("/data", "data")
+    assert len(calls) == 1
+
+
+def test_share_is_sent_only_when_asked_for():
+    from platinum._volumes import VolumeMountSpec, serialize_volume_mounts
+    spec = VolumeMountSpec("data").share("node").subdir("/u").read_only()
+    assert spec.to_json() == {"volume": "data", "read_only": True, "subdir": "/u", "share": "node"}
+    assert "share" not in VolumeMountSpec("data").subdir("/u").to_json()
+    with pytest.raises(ValidationError):
+        VolumeMountSpec("data").share("cluster")
+    assert serialize_volume_mounts({"/a": spec, "/b": "data"}) == {
+        "/a": {"volume": "data", "read_only": True, "subdir": "/u", "share": "node"},
+        "/b": {"volume": "data", "read_only": False, "subdir": ""},
+    }
+
+
+def test_attach_takes_share():
+    bodies = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "vm_1", "mount_path": "/data", "state": "mounted",
+                                         "share": "node", "share_effective": "private", "share_fallback_reason": "flag_off"})
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    m = Sandbox(dn, "sbx_1").volumes.attach("/data", "data", share="node")
+    assert bodies[-1] == {"volume": "data", "read_only": False, "subdir": "", "share": "node", "mount_path": "/data"}
+    assert m["share_effective"] == "private"
+    Sandbox(dn, "sbx_1").volumes.attach("/data", "data")
+    assert "share" not in bodies[-1]
+    with pytest.raises(ValidationError):
+        Sandbox(dn, "sbx_1").volumes.attach("/data", "data", share="cluster")

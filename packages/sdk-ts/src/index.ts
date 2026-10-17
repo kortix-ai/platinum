@@ -856,7 +856,7 @@ export {
 } from './volumes.js';
 export type {
   VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
-  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
+  VolumeMount, VolumeShareMode, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
 } from './volumes.js';
@@ -1612,9 +1612,10 @@ export class Sandbox {
   /** Merge environment variables into this sandbox. A null value REMOVES that
    *  key; keys you do not mention are left untouched.
    *
-   *  APPLIES ON THE NEXT COLD BOOT, not immediately: a running guest keeps the
-   *  environment it was exec'd with, exactly like `docker run -e`. Call this,
-   *  then stop and start the sandbox, for the new value to take effect.
+   *  New commands and processes (exec, processes, runCode) see the change at
+   *  once, removals included. Processes already running, and anything started
+   *  from the guest's boot environment (services started at boot, terminal
+   *  shells), keep the old environment until the sandbox's next cold boot.
    *
    *  Use it to rotate a credential the sandbox holds. Without it a sandbox's
    *  environment was fixed at create for its whole life, so a rotated token

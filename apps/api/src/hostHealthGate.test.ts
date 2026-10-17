@@ -127,6 +127,11 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   const reserve = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
   expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \$\{req\.newPlacement \? sql`FALSE`/);
   expect((reserve.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
+  // residentStartFits is that same rule as a pure function, for /resume's
+  // "can the source take its own box back" decision. Same shape: the raw line
+  // first, the measured guard only on the overcommit alternative.
+  const fits = code.slice(code.indexOf('export function residentStartFits'), code.indexOf('\nexport ', code.indexOf('export function residentStartFits') + 1));
+  expect(fits).toMatch(/h\.ramTotalMb - h\.ramAllocatedMb >= box\.ramMb\s*\n\s*\|\| \(h\.ramTotalMb \* ramAllocRatio\(\) - h\.ramAllocatedMb >= box\.ramMb && memUsedPct < hostRamRefusePct\(\)\)/);
 });
 
 // Same contract as the load1 test below, for the memory key. This is the bug
@@ -429,4 +434,52 @@ test('hardware-reset containment drains, and its cordon is sticky', () => {
   const allow = uncordon.match(/COALESCE\(h\.metadata->>'cordonReason', ''\) IN \(([^)]*)\)/)?.[1];
   expect(allow, 'auto-uncordon allow-list present').toBeTruthy();
   expect(allow).not.toContain("'host_reset'");
+});
+
+// THE VM SLICE LINE (2026-10-17). The host line above measures the HOST, which also
+// carries the 8 GiB hugetlb reservation, host services and kernel memory, so on a
+// 386 GB prod host it refuses only at ~327 GB of guest RAM, while pt-vms.slice's
+// MemoryHigh (309 GB) throttles every tenant from ~85% host used. The CP was
+// therefore able to admit new RAM into a host whose tenants were already stalled
+// (giga load.memory_pressure; research_notes/autoeng-loop/giga-findings.md).
+test('hostHealthGate also refuses on the VM slice against its own MemoryHigh, fail-open', () => {
+  const s = render(hostHealthGate());
+  expect(s).toContain("COALESCE((metadata->>'vm_slice_mem_pct')::float, 0)");
+  // fail-OPEN: an agent that predates the metric (or a slice without MemoryHigh) omits it
+  expect(s).not.toContain("COALESCE((metadata->>'vm_slice_mem_pct')::float, 100)");
+  const params = new PgDialect().sqlToQuery(hostHealthGate()).params;
+  expect(params).toContain(cfgNumber(K.VM_SLICE_REFUSE_PCT));
+  expect(cfgNumber(K.VM_SLICE_REFUSE_PCT)).toBe(95);
+  const def = effectiveConfig().find((d) => d.key === K.VM_SLICE_REFUSE_PCT)!;
+  // the reading may pass 100 (the slice over MemoryHigh), so the knob may too
+  expect([def.min, def.max]).toEqual([1, 1000]);
+});
+
+test('the slice key the gate reads is the key the heartbeat writes, and is DELETED when not reported', () => {
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const lines = hostsSrc.split('\n').filter((l) => !l.trim().startsWith('//'));
+  const code = lines.join('\n');
+  expect(code).toContain('vmSliceMemPct: z.number().min(0).max(1000)');
+  expect(code).toContain('body.vmSliceMemPct !== undefined ||');   // the metadata-branch presence gate
+  const i = lines.findIndex((l) => l.includes('md.vm_slice_mem_pct ='));
+  expect(i, 'the heartbeat must write vm_slice_mem_pct').toBeGreaterThan(-1);
+  // the rollback trap again: a value a rolled-back agent stopped sending must not refuse forever
+  expect(lines[i + 1].trim()).toBe('else delete md.vm_slice_mem_pct;');
+});
+
+test('the slice refuse gates NEW placement only, like the host one', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
+  const code = SRC.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  // the decision (hostHealthGate) and the report (placementExclusions): nothing else
+  expect((code.match(/\$\{vmSliceRefusePct\(\)\}/g) ?? []).length).toBe(2);
+  const gate = code.slice(code.indexOf('export const hostHealthGate'), code.indexOf('const WORST_CASE_ROOTFS_BYTES'));
+  expect(gate).toContain('vmSliceRefusePct()');
+  const repStart = code.indexOf('export async function placementExclusions');
+  const report = code.slice(repStart, code.indexOf('\nexport ', repStart + 1));
+  expect(report).toContain("THEN 'vm_slice_memory_high'");
+  // a box that already lives on the host must still start: /start has no migrate fallback
+  for (const [from, to] of [['export async function scheduleOnHost', 'export async function reserveCapacity'],
+                            ['export async function reserveCapacity', 'export async function releaseCapacity']]) {
+    expect(code.slice(code.indexOf(from), code.indexOf(to)).includes('vm_slice_mem_pct')).toBe(false);
+  }
 });

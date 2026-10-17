@@ -31,6 +31,8 @@ type volGuestReq struct {
 	Mode   uint32 `json:"mode,omitempty"`
 	Path   string `json:"path,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
+	// vol_share_mount / vol_share_unmount: the node attachment (vol_share.go).
+	AttachmentID string `json:"attachment_id,omitempty"`
 }
 
 // volApplyOp is one file change vol_apply makes under a view path (see the

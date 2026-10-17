@@ -55,6 +55,12 @@ type Policy struct {
 	WriteBehind bool `json:"writeBehind,omitempty"`
 	// FlushDebounceMs overrides the host's guest-FLUSH debounce when set.
 	FlushDebounceMs int64 `json:"flushDebounceMs,omitempty"`
+	// DriveLogFlushGapMinMs and DriveLogFlushGapMaxMs override the spacing of
+	// a drive-log mount's flush commits (driveLogFlushGap) when set, so the
+	// control plane can trade edit latency against merge load per volume
+	// without a host rollout.
+	DriveLogFlushGapMinMs int64 `json:"driveLogFlushGapMinMs,omitempty"`
+	DriveLogFlushGapMaxMs int64 `json:"driveLogFlushGapMaxMs,omitempty"`
 	// SyncBudgetMs (a root disk's policy): a cadence commit whose guest sync
 	// took longer than this found a guest writing hard. Freezing it then
 	// would stall its writers behind everything still dirty, so the commit
@@ -71,8 +77,19 @@ type Policy struct {
 // the restored guest with the volMounts it carries. 5 adds the drive change
 // log (volume.logapply, policy.driveLog). 6: read-only drive views apply the
 // change log too (volume.logapply on a view), and drive log entries may carry
-// small files' bytes inline.
-const VolCapability = 6
+// small files' bytes inline. 7: a writable sub_path drive mount appends to the
+// change log too (its paths relative to its subdir; the control plane puts the
+// subdir in front), and a receiver cuts an entry's commitSubPath off before it
+// looks the path up in the writer's commit. 8: node replicas
+// (volume.replica.open/close): one read/write mount of a volume per host,
+// served by no VM, its filesystem mounted by the host kernel and frozen there
+// for commits. A host advertises 8 only once its daemon set replicas up
+// (VolCapabilityNoReplica otherwise).
+const VolCapability = 8
+
+// VolCapabilityNoReplica is what a host whose daemon could not set node
+// replicas up advertises: everything VolCapability holds but them.
+const VolCapabilityNoReplica = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's

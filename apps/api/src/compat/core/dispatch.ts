@@ -22,11 +22,19 @@ import { isUserOverLimit } from '../../userSpendLimits';
 import { spendReducingWrite } from '../../spendGatePolicy';
 import { scopeAllows } from '../../scopes';
 import type { AuthCtx } from './types';
+import { apiOnError } from '../../apiOnError';
 
 type Vars = { auth: AuthCtx };
 type Env = { Bindings: { __auth: AuthCtx }; Variables: Vars };
 
 const dispatcher = new Hono<Env>();
+
+// The native route throws for a caller mistake (a zod .parse(), a bad JSON
+// body) and relies on the request boundary to turn that into a 400. This app
+// is called in-process, so the main app.onError never sees its errors: without
+// the same mapping here, a Daytona/E2B caller got Hono's default 500 text for
+// input native answers 400 to (giga C3: preview-url port 0 or 70000).
+dispatcher.onError(apiOnError);
 
 // 1) Inject the pre-resolved auth so downstream handlers/guards see it exactly
 //    as authMiddleware would have set it.

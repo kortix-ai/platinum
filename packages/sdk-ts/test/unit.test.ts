@@ -32,7 +32,7 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
 }
 
 test('setEnv preserves null removals and the server application timing', async () => {
-  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_cold_boot', detail: 'after cold boot' };
+  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_exec', detail: 'new commands see it now' };
   const { dn, calls } = client(() => json(200, receipt));
   expect(await new Sandbox(dn, 'sbx_1').setEnv({ KEEP: 'fixture', REMOVE: null })).toEqual(receipt);
   expect(calls).toHaveLength(1);

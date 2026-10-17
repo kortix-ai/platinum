@@ -124,6 +124,8 @@ def _abs_path(p: str, label: str = "path") -> str:
 
 #: The ``{mount}`` segment of an attach, which carries ``mount_path`` in the body instead.
 _ATTACH_SEGMENT = "_"
+# How long attach keeps retrying a refused (429/503) or dropped request.
+_ATTACH_RETRY_BUDGET_S = 90.0
 
 
 def _mount_segment(path_or_id: str) -> str:
@@ -197,17 +199,36 @@ class VolumeMountSpec:
     volume: str
     subdir_path: str = ""
     is_read_only: bool = False
+    #: ``None`` = the server default (``"private"``).
+    share_mode: Optional[str] = None
 
     def subdir(self, path: str) -> "VolumeMountSpec":
         """Mount only this subdirectory (created on mount if missing)."""
-        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only)
+        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only, self.share_mode)
 
     def read_only(self) -> "VolumeMountSpec":
         """Mount read-only. Writes fail with EROFS; ``pull()`` still works."""
-        return VolumeMountSpec(self.volume, self.subdir_path, True)
+        return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode)
+
+    def share(self, mode: str) -> "VolumeMountSpec":
+        """Ask for a share mode (preview, off unless enabled for the
+        organization). ``"node"`` asks for a mount served from one shared copy
+        of the volume per compute node; ``"private"`` (the default) is the
+        mount's own disk. A request: the mount runs private whenever node share
+        cannot serve it (see the mount's ``share_effective``)."""
+        return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode))
 
     def to_json(self) -> Dict[str, Any]:
-        return {"volume": self.volume, "read_only": self.is_read_only, "subdir": self.subdir_path}
+        out: Dict[str, Any] = {"volume": self.volume, "read_only": self.is_read_only, "subdir": self.subdir_path}
+        if self.share_mode:
+            out["share"] = self.share_mode
+        return out
+
+
+def _share_mode(mode: Any) -> str:
+    if mode not in ("node", "private"):
+        raise _bad('share must be "node" or "private"', "share")
+    return str(mode)
 
 
 def _to_mount_spec(v: Any) -> VolumeMountSpec:
@@ -221,8 +242,11 @@ def _to_mount_spec(v: Any) -> VolumeMountSpec:
     raise _bad("a volume mount is a Volume, a vol.subdir()/read_only() spec, or a volume name", "volumes")
 
 
-def _attach_body(path: str, volume: Any) -> Dict[str, Any]:
-    body = _to_mount_spec(volume).to_json()
+def _attach_body(path: str, volume: Any, share: Optional[str] = None) -> Dict[str, Any]:
+    spec = _to_mount_spec(volume)
+    if share is not None:
+        spec = spec.share(share)
+    body = spec.to_json()
     body["mount_path"] = _abs_path(path, "mount path")
     return body
 
@@ -587,6 +611,10 @@ class _VolumeBase:
     def read_only(self) -> VolumeMountSpec:
         """Mount read-only."""
         return VolumeMountSpec(self.id).read_only()
+
+    def share(self, mode: str) -> VolumeMountSpec:
+        """Ask for a share mode (preview; see :meth:`VolumeMountSpec.share`)."""
+        return VolumeMountSpec(self.id).share(mode)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(id={self.id!r}, name={self.name!r})"
@@ -1153,13 +1181,20 @@ class _SandboxVolumes:
         self._c = sbx._c
         self._id = sbx.id
 
-    def attach(self, path: str, volume: Any) -> Dict[str, Any]:
+    def attach(self, path: str, volume: Any, *, share: Optional[str] = None) -> Dict[str, Any]:
         """Mount a volume at ``path``. Waits up to 30 s; a slower mount comes
         back with ``state: "pending"``. The path travels in the body (the URL
-        segment is a placeholder), since scoped keys are refused ``%`` in a path."""
-        return dict(self._c.request(
+        segment is a placeholder), since scoped keys are refused ``%`` in a path.
+
+        A refused (429/503) or dropped request is sent again: the API answers
+        an identical attach with the mount it already made.
+
+        ``share`` (preview): ``"node"`` or ``"private"``; see
+        :meth:`VolumeMountSpec.share`."""
+        body = _attach_body(path, volume, share)
+        return dict(_sync_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
-            json=_attach_body(path, volume), timeout=60.0))
+            json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
     def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
         return self.get(path).detach(commit=commit)
@@ -1668,10 +1703,11 @@ class _AsyncSandboxVolumes:
         self._c = sbx._c
         self._id = sbx.id
 
-    async def attach(self, path: str, volume: Any) -> Dict[str, Any]:
-        return dict(await self._c.request(
+    async def attach(self, path: str, volume: Any, *, share: Optional[str] = None) -> Dict[str, Any]:
+        body = _attach_body(path, volume, share)
+        return dict(await _async_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
-            json=_attach_body(path, volume), timeout=60.0))
+            json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
     async def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
         return await self.get(path).detach(commit=commit)

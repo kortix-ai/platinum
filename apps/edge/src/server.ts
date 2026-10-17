@@ -6,7 +6,7 @@
 // WebSocket upgrade: open client WS to upstream, forward messages bidirectionally.
 
 import postgres from 'postgres';
-import { extractPreviewToken } from './previewToken';
+import { extractPreviewToken, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
@@ -215,29 +215,7 @@ DB.listen('pt_token_revoked', (payload?: string) => {
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (revokedTokens.has(token)) return false;
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const fromB64u = (s: string) => {
-    s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
-    const raw = atob(s); const u = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
-  };
-  try {
-    const payloadBytes = fromB64u(parts[0]);
-    const sigBytes = fromB64u(parts[1]);
-    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(HMAC_SECRET),
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-    if (!(await crypto.subtle.verify('HMAC', key, sigBytes, payloadBytes))) return false;
-    const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
-    if (payload.s !== sandboxId) return false;
-    if (payload.p !== port) return false;
-    // Generation gate — bumped on revoke. Old tokens carry stale g (or
-    // omit it = 0); the current expected g comes from the sandbox row's
-    // exposures[port].generation that the CP forwards in the route hint.
-    if ((payload.g ?? 0) !== expectGeneration) return false;
-    if (payload.x < Math.floor(Date.now() / 1000)) return false;
-    return true;
-  } catch { return false; }
+  return verifyPreviewToken(token, HMAC_SECRET, sandboxId, port, expectGeneration);
 }
 
 function parseHost(host: string): { port: number; shortId: string } | null {
@@ -383,7 +361,8 @@ const server = Bun.serve<WSData>({
     // sandbox is woken on the first inbound HTTP (E2B's "auto-resume on
     // tunneled port"), bounded by AUTO_RESUME_MS, unless its owner turned
     // auto_resume off. The order is the contract; it lives in ./previewGate.
-    // The token arrives as `?t=`, `x-pt-token`, or `x-pt-preview-token`
+    // The token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` or the
+    // Daytona SDKs' `x-daytona-preview-token`
     // (./previewToken, extractPreviewToken).
     const gate = await gatePreviewRequest({
       route, port: parsed.port,

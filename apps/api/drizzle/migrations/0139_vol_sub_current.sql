@@ -1,0 +1,19 @@
+-- volume_mounts.sub_current_commit_id: the head a sub_path drive mount is
+-- known to show, without a sync, because no change since its mounted commit
+-- reached its subtree.
+--
+-- WHY. A drive volume's head moves on every merge, and every live drive mount
+-- behind head was sent a volume.sync. With 40 children each writing their own
+-- /children/<name>, every child's merge sent 39 other children a sync for a
+-- subtree that had not changed by a byte, and each such sync costs a commit, a
+-- merge wait and a sub_path image derivation on the gateway. Measured on prod:
+-- child write -> visible in the parent p50 23 s, max 71 s.
+--
+-- completeMerge sets it, under the volume lock, on the mounts at the old head
+-- whose subtree the batch did not touch (driveSync.ts markSubCurrent). The
+-- sync scheduler and the handoff wait read COALESCE(sub_current_commit_id,
+-- mounted_commit_id). mounted_commit_id itself is never overwritten: it is
+-- what the device serves (the host reports it, merges diff against it, GC
+-- pins it); every write of a different mounted commit clears this column.
+--
+ALTER TABLE "volume_mounts" ADD COLUMN "sub_current_commit_id" text;

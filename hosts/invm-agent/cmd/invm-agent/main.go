@@ -103,6 +103,8 @@ type req struct {
 	// View (vol_mount, read_only): mount the disk writable at a private path
 	// and show it read-only at mount_path (cap vol1.roview, see vol.go).
 	View bool `json:"view,omitempty"`
+	// vol_share_mount / vol_share_unmount (volshare.go): the node attachment.
+	AttachmentID string `json:"attachment_id,omitempty"`
 	// vol_apply: file changes applied under Root, a view path, in order.
 	Root string       `json:"root,omitempty"`
 	Ops  []volApplyOp `json:"ops,omitempty"`
@@ -248,6 +250,10 @@ func main() {
 	// (legacy.go). Also before any side effect.
 	maybeRunLegacyEntry()
 
+	// Every child inherits these from the agent (childenv.go). Only the agent
+	// itself: the helpers above are short-lived commands a user may ^C.
+	handleJobControlSignals()
+	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
@@ -536,6 +542,11 @@ func handle(c net.Conn) {
 			out = doVolThaw(r)
 		case "vol_apply":
 			out = doVolApply(r)
+		// Node shares: a volume's host replica over nodefs, no disk. See volshare.go.
+		case "vol_share_mount":
+			out = doVolShareMount(r)
+		case "vol_share_unmount":
+			out = doVolShareUnmount(r)
 		default:
 			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
@@ -554,7 +565,7 @@ func handlePTY(c net.Conn, r req) {
 	if len(r.Cmd) > 0 {
 		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	} // caller-specified command overrides the default shell
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		writeJSON(c, resp{OK: false, Error: err.Error()})
@@ -616,6 +627,7 @@ func doExec(args []string, timeoutMs int) resp {
 		timeoutMs = 30000
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = childEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	outR, outW, e1 := os.Pipe()
@@ -742,26 +754,16 @@ func doPrepSnapshot(r req) resp {
 		// (tmpfs may have been freshly mounted).
 		_ = exec.Command("sh", "-c", "rm -rf /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* 2>/dev/null").Run()
 	}
+	// Both fail the op when they could not remove what was asked: the host then
+	// refuses the snapshot rather than capture the secret (snapscrub.go).
 	if r.ClearSSHKeys {
-		_ = os.Truncate("/root/.ssh/authorized_keys", 0)
+		if err := clearSSHKeysOnDisk(scrubRoot); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot clear_ssh_keys: %v", err)}
+		}
 	}
 	if len(r.ScrubEnv) > 0 {
-		// Filter /etc/environment in-place: drop any line whose KEY matches.
-		raw, err := os.ReadFile("/etc/environment")
-		if err == nil {
-			lines := strings.Split(string(raw), "\n")
-			drop := map[string]bool{}
-			for _, k := range r.ScrubEnv {
-				drop[k] = true
-			}
-			kept := make([]string, 0, len(lines))
-			for _, l := range lines {
-				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] {
-					continue
-				}
-				kept = append(kept, l)
-			}
-			_ = os.WriteFile("/etc/environment", []byte(strings.Join(kept, "\n")), 0644)
+		if err := scrubEnvOnDisk(scrubRoot, r.ScrubEnv); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot scrub_env: %v", err)}
 		}
 	}
 

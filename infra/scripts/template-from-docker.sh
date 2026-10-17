@@ -853,6 +853,21 @@ _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
 _pt_export_env_file /etc/pt-image-env
 _pt_export_env_file /etc/environment
 
+# >>> pt-home
+# HOME: the kernel starts init with HOME=/, and an image rarely declares it;
+# Docker derives it from /etc/passwd at run time. Do the same for root, the
+# user the agent and the entrypoint start as, unless the image or the
+# create-time env set HOME. Without it `~`, `git config --global` and
+# `pip install --user` wrote to / (giga exec.deep.home_is_users_home).
+if [ "${HOME:-/}" = / ] && ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/pt-image-env" "${PT_VM_ROOT:-}/etc/environment"; then
+  while IFS=: read -r _pu _px _puid _pgid _pg _ph _ps; do
+    [ "$_puid" = 0 ] || continue
+    [ -n "$_ph" ] && export HOME="$_ph"
+    break
+  done 2>/dev/null < "${PT_VM_ROOT:-}/etc/passwd"
+fi
+# <<< pt-home
+
 # --- Standard-Linux boot floor -------------------------------------------
 # A bare microVM lacks baseline guarantees a normal Linux boot provides.
 # Verified missing 2026-07-21 (Kortix incident): without these, Chromium/
@@ -888,6 +903,9 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
 # binds AF_VSOCK :18047. It is the ONE load-bearing guest process: a sandbox is
 # "running" iff invm-agent answers, not iff the image's CMD is alive.
+# It starts with SIGHUP and SIGINT ignored (nohup, `&`) so nothing can stop it
+# before it is up; it then handles both itself, which gives every command it
+# runs the default dispositions back (invm-agent childenv.go).
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
 
@@ -952,9 +970,20 @@ fi
 # survive the image CMD exiting; users exec INTO the sandbox regardless. A
 # long-running daemon image (postgres, a web server) still runs exactly as
 # before, just reparented under PID 1 instead of being PID 1 itself.
+#
+# >>> pt-app-launch
+# `&` in a shell without job control starts the job with SIGINT and SIGQUIT
+# ignored, and an ignored signal survives exec: nothing the image ran could be
+# interrupted (postgres' fast shutdown is SIGINT). coreutils' env (8.31+) puts
+# the defaults back; an image without it keeps the old start.
 if [ -x /sbin/pt-app ]; then
-  /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
+  if env --default-signal=INT true 2>/dev/null; then
+    env --default-signal=INT,QUIT /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
+  else
+    /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
+  fi
 fi
+# <<< pt-app-launch
 
 # PID 1 forever: reap orphans (we're the subreaper), respawn invm-agent if it
 # ever dies (it's the only thing that MUST stay up), and never exit/exec away so

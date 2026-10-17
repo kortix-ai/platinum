@@ -974,6 +974,15 @@ export const sandboxes = pgTable('sandboxes', {
   language:          text('language'),
   // Per-sandbox env vars exported to /etc/environment in the guest at boot.
   envVars:           jsonb('env_vars').$type<Record<string, string>>().default({}),
+  // Derived from env_vars by the sandboxes_env_derived trigger (drizzle 0137), never
+  // written by the app: the names alone, and a counter bumped on every env change.
+  // The hot paths read these instead of env_vars itself, an average 24 KB TOASTed
+  // jsonb (max 151 KB) that every exec and GET /:id used to fetch (prod 2026-10-16:
+  // ~238k execs and ~1M GETs a day, each a TOAST read on a 97 %-hit database).
+  // NULL keys = a row the backfill did not reach (archived/deleted): callers fall
+  // back to env_vars.
+  envVarKeys:        text('env_var_keys').array(),
+  envVersion:        integer('env_version').notNull().default(0),
   // Lineage. Set at fork/clone time so the panel can render a tree and we can
   // refuse to delete a parent while live forks reference it.
   forkedFromId:      text('forked_from_id'),
@@ -1524,6 +1533,21 @@ export const volumeMounts = pgTable('volume_mounts', {
   // A read-only mount opened at a tag or commit instead of the head: every
   // generation (start, resume, pull) serves this commit and never the head.
   pinnedCommitId: text('pinned_commit_id'),
+  // Drive mode, a sub_path mount: a later head it shows as well, because no
+  // change since mounted_commit_id reached its subtree (driveSync.ts
+  // markSubCurrent). Only valid next to the mounted commit it was set beside:
+  // every write of a different mounted commit clears it (clearSubCurrent).
+  subCurrentCommitId: text('sub_current_commit_id'),
+  // Node share (docs/internal/volume-node-share-plan.md). share_requested is
+  // what the caller asked for ('node' | 'private'; NULL = never asked, which
+  // reads as 'private'). share_effective is what the control plane decided
+  // ('node' | 'private'; NULL = a mount from before the column), with
+  // share_fallback_reason saying why a 'node' request runs private.
+  // replica_id points a node attachment at its volume_node_replicas row.
+  shareRequested: text('share_requested'),
+  shareEffective: text('share_effective'),
+  replicaId: text('replica_id'),
+  shareFallbackReason: text('share_fallback_reason'),
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
@@ -1543,6 +1567,30 @@ export const volumeMounts = pgTable('volume_mounts', {
   // The unflushed gauge and alert, on every scrape.
   unflushedIdx: index('volume_mounts_unflushed_idx').on(t.updatedAt).where(sql`${t.state} = 'unflushed' and ${t.unmountedAt} is null`),
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
+}));
+
+// A volume's replica on one compute node: one host-mounted read-write
+// filesystem that every node-shared attachment on that host serves from
+// (docs/internal/volume-node-share-plan.md, P1). At most one live replica per
+// (volume, host); epoch fences a reopened replica's stale writers.
+export const volumeNodeReplicas = pgTable('volume_node_replicas', {
+  id: text('id').primaryKey(), // vnr_<ulid>
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  hostId: text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
+  epoch: integer('epoch').notNull().default(1),
+  state: text('state').notNull().default('opening'),
+  mountedCommitId: text('mounted_commit_id'),
+  lastCommitId: text('last_commit_id'),
+  appliedSeq: bigint('applied_seq', { mode: 'number' }),
+  hbAt: timestamp('hb_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+}, (t) => ({
+  liveVolHostUq: uniqueIndex('volume_node_replicas_live_volume_host_uq').on(t.volumeId, t.hostId).where(sql`${t.closedAt} is null`),
+  hostIdx: index('volume_node_replicas_host_idx').on(t.hostId).where(sql`${t.closedAt} is null`),
+  stateCk: check('volume_node_replicas_state_ck', sql`${t.state} in ('opening','open','closing','closed','fenced','failed')`),
 }));
 
 // The drive change log: per-file changes a writable drive mount appends after
@@ -1567,6 +1615,10 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   srcPath: text('src_path').notNull().default(''),
   srcBaseVid: text('src_base_vid').notNull().default(''),
   mountId: text('mount_id').notNull(),
+  // The writer's sub_path ('' a whole-volume mount). path and src_path are
+  // always volume-absolute; the writer's commit indexes them with this prefix
+  // cut off, which is what a receiver looks them up by.
+  commitSubPath: text('commit_sub_path').notNull().default(''),
   contested: boolean('contested').notNull().default(false),
   // Inline entries (a small file's put, a new folder's mkdir): {mode, uid,
   // gid, mtimeNs (a decimal string), holes}, and a put's bytes (at most

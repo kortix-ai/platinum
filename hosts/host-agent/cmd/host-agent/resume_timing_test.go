@@ -168,7 +168,7 @@ func TestResumeTimingTierBlockHasFixedKeys(t *testing.T) {
 		"cloned": true, "copied": true,
 		"bytes_l2": true, "bytes_s3": true, "bytes_trash": true,
 		"l2_attempts": true, "l2_misses": true, "l2_timeouts": true, "l2_errors": true, "l2_disabled": true,
-		"s3_attempts": true, "s3_errors": true,
+		"s3_attempts": true, "s3_errors": true, "s3_hedges": true, "s3_hedge_wins": true,
 		"fill_offered": true, "fill_accepted": true, "fill_declined": true, "fill_disabled": true,
 		"slot_wait": true, "l2_get": true, "s3_get": true, "fetch": true,
 		"slot_occupied_ms": true, "fetch_occupied_ms": true,

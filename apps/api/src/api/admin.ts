@@ -2292,6 +2292,26 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET /internal/admin/vol/legacy: rows of the retired volume engines still
   // live (by type, driver and state). Gate the prod roll on it: every one is
   // either imported into a v1 volume and retired, or deliberately given up.
+  // POST /internal/admin/vol/node-share/drain {volume_id?, force?}: one pass
+  // of the node-share drain now (vol/nodeReplicas.ts reconcileNodeShareDrain).
+  // Without force it acts only while flags.vol_node_share_drain is on (the
+  // region leader runs the same pass every 15 s); force converts every live
+  // node attachment (of one volume) to private whatever the flag says.
+  .post('/vol/node-share/drain', async (c) => {
+    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), force: z.boolean().default(false) })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { reconcileNodeShareDrain } = await import('../vol/nodeReplicas');
+    const out = await reconcileNodeShareDrain({ force: body.data.force, volumeId: body.data.volume_id });
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.drain', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { force: body.data.force, ...out, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json(out);
+  })
+
   .get('/vol/legacy', async (c) => {
     const { legacyVolumeInventory } = await import('../vol/service');
     return c.json({ legacy: await legacyVolumeInventory() });

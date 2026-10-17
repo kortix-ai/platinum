@@ -1349,6 +1349,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// resume, and the devices closed. Before the stop-snap upload below, which
 	// carries vol-meta.json to whichever host resumes it.
 	volPause.finish(snapDir)
+	volShareSnapshot(sandboxID, snapDir)
 	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
 	// complete and canonical, so memory provenance resets here too.
@@ -1914,7 +1915,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	timing := newResumePhaseRecorder("stop_snapshot_resume", sandboxID, "metadata_read")
 	timing.startedAt = resumeStartedAt
 	timing.setPhaseMS("snapshot_fence", time.Since(resumeStartedAt))
-	defer func() { timing.emit(retErr) }()
+	defer func() {
+		timing.emit(retErr)
+		// What this resume restored, for the start's completion result.
+		if retErr == nil {
+			noteResumeRestore(sandboxID, timing.mode)
+		}
+	}()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
@@ -1938,6 +1945,10 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 	}
 	if !meta.DiskOnly {
+		if gone := volShareDetachedFromImage(sandboxID, snapDir); gone != "" {
+			log.Printf("[host-agent] sandbox %s: node share %s of the memory image is not served on this host any more; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
+			meta.DiskOnly = true
+		}
 		if gone := volDetachedFromImage(sandboxID, volReadMetas(snapDir)); gone != "" {
 			log.Printf("[host-agent] sandbox %s: volume mount %s was detached while stopped but the memory image still has it mounted; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
 			meta.DiskOnly = true

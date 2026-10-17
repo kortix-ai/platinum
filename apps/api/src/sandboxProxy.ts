@@ -40,6 +40,8 @@ import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
+import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
+import { previewTokenSecret } from './hmac';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -494,6 +496,20 @@ const SANDBOX_PROXY_MAX_HEADER_BYTES = parseInt(
  *     and then returns `undefined`. Letting the call site own the upgrade
  *     keeps Bun's server reference (`srv`) out of this module.
  */
+/** 404 with the edge's own verdict for a private port without a valid token; null when allowed. */
+async function privatePortVerdict(req: Request, url: URL, route: RouteRow, port: number): Promise<Response | null> {
+  if (!route.exposedPorts.includes(port)) return notFound('port-not-exposed');
+  const cfg = (route.exposures[String(port)] ?? { public: false }) as { public?: boolean; generation?: number };
+  if (cfg.public) return null;
+  const token = extractPreviewToken(req.headers, url);
+  if (!token) return notFound('token-required');
+  if (!(await verifyPreviewToken(token, previewTokenSecret(), route.sbxId, port, cfg.generation ?? 0))) {
+    await new Promise((r) => setTimeout(r, 50)); // the edge's bad-token delay
+    return notFound('bad-token');
+  }
+  return null;
+}
+
 export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   | { kind: 'response'; response: Response }
   | { kind: 'upgrade'; data: SandboxProxyWSData }
@@ -519,6 +535,16 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
   if (denial) return { kind: 'response', response: denial };
 
+  // Judge a private port's token BEFORE the 101. The edge judges it too, but by
+  // then the client is upgraded and only sees close 1011 "upstream error" — a
+  // browser fires onopen then onclose, which reads as a crash, not "unauthorized"
+  // (giga network.edge_websocket, 2026-10-16). Same order and verdicts as the
+  // edge's gatePreviewRequest, same verifier (previewToken.ts).
+  if (!appHost) {
+    const gate = await privatePortVerdict(req, url, route, parsed!.port);
+    if (gate) return { kind: 'response', response: gate };
+  }
+
   // WS upgrade is activity — same contract as the HTTP path bump above.
   touchActivity(route.sbxId);
 
@@ -529,14 +555,15 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
   // by Bun's WebSocket client itself.
   const fwd: Record<string, string> = {};
-  // x-pt-token / x-pt-preview-token are preview credentials the edge's HMAC gate
+  // x-pt-token / x-pt-preview-token (and the Daytona SDKs' x-daytona-preview-token)
+  // are preview credentials the edge's HMAC gate
   // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
   // token in the URL. They were missing from this allowlist, so a header-borne
   // token authenticated over HTTP but was silently dropped on the WS path and
   // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
   // correctness gap rather than a hole — but it made `?t=` the only carrier that
   // worked for WebSockets, which is precisely the case a browser cannot satisfy.
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token']) {
+  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) {
     const v = req.headers.get(h); if (v) fwd[h] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);

@@ -299,6 +299,37 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, out)
 	case strings.HasPrefix(p, "mounts/"):
 		s.serveMount(w, r, strings.TrimPrefix(p, "mounts/"))
+	case p == "replicas" && r.Method == http.MethodGet:
+		out, err := s.d.Replicas()
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, out)
+	case p == "replicas/open" && r.Method == http.MethodPost:
+		var spec ReplicaSpec
+		if err := decode(r, &spec); err != nil {
+			writeErr(w, err)
+			return
+		}
+		ri, err := s.d.OpenReplica(r.Context(), spec)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, ri)
+	case p == "replicas/close" && r.Method == http.MethodPost:
+		var req ReplicaCloseReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.CloseReplica(r.Context(), req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
 	default:
 		writeJSON(w, 404, rpcError{Error: "no such route"})
 	}
@@ -736,6 +767,28 @@ func (c *Client) EvictL1(ctx context.Context, target int64) (int64, error) {
 	}
 	err := c.do(ctx, http.MethodPost, "l1/evict", map[string]any{"target": target}, &out)
 	return out.Freed, err
+}
+
+// Replicas lists the node replicas the daemon holds. A daemon without them
+// answers with code replica_unsupported.
+func (c *Client) Replicas(ctx context.Context) ([]ReplicaInfo, error) {
+	var out []ReplicaInfo
+	err := c.do(ctx, http.MethodGet, "replicas", nil, &out)
+	return out, err
+}
+
+// OpenReplica opens a node replica (Daemon.OpenReplica).
+func (c *Client) OpenReplica(ctx context.Context, spec ReplicaSpec) (ReplicaInfo, error) {
+	var out ReplicaInfo
+	err := c.do(ctx, http.MethodPost, "replicas/open", spec, &out)
+	return out, err
+}
+
+// CloseReplica closes a node replica (Daemon.CloseReplica).
+func (c *Client) CloseReplica(ctx context.Context, req ReplicaCloseReq) (ReplicaCloseResult, error) {
+	var out ReplicaCloseResult
+	err := c.do(ctx, http.MethodPost, "replicas/close", req, &out)
+	return out, err
 }
 
 // isDialFailure reports whether err is a failure to connect to the daemon's

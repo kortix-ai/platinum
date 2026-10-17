@@ -60,7 +60,10 @@ type snapshotStartLifecycleResult struct {
 	ResumedCaptureToken string
 	ResumedGeneration   string
 	ResumedFrom         string
-	release             func()
+	// What the start restored (start_restore.go): memory, disk_only, or running
+	// for an AlreadyRunning start. Empty when the resume noted nothing.
+	Restore string
+	release func()
 }
 
 func (result *snapshotStartLifecycleResult) releaseLifecycle() {
@@ -561,7 +564,7 @@ func runSnapshotStartLifecycleBy(
 	running := vms[sandboxID]
 	vmsMu.Unlock()
 	if running != nil {
-		return snapshotStartLifecycleResult{IP: running.ip, AlreadyRunning: true, release: unlock}, nil
+		return snapshotStartLifecycleResult{IP: running.ip, AlreadyRunning: true, Restore: startRestoreRunning, release: unlock}, nil
 	}
 	if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
 		unlock()
@@ -594,12 +597,14 @@ func runSnapshotStartLifecycleBy(
 	} else if resumedFrom == resumedFromLocal {
 		result.ResumedFrom = resumedFromLegacy
 	}
+	takeResumeRestore(sandboxID) // nothing left over from an earlier start
 	ip, err := resume()
 	if err != nil {
 		unlock()
 		return snapshotStartLifecycleResult{}, err
 	}
 	result.IP = ip
+	result.Restore = takeResumeRestore(sandboxID)
 	return result, nil
 }
 

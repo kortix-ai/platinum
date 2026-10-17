@@ -46,7 +46,7 @@ Common create fields:
 | `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
 | `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
-| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables), which applies on the next cold boot. |
+| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables): new commands see the change at once, the boot environment on the next cold boot. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
 | `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
@@ -239,9 +239,13 @@ curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKE
 Merge variables into a sandbox after it was created. A `null` value removes that
 key; keys you do not mention are left untouched.
 
-**This applies on the sandbox's next cold boot, not immediately.** A running
-guest keeps the environment it was started with, exactly like `docker run -e`.
-Stop and start the sandbox for the new value to take effect.
+**New commands see the change at once, removals included.** Every `exec`,
+`processes` start and `run-code` after the call runs with the new environment.
+Two things keep the old one until the sandbox's next cold boot: processes that
+are already running, and anything started from the guest's boot environment
+(`/etc/pt-env`), such as services started at boot and terminal shells. The
+response says which applies: `applies` is `next_exec` for a running sandbox and
+`next_start` for a stopped one.
 
 Use this to rotate a credential the sandbox holds. Before it existed, `env` was
 fixed at create for the sandbox's whole life: every cold boot re-seeded
@@ -253,8 +257,7 @@ Values are never echoed back — the response carries key names only.
 
 ```ts
 await sbx.setEnv({ API_TOKEN: "new-value", OLD_UNUSED: null });
-await sbx.stop();
-await sbx.start();   // the guest now sees API_TOKEN=new-value
+(await sbx.exec(["printenv", "API_TOKEN"])).stdout;   // new-value; OLD_UNUSED is unset
 ```
 
 ```curl
@@ -300,6 +303,36 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Au
 | `failed-start` that never ran, `lost` | `409` with `code: "sandbox_not_startable"` and `state` |
 
 A start that must copy the snapshot to another host can take longer than one request. It answers `202` with `code: "relocating"` and finishes in the background. Poll `state` or call `/start` again: the call joins the copy in flight.
+
+A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
+
+Starting a stopped sandbox while its host is busy. A `/start` of a box that already lives on a host re-takes the RAM its `/stop` released, so only the host's allocation limits can refuse it outright. With `placement.start_admission_queue` on, a start that arrives while the host is busy (many starts in flight, or its measured CPU over `overcommit.host_cpu_refuse_pct` during a resume storm) waits for one of the host's start slots instead of being refused at once:
+- `placement.start_admission_slots` (default 8) concurrent starts per host, or `placement.start_admission_slots_saturated` (default 2) while its CPU is over the line, so a saturated host keeps starting boxes;
+- slots go to the org with the fewest starts in flight on that host first, then in arrival order;
+- the wait is bounded by `placement.start_admission_wait_ms` (default 30 s, or the call's `wait_timeout_ms` if shorter) and the queue by `placement.start_admission_max_queue` (default 64).
+
+A start the queue cannot admit is relocated through its S3 stop-snapshot when that is safe (`placement.start_relocate_on_capacity`). Otherwise it answers `503` with `code: "capacity"`, `Retry-After: 5`, `reason: "start_queue_timeout"` or `"start_queue_full"`, and `queued_ms`. The box stays `stopped`, so call again after `Retry-After`. Creates are not queued.
+
+Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running` or `"wait": true` whose wait runs out while the sandbox is still `provisioning` answers `202` with `wait_timed_out: true` and `Retry-After: 5`, not `201`. The body names the sandbox, so poll it by `id` and do not create it again. A create that did not ask to wait answers `201` as before. The E2B-compatible create, whose `Sandbox.create()` promises a ready sandbox, answers a retryable `503 sandbox_not_ready` in that case and deletes the sandbox it made.
+
+### What a start restored
+
+A start that reaches `running` says what it brought back:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `restore` | `"memory"` | The stop snapshot was resumed: memory, processes and the clock are as they were at the stop. |
+| | `"disk_only"` | The sandbox cold-booted its kept disk. Files are intact. **Every process, and anything held only in memory, from before the stop is gone.** This happens when the stop could not save memory (for example a guest that stopped responding mid-stop), or when the memory image could not be used on this host. |
+| | `"running"` | It was already running; nothing was restored and nothing lost. |
+| `ram_restored` | `true` / `false` | `false` exactly when `restore` is `"disk_only"`. |
+
+The fields are absent when the sandbox is not `running` yet (a `202`), and on hosts whose agent does not report them yet. The Daytona start and E2B connect/resume answers carry the same information as `restore` and `ramRestored`. The latest value is also kept on the sandbox as `metadata.last_start`. A `disk_only` start is recorded as a `start_ram_not_restored` host event.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_01K…","state":"running","host_id":"host_…","restore":"disk_only","ram_restored":false}
+# ram_restored=false: restart whatever the sandbox should be running before using it
+```
 
 ## Resize
 

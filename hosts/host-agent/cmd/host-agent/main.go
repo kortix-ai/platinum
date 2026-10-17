@@ -1057,6 +1057,11 @@ func main() {
 	// builds). Every marker still on disk is such an orphan → mark it 'failed' now so
 	// the CP terminalizes it in seconds and the caller can retry. See command_recover.go.
 	reconcileOrphanedCommands()
+	// 1.555. Give back whatever the PREVIOUS agent process still holds on the CP:
+	// commands it claimed and acked but never finished (a crash, or a drain that hit
+	// its bound). After the markers above (those are terminal now) and before pollLoop,
+	// so nothing this process claims can be mistaken for the predecessor's.
+	releasePreviousAgentClaims()
 	// 1.56. Reclaim stop-snap upload clones stranded by whatever killed the last
 	// agent. Must run BEFORE pollLoop (1.9) — that is what makes a blanket
 	// RemoveAll provably safe, since no upload of ours can be in flight yet.
@@ -1833,6 +1838,13 @@ func heartbeatLoop(ctx context.Context) {
 			if pct, ok := readMemUsedPct(); ok {
 				body["memUsedPct"] = pct
 			}
+			// The VM slice measured against ITS OWN limit (see vmSliceMemPctFrom). The
+			// host number above also carries hugetlb, host services and the kernel, so it
+			// reaches the CP's refuse line only after pt-vms.slice is already past
+			// MemoryHigh, where every tenant stalls. Omitted when unmeasurable.
+			if pct, ok := readVMSliceMemPct(); ok {
+				body["vmSliceMemPct"] = pct
+			}
 			if tick%6 == 0 {
 				// diskJailDirs is filled at send time, against the same owned
 				// set the beat reports.
@@ -2444,7 +2456,15 @@ func pollLoop(ctx context.Context) {
 		// connection and the retry opens a fresh one.
 		start := time.Now()
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
-		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
+		// ON the shutdown context. SIGTERM aborts a long poll the CP is still holding, and
+		// the CP claims nothing for a client that has gone (hosts.ts /commands/poll), so
+		// the command stays pending for the next agent instead of being handed to one that
+		// is exiting. A batch the CP already wrote but we never decoded is unacked, and the
+		// poll's redelivery hands it to the next agent.
+		if err := postJSONClientCtx(ctx, pollClient, url, nil, &cmds); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			log.Printf("[host-agent] poll error: %v", err)
 			// A 403 on our OWN command queue is not a transport problem and is
 			// never going to clear on its own: this control plane does not
@@ -2514,22 +2534,39 @@ func pollLoop(ctx context.Context) {
 				}
 				continue
 			}
-			go func(c hostCommand) {
-				// NOT the shutdown context. SIGTERM cancels `ctx`, and a handler
-				// that was mid-materialize on the old agent died with "context
-				// canceled" (node-1, 2026-09-15 19:17:56) - the create failed
-				// for the tenant so that the roll could proceed a second
-				// sooner. Commands run to completion; drainInFlightCommands
-				// bounds how long main waits for them after the poll loop ends.
-				trackCommandStart(c)
-				defer trackCommandDone(c)
-				executeHostCommand(context.WithoutCancel(ctx), c)
-			}(c)
+			dispatchHostCommand(ctx, c, hostCommandRunner)
 		}
 	}
 }
 
+// dispatchHostCommand starts c's handler.
+//
+// The count goes up HERE, before the goroutine exists. pollLoop returns on SIGTERM and
+// main calls drainInFlightCommands right after; a goroutine spawned a moment earlier
+// may not have been scheduled yet, so a count taken inside it can still be 0 and the
+// drain lets the process exit with the command claimed, acked and never run. Prod,
+// 2026-10-17 00:17:24, the deploy-hosts canary roll of 51.158.248.122: "shutdown: no
+// command in flight" at .011205, the create it had just claimed logged at .011973, the
+// process exited at .278 and the create stayed in_progress with the client's wait
+// running out on a box that never booted (sbx_01M53KGWEXY0ZAA81MH991H1SE).
+//
+// NOT the shutdown context. SIGTERM cancels `ctx`, and a handler that was
+// mid-materialize on the old agent died with "context canceled" (node-1, 2026-09-15
+// 19:17:56) - the create failed for the tenant so that the roll could proceed a second
+// sooner. Commands run to completion; drainInFlightCommands bounds how long main waits
+// for them after the poll loop ends.
+func dispatchHostCommand(ctx context.Context, c hostCommand, run func(context.Context, hostCommand)) {
+	trackCommandStart(c)
+	go func() {
+		defer trackCommandDone(c)
+		run(context.WithoutCancel(ctx), c)
+	}()
+}
+
 var egressPolicyCommandQueue = make(chan hostCommand, 128)
+
+// hostCommandRunner runs one command; a seam for the poll-loop tests.
+var hostCommandRunner = executeHostCommand
 
 func executeHostCommand(ctx context.Context, c hostCommand) {
 	// Keep the id in the dedupe map for a grace period after the completion
@@ -2766,6 +2803,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		// Volume devices open before the first boot attempt; every attempt's
 		// startVM attaches them (vol_attach.go).
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if err := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); err != nil {
 			errMsg = fmt.Sprintf("sandbox.create: %v", err)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -3074,6 +3112,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if len(volSandboxMounts(p.SandboxID)) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		restoreMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, restoreMounts); verr != nil {
 			errMsg = fmt.Sprintf("restore: %v", verr)
@@ -4047,6 +4086,7 @@ func handle(ctx context.Context, c hostCommand) {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
 		stopVM(p.SandboxID) // safe even if not running
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: %v", verr)
@@ -4397,6 +4437,7 @@ func handle(ctx context.Context, c hostCommand) {
 			IP string `json:"ip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
 		defer volTakeStart(p.SandboxID)
 		// Cell storage on the RESUME path, and it matters most when this host has
@@ -4573,6 +4614,7 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		resizeMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, resizeMounts); verr != nil {
 			errMsg = fmt.Sprintf("resize_boot: %v", verr)
@@ -7160,11 +7202,17 @@ func isHTTPStatus(err error, want int) bool {
 // can use a transport with its own ResponseHeaderTimeout without changing every other
 // call site.
 func postJSONClient(client *http.Client, path string, body, out any) error {
+	return postJSONClientCtx(context.Background(), client, path, body, out)
+}
+
+// postJSONClientCtx is postJSONClient bound to ctx: cancelling ctx aborts the request,
+// including a long poll the CP is still holding open.
+func postJSONClientCtx(ctx context.Context, client *http.Client, path string, body, out any) error {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, err := http.NewRequest("POST", cpURL+path, &buf)
+	req, err := http.NewRequestWithContext(ctx, "POST", cpURL+path, &buf)
 	if err != nil {
 		return err
 	}
@@ -7814,6 +7862,73 @@ func memUsedPctFrom(meminfo string) (float64, bool) {
 	return pct, true
 }
 
+// vmSliceCgroupDir is pt-vms.slice in the cgroup v2 tree (systemd nests the dashed
+// name under pt.slice; cgroupResStatsFor uses the same base). Overridden by tests.
+var vmSliceCgroupDir = "/sys/fs/cgroup/pt.slice/pt-vms.slice"
+
+func readVMSliceMemPct() (float64, bool) {
+	stat, err := os.ReadFile(filepath.Join(vmSliceCgroupDir, "memory.stat"))
+	if err != nil {
+		return 0, false
+	}
+	high, err := os.ReadFile(filepath.Join(vmSliceCgroupDir, "memory.high"))
+	if err != nil {
+		return 0, false
+	}
+	return vmSliceMemPctFrom(string(stat), string(high))
+}
+
+// vmSliceMemPctFrom is the slice's NON-RECLAIMABLE memory, anon + shmem, as a % of
+// its memory.high. Guest RAM is a shared memfd, so it is shmem; the slice's page
+// cache (100+ GB on prod hosts) is reclaimed first under MemoryHigh and is left out,
+// for the same reason mem_used_pct uses MemAvailable rather than MemFree. Measured on
+// prod 2026-10-17: guest shmem 54-122 GB per host against a 309 GB memory.high.
+//
+// ok=false (the caller omits the field, the CP fails open) when either file is
+// unreadable, memory.high is "max" (no slice limit: nothing to compare against), or
+// memory.stat lacks anon/shmem. Values above 100 are real (the slice is over
+// MemoryHigh, tenants throttled) and are sent; the CP's schema bounds the field to
+// [0,1000] and rejects the whole beat outside it, so clamp there.
+func vmSliceMemPctFrom(stat, high string) (float64, bool) {
+	h := strings.TrimSpace(high)
+	if h == "" || h == "max" {
+		return 0, false
+	}
+	limit, err := strconv.ParseInt(h, 10, 64)
+	if err != nil || limit <= 0 {
+		return 0, false
+	}
+	var anon, shmem int64
+	haveAnon, haveShmem := false, false
+	for _, line := range strings.Split(stat, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch f[0] {
+		case "anon":
+			anon, haveAnon = v, true
+		case "shmem":
+			shmem, haveShmem = v, true
+		}
+	}
+	if !haveAnon || !haveShmem {
+		return 0, false
+	}
+	pct := 100.0 * float64(anon+shmem) / float64(limit)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 1000 {
+		pct = 1000
+	}
+	return float64(int64(pct*10+0.5)) / 10, true
+}
+
 // cgroupResStatsFor reads a VM's cgroup v2 cpu.stat (usage_usec) and
 // memory.current. The scope dir is pt-vm-<sandboxId>-<nanos>.scope under
 // pt.slice/pt-vms.slice (see cgroup.go); we glob by the sandboxId prefix
@@ -8010,6 +8125,12 @@ func snapshotStartCompletionResult(lifecycle snapshotStartLifecycleResult) map[s
 		if value != "" {
 			result[key] = value
 		}
+	}
+	// What the start restored: a disk_only start answered running with every
+	// guest process gone, and nothing told the caller (start_restore.go).
+	if lifecycle.Restore != "" {
+		result["restore"] = lifecycle.Restore
+		result["ramRestored"] = lifecycle.Restore != startRestoreDiskOnly
 	}
 	return result
 }

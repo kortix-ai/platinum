@@ -207,3 +207,37 @@ describe('daytona create mapping: network', () => {
     expect(flag({ network: stored({ domainAllowList: 'example.com' }) })).toBe(false);
   });
 });
+
+// giga C5 / C2 (2026-10-16): labels and e2b metadata are what the CALLER set,
+// as Dict[str, str]; the Python Daytona SDK requires `kvm`.
+describe('caller metadata only, and the fields the SDK models require', () => {
+  const bookkeeping = {
+    team: 'giga', giga_run: 'r1', batch: 4,
+    agent: { ready: true }, res: { cpuPct: 1.1 }, vmDisk: { usedPct: 3 },
+    exposures: { '3000': { public: false, has_token: true, generation: 0 } },
+    network: { deny: [], allow: [] }, revoked_generations: { '3000': [1] },
+    forkedFrom: 'sbx_PARENT', snapshotId: 'snap_1', diskGrow: { at: 1 },
+  };
+  // NeutralSandbox types metadata as str→str; real rows hold objects, which is the point.
+  const n = () => ({ ...rowToNeutral(sampleRow), metadata: bookkeeping } as unknown as NeutralSandbox);
+  const want = { team: 'giga', giga_run: 'r1', batch: '4' };
+
+  it('daytona labels carry no platform key, and every value is a string', () => {
+    const d = dt.toDaytonaSandbox(n(), 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+    expect(d.labels).toEqual(want);
+  });
+
+  it('e2b metadata carries no platform key, and every value is a string', () => {
+    expect(e2b.toE2bSandbox(n()).metadata).toEqual(want);
+  });
+
+  it('platform keys still drive the fields derived from them', () => {
+    const d = dt.toDaytonaSandbox(n(), 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+    expect(d.public).toBe(false);   // read from metadata.exposures, which is not a label
+  });
+
+  it('daytona Sandbox has kvm=false (microVM guests have no /dev/kvm)', () => {
+    const d = dt.toDaytonaSandbox(n(), 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+    expect(d.kvm).toBe(false);
+  });
+});

@@ -795,11 +795,13 @@ func ensureCellS3Input() error {
 	// that hook so it can be swapped in tests, and this file bypassing it is why
 	// ensureCellS3Input — and therefore the whole recovery path — could not be
 	// exercised.
-	if out, err := runNft("list", "chain", "inet", "platinum_filter", "input"); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.Contains(line, "dport "+strconv.Itoa(cellS3Port)) && strings.Contains(line, "accept") {
-				return nil
-			}
+	listing, filtered := hostInputChain()
+	if !filtered {
+		return nil
+	}
+	for _, line := range strings.Split(listing, "\n") {
+		if strings.Contains(line, "dport "+strconv.Itoa(cellS3Port)) && strings.Contains(line, "accept") {
+			return nil
 		}
 	}
 	// insert, not add: it has to precede the chain's terminal `ct state new drop`.

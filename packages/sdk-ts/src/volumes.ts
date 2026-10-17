@@ -139,8 +139,22 @@ export interface VolumeMount {
   last_commit_at: string | null;
   dirty_bytes: number;
   unflushed: boolean;
+  /** The share mode the attach asked for (`'private'` when it named none). */
+  share?: VolumeShareMode;
+  /** The share mode the mount actually runs. */
+  share_effective?: VolumeShareMode;
+  /** Why a `'node'` request runs private; null otherwise. */
+  share_fallback_reason?: string | null;
   created_at: string;
 }
+
+/**
+ * Preview, off unless enabled for the organization. `'node'` asks for a mount
+ * served from one shared copy of the volume per compute node; `'private'`
+ * (the default) is the mount's own disk. A request: the mount runs private
+ * whenever node share cannot serve it (see `VolumeMount.share_effective`).
+ */
+export type VolumeShareMode = 'node' | 'private';
 
 export interface VolumeTag { name: string; commit_id: string; created_at: string; }
 
@@ -441,22 +455,36 @@ export class VolumeMountSpec {
     readonly volume: string,
     readonly subdirPath: string = '',
     readonly isReadOnly: boolean = false,
+    /** Unset = the server default (`'private'`). */
+    readonly shareMode?: VolumeShareMode,
   ) {}
 
   /** Mount only this subdirectory (created on mount if missing). `/` is the whole volume. */
   subdir(path: string): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly);
+    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode);
   }
 
   /** Mount read-only. Writes fail with EROFS; `pull()` still works. */
   readOnly(): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, this.subdirPath, true);
+    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode);
   }
 
-  /** The `POST /v1/sandboxes` map value. */
-  toJSON(): { volume: string; read_only: boolean; subdir: string } {
-    return { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
+  /** Ask for a share mode (preview; see `VolumeShareMode`). */
+  share(mode: VolumeShareMode): VolumeMountSpec {
+    return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, shareMode(mode));
   }
+
+  /** The `POST /v1/sandboxes` map value. `share` only when one was asked for. */
+  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode } {
+    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
+    if (this.shareMode) out.share = this.shareMode;
+    return out;
+  }
+}
+
+function shareMode(mode: unknown): VolumeShareMode {
+  if (mode !== 'node' && mode !== 'private') throw bad('share must be "node" or "private"', 'share');
+  return mode;
 }
 
 /** Anything a mount accepts: a volume handle, a spec, or a volume name or id. */
@@ -727,6 +755,8 @@ export class Volume {
   subdir(path: string): VolumeMountSpec { return new VolumeMountSpec(this.id).subdir(path); }
   /** Mount read-only. */
   readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
+  /** Ask for a share mode (preview; see `VolumeShareMode`). */
+  share(mode: VolumeShareMode): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode); }
 
   // ── versions ──
   /** Commits on this volume, newest first. */
@@ -1235,6 +1265,9 @@ export class SandboxVolume {
   }
 }
 
+/** How long attach keeps retrying a refused (429/503) or dropped request. */
+const ATTACH_RETRY_BUDGET_MS = 90_000;
+
 /** `sbx.volumes` — mount, unmount and commit volumes on a running sandbox. */
 export class SandboxVolumes {
   constructor(private readonly client: Platinum, private readonly sandboxId: string) {}
@@ -1242,10 +1275,15 @@ export class SandboxVolumes {
   /** Mount a volume at `path`. Waits up to 30 s for the mount; a slower one
    *  comes back with `state: 'pending'`. The path travels in the body (the URL
    *  segment is a placeholder), since scoped keys are refused `%` in a path. */
-  async attach(path: string, volume: VolumeMountInput): Promise<VolumeMount> {
-    const spec = toMountSpec(volume).toJSON();
-    return this.client.request('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
-      { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) });
+  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode }): Promise<VolumeMount> {
+    let m = toMountSpec(volume);
+    if (opts?.share !== undefined) m = m.share(opts.share);
+    const spec = m.toJSON();
+    // Safe to send again: the API answers an identical attach with the mount
+    // it already made (200), so a 503 or a dropped connection after the
+    // mount landed is retried rather than surfaced or turned into a 409.
+    return whileRefused(() => this.client.request<VolumeMount>('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
+      { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) }), ATTACH_RETRY_BUDGET_MS, undefined, 3);
   }
 
   async detach(path: string, opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {

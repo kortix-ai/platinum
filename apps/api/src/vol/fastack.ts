@@ -15,7 +15,8 @@
 //                          vol_fast_ack_lost pages.
 //
 // Merges wait for a side commit's pending blocks (at most MERGE_PENDING_WAIT_MS,
-// then the gateway reads through L2).
+// then the gateway reads through L2). Only that job waits: the batch goes up
+// to it (pendingBlockWaits).
 
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -113,19 +114,48 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
 }
 
 /**
- * The merge gate: when a pending job's side commit still has blocks only on
- * its writer and L2, the time until the merge should go anyway (then the
- * gateway reads through L2), or null when nothing is pending.
+ * The merge gate, per job: for each pending job of the volume whose side
+ * commit still has blocks only on its writer and L2, the time until it merges
+ * anyway (then the gateway reads through L2). A job absent from the map need
+ * not wait.
+ *
+ * Per job, not per volume: the gate used to hold every pending job until the
+ * oldest one with blocks in flight was MERGE_PENDING_WAIT_MS old, and under a
+ * steady stream of fast-acked commits there is nearly always a young one, so
+ * nearly every batch waited out most of the 5 s. The batch now goes up to the
+ * first job that must still wait (selectMergeBatch stops there, as it stops
+ * at a job backing off), so FIFO holds and the later commit still wins.
  */
-export async function mergeWaitUntil(volumeId: string, now = Date.now()): Promise<number | null> {
-  const [r] = await db.execute(sql`
-    SELECT min(c.created_at) AS oldest FROM volume_merge_jobs j
+export async function pendingBlockWaits(volumeId: string, now = Date.now(), ex: Tx = db): Promise<Map<string, number>> {
+  const rows = await ex.execute(sql`
+    SELECT j.id, c.created_at FROM volume_merge_jobs j
       JOIN volume_commits c ON c.id = j.side_commit_id
      WHERE j.volume_id = ${volumeId} AND j.state = 'pending'
        AND EXISTS (SELECT 1 FROM volume_pending_blocks b WHERE b.commit_id = j.side_commit_id AND b.lost_at IS NULL)
-  `) as any[];
-  if (!r?.oldest) return null;
-  const until = new Date(r.oldest).getTime() + MERGE_PENDING_WAIT_MS;
+  `) as Array<{ id: string; created_at: string | Date }>;
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    const until = new Date(r.created_at).getTime() + MERGE_PENDING_WAIT_MS;
+    if (until > now) out.set(r.id, until);
+  }
+  return out;
+}
+
+/**
+ * The gate of the FIFO's first pending job alone (pendingBlockWaits): when
+ * its side commit still has blocks only on its writer and L2, the time until
+ * it merges anyway, else null. Nothing can be sent before then; the jobs
+ * behind it never overtake it.
+ */
+export async function mergeWaitUntil(volumeId: string, now = Date.now()): Promise<number | null> {
+  const [r] = await db.execute(sql`
+    SELECT c.created_at FROM (
+      SELECT side_commit_id FROM volume_merge_jobs WHERE volume_id = ${volumeId} AND state = 'pending' ORDER BY seq LIMIT 1) j
+      JOIN volume_commits c ON c.id = j.side_commit_id
+     WHERE EXISTS (SELECT 1 FROM volume_pending_blocks b WHERE b.commit_id = j.side_commit_id AND b.lost_at IS NULL)
+  `) as Array<{ created_at: string | Date }>;
+  if (!r) return null;
+  const until = new Date(r.created_at).getTime() + MERGE_PENDING_WAIT_MS;
   return until > now ? until : null;
 }
 

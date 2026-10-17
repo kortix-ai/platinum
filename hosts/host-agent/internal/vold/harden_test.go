@@ -638,3 +638,38 @@ func TestQueuedSideCommitsOfADeletedVolumeAreDropped(t *testing.T) {
 		}
 	}
 }
+
+// purgedIndex is an index builder whose base index.bin was purged with its
+// volume: S3 and the control plane both answer not found.
+type purgedIndex struct{}
+
+func (purgedIndex) Build(context.Context, IndexReq) (IndexResult, error) {
+	return IndexResult{}, fmt.Errorf("base index: volimg: object not found: %w", fs.ErrNotExist)
+}
+
+type deletedVolCP struct{ *fastCP }
+
+func (deletedVolCP) BeginIntent(context.Context, IntentReq) (Intent, error) {
+	return Intent{}, errors.New(`status=404 body={"error":"volume was deleted","code":"volume_not_found"}`)
+}
+
+// A mount whose volume was deleted and purged failed its commit loading the
+// base index, before the control plane was ever asked, so the loop never
+// learned the volume was gone: it retried and paged
+// "vold.mount_unflushed ... base index: object not found" every hour for
+// days. The commit now carries the control plane's verdict.
+func TestCommitOnPurgedBaseCarriesVolumeGone(t *testing.T) {
+	for _, inline := range []bool{true, false} {
+		m, cp, _ := newFastMount(t, 8*BlockSize, inline)
+		m.d.cfg.CP, m.d.cfg.Index = deletedVolCP{cp}, purgedIndex{}
+		m.st.BaseRef = CommitRef{CommitID: "vc_purged", ImageSha: "img", IndexSha: "idx"}
+		ctx := context.Background()
+		if err := m.writeAt(ctx, bytes.Repeat([]byte("x"), 4096), BlockSize); err != nil {
+			t.Fatal(err)
+		}
+		_, err := m.commitEpoch(ctx, takeEpoch(t, m))
+		if err == nil || !volumeGone(err) {
+			t.Fatalf("inline=%v: commit on a purged base: %v, want the control plane's volume_not_found", inline, err)
+		}
+	}
+}

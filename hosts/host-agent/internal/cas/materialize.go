@@ -393,6 +393,11 @@ type Materializer struct {
 	// bucket in this seam guards the cross-region invariant: chunks must be read
 	// from the resolved manifest bucket, not silently from m.bucket.
 	getChunkBlob func(ctx context.Context, bucket, key string) ([]byte, error)
+
+	// hedgeDelay / hedgeSlots drive hedged foreground chunk GETs (hedge.go).
+	// hedgeDelay 0 or a nil hedgeSlots disables hedging.
+	hedgeDelay time.Duration
+	hedgeSlots chan struct{}
 }
 
 type materializeJob struct {
@@ -436,6 +441,8 @@ func NewMaterializerWithOptions(mc *minio.Client, bucket, prefix string, opts Ma
 		encodedChunkCacheTimeout: cacheTimeout,
 		inflight:                 make(map[string]*materializeJob),
 		chunkInflight:            make(map[string]*chunkFetchJob),
+		hedgeDelay:               hedgeDelayFromEnv(),
+		hedgeSlots:               make(chan struct{}, hedgeBudgetFromEnv()),
 		compacting:               make(map[string]*compactionJob),
 		compactionQ:              make(chan *compactionJob, compactionQueueSize),
 		compactFile:              compactTemplateFile,
@@ -615,6 +622,11 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 	}
 	if bucket == "" {
 		bucket = m.bucket
+	}
+	if lowerIO == nil {
+		// Foreground: a user's create or resume is waiting on these chunks, so a
+		// stalled GET may be hedged (hedge.go). Background callers pass lowerIO.
+		ctx = withChunkHedging(ctx)
 	}
 	if expectedManifestSHA != "" {
 		if len(expectedManifestSHA) != sha256.Size*2 || strings.ToLower(expectedManifestSHA) != expectedManifestSHA {
@@ -1445,7 +1457,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			}
 		}
 		attemptStart := time.Now()
-		blob, err := m.s3GetChunkBlob(ctx, bucket, key, chunkGetTimeout(attempt))
+		blob, err := m.s3GetChunkBlobHedged(ctx, bucket, key, chunkGetTimeout(attempt), &tr)
 		tr.s3Wait[attempt] = time.Since(attemptStart)
 		tr.s3Attempts++
 		if err != nil {

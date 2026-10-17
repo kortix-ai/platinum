@@ -23,6 +23,7 @@ package main
 // `InvalidStateTransition(Paused, Paused)`.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -65,6 +66,15 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	//    the scrubbed state lands in the memory image too — leaving secrets in
 	//    cleared dentries would still surface in the dumped /etc/environment
 	//    inode if we did this after pause.
+	if clearSSHKeys || len(scrubEnv) > 0 {
+		capsCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		caps, cerr := (volGuest{}).nativeCaps(capsCtx, sandboxID)
+		cancel()
+		if err := scrubSupportErr(caps, cerr); err != nil {
+			log.Printf("[snapshot] %s: %v", sandboxID, err)
+			return nil, err
+		}
+	}
 	if clearTmp || clearSSHKeys || len(scrubEnv) > 0 {
 		body := map[string]any{"op": "prep_snapshot"}
 		if clearTmp {
@@ -1875,6 +1885,30 @@ func warmSnapshotPageCache() {
 
 // guestSendRaw opens a vsock connection to invm-agent (via the per-sandbox
 // CH unix socket), writes one length-prefixed JSON request, reads the reply.
+// guestScrubCap is what an in-VM agent advertises when its scrub_env and
+// clear_ssh_keys remove the secret from everywhere it is on the disk: the
+// create-time env in /etc/pt-env, and private SSH keys (invm-agent
+// snapscrub.go). An older agent filtered only /etc/environment and truncated
+// root's authorized_keys, so a "scrubbed" snapshot still carried both into
+// every clone (giga, dev 2026-10-16).
+const guestScrubCap = "snap.scrub2"
+
+// scrubSupportErr refuses a scrubbed snapshot unless the guest's agent is
+// known to scrub completely. Not knowing is a refusal too: the caller asked
+// for the secret to be gone, and a snapshot that may hold it is worse than
+// none. clear_tmp alone needs no gate; every agent empties /tmp.
+func scrubSupportErr(caps []string, capsErr error) error {
+	if capsErr != nil {
+		return fmt.Errorf("snapshot refused: could not confirm the guest agent removes secrets for scrub_env/clear_ssh_keys: %w", capsErr)
+	}
+	for _, c := range caps {
+		if c == guestScrubCap {
+			return nil
+		}
+	}
+	return errors.New("snapshot refused: this sandbox's template was built with an agent whose scrub_env/clear_ssh_keys leave secrets on the disk; build a new template (for example 'pt template build my-template --image <image> --wait') and snapshot a sandbox created from it, or snapshot without those flags")
+}
+
 func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duration) error {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, timeout)
 	if err != nil {

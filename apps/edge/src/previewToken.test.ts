@@ -1,17 +1,16 @@
 // Proves the edge accepts platinum's preview header (`x-pt-preview-token`) plus
 // `x-pt-token` and `?t=`, that each carries a token which passes the real HMAC
-// verify, and that the retired `x-daytona-preview-token` header is NO LONGER
-// accepted (nothing sends it to platinum — comp exposes platinum previews with
-// `public:true` + a serviceKey bearer, never a preview token — so dropping it
-// breaks nothing).
+// verify, and that the Daytona SDKs' `x-daytona-preview-token` authenticates
+// too (the Daytona-compat API hands out these tokens; giga
+// compat.daytona_preview_token), at the lowest precedence.
 //
 // The token extraction under test is the real production one
-// (extractPreviewToken from ./previewToken, imported by src/server.ts). Mint +
-// verify mirror apps/api/src/hmac.ts (CP mint) and src/server.ts verifyHmac
-// (edge verify) byte-for-byte, sharing one secret, so this exercises the full
+// (extractPreviewToken from ./previewToken, imported by src/server.ts). Mint
+// mirrors apps/api/src/hmac.ts (CP mint) byte-for-byte; verify is the real shared
+// verifyPreviewToken, with one secret, so this exercises the full
 // mint→carry→verify path without booting Bun.serve or a DB.
 import { test, expect } from 'bun:test';
-import { extractPreviewToken } from './previewToken';
+import { extractPreviewToken, verifyPreviewToken } from './previewToken';
 
 const SECRET = 'test-secret-preview-token';
 
@@ -29,29 +28,9 @@ async function mint(sandboxId: string, port: number, ttl = 3600, generation = 0)
   return `${b64url(payloadBytes)}.${b64url(sig)}`;
 }
 
-// ── verify (mirrors src/server.ts verifyHmac) ──
-async function verify(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const fromB64u = (s: string) => {
-    s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
-    const raw = atob(s); const u = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
-  };
-  try {
-    const payloadBytes = fromB64u(parts[0]);
-    const sigBytes = fromB64u(parts[1]);
-    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(SECRET),
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-    if (!(await crypto.subtle.verify('HMAC', key, sigBytes, payloadBytes))) return false;
-    const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
-    if (payload.s !== sandboxId) return false;
-    if (payload.p !== port) return false;
-    if ((payload.g ?? 0) !== expectGeneration) return false;
-    if (payload.x < Math.floor(Date.now() / 1000)) return false;
-    return true;
-  } catch { return false; }
-}
+// ── verify: the real shared verifier (server.ts and the CP both call it) ──
+const verify = (token: string, sandboxId: string, port: number, expectGeneration = 0) =>
+  verifyPreviewToken(token, SECRET, sandboxId, port, expectGeneration);
 
 const SBX = 'sbx_abc123';
 const PORT = 8080;
@@ -65,12 +44,19 @@ test('x-pt-preview-token (platinum-branded, new) authenticates', async () => {
   expect(await verify(extracted!, SBX, PORT)).toBe(true);
 });
 
-test('retired x-daytona-preview-token is NOT accepted (returns null)', async () => {
+test('x-daytona-preview-token (what the Daytona SDKs send) authenticates', async () => {
   const token = await mint(SBX, PORT);
-  // The header carries a perfectly valid token, but the extractor no longer
-  // reads it — so the edge sees no token and returns `token-required`.
   const extracted = extractPreviewToken(new Headers({ 'x-daytona-preview-token': token }), url());
-  expect(extracted).toBeNull();
+  expect(extracted).toBe(token);
+  expect(await verify(extracted!, SBX, PORT)).toBe(true);
+});
+
+test('x-daytona-preview-token is read last: every Platinum carrier wins over it', async () => {
+  const day = await mint(SBX, PORT), ptp = await mint(SBX, PORT);
+  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': day, 'x-pt-preview-token': ptp }), url())).toBe(ptp);
+  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': day, 'x-pt-token': ptp }), url())).toBe(ptp);
+  const u = url(); u.searchParams.set('t', ptp);
+  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': day }), u)).toBe(ptp);
 });
 
 test('x-pt-token header authenticates', async () => {

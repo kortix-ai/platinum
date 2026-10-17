@@ -1,7 +1,10 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
-import { guestDeleteErrorResponse } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
+import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
+import { sedSubstExpr } from './sedExpr';
+import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
 import { Hono } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
@@ -35,7 +38,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
+import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -53,7 +56,7 @@ function fileClientGone(message: string) {
   return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
-  schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
+  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
   reconcileHostCapacity, newCapacityReconcileDeferral,
@@ -63,6 +66,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
+import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
@@ -70,8 +74,10 @@ import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../ru
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
+import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
@@ -101,6 +107,7 @@ import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
@@ -327,9 +334,15 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
 // column for size (SANDBOX_LIST_COLUMNS). Nothing in this repo reads the value
 // back — the SDKs and CLI only SEND env on create — so the response carries
 // the names alone, which is what a caller legitimately needs to know.
-const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
-  const { envVars, ...s } = row as T & { envVars?: Record<string, string> | null };
-  const env_var_keys = Object.keys(envVars ?? {}).sort();
+const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars' | 'envVarKeys' | 'envVersion'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+  // env_var_keys and env_version are the trigger-derived columns (drizzle 0137): the
+  // names come from env_var_keys when the row has them, and the version is internal.
+  // A row the backfill did not reach (keys NULL) still answers from env_vars when
+  // the caller loaded it; LIST never does, so it reports [] there exactly as before.
+  const { envVars, envVarKeys, envVersion: _envVersion, ...s } = row as T & {
+    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number;
+  };
+  const env_var_keys = envVarKeys ? [...envVarKeys].sort() : Object.keys(envVars ?? {}).sort();
   const rr = deriveRuntimeReadiness(s as any);
   const pub = publicRegionForDatacenter(s.region ?? null);
   // api_url tells the client which control plane owns this sandbox. Today it is
@@ -1277,7 +1290,8 @@ async function joinOrRefuseStart(c: any, id: string, waitSince: number): Promise
   if (START_JOINABLE_STATES.includes(cur.state)) {
     const finalState = await maybeWait(c, id, cur.state, undefined, { since: waitSince });
     const inFlight = START_JOINABLE_STATES.includes(finalState);
-    return c.json({ id, state: finalState, host_id: cur.hostId }, inFlight ? 202 : 200, inFlight ? { 'Retry-After': '5' } : {});
+    return c.json({ id, state: finalState, host_id: cur.hostId, ...(await startRestoreFields(id, finalState, waitSince)) },
+      inFlight ? 202 : 200, inFlight ? { 'Retry-After': '5' } : {});
   }
   if (cur.state === 'stopped' || cur.state === 'archived' || (cur.state === 'failed-start' && !!cur.startedAt)) return null;
   const transient = START_TRANSIENT_STATES.includes(cur.state);
@@ -1495,7 +1509,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   wakeHost(placement.hostId);
   await audit(auth, o.route === 'start' ? 'sandbox.start' : 'sandbox.resume', id, c);
   const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince });
-  return c.json({ id, state: finalState, host_id: placement.hostId });
+  return waitedLifecycleResponse(c, { id, state: finalState, host_id: placement.hostId }, ['provisioning', ...START_JOINABLE_STATES]);
 }
 
 /**
@@ -1809,6 +1823,14 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // How long /resume holds for an in-flight pause/stop to settle before giving up
 // with a typed in_progress 409. Under the server's 60 s wait cap.
 const RESUME_SETTLE_WAIT_MS = 45_000;
+// A /resume that has to move the box waits this long for a stop-snapshot upload
+// that is plausibly in flight (the source can upload, and the stop is younger
+// than RESUME_SNAPSHOT_UPLOAD_RECENT_MS) before refusing with
+// relocation_snapshot_pending. An upload takes ~30 s for a small box and minutes
+// for a large one, so a short wait covers the common case and Retry-After the rest.
+const RESUME_SNAPSHOT_WAIT_MS = 15_000;
+const RESUME_SNAPSHOT_UPLOAD_RECENT_MS = 10 * 60_000;
+const RESUME_SNAPSHOT_RETRY_AFTER_S = 10;
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
@@ -1828,6 +1850,42 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
   return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
+}
+
+// The restore fields of this request's start once the box is running (startRestore.ts):
+// what the host restored, memory or disk only. Absent when the box is not running
+// yet, or when its host agent does not report it.
+async function startRestoreFields(id: string, state: string, since: number) {
+  if (state !== 'running') return {};
+  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return restoreFieldsFromRecord((r?.metadata as any)?.[LAST_START_KEY], since);
+}
+
+// The answer to a lifecycle call after its optional wait. A caller that asked to
+// wait (`?wait_for_state=`) and whose wait ran out while the box was still on its
+// way gets 202 + Retry-After, never 200: every SDK reads a 200 to
+// `?wait_for_state=running` as "running", and a box still `starting` answers its
+// first exec 409 sandbox_not_running (giga chaos, a 30 s host↔CP link cut on the
+// load lane, 2026-10-16: 3 starts answered 200 after their 30 s wait, then 409).
+// A call that did not ask to wait keeps its answer.
+function waitedLifecycleResponse(c: any, body: { id: string; state: string } & Record<string, unknown>, inFlight: readonly string[]) {
+  const target = normalizeWaitTarget(c.req.query('wait_for_state'));
+  const pending = !!target && body.state !== target && inFlight.includes(body.state);
+  return pending
+    ? c.json({ ...body, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+    : c.json(body);
+}
+
+// The same rule for a create: a create that asked to wait (`?wait_for_state=` or body
+// `wait`) and whose wait ran out with the box still on its way answers 202 +
+// Retry-After + wait_timed_out, never 201/200 — the body still names the box, so the
+// caller keeps polling it. Giga prod pulse, 2026-10-17 00:17: a create placed on a host
+// whose agent was restarting (deploy-hosts canary roll) answered 201 after its 30 s wait
+// with state `provisioning`, and its first exec got 409 sandbox_not_running. A create
+// that did not ask to wait keeps its 201; one that ended failed keeps its answer.
+function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string): boolean {
+  const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
+  return !!target && state !== target && !TERMINAL_FAIL_STATES.has(state);
 }
 
 async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: { since?: number } = {}): Promise<string> {
@@ -1878,6 +1936,17 @@ async function loadSbx(c: any) {
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
+    orgScope(auth, sandboxes),
+  )).limit(1);
+  return { sbx, auth, id };
+}
+
+// loadSbx without env_vars, for routes that never use the values (GET /:id).
+async function loadSbxLite(c: any) {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
+    eq(sandboxes.id, id),
     orgScope(auth, sandboxes),
   )).limit(1);
   return { sbx, auth, id };
@@ -1947,10 +2016,41 @@ class AdmissionConflictError extends Error {
 // loadSbxCached untyped too — which is how the capability gate came to read
 // `(sbx as any).runtime`, where a typo would have passed undefined and the gate
 // would have read that as microVM and never fired.
-type SandboxRow = typeof sandboxes.$inferSelect;
+// WITHOUT env_vars: the hot routes behind this cache (exec, logs, proc_*, the
+// capability gate) read env through sandboxEnvCached() below, keyed by the
+// trigger-derived env_version, instead of fetching the TOASTed jsonb on every
+// miss — an average 24 KB, max 151 KB, ~238k execs a day (prod 2026-10-16).
+type SandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 type CacheEntry = { row: SandboxRow | undefined; expires: number };
 const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
+
+// A sandbox's env, cached per id and VERSION. env_version is bumped by the
+// sandboxes_env_derived trigger on every env change, and the version a caller
+// passes comes from a row read at most CACHE_TTL_MS old, so a PATCH on any control
+// plane reaches every exec within the same second the row cache already allows
+// for state changes. The TTL is a backstop against a lost bump, not the
+// mechanism. Callers must have authorised the row first (loadSbxCached is
+// org-scoped); the env read is by id.
+const envCache = new Map<string, { version: number; env: Record<string, string>; expires: number }>();
+const ENV_CACHE_TTL_MS = 5 * 60_000;
+export async function sandboxEnvCached(
+  sbx: { id: string; envVersion?: number | null; envVarKeys?: string[] | null },
+): Promise<Record<string, string>> {
+  // The derived names say there is no env at all: nothing to read.
+  if (Array.isArray(sbx.envVarKeys) && sbx.envVarKeys.length === 0) return {};
+  const version = sbx.envVersion ?? -1;
+  const hit = envCache.get(sbx.id);
+  if (hit && hit.version === version && hit.expires > Date.now()) return hit.env;
+  const [r] = await db.select({ envVars: sandboxes.envVars, envVersion: sandboxes.envVersion })
+    .from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+  const env = (r?.envVars ?? {}) as Record<string, string>;
+  envCache.set(sbx.id, { version: r?.envVersion ?? version, env, expires: Date.now() + ENV_CACHE_TTL_MS });
+  if (envCache.size > 10_000) {
+    for (const [k, v] of envCache) { if (v.expires < Date.now()) envCache.delete(k); if (envCache.size < 5_000) break; }
+  }
+  return env;
+}
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -2051,6 +2151,7 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
+  envCache.delete(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -2090,7 +2191,7 @@ async function loadSbxCached(c: any) {
   const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
-  const [sbx] = await db.select().from(sandboxes).where(and(
+  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
     eq(sandboxes.id, id),
     // Super-admin via SESSION (cookie / dashboard) scopes to active org —
     // a logged-in operator browsing as themselves should see what their
@@ -2183,8 +2284,7 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   // this protects has not been issued at this point.
   if (execFlood(id, auth)) {
     await brakeShed('ratelimit');
-    c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
-    return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    return sbxRpcRefusal(c, 'process I/O');
   }
   bumpActivity(id);
   return { sbx, auth, id };
@@ -2310,12 +2410,29 @@ function guestTransportError(c: any, e: any): Response {
 const spawnRatePerS = () => envFloat('PT_SPAWN_RATE_PER_S', 5);
 const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 
-// Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code): each
-// is a vsock RPC through the host-agent shared with co-tenants. 50/s sustained,
-// 100 burst — far above any real agent, so only a runaway flood trips it.
-// Per-sandbox (not per-org) so fan-out isn't penalised; admin-exempt.
+// Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code and the
+// /processes family): each is a vsock RPC through the host-agent shared with
+// co-tenants. PT_SBX_RPC_RATE / PT_SBX_RPC_BURST, default 50/s sustained, 100
+// burst — the busiest prod sandbox peaked at 54 stdin writes in one second over
+// a week (2026-10-17), inside the burst. Per-sandbox (not per-org) so fan-out
+// isn't penalised; admin-exempt. Since process I/O left the org mutation budget
+// (writeLimit.ts) this is the limiter that actually answers a per-sandbox flood.
+export const sbxRpcRatePerS = () => envFloat('PT_SBX_RPC_RATE', 50);
+export const sbxRpcBurst = () => envInt('PT_SBX_RPC_BURST', 100);
 export function execFlood(id: string, auth: AuthCtx): boolean {
-  return auth.role !== 'admin' && !rateAllow(`exec:${id}`, 50, 100);
+  if (auth.role === 'admin') return false;
+  const rate = sbxRpcRatePerS();
+  if (rate <= 0) return false;
+  return !rateAllow(`exec:${id}`, rate, sbxRpcBurst());
+}
+
+// The one refusal body every execFlood site answers with: a code SDKs can switch
+// on and the limit that refused (the /processes and /exec sites used to answer a
+// bare {error}, which a client could not tell from any other 429).
+function sbxRpcRefusal(c: any, what: string): Response {
+  c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+  return c.json({ error: `${what} rate limit exceeded for this sandbox`, code: 'rate_limited', bucket: 'sandbox_rpc',
+    limit_per_s: sbxRpcRatePerS(), burst: sbxRpcBurst() }, 429);
 }
 
 // Spawn admission for every endpoint that creates a brand-new billed VM.
@@ -2532,6 +2649,14 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
         + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
         { agent_error: 'unknown op: replace_file' });
     }
+    // A directory at `path`, or a regular file where a parent directory should
+    // be, is the caller's mistake: 409 with the volume API's codes, not a 500.
+    // A full guest disk is the caller's too: 507 disk_full (only when the guest
+    // names the path, so a full host spool stays ours). Only those: this message
+    // can also be the transport's (a missing vsock socket says "no such file or
+    // directory" too), which stays a 500.
+    const mapped = guestFileErrorResponse('write', path, e?.message ?? String(e));
+    if (mapped?.body.code === 'not_a_directory' || mapped?.body.code === 'not_a_file' || mapped?.body.code === 'disk_full') return c.json(mapped.body, mapped.status);
     return c.json({ error: e?.message ?? String(e) }, 500);
   } finally {
     // A guest write that failed before draining the spool reader must not
@@ -2695,10 +2820,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // MANDATORY: /v1/sandboxes is not in the audit safety net's skip list, so
       // a mutation that returns without audit() lands an unaudited_mutation row.
       await audit(auth, 'sandbox.create.replayed', row.id, c);
-      return c.json({
-        ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }),
-        id: row.id, state, replayed: true,
-      }, 200);
+      const replay = { ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }), id: row.id, state, replayed: true };
+      return createWaitExpired(c, raw.wait, state)
+        ? c.json({ ...replay, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+        : c.json(replay, 200);
     };
     if (idemKey) {
       // Optimisation for the sequential-retry case only (it avoids taking the
@@ -3814,7 +3939,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : undefined;
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
-      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts);
+      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
       if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
@@ -4167,7 +4292,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // idempotency record: a replay re-reads it, which is the only way it can be
     // current.
     const attached = attachSet.length ? await sandboxSecretsState(sbxId) : undefined;
-    return c.json({ ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) }, 201);
+    const createBody = { ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) };
+    return createWaitExpired(c, body.wait, finalState)
+      ? c.json({ ...createBody, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+      : c.json(createBody, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -4324,9 +4452,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // internal_ip; a host key sees exactly the sandboxes placed on its own
     // host (the ones whose requests reach that edge) and nothing else.
     const hostAuth = c.get('auth');
+    // Without env_vars (~1M GETs a day; the response carries only the names, which
+    // come from the trigger-derived env_var_keys). A row the backfill did not reach
+    // reads env_vars once more, so its names stay right.
     const { sbx } = hostAuth?.role === 'host'
-      ? { sbx: (await db.select().from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
-      : await loadSbx(c);
+      ? { sbx: (await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
+      : await loadSbxLite(c);
+    if (sbx && sbx.envVarKeys == null) {
+      const [r] = await db.select({ envVars: sandboxes.envVars }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
+      (sbx as any).envVars = r?.envVars ?? {};
+    }
     if (sbx?.deletedAt) {
       if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
         return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -4437,7 +4572,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const oversizedEnv = oversizedGuestEnv(next);
     if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
 
-    await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
+    // Removals are recorded so the command paths can unset them over the guest's
+    // boot environment (sandboxEnvExec.ts); a key set again leaves the list.
+    const unset = nextEnvUnset(sbx.metadata, body.env);
+    await db.update(sandboxes).set({
+      envVars: next,
+      metadata: unset.length
+        ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
+        : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
+    }).where(eq(sandboxes.id, id));
+    // This node's row and env caches drop now; every other control plane sees the
+    // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
+    invalidateSbx(id);
     console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
     // Keys only, never values: this column holds credentials.
     await audit(auth, 'sandbox.env_update', id, c, {
@@ -4450,10 +4596,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({
       id,
       env_var_keys: Object.keys(next).sort(),
-      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_cold_boot' : 'next_start',
+      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_exec' : 'next_start',
       detail:
         sbx.state === 'running' || sbx.state === 'starting'
-          ? 'the running guest keeps the environment it was exec\'d with; this lands on its next cold boot'
+          ? 'new commands and processes see this now, removals included; processes already running, and anything started from the guest\'s boot environment (services started at boot, terminal shells), keep the old environment until the next cold boot'
           : 'this lands when the sandbox next starts',
     });
   })
@@ -4552,23 +4698,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
     // weren't visible to /exec callers — verified bug, surprising DX.
-    // Same key validation + `env --` end-of-options sentinel as /run-code.
-    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-    const ev = (sbx as any).envVars as Record<string, string> | undefined;
+    // Same key validation + `env --` end-of-options sentinel as /run-code
+    // (envArgv). From the version-keyed env cache, not the row: the row cache
+    // carries no env_vars (see sandboxEnvCached). Keys a PATCH removed are unset
+    // first: the guest's boot environment still carries them (sandboxEnvExec.ts).
+    const ev = await sandboxEnvCached(sbx);
     let cmdToRun = body.cmd;
-    if (ev && Object.keys(ev).length) {
-      const envArgs = ['env', '--'];
-      for (const [k, v] of Object.entries(ev)) {
-        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
-        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
-        envArgs.push(`${k}=${v}`);
-      }
-      cmdToRun = [...envArgs, ...body.cmd];
+    try {
+      cmdToRun = [...envArgv(ev ?? {}, envUnsetKeys(sbx.metadata, ev ?? {})), ...body.cmd];
+    } catch (e) {
+      if (e instanceof EnvKeyError) return c.json({ error: e.message }, 400);
+      throw e;
     }
 
     // Accept whatever deadline the caller asked for and bring it inside what is
@@ -4785,7 +4930,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // env natively, so this is a field rather than /exec's `env --` argv prefix
     // — the caller's argv is untouched and `cmd[0]` stays what they asked for.
     // Request env wins over the sandbox's, so a caller can override per process.
-    const merged: Record<string, string> = { ...((sbx as any).envVars ?? {}), ...(body.env ?? {}) };
+    const merged: Record<string, string> = { ...(await sandboxEnvCached(sbx)), ...(body.env ?? {}) };
     const env: string[] = [];
     for (const [k, v] of Object.entries(merged)) {
       if (!GUEST_ENV_KEY_RE.test(k)) return err(c, 400, 'bad_request', `invalid env var key: ${k}`);
@@ -4794,10 +4939,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       env.push(`${k}=${v}`);
     }
 
+    // proc_start can set env but not unset it, so a key a PATCH removed is
+    // dropped by running the command under `env -u` (the only case cmd[0] is not
+    // the caller's own).
+    const unsetKeys = envUnsetKeys(sbx.metadata, merged);
+    const procCmd = unsetKeys.length ? [...envArgv({}, unsetKeys), ...body.cmd] : body.cmd;
+
     let r: Awaited<ReturnType<typeof procStart>>;
     try {
       r = await procStart(sbx.id, {
-        cmd: body.cmd,
+        cmd: procCmd,
         ...(cwd !== undefined ? { cwd } : {}),
         ...(env.length ? { env } : {}),
         ...(body.pty !== undefined ? { pty: body.pty } : {}),
@@ -5325,10 +5476,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: msg }, 404);
     }
   })
-  .put('/:id/files', (c) => putSandboxFile(c, false))
+  // A refusal (gone sandbox, over the transport cap) waits for the unread body
+  // to be discarded, or clients that send before they read never see it.
+  .put('/:id/files', drainBeforeRefusal((c) => putSandboxFile(c, false)))
   // Atomic whole-file replace. A control plane without this route 404s, which
   // is the point: an atomic request can never be answered by a non-atomic write.
-  .put('/:id/files/atomic', (c) => putSandboxFile(c, true))
+  .put('/:id/files/atomic', drainBeforeRefusal((c) => putSandboxFile(c, true)))
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
@@ -5338,7 +5491,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const r = await statFile(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
-    return c.json(r);
+    // The agent's reply drops zero-valued fields (Go omitempty), so an empty
+    // file came back with no `size` and SDKs read undefined/NaN (giga
+    // files.deep.stat_empty_file_has_size). Absent means zero for all four.
+    return c.json({ ...r, size: r.size ?? 0, mode: r.mode ?? 0, is_dir: r.is_dir ?? false, mtime: r.mtime ?? 0 });
   })
   .get('/:id/files/list', async (c) => {
     const sbx = await loadRunning(c);
@@ -5356,6 +5512,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path')); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
+    // The agent refuses exactly "/", so "//" or "/./" would reach os.RemoveAll
+    // and empty the guest. Refuse every spelling of the root here.
+    if (isGuestRoot(path)) return err(c, 400, 'root_delete_refused', 'refusing to delete the root directory');
     const recurse = c.req.query('recurse') === 'true';
     const r = await deletePath(sbx.id, path, recurse);
     if (!r.ok) {
@@ -5412,15 +5571,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let path: string;
     try { path = sanitiseGuestPath(b.path, '/'); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
-    // Build a sed-safe expression: pick a delimiter unlikely to be in either
-    // operand. Falls back to `|`.
-    const delim = ['/', '#', '|', '!', '@', '%'].find(d => !b.find.includes(d) && !b.replace.includes(d)) ?? '|';
-    const expr = `s${delim}${b.find}${delim}${b.replace}${delim}g`;
+    const expr = sedSubstExpr(b.find, b.replace);
     const r = await execInvmRetry(sbx.id, ['sh', '-c',
       `find ${shellq(path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
     ], 60000);
     if (!r) return c.json({ ok: false, stdout: '', stderr: '', error: 'exec failed' }, 502);
-    return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
+    // `ok` is sed's verdict, not the transport's: xargs exits non-zero when any
+    // sed run failed (a bad expression, an unwritable file), and those files
+    // were left as they were. Answering ok:true there is silent data loss.
+    if (!r.ok || r.exit_code !== 0) {
+      const out = (r.stdout ?? '').trim();
+      return c.json({
+        ok: false, stdout: r.stdout ?? '', stderr: r.stderr ?? '', exit_code: r.exit_code ?? null,
+        error: r.ok ? `replace failed: ${out.slice(0, 500) || `exit ${r.exit_code}`}` : (r.error || 'replace timed out'),
+        code: 'replace_failed',
+      }, r.ok ? 422 : 504);
+    }
+    return c.json({ ok: true, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
 
   // GET /:id/files/watch?path=&interval_ms=&max_seconds=  — Server-Sent Events
@@ -5572,7 +5739,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0755', 8);
     const r = await mkdir(sbx.id, path, mode);
-    if (!r.ok) return c.json({ error: r.error }, 500);
+    if (!r.ok) {
+      const mapped = guestFileErrorResponse('mkdir', path, r.error);
+      return mapped ? c.json(mapped.body, mapped.status) : c.json({ error: r.error }, 500);
+    }
     return c.json({ ok: true });
   })
 
@@ -5965,7 +6135,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return c.json({ id, state: finalState });
+    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
@@ -6216,6 +6386,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // resume; the plain reservation further down must then not book it again,
     // and an early return in between must give it back.
     let reservedOnSource = false;
+    // Resident-start admission (startAdmission.ts, placement.start_admission_queue):
+    // both reservations below for a box on its own host go through the bounded
+    // start-slot queue instead of the instant measured-CPU refusal.
+    const admitCtx = {
+      orgId: sbx.orgId, sandboxId: id,
+      waitMs: startAdmissionWaitMs(Number.parseInt(c.req.query('wait_timeout_ms') ?? '') || null),
+    };
+    let admissionRefusal: Awaited<ReturnType<typeof reserveResidentStart>>['refusal'] = null;
     // WEDGED VMM (wedgedSandbox.ts): the source host reports that this box's
     // previous cloud-hypervisor survived SIGKILL and still holds its IP, tap and
     // disk. A box with no S3 stop-snap cannot move: answer now, instead of
@@ -6327,10 +6505,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
       })) {
-        reservedOnSource = await reserveCapacity(sbx.hostId, {
+        const src = await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
-        });
+        }, admitCtx);
+        reservedOnSource = src.ok;
+        admissionRefusal = src.refusal;
         // The same anti-flap rule a stale IP refusal follows: a box that already
         // started on resume_flap_host_cap distinct hosts in 10 min stays put.
         if (!reservedOnSource && (await resumeHostHops(db, id)) < resumeFlapHostCap()) {
@@ -6385,8 +6565,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             await dropStartClaim(id, claim);
             // Full here AND nowhere else fits: the same retryable answer as before.
             if (capacityRefused) {
-              return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: 10 },
-                503, { 'Retry-After': '10' });
+              const ra = admissionRefusal?.retryAfterS ?? 10;
+              return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
+                ...(admissionRefusal ? { reason: admissionRefusal.reason, queued_ms: admissionRefusal.waitedMs } : {}) },
+                503, { 'Retry-After': String(ra) });
             }
             return c.json({
               error: 'no compatible host currently has enough capacity to resume this sandbox',
@@ -6494,11 +6676,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // archived sandbox was rescheduled cross-host above: schedule() already
     // reserved on the new host (fresh.hostId != sbx.hostId means that happened).
     if (fresh!.hostId === sbx.hostId && !reservedOnSource) {
-      const ok = await reserveCapacity(fresh!.hostId!, {
+      const res = await reserveResidentStart(fresh!.hostId!, {
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
         gpus: fresh!.gpus ?? 0, minSecretPolicyV, ...volNeeds,
-      });
-      if (!ok) {
+      }, admitCtx);
+      if (!res.ok) {
         // Roll the state claim back before 503ing. Returning with the row
         // left in 'starting' stranded the sandbox: no host command was ever
         // enqueued, and every retry hit the claim's 409 in_progress. Rolled
@@ -6508,8 +6690,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await dropStartClaim(id, claim);
         // Say when to come back: without it the client retried every ~2.5 s
         // (prod 2026-10-15: 4,156 storms in 30 h, up to 881 503s on one box).
-        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: 10 },
-          503, { 'Retry-After': '10' });
+        // A refusal from the start queue (full, or its bounded wait ran out) says so.
+        const ra = res.refusal?.retryAfterS ?? 10;
+        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
+          ...(res.refusal ? { reason: res.refusal.reason, queued_ms: res.refusal.waitedMs } : {}) },
+          503, { 'Retry-After': String(ra) });
       }
     }
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
@@ -6626,7 +6811,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return c.json({ id, state: finalState, host_id: fresh!.hostId });
+    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince)) }, START_JOINABLE_STATES);
   })
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
@@ -6938,7 +7123,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
     }
-    if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
+    if (cmd?.status === 'failed') {
+      const refused = snapshotRefusal(cmd.errorMessage);
+      if (refused) {
+        if (refused.status === 503) c.header('Retry-After', '5');
+        return c.json({ error: refused.error, code: refused.code, detail: cmd.errorMessage }, refused.status);
+      }
+      return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
+    }
     // Async fallback — caller polls /v1/sandboxes/:id/snapshots for the row.
     return c.json({
       id: snapId, sandbox_id: id, state: 'in_progress',
@@ -7416,7 +7608,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we
@@ -7430,16 +7622,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //   2. A key containing `=`, whitespace, or starting with a digit would
     //      be silently dropped or misparsed by env. Validate on insert
     //      semantics here too — reject the whole call rather than guess.
-    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-    const envArgs: string[] = [];
-    const ev = (sbx as any).envVars as Record<string, string> | undefined;
-    if (ev && Object.keys(ev).length) {
-      envArgs.push('env', '--');
-      for (const [k, v] of Object.entries(ev)) {
-        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
-        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
-        envArgs.push(`${k}=${v}`);
-      }
+    // Both live in envArgv, which also unsets the keys a PATCH removed.
+    const ev = ((sbx as any).envVars ?? {}) as Record<string, string>;
+    let envArgs: string[];
+    try { envArgs = envArgv(ev, envUnsetKeys(sbx.metadata, ev)); }
+    catch (e) {
+      if (e instanceof EnvKeyError) return c.json({ error: e.message }, 400);
+      throw e;
     }
     const cmd = lang === 'python' ? [...envArgs, 'python3', '-c', body.code]
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
@@ -7509,7 +7698,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
     // once the host confirms. A paused sandbox IS a stopped one.
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return c.json({ id, state: finalState });
+    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -7738,9 +7927,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }, 503);
       }
       const cantStartHere = ipConflict || sourceUnavailable
-        || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
-        || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
-        || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
+        // The admission rule reserveCapacity() applies to a resident /start, not
+        // the raw totals: a host filled past its raw line under an alloc ratio > 1
+        // can still take its own box back, and must not push it across hosts.
+        || !residentStartFits(srcHost, sbx)
         || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
@@ -7868,6 +8058,56 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // target has already been refusing placements for up to a cycle.
           const unbookTarget = () =>
             releaseCapacity(target, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+          // NEVER 200 A MOVE THAT CANNOT HAPPEN. Between hosts the only transport
+          // is the box's CURRENT stop-snapshot in S3 (crossHostTransferRefusal: no
+          // host-to-host rsync on this fleet). A box stopped or paused moments ago
+          // has not finished uploading it (~30 s for a small box), and this branch
+          // used to answer 200 'migrating' regardless: migrateSandbox waited its
+          // 30 s, refused, and rolled the box back to 'stopped' while the caller
+          // believed it was coming up (Dev 2026-10-16: pause, then resume on a full
+          // source, 1 run in 4 of lifecycle.pause_resume). Give an upload that is
+          // plausibly in flight a bounded chance to land; otherwise refuse now with
+          // a retryable 503 and leave the box exactly where it was.
+          let moveRow = sbx;
+          const [tgtAddr] = await db.select({ publicIp: hosts.publicIp, internalIp: hosts.internalIp })
+            .from(hosts).where(eq(hosts.id, target)).limit(1);
+          // migrateSandbox's own same-box test: equal internal IPs count only when both are set.
+          const sameBox = !!srcHost && !!tgtAddr && (srcHost.publicIp === tgtAddr.publicIp
+            || (!!srcHost.internalIp && !!tgtAddr.internalIp && srcHost.internalIp === tgtAddr.internalIp));
+          const transferRefusal = () => crossHostTransferRefusal({
+            sameBox,
+            haveRootfsKey: !!moveRow.snapRefsRootfsKey,
+            haveMemKey: !!moveRow.snapRefsMemKey,
+            refsFresh: snapRefsFreshForCurrentStop(moveRow),
+            sandboxId: id,
+          });
+          let refusal = transferRefusal();
+          const uploadPlausible = !!(srcHost?.metadata as any)?.s3Configured && !!moveRow.stoppedAt
+            && Date.now() - new Date(moveRow.stoppedAt).getTime() < RESUME_SNAPSHOT_UPLOAD_RECENT_MS;
+          if (refusal && uploadPlausible) {
+            const deadline = Date.now() + RESUME_SNAPSHOT_WAIT_MS;
+            while (refusal && Date.now() < deadline) {
+              await Bun.sleep(250);
+              const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+              if (!r || r.deletedAt) break;
+              moveRow = r;
+              refusal = transferRefusal();
+            }
+          }
+          if (refusal) {
+            await unbookTarget();
+            await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+            invalidateSbx(id);
+            c.header('Retry-After', String(spreadRetryAfterSeconds(RESUME_SNAPSHOT_RETRY_AFTER_S)));
+            return c.json({
+              error: 'this sandbox\'s host cannot take it back right now, and its latest snapshot is not '
+                + 'off-host yet (it uploads within about a minute of a stop); retry shortly',
+              code: 'relocation_snapshot_pending', state: 'stopped',
+            }, 503);
+          }
+          // The upload may have landed during the wait: the start below names the
+          // refs as they are NOW, not as the claim read them.
+          const moveHasOffHostSnapshot = snapRefsFreshForCurrentStop(moveRow) && hasCompleteImmutableResumeRefs(moveRow);
           (async () => {
             // Hand the resume claim over to migrateSandbox instead of pre-setting
             // 'migrating' here. migrateSandbox accepts a row in 'running' or
@@ -7902,17 +8142,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
               // Refs only when they are complete and describe the current stop
-              // (hasOffHostSnapshot); otherwise the migrated local capture is
+              // (moveHasOffHostSnapshot); otherwise the migrated local capture is
               // the only copy the target may resume.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
                 payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                  ...(hasOffHostSnapshot ? { snapRefs: {
-                    rootfsManifestKey: sbx.snapRefsRootfsKey, rootfsSizeBytes: sbx.snapRefsRootfsSize ?? 0,
-                    memManifestKey: sbx.snapRefsMemKey, memSizeBytes: sbx.snapRefsMemSize ?? 0,
-                    sidecarS3Key: sbx.snapRefsSidecarKey ?? '', sidecarSizeBytes: sbx.snapRefsSidecarSize ?? 0,
-                    s3Bucket: sbx.snapRefsBucket ?? '', descriptorKey: sbx.snapRefsDescriptorKey ?? '',
-                    descriptorETag: sbx.snapRefsDescriptorEtag ?? '', generation: sbx.snapRefsGeneration ?? '',
-                    captureToken: sbx.snapCaptureToken ?? '',
+                  ...(moveHasOffHostSnapshot ? { snapRefs: {
+                    rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
+                    memManifestKey: moveRow.snapRefsMemKey, memSizeBytes: moveRow.snapRefsMemSize ?? 0,
+                    sidecarS3Key: moveRow.snapRefsSidecarKey ?? '', sidecarSizeBytes: moveRow.snapRefsSidecarSize ?? 0,
+                    s3Bucket: moveRow.snapRefsBucket ?? '', descriptorKey: moveRow.snapRefsDescriptorKey ?? '',
+                    descriptorETag: moveRow.snapRefsDescriptorEtag ?? '', generation: moveRow.snapRefsGeneration ?? '',
+                    captureToken: moveRow.snapCaptureToken ?? '',
                   } } : {}) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
@@ -8012,7 +8252,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return c.json({ id, state: finalState, host_id: fresh!.hostId });
+    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince)) }, START_JOINABLE_STATES);
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to
@@ -8163,7 +8403,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id/expose/:port', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const port = parseInt(c.req.param('port'));
+    const port = parsePortParam(c.req.param('port'));
+    if (port === null) return err(c, 400, 'bad_request', 'port must be an integer between 1 and 65535');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // `exposed_ports` is computed in SQL for the same reason `metadata` below

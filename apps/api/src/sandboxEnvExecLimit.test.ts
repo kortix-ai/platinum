@@ -78,9 +78,10 @@ describe('both ways env reaches the row are guarded', () => {
   test('PATCH /:id/env checks the RESULT of the merge', () => {
     const patch = src.indexOf(".patch('/:id/env'")
     const check = src.indexOf('oversizedGuestEnv(next)', patch)
-    const write = src.indexOf('db.update(sandboxes).set({ envVars: next })', patch)
+    const write = src.indexOf('await db.update(sandboxes).set({\n      envVars: next,', patch)
     expect(patch).toBeGreaterThan(-1)
     expect(check).toBeGreaterThan(patch)
+    expect(write).toBeGreaterThan(-1)
     expect(check).toBeLessThan(write)
   })
 })

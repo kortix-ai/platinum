@@ -144,15 +144,17 @@ const SERVER = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
 test('the middleware goes through this module and not a bare parseInt', () => {
   const i = SERVER.indexOf('too many write requests for this org');
   expect(i, 'the per-org mutation ceiling must still exist').toBeGreaterThan(-1);
-  const site = SERVER.slice(Math.max(0, i - 900), i + 300);
-  expect(site).toContain('orgMutationCheck(');
+  const site = SERVER.slice(Math.max(0, i - 1400), i + 300);
+  // The middleware now decides through writeLimit.orgWriteDecision, which calls
+  // orgMutationCheck for every write that is not process I/O (writeLimit.test.ts).
+  expect(site).toContain('orgWriteDecision(');
   expect(site, 'a bare parseInt is the NaN-disables-the-limiter defect')
     .not.toContain("parseInt(process.env.PT_ORG_MUT");
 });
 
 test('the refusal is braked and its Retry-After is not a constant', () => {
   const i = SERVER.indexOf('too many write requests for this org');
-  const site = SERVER.slice(Math.max(0, i - 900), i + 300);
+  const site = SERVER.slice(Math.max(0, i - 1400), i + 300);
   // 99.2% of the refusals in the measured overload came out of this one branch,
   // at 2,636 rps and a p50 of 3 ms. See sheddingBrake.ts.
   expect(site).toContain("await brakeShed('ratelimit')");

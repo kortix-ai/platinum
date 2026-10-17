@@ -24,3 +24,41 @@ export async function reapExpiredHostCommands() {
   `);
   return { retried, expired };
 }
+
+/** Give back the commands a host's PREVIOUS agent process held, now instead of at
+ * their visibility timeout (40 min for a create, hostCommandPolicy.ts).
+ *
+ * The host agent calls this once at startup, before its first poll
+ * (releasePreviousAgentClaims in command_recover.go), so every in_progress row of the
+ * host claimed before this statement belongs to a process that no longer exists: it
+ * crashed, or a deploy restart's drain hit its bound. Prod 2026-10-17 00:17:24 on
+ * 51.158.248.122: a create claimed in the agent's last poll stayed in_progress while
+ * the client waited on a box nothing was building.
+ *
+ * Only ACKED claims: an unacked one is redelivered by the poll anyway, to this agent.
+ * Same rule as the reaper above: re-queue while attempts remain, fail otherwise. */
+export async function releasePreviousAgentClaims(hostId: string) {
+  const retried = await db.execute(sql`
+    UPDATE ${hostCommands}
+       SET status = 'pending', picked_at = NULL, acked_at = NULL, attempts = attempts + 1
+     WHERE host_id = ${hostId}
+       AND status = 'in_progress'
+       AND acked_at IS NOT NULL
+       AND picked_at < NOW()
+       AND attempts + 1 < max_attempts
+     RETURNING id, op
+  `);
+  const failed = await db.execute(sql`
+    UPDATE ${hostCommands}
+       SET status = 'failed',
+           error_message = COALESCE(error_message, '') || ' [reconcile: the host agent restarted while it held this command; it never finished]',
+           finished_at = NOW(), attempts = attempts + 1
+     WHERE host_id = ${hostId}
+       AND status = 'in_progress'
+       AND acked_at IS NOT NULL
+       AND picked_at < NOW()
+     RETURNING id, op, sandbox_id
+  `);
+  return { retried: retried as unknown as Array<{ id: string; op: string }>, failed: failed as unknown as Array<{ id: string; op: string; sandbox_id: string | null }> };
+}
+

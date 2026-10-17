@@ -59,9 +59,9 @@ func TestCommandsRunOffTheShutdownContextAndMainDrains(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(src)
-	if !strings.Contains(s, "executeHostCommand(context.WithoutCancel(ctx), c)") {
-		t.Fatal("pollLoop must run command handlers on context.WithoutCancel(ctx) - on the shutdown context a " +
-			"create in flight at SIGTERM fails with 'context canceled' (node-1, 2026-09-15 19:17:56)")
+	if !strings.Contains(s, "run(context.WithoutCancel(ctx), c)") || !strings.Contains(s, "dispatchHostCommand(ctx, c, hostCommandRunner)") {
+		t.Fatal("pollLoop must run command handlers through dispatchHostCommand on context.WithoutCancel(ctx) - on the " +
+			"shutdown context a create in flight at SIGTERM fails with 'context canceled' (node-1, 2026-09-15 19:17:56)")
 	}
 	poll := strings.Index(s, "\tpollLoop(ctx)\n")
 	drain := strings.Index(s, "\tdrainInFlightCommands(inflightDrainTimeout)")

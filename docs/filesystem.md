@@ -94,7 +94,7 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/files?path=/tmp/junkdir&recurse=tru
 
 ## Search and replace
 
-In `replace`, `find` is a regular expression. Escape metacharacters to match them literally.
+In `replace`, `find` is a regular expression. Escape metacharacters to match them literally. `/` needs no escaping in either `find` or the replacement.
 
 ```ts
 const files = await sbx.files.find("/workspace", "*.py");
@@ -172,14 +172,18 @@ The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls
 |---|---|
 | Sandbox state | Must be `running`, else `409 sandbox_not_running` |
 | Paths | `..` segments and NUL bytes → `400` |
-| Non-empty delete without `recurse` | `500 "directory not empty"` |
+| Non-empty delete without `recurse` | `409 directory_not_empty` |
+| Delete of `/` (also `//`, `/.`) | `400 root_delete_refused` |
+| A file where a directory is needed (mkdir or PUT under a file) | `409 not_a_directory` |
+| A directory where a file is needed (PUT onto a directory) | `409 not_a_file` |
+| The sandbox's own disk is full (PUT or mkdir) | `507 disk_full` — free space in the guest or grow it with `POST /v1/sandboxes/:id/resize {"disk_gb": …}` (a running sandbox grows in place) |
 | Write response | `{ ok, size, mode }` |
 | Read response | Bytes; octal mode in `x-pt-mode` header |
 | `mode` on PUT / mkdir | Octal, HTTP-only, default `0644`; SDKs never set it |
 | `stat` response | `{ ok, size, mode, mtime }` — decimal permission bits (493 = `0755`), `mtime` unix ms, `is_dir` only when true |
 | `max` on find / grep | Result cap — default 500, max 5000 |
 | Search timeouts | find 15 s, grep 30 s, replace 60 s |
-| `replace` response | `{ ok, stdout, stderr }`, no per-file change count |
+| `replace` response | `{ ok, stdout, stderr }`, no per-file change count. A failed `sed` (bad expression, unwritable file) is `422 replace_failed` with sed's output |
 | `watch` tunables | `path` default `/workspace`; `interval_ms` 500–10000 (default 1000); `max_seconds` 5–3600 (default 300) |
 | `change` payload | `{ ts, type, path }` — `ts` unix seconds; `type`: `file`, `dir`, `link`, `other` |
 

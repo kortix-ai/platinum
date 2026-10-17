@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -175,7 +175,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
 ]);
 
 /**
@@ -528,6 +528,18 @@ export const REGISTRY: Record<string, CfgDef> = {
   // today this gate is nowhere near firing, which is exactly the point of
   // shipping it BEFORE the ratio moves.
   'overcommit.host_ram_refuse_pct': { type: 'number', default: 90, min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured mem_used_pct — (1 - MemAvailable/MemTotal) × 100, so reclaimable page cache is NOT counted as used — exceeds this. The measured twin of ram_alloc_ratio, mirroring host_cpu_refuse_pct. 90 not 85 because memory pressure does not self-relieve, but MemAvailable already excludes reclaimable memory so a lower floor would strand capacity. FAILS OPEN: a host that never reports mem_used_pct stays placeable.' },
+  // The VM slice's own line, and why the host line above is not enough. pt-vms.slice
+  // (infra/systemd/pt-vms.slice) caps the WORKLOAD at MemoryHigh=80% / MemoryMax=90% of
+  // the host. Guest RAM is a shared memfd (Shmem): nothing in it is reclaimable, so once
+  // the slice's anon+shmem reaches MemoryHigh every tenant on the host stalls in reclaim
+  // (giga load.memory_pressure, 2026-10-17: every exec 504/409). host_ram_refuse_pct
+  // measures the HOST, which also carries the 8 GiB hugetlb reservation, host services
+  // and kernel memory, so on a 386 GB prod host it refuses only at ~327 GB of guest RAM
+  // while MemoryHigh bites at 309 GB: the CP kept admitting placements into a host
+  // whose tenants were already throttled. This compares the slice with its own limit:
+  // vm_slice_mem_pct = (anon + shmem) / memory.high x 100, reported by the host-agent
+  // (absent where the slice has no MemoryHigh, and then FAIL-OPEN like mem_used_pct).
+  'overcommit.vm_slice_refuse_pct': { type: 'number', default: 95, min: 1, max: 1000, category: 'overcommit', description: 'Refuse new placement on a host whose VM slice (pt-vms.slice) holds this % of its MemoryHigh in non-reclaimable memory (guest Shmem + anon). Past MemoryHigh every tenant on the host stalls in reclaim. Fail-open when the host does not report it.' },
   // CPU allocation overcommit: a host may allocate cpu_total × this many vCPUs.
   // 1.0 = strict 1:1 (legacy). Sandboxes are mostly idle (waiting on the agent/
   // user), so packing more is safe — the measured-cpu guard above is the
@@ -647,6 +659,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing/wrong-shape/wrong-host snapshot or attached volumes just give a
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
+  'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
@@ -657,6 +670,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
   'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed.' },
+  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
+  'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
   'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
@@ -955,6 +970,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Default seeded from code (regionsDefault.ts); blanking to {} falls back to it.
   // Volumes v1 knobs. Tier-dependent caps live in the tier bundle (volLimits).
   'vol.root_min_interval_ms': { type: 'number', default: 5000, min: 1000, max: 60000, category: 'volumes', description: 'A root-volume sandbox commits its root disk at most this often (policy.minIntervalMs of a root mount). The bound on what a host crash loses after a guest fsync, against S3 uploads: every commit uploads the 1 MiB blocks it touched, journal included, so a guest that fsyncs all the time uploads a few MiB per commit.' },
+  'vol.drive_log_flush_gap_min_ms': { type: 'number', default: 0, min: 0, max: 5000, category: 'volumes', description: 'A sub_path drive-log mount spaces its flush commits by this much per side commit still waiting for its merge (policy.driveLogFlushGapMinMs; 0 = the host default, 500). Whole-volume mounts keep the host default.' },
+  'vol.drive_log_flush_gap_max_ms': { type: 'number', default: 0, min: 0, max: 10000, category: 'volumes', description: 'The most a sub_path drive-log mount spaces its flush commits (policy.driveLogFlushGapMaxMs; 0 = the host default, 2000).' },
   'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
   'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
   'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
@@ -969,6 +986,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.unarchive_home_spill_max': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'Max in-flight (pending + in_progress) sandbox.unarchive commands a /start restore lets pile on the archived box ORIGINAL host before spilling to the scheduler, which spreads the overflow across same-CPU-family hosts that can fetch from S3. /start re-homes an archived box to its prior host for CPUID and local-snap reasons, but a burst serializes behind that host 2-wide heavyOpsGate (prod 2026-10-13: 18 unarchives piled on one host, ~9-min tail while peers were idle). Spilling trades a one-time S3 refetch on another host for parallelism. Set very high to disable (pure affinity). Only applies when the archive has an S3 key and a target host can fetch it; read per-call so it retunes live like ram_alloc_ratio.' },
   'placement.unreported_guest_kernel': { type: 'string', default: '', category: 'placement', validate: validateGuestKernelSetting, description: 'The guest kernel (e.g. 6.8.0-88-generic) that a host NOT reporting one, and a template built before kernels were recorded, are taken to stage. Empty (the default) = unknown is compatible with everything, the rollout behaviour. A template boots only on a host staging its own guest kernel (pt-init loads vsock from /lib/modules/$(uname -r)), and fail-open lets a host with a NEW kernel take every legacy template, and its builds land on silent legacy hosts: prod 2026-10-15, a 6.8.0-100 host joined four unreporting 6.8.0-88 hosts and 118 creates failed in 2 h. Set it to the kernel the unreporting hosts actually stage. Read per-call.' },
   'placement.start_relocate_on_capacity': { type: 'boolean', default: true, category: 'placement', description: 'When /start of a stopped box is refused because its OWN host is full (reserveCapacity), re-place it on another host from its pushed S3 stop-snap instead of answering 503, the same stateful path a guest-IP conflict or a dead host already takes. Prod 2026-10-16: 89% of the remaining /start 503s were one host at 239/240 vCPU allocated (measured CPU 46%) holding ~1,261 stopped boxes, clients ignored Retry-After, and ~3,400 resumes/day gave up while other hosts sat half empty. Never for a box without a pushed generation-bound snapshot, a volume mount (an unflushed generation can live on the source), a GPU, or one already over placement.resume_flap_host_cap hosts in 10 min. Read per-call; set false to restore the plain capacity 503.' },
+  // Resident-start admission (startAdmission.ts). A /start of a box already living on a host re-takes
+  // RAM that /stop released; the host's MEASURED CPU is a transient signal during a resume storm (every
+  // restore spikes it). With this on, such a start queues for one of a bounded number of per-host start
+  // slots instead of answering 503 the instant cpu_used_pct crosses host_cpu_refuse_pct.
+  'placement.start_admission_queue': { type: 'boolean', default: false, category: 'placement', description: 'Queue /start of a resident stopped box for a per-host start slot (bounded wait, per-org fair) instead of refusing it 503 when the host\'s measured CPU crosses overcommit.host_cpu_refuse_pct. Allocation limits still apply; creates keep their gate.' },
+  'placement.start_admission_slots': { type: 'number', default: 8, min: 1, max: 256, category: 'placement', description: 'Concurrent resident starts per host while its measured CPU is under overcommit.host_cpu_refuse_pct (placement.start_admission_queue).' },
+  'placement.start_admission_slots_saturated': { type: 'number', default: 2, min: 1, max: 256, category: 'placement', description: 'Concurrent resident starts per host while its measured CPU is at or over overcommit.host_cpu_refuse_pct: the queue keeps making progress instead of refusing.' },
+  'placement.start_admission_wait_ms': { type: 'number', default: 30000, min: 0, max: 120000, category: 'placement', description: 'Longest a resident /start waits for a start slot before it is relocated (when eligible) or answered 503 + Retry-After. Capped by the call\'s wait_timeout_ms.' },
+  'placement.start_admission_max_queue': { type: 'number', default: 64, min: 1, max: 4096, category: 'placement', description: 'Waiters per host beyond which a resident /start is answered 503 + Retry-After at once (bounded queue).' },
   'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
 };
 
@@ -990,6 +1016,7 @@ export const K = {
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   RAM_REFUSE_PCT:   'overcommit.host_ram_refuse_pct',
+  VM_SLICE_REFUSE_PCT: 'overcommit.vm_slice_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
@@ -999,6 +1026,7 @@ export const K = {
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
+  INLINE_GUEST_CONTRACT: 'flags.inline_guest_contract',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   GITHUB_APP_ID:          'github.app_id',
   GITHUB_APP_SLUG:        'github.app_slug',
@@ -1012,6 +1040,8 @@ export const K = {
   VOL_V1_ENABLED:   'flags.vol_v1_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
+  VOL_NODE_SHARE:   'flags.vol_node_share_enabled',
+  VOL_NODE_SHARE_DRAIN: 'flags.vol_node_share_drain',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
@@ -1020,6 +1050,8 @@ export const K = {
   VOLUME_PRICE:     'billing.volume_gib_hour_micros',
   VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
   VOL_BACKGROUND_COMMIT_MS: 'vol.background_commit_ms',
+  VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS: 'vol.drive_log_flush_gap_min_ms',
+  VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS: 'vol.drive_log_flush_gap_max_ms',
   VOL_ROOT_MIN_INTERVAL_MS: 'vol.root_min_interval_ms',
   VOL_RETENTION_COMMITS: 'vol.retention_commits',
   VOL_RETENTION_DAYS: 'vol.retention_days',
@@ -1115,6 +1147,11 @@ export const K = {
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
   START_RELOCATE_ON_CAPACITY: 'placement.start_relocate_on_capacity',
+  START_ADMISSION_QUEUE: 'placement.start_admission_queue',
+  START_ADMISSION_SLOTS: 'placement.start_admission_slots',
+  START_ADMISSION_SLOTS_SATURATED: 'placement.start_admission_slots_saturated',
+  START_ADMISSION_WAIT_MS: 'placement.start_admission_wait_ms',
+  START_ADMISSION_MAX_QUEUE: 'placement.start_admission_max_queue',
   UNREPORTED_GUEST_KERNEL: 'placement.unreported_guest_kernel',
   // Collapse redundant/sequential round trips in the create spawn transaction
   // (reuse the already-read host row for snapshot presence; pipeline the plain
@@ -1643,6 +1680,27 @@ export function rootVolumeEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.VOL_ROOT_VOLUME);
+}
+
+/**
+ * Node share (attach option share: "node"): volumes v1 for the org AND (the
+ * org's volNodeShare override, else flags.vol_node_share_enabled). Only the
+ * first condition of the effective-mode rule (vol/nodeShare.ts); a true here
+ * never means a mount runs node-shared.
+ */
+export function volNodeShareEnabled(orgId: string): boolean {
+  if (!volV1Enabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volNodeShare?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volNodeShare; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_NODE_SHARE);
+}
+
+/** flags.vol_node_share_drain: every attachment runs private. */
+export function volNodeShareDraining(): boolean {
+  return cfgBool(K.VOL_NODE_SHARE_DRAIN);
 }
 
 /**

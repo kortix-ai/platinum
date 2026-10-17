@@ -110,6 +110,9 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		return func(bool) {}, true, nil
 	}
 	m.freezeMu.Lock()
+	if m.replica() {
+		g = m.guest() // a replica's "guest" is the host filesystem
+	}
 	if g == nil || !m.hasCap(ctx, g) {
 		m.freezeMu.Unlock()
 		log.Printf("[vold] %s pause: the guest cannot freeze this volume; no epoch taken", m.key())
@@ -240,7 +243,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		e, err := m.switchEpoch(true)
 		return e, 0, err
 	}
-	g := m.d.guest()
+	g := m.guest()
 	if g == nil {
 		return nil, 0, errNoFreeze("no guest channel")
 	}
@@ -357,7 +360,7 @@ func (m *Mount) probeGuest() {
 	}
 	go func() {
 		defer m.probing.Store(false)
-		g := m.d.guest()
+		g := m.guest()
 		gs, ok := g.(GuestSyncer)
 		if !ok {
 			return
@@ -408,7 +411,14 @@ const driveLogMergesInFlight = 64
 // by the backlog, a mount's commits keep its edits flowing onto the log
 // while the merge keeps up, and slow down with it when it does not.
 func (m *Mount) driveLogFlushGap() time.Duration {
-	return min(driveLogFlushGapMin*time.Duration(max(1, len(m.pendingJobs()))), driveLogFlushGapMax)
+	lo, hi := driveLogFlushGapMin, driveLogFlushGapMax
+	if ms := m.st.Policy.DriveLogFlushGapMinMs; ms > 0 {
+		lo = time.Duration(ms) * time.Millisecond
+	}
+	if ms := m.st.Policy.DriveLogFlushGapMaxMs; ms > 0 {
+		hi = time.Duration(ms) * time.Millisecond
+	}
+	return min(lo*time.Duration(max(1, len(m.pendingJobs()))), max(hi, lo))
 }
 
 const (
@@ -646,7 +656,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		defer lazy.Stop()
 	}
 	failIntent := func(err error) (CommitResult, error) {
-		_, _ = intent.wait()
+		if errors.Is(err, fs.ErrNotExist) {
+			// The base's files are in neither S3 nor the control plane: the
+			// volume was deleted and purged. The local failure alone never
+			// reached the control plane, so the loop never heard the volume
+			// was gone and retried (and paged) for good. The intent asks.
+			intent.begin(ctx, cp, intentReq)
+		}
+		if _, ierr := intent.wait(); ierr != nil && (volumeGone(ierr) || mountFenced(ierr)) {
+			// The control plane's answer is final; the loop acts on it.
+			err = fmt.Errorf("%w (control plane: %w)", err, ierr)
+		}
 		return fail(err)
 	}
 	m.d.commitUploads.Add(1)
@@ -790,7 +810,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent, DriveLog: st.Policy.DriveLog && st.SubPath == ""})
+				Adopt: adoptSent, DriveLog: st.Policy.DriveLog})
 			return berr
 		})
 		if err != nil {
@@ -801,7 +821,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
-	if idxErr == nil && st.Policy.DriveLog && st.SubPath == "" && !e.carrier && e.logEarly != indexSha {
+	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
 		// file's bytes, a removal, a folder made or removed) go on the log
 		// now, while the blocks still upload: the control plane holds them
@@ -992,7 +1012,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
 	m.adoptSettled(adoptSent, idx.Adopted)
-	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 && st.SubPath == "" {
+	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 {
 		if len(req.PendingBlocks) > 0 {
 			// Only on L1/L2 until the PUTs land: the merge carries it.
 			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))
@@ -1936,7 +1956,8 @@ func (m *Mount) loop() {
 		if err != nil && mountFenced(err) {
 			// The control plane moved this mount to another generation (a
 			// root disk started on another host while this one was cut
-			// off). Nothing this generation holds can ever land: stop
+			// off, a sandbox restored or migrated away and then moved
+			// again). Nothing this generation holds can ever land: stop
 			// committing. Once the device is closed (the stale reap kills
 			// the VM and closes it) the overlays go.
 			if m.fenced.CompareAndSwap(false, true) {
@@ -2050,8 +2071,8 @@ func anyFinal(ws []*commitWaiter) bool {
 	return false
 }
 
-// mountFenced reports a control plane answer that this generation of a root
-// volume's mount is no longer its writer (409 mount_fenced).
+// mountFenced reports a control plane answer that this generation of a
+// mount is no longer its writer (409 mount_fenced).
 func mountFenced(err error) bool {
 	return err != nil && strings.Contains(err.Error(), `"mount_fenced"`)
 }

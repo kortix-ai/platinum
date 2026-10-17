@@ -115,3 +115,21 @@ export function validateGuestMountPath(p: unknown): string {
 export function volumeMountPathsOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
+
+/**
+ * Two volume subtrees (sub_path form: '' for the whole volume, else relative
+ * with no leading or trailing slash) overlap when one is the other or lies
+ * inside it. A spelling that does not normalize counts as overlapping
+ * everything: callers use this to skip work, and must not skip on a guess.
+ */
+export function subPathsOverlap(a: string, b: string): boolean {
+  let x: string, y: string;
+  try {
+    x = a === '' ? '' : normalizeVolPath(a.startsWith('/') ? a : `/${a}`);
+    y = b === '' ? '' : normalizeVolPath(b.startsWith('/') ? b : `/${b}`);
+  } catch {
+    return true;
+  }
+  if (x === '' || y === '') return true;
+  return volumeMountPathsOverlap(x, y);
+}

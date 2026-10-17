@@ -1,0 +1,211 @@
+// /start of resident stopped boxes while the host's MEASURED CPU is over the
+// refuse line — a resume storm.
+//
+// Load lane 2026-10-17: 36 stopped boxes started within 5 s on 2 hosts → 22
+// started and 14 were refused 503 "host saturated" (the cpu_used_pct clause of
+// reserveCapacity) through ~22 s of client retries, host CPU peaking at 98%. Their
+// RAM was never short: /stop released it and the start re-takes it.
+//
+// With placement.start_admission_queue on, such starts wait for a bounded number
+// of per-host start slots (startAdmission.ts) instead. Drives the real Hono route
+// against real Postgres; a stand-in host agent finishes each sandbox.start after a
+// short while, which is what frees a slot.
+
+import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, DB_READY, intPg } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { K, resetConfig, setConfig } from '../config';
+import { _resetStartAdmissionForTests } from '../startAdmission';
+import { sandboxesRoute } from './sandboxes';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let ORG = '', TPL = '';
+let seq = 0;
+const hostIds: string[] = [];
+const sbxIds: string[] = [];
+const BY = 'start-admission.int';
+const KEYS = [K.START_ADMISSION_QUEUE, K.START_ADMISSION_SLOTS, K.START_ADMISSION_SLOTS_SATURATED,
+  K.START_ADMISSION_WAIT_MS, K.START_ADMISSION_MAX_QUEUE, K.START_RELOCATE_ON_CAPACITY];
+
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', { role: 'user', orgId: ORG, orgRole: 'owner', apiKeyId: null, userId: null });
+  await next();
+});
+app.route('/v1/sandboxes', sandboxesRoute);
+
+const start = (id: string, q = '') => app.request(`/v1/sandboxes/${id}/start${q}`, { method: 'POST' });
+
+/** A roomy host (allocation is never the limit) whose measured CPU reads `cpu`%. */
+async function host(cpu: number): Promise<string> {
+  const id = await makeHost(pg!, { state: 'ready' });
+  hostIds.push(id);
+  await pg!`
+    UPDATE hosts SET
+      state = 'ready', cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
+      cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
+      family = ${`start-adm-${process.pid}-${seq++}`}, region = 'test-dc', secret_policy_v = 0,
+      proxy_reachable = true, last_heartbeat = now(),
+      metadata = jsonb_build_object(
+        'cpu_used_pct', ${cpu}::float, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
+        'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000)
+      )
+    WHERE id = ${id}`;
+  return id;
+}
+
+/** A stopped box with NO off-host stop-snap: relocation is not an option, so the
+ *  resident reservation is the only way it can start. */
+async function stopped(hostId: string): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'stopped' });
+  sbxIds.push(id);
+  await pg!`
+    UPDATE sandboxes SET
+      state = 'stopped', internal_ip = ${`10.43.${(sbxIds.length >> 8) & 255}.${(sbxIds.length % 200) + 10}`},
+      error_message = NULL, vsock_cid = ${720_000 + sbxIds.length}, cpu = 2, ram_mb = 1024, disk_gb = 4,
+      stopped_at = now() - interval '1 hour', region = 'test-dc'
+    WHERE id = ${id}`;
+  return id;
+}
+
+/** Stand-in agent: finishes every pending sandbox.start on `hostId` after `ms`,
+ *  moving the box to running. That is what frees a start slot. */
+function fakeAgent(hostId: string, ms: number) {
+  let stopping = false;
+  const seen = new Map<string, number>();
+  const loop = (async () => {
+    while (!stopping) {
+      const cmds = await pg!`SELECT id, sandbox_id FROM host_commands
+                              WHERE host_id = ${hostId} AND op = 'sandbox.start' AND status IN ('pending','in_progress')`;
+      const now = Date.now();
+      for (const c of cmds as any[]) {
+        if (!seen.has(c.id)) seen.set(c.id, now);
+        if (now - seen.get(c.id)! >= ms) {
+          await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
+          await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${c.sandbox_id} AND state = 'starting'`;
+        }
+      }
+      await Bun.sleep(20);
+    }
+  })();
+  return async () => { stopping = true; await loop; };
+}
+
+const state = async (id: string) => ((await pg!`SELECT state FROM sandboxes WHERE id = ${id}`)[0] as any).state as string;
+
+async function setFlags(o: { on: boolean; slots?: number; saturated?: number; waitMs?: number; maxQueue?: number }) {
+  _resetStartAdmissionForTests();
+  await setConfig(K.START_ADMISSION_QUEUE, o.on, BY);
+  await setConfig(K.START_ADMISSION_SLOTS, o.slots ?? 8, BY);
+  await setConfig(K.START_ADMISSION_SLOTS_SATURATED, o.saturated ?? 2, BY);
+  await setConfig(K.START_ADMISSION_WAIT_MS, o.waitMs ?? 30_000, BY);
+  await setConfig(K.START_ADMISSION_MAX_QUEUE, o.maxQueue ?? 64, BY);
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg(16);
+  ORG = await makeOrg(pg);
+  TPL = await makeTemplate(pg);
+  await setConfig(K.START_RELOCATE_ON_CAPACITY, false, BY);
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  for (const k of KEYS) await resetConfig(k, BY).catch(() => {});
+  for (const id of sbxIds) await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
+  for (const id of sbxIds) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+  }
+  for (const id of hostIds) {
+    await pg`DELETE FROM host_commands WHERE host_id = ${id}`;
+    await pg`DELETE FROM host_events WHERE host_id = ${id}`;
+    await pg`DELETE FROM hosts WHERE id = ${id}`;
+  }
+  if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  if (ORG) await cleanupOrg(pg, ORG);
+  await pg.end();
+});
+
+describe('resident /start on a CPU-saturated host', () => {
+  dbTest('flag OFF (today): a start on a host at 98% measured CPU is refused 503 at once', async () => {
+    await setFlags({ on: false });
+    const h = await host(98);
+    const id = await stopped(h);
+    const res = await start(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'capacity', state: 'stopped' });
+    expect(await state(id)).toBe('stopped');
+  });
+
+  dbTest('flag ON: a storm of 6 starts at 98% CPU is queued through 2 slots and every start is admitted — no 503', async () => {
+    await setFlags({ on: true, saturated: 2 });
+    const h = await host(98);
+    const ids = await Promise.all(Array.from({ length: 6 }, () => stopped(h)));
+    const done = fakeAgent(h, 300);
+    let peak = 0;
+    const watcher = (async () => {
+      for (let i = 0; i < 200; i++) {
+        const [r] = await pg!`SELECT count(*)::int AS n FROM host_commands
+                               WHERE host_id = ${h} AND op = 'sandbox.start' AND status IN ('pending','in_progress')`;
+        peak = Math.max(peak, (r as any).n);
+        await Bun.sleep(25);
+      }
+    })();
+    try {
+      const res = await Promise.all(ids.map((id) => start(id)));
+      expect(res.map((r) => r.status)).toEqual(Array(6).fill(200));
+      for (const id of ids) expect(['starting', 'running']).toContain(await state(id));
+      // The slot bound held: never more than 2 starts in flight on the host at once.
+      expect(peak).toBeLessThanOrEqual(2);
+      // Capacity was booked exactly once per box.
+      const [a] = await pg!`SELECT cpu_allocated AS cpu FROM hosts WHERE id = ${h}`;
+      expect((a as any).cpu).toBe(12);
+    } finally { await done(); await watcher; }
+  }, 30_000);
+
+  dbTest('bounded wait: a start that cannot get a slot in time answers 503 + Retry-After and gives its claim back', async () => {
+    await setFlags({ on: true, saturated: 1, waitMs: 600 });
+    const h = await host(98);
+    const busy = await stopped(h);
+    expect((await start(busy)).status).toBe(200);           // takes the only slot; no agent finishes it
+    const id = await stopped(h);
+    const t0 = Date.now();
+    const res = await start(id);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('5');
+    expect(await res.json()).toMatchObject({ code: 'capacity', state: 'stopped', reason: 'start_queue_timeout' });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(550);
+    expect(await state(id)).toBe('stopped');
+    const [a] = await pg!`SELECT cpu_allocated AS cpu FROM hosts WHERE id = ${h}`;
+    expect((a as any).cpu).toBe(2);                          // only the admitted box is booked
+  });
+
+  dbTest('bounded queue: past the max waiters a start is refused at once with start_queue_full', async () => {
+    await setFlags({ on: true, saturated: 1, waitMs: 5_000, maxQueue: 1 });
+    const h = await host(98);
+    const busy = await stopped(h);
+    expect((await start(busy)).status).toBe(200);           // holds the only slot
+    const waiter = start(await stopped(h));                  // queues (1 of max 1)
+    await Bun.sleep(150);
+    const t0 = Date.now();
+    const res = await start(await stopped(h));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'capacity', reason: 'start_queue_full' });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect((await waiter).status).toBe(503);                 // nobody freed the slot: its wait ran out
+  }, 15_000);
+
+  dbTest('allocation still applies: a host with no vCPU left refuses even an admitted start', async () => {
+    await setFlags({ on: true });
+    const h = await host(10);
+    await pg!`UPDATE hosts SET cpu_total = 1 WHERE id = ${h}`;
+    const id = await stopped(h);
+    const res = await start(id);
+    expect(res.status).toBe(503);
+    expect(await state(id)).toBe('stopped');
+  });
+});

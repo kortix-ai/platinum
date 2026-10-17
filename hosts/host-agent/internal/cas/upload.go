@@ -252,7 +252,22 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		primeWG.Add(1)
 		go func() {
 			defer primeWG.Done()
-			primeLocalCache(sha, data)
+			// Wait for a cache-write slot, or give up when the upload is cancelled.
+			// A cancelled stop-snapshot upload is waited on by the stop that
+			// superseded it (pause.go acquireSnapUploadLockForStop), and the producer
+			// queues dedup-hit primers far faster than one disk writes them: draining
+			// that backlog after cancel was 2.4-3.0 s of every repeated stop on Dev
+			// (2026-10-17). The bytes are only a cache warm-up; skipping them is free.
+			select {
+			case primeSlots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-primeSlots }()
+			if ctx.Err() != nil {
+				return
+			}
+			primeLocal(sha, data)
 		}()
 	}
 
@@ -270,6 +285,12 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 
 	for i := 0; i < chunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
+			break
+		}
+		if ctx.Err() != nil {
+			// Cancelled: stop reading. Recorded as the upload's error so a partial
+			// manifest can never be published from here.
+			firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload cancelled: %w", ctx.Err()))
 			break
 		}
 		// Read the chunk on the producer goroutine so f.ReadAt's serial
@@ -301,8 +322,15 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		}
 		uploadAttempted[shaHex] = struct{}{}
 
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload cancelled: %w", ctx.Err()))
+		}
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(idx int, sha string, data []byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -639,6 +667,14 @@ func isNoSuchKey(err error) bool {
 // against this NIC and endpoint (see defaultParallelism) and one upload's
 // behaviour must not change.
 var hostInflight = make(chan struct{}, defaultParallelism)
+
+// primeLocal is the uploader's local-cache warm-up; a variable so tests can slow it.
+var primeLocal = primeLocalCache
+
+// primeSlots bounds the uploader's concurrent local-cache writes across the host.
+// Unbounded, every dedup-hit chunk spawned its own writer: a backlog the disk drained
+// long after the upload's real work, and one a cancelled upload had to wait out.
+var primeSlots = make(chan struct{}, 8)
 
 func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
 	var last error

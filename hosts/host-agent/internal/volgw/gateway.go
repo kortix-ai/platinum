@@ -51,6 +51,9 @@ type Gateway struct {
 	// mergeReads: volumeID -> the head blocks the volume's last merge read
 	// on demand ([]int64), read ahead by the next one.
 	mergeReads sync.Map
+	// subs serializes the builds of one derived sub_path image and bounds a
+	// volume's concurrent builds, apart from the volume lock (subimage.go).
+	subs subLocks
 }
 
 // New builds a gateway.

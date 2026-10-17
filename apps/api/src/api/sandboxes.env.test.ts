@@ -30,9 +30,11 @@ const patch = (body: unknown) => app.request('/sbx_test/env', {
 test('env PATCH merges and deletes keys without returning values or changing other fields', async () => {
   const response = await patch({ env: { ROTATE: 'new-fixture', REMOVE: null }, auto_resume: false });
   expect(response.status).toBe(200);
-  expect(writes).toEqual([{ envVars: { ROTATE: 'new-fixture', KEEP: 'keep-fixture' } }]);
+  expect(writes).toHaveLength(1);
+  expect(writes[0].envVars).toEqual({ ROTATE: 'new-fixture', KEEP: 'keep-fixture' });
   const text = await response.text();
-  expect(JSON.parse(text)).toMatchObject({ id: 'sbx_test', env_var_keys: ['KEEP', 'ROTATE'], applies: 'next_cold_boot' });
+  // A running sandbox's next command sees the change, removals included (sandboxEnvExec.ts).
+  expect(JSON.parse(text)).toMatchObject({ id: 'sbx_test', env_var_keys: ['KEEP', 'ROTATE'], applies: 'next_exec' });
   for (const value of ['old-fixture', 'new-fixture', 'keep-fixture', 'remove-fixture']) expect(text).not.toContain(value);
 });
 
@@ -64,4 +66,23 @@ test('size limit applies to the merged result, including multibyte values', asyn
   expect(response.status).toBe(413);
   expect(await response.json()).toMatchObject({ code: 'env_too_large', limit: 256 * 1024 });
   expect(writes).toEqual([]);
+});
+
+test('a removal is recorded for the command paths to unset; a key set again leaves the list', async () => {
+  row.metadata = { envUnset: ['OLD'], res: { cpuPct: 1 } };
+  const response = await patch({ env: { REMOVE: null, OLD: 'back-fixture' } });
+  expect(response.status).toBe(200);
+  // jsonb_set on the one key, never a whole-object write over the heartbeat's keys.
+  // The drizzle SQL object: literal chunks carry `value: string[]`, bound params are plain values.
+  const chunks = (writes[0].metadata.queryChunks as any[])
+    .map((ch) => (Array.isArray(ch?.value) ? ch.value.join('') : typeof ch === 'string' ? ch : ''))
+    .join('');
+  expect(chunks).toContain('jsonb_set');
+  expect(chunks).toContain('["REMOVE"]');
+  expect(chunks).not.toContain('"OLD"');
+});
+
+test('a stopped sandbox reports next_start', async () => {
+  row.state = 'stopped';
+  expect(await (await patch({ env: { A: 'fixture' } })).json()).toMatchObject({ applies: 'next_start' });
 });

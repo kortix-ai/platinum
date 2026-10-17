@@ -15,13 +15,13 @@ import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
 import { volS3, commitDir, putObject } from './s3';
-import { headKey, notifyVol, mountKey } from './events';
-import { scheduleDriveSync } from './driveSync';
+import { appliedKey, headKey, notifyVol, mountKey } from './events';
+import { markSubCurrent, scheduleDriveSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
 import { insertCommitMeta, VOL_V_INLINE_META, type MetaEntry } from './meta';
-import { durableSeqOnAdvance, hostVolV, insertPendingBlocks, mergeWaitUntil } from './fastack';
+import { durableSeqOnAdvance, hostVolV, insertPendingBlocks, mergeWaitUntil, pendingBlockWaits } from './fastack';
 
 export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
 export const OVERWRITTEN_CAP = 1000;
@@ -432,7 +432,8 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   // A fast-acked side commit whose blocks are still only on its writer and
   // L2: give them up to MERGE_PENDING_WAIT_MS to reach S3 (blocksFlushed
   // redispatches the moment they do), then merge anyway and let the gateway
-  // read through L2.
+  // read through L2. Here only the FIFO's first job is asked: one behind it
+  // that must wait ends the batch below instead of holding all of it.
   const waitUntil = await mergeWaitUntil(volumeId);
   if (waitUntil !== null) {
     scheduleRedispatch(volumeId, waitUntil);
@@ -456,20 +457,28 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
     if (!vol || !vol.headCommitId || vol.deletedAt) return null; // a deleted volume's jobs end in the reaper
     // Reads under the lock go out together: the volume's writers wait on it.
-    const [running, pending, head] = await Promise.all([
+    const [running, pending, head, waits] = await Promise.all([
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1),
       tx.select().from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
         .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX),
       commitById(vol.headCommitId, tx),
+      pendingBlockWaits(volumeId, Date.now(), tx),
     ]);
     if (running.length) return null;
     const now = Date.now();
-    const pick = selectMergeBatch(pending.map((j: any) => ({
-      id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures),
-      notBefore: j.notBefore ? new Date(j.notBefore).getTime() : null,
-    })), now);
+    // A job whose blocks are still in flight waits like one backing off: the
+    // batch stops short of it, and it heads the next one (blocksFlushed, or
+    // this batch's hand-off, dispatches that).
+    const pick = selectMergeBatch(pending.map((j: any) => {
+      const backoff = j.notBefore ? new Date(j.notBefore).getTime() : null;
+      const blocks = waits.get(j.id) ?? null;
+      return {
+        id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures),
+        notBefore: backoff === null ? blocks : blocks === null ? backoff : Math.max(backoff, blocks),
+      };
+    }), now);
     if (pick.retryAt !== null) { retryAt = pick.retryAt; return null; }
     const picked = new Set(pick.batch.map((b) => b.id));
     const jobs = pending.filter((j: any) => picked.has(j.id));
@@ -638,18 +647,33 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();
+    // Drive mode: what the batch changed, for the sub_path mounts it did
+    // not reach. Every job the command carried, not only those the body
+    // names: a job folded into this commit that the body left out still
+    // changed head. A sub_path job only ever writes under its sub_path (the
+    // gateway refuses any change that leaves it), so the batch's subtrees
+    // are the whole change; one whole-volume job and nothing is skipped.
+    const changed = vol.syncMode === 'drive'
+      ? (await tx.select({ subPath: volumeMergeJobs.subPath }).from(volumeMergeJobs)
+        .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { subPath: string }) => j.subPath)
+      : [];
     // The merged commit first (the rows below reference it), then the rest in one round trip.
-    await Promise.all([
-      ...settleJobs(tx, jobs, body.jobs, body.commitId, now),
-      tx.update(volumes).set({
-        headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
-        lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
-      }).where(eq(volumes.id, volumeId)),
+    const [, current] = await Promise.all([
+      Promise.all([
+        ...settleJobs(tx, jobs, body.jobs, body.commitId, now),
+        tx.update(volumes).set({
+          headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
+          lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
+        }).where(eq(volumes.id, volumeId)),
+      ]),
+      markSubCurrent(tx, volumeId, vol.headCommitId!, body.commitId, changed),
     ]);
-    return { headCommitId: body.commitId, seq, moved: false };
+    return { headCommitId: body.commitId, seq, moved: false, current };
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(volumeId));
+  // A mount marked current shows the new head now: a handoff wait on it ends.
+  if ('current' in res && res.current) notifyVol(appliedKey(volumeId));
   if (!('unchanged' in res && res.unchanged)) void scheduleDriveSync(volumeId);
   void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
   if (res.moved) {

@@ -142,6 +142,9 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 // hostHealthGate() for the fail-open rationale and config.ts for the 90 default.
 // Read per-call, so an operator can retune it without a redeploy.
 export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
+// The VM slice's line (config.ts overcommit.vm_slice_refuse_pct): refuse NEW placement before
+// pt-vms.slice reaches MemoryHigh, where every tenant on the host stalls. Per-call, like the others.
+export const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
 
 // Placement HEALTH gate — a host must pass ALL of these to receive new work.
 // Extends the cpu_used_pct refuse with the disk / load / cordon signals added
@@ -177,6 +180,7 @@ export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
 export const hostHealthGate = () => sql`
         COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
     AND COALESCE((metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
+    AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) < ${vmSliceRefusePct()}
     AND COALESCE(proxy_reachable, true)
     AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
@@ -242,6 +246,7 @@ export async function placementExclusions(
              WHEN extract(epoch FROM now() - last_heartbeat) >= ${pinned ? 60 : 30} THEN 'heartbeat_stale'
              WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
              WHEN ${!pinned} AND COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN ${!pinned} AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) >= ${vmSliceRefusePct()} THEN 'vm_slice_memory_high'
              WHEN ${!pinned} AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
                THEN 'disk_saturated'
@@ -1187,6 +1192,12 @@ export async function reserveCapacity(
     // probation cordons come and go on their own; they must never strand the
     // boxes already on the host.
     newPlacement?: boolean;
+    // A resident start (newPlacement unset) that startAdmission.ts admitted into one
+    // of the host's bounded start slots. The slot bound replaces the measured-CPU
+    // clause for it: that sample is transient in a resume storm (every restore
+    // spikes it) and refusing on it turned a storm into a wave of 503s. Allocation
+    // limits below still apply. Ignored for new placement.
+    residentAdmitted?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<boolean> {
@@ -1236,7 +1247,7 @@ export async function reserveCapacity(
        -- containment boundary than a normal cordon.  It applies to existing
        -- residents too: a stopped sandbox must not restart on a selected host
        -- while the owned absence/recovery protocol is unresolved.
-       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+       AND ${req.residentAdmitted && !req.newPlacement ? sql`TRUE` : sql`COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}`}
        AND COALESCE(proxy_reachable, true)
        -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the
        -- same metadata flag the reconciler's disk-pressure / slow-boot cordon,
@@ -1302,6 +1313,34 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // serializes same-org spawns, so a collision only escapes cross-org (or via the
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
+/**
+ * Would reserveCapacity() admit a RESIDENT start (newPlacement unset) of `box` on
+ * this host row? The same cpu / ram / disk clauses, as a pure function, for a
+ * caller that has to decide BEFORE reserving.
+ *
+ * /resume needs exactly this. It used to compare against the RAW totals
+ * (cpu_total - cpu_allocated, ram_total_mb - ram_allocated_mb), so a host the
+ * scheduler had legitimately filled past its raw line under cpu_alloc_ratio or
+ * ram_alloc_ratio > 1 read as "cannot take this box back", and every resume of a
+ * box living there was pushed into a cross-host relocation: an S3 fetch instead
+ * of a local restore when it worked, a 503 or a doomed move when it did not.
+ * Health (heartbeat, cpu_used_pct, proxy reach) is not in here: the caller has
+ * its own, deliberately fail-OPEN, version of those.
+ */
+export function residentStartFits(
+  h: { cpuTotal: number; cpuAllocated: number; ramTotalMb: number; ramAllocatedMb: number;
+       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown },
+  box: { cpu: number; ramMb: number; diskGb: number },
+): boolean {
+  const memUsed = (h.metadata as any)?.mem_used_pct;
+  const memUsedPct = memUsed == null ? 100 : Number(memUsed);   // missing reads as full, like the SQL
+  const cpuOk = h.cpuTotal * cpuAllocRatio() - h.cpuAllocated >= box.cpu;
+  const ramOk = h.ramTotalMb - h.ramAllocatedMb >= box.ramMb
+    || (h.ramTotalMb * ramAllocRatio() - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
+  const diskOk = h.diskTotalGb - h.diskAllocatedGb >= box.diskGb;
+  return cpuOk && ramOk && diskOk;
+}
+
 export function isVsockCidCollision(e: any): boolean {
   return isUniqueViolation(e) && !!pgConstraintName(e)?.includes('host_vsock_cid');
 }

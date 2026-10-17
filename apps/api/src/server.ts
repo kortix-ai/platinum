@@ -6,6 +6,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -19,11 +20,12 @@ import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
-import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
-import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
+import { orgMutationCounters } from './orgMutationLimit';
+import { orgWriteDecision, orgProcIoCounters } from './writeLimit';
 import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -41,6 +43,8 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
+import { terminalPreflight } from './terminalPreflight';
+import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
@@ -57,6 +61,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
+import { daytonaConfig } from './compat/daytona/config';
 import { authenticateCompat } from './compat/core/auth';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
@@ -105,7 +110,7 @@ import { startSettlementShipper } from './billingSettlementShip';
 import { startAuditOutboxShipper } from './auditOutboxShip';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
-import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
+import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
@@ -355,144 +360,7 @@ app.notFound((c: any) => {
   return c.json({ error: 'no such route', code: 'not_found' }, 404);
 });
 
-// ASYNC. The overload branch below awaits the shed brake; Hono resolves a
-// promise returned from onError exactly as it does from a handler.
-app.onError(async (err: any, c: any) => {
-  const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
-  if (err?.name === 'ZodError') {
-    // All 400-class responses now share the same shape: {error, code, ...}.
-    // The top-level `error` is a human-readable rendering of the FIRST issue
-    // ("disk_gb: Number must be less than or equal to 100") rather than a
-    // generic "invalid request body" — one choke point covers every .parse()
-    // route. `issues` keeps the full per-field zod detail for programmatic use.
-    const first = err.issues?.[0];
-    const field = first?.path?.length ? first.path.join('.') : '';
-    const msg = first ? (field ? `${field}: ${first.message}` : first.message) : 'invalid request body';
-    return c.json({ error: msg, code: 'bad_request', issues: err.issues ?? null }, 400);
-  }
-  // Bun / SyntaxError from c.req.json() on bad payload — caller's bug, not ours.
-  const m = String(err?.message || err);
-  if (err?.name === 'SyntaxError' || m.startsWith('JSON Parse error') || m.startsWith('Unexpected token')) {
-    return c.json({ error: 'invalid JSON body', detail: m.slice(0, 200), code: 'bad_request' }, 400);
-  }
-  // Auth concurrency shed. MUST be checked before the auth branch below: an
-  // overloaded CP is not an unauthorized caller, and answering 401 would log
-  // users out and make host agents discard credentials during a load spike.
-  //
-  // BRAKED. This refusal used to be answered in about a millisecond, and a
-  // client refused in a millisecond retries in a millisecond — so the refusal
-  // rate was set by how fast this process could refuse, which is very fast.
-  // Driven at concurrency 64 the generator reached 10,331 rps against 23,452
-  // shed 503s while the cgroup went 0.23 -> 5.45 GB in four seconds and was
-  // OOM-killed. Concurrency 48 — a total wedge, zero successes — did not OOM,
-  // because nothing was churning. The faster it shed, the faster it died.
-  // sheddingBrake.ts holds the refusal for a jittered interval (bounded, so the
-  // brake cannot become the memory problem itself) and hands back a Retry-After
-  // spread over a window rather than a constant every client honours in the
-  // same millisecond. The semaphore slot is already released here; nothing is
-  // held while the brake runs.
-  if (err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError') {
-    await brakeShed();
-    c.header('Retry-After', String(shedRetryAfterSeconds()));
-    return c.json({ error: 'overloaded, retry', code: 'overloaded' }, 503);
-  }
-  // THE CREDENTIAL COULD NOT BE CHECKED, which is not the same statement as
-  // "the credential is bad" — and answering 401 for it logs dashboard users out
-  // and makes host agents discard credentials, exactly as the overload branch
-  // above says. Same placement and same reason: BEFORE the auth branch.
-  //
-  // The session resolver raises this; the API-key path has no catch at all, so
-  // its infrastructure errors arrive as raw database errors and are handled by
-  // the classes below. Both end at 503 with a Retry-After, never at 401.
-  if (err instanceof AuthUnavailableError || err?.name === 'AuthUnavailableError') {
-    const cause = (err as AuthUnavailableError).cause as any;
-    console.warn(`[server] ${c.req.method} ${path} auth could not reach the database ` +
-      `(${cause?.code ?? String(cause?.message ?? cause).slice(0, 64)}) → 503, not 401`);
-    try { captureException(cause ?? err, { method: c.req.method, path, authUnavailable: true }); }
-    catch { /* enrichment must never mask the original error */ }
-    c.header('Retry-After', String(shedRetryAfterSeconds()));
-    return c.json({
-      error: 'could not verify your credentials right now — the database is unavailable, retry',
-      code: 'auth_unavailable',
-    }, 503);
-  }
-  const isAuth = m === 'auth';
-  if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
-  // Transient DB pooler drop — PlanetScale/PSBouncer reaps a pooled connection
-  // the client still believed was live, so an in-flight query rejects with
-  // `write CONNECTION_ENDED|CLOSED <host>:6432`. NOT a server bug: the next query
-  // opens a fresh connection. Return a retryable 503 (host pollers + SDKs retry)
-  // and log quietly, instead of a 500 "unhandled" that pages Sentry on every
-  // idle-conn reap (was the top prod-error source on /internal/hosts/…/commands/poll).
-  // CONNECT_TIMEOUT joined the list 2026-07-29: a PlanetScale pooler episode
-  // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
-  // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
-  // class (fresh connection succeeds on retry), same correct answer: 503.
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
-    console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
-    return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
-  }
-  // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
-  // when the connected node is a standby in recovery or has
-  // `default_transaction_read_only = on`. The application cannot cause it and
-  // cannot fix it by retrying THIS request, but it is transient infrastructure
-  // state, not a code bug — so it belongs with the class above rather than in
-  // the "unhandled 500 + page Sentry" bucket, where on 2026-07-27 it produced
-  // 150+ identical generic exceptions that named neither the cause nor the fix.
-  // Callers (host pollers, SDKs) already retry 503. Runbook: OPS.md, and
-  // GET /health/deep reports the condition directly.
-  //
-  // SQLSTATE-first, and the message fallback is ANCHORED. An unanchored
-  // substring match is a trap here: the phrase can appear inside an error the
-  // application really did cause — a 22P02 echoing caller-supplied input, a
-  // build log, a misconfigured env value — and silently downgrade a genuine
-  // bug to "transient infra, retry", stripping the actionable message from both
-  // the response and the log. Proven live during review with a bad
-  // PT_ADMIN_ORG_ID whose name embedded the phrase.
-  //
-  // And it still reports. Skipping captureException here would blind the exact
-  // class of incident #431 was FOUND by: that write-dead pooled connection
-  // surfaced only because request-path errors reached Sentry as unhandled 500s.
-  // /health/deep does not cover it either — the poison there was per-connection,
-  // so a probe on one pooled connection reports writable. A 503 nobody sees is
-  // worse than a 500 that pages. Report it, just don't dress it up as a 500.
-  // One definition, shared with the background workers (see dbErrors.ts) so the
-  // reconciler / seed-baker / leader / billing classify this identically.
-  const readOnlyDb = isReadOnlyDbError(err);
-  if (readOnlyDb) {
-    console.warn(`[server] ${c.req.method} ${path} database is read-only (standby/recovery or default_transaction_read_only=on) → 503`);
-    try {
-      const auth = c.get('auth') as AuthCtx | undefined;
-      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
-    } catch { /* enrichment must never mask the original error */ }
-    return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
-  }
-  // The rest of the "the database could not serve this" classes: connection
-  // exception (08), insufficient resources (53), operator intervention (57 —
-  // including a statement_timeout cancel), system error (58). None of them can
-  // be produced by a wrong credential, and before this they fell through to the
-  // unhandled-500 bucket, where an API-key request arriving during a pool
-  // stumble was indistinguishable from a bug in a handler. Reported, not
-  // swallowed — the grouping key in dbErrors.ts keeps one episode to one alert.
-  if (isDatabaseUnavailableError(err)) {
-    console.warn(`[server] ${c.req.method} ${path} database unavailable (SQLSTATE ${err?.code}) → 503`);
-    try {
-      const auth = c.get('auth') as AuthCtx | undefined;
-      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbUnavailable: err?.code });
-    } catch { /* enrichment must never mask the original error */ }
-    c.header('Retry-After', String(shedRetryAfterSeconds()));
-    return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
-  }
-  console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
-  // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
-  // reaching here is an actual server bug worth an alert.
-  try {
-    const auth = c.get('auth') as AuthCtx | undefined;
-    captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId });
-  } catch { /* enrichment must never mask the original error */ }
-  return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
-});
+app.onError(apiOnError);
 
 // Installer for new sandbox hosts. The operator runs
 //   curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" https://api.<dom>/install.sh \
@@ -1811,15 +1679,24 @@ app.use('/v1/*', async (c: any, next: any) => {
   // A volume upload's block PUTs are exempt: they are the bytes of one upload
   // the plan already admitted (each is hash-checked against it), and a 1 GB
   // upload is a thousand of them, which the ceiling would cap at 20 MiB/s.
+  //
+  // Process I/O on a sandbox the caller owns (stdin, resize, signal) draws from its
+  // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
+  // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))) {
-    const d = orgMutationCheck(auth.orgId);
+    const d = orgWriteDecision(auth.orgId, method, c.req.path);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
-      return c.json({
+      return c.json(d.class === 'proc_io' ? {
+        error: `too many process I/O requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
+        code: 'rate_limited',
+        bucket: 'org_proc_io',
+      } : {
         error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
+        bucket: 'org_mutation',
       }, 429);
     }
   }
@@ -2083,6 +1960,9 @@ app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTON
 app.use('/api/daytona/sandbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/toolbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/*', compatTombstoneGate('daytona'));
+// The SDKs read GET <base>/config before getMetrics(); see compat/daytona/config.ts.
+app.get('/api/daytona/config', (c: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED)
+  ? daytonaConfig(c) : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/api/daytona/sandbox', daytonaCompatRoute);
 app.route('/api/daytona/toolbox', daytonaToolboxRoute);
 
@@ -2211,39 +2091,12 @@ app.get('/v1/runtimes', (c) => c.json({ runtimes: listRuntimes() }));
 
 
 app.get('/v1/capacity', async (c) => {
-  const { sql: sqlExpr } = await import('drizzle-orm');
-  const r = await db.execute(sqlExpr`
-    SELECT
-      COUNT(*) FILTER (WHERE state='ready')::int  AS hosts,
-      COALESCE(SUM(cpu_total),0)::int             AS cpu_total,
-      COALESCE(SUM(cpu_allocated),0)::int         AS cpu_alloc,
-      COALESCE(SUM(ram_total_mb),0)::bigint       AS ram_total_mb,
-      COALESCE(SUM(ram_allocated_mb),0)::bigint   AS ram_alloc_mb,
-      COALESCE(SUM(disk_total_gb),0)::int         AS disk_total_gb,
-      COALESCE(SUM(disk_allocated_gb),0)::int     AS disk_alloc_gb,
-      COALESCE(SUM(gpu_total),0)::int             AS gpu_total,
-      COALESCE(SUM(gpu_allocated),0)::int         AS gpu_alloc,
-      COUNT(*) FILTER (WHERE state='ready' AND gpu_total > 0)::int AS gpu_hosts,
-      -- Largest single-host headroom per resource — what the scheduler will
-      -- actually fit. Sum-based "free" is misleading when capacity is split
-      -- across hosts (5 + 5 = "10 free" but no single host fits cpu=10).
-      COALESCE(MAX(cpu_total - cpu_allocated) FILTER (WHERE state='ready'),0)::int     AS cpu_max_one_host,
-      COALESCE(MAX(ram_total_mb - ram_allocated_mb) FILTER (WHERE state='ready'),0)::bigint AS ram_max_one_host_mb,
-      COALESCE(MAX(disk_total_gb - disk_allocated_gb) FILTER (WHERE state='ready'),0)::int  AS disk_max_one_host_gb,
-      COALESCE(MAX(gpu_total - gpu_allocated) FILTER (WHERE state='ready'),0)::int   AS gpu_max_one_host
-    FROM hosts
-  `);
-  const row = (r as any[])[0] ?? {};
-  const toN = (v: any) => Number(v ?? 0);
-  // Aggregate free/total + max-single-host slot are legit sizing signals. The
-  // explicit fleet host COUNT (row.hosts / gpu_hosts) is topology we don't hand
-  // to customers — operators read it from /internal/admin/capacity.json.
-  return c.json({
-    cpu:  { total: toN(row.cpu_total),  free: Math.max(toN(row.cpu_total)  - toN(row.cpu_alloc),  0), maxOneHost: toN(row.cpu_max_one_host) },
-    ramMb:{ total: toN(row.ram_total_mb), free: Math.max(toN(row.ram_total_mb) - toN(row.ram_alloc_mb), 0), maxOneHost: toN(row.ram_max_one_host_mb) },
-    diskGb:{ total: toN(row.disk_total_gb), free: Math.max(toN(row.disk_total_gb) - toN(row.disk_alloc_gb), 0), maxOneHost: toN(row.disk_max_one_host_gb) },
-    gpu:  { total: toN(row.gpu_total), free: Math.max(toN(row.gpu_total) - toN(row.gpu_alloc), 0), maxOneHost: toN(row.gpu_max_one_host) },
-  });
+  // Aggregate free/total + max-single-host slot are legit sizing signals; the
+  // host COUNT is topology we don't hand to customers (operators read it from
+  // /internal/admin/capacity.json). See publicCapacity.ts for what each number
+  // means — they are the scheduler's own admission predicates.
+  const { publicCapacity } = await import('./publicCapacity');
+  return c.json(await publicCapacity());
 });
 
 // (GET /v1/billing/usage moved into the /v1/billing router — see src/api/billing.ts)
@@ -2784,6 +2637,13 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_org_mut_burst gauge`,
     `platinum_org_mut_burst ${orgMutationCounters().burst}`,
     `platinum_ratelimit_denied_total{reason="org_mutation"} ${orgMutationCounters().denied}`,
+    `# HELP platinum_org_proc_io_rate_per_s Per-org sustained process I/O rate (stdin/resize/signal) this process is enforcing right now (0 = disabled).`,
+    `# TYPE platinum_org_proc_io_rate_per_s gauge`,
+    `platinum_org_proc_io_rate_per_s ${orgProcIoCounters().ratePerS}`,
+    `# HELP platinum_org_proc_io_burst Per-org process I/O burst this process is enforcing right now.`,
+    `# TYPE platinum_org_proc_io_burst gauge`,
+    `platinum_org_proc_io_burst ${orgProcIoCounters().burst}`,
+    `platinum_ratelimit_denied_total{reason="org_proc_io"} ${orgProcIoCounters().denied}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was
@@ -3301,7 +3161,7 @@ const server = Bun.serve({
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
-    const reqWithPeer = new Request(req, { headers });
+    let reqWithPeer = new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
 
@@ -3442,6 +3302,16 @@ const server = Bun.serve({
       }
     }
 
+    // A compat surface's short id (lowercase ULID, no `sbx_`) names the same
+    // sandbox on /v1. Canonicalized here so the terminal upgrade below and every
+    // Hono route, cache key and scope check see the stored id (sandboxIdPath.ts).
+    const canonical = canonicalSandboxRequest(reqWithPeer);
+    if (canonical) {
+      url = new URL(canonical.url);
+      bindServerRequest(canonical, req);
+      reqWithPeer = canonical;
+    }
+
     // WS upgrades for terminal — Hono passthrough doesn't handle upgrade cleanly.
     if (url.pathname.endsWith('/terminal') && url.pathname.startsWith('/v1/sandboxes/')) {
       const sandboxId = url.pathname.split('/')[3];
@@ -3496,10 +3366,24 @@ const server = Bun.serve({
           return new Response('forbidden: this API key is scoped to another sandbox', { status: 403 });
         }
       }
-      // Sandbox ownership check — org callers can only terminal into their own
-      // sandboxes. Admin bypasses (sees every org).
+      // Ownership, runtime, state and the Upgrade header are all refused HERE,
+      // with an HTTP status, rather than as a close frame after the 101 — see
+      // terminalPreflight.ts. websocket.open re-reads the row and repeats the
+      // ownership and runtime checks for whatever changed in between.
+      {
+        const { sandboxes } = await import('./db/schema');
+        const { eq } = await import('drizzle-orm');
+        const [row] = await db.select({
+          orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+        }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+        const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
+        if (refused) return refused;
+      }
       const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
-      return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
+      // The Upgrade header was checked above, so a refused upgrade is a malformed
+      // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
+      return ok ? (undefined as any) : new Response(JSON.stringify({ error: 'invalid websocket handshake', code: 'bad_request' }),
+        { status: 400, headers: { 'content-type': 'application/json' } });
     }
     return app.fetch(reqWithPeer, srv);
   },
@@ -3531,11 +3415,11 @@ const server = Bun.serve({
         try { ws.ping(); } catch { /* socket already going away */ }
       }, 25_000);
       const { sandboxId, authRole, authOrgId } = (ws.data as any);
-      // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
-      // Without this, the user types as soon as they see "connected" (WS handshake
-      // done) but our Bun.connect to 10.42.x.x is still in-flight — keystrokes
-      // get dropped silently. Buffer & flush on socket open.
-      (ws.data as any).pendingWrites = [];
+      // Keystrokes that arrive before the tunnel to the guest PTY is up are
+      // queued, not dropped: terminalUpstream.ts says why a plain buffer flushed
+      // after the connect was not enough. Created before the first await, because
+      // message() can run while open() is still awaiting.
+      (ws.data as any).upstream = new TerminalUpstream();
       try {
         const { db } = await import('./db/client');
         const { sandboxes } = await import('./db/schema');
@@ -3639,12 +3523,14 @@ const server = Bun.serve({
                   if (len > 64 * 1024) {
                     st.ackStripped = true; st.ackBuf = null;
                     (ws.data as any) = st;
+                    st.upstream?.markReady();
                     try { wsRef.send(merged); } catch {}
                     return;
                   }
                   if (merged.length < 4 + len) { st.ackBuf = merged; return; }
                   st.ackStripped = true; st.ackBuf = null;
                   (ws.data as any) = st;
+                  st.upstream?.markReady();
                   const tail = merged.subarray(4 + len);
                   if (tail.length) try { wsRef.send(tail); } catch {}
                   return;
@@ -3653,6 +3539,7 @@ const server = Bun.serve({
               } catch {}
             },
             close() { try { wsRef.close(1000, 'remote closed'); } catch {} },
+            drain() { (wsRef.data as any)?.upstream?.drain(); },
             error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
             open(s) {
               const req =
@@ -3662,15 +3549,16 @@ const server = Bun.serve({
                 `Upgrade: aec-pty\r\n` +
                 `Connection: Upgrade\r\n` +
                 `\r\n`;
-              s.write(new TextEncoder().encode(req));
+              // `open` runs after the TLS handshake, so this is the first moment a
+              // write is not discarded. The request leads; keystrokes follow once
+              // the PTY is attached.
+              const up = (wsRef.data as any)?.upstream as TerminalUpstream | undefined;
+              up?.attach((b) => s.write(b));
+              up?.sendControl(new TextEncoder().encode(req));
             },
           },
         });
         (ws.data as any).sock = sock;
-        // Drain any keystrokes that came in while we were connecting.
-        const pending = (ws.data as any).pendingWrites as Uint8Array[];
-        for (const b of pending) sock.write(b);
-        (ws.data as any).pendingWrites = null;
       } catch (e) {
         try { ws.close(1011, String(e)); } catch {}
       }
@@ -3686,13 +3574,13 @@ const server = Bun.serve({
       const bytes = typeof message === 'string'
         ? new TextEncoder().encode(message)
         : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));
-      const sock = (ws.data as any).sock;
-      if (sock) {
-        try { sock.write(bytes); } catch {}
-      } else {
-        // Connect not finished yet — queue.
-        const pending = (ws.data as any).pendingWrites as Uint8Array[] | null;
-        if (pending) pending.push(bytes);
+      const up = (ws.data as any).upstream as TerminalUpstream | undefined;
+      if (up && !up.push(bytes)) {
+        try {
+          ws.close(OVERFLOW_CLOSE_CODE, up.isReady
+            ? 'terminal input backlog full: the guest is not reading'
+            : 'too much input before the terminal was ready');
+        } catch {}
       }
     },
     close(ws, code, reason) {
@@ -3706,6 +3594,7 @@ const server = Bun.serve({
         closeSandboxProxyUpstream(ws as any, code, reason);
         return;
       }
+      (ws.data as any)?.upstream?.close();
       try { (ws.data as any).sock?.end(); } catch {}
     },
   },

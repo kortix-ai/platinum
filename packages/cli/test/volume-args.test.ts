@@ -25,9 +25,11 @@ describe('parseVolumeFlag', () => {
     ['data:/d:ro:subdir=/u/42', undefined, { path: '/d', mount: { volume: 'data', read_only: true, subdir: '/u/42' } }],
     ['data', '/mnt', { path: '/mnt/data', mount: { volume: 'data', read_only: false, subdir: '' } }],
     ['data:ro', '/mnt', { path: '/mnt/data', mount: { volume: 'data', read_only: true, subdir: '' } }],
+    ['data:/d:share=node', undefined, { path: '/d', mount: { volume: 'data', read_only: false, subdir: '', share: 'node' } }],
+    ['data:/d:ro:share=private:subdir=/u', undefined, { path: '/d', mount: { volume: 'data', read_only: true, subdir: '/u', share: 'private' } }],
   ];
   for (const [input, root, want] of cases) test(input, () => expect(parseVolumeFlag(input, root)).toEqual(want as any));
-  for (const bad of ['data', 'data:/d:rx', 'data:/d:subdir=rel', '../x:/d']) {
+  for (const bad of ['data', 'data:/d:rx', 'data:/d:subdir=rel', '../x:/d', 'data:/d:share=cluster', 'data:/d:share=']) {
     test(`rejects ${bad}`, () => expect(() => parseVolumeFlag(bad)).toThrow());
   }
 });

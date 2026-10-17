@@ -612,9 +612,19 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0136 (guest kernel placement: hosts.guest_kernel,
   // templates.guest_kernel): 1791996566372.
   //
+  // Moved for 0137 (sandboxes.env_var_keys/env_version and the
+  // sandboxes_env_derived trigger, env_vars off the hot path): 1792152651662.
+  //
+  // Moved for 0138/0139 (volume_drive_log.commit_sub_path,
+  // volume_mounts.sub_current_commit_id): 1792200407774.
+  //
+  // Moved for 0140 (volume_node_replicas and volume_mounts.share_requested/
+  // share_effective/replica_id/share_fallback_reason, the node-share model):
+  // 1792268614953.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791996566372);
+  expect(finalMigration.folderMillis).toBe(1792268614953);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

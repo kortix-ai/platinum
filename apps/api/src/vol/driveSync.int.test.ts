@@ -1,0 +1,204 @@
+// Drive mode, sub_path mounts: a merge whose jobs all wrote other subtrees
+// leaves a child's subtree byte-identical, so that child is sent no sync (each
+// one commits, waits for a merge and derives a sub_path image) and counts as
+// having applied the new head. Anything that may have reached its subtree (an
+// overlapping job, a whole-volume job, a fast commit) still syncs it. Driven
+// against a real schema, with the gateway's hand-off called directly.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { newCommitId, newMergeJobId, newMountId, newVolumeId } from './paths';
+
+const pg = intPg();
+let orgId = '';
+let hostId = '';
+let tpl = '';
+const vols: string[] = [];
+const sandboxesMade: string[] = [];
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'b'.repeat(64);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 3, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
+  tpl = await makeTemplate(pg);
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  for (const v of vols) {
+    await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volumes WHERE id = ${v}`;
+  }
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  for (const s of sandboxesMade) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${s}`;
+  }
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+async function commit(volumeId: string, c: { id: string; onHead?: boolean; seq?: number; baseId?: string; mountId?: string; subPath?: string }) {
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
+             image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${c.id}, ${volumeId}, ${orgId}, ${c.seq ?? null}, ${c.onHead ?? false}, ${c.onHead ? 'init' : 'side'},
+             ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true)`;
+}
+
+/** A drive volume at one init commit, a whole-volume parent and a mount per child subtree, each in its own running sandbox. */
+async function fleet(children: string[]): Promise<{ vol: string; head: string; parent: string; kids: Record<string, string> }> {
+  const vol = newVolumeId();
+  const head = newCommitId();
+  vols.push(vol);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, sync_mode)
+           VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive')`;
+  await commit(vol, { id: head, onHead: true, seq: 1 });
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
+  const mount = async (subPath: string) => {
+    const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+    sandboxesMade.push(sbx);
+    const id = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${id}, ${vol}, ${orgId}, ${sbx}, ${hostId}, '/data', ${subPath}, 1, ${head}, ${head}, 'mounted')`;
+    return id;
+  };
+  const parent = await mount('');
+  const kids: Record<string, string> = {};
+  for (const c of children) kids[c] = await mount(c);
+  return { vol, head, parent, kids };
+}
+
+/** One running merge batch of side commits (subPath per job), handed off by the gateway onto the current head. */
+async function merge(vol: string, jobs: Array<{ subPath: string; mountId: string }>): Promise<{ head: string; sides: string[] }> {
+  const { completeMerge } = await import('./commits');
+  const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${vol}`;
+  const cmd = await makeHostCommand(pg, { hostId }, { op: 'volume.gateway.merge', status: 'in_progress' });
+  const ids: string[] = [];
+  const sides: string[] = [];
+  for (const j of jobs) {
+    const side = newCommitId();
+    await commit(vol, { id: side, baseId: head, mountId: j.mountId, subPath: j.subPath });
+    const id = newMergeJobId();
+    await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, command_id)
+             VALUES (${id}, ${vol}, ${side}, ${j.subPath}, 'running', ${cmd})`;
+    ids.push(id);
+    sides.push(side);
+  }
+  const next = newCommitId();
+  await completeMerge(hostId, { commandId: cmd, headCommitId: head, commitId: next, imageSha: sha('c'), indexSha: sha('d'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: ids.map((jobId) => ({ jobId })) });
+  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd}`;
+  return { head: next, sides };
+}
+
+/** The mounts of `vol` with a volume.sync waiting, after the scheduler has run. */
+async function syncsFor(vol: string): Promise<Set<string>> {
+  const { scheduleDriveSync } = await import('./driveSync');
+  await scheduleDriveSync(vol);
+  const rows = await pg`SELECT DISTINCT c.payload->>'mountId' AS m FROM host_commands c JOIN volume_mounts vm ON vm.id = c.payload->>'mountId'
+                         WHERE vm.volume_id = ${vol} AND c.op = 'volume.sync' AND c.status = 'pending'`;
+  return new Set(rows.map((r: any) => r.m as string));
+}
+/** The host ran every waiting sync of `vol`: each mount now shows head. */
+async function runSyncs(vol: string): Promise<void> {
+  const { onVolCommandComplete } = await import('./hostApi');
+  const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${vol}`;
+  const cmds = await pg`SELECT c.id, c.sandbox_id, c.payload FROM host_commands c JOIN volume_mounts vm ON vm.id = c.payload->>'mountId'
+                         WHERE vm.volume_id = ${vol} AND c.op = 'volume.sync' AND c.status = 'pending'`;
+  for (const c of cmds as any[]) {
+    await pg`UPDATE host_commands SET status = 'done' WHERE id = ${c.id}`;
+    await onVolCommandComplete({ id: c.id, op: 'volume.sync', hostId, sandboxId: c.sandbox_id, payload: c.payload },
+      { status: 'done', result: { mountedCommitId: head } }, null);
+  }
+}
+
+dbTest('a batch of disjoint child subtrees syncs the parent and its writers, never the other children', async () => {
+  const f = await fleet(['children/a', 'children/b', 'children/c', 'children/ab']);
+  const m = await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }, { subPath: 'children/b', mountId: f.kids['children/b']! }]);
+  expect(await syncsFor(f.vol)).toEqual(new Set([f.parent, f.kids['children/a']!, f.kids['children/b']!]));
+  // The untouched children are recorded current at the new head; mounted_commit_id
+  // (what the device serves, what merges diff against) is left alone.
+  const rows = await pg`SELECT id, mounted_commit_id, sub_current_commit_id FROM volume_mounts WHERE volume_id = ${f.vol}`;
+  const by = new Map(rows.map((r: any) => [r.id, r]));
+  for (const k of ['children/c', 'children/ab']) {
+    expect(by.get(f.kids[k]!)!.mounted_commit_id).toBe(f.head);
+    expect(by.get(f.kids[k]!)!.sub_current_commit_id).toBe(m.head);
+  }
+  for (const id of [f.parent, f.kids['children/a']!, f.kids['children/b']!]) expect(by.get(id)!.sub_current_commit_id).toBeNull();
+
+  // The next disjoint merge chains on: still no sync for c.
+  await runSyncs(f.vol);
+  await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }]);
+  const second = await syncsFor(f.vol);
+  expect(second.has(f.kids['children/c']!)).toBe(false);
+  expect(second.has(f.kids['children/b']!)).toBe(false); // b synced to the last head, and a's change is not in its subtree
+  expect(second.has(f.kids['children/a']!)).toBe(true);
+});
+
+dbTest('an overlapping job (the subtree, an ancestor or a descendant) or a whole-volume job still syncs', async () => {
+  const f = await fleet(['children', 'children/a', 'children/a/deep', 'other']);
+  await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }]);
+  const s = await syncsFor(f.vol);
+  for (const k of ['children', 'children/a', 'children/a/deep']) expect(s.has(f.kids[k]!)).toBe(true);
+  expect(s.has(f.kids['other']!)).toBe(false);
+
+  // A whole-volume job in the batch: everything may have changed.
+  const g = await fleet(['children/a', 'children/b']);
+  await merge(g.vol, [{ subPath: 'children/a', mountId: g.kids['children/a']! }, { subPath: '', mountId: g.parent }]);
+  expect(await syncsFor(g.vol)).toEqual(new Set([g.parent, g.kids['children/a']!, g.kids['children/b']!]));
+  const [b] = await pg`SELECT sub_current_commit_id FROM volume_mounts WHERE id = ${g.kids['children/b']!}`;
+  expect(b!.sub_current_commit_id).toBeNull();
+});
+
+dbTest('a fast commit after a skip syncs every mount, and a sync report clears the mark', async () => {
+  const { submitCommit } = await import('./commits');
+  const { reportMount } = await import('./mounts');
+  const f = await fleet(['children/a', 'children/b']);
+  const m = await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }]);
+  await runSyncs(f.vol);
+  const b = f.kids['children/b']!;
+  // A repeat report of the same mounted commit keeps the mark.
+  expect(await reportMount(hostId, b, { state: 'mounted', mountedCommitId: f.head })).toBe(true);
+  let [row] = await pg`SELECT sub_current_commit_id FROM volume_mounts WHERE id = ${b}`;
+  expect(row!.sub_current_commit_id).toBe(m.head);
+
+  // A whole-volume fast commit (the parent at head): b may be behind again.
+  const fast = newCommitId();
+  const r = await submitCommit({ volumeId: f.vol, commitId: fast, baseCommitId: m.head, mountId: f.parent, hostId, imageSha: sha('7'), indexSha: sha('f'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
+  expect(r.outcome).toBe('fast');
+  expect((await syncsFor(f.vol)).has(b)).toBe(true);
+  // And a disjoint merge onto that head does not mark b (it is not at the old head).
+  await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }]);
+  [row] = await pg`SELECT sub_current_commit_id FROM volume_mounts WHERE id = ${b}`;
+  expect(row!.sub_current_commit_id).toBe(m.head);
+  // The host runs the sync: a new mounted commit clears the mark.
+  await runSyncs(f.vol);
+  [row] = await pg`SELECT mounted_commit_id, sub_current_commit_id FROM volume_mounts WHERE id = ${b}`;
+  expect(row!.sub_current_commit_id).toBeNull();
+  expect(row!.mounted_commit_id).not.toBe(f.head);
+});
+
+dbTest('a handoff wait ends for a mount left current, and still waits for one that has to sync', async () => {
+  const { waitApplied } = await import('./handoff');
+  const f = await fleet(['children/a', 'children/b']);
+  const m = await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }]);
+  const written = m.sides[0]!;
+  const b = await waitApplied(f.vol, written, f.kids['children/b']!, 0);
+  expect(b.applied).toBe(true);
+  expect(b.head_commit_id).toBe(m.head);
+  // Every attached mount: the parent and a have not synced yet.
+  expect((await waitApplied(f.vol, written, null, 0)).applied).toBe(false);
+  // A wait already in progress ends when they report, without the backstop poll.
+  const pending = waitApplied(f.vol, written, null, 5_000);
+  await runSyncs(f.vol);
+  expect((await pending).applied).toBe(true);
+});

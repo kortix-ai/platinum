@@ -392,6 +392,10 @@ type volLogEntry struct {
 	Size    int64          `json:"size"`
 	MountID string         `json:"mountId"`
 	Commit  vold.CommitRef `json:"commit"`
+	// CommitSubPath: the writer is a sub_path mount, whose commit is indexed
+	// from that subdir down. Path and SrcPath are volume-absolute; look them
+	// up in the commit through commitPath.
+	CommitSubPath string `json:"commitSubPath,omitempty"`
 	// mv: where the file was, and its version there.
 	SrcPath    string `json:"srcPath,omitempty"`
 	SrcBaseVid string `json:"srcBaseVid,omitempty"`
@@ -408,6 +412,33 @@ type volLogEntry struct {
 	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
 	Holes   bool   `json:"holes,omitempty"`
 	Data    []byte `json:"data,omitempty"`
+}
+
+// commitPath is where the writer's commit holds the log path p. A sub_path
+// writer's commit is rooted at its subdir: the subdir is cut off, so a path
+// is never looked up as it is in an index where a nested folder of the same
+// name could hold the same vid. ok is false for a path outside the subdir.
+func (e volLogEntry) commitPath(p string) (string, bool) {
+	if e.CommitSubPath == "" {
+		return p, true
+	}
+	rest, ok := strings.CutPrefix(p, e.CommitSubPath+"/")
+	return rest, ok && rest != ""
+}
+
+// volLogWriterEntry is the entry's version in its writer's commit index
+// (idx), found at commitPath; nil when the commit holds something else
+// there, or nothing.
+func volLogWriterEntry(ctx context.Context, idx *volimg.Index, e volLogEntry) *volimg.Entry {
+	at, under := e.commitPath(e.Path)
+	if !under {
+		return nil
+	}
+	we, ok, err := idx.Lookup(ctx, at)
+	if err != nil || !ok || volimg.VidString(we.Vid) != e.Vid {
+		return nil
+	}
+	return we
 }
 
 // inlineEntry is the writer's version an inline entry describes, as the

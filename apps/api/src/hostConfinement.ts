@@ -37,6 +37,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/poll',
   'POST /internal/hosts/:hostId/commands/ack',
   'POST /internal/hosts/:hostId/commands/complete',
+  // A restarted agent gives back its predecessor's unfinished claims (command_recover.go).
+  'POST /internal/hosts/:hostId/commands/release-claims',
   // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
   'POST /internal/hosts/:hostId/evictable-stop-snaps',
   // The host's claimed guest-IP set, for the CP to diff against its own view and

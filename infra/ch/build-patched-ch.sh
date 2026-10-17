@@ -84,6 +84,10 @@ grep -q "fn unregister_uffd_ranges" "$WORK/vmm/src/memory_manager.rs" 2>/dev/nul
 # every on-demand restore's prefault (twin 2026-10-16). Never ship one without it.
 grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
   || { echo "[!] FATAL: seccomp allow-list lacks UFFDIO_UNREGISTER (patches/0005): every restored VM would be SIGSYS-killed"; exit 2; }
+# HARD gate: patches/0006 MUST be present, or a guest can hand the host kernel
+# a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
+grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \
+  || { echo "[!] FATAL: net_util TX checksum guard (0006) absent after reconciliation"; exit 2; }
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —

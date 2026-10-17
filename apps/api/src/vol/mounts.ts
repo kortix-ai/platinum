@@ -11,12 +11,15 @@ import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES } from './service';
+import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
-import { VOL_V_DRIVE_LOG, VOL_V_INLINE_META } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
+import { parseShare, requestedShare, type ShareMode } from './nodeShare';
+import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -26,7 +29,7 @@ export const MAX_MOUNTS_PER_SANDBOX = 8;
 // ── the create-time `volumes` field ───────────────────────────────────────
 
 /** `ref` (a tag or commit id) pins a read-only mount to that commit instead of the head. */
-export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string };
+export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string; share?: ShareMode };
 
 /** A pinned mount's ref: read-only only, since a writer always works on the head. */
 export function mountRef(raw: unknown, readOnly: boolean, field: string): string | undefined {
@@ -53,6 +56,12 @@ export function mountScopeAllowed(auth: { role?: string | null; scopes?: string[
 export const mayWriteVolumes = (auth: { role?: string | null; scopes?: string[] | null }): boolean =>
   mountScopeAllowed(auth, [{ readOnly: false }]);
 
+/** `{share}` when the entry names one, else nothing: a spec without it is the spec it always was. */
+function shareOpt(raw: unknown, field: string): { share?: ShareMode } {
+  const share = parseShare(raw, field);
+  return share ? { share } : {};
+}
+
 /**
  * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
  * "subdir"}}` and the legacy array `[{"volume_id","mount_path","subpath","mode"}]`.
@@ -70,14 +79,14 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       const mode = e.mode ?? 'rw';
       if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
       const readOnly = mode === 'ro' || boolField(e.read_only, 'volumes[].read_only');
-      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref') });
+      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e.share, 'volumes[].share') });
     }
   } else if (typeof raw === 'object') {
     for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
       const readOnly = boolField(v.read_only, `volumes["${mountPath}"].read_only`);
-      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`) });
+      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v.share, `volumes["${mountPath}"].share`) });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
@@ -108,6 +117,8 @@ export type PreparedMount = {
   baseCommitId: string;
   /** Set for a mount opened at a tag or commit: it stays there for its whole life. */
   pinnedCommitId?: string;
+  /** The attach's share request (vol/nodeShare.ts); absent = never asked. */
+  share?: ShareMode;
 };
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
@@ -200,14 +211,15 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     let vol = await resolveVolume(orgId, s.volume);
     if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
     if (s.ref) {
-      out.push(await preparePinned(vol, s, opts.subimageWaitMs));
+      const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
+      out.push(s.share ? { ...pinned, share: s.share } : pinned);
       continue;
     }
     // The head is read below: let a writer that is leaving land first, then
     // re-read the volume whether or not there was anything to wait for. A
     // departing writer can land between the read above and the check, which
     // then finds nothing in flight while `vol` still holds the older head.
-    await waitForDepartingWriters(vol, settleBy - Date.now());
+    await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir);
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
     const [rootUse] = await db.execute(sql`
@@ -226,7 +238,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
       if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
       commit = derived;
     }
-    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id });
+    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...(s.share ? { share: s.share } : {}) });
   }
   return out;
 }
@@ -274,44 +286,88 @@ export const departingWaits = { waited: 0, timedOut: 0 };
  * departing: a busy shared volume must never hold a mount up.
  */
 export async function departingWriters(volumeId: string): Promise<{ mounts: number; merges: number }> {
+  const d = await departingWriterIds(volumeId);
+  return { mounts: d.mounts.length, merges: d.merges.length };
+}
+
+/** The departing mounts and merge jobs of departingWriters, by id. */
+type Departing = { mounts: string[]; merges: string[] };
+
+/**
+ * departingWriters by id, narrowed for one new mount:
+ * - `subdir`: only writers whose data can land in that folder: whole-volume
+ *   writers, and subdir writers at, above or below it. A child leaving
+ *   children/a/ changes nothing a mount of children/b/ will ever read.
+ * - `among`: only these, so a wait follows the departures it started with.
+ */
+async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
+  const sub = opts.subdir ?? '';
+  const overlaps = (col: ReturnType<typeof sql.raw>) => sql`(${sub}::text = '' OR ${col} = '' OR ${col} = ${sub}::text
+    OR starts_with(${col}, ${sub}::text || '/') OR starts_with(${sub}::text, ${col} || '/'))`;
+  // One text parameter: drizzle spreads a JS array into a row constructor,
+  // which ANY() cannot take and an empty list turns into a syntax error.
+  const ids = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
+  const amongMounts = opts.among ? sql`AND m.id = ANY(${ids(opts.among.mounts)})` : sql``;
+  const amongMerges = opts.among ? sql`AND j.id = ANY(${ids(opts.among.merges)})` : sql``;
+  const amongReplicas = opts.among ? sql`AND r.id = ANY(${ids(opts.among.mounts)})` : sql``;
   const [r] = await db.execute(sql`
     SELECT
-      (SELECT count(*)::int FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
         WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
+          AND m.share_effective IS DISTINCT FROM 'node'
+          AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
           AND ((m.state IN ('unmounting', 'unflushed') AND m.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}))
             OR (m.state IN ('pending', 'mounted', 'pulling')
               AND (s.deleted_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
                 OR (s.deleted_at IS NULL AND s.state IN ('stopping', 'archiving')))))) AS mounts,
-      (SELECT count(*)::int FROM volume_merge_jobs j
+      -- A node replica closing (its last attachment left): its final commit
+      -- is a whole-volume writer's last data.
+      (SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
+        WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND r.state = 'closing'
+          AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas}) AS replicas,
+      (SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
          JOIN volume_commits c ON c.id = j.side_commit_id
          LEFT JOIN volume_mounts m ON m.id = c.mount_id
          LEFT JOIN sandboxes s ON s.id = m.sandbox_id
         WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id IS NOT NULL
+          AND ${overlaps(sql.raw('j.sub_path'))} ${amongMerges}
           AND j.created_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
           AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
-            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)) AS merges
+            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
+          -- A live replica's merge is a live writer's, not a departing one's.
+          AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
+            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open'))) AS merges
   `) as any[];
-  return { mounts: Number(r?.mounts ?? 0), merges: Number(r?.merges ?? 0) };
+  return { mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])], merges: (r?.merges ?? []) as string[] };
 }
 
 /**
- * Wait, at most `timeoutMs`, until no writer is leaving `vol` (departingWriters).
- * True when it waited at all, so the caller re-reads the head. At the bound
- * the mount goes ahead at the head as it stands, logged and counted.
+ * Wait, at most `timeoutMs`, until the writers that were leaving `vol` when
+ * this mount asked have landed (departingWriters). True when it waited at
+ * all, so the caller re-reads the head. At the bound the mount goes ahead at
+ * the head as it stands, logged and counted.
+ *
+ * Only the departures in flight at the start are waited on. One that begins
+ * later belongs to a writer that was live while this mount opened, which
+ * drive sync or a pull brings in like any other writer's commit. Waiting for
+ * the set to be empty instead never ended on a volume whose children come and
+ * go: prod E2E 2026-10-17, 40 children on one volume, attaches rode the 15 s
+ * bound (p90 11 s, max 17 s). `subdir` narrows the set to writers that can
+ * change that folder.
  */
-export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number): Promise<boolean> {
-  const first = await departingWriters(vol.id);
-  if (!first.mounts && !first.merges) return false;
+export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = ''): Promise<boolean> {
+  const first = await departingWriterIds(vol.id, { subdir });
+  if (!first.mounts.length && !first.merges.length) return false;
   departingWaits.waited++;
   const started = Date.now();
   let last = first;
   const done = await waitUntil(headKey(vol.id), Math.max(0, timeoutMs), async () => {
-    last = await departingWriters(vol.id);
-    return !last.mounts && !last.merges ? true : null;
+    last = await departingWriterIds(vol.id, { subdir, among: last });
+    return !last.mounts.length && !last.merges.length ? true : null;
   }, 250);
   if (!done) {
     departingWaits.timedOut++;
-    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead after ${Date.now() - started} ms with ${last.mounts} departing mount(s) and ${last.merges} merge(s) still outstanding`);
+    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead after ${Date.now() - started} ms with ${last.mounts.length} departing mount(s) and ${last.merges.length} merge(s) still outstanding`);
   }
   return true;
 }
@@ -355,13 +411,18 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
 }
 
 /** Insert the rows for a create; the sandbox.create enqueue that follows reads them back. */
-export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[]): Promise<MountRow[]> {
+export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null): Promise<MountRow[]> {
   if (!prepared.length) return [];
-  return tx.insert(volumeMounts).values(prepared.map((p) => ({
-    id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
-    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
-    pinnedCommitId: p.pinnedCommitId ?? null,
-  }))).returning();
+  const values = [];
+  for (const p of prepared) {
+    values.push({
+      id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
+      readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+      pinnedCommitId: p.pinnedCommitId ?? null,
+      ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath }, tx) : {}),
+    });
+  }
+  return tx.insert(volumeMounts).values(values).returning();
 }
 
 // ── the VolMount payload ──────────────────────────────────────────────────
@@ -405,8 +466,10 @@ export type VolPolicy = {
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
   /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
   syncBudgetMs?: number; maxDeferMs?: number;
-  /** A writable whole-volume drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts). */
+  /** A writable drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts); a sub_path one from VOL_V_DRIVE_LOG_SUBDIR. */
   driveLog?: boolean;
+  /** A drive-log mount's flush-commit spacing (vold driveLogFlushGap); absent = the host default. */
+  driveLogFlushGapMinMs?: number; driveLogFlushGapMaxMs?: number;
 };
 
 /**
@@ -463,7 +526,18 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
 
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null): VolMount {
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/');
-  if (syncMode === 'drive' && !row.readOnly && !row.subPath && row.mountPath !== '/' && hostVolV >= VOL_V_DRIVE_LOG) policy.driveLog = true;
+  if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/'
+    && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
+  // Only a sub_path writer: its commits merge into a subtree no other child's
+  // mount is synced for (driveSync markSubCurrent), so committing sooner costs
+  // a merge and nothing else. A whole-volume writer's every merge syncs every
+  // other whole-volume mount; there more commits cost more than they save
+  // (dev, 28 writers: 150/750 ms took subdir p50 3.3 → 2.5 s, whole 4.8 → 5.2 s).
+  if (policy.driveLog && row.subPath) {
+    const lo = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS), hi = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS);
+    if (lo > 0) policy.driveLogFlushGapMinMs = lo;
+    if (hi > 0) policy.driveLogFlushGapMaxMs = hi;
+  }
   return {
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
@@ -494,7 +568,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: VolMount[] | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   // One narrow read first: the overwhelming majority of sandboxes have no
   // mounts, and for them this is the only query (an index probe).
   const probe = await ex.execute(sql`
@@ -516,9 +590,17 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     for (const v of new Set(rows.map((r) => r.volumeId))) await flushVolumeMeta(v);
   }
   const modes = await syncModesOf(rows, ex);
-  const out: VolMount[] = [];
-  for (const row of rows) {
+  const out: Array<VolMount | VolShareMount> = [];
+  for (let row of rows) {
     const mode = modes.get(row.volumeId);
+    if (row.shareEffective === 'node') {
+      // A node attachment has no device to re-point: on its replica's host
+      // it is listed as a share (vol/nodeReplicas.ts); anywhere else it runs
+      // private from here on and goes through the private path below.
+      const e = await nodeBootEntry(ex, row, hostId, op);
+      if ('share' in e) { out.push(e.share); continue; }
+      row = e.row;
+    }
     // An unflushed overlay lives on the host that has it. Only that host can
     // bring the mount back; anywhere else it stays unflushed until it drains.
     if (row.state === 'unflushed' && row.hostId !== hostId) continue;
@@ -559,7 +641,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     if (!at) continue;
     const [updated] = await ex.update(volumeMounts).set({
       state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
-      mountedCommitId: at.ref.commitId, error: null, updatedAt: new Date(),
+      mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
     out.push(volMountPayload(updated, at.ref, volV, mode));
   }
@@ -654,6 +736,8 @@ export function serializeMount(m: MountRow, volumeName: string | null) {
     base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, pinned_commit_id: m.pinnedCommitId ?? null, last_commit_id: m.lastCommitId,
     last_commit_at: iso(m.lastCommitAt), dirty_bytes: Number(m.dirtyBytes), unflushed: m.state === 'unflushed',
     error: m.error ?? null,
+    share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
+    share_fallback_reason: m.shareFallbackReason ?? null,
     created_at: iso(m.createdAt),
   };
 }
@@ -683,6 +767,13 @@ export async function findSandboxMount(sandboxId: string, mount: string): Promis
 
 /** The in-VM agent capability that serves vol_mount (contract section 9). */
 export const GUEST_VOL_CAP = 'vol1';
+
+/**
+ * The in-VM agent capability that relays a node-shared mount (nodefs over
+ * vsock) instead of mounting a device. A guest without it, or whose caps are
+ * unknown, runs a share "node" request private (vol/nodeShare.ts).
+ */
+export const GUEST_NODEFS_CAP = 'vol1.nodefs';
 
 /**
  * How long an observation that a template's guest lacks 'vol1' is believed.
@@ -773,7 +864,7 @@ export async function hostCanMount(hostId: string, fingerprint: string | null): 
  */
 export async function onSandboxState(sandboxId: string, state: string): Promise<void> {
   const now = new Date();
-  let changed: Array<{ id: string; volumeId: string }> = [];
+  let changed: Array<{ id: string; volumeId: string; replicaId?: string | null }> = [];
   if (state === 'stopped' || state === 'paused' || state === 'archived' || state === 'failed-start') {
     changed = await db.update(volumeMounts).set({ state: 'parked', updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
@@ -783,7 +874,9 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
     changed = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
         notInArray(volumeMounts.state, ['unflushed'])))
-      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
+      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId, replicaId: volumeMounts.replicaId });
+    // A node replica whose last attachment this was closes (final commit).
+    await releaseReplicasOf(changed);
   }
   // A drive mount reports itself mounted while the sandbox is still
   // starting, so that report's catch-up finds no running sandbox and the
@@ -861,7 +954,10 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commits against must stay pinned for GC.
   if (r.state === 'mounted') {
     if (r.generation) set.generation = r.generation;
-    if (r.mountedCommitId) set.mountedCommitId = r.mountedCommitId;
+    if (r.mountedCommitId) {
+      set.mountedCommitId = r.mountedCommitId;
+      set.subCurrentCommitId = clearSubCurrent(r.mountedCommitId);
+    }
     if (r.baseCommitId) set.baseCommitId = r.baseCommitId;
     if (r.deviceId) set.deviceId = r.deviceId;
     if (r.serial) set.serial = r.serial;

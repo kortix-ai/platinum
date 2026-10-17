@@ -14,8 +14,18 @@ import type { AuthCtx } from '../../auth';
 const DEFAULT_SECRET = 'platinum-compat-development-secret';
 // Read lazily (not at module load) so the process can be configured after import
 // and so tests can control it. The env var is the source of truth per call.
+// An empty or blank value is unset, not a secret: HMAC under '' is forgeable by
+// anyone who reads this file.
 function currentSecret(): string {
-  return process.env.PT_COMPAT_TOKEN_SECRET ?? DEFAULT_SECRET;
+  const s = process.env.PT_COMPAT_TOKEN_SECRET;
+  return s && s.trim() ? s : DEFAULT_SECRET;
+}
+
+/** Whether envd access tokens can be minted at all. Without it an E2B create
+ *  can make a sandbox but never hand back the token the SDK needs, so the
+ *  control plane refuses up front instead of stranding a running box. */
+export function envdTokenSecretConfigured(): boolean {
+  return currentSecret() !== DEFAULT_SECRET;
 }
 
 // Token lifetime. Kept short (default 15 min) so a leaked token has a small
