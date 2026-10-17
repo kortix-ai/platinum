@@ -103,6 +103,8 @@ type req struct {
 	// View (vol_mount, read_only): mount the disk writable at a private path
 	// and show it read-only at mount_path (cap vol1.roview, see vol.go).
 	View bool `json:"view,omitempty"`
+	// vol_share_mount / vol_share_unmount (volshare.go): the node attachment.
+	AttachmentID string `json:"attachment_id,omitempty"`
 	// vol_apply: file changes applied under Root, a view path, in order.
 	Root string       `json:"root,omitempty"`
 	Ops  []volApplyOp `json:"ops,omitempty"`
@@ -540,6 +542,11 @@ func handle(c net.Conn) {
 			out = doVolThaw(r)
 		case "vol_apply":
 			out = doVolApply(r)
+		// Node shares: a volume's host replica over nodefs, no disk. See volshare.go.
+		case "vol_share_mount":
+			out = doVolShareMount(r)
+		case "vol_share_unmount":
+			out = doVolShareUnmount(r)
 		default:
 			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}

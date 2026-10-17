@@ -1,0 +1,190 @@
+package main
+
+// Node shares (docs/internal/volume-node-share-plan.md, P1d): a volume
+// attached with share "node" is not a disk in this VM. The host serves its
+// node replica over nodefs; this agent mounts a FUSE file system at the
+// mount path and relays it (internal/nodefsrelay) over vsock to the host,
+// CID 2 port 18050. The host knows which attachments this VM may mount: the
+// connection's listener is the VM's identity, so the attachment id named
+// here is only a choice among this sandbox's own.
+//
+//	vol_share_mount   {attachment_id, mount_path, read_only} -> {ok}
+//	vol_share_unmount {attachment_id, mount_path}            -> {ok} | busy + holders
+//
+// Both are idempotent: the host re-issues the mount after a boot, a resume
+// and an agent restart of its own. A relay that gave up (the host lost its
+// session) is replaced; one still serving is left as it is.
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/invm-agent/internal/nodefsrelay"
+	"github.com/mdlayher/vsock"
+)
+
+// volSharePort is the host's nodefs port (host-agent vol_share.go).
+const volSharePort = 18050
+
+// volShareCap is advertised only where the kernel can mount FUSE.
+const volShareCap = "vol1.nodefs"
+
+type volShareMount struct {
+	attachment string
+	readOnly   bool
+	relay      *nodefsrelay.Relay
+}
+
+var (
+	volSharesMu sync.Mutex
+	volShares   = map[string]*volShareMount{} // mount path -> share
+)
+
+// Seams for tests.
+var (
+	volShareDial = func(ctx context.Context) (net.Conn, error) {
+		type res struct {
+			c   net.Conn
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			c, err := vsock.Dial(vsock.Host, volSharePort, nil)
+			ch <- res{c, err}
+		}()
+		select {
+		case r := <-ch:
+			return r.c, r.err
+		case <-ctx.Done():
+			go func() {
+				if r := <-ch; r.c != nil {
+					r.c.Close()
+				}
+			}()
+			return nil, ctx.Err()
+		}
+	}
+	volShareMountRelay = func(o nodefsrelay.Options) (*nodefsrelay.Relay, error) { return nodefsrelay.Mount(o) }
+	volShareFusePath   = "/dev/fuse"
+)
+
+// volShareSupported: the kernel has FUSE (a /dev/fuse to open).
+func volShareSupported() bool {
+	_, err := os.Stat(volShareFusePath)
+	return err == nil
+}
+
+// guestCaps is agent_info's caps: vol1.nodefs only where FUSE works.
+func guestCaps() []string {
+	caps := []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview", "vol1.stage", "clock_set", scrubCap}
+	if volShareSupported() {
+		caps = append(caps, volShareCap)
+	}
+	return caps
+}
+
+func relayDone(r *nodefsrelay.Relay) bool {
+	select {
+	case <-r.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func doVolShareMount(r req) resp {
+	if r.AttachmentID == "" || len(r.AttachmentID) > 128 {
+		return volFail(volErrBadRequest, "attachment_id is required")
+	}
+	if err := validVolMountPath(r.MountPath); err != nil {
+		return volFail(volErrBadRequest, err.Error())
+	}
+	if !volShareSupported() {
+		return volFail(volErrMountFailed, "this kernel has no /dev/fuse")
+	}
+	volSharesMu.Lock()
+	defer volSharesMu.Unlock()
+	if cur := volShares[r.MountPath]; cur != nil {
+		if cur.attachment != r.AttachmentID {
+			return volFail(volErrMountFailed, fmt.Sprintf("%s already shares %s", r.MountPath, cur.attachment))
+		}
+		if !relayDone(cur.relay) {
+			return resp{OK: true}
+		}
+		// The relay gave up (its session is gone): its aborted mount comes
+		// off, and a new session mounts in its place.
+		cur.relay.Close()
+		delete(volShares, r.MountPath)
+	}
+	mounts, err := readMountinfo("/proc/self/mountinfo")
+	if err != nil {
+		return volFail(volErrMountFailed, "mountinfo: "+err.Error())
+	}
+	for mp, s := range volMountPoints(mounts) {
+		if mp == "/" {
+			continue
+		}
+		if pathWithin(r.MountPath, mp) || pathWithin(mp, r.MountPath) {
+			return volFail(volErrMountFailed, fmt.Sprintf("%s overlaps volume %s mounted at %s", r.MountPath, s, mp))
+		}
+	}
+	for mp := range volShares {
+		if pathWithin(r.MountPath, mp) || pathWithin(mp, r.MountPath) {
+			return volFail(volErrMountFailed, fmt.Sprintf("%s overlaps the node share at %s", r.MountPath, mp))
+		}
+	}
+	for _, m := range mounts {
+		if m.mountPoint == r.MountPath {
+			return volFail(volErrMountFailed, fmt.Sprintf("%s is already a mount point (%s)", r.MountPath, m.fsType))
+		}
+	}
+	if st, err := os.Lstat(r.MountPath); err == nil && !st.IsDir() {
+		return volFail(volErrMountFailed, r.MountPath+" exists and is not a directory")
+	}
+	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
+		return volFail(volErrMountFailed, "mkdir: "+err.Error())
+	}
+	rl, err := volShareMountRelay(nodefsrelay.Options{Target: r.MountPath, ReadOnly: r.ReadOnly, Attachment: r.AttachmentID,
+		Dial: volShareDial, HandshakeTimeout: 10 * time.Second})
+	if err != nil {
+		return volFail(volErrMountFailed, err.Error())
+	}
+	volShares[r.MountPath] = &volShareMount{attachment: r.AttachmentID, readOnly: r.ReadOnly, relay: rl}
+	return resp{OK: true}
+}
+
+func doVolShareUnmount(r req) resp {
+	if err := validVolMountPath(r.MountPath); err != nil {
+		return volFail(volErrBadRequest, err.Error())
+	}
+	volSharesMu.Lock()
+	defer volSharesMu.Unlock()
+	cur := volShares[r.MountPath]
+	if cur == nil {
+		return resp{OK: true} // nothing of ours is mounted there
+	}
+	if r.AttachmentID != "" && cur.attachment != r.AttachmentID {
+		return volFail(volErrBadRequest, fmt.Sprintf("%s shares %s, not %s", r.MountPath, cur.attachment, r.AttachmentID))
+	}
+	if !relayDone(cur.relay) {
+		// Like a disk: never pulled from under a process that uses it.
+		if mounts, err := readMountinfo("/proc/self/mountinfo"); err == nil {
+			for _, m := range mounts {
+				if m.mountPoint == r.MountPath {
+					if hs := volHolders(m.dev, mounts); len(hs) > 0 {
+						return resp{OK: false, Error: volErrBusy, Holders: hs}
+					}
+					break
+				}
+			}
+		}
+	}
+	// Close tells the host, aborts the connection and detaches the mount.
+	cur.relay.Close()
+	delete(volShares, r.MountPath)
+	return resp{OK: true}
+}
