@@ -572,6 +572,51 @@ func (h *Hub) leave(s *Session) {
 	}
 }
 
+// CloseAttachment ends every session peer holds on attachment id (a
+// detach): its guest's mount aborts and its host fds and locks are released.
+// It waits up to wait for each session to stop serving, so the root is no
+// longer held open when it returns, and reports how many it ended.
+func (h *Hub) CloseAttachment(peer, id string, wait time.Duration) int {
+	return h.closeWhere(func(s *Session) bool { return s.peer == peer && s.attachID == id }, wait)
+}
+
+// ClosePeer ends every session of peer (its VM is gone for good: a cold
+// boot or a delete, after which nothing can resume them).
+func (h *Hub) ClosePeer(peer string, wait time.Duration) int {
+	return h.closeWhere(func(s *Session) bool { return s.peer == peer }, wait)
+}
+
+// CloseRoot ends every session served from root, whoever holds it, so the
+// file system mounted there can be unmounted. A dormant session holds its
+// root open until it expires; a root about to go away must not wait for that.
+func (h *Hub) CloseRoot(root string, wait time.Duration) int {
+	key := filepath.Clean(root)
+	return h.closeWhere(func(s *Session) bool { return s.groupKey == key }, wait)
+}
+
+func (h *Hub) closeWhere(match func(*Session) bool, wait time.Duration) int {
+	h.mu.Lock()
+	var hit []*Session
+	for _, s := range h.sessions {
+		if match(s) {
+			hit = append(hit, s)
+		}
+	}
+	h.mu.Unlock()
+	for _, s := range hit {
+		s.end(nodefswire.RejectClosed, "detached by the host")
+	}
+	deadline := time.After(wait)
+	for _, s := range hit {
+		select {
+		case <-s.done:
+		case <-deadline:
+			return len(hit)
+		}
+	}
+	return len(hit)
+}
+
 // Sessions is how many sessions the hub holds (attached, waiting or
 // dormant).
 func (h *Hub) Sessions() int {
