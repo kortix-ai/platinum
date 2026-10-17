@@ -60,6 +60,16 @@ func volCmdReplicaClose(ctx context.Context, payload json.RawMessage) (any, erro
 	if c == nil {
 		return nil, errVolUnavailable
 	}
+	// No attachment of this replica is live any more (the control plane
+	// closes it after its last): end the sessions still holding its root,
+	// dormant ones included, or the unmount is refused as busy.
+	if rs, err := c.Replicas(ctx); err == nil {
+		for _, r := range rs {
+			if r.ReplicaID == p.ReplicaID {
+				volShareReleaseRoot(r.VolumeID)
+			}
+		}
+	}
 	res, err := c.CloseReplica(ctx, p)
 	if err != nil {
 		return nil, err

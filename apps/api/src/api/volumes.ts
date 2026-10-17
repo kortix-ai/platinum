@@ -944,7 +944,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // A node attachment commits nothing of its own (its replica does): the
       // host only takes the share out of the guest.
       const id = m.shareEffective === 'node'
-        ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id }, tx)
+        ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id, mountPath: m.mountPath }, tx)
         : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.

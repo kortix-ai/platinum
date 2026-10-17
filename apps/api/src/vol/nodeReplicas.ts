@@ -22,7 +22,7 @@
 //   volume.replica.close {replicaId, epoch, commit: true} -> {commit}
 //   volume.share.attach  {sandboxId, attachmentId, replicaId, volumeId,
 //                         mountPath, subPath, readOnly} -> {attachmentId}
-//   volume.share.detach  {sandboxId, attachmentId, convert?} -> {}
+//   volume.share.detach  {sandboxId, attachmentId, mountPath, convert?} -> {}
 // Boot ops list a node attachment in volMounts as {share: 'node', mountId,
 // attachmentId, replicaId, volumeId, orgId, mountPath, subPath, readOnly,
 // generation}: no commit, no device.
@@ -386,7 +386,7 @@ export async function reconcileNodeShareDrain(opts: { force?: boolean; volumeId?
           const moved = await tx.update(volumeMounts).set({ state: 'unmounting', updatedAt: new Date() })
             .where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'mounted'), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id });
           if (!moved.length) return false;
-          const id = await enqueue(tx, sHost, m.sandboxId, SHARE_DETACH_OP, { sandboxId: m.sandboxId, attachmentId: m.id, convert: true });
+          const id = await enqueue(tx, sHost, m.sandboxId, SHARE_DETACH_OP, { sandboxId: m.sandboxId, attachmentId: m.id, mountPath: m.mountPath, convert: true });
           await tx.update(volumeMounts).set({ commandId: id }).where(eq(volumeMounts.id, m.id));
           return true;
         });

@@ -2799,6 +2799,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		// Volume devices open before the first boot attempt; every attempt's
 		// startVM attaches them (vol_attach.go).
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if err := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); err != nil {
 			errMsg = fmt.Sprintf("sandbox.create: %v", err)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -3107,6 +3108,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if len(volSandboxMounts(p.SandboxID)) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		restoreMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, restoreMounts); verr != nil {
 			errMsg = fmt.Sprintf("restore: %v", verr)
@@ -4080,6 +4082,7 @@ func handle(ctx context.Context, c hostCommand) {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
 		stopVM(p.SandboxID) // safe even if not running
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: %v", verr)
@@ -4430,6 +4433,7 @@ func handle(ctx context.Context, c hostCommand) {
 			IP string `json:"ip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
 		defer volTakeStart(p.SandboxID)
 		// Cell storage on the RESUME path, and it matters most when this host has
@@ -4606,6 +4610,7 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
+		volShareFromBoot(p.SandboxID, p.VolMounts)
 		resizeMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, resizeMounts); verr != nil {
 			errMsg = fmt.Sprintf("resize_boot: %v", verr)

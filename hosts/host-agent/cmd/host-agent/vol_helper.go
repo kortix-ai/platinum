@@ -225,6 +225,7 @@ func volGuestDataMount(mountPath string) bool {
 func volStartup(ctx context.Context) {
 	volSeedKnownFromDisk()
 	volGatewayInit()
+	defer volShareStartup()
 	startVolSupervisor(ctx)
 	if volClient() == nil {
 		return
