@@ -37,7 +37,16 @@ async function call(method: string, path: string, body?: unknown, timeoutMs = 24
 }
 type R = { stdout: string; stderr: string; exit_code: number };
 const exec = async (id: string, sh: string, timeout_ms = 120_000): Promise<R> => (await call('POST', `/v1/sandboxes/${id}/exec`, { cmd: ['sh', '-c', sh], timeout_ms }, timeout_ms + 30_000)).result;
-const mustExec = async (id: string, sh: string, timeout_ms?: number) => { const r = await exec(id, sh, timeout_ms); if (r.exit_code !== 0) throw new Error(`exit ${r.exit_code}: ${r.stderr.slice(0, 300)}`); return r.stdout; };
+// Every exec's wall time, so a slow or failed step says how long it took (a
+// 504 from the edge means the API took ~100 s to answer).
+const execMs: number[] = []; const slowExecs: string[] = [];
+const mustExec = async (id: string, sh: string, timeout_ms?: number) => {
+  const s = now();
+  try {
+    const r = await exec(id, sh, timeout_ms); if (r.exit_code !== 0) throw new Error(`exit ${r.exit_code}: ${r.stderr.slice(0, 300)}`); return r.stdout;
+  } catch (e: any) { throw new Error(`after ${now() - s} ms: ${String(e.message).slice(0, 200)} [${sh.slice(0, 80)}]`); }
+  finally { const ms = now() - s; execMs.push(ms); if (ms > 10_000) slowExecs.push(`${(ms / 1000).toFixed(1)}s ${id.slice(-6)} ${sh.slice(0, 60)}`); }
+};
 // Spawn pacing: the API allows 5 creates/s per IP (burst 20); stay under it instead of eating 429s.
 let nextSpawn = 0;
 async function create(name: string) {
@@ -118,7 +127,10 @@ async function verifyAll(sbx: string, root: string, expect: number) {
   // Every result.json's sha must match the payload next to it.
   const r = await mustExec(sbx, `cd ${root}/children && n=0; ok=0; for c in */; do c=\${c%/}; [ -f $c/result.json ] || continue; n=$((n+1)); want=$(sed -n 's/.*"sha":"\\([0-9a-f]*\\)".*/\\1/p' $c/result.json); have=$(sha256sum $c/payload.bin | cut -c1-64); [ "$want" = "$have" ] && ok=$((ok+1)); done; echo "$n $ok"`, 180_000);
   const [n, ok] = r.trim().split(' ').map(Number);
-  return { results: n, sha_ok: ok, expected: expect, pass: n === expect && ok === expect };
+  // A child whose last exec failed ambiguously (a 504 after the write landed)
+  // can still have its result there: extra results are fine, a missing or
+  // corrupt one is not.
+  return { results: n, sha_ok: ok, expected: expect, pass: n >= expect && ok === n };
 }
 
 try {
@@ -198,7 +210,7 @@ try {
   const listing = await call('GET', `/v1/volumes/${RES}/files?path=/children&recursive=true&limit=10000`);
   const entries = listing.entries ?? listing.files ?? listing.items ?? [];
   out.file_api_results = entries.filter((e: any) => String(e.path ?? e.name).endsWith('result.json')).length;
-  checks.readable_with_no_sandbox = out.file_api_results === total;
+  checks.readable_with_no_sandbox = out.file_api_results >= total;
   await del(p2.id); owned.delete(p2.id);
   out.child_errors = childErrors;
 } catch (e: any) { out.fatal = e.message; log('FATAL', e.stack ?? e.message); }
@@ -206,7 +218,7 @@ finally {
   watching = false;
   await pool([...owned], 8, del);
   for (const v of [RES, TASKS]) for (let k = 0; k < 24; k++) { try { await call('DELETE', `/v1/volumes/${v}`); break; } catch { await sleep(10_000); } }
-  out.wall_s = (now() - t0) / 1000; out.retried_503 = retried503; out.checks = checks;
+  out.wall_s = (now() - t0) / 1000; out.retried_503 = retried503; out.exec_ms = pct(execMs); out.slow_execs = slowExecs.slice(0, 30); out.checks = checks;
   console.log('RESULT ' + JSON.stringify(out, null, 2));
   // Exit non-zero unless every check held, so a loop or CI cannot miss one.
   const failed = Object.entries(checks).filter(([, v]) => v !== true).map(([k]) => k);
