@@ -80,8 +80,16 @@ type Policy struct {
 // small files' bytes inline. 7: a writable sub_path drive mount appends to the
 // change log too (its paths relative to its subdir; the control plane puts the
 // subdir in front), and a receiver cuts an entry's commitSubPath off before it
-// looks the path up in the writer's commit.
-const VolCapability = 7
+// looks the path up in the writer's commit. 8: node replicas
+// (volume.replica.open/close): one read/write mount of a volume per host,
+// served by no VM, its filesystem mounted by the host kernel and frozen there
+// for commits. A host advertises 8 only once its daemon set replicas up
+// (VolCapabilityNoReplica otherwise).
+const VolCapability = 8
+
+// VolCapabilityNoReplica is what a host whose daemon could not set node
+// replicas up advertises: everything VolCapability holds but them.
+const VolCapabilityNoReplica = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's

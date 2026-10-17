@@ -1,0 +1,68 @@
+package main
+
+// Node replica host commands. A node replica is one read/write mount of a
+// volume per host that no VM attaches: the volume daemon mounts its device
+// with the host kernel (vold/replica.go), so the mount outlives restarts of
+// this agent and of the daemon.
+//
+//	volume.replica.open  {replica: {replicaId, volumeId, orgId, epoch, commit,
+//	                      baseCommitId, s3Prefix, policy}}
+//	                  -> {replicaId, epoch, mountpoint, mountedCommitId}
+//	volume.replica.close {replicaId, epoch, commit: bool}
+//	                  -> {commit: CommitResult | null}
+//
+// A stale epoch fails with code replica_fenced. Opening the same replica and
+// epoch again returns the mount already there.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+)
+
+// volReplicaOpenResult is volume.replica.open's result.
+type volReplicaOpenResult struct {
+	ReplicaID       string `json:"replicaId"`
+	Epoch           int    `json:"epoch"`
+	Mountpoint      string `json:"mountpoint"`
+	MountedCommitID string `json:"mountedCommitId"`
+	BaseCommitID    string `json:"baseCommitId,omitempty"`
+}
+
+func volCmdReplicaOpen(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		Replica *vold.ReplicaSpec `json:"replica"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.Replica == nil || p.Replica.ReplicaID == "" ||
+		p.Replica.VolumeID == "" || p.Replica.OrgID == "" || p.Replica.Epoch <= 0 {
+		return nil, fmt.Errorf("volume.replica.open: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	ri, err := c.OpenReplica(ctx, *p.Replica)
+	if err != nil {
+		return nil, err
+	}
+	return volReplicaOpenResult{ReplicaID: ri.ReplicaID, Epoch: ri.Epoch, Mountpoint: ri.Mountpoint,
+		MountedCommitID: ri.MountedCommitID, BaseCommitID: ri.BaseCommitID}, nil
+}
+
+func volCmdReplicaClose(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p vold.ReplicaCloseReq
+	if err := json.Unmarshal(payload, &p); err != nil || p.ReplicaID == "" || p.Epoch <= 0 {
+		return nil, fmt.Errorf("volume.replica.close: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	res, err := c.CloseReplica(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}

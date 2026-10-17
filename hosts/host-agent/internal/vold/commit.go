@@ -110,6 +110,9 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		return func(bool) {}, true, nil
 	}
 	m.freezeMu.Lock()
+	if m.replica() {
+		g = m.guest() // a replica's "guest" is the host filesystem
+	}
 	if g == nil || !m.hasCap(ctx, g) {
 		m.freezeMu.Unlock()
 		log.Printf("[vold] %s pause: the guest cannot freeze this volume; no epoch taken", m.key())
@@ -240,7 +243,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		e, err := m.switchEpoch(true)
 		return e, 0, err
 	}
-	g := m.d.guest()
+	g := m.guest()
 	if g == nil {
 		return nil, 0, errNoFreeze("no guest channel")
 	}
@@ -357,7 +360,7 @@ func (m *Mount) probeGuest() {
 	}
 	go func() {
 		defer m.probing.Store(false)
-		g := m.d.guest()
+		g := m.guest()
 		gs, ok := g.(GuestSyncer)
 		if !ok {
 			return
