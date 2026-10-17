@@ -158,3 +158,44 @@ The tighter gap helps sub_path writers and hurts whole-volume ones: a sub_path
 commit's merge syncs nobody else (markSubCurrent), a whole-volume one syncs
 every other whole-volume mount, so more of them cost more than they save. The
 setting now applies to sub_path drive-log mounts only.
+
+## Session-workspace bars on Volumes (2026-10-17, Development)
+
+These are the "Depots" proposal's bars, measured on today's volumes with
+`verify/good-volumes/e2e/fanout/depot-bars.ts`, `depot-indep.ts` and
+`depot-chunks.ts`. They feed P4 (prewarm) and P5 (chunking) of
+`volume-node-share-plan.md`. The workspace is 72,000 files, 2.0 GB, 121,743
+entries, in a 2 CPU / 4 GiB box.
+
+| Bar | Result |
+|---|---|
+| Box boot with the workspace mounted | p50 1.06 s (1.08 s p90); without a volume 0.84 s |
+| Hot attach into a running box | p50 101 ms, p90 210 ms |
+| Save after editing 3 files (`pt-vol commit`) | p50 1.40 s, p90 1.88 s |
+| Save after adding 500 files | p50 1.64 s |
+| Save with nothing changed | p50 12 ms |
+| First metadata walk (cold) | 2.2 s |
+| First 2,000 random reads (cold) | 0.76 s |
+| First full read (cold) | 12.8 s, which is the P4 prewarm case |
+| Space, 10 sessions forked from one base | 54× logical/stored |
+
+Cross-session dedup was measured on 5 independent sessions that wrote the
+same 20,000 files (3.16 GB logical) each. `depot-chunks.ts` hashed each raw
+image in fixed windows and skipped all-zero windows. 5× is the ceiling.
+
+| Window | Same write order | Shuffled order |
+|---|---|---|
+| 4 KiB (an ext4 block, so effectively file-aligned) | 4.55× | 3.65× |
+| 64 KiB | 2.93× | 1.21× |
+| 1 MiB (today's volume block) | 2.81× | 1.15× |
+
+Takeaways:
+
+- Today's 1 MiB blocks share almost nothing between independent sessions:
+  1.15× when the write order differs.
+- A fixed 64 KiB window barely helps. Most of the gain comes from aligning
+  chunks to files.
+- That confirms the P5 scope: file-aligned or content-defined (FastCDC)
+  chunks, rather than smaller fixed blocks.
+- The gap between 4 KiB and the 5× ceiling is filesystem metadata (inode
+  tables, directories, bitmaps), which file-level dedup would not store at all.
