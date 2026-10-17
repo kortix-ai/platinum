@@ -31,7 +31,7 @@
 set -euo pipefail
 
 MODE="${1:-}"; HOST="${2:-}"; BIN="${3:-}"
-REQUIRE="${PT_CH_REQUIRE:-prefault done|no SEEK_HOLE|UFFD handler: unregister }"
+REQUIRE="${PT_CH_REQUIRE:-prefault done|no SEEK_HOLE|UFFD handler: unregister |checksum offload is unsafe}"
 SSH="${PT_SSH:-ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=8}"
 SCP="${PT_SCP:-scp -q -o ConnectTimeout=15}"
 ROOT="${PT_CH_ROOT:-}"   # test seam: prefix for every remote path

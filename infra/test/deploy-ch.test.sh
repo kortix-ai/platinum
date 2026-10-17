@@ -57,7 +57,7 @@ mkbin() {  # mkbin <file> <version> <markers...>
   { printf '#!/bin/sh\necho "cloud-hypervisor %s"\n' "$v"; for m in "$@"; do printf '# %s\n' "$m"; done; } > "$f"
   chmod +x "$f"
 }
-ALL=("prefault done" "no SEEK_HOLE" "UFFD handler: unregister ")
+ALL=("prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe")
 CUR="$ROOT/usr/local/bin/cloud-hypervisor"
 mkbin "$CUR" v52.0.0 "prefault done" "no SEEK_HOLE"          # the fleet today: 0003+0004, no 0005
 echo cap_net_admin=ep > "$CUR.caps"
@@ -84,6 +84,11 @@ cp "$CUR" "$T/before"
 out=$(bash "$SCRIPT" patched h "$T/nofix" 2>&1) && rc=0 || rc=$?
 [ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "missing patch marker 'UFFD handler: unregister '" \
   && pass "a build without patch 0005 is refused before any host is touched" || fail "marker gate" "rc=$rc $out"
+
+mkbin "$T/nocsum" v52.0.0 "prefault done" "no SEEK_HOLE" "UFFD handler: unregister "
+out=$(bash "$SCRIPT" patched h "$T/nocsum" 2>&1) && rc=0 || rc=$?
+[ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "missing patch marker 'checksum offload is unsafe'" \
+  && pass "a build without patch 0006 (CVE-2026-99999) is refused before any host is touched" || fail "csum marker gate" "rc=$rc $out"
 
 mkbin "$T/v51" v51.1.0 "${ALL[@]}"
 out=$(bash "$SCRIPT" patched h "$T/v51" 2>&1) && rc=0 || rc=$?

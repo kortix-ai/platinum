@@ -72,6 +72,10 @@ done
 # every restored VM stalls ~35% — don't ship a binary that silently lacks it.
 grep -q "FAA patch (Platinum)\|register the TAP RX" "$WORK/virtio-devices/src/net.rs" 2>/dev/null \
   || { echo "[!] FATAL: net.rs RX-stall fix absent after reconciliation"; exit 2; }
+# HARD gate: patches/0006 MUST be present, or a guest can hand the host kernel
+# a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
+grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \
+  || { echo "[!] FATAL: net_util TX checksum guard (0006) absent after reconciliation"; exit 2; }
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —

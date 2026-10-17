@@ -121,7 +121,7 @@ on:
         description: 'Opaque control-plane correlation token for an exact one-host roll; leave blank for an operator-initiated run.'
         required: false
       ch:
-        description: 'Cloud Hypervisor: none (leave it), patched (build infra/ch patches 0001-0005 and install before the agent restart), prev (roll back to the binary the last install replaced). Use with hosts=<one ip> for a canary.'
+        description: 'Cloud Hypervisor: none (leave it), patched (build infra/ch patches 0001-0006 and install before the agent restart), prev (roll back to the binary the last install replaced). Use with hosts=<one ip> for a canary.'
         type: choice
         options: [none, patched, prev]
         default: none
