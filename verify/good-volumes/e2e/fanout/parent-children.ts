@@ -69,6 +69,10 @@ let retried503 = 0;
 const STEPS = Number(process.env.STEPS ?? 3);
 const RES = `${run}-results`, TASKS = `${run}-tasks`;
 const owned = new Set<string>();
+// A 1 s ticker: a gap means this process was paused (a laptop asleep), and
+// every latency measured across it is the client's, not the platform's.
+let clientPausedMs = 0; let lastTick = Date.now();
+const ticker = setInterval(() => { const gap = Date.now() - lastTick - 1000; if (gap > 3000) clientPausedMs += gap; lastTick = Date.now(); }, 1000);
 const checks: Record<string, boolean | string> = {};
 const out: any = { run, N1, N2, X, mode: process.env.MODE ?? 'subdir' };
 
@@ -223,6 +227,9 @@ finally {
   watching = false;
   await pool([...owned], 8, del);
   for (const v of [RES, TASKS]) for (let k = 0; k < 24; k++) { try { await call('DELETE', `/v1/volumes/${v}`); break; } catch { await sleep(10_000); } }
+  clearInterval(ticker);
+  out.client_paused_ms = clientPausedMs;
+  checks.client_never_paused = clientPausedMs === 0 || `paused ${Math.round(clientPausedMs / 1000)} s: the run is void`;
   out.wall_s = (now() - t0) / 1000; out.retried_503 = retried503; out.exec_ms = pct(execMs); out.slow_execs = slowExecs.slice(0, 30); out.checks = checks;
   console.log('RESULT ' + JSON.stringify(out, null, 2));
   // Exit non-zero unless every check held, so a loop or CI cannot miss one.
