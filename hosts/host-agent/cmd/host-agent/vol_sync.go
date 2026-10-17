@@ -176,6 +176,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// reconcile backs that up). A merge that never lands is reported by
 		// the merge alerts, not here.
 		return "unsettled", false
+	case errors.Is(err, errVolSyncYielded):
+		// The detach, pull or stop it let go first decides what the mount
+		// shows next. A mount that is still live afterwards (a refused
+		// detach) is behind, so this host tries again itself.
+		return "yielded", true
 	case errors.Is(err, errVolHeadDeriving):
 		// The CP was still deriving the sub_path image of head past the head
 		// read's own wait. Head will not move for it, so the host tries again
@@ -319,6 +324,51 @@ const volSyncUnsettledMsg = "sync: this mount's last commit is still merging; re
 
 var errVolSyncUnsettled = &vold.CodedError{Code: "commit_failed", Msg: volSyncUnsettledMsg, Retryable: true}
 
+// errVolSyncYielded is a sync that let a detach, a pull or a stop have the
+// mount before it applied anything: a deferral, never a failure.
+var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yielded the mount to a detach, pull or stop before applying anything", Retryable: true}
+
+// volSyncYieldPoll is how often a waiting sync looks for someone wanting
+// its mount's gate (a variable for tests).
+var volSyncYieldPoll = 25 * time.Millisecond
+
+// volSyncYieldable returns ctx cancelled as soon as someone waits for
+// mountID's gate (volMountOpWanted), whether that is what ended it, and the
+// end of the watch (idempotent; a watch ended keeps its answer).
+func volSyncYieldable(ctx context.Context, mountID string) (context.Context, func() bool, func()) {
+	wctx, cancel := context.WithCancel(ctx)
+	var wanted atomic.Bool
+	stop, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		t := time.NewTicker(volSyncYieldPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-wctx.Done():
+				return
+			case <-t.C:
+				if volMountOpWanted(mountID) {
+					wanted.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	end := func() {
+		once.Do(func() {
+			close(stop)
+			<-exited
+			cancel()
+		})
+	}
+	return wctx, wanted.Load, end
+}
+
 // volSyncTimeout bounds one sync end to end: a sync that cannot finish
 // (a merge that does not land, a guest that does not answer) gives up and
 // the next head move or the minute reconcile tries again.
@@ -331,7 +381,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer func() {
 		// A failure of a mount that ended under the sync (closed by a stop,
 		// a delete or a detach, or swapped to a new generation) is not one.
-		if err != nil && !errors.Is(err, errVolMountGone) && !errors.Is(err, errVolSyncUnsettled) && volMountEnded(sandboxID, mountID, gen) {
+		if err != nil && !errors.Is(err, errVolMountGone) && !errors.Is(err, errVolSyncUnsettled) && !errors.Is(err, errVolSyncYielded) && volMountEnded(sandboxID, mountID, gen) {
 			err = fmt.Errorf("%w (%v)", errVolMountGone, err)
 		}
 	}()
@@ -382,12 +432,24 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	volSyncLeftovers(ctx, c, sandboxID, mi)
 	unapply()
 
+	// Until head is read the sync has applied nothing, and all it does is
+	// wait: for its commit's merge, then for head to settle (up to four
+	// tries). A detach, a pull or a stop that wants the mount's gate
+	// meanwhile gets it now instead of after those waits (a detach of a hot
+	// writer's mount waited out a minute of them). The commit itself still
+	// lands: vold runs it whatever its caller does.
+	wctx, yielded, endYield := volSyncYieldable(ctx, mountID)
+	defer endYield()
+
 	// 1. Commit, and wait for it to be in head. Always: the device can look
 	// clean while the guest still holds writes in its page cache, and the
 	// commit's guest sync is what brings them down (a no-op commit is cheap).
 	m := mi.BaseRef
-	res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+	res, err := c.Commit(wctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
 	if err != nil {
+		if yielded() {
+			return nil, errVolSyncYielded
+		}
 		return nil, err
 	}
 	if res.Ref != nil {
@@ -437,7 +499,10 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if try == volSyncSettleTries {
 			wait = volSyncHeldWait
 		}
-		hr, err = (volCP{}).AwaitSettledHead(ctx, mountID, wait)
+		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, wait)
+		if yielded() {
+			return nil, errVolSyncYielded
+		}
 		if err == nil && hr.Head.ImageSha == "" {
 			err = errors.New("no head image")
 		}
@@ -452,10 +517,16 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
-		if _, err := (volCP{}).AwaitSettledHead(ctx, mountID, 20*time.Second); err != nil {
+		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
+			if yielded() {
+				return nil, errVolSyncYielded
+			}
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 	}
+	// From here the sync writes into the guest, and lets the gate go only
+	// between its chunks (volMountOpWanted below).
+	endYield()
 	unhold()
 	steps.mark("hold")
 	// The guest's files are read (the log's records, the stat of every
