@@ -2651,10 +2651,12 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     }
     // A directory at `path`, or a regular file where a parent directory should
     // be, is the caller's mistake: 409 with the volume API's codes, not a 500.
-    // Only those two: this message can also be the transport's (a missing vsock
-    // socket says "no such file or directory" too), which stays a 500.
+    // A full guest disk is the caller's too: 507 disk_full (only when the guest
+    // names the path, so a full host spool stays ours). Only those: this message
+    // can also be the transport's (a missing vsock socket says "no such file or
+    // directory" too), which stays a 500.
     const mapped = guestFileErrorResponse('write', path, e?.message ?? String(e));
-    if (mapped?.body.code === 'not_a_directory' || mapped?.body.code === 'not_a_file') return c.json(mapped.body, mapped.status);
+    if (mapped?.body.code === 'not_a_directory' || mapped?.body.code === 'not_a_file' || mapped?.body.code === 'disk_full') return c.json(mapped.body, mapped.status);
     return c.json({ error: e?.message ?? String(e) }, 500);
   } finally {
     // A guest write that failed before draining the spool reader must not

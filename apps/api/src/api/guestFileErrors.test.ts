@@ -39,6 +39,24 @@ describe('guestFileErrorResponse', () => {
   });
 });
 
+describe('a full guest disk', () => {
+  test('ENOSPC naming the written path is 507 disk_full with how to grow the disk', () => {
+    // giga load.disk_pressure phase A: PUT /files onto a full disk answered 500 "internal".
+    const r = guestFileErrorResponse('write', '/root/after-full.txt', 'write /root/after-full.txt: no space left on device');
+    expect(r?.status).toBe(507);
+    expect(r?.body.code).toBe('disk_full');
+    expect(r?.body.error).toContain('/resize');
+  });
+  test('a parent directory named by the guest counts; quota exhaustion too', () => {
+    expect(guestFileErrorResponse('mkdir', '/root/a/b', 'mkdir /root/a: no space left on device')?.body.code).toBe('disk_full');
+    expect(guestFileErrorResponse('write', '/home/u/f', 'write /home/u/f: disk quota exceeded')?.status).toBe(507);
+  });
+  test('the same words from the host or the transport stay a platform fault', () => {
+    expect(guestFileErrorResponse('write', '/root/x', 'spool: write /var/lib/platinum/file-upload-spool/u1: no space left on device')).toBeNull();
+    expect(guestFileErrorResponse('write', '/root/x', 'no space left on device')).toBeNull();
+  });
+});
+
 describe('isGuestRoot', () => {
   test('every spelling of / is the root', () => {
     for (const p of ['/', '//', '///', '/.', '/./', '.', './', '/tmp/..']) expect(isGuestRoot(p)).toBe(true);

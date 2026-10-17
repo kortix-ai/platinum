@@ -82,9 +82,24 @@ test('mkdir under a regular file is 409 not_a_directory', async () => {
 });
 
 test('an unrecognised guest mkdir failure is still a 500', async () => {
-  mkdirReply = { ok: false, error: 'mkdir /x: no space left on device' };
+  mkdirReply = { ok: false, error: 'mkdir /x: input/output error' };
   const res = await app.request('/sbx_s/files/mkdir?path=/x', { method: 'POST' });
   expect(res.status).toBe(500);
+});
+
+test('mkdir and PUT on a full guest disk are 507 disk_full, not 500 internal', async () => {
+  // giga load.disk_pressure (L15) phase A, 2026-10-17: PUT answered 500 "no space left on device".
+  mkdirReply = { ok: false, error: 'mkdir /x: no space left on device' };
+  let res = await app.request('/sbx_s/files/mkdir?path=/x', { method: 'POST' });
+  expect(res.status).toBe(507);
+  expect((await body(res)).code).toBe('disk_full');
+
+  writeError = new Error('write /root/after-full.txt: no space left on device');
+  res = await app.request('/sbx_s/files?path=/root/after-full.txt', { method: 'PUT', body: 'x', headers: { 'content-length': '1' } });
+  expect(res.status).toBe(507);
+  const b = await body(res);
+  expect(b.code).toBe('disk_full');
+  expect(b.error).toContain('disk_gb');
 });
 
 test('PUT onto a directory is 409 not_a_file; PUT under a file is 409 not_a_directory', async () => {

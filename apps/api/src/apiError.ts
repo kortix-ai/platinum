@@ -83,6 +83,7 @@ export const ErrorCodes = {
   PATH_EXISTS: 'path_exists',
   NOT_A_DIRECTORY: 'not_a_directory',
   NOT_A_FILE: 'not_a_file',
+  DISK_FULL: 'disk_full',
   DIRECTORY_NOT_EMPTY: 'directory_not_empty',
   QUOTA_EXCEEDED: 'quota_exceeded',
   READ_ONLY_MOUNT: 'read_only_mount',

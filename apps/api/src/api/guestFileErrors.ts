@@ -5,7 +5,7 @@ import { posix } from 'node:path';
 // this every refusal was a 500 "internal", so a caller could not tell "pass
 // recurse=true" from a real server fault. The codes match the volume file API
 // (docs/volumes.md "Error codes").
-export type GuestFileErrorResponse = { status: 400 | 404 | 409 | 403 | 500; body: { error: string; code?: string } };
+export type GuestFileErrorResponse = { status: 400 | 404 | 409 | 403 | 500 | 507; body: { error: string; code?: string } };
 
 // The caller's mistakes every file op can make: a path whose parent is a regular
 // file, a directory where a file was expected, a missing path, no permission.
@@ -24,7 +24,31 @@ export function guestFileErrorResponse(op: string, path: string, error: string |
   if (/permission denied|operation not permitted|read-only file system/i.test(msg)) {
     return { status: 403, body: { error: `cannot ${op} ${path}: ${msg}`, code: 'permission_denied' } };
   }
+  // The guest's own disk is full (ENOSPC / EDQUOT). Only when the guest named the path
+  // it was writing: the same words from the transport or the host (a full host spool,
+  // a host data disk) are the platform's fault and stay a 500.
+  if (/no space left on device|disk quota exceeded/i.test(msg) && namesPath(msg, path)) {
+    return {
+      status: 507,
+      body: {
+        error: `cannot ${op} ${path}: the sandbox's disk is full. Free space inside the sandbox, or grow its disk `
+          + 'with POST /v1/sandboxes/:id/resize {"disk_gb": <larger>} (a running sandbox grows in place).',
+        code: 'disk_full',
+      },
+    };
+  }
   return null;
+}
+
+// True when the guest's error names the path the caller asked for, or a parent of
+// it (Go reports "write /root/x: …", "mkdir /root: …").
+function namesPath(msg: string, path: string): boolean {
+  const target = posix.resolve('/', path);
+  const named = msg.match(/(?:^|\s)(\/[^\s:]*):/g) ?? [];
+  return named.some((m) => {
+    const p = posix.resolve('/', m.trim().replace(/:$/, ''));
+    return p === target || target.startsWith(p === '/' ? '/' : p + '/');
+  });
 }
 
 // True when a delete of `path` would remove the guest's root: `/`, but also

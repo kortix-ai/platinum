@@ -176,6 +176,7 @@ The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls
 | Delete of `/` (also `//`, `/.`) | `400 root_delete_refused` |
 | A file where a directory is needed (mkdir or PUT under a file) | `409 not_a_directory` |
 | A directory where a file is needed (PUT onto a directory) | `409 not_a_file` |
+| The sandbox's own disk is full (PUT or mkdir) | `507 disk_full` — free space in the guest or grow it with `POST /v1/sandboxes/:id/resize {"disk_gb": …}` (a running sandbox grows in place) |
 | Write response | `{ ok, size, mode }` |
 | Read response | Bytes; octal mode in `x-pt-mode` header |
 | `mode` on PUT / mkdir | Octal, HTTP-only, default `0644`; SDKs never set it |
