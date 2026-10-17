@@ -99,6 +99,13 @@ describe('selectMergeBatch', () => {
   test('the batch stops short of a blamed job so the jobs before it still merge', () => {
     expect(ids(selectMergeBatch([J(1), J(2), J(3, { attempts: 2 }), J(4)], NOW))).toEqual(['j1', 'j2']);
   });
+  test('a later job that must still wait ends the batch: the jobs before it go, none after it overtakes it', () => {
+    // A fast-acked side commit whose blocks are not in S3 yet waits like a
+    // job backing off (commits.ts dispatchMerge), so FIFO holds.
+    const r = selectMergeBatch([J(1), J(2), J(3, { notBefore: NOW + 4_000 }), J(4), J(5)], NOW);
+    expect(ids(r)).toEqual(['j1', 'j2']);
+    expect(r.retryAt).toBeNull();
+  });
   test('each unattributed failure halves the batch until the culprit is alone', () => {
     expect(selectMergeBatch(range(64, { failures: 1 }), NOW).batch.length).toBe(32);
     expect(selectMergeBatch(range(64, { failures: 3 }), NOW).batch.length).toBe(8);
