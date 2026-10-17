@@ -65,3 +65,25 @@ Same file two nodes → higher seq wins, loser kept as conflict copy (R2). Renam
 - Per-phase E2E: `verify/good-volumes/e2e/fanout/parent-children.ts` (`--share node`, subdir/whole modes) run from the dev driver sandbox; staging for ≥32/200-child gates; 3 consecutive clean rounds per lane before promote.
 - Unit/int: `apps/api` `bun test src/vol/` against Postgres 16 (both migration lanes), `tsc --noEmit`; Go `go vet` + `go test` for `internal/vold`, `internal/volgw`, `internal/nodefs`, `cmd/host-agent` in Linux (never `--privileged` FUSE tests on Docker Desktop that abort foreign FUSE connections).
 - Rollout per phase: main → Development (one internal org override → global dev) → promote-staging (one org, 48 h watch) → promote-prod (flag off) → canary org → widen. Watch: nodefs op p50/p99, reconnects, relay aborts, FUSE timeouts, D-state guests, fallback-reason breakdown, freeze duration, sequencer term changes, lag (head seq − applied_seq), pause/restore success.
+
+## Gate results on Development
+
+### P1d, one node (2026-10-18)
+The harnesses are in `verify/good-volumes/e2e/fanout/`. They ran from the dev driver sandbox, except `node-share-chaos.ts`, which needs ssh to the hosts. The guests used template `ns-python`, which has the current in-VM agent.
+
+| Gate | Result |
+|---|---|
+| Parent + 4 children attach `share: "node"` | All 5 `share_effective=node`, 0 fallbacks; nodefs mounted at `/shared` |
+| `flock -x` across guests, 2×100 increments | 200/200 |
+| Content, 256 KiB per child, read back in the parent | 0 mismatches |
+| Cross-guest visibility, stat ping-pong RTT | 2.39 ms p50 (≈1.2 ms one-way), 47 ms p99 |
+| 4 children → `listdir`-loop responder RTT | 43 ms p50, 91 ms p99; readdir cost, fixed in #1681 |
+| Pause → resume (memory), 100 cycles with a file held open, ×3 consecutive | 0 failures in each of l3, l5 and l7. 1871, 2270 and 2050 log lines, gapless. Pause p50 540–595 ms, resume p50 871–951 ms, data flowing again 84–172 ms p50 after a resume |
+| `/snapshot` → `/restore`, 50 cycles | 0 failures. The share comes back on every cold boot; a restarted writer flows again in 666 ms p50 |
+
+Findings along the way:
+- **Every `/snapshot` is disk-only** (host-agent `snapshot.go`, because of two CH v52 bugs), so a restore is a cold boot. The memory path is pause → resume, which the 100-cycle gate covers.
+- **Rollout prerequisite: node share needs a guest with the current in-VM agent** (cap `vol1.nodefs`). Hosts run with `PT_PLATFORM_AGENT` off, so templates built before P1d (`pt-base`) keep an agent without nodefs, and every node request falls back with `guest_lacks_nodefs`. Turn on `PT_PLATFORM_AGENT=1`, or rebuild templates, before widening node share.
+- **Placement:** with parallel creates and no replica yet, children landed on other hosts and ran with `replica_elsewhere`. #1677 makes placement prefer the live replica's host.
+- **Handle leak:** a guest that disappeared mid-`listdir` left a directory fd open under the replica, so `volume.replica.close` failed `volume_busy` every 2 min. Fixed in #1681.
+- **A host-agent restart during a pause/resume cycle** (a host roll at 23:25 on 2026-10-17) cold-booted the child it was resuming, and a resume answered 503 `relocation_snapshot_pending` until the snapshot was off-host. The data stayed intact. The deliberate restart gate (`node-share-chaos.ts`) runs after #1677 and #1681 are deployed.

@@ -147,8 +147,13 @@ try {
 } catch (e: any) { out.fatal = e.message; out.ok = false; }
 finally {
   for (const id of owned) await call('DELETE', `/v1/sandboxes/${id}`).catch(() => {});
-  await sleep(5000);
-  await call('DELETE', `/v1/volumes/${run}`).catch((e) => (out.volume_delete = e.message));
+  // A deleted sandbox's attachment detaches on its own schedule: retry the
+  // volume delete while it is still busy, for up to a minute.
+  for (let i = 0; i < 12; i++) {
+    await sleep(5000);
+    const e = await call('DELETE', `/v1/volumes/${run}`).then(() => null, (e) => e.message as string);
+    out.volume_delete = e; if (!e || !/volume_busy/.test(e)) break;
+  }
   console.log('RESULT ' + JSON.stringify(out));
 }
 
