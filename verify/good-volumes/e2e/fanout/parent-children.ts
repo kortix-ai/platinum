@@ -34,7 +34,7 @@ async function call(method: string, path: string, body?: unknown, timeoutMs = 24
     // about an exec-driven harness than about volumes. Counted in the report.
     if (r.status === 429 && j.code === 'rate_limited' && Date.now() - started < 300_000) { retried429++; await sleep(1000 * (j.retry_after_seconds ?? 1) + Math.random() * 1000); continue; }
     // A retryable 503 (the API says "retry"): back off and retry, as the SDKs do. Counted, so the report shows them.
-    if (r.status === 503 && j.code === 'unavailable' && attempt < 6) { retried503++; await sleep(500 * 2 ** attempt + Math.random() * 500); continue; }
+    if (r.status === 503 && j.code === 'unavailable' && attempt < 6) { retried503++; const k = `${method} ${path.split('?')[0].replace(/sbx_\w+/, ':id').replace(/vm_\w+/, ':m')} ${String(j.error).slice(0, 70)}`; why503[k] = (why503[k] ?? 0) + 1; await sleep(500 * 2 ** attempt + Math.random() * 500); continue; }
     if (!r.ok) { const e: any = new Error(`${method} ${path.split('?')[0]} -> ${r.status} ${text.slice(0, 300)}`); e.status = r.status; e.body = j; throw e; }
     return j;
   }
@@ -69,7 +69,7 @@ async function waitState(id: string, want: string, ms = 300_000) { const end = n
 async function pool<T>(items: T[], limit: number, fn: (t: T) => Promise<void>) { let i = 0; await Promise.all(Array.from({ length: limit }, async () => { while (i < items.length) await fn(items[i++]!); })); }
 const pct = (xs: number[], ps = [0.5, 0.9, 0.99, 1]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? Object.fromEntries(ps.map((p) => [p === 1 ? 'max' : `p${p * 100}`, s[Math.min(s.length - 1, Math.floor(p * s.length))]])) : null; };
 
-let retried503 = 0; let retried429 = 0;
+let retried503 = 0; let retried429 = 0; const why503: Record<string, number> = {};
 const STEPS = Number(process.env.STEPS ?? 3);
 const RES = `${run}-results`, TASKS = `${run}-tasks`;
 const owned = new Set<string>();
@@ -238,7 +238,7 @@ finally {
   clearInterval(ticker);
   out.client_paused_ms = clientPausedMs;
   checks.client_never_paused = clientPausedMs === 0 || `paused ${Math.round(clientPausedMs / 1000)} s: the run is void`;
-  out.wall_s = (now() - t0) / 1000; out.retried_503 = retried503; out.retried_429 = retried429; out.exec_ms = pct(execMs); out.slow_execs = slowExecs.slice(0, 30); out.checks = checks;
+  out.wall_s = (now() - t0) / 1000; out.retried_503 = retried503; out.why_503 = why503; out.retried_429 = retried429; out.exec_ms = pct(execMs); out.slow_execs = slowExecs.slice(0, 30); out.checks = checks;
   console.log('RESULT ' + JSON.stringify(out, null, 2));
   // Exit non-zero unless every check held, so a loop or CI cannot miss one.
   const failed = Object.entries(checks).filter(([, v]) => v !== true).map(([k]) => k);
