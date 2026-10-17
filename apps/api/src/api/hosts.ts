@@ -314,6 +314,10 @@ const HeartbeatBody = z.object({
   // Optional, and absent from every host until the agent rolls; the gate
   // COALESCEs the missing key to 0 so an un-rolled fleet places as it does today.
   memUsedPct: z.number().min(0).max(100).optional(),
+  // pt-vms.slice non-reclaimable memory (anon + shmem) as a % of its MemoryHigh. Can pass 100:
+  // the slice is then above MemoryHigh and its tenants are being throttled. The agent clamps to
+  // 1000 because a value outside this bound rejects the WHOLE beat.
+  vmSliceMemPct: z.number().min(0).max(1000).optional(),
   // Per-host template materialization snapshot. Sent every ~30s alongside
   // diskJailDirs (same cadence — both are bounded-cost dir walks). Stashed
   // into hosts.metadata so the admin dashboard's topology view can render
@@ -1763,7 +1767,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1850,6 +1854,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // already handled — the gate COALESCEs it to 0 and places.
       if (body.memUsedPct !== undefined) md.mem_used_pct = Math.round(body.memUsedPct * 10) / 10;
       else delete md.mem_used_pct;
+      // The same load-bearing delete, for the same reason: hostHealthGate refuses on this key, so a
+      // value a rolled-back agent stopped sending must not refuse the host forever.
+      if (body.vmSliceMemPct !== undefined) md.vm_slice_mem_pct = Math.round(body.vmSliceMemPct * 10) / 10;
+      else delete md.vm_slice_mem_pct;
       // Same load-bearing delete: an agent that stops reporting (rolled back, or
       // the VMM finally exited and the list is empty) must not leave a box marked
       // wedged, i.e. unstartable here, forever.

@@ -528,6 +528,18 @@ export const REGISTRY: Record<string, CfgDef> = {
   // today this gate is nowhere near firing, which is exactly the point of
   // shipping it BEFORE the ratio moves.
   'overcommit.host_ram_refuse_pct': { type: 'number', default: 90, min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured mem_used_pct — (1 - MemAvailable/MemTotal) × 100, so reclaimable page cache is NOT counted as used — exceeds this. The measured twin of ram_alloc_ratio, mirroring host_cpu_refuse_pct. 90 not 85 because memory pressure does not self-relieve, but MemAvailable already excludes reclaimable memory so a lower floor would strand capacity. FAILS OPEN: a host that never reports mem_used_pct stays placeable.' },
+  // The VM slice's own line, and why the host line above is not enough. pt-vms.slice
+  // (infra/systemd/pt-vms.slice) caps the WORKLOAD at MemoryHigh=80% / MemoryMax=90% of
+  // the host. Guest RAM is a shared memfd (Shmem): nothing in it is reclaimable, so once
+  // the slice's anon+shmem reaches MemoryHigh every tenant on the host stalls in reclaim
+  // (giga load.memory_pressure, 2026-10-17: every exec 504/409). host_ram_refuse_pct
+  // measures the HOST, which also carries the 8 GiB hugetlb reservation, host services
+  // and kernel memory, so on a 386 GB prod host it refuses only at ~327 GB of guest RAM
+  // while MemoryHigh bites at 309 GB: the CP kept admitting placements into a host
+  // whose tenants were already throttled. This compares the slice with its own limit:
+  // vm_slice_mem_pct = (anon + shmem) / memory.high x 100, reported by the host-agent
+  // (absent where the slice has no MemoryHigh, and then FAIL-OPEN like mem_used_pct).
+  'overcommit.vm_slice_refuse_pct': { type: 'number', default: 95, min: 1, max: 1000, category: 'overcommit', description: 'Refuse new placement on a host whose VM slice (pt-vms.slice) holds this % of its MemoryHigh in non-reclaimable memory (guest Shmem + anon). Past MemoryHigh every tenant on the host stalls in reclaim. Fail-open when the host does not report it.' },
   // CPU allocation overcommit: a host may allocate cpu_total × this many vCPUs.
   // 1.0 = strict 1:1 (legacy). Sandboxes are mostly idle (waiting on the agent/
   // user), so packing more is safe — the measured-cpu guard above is the
@@ -991,6 +1003,7 @@ export const K = {
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   RAM_REFUSE_PCT:   'overcommit.host_ram_refuse_pct',
+  VM_SLICE_REFUSE_PCT: 'overcommit.vm_slice_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',

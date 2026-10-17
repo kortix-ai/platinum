@@ -142,6 +142,9 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 // hostHealthGate() for the fail-open rationale and config.ts for the 90 default.
 // Read per-call, so an operator can retune it without a redeploy.
 export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
+// The VM slice's line (config.ts overcommit.vm_slice_refuse_pct): refuse NEW placement before
+// pt-vms.slice reaches MemoryHigh, where every tenant on the host stalls. Per-call, like the others.
+export const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
 
 // Placement HEALTH gate — a host must pass ALL of these to receive new work.
 // Extends the cpu_used_pct refuse with the disk / load / cordon signals added
@@ -177,6 +180,7 @@ export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
 export const hostHealthGate = () => sql`
         COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
     AND COALESCE((metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
+    AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) < ${vmSliceRefusePct()}
     AND COALESCE(proxy_reachable, true)
     AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
@@ -242,6 +246,7 @@ export async function placementExclusions(
              WHEN extract(epoch FROM now() - last_heartbeat) >= ${pinned ? 60 : 30} THEN 'heartbeat_stale'
              WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
              WHEN ${!pinned} AND COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN ${!pinned} AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) >= ${vmSliceRefusePct()} THEN 'vm_slice_memory_high'
              WHEN ${!pinned} AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
                THEN 'disk_saturated'
