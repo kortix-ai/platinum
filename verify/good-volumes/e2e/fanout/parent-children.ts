@@ -208,4 +208,7 @@ finally {
   for (const v of [RES, TASKS]) for (let k = 0; k < 24; k++) { try { await call('DELETE', `/v1/volumes/${v}`); break; } catch { await sleep(10_000); } }
   out.wall_s = (now() - t0) / 1000; out.retried_503 = retried503; out.checks = checks;
   console.log('RESULT ' + JSON.stringify(out, null, 2));
+  // Exit non-zero unless every check held, so a loop or CI cannot miss one.
+  const failed = Object.entries(checks).filter(([, v]) => v !== true).map(([k]) => k);
+  if (out.fatal || failed.length || Object.keys(checks).length === 0) { console.error('FAILED', out.fatal ?? '', failed.join(', ')); process.exit(1); }
 }
