@@ -713,6 +713,11 @@ func TestReplicaRealHostMount(t *testing.T) {
 		t.Skip("PT_VOL_REPLICA_REAL=1 runs it (root, ublk_drv, mkfs.ext4)")
 	}
 	root := t.TempDir()
+	// PrepareRoot binds the mount root onto itself to make it private, and in
+	// production that bind stays for the host's life. Here it must go before
+	// TempDir's RemoveAll (cleanups run last-registered first), or the removal
+	// meets a busy mount and the bind outlives the test.
+	t.Cleanup(func() { _ = unix.Unmount(filepath.Join(root, "mnt"), unix.MNT_DETACH) })
 	img := filepath.Join(root, "fs.img")
 	if err := os.WriteFile(img, nil, 0o600); err != nil {
 		t.Fatal(err)
