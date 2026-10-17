@@ -7,7 +7,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
+import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
@@ -18,6 +18,7 @@ import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleMountSync } from './driveSync';
+import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
@@ -124,9 +125,144 @@ async function authority(hostId: string, volumeId: string, mountId: string | nul
   return vol?.gw === hostId ? { kind: 'gateway' } : null;
 }
 
+// ── node replicas as commit participants ──────────────────────────────────
+//
+// A node replica (vol/nodeReplicas.ts) commits, reports and waits under its
+// replica id as the mount id and its epoch as the generation. Its authority is
+// volume_node_replicas, never volume_mounts: the caller must be the replica's
+// host, at the replica's current epoch, while the replica is live. A stale
+// epoch, another host or a closed replica is mount_fenced (vold then ends that
+// generation instead of retrying it for good).
+
+type ReplicaAuth = { ok: true; replica: typeof volumeNodeReplicas.$inferSelect } | { ok: false; reply: HostReply };
+
+async function replicaAuthority(hostId: string, volumeId: string | null, replicaId: string, generation: number | null | undefined): Promise<ReplicaAuth> {
+  const r = await replicaById(replicaId);
+  if (!r || (volumeId && r.volumeId !== volumeId)) return { ok: false, reply: deny('this host does not own that replica') };
+  if (r.hostId !== hostId) return { ok: false, reply: fencedReply('the replica is on another host', 'replica') };
+  if (generation == null || Number(generation) !== Number(r.epoch)) {
+    return { ok: false, reply: fencedReply(`epoch ${generation ?? 'unknown'} is not ${r.epoch}`, 'replica') };
+  }
+  if (r.closedAt) return { ok: false, reply: fencedReply('the replica was closed', 'replica') };
+  return { ok: true, replica: r };
+}
+
+async function replicaBeginIntent(hostId: string, b: z.infer<typeof IntentBody>): Promise<HostReply> {
+  const a = await replicaAuthority(hostId, b.volumeId, b.mountId!, b.generation);
+  if (!a.ok) return a.reply;
+  const [vol] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
+  if (!vol || vol.deletedAt) return { status: 404, body: { error: 'volume was deleted', code: 'volume_not_found' } };
+  const r = await beginIntent({ volumeId: b.volumeId, orgId: vol.orgId, hostId, mountId: b.mountId!, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null });
+  return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });
+}
+
+async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>): Promise<HostReply> {
+  const a = await replicaAuthority(hostId, b.volumeId, b.mountId!, b.generation);
+  if (!a.ok) return a.reply;
+  const meta = verifyInlineMeta(b.meta, b);
+  const r = await submitCommit({
+    volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
+    mountId: a.replica.id, sandboxId: null, subPath: '',
+    imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
+    authorKind: 'system', authorId: a.replica.id, sideKind: 'side',
+    meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
+    pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
+    generation: b.generation ?? null, foreignOnly: b.foreignOnly === true,
+  });
+  await db.update(volumeNodeReplicas).set({ lastCommitId: b.commitId, hbAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(volumeNodeReplicas.id, a.replica.id), eq(volumeNodeReplicas.epoch, a.replica.epoch)));
+  const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
+  if (r.seq !== undefined) body.seq = r.seq;
+  if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
+  return ok(body);
+}
+
+/**
+ * A replica's own mount report. mounted: open (a reopened daemon re-adopted
+ * it). unflushed: its final commit is still retrying; it stays closing.
+ * unmounted: a closing replica's last data landed (closed). lost / failed:
+ * its uncommitted data is gone; the replica closes as failed and its
+ * attachments read lost (the next start places a new replica).
+ */
+async function replicaReportMount(hostId: string, replicaId: string, b: z.infer<typeof ReportBody>): Promise<HostReply> {
+  const r = await replicaById(replicaId);
+  if (!r) return deny('this host does not own that replica');
+  if (r.hostId !== hostId) return fencedReply('the replica is on another host', 'replica');
+  // An older epoch closing behind a reopen says nothing about the replica now.
+  if (b.generation && Number(b.generation) < Number(r.epoch)) return ok({ ignored: true });
+  if (r.closedAt) return ok({ ignored: true });
+  const now = new Date();
+  const set: Record<string, unknown> = { hbAt: now, updatedAt: now };
+  if (b.lastCommitId) set.lastCommitId = b.lastCommitId;
+  if (b.state === 'mounted' && (r.state === 'opening' || r.state === 'open')) {
+    set.state = 'open';
+    if (b.mountedCommitId) set.mountedCommitId = b.mountedCommitId;
+  } else if (b.state === 'unmounted' && r.state === 'closing') {
+    set.state = 'closed';
+    set.closedAt = now;
+  } else if (b.state === 'lost' || b.state === 'failed') {
+    set.state = 'failed';
+    set.closedAt = now;
+  }
+  await db.update(volumeNodeReplicas).set(set).where(and(eq(volumeNodeReplicas.id, r.id), eq(volumeNodeReplicas.epoch, r.epoch), isNull(volumeNodeReplicas.closedAt)));
+  if (set.state === 'failed') {
+    const lost = await db.update(volumeMounts).set({ state: 'lost', error: `the volume's node replica lost its uncommitted data: ${b.error ?? b.state}`.slice(0, 1000), updatedAt: now })
+      .where(and(eq(volumeMounts.replicaId, r.id), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id });
+    for (const m of lost) notifyVol(mountKey(m.id));
+  }
+  if (set.state === 'closed' || set.state === 'failed') notifyVol(headKey(r.volumeId));
+  return ok({});
+}
+
+/** hostMountHead for a replica: a whole-volume writer at the head, never pinned. */
+async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
+  const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
+  const r = await replicaById(replicaId);
+  if (!r || r.hostId !== hostId) return deny('this host does not own that replica');
+  const out: Record<string, unknown> = {};
+  if (q.afterJob) {
+    const own = await mergeJobState(q.afterJob);
+    if (!own) return { status: 404, body: { error: 'merge job not found', code: 'not_found' } };
+    const side = own.job.volumeId === r.volumeId ? await commitById(own.job.sideCommitId) : null;
+    if (!side || side.mountId !== replicaId) return deny('that merge job is not this replica\'s');
+    const st = await waitUntil(headKey(r.volumeId), waitMs, async () => {
+      const s = await mergeJobState(q.afterJob!);
+      return s && s.state !== 'pending' ? s : null;
+    });
+    if (!st) out.jobState = 'pending';
+    else {
+      out.jobState = st.state;
+      if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
+      if (st.state === 'done') {
+        const done = await commitById(st.job.sideCommitId);
+        const { overwritten, skipped } = splitOverwritten(done?.overwritten);
+        out.jobResult = { commitId: st.job.sideCommitId, outcome: 'merged', headCommitId: st.job.resultCommitId, overwritten, skipped,
+          overwrittenCount: done?.overwrittenCount ?? 0, durationMs: 0 };
+      }
+    }
+  }
+  if (q.settled === '1' || q.settled === 'true') {
+    const settled = await waitUntil(headKey(r.volumeId), waitMs, async () => ((await mountMergePending(replicaId)) ? null : true));
+    if (!settled) out.unsettled = true;
+  }
+  const [vol] = await db.select().from(volumes).where(eq(volumes.id, r.volumeId)).limit(1);
+  const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
+  out.head = refOf(head);
+  return ok(out);
+}
+
+/** A live replica of this volume on this host (meta reads, drive log). */
+async function hostHasReplica(hostId: string, volumeId: string): Promise<boolean> {
+  const [r] = await db.select({ id: volumeNodeReplicas.id }).from(volumeNodeReplicas)
+    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), eq(volumeNodeReplicas.hostId, hostId), isNull(volumeNodeReplicas.closedAt))).limit(1);
+  return !!r;
+}
+
 export async function hostBeginIntent(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = IntentBody.parse(raw);
+    if (isReplicaId(b.mountId)) return await replicaBeginIntent(hostId, b);
     const auth = await authority(hostId, b.volumeId, b.mountId);
     if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     const [vol] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
@@ -152,6 +288,7 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
 export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = CommitBody.parse(raw);
+    if (isReplicaId(b.mountId)) return await replicaSubmitCommit(hostId, b);
     const auth = await authority(hostId, b.volumeId, b.mountId);
     if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
@@ -187,6 +324,7 @@ async function commitAuthority(hostId: string, commitId: string) {
   if (c.mountId) {
     const [m] = await db.select({ h: volumeMounts.hostId }).from(volumeMounts).where(eq(volumeMounts.id, c.mountId)).limit(1);
     if (m?.h === hostId) return { commit: c, ok: true };
+    if (isReplicaId(c.mountId) && (await replicaById(c.mountId))?.hostId === hostId) return { commit: c, ok: true };
   }
   const [v] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, c.volumeId)).limit(1);
   return { commit: c, ok: v?.gw === hostId };
@@ -245,7 +383,7 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
   if (vol.gw !== hostId) {
     const [m] = await db.select({ id: volumeMounts.id }).from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, q.volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
-    if (!m) return deny('this host neither mounts that volume nor is its gateway');
+    if (!m && !(await hostHasReplica(hostId, q.volumeId))) return deny('this host neither mounts that volume nor is its gateway');
   }
   const body = await loadMetaBody(vol.orgId, kind as MetaKind, shaHex, q.commitId ?? null);
   if (!body) return { status: 404, body: { error: 'not held; read object storage', code: 'not_found' } };
@@ -288,6 +426,7 @@ export async function hostMountWait(hostId: string, mountId: string, q: { commit
 
 export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
   try {
+    if (isReplicaId(mountId)) return await replicaMountHead(hostId, mountId, q);
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
     const deadline = Date.now() + waitMs;
     const [row] = await db.select({ m: volumeMounts, v: volumes }).from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
@@ -354,6 +493,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
 export async function hostReportMount(hostId: string, mountId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = ReportBody.parse(raw);
+    if (isReplicaId(mountId)) return await replicaReportMount(hostId, mountId, b);
     const found = await reportMount(hostId, mountId, b);
     if (found) return ok({});
     // The host the sandbox left closing the old generation: acknowledged, and
@@ -466,10 +606,12 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
     // here instead of parking and pinning the volumes against delete.
     if (cmd?.op === 'sandbox.create' && cmd.sandboxId && body.status === 'failed' && (r.code === TEMPLATE_LACKS_VOL || r.volumeMountFailed === true)) {
       const ended = await db.update(volumeMounts).set({ state: 'failed', error: r.code === TEMPLATE_LACKS_VOL ? TEMPLATE_LACKS_VOL : String(r.code ?? 'volume_mount_failed'), unmountedAt: new Date(), updatedAt: new Date() })
-        .where(and(eq(volumeMounts.sandboxId, cmd.sandboxId), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id });
+        .where(and(eq(volumeMounts.sandboxId, cmd.sandboxId), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id, replicaId: volumeMounts.replicaId });
       for (const m of ended) notifyVol(mountKey(m.id));
+      await releaseReplicasOf(ended);
     }
     if (!cmd || !cmd.op.startsWith('volume.')) return;
+    if (NODE_SHARE_OPS.has(cmd.op)) return await onNodeShareCommandComplete(cmd, body);
     const p = (cmd.payload ?? {}) as any;
     const now = new Date();
     switch (cmd.op) {

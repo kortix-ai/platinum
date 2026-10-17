@@ -8,9 +8,10 @@
 // volume_mounts.share_effective and, when it runs a "node" request private,
 // why (share_fallback_reason). A fallback is silent: the attach succeeds.
 //
-// The runtime path (host replica, nodefs relay) is not built yet, so every
-// mount runs private: NODE_SHARE_RUNTIME below is the one line that changes
-// when it ships.
+// The runtime path (vol/nodeReplicas.ts: the host replica, the nodefs relay)
+// ships with P1d, still behind the flag and the org override, both off by
+// default. In P1 a volume has node share on at most one host at a time: a
+// node request on any other host runs private (replica_elsewhere).
 
 import { eq } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -29,10 +30,14 @@ export const SHARE_MODES: readonly ShareMode[] = ['node', 'private'];
 export type ShareFallbackReason =
   | 'flag_off' | 'draining' | 'root' | 'not_drive' | 'host_too_old' | 'guest_lacks_nodefs'
   /** Everything else allows node, but the runtime path has not shipped. */
-  | 'not_implemented';
+  | 'not_implemented'
+  /** The volume's node replica is on another host (P1: one replica host per volume). */
+  | 'replica_elsewhere'
+  /** The volume's replica on this host is closing; a new attachment would race its final commit. */
+  | 'replica_closing';
 
-/** Whether a node attachment can actually be served. False until the runtime path ships (P1d). */
-export const NODE_SHARE_RUNTIME = false;
+/** Whether a node attachment can actually be served (P1d: the replica and the nodefs relay exist). */
+export const NODE_SHARE_RUNTIME = true;
 
 /** An attach's `share` option: undefined when absent, else the mode; anything else is a 400. */
 export function parseShare(raw: unknown, field = 'share'): ShareMode | undefined {
@@ -91,7 +96,11 @@ export function nodefsFromCaps(caps: unknown): boolean | null {
   return caps.includes(GUEST_NODEFS_CAP);
 }
 
-export type ShareColumns = { shareRequested: ShareMode | null; shareEffective: ShareMode | null; shareFallbackReason: ShareFallbackReason | null };
+export type ShareColumns = {
+  shareRequested: ShareMode | null; shareEffective: ShareMode | null; shareFallbackReason: ShareFallbackReason | null;
+  /** A node attachment's volume_node_replicas row (vol/nodeReplicas.ts nodeShareColumns). */
+  replicaId?: string | null;
+};
 
 /**
  * The volume_mounts share columns for a new mount. A mount that did not ask

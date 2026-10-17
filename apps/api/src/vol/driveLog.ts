@@ -47,7 +47,7 @@
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeDriveLog, volumeMounts, volumes } from '../db/schema';
+import { volumeDriveLog, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
@@ -337,9 +337,21 @@ export function planAppend(args: {
 }
 
 async function ownMount(hostId: string, mountId: string) {
+  if (mountId.startsWith('vnr_')) return ownReplica(hostId, mountId);
   const [row] = await db.select({ m: volumeMounts, v: volumes }).from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId))).limit(1);
   return row ?? null;
+}
+
+/**
+ * A node replica (vol/nodeReplicas.ts) appends and reads the log like a
+ * writable whole-volume drive mount: its row stands in for one.
+ */
+async function ownReplica(hostId: string, replicaId: string) {
+  const [row] = await db.select({ r: volumeNodeReplicas, v: volumes }).from(volumeNodeReplicas).innerJoin(volumes, eq(volumes.id, volumeNodeReplicas.volumeId))
+    .where(and(eq(volumeNodeReplicas.id, replicaId), eq(volumeNodeReplicas.hostId, hostId))).limit(1);
+  if (!row) return null;
+  return { m: { id: row.r.id, readOnly: false, subPath: '', mountPath: '', unmountedAt: row.r.closedAt }, v: row.v };
 }
 
 /** POST /internal/hosts/:id/vol/mounts/:mountId/log */
@@ -451,6 +463,7 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
        WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
          AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.share_effective IS DISTINCT FROM 'node'
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})

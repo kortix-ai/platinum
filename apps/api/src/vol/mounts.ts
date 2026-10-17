@@ -18,7 +18,8 @@ import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from
 import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
-import { parseShare, requestedShare, shareColumns, type ShareMode } from './nodeShare';
+import { parseShare, requestedShare, type ShareMode } from './nodeShare';
+import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -308,15 +309,22 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
   const ids = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
   const amongMounts = opts.among ? sql`AND m.id = ANY(${ids(opts.among.mounts)})` : sql``;
   const amongMerges = opts.among ? sql`AND j.id = ANY(${ids(opts.among.merges)})` : sql``;
+  const amongReplicas = opts.among ? sql`AND r.id = ANY(${ids(opts.among.mounts)})` : sql``;
   const [r] = await db.execute(sql`
     SELECT
       (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
         WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
+          AND m.share_effective IS DISTINCT FROM 'node'
           AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
           AND ((m.state IN ('unmounting', 'unflushed') AND m.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}))
             OR (m.state IN ('pending', 'mounted', 'pulling')
               AND (s.deleted_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
                 OR (s.deleted_at IS NULL AND s.state IN ('stopping', 'archiving')))))) AS mounts,
+      -- A node replica closing (its last attachment left): its final commit
+      -- is a whole-volume writer's last data.
+      (SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
+        WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND r.state = 'closing'
+          AND r.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}) ${amongReplicas}) AS replicas,
       (SELECT COALESCE(array_agg(j.id), '{}') FROM volume_merge_jobs j
          JOIN volume_commits c ON c.id = j.side_commit_id
          LEFT JOIN volume_mounts m ON m.id = c.mount_id
@@ -325,9 +333,12 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
           AND ${overlaps(sql.raw('j.sub_path'))} ${amongMerges}
           AND j.created_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
           AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
-            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)) AS merges
+            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
+          -- A live replica's merge is a live writer's, not a departing one's.
+          AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
+            WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open'))) AS merges
   `) as any[];
-  return { mounts: (r?.mounts ?? []) as string[], merges: (r?.merges ?? []) as string[] };
+  return { mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])], merges: (r?.merges ?? []) as string[] };
 }
 
 /**
@@ -408,7 +419,7 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
       id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
       readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
       pinnedCommitId: p.pinnedCommitId ?? null,
-      ...(p.share ? await shareColumns(orgId, p.share, { hostId, templateId, syncMode: p.vol.syncMode, mountPath: p.mountPath }, tx) : {}),
+      ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath }, tx) : {}),
     });
   }
   return tx.insert(volumeMounts).values(values).returning();
@@ -557,7 +568,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: VolMount[] | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   // One narrow read first: the overwhelming majority of sandboxes have no
   // mounts, and for them this is the only query (an index probe).
   const probe = await ex.execute(sql`
@@ -579,9 +590,17 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     for (const v of new Set(rows.map((r) => r.volumeId))) await flushVolumeMeta(v);
   }
   const modes = await syncModesOf(rows, ex);
-  const out: VolMount[] = [];
-  for (const row of rows) {
+  const out: Array<VolMount | VolShareMount> = [];
+  for (let row of rows) {
     const mode = modes.get(row.volumeId);
+    if (row.shareEffective === 'node') {
+      // A node attachment has no device to re-point: on its replica's host
+      // it is listed as a share (vol/nodeReplicas.ts); anywhere else it runs
+      // private from here on and goes through the private path below.
+      const e = await nodeBootEntry(ex, row, hostId, op);
+      if ('share' in e) { out.push(e.share); continue; }
+      row = e.row;
+    }
     // An unflushed overlay lives on the host that has it. Only that host can
     // bring the mount back; anywhere else it stays unflushed until it drains.
     if (row.state === 'unflushed' && row.hostId !== hostId) continue;
@@ -845,7 +864,7 @@ export async function hostCanMount(hostId: string, fingerprint: string | null): 
  */
 export async function onSandboxState(sandboxId: string, state: string): Promise<void> {
   const now = new Date();
-  let changed: Array<{ id: string; volumeId: string }> = [];
+  let changed: Array<{ id: string; volumeId: string; replicaId?: string | null }> = [];
   if (state === 'stopped' || state === 'paused' || state === 'archived' || state === 'failed-start') {
     changed = await db.update(volumeMounts).set({ state: 'parked', updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
@@ -855,7 +874,9 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
     changed = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
         notInArray(volumeMounts.state, ['unflushed'])))
-      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
+      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId, replicaId: volumeMounts.replicaId });
+    // A node replica whose last attachment this was closes (final commit).
+    await releaseReplicasOf(changed);
   }
   // A drive mount reports itself mounted while the sandbox is still
   // starting, so that report's catch-up finds no running sandbox and the

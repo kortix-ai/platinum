@@ -141,7 +141,7 @@ dbTest('an unflushed mount reopens at the base it last made durable, never the c
            VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 3, ${landed}, ${v.head}, ${landed}, 'unflushed')`;
   const { volMounts } = await volMountsForCommand(db, sbx, hostId, 'sandbox.start', true);
   expect(volMounts).toHaveLength(1);
-  const vm = volMounts![0]!;
+  const vm = volMounts![0]! as import('./mounts').VolMount;
   expect([vm.generation, vm.commit.commitId, vm.baseCommitId, vm.reopen]).toEqual([3, landed, landed, true]);
   expect([vm.fallback?.generation, vm.fallback?.commit.commitId, vm.fallback?.baseCommitId]).toEqual([4, v.head, v.head]);
   // A sub_path mount's own side commit is already the derived image.

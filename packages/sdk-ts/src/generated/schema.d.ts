@@ -1428,7 +1428,7 @@ export interface components {
              * @enum {string}
              */
             share_effective?: "node" | "private";
-            /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented); null otherwise. */
+            /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing); null otherwise. */
             share_fallback_reason?: string | null;
             created_at?: string;
         };

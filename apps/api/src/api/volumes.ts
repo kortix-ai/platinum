@@ -32,7 +32,8 @@ import {
 import { claimCommitObjects } from '../vol/gc';
 import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
-import { parseShare, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
+import { parseShare, requestedShare, type ShareMode } from '../vol/nodeShare';
+import { nodeShareColumns, releaseReplica, shareAttachPayload, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/nodeReplicas';
 import { hostVolV } from '../vol/fastack';
 import {
   awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
@@ -883,9 +884,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
-        ...(share ? await shareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, syncMode: prepared!.vol.syncMode, mountPath }, tx) : {}),
+        ...(share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath }, tx) : {}),
       }).returning();
-      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
+      // A node attachment has no device: the host serves it from the volume's
+      // replica on that host (vol/nodeReplicas.ts), opened in this transaction.
+      const cmd = row.shareEffective === 'node'
+        ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
+        : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };
@@ -929,12 +934,18 @@ export const sandboxVolumesRoute = new Hono<Env>()
         const [now] = await db.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
         if (now && !now.ended) throw changed();
       }
+      // A node attachment's replica closes with its last attachment.
+      if (m.shareEffective === 'node') await releaseReplica(m.replicaId);
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
     const { cmdId, since } = await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
-      const id = await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
+      // A node attachment commits nothing of its own (its replica does): the
+      // host only takes the share out of the guest.
+      const id = m.shareEffective === 'node'
+        ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id }, tx)
+        : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
       const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
@@ -964,7 +975,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     const body = await jsonObjectBody(c.req);
     const wait = boolField(body.wait, 'wait', true);
-    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
+    // A node attachment commits through its replica: the one writer every
+    // node attachment on the host shares (vold's mount id is the replica id).
+    const commitMountId = m.shareEffective === 'node' && m.replicaId ? m.replicaId : m.id;
+    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } });
     await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId } });
     if (!wait) return c.json({ command_id: cmdId }, 202);
     const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
@@ -982,6 +996,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     if (m.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
+    if (m.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');

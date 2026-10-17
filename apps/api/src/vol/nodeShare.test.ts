@@ -77,10 +77,10 @@ describe('the effective-mode rule', () => {
     }
   });
 
-  test('until the runtime ships, a node request that would run node runs private as not_implemented', () => {
-    expect(NODE_SHARE_RUNTIME).toBe(false);
-    expect(decideShare({ ...ok, requested: 'node' })).toEqual({ effective: 'private', reason: 'not_implemented' });
-    expect(decideShare({ ...ok, requested: 'node' }, true)).toEqual({ effective: 'node', reason: null });
+  test('the runtime has shipped: a node request that is allowed runs node; with the gate shut it is not_implemented', () => {
+    expect(NODE_SHARE_RUNTIME).toBe(true);
+    expect(decideShare({ ...ok, requested: 'node' })).toEqual({ effective: 'node', reason: null });
+    expect(decideShare({ ...ok, requested: 'node' }, false)).toEqual({ effective: 'private', reason: 'not_implemented' });
     // A real fallback keeps its own reason either way.
     expect(decideShare({ ...ok, enabled: false, requested: 'node' })).toEqual({ effective: 'private', reason: 'flag_off' });
   });

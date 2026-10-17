@@ -345,7 +345,7 @@ class VolumeMount(BaseModel):
     error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
     share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
     share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
-    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented); null otherwise.')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing); null otherwise.')
     created_at: str | None = None
 
 

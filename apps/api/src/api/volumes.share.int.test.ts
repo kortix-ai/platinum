@@ -166,7 +166,7 @@ dbTest('a bad share is a 400 and makes nothing', async () => {
   expect((await mountRow(sbx)).length).toBe(0);
 });
 
-dbTest('with the flag on, the fallback names the first thing that does not allow node, and never runs node yet', async () => {
+dbTest('with the flag on, the fallback names the first thing that does not allow node', async () => {
   await withFlags({ share: true }, async () => {
     const at = async (vol: string, path: string) => {
       const sbx = await sandbox();
@@ -185,7 +185,7 @@ dbTest('with the flag on, the fallback names the first thing that does not allow
       await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
       expect(await at(volName, '/d')).toBe('guest_lacks_nodefs');
       await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
-      expect(await at(volName, '/d')).toBe('not_implemented');
+      // Everything allows node now: that runs node (volumes.nodeShare.int.test.ts).
       await withFlags({ share: true, drain: true }, async () => {
         expect(await at(volName, '/d')).toBe('draining');
       });
