@@ -422,3 +422,37 @@ func TestGuestIP6WiringFences(t *testing.T) {
 		t.Fatal("recoverEgressPolicies must release the guest IPv6 wait")
 	}
 }
+
+// A default route alone is not an uplink: a provider's router advertisement
+// can carry no prefix, leaving the host with a route and only link-local
+// addresses. Guest IPv6 masqueraded there hangs instead of failing.
+func TestDetectIP6UplinkNeedsAGlobalAddress(t *testing.T) {
+	oldIP := runIP
+	t.Cleanup(func() { runIP = oldIP })
+	route := `[{"dst":"default","gateway":"fe80::1","dev":"enp11s0","protocol":"ra"}]`
+	cases := []struct {
+		name, addrs, wantDev, wantWhy string
+	}{
+		{"global address", `[{"ifname":"enp11s0","addr_info":[{"family":"inet6","local":"2a01:4f8:1:2::5","prefixlen":64}]}]`, "enp11s0", ""},
+		{"link-local only", `[]`, "", "IPv6 default route via enp11s0, but enp11s0 has no global IPv6 address"},
+		{"ULA only", `[{"ifname":"enp11s0","addr_info":[{"family":"inet6","local":"fd00:1::5","prefixlen":64}]}]`, "", "IPv6 default route via enp11s0, but enp11s0 has no global IPv6 address"},
+		{"tentative global", `[{"ifname":"enp11s0","addr_info":[{"family":"inet6","local":"2a01:4f8:1:2::5","prefixlen":64,"tentative":true}]}]`, "", "IPv6 default route via enp11s0, but enp11s0 has no global IPv6 address"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			runIP = func(args ...string) ([]byte, error) {
+				switch strings.Join(args, " ") {
+				case "-6 -j route show default":
+					return []byte(route), nil
+				case "-6 -j addr show dev enp11s0 scope global":
+					return []byte(c.addrs), nil
+				}
+				return nil, fmt.Errorf("unexpected ip %v", args)
+			}
+			dev, why := detectIP6UplinkLive()
+			if dev != c.wantDev || why != c.wantWhy {
+				t.Fatalf("detectIP6UplinkLive() = %q, %q; want %q, %q", dev, why, c.wantDev, c.wantWhy)
+			}
+		})
+	}
+}
