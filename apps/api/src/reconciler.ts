@@ -1529,6 +1529,12 @@ async function cycle(): Promise<void> {
   void (await import('./templatePrewarm')).prewarmTemplates()
     .catch((e: any) => console.warn(`[prewarm] pass failed: ${e?.message ?? e}`));
 
+  // (h3) FOLLOW THE ORG. Copy a new template into this region as soon as it is
+  // ready when its org boots sandboxes here, so the first create in this region
+  // does not wait for the copy (templateResidency.ts followOrgsIntoRegion).
+  void (await import('./templateResidency')).followOrgsIntoRegion()
+    .catch((e: any) => console.warn(`[residency] follow pass failed: ${e?.message ?? e}`));
+
   // (h) PROBATION verification. A host returning from 'lost' is cordoned until
   // it proves — by booting a real sandbox through the real create path — that it
   // can actually serve. See probation.ts for the 2026-08-05 incident this closes.
