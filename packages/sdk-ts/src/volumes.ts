@@ -1235,6 +1235,9 @@ export class SandboxVolume {
   }
 }
 
+/** How long attach keeps retrying a refused (429/503) or dropped request. */
+const ATTACH_RETRY_BUDGET_MS = 90_000;
+
 /** `sbx.volumes` — mount, unmount and commit volumes on a running sandbox. */
 export class SandboxVolumes {
   constructor(private readonly client: Platinum, private readonly sandboxId: string) {}
@@ -1244,8 +1247,11 @@ export class SandboxVolumes {
    *  segment is a placeholder), since scoped keys are refused `%` in a path. */
   async attach(path: string, volume: VolumeMountInput): Promise<VolumeMount> {
     const spec = toMountSpec(volume).toJSON();
-    return this.client.request('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
-      { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) });
+    // Safe to send again: the API answers an identical attach with the mount
+    // it already made (200), so a 503 or a dropped connection after the
+    // mount landed is retried rather than surfaced or turned into a 409.
+    return whileRefused(() => this.client.request<VolumeMount>('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
+      { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) }), ATTACH_RETRY_BUDGET_MS, undefined, 3);
   }
 
   async detach(path: string, opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {

@@ -252,3 +252,47 @@ def test_volume_handle_semantics():
     assert fk.calls[-1].method == "GET"
     with pytest.raises(ValidationError):
         dn.volumes.create("v", sync_mode="bogus")
+
+
+def _flaky_attach():
+    """503 once (prod: "database connection reset, retry"), then the mount."""
+    calls = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": "database connection reset, retry", "code": "unavailable"})
+        return httpx.Response(200, json={"id": "vm_1", "mount_path": "/data", "state": "mounted"})
+    return h, calls
+
+
+def test_attach_retries_a_refused_request():
+    # The API replays an identical attach, so the retry returns the same mount.
+    h, calls = _flaky_attach()
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert Sandbox(dn, "sbx_1").volumes.attach("/data", "data")["id"] == "vm_1"
+    assert len(calls) == 2
+
+
+def test_async_attach_retries_a_refused_request():
+    from platinum import AsyncSandbox
+    h, calls = _flaky_attach()
+
+    async def go():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as dn:
+            return await AsyncSandbox(dn, "sbx_1").volumes.attach("/data", "data")
+
+    assert asyncio.run(go())["id"] == "vm_1"
+    assert len(calls) == 2
+
+
+def test_attach_does_not_retry_a_409():
+    calls = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(409, json={"error": "mount path /data is used by /data", "code": "path_exists"})
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    with pytest.raises(Exception):
+        Sandbox(dn, "sbx_1").volumes.attach("/data", "data")
+    assert len(calls) == 1

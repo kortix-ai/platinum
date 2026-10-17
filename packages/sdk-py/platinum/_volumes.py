@@ -124,6 +124,8 @@ def _abs_path(p: str, label: str = "path") -> str:
 
 #: The ``{mount}`` segment of an attach, which carries ``mount_path`` in the body instead.
 _ATTACH_SEGMENT = "_"
+# How long attach keeps retrying a refused (429/503) or dropped request.
+_ATTACH_RETRY_BUDGET_S = 90.0
 
 
 def _mount_segment(path_or_id: str) -> str:
@@ -1156,10 +1158,14 @@ class _SandboxVolumes:
     def attach(self, path: str, volume: Any) -> Dict[str, Any]:
         """Mount a volume at ``path``. Waits up to 30 s; a slower mount comes
         back with ``state: "pending"``. The path travels in the body (the URL
-        segment is a placeholder), since scoped keys are refused ``%`` in a path."""
-        return dict(self._c.request(
+        segment is a placeholder), since scoped keys are refused ``%`` in a path.
+
+        A refused (429/503) or dropped request is sent again: the API answers
+        an identical attach with the mount it already made."""
+        body = _attach_body(path, volume)
+        return dict(_sync_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
-            json=_attach_body(path, volume), timeout=60.0))
+            json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
     def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
         return self.get(path).detach(commit=commit)
@@ -1669,9 +1675,10 @@ class _AsyncSandboxVolumes:
         self._id = sbx.id
 
     async def attach(self, path: str, volume: Any) -> Dict[str, Any]:
-        return dict(await self._c.request(
+        body = _attach_body(path, volume)
+        return dict(await _async_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
-            json=_attach_body(path, volume), timeout=60.0))
+            json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
     async def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
         return await self.get(path).detach(commit=commit)

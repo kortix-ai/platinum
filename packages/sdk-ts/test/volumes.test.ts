@@ -248,3 +248,32 @@ describe('volume handle', () => {
     expect(JSON.parse(JSON.stringify(vol))).toEqual(VOL);
   });
 });
+
+describe('attach', () => {
+  // The API replays an identical attach, so a 503 (prod: "database connection
+  // reset, retry" under 40 concurrent attaches) is retried, not surfaced.
+  test('a refused attach is sent again and returns the mount', async () => {
+    let n = 0;
+    const MOUNT = { id: 'vm_1', mount_path: '/data', state: 'mounted' };
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      if (String(url).includes('/volumes/_') && init?.method === 'POST') {
+        n++;
+        return n === 1 ? json(503, { error: 'database connection reset, retry', code: 'unavailable' }) : json(200, MOUNT);
+      }
+      return json(404, { code: 'not_found' });
+    }) as typeof fetch });
+    const got = await new Sandbox(dn, 'sbx_1').volumes.attach('/data', 'data');
+    expect(got.id).toBe('vm_1');
+    expect(n).toBe(2);
+  });
+
+  test('a 409 is not retried', async () => {
+    let n = 0;
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => {
+      n++;
+      return json(409, { error: 'mount path /data is used by /data', code: 'path_exists' });
+    }) as typeof fetch });
+    await expect(new Sandbox(dn, 'sbx_1').volumes.attach('/data', 'data')).rejects.toThrow();
+    expect(n).toBe(1);
+  });
+});
