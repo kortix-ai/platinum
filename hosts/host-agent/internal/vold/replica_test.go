@@ -513,7 +513,6 @@ func (z *hostFreezer) idle(mp string) bool {
 	return z.inflight[mp] == nil && z.frozen[mp] == nil
 }
 
-
 // A restarted daemon re-adopts the mounted replica (no second mount, its
 // uncommitted writes still there), thaws a freeze the dead daemon left, and
 // an open of the same replica and epoch returns it.
