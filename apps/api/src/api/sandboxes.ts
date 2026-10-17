@@ -3939,7 +3939,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : undefined;
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
-      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts);
+      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
       if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //

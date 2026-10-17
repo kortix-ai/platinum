@@ -32,6 +32,7 @@ import {
 import { claimCommitObjects } from '../vol/gc';
 import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
+import { parseShare, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
   awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
@@ -702,15 +703,21 @@ function mountParam(c: any): string {
  */
 // ── attach replay ─────────────────────────────────────────────────────────
 
-type AttachSpec = { volumeId: string; mountPath: string; subPath: string; readOnly: boolean; pinnedCommitId: string | null };
+type AttachSpec = { volumeId: string; mountPath: string; subPath: string; readOnly: boolean; pinnedCommitId: string | null; share?: ShareMode };
 
 /** Attach states a replay answers with; one unmounting or unflushed is leaving, so a new attach is a clash. */
 const REPLAYABLE_STATES = new Set(['pending', 'mounted', 'pulling']);
 
-/** Whether a live mount row is exactly the attach being asked for. */
-export function sameMountSpec(row: Pick<MountRow, 'volumeId' | 'mountPath' | 'subPath' | 'readOnly' | 'pinnedCommitId' | 'state'>, want: AttachSpec): boolean {
+/**
+ * Whether a live mount row is exactly the attach being asked for. The share
+ * compared is the one REQUESTED (an absent one reads as "private"), not the
+ * effective one: a node request that fell back to private is still a node
+ * request, and its retry replays.
+ */
+export function sameMountSpec(row: Pick<MountRow, 'volumeId' | 'mountPath' | 'subPath' | 'readOnly' | 'pinnedCommitId' | 'state'> & Partial<Pick<MountRow, 'shareRequested'>>, want: AttachSpec): boolean {
   return REPLAYABLE_STATES.has(row.state) && row.volumeId === want.volumeId && row.mountPath === want.mountPath
-    && (row.subPath ?? '') === want.subPath && row.readOnly === want.readOnly && (row.pinnedCommitId ?? null) === want.pinnedCommitId;
+    && (row.subPath ?? '') === want.subPath && row.readOnly === want.readOnly && (row.pinnedCommitId ?? null) === want.pinnedCommitId
+    && requestedShare(row.shareRequested) === requestedShare(want.share);
 }
 
 /**
@@ -718,13 +725,13 @@ export function sameMountSpec(row: Pick<MountRow, 'volumeId' | 'mountPath' | 'su
  * the way prepareMounts would, without its waits. A ref that has moved since
  * the first attach (a retagged tag) is a different mount, so it still clashes.
  */
-async function isSameAttach(orgId: string, row: MountRow, req: { volume: string; subdir: string; readOnly: boolean; ref?: string }): Promise<boolean> {
+async function isSameAttach(orgId: string, row: MountRow, req: { volume: string; subdir: string; readOnly: boolean; ref?: string; share?: ShareMode }): Promise<boolean> {
   if (!REPLAYABLE_STATES.has(row.state)) return false;
   const vol = await resolveVolume(orgId, req.volume);
   if (!vol || vol.id !== row.volumeId) return false;
   const pinned = req.ref ? (await resolveRef(vol, req.ref))?.id ?? null : null;
   if (req.ref && !pinned) return false;
-  return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned });
+  return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned, share: req.share });
 }
 
 /** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
@@ -842,11 +849,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
     }
     const ref = mountRef(body.ref, readOnly, 'ref');
     const subdir = normalizeSubdir(body.subdir);
+    const share = parseShare(body.share);
     // A retry of an attach that already landed (its response lost to a dropped
     // connection, a timeout or a 503) answers with that mount, before
     // prepareMounts pays the departing-writer and sub_path waits again.
     const live = await findSandboxMount(sbx.id, mountPath);
-    if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref })) {
+    if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share })) {
       return answerAttach(c, live.id, live.commandId, true);
     }
     const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir, ref }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
@@ -867,7 +875,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // The same attach racing itself (a client retry while the first is in
       // flight): the sandbox row lock serialized them, so this one sees the
       // first one's row and answers with it rather than a 409.
-      if (clash && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null })) {
+      if (clash && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null, share })) {
         return { row: clash, cmd: clash.commandId as string | null, replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
@@ -875,6 +883,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
+        ...(share ? await shareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, syncMode: prepared!.vol.syncMode, mountPath }, tx) : {}),
       }).returning();
       const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
@@ -883,7 +892,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
     if (out.replayed) return answerAttach(c, out.row.id, out.cmd, true);
     wakeHost(hostId);
-    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly } });
+    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly, ...(share ? { share, share_effective: out.row.shareEffective ?? 'private' } : {}) } });
     return answerAttach(c, out.row.id, out.cmd, false);
   }))
 

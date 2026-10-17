@@ -18,6 +18,7 @@ import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from
 import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
+import { parseShare, requestedShare, shareColumns, type ShareMode } from './nodeShare';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -27,7 +28,7 @@ export const MAX_MOUNTS_PER_SANDBOX = 8;
 // ── the create-time `volumes` field ───────────────────────────────────────
 
 /** `ref` (a tag or commit id) pins a read-only mount to that commit instead of the head. */
-export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string };
+export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string; share?: ShareMode };
 
 /** A pinned mount's ref: read-only only, since a writer always works on the head. */
 export function mountRef(raw: unknown, readOnly: boolean, field: string): string | undefined {
@@ -54,6 +55,12 @@ export function mountScopeAllowed(auth: { role?: string | null; scopes?: string[
 export const mayWriteVolumes = (auth: { role?: string | null; scopes?: string[] | null }): boolean =>
   mountScopeAllowed(auth, [{ readOnly: false }]);
 
+/** `{share}` when the entry names one, else nothing: a spec without it is the spec it always was. */
+function shareOpt(raw: unknown, field: string): { share?: ShareMode } {
+  const share = parseShare(raw, field);
+  return share ? { share } : {};
+}
+
 /**
  * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
  * "subdir"}}` and the legacy array `[{"volume_id","mount_path","subpath","mode"}]`.
@@ -71,14 +78,14 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       const mode = e.mode ?? 'rw';
       if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
       const readOnly = mode === 'ro' || boolField(e.read_only, 'volumes[].read_only');
-      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref') });
+      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e.share, 'volumes[].share') });
     }
   } else if (typeof raw === 'object') {
     for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
       const readOnly = boolField(v.read_only, `volumes["${mountPath}"].read_only`);
-      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`) });
+      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v.share, `volumes["${mountPath}"].share`) });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
@@ -109,6 +116,8 @@ export type PreparedMount = {
   baseCommitId: string;
   /** Set for a mount opened at a tag or commit: it stays there for its whole life. */
   pinnedCommitId?: string;
+  /** The attach's share request (vol/nodeShare.ts); absent = never asked. */
+  share?: ShareMode;
 };
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
@@ -201,7 +210,8 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     let vol = await resolveVolume(orgId, s.volume);
     if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
     if (s.ref) {
-      out.push(await preparePinned(vol, s, opts.subimageWaitMs));
+      const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
+      out.push(s.share ? { ...pinned, share: s.share } : pinned);
       continue;
     }
     // The head is read below: let a writer that is leaving land first, then
@@ -227,7 +237,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
       if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
       commit = derived;
     }
-    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id });
+    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...(s.share ? { share: s.share } : {}) });
   }
   return out;
 }
@@ -390,13 +400,18 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
 }
 
 /** Insert the rows for a create; the sandbox.create enqueue that follows reads them back. */
-export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[]): Promise<MountRow[]> {
+export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null): Promise<MountRow[]> {
   if (!prepared.length) return [];
-  return tx.insert(volumeMounts).values(prepared.map((p) => ({
-    id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
-    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
-    pinnedCommitId: p.pinnedCommitId ?? null,
-  }))).returning();
+  const values = [];
+  for (const p of prepared) {
+    values.push({
+      id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
+      readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+      pinnedCommitId: p.pinnedCommitId ?? null,
+      ...(p.share ? await shareColumns(orgId, p.share, { hostId, templateId, syncMode: p.vol.syncMode, mountPath: p.mountPath }, tx) : {}),
+    });
+  }
+  return tx.insert(volumeMounts).values(values).returning();
 }
 
 // ── the VolMount payload ──────────────────────────────────────────────────
@@ -702,6 +717,8 @@ export function serializeMount(m: MountRow, volumeName: string | null) {
     base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, pinned_commit_id: m.pinnedCommitId ?? null, last_commit_id: m.lastCommitId,
     last_commit_at: iso(m.lastCommitAt), dirty_bytes: Number(m.dirtyBytes), unflushed: m.state === 'unflushed',
     error: m.error ?? null,
+    share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
+    share_fallback_reason: m.shareFallbackReason ?? null,
     created_at: iso(m.createdAt),
   };
 }
@@ -731,6 +748,13 @@ export async function findSandboxMount(sandboxId: string, mount: string): Promis
 
 /** The in-VM agent capability that serves vol_mount (contract section 9). */
 export const GUEST_VOL_CAP = 'vol1';
+
+/**
+ * The in-VM agent capability that relays a node-shared mount (nodefs over
+ * vsock) instead of mounting a device. A guest without it, or whose caps are
+ * unknown, runs a share "node" request private (vol/nodeShare.ts).
+ */
+export const GUEST_NODEFS_CAP = 'vol1.nodefs';
 
 /**
  * How long an observation that a template's guest lacks 'vol1' is believed.

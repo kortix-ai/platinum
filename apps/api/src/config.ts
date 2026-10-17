@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -175,7 +175,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
 ]);
 
 /**
@@ -670,6 +670,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
   'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed.' },
+  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. Today the runtime path is not built: every mount runs private.' },
+  'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private (that half ships with the runtime path).' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
   'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
@@ -1038,6 +1040,8 @@ export const K = {
   VOL_V1_ENABLED:   'flags.vol_v1_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
+  VOL_NODE_SHARE:   'flags.vol_node_share_enabled',
+  VOL_NODE_SHARE_DRAIN: 'flags.vol_node_share_drain',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
@@ -1676,6 +1680,27 @@ export function rootVolumeEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.VOL_ROOT_VOLUME);
+}
+
+/**
+ * Node share (attach option share: "node"): volumes v1 for the org AND (the
+ * org's volNodeShare override, else flags.vol_node_share_enabled). Only the
+ * first condition of the effective-mode rule (vol/nodeShare.ts); a true here
+ * never means a mount runs node-shared.
+ */
+export function volNodeShareEnabled(orgId: string): boolean {
+  if (!volV1Enabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volNodeShare?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volNodeShare; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_NODE_SHARE);
+}
+
+/** flags.vol_node_share_drain: every attachment runs private. */
+export function volNodeShareDraining(): boolean {
+  return cfgBool(K.VOL_NODE_SHARE_DRAIN);
 }
 
 /**

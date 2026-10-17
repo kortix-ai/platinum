@@ -154,6 +154,32 @@ test('mount specs serialize to the create map', async () => {
   });
 });
 
+test('share is sent only when asked for, survives subdir/readOnly, and attach takes it as an option', async () => {
+  const bodies: any[] = [];
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (u: any, init?: any) => {
+    if (init?.method === 'POST') bodies.push(JSON.parse(init.body));
+    if (String(u).includes('/sandboxes/sbx_1/volumes/')) return json(201, { id: 'vm_1', mount_path: '/a', state: 'mounted', share: 'node', share_effective: 'private', share_fallback_reason: 'flag_off' });
+    return json(200, init?.method === 'POST' ? { id: 'sbx_1', state: 'pending', host_id: null } : VOL);
+  }) as typeof fetch });
+  const vol = await dn.volumes.get('data');
+  expect(vol.share('node').subdir('/u').readOnly().toJSON()).toEqual({ volume: VOL.id, read_only: true, subdir: '/u', share: 'node' });
+  expect(vol.subdir('/u').toJSON()).not.toHaveProperty('share');
+  expect(() => vol.share('cluster' as any)).toThrow(/share must be/);
+  await dn.sandboxes.create({ template: 't', volumes: { '/a': vol.share('node'), '/b': vol.share('private'), '/c': vol } });
+  expect(bodies[0].volumes).toEqual({
+    '/a': { volume: VOL.id, read_only: false, subdir: '', share: 'node' },
+    '/b': { volume: VOL.id, read_only: false, subdir: '', share: 'private' },
+    '/c': { volume: VOL.id, read_only: false, subdir: '' },
+  });
+  const { SandboxVolumes } = await import('../src/volumes');
+  const sv = new SandboxVolumes(dn, 'sbx_1');
+  const m = await sv.attach('/a', vol, { share: 'node' });
+  expect(bodies.at(-1)).toEqual({ volume: VOL.id, read_only: false, subdir: '', share: 'node', mount_path: '/a' });
+  expect(m.share_effective).toBe('private');
+  await sv.attach('/b', vol);
+  expect(bodies.at(-1)).not.toHaveProperty('share');
+});
+
 describe('volume errors are typed', () => {
   const cases: Array<[number, Record<string, unknown>, new (...a: any[]) => Error, (e: any) => boolean]> = [
     [409, { code: 'volume_busy', holders: [{ pid: 7, comm: 'vim', kind: 'fd', path: '/data/a' }] }, VolumeBusyError, (e) => e.holders[0].pid === 7 && e instanceof ConflictError],

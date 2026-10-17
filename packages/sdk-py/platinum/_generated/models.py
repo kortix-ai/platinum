@@ -309,6 +309,22 @@ class State1(Enum):
     failed = 'failed'
 
 
+class Share(Enum):
+    """
+    The share mode the attach asked for ("private" when it named none).
+    """
+    node = 'node'
+    private = 'private'
+
+
+class ShareEffective(Enum):
+    """
+    The share mode the mount actually runs.
+    """
+    node = 'node'
+    private = 'private'
+
+
 class VolumeMount(BaseModel):
     id: str = Field(..., description='vm_<ulid>')
     sandbox_id: str
@@ -327,6 +343,9 @@ class VolumeMount(BaseModel):
     dirty_bytes: int | None = None
     unflushed: bool | None = None
     error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
+    share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
+    share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented); null otherwise.')
     created_at: str | None = None
 
 
@@ -336,11 +355,20 @@ class VolumeTag(BaseModel):
     created_at: str | None = None
 
 
+class Share1(Enum):
+    """
+    Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+    """
+    node = 'node'
+    private = 'private'
+
+
 class SandboxVolumeSpec(BaseModel):
     volume: str = Field(..., description='Volume name or id.')
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
+    share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today\'s behaviour) whenever node share cannot serve it — see share_effective.')
 
 
 class ApiError(BaseModel):
