@@ -65,6 +65,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
+import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -3076,8 +3077,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const snapshotStartRetryRefs = body.status === 'failed'
       ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload, body.result)
       : null;
+    // A failed stateful-template restore is retried ONCE as a cold boot of the
+    // same sandbox (restoreColdFallback.ts): the rotation below swaps the op and
+    // payload. Only the first attempt of a restore_clone that carries its cold
+    // payload, and only a failure the host tore down after launch.
+    const restoreColdPayload = body.status === 'failed' && origCmd?.op === 'sandbox.restore_clone'
+      && (origCmd.attempts ?? 0) === 0 && isRestoreColdFallbackFailure(body.errorMessage)
+      ? coldPayloadFromRestore(origCmd.payload)
+      : null;
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
-      : snapshotStartRetryRefs ? 2
+      : snapshotStartRetryRefs || restoreColdPayload ? 2
       : (origCmd?.maxAttempts ?? 1);
     const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
     // A benign failure means the command's subject is already gone (box
@@ -3091,6 +3100,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const willRetry = body.status === 'failed' && !!origCmd
       && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
     let staleSnapshotStartCompletion = false;
+    // The restore's sandbox was deleted, re-placed or otherwise moved on: no
+    // cold boot. The completion then finalizes like any other failure.
+    let restoreFallbackDeclined = false;
     let snapshotEpochMismatch: SnapshotEpochMismatch | null = null;
     // What a sandbox.start this completion records restored (startRestore.ts).
     let startRestored: { sandboxId: string; info: StartRestoreInfo } | null = null;
@@ -3152,13 +3164,34 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             return false;
           }
         }
+        if (restoreColdPayload && origCmd?.sandboxId) {
+          // Same lock order as the terminal finalize (command, then sandbox).
+          // Never cold-boot a sandbox the user deleted, or one that is no longer
+          // this host's provisioning row: the restore's failure is then final.
+          const [owner] = await tx.select({
+            hostId: sandboxes.hostId, state: sandboxes.state, deletedAt: sandboxes.deletedAt,
+          }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1).for('update');
+          if (!owner || owner.deletedAt || owner.hostId !== hostId || owner.state !== 'provisioning') {
+            restoreFallbackDeclined = true;
+            return false;
+          }
+          await tx.update(sandboxes).set({
+            metadata: sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + RESTORE_FALLBACK_META_KEY + '}'}::text[], ${JSON.stringify({
+              at: new Date().toISOString(), from: body.commandId, to: retryId,
+              reason: String(body.errorMessage ?? '').slice(0, 300),
+            })}::jsonb)`,
+          }).where(eq(sandboxes.id, origCmd.sandboxId));
+        }
         const command = await tx.update(hostCommands).set({
           id: retryId,
           status: 'pending',
           pickedAt: null,
           ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
           attempts: attemptsAfter,
-          errorMessage: body.errorMessage,
+          errorMessage: restoreColdPayload
+            ? `${RESTORE_FALLBACK_MARK} ${body.errorMessage ?? ''}`.trim()
+            : body.errorMessage,
+          ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),
@@ -3171,12 +3204,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A concurrent completion may have finalized or already rotated the old
       // id after our initial read. Acknowledge that stale report without waking
       // the host or moving an owner fence a second time.
-      if (!rotated && !staleSnapshotStartCompletion) return c.json({ ok: true, duplicate: true });
-      if (!rotated) {
+      if (!rotated && !staleSnapshotStartCompletion && !restoreFallbackDeclined) return c.json({ ok: true, duplicate: true });
+      if (!rotated && restoreFallbackDeclined) {
+        console.warn(`[hosts] declined cold-boot fallback for ${body.commandId} (${origCmd!.sandboxId}): sandbox deleted or no longer provisioning here`);
+      } else if (!rotated) {
         console.warn(`[hosts] declined stale snapshot-start retry ${body.commandId}: sandbox lifecycle or immutable refs changed`);
       } else {
         wakeHost(hostId);
-        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -3206,15 +3241,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const { recordHostEvent } = await import('../hostEvents');
           recordHostEvent({
             hostId, sandboxId: origCmd!.sandboxId,
-            kind: isBuild ? 'build_retry' : 'cmd_retry', severity: 'warn',
+            kind: isBuild ? 'build_retry' : restoreColdPayload ? 'restore_cold_fallback' : 'cmd_retry', severity: 'warn',
             message: isBuild
               ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
+              : restoreColdPayload
+              ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
-            context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+            context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
-        return c.json({ ok: true, retry: true, attempts: attemptsAfter });
+        return c.json({ ok: true, retry: true, attempts: attemptsAfter, ...(restoreColdPayload ? { fallback: 'cold-boot' } : {}) });
       }
     }
 

@@ -138,6 +138,7 @@ import {
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
+import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -4080,7 +4081,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         payload: useRestore
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
-              ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}) }
+              ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
+              // The cold-only fields of the create below, so a restore the host
+              // reports broken falls back to a cold boot of this same sandbox
+              // with exactly this payload (restoreColdFallback.ts). The shared
+              // fields are not repeated; the host-agent ignores this key.
+              [COLD_FALLBACK_KEY]: {
+                diskGb: body.disk_gb, gpus: body.gpus,
+                vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
+                templateId: tpl.id,
+                manifestS3Key: tpl.manifestS3Key ?? undefined,
+                manifestS3Bucket: manifestBucketForPlacement ?? undefined,
+                totalSizeBytes: tpl.totalSizeBytes ?? undefined,
+              } }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
               // Which backend to run, and whose prefix its storage belongs to.
               // The host mints this sandbox's gateway credential from the ORG —
