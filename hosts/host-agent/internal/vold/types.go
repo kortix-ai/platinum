@@ -35,6 +35,11 @@ type CommitRef struct {
 
 // Policy is the per-mount commit policy from the control plane.
 type Policy struct {
+	// Format is the volume's storage format, sent for format 2 (chunked
+	// blocks, volimg/chunked.go): its blocks are mostly recipes, so reads
+	// look for one first. Absent: the store guesses (either way both kinds
+	// read).
+	Format        int   `json:"format,omitempty"`
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
 	L2            bool  `json:"l2"`
@@ -94,6 +99,14 @@ type Policy struct {
 // vol_replica_sync.go), change-log cursors survive an agent restart, and each
 // drive log append names the generation that made its commit.
 const VolCapability = 9
+
+// VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
+// ladder (beside vol_v, so it never races other volume work for a step).
+// 1: the host reads chunked blocks (volimg/chunked.go): a block stored as a
+// recipe of chunks in packs reads like a whole one, wherever the host reads
+// blocks (mounts, the gateway, prewarm). The control plane places format 2
+// volumes only on such hosts. 2 adds the writer.
+const VolChunkV = 1
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.

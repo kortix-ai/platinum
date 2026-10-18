@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -47,8 +48,12 @@ func (m *MemStore) putObj(kind Kind, org string, raw []byte) (string, bool) {
 	return sha, true
 }
 
-func (m *MemStore) Get(_ context.Context, org, sha string) ([]byte, error) {
-	return m.getObj(KindBlocks, org, sha)
+func (m *MemStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	b, err := m.getObj(KindBlocks, org, sha)
+	if errors.Is(err, ErrNotFound) {
+		return assembleBlock(ctx, m, org, sha)
+	}
+	return b, err
 }
 
 func (m *MemStore) Put(_ context.Context, org string, raw []byte) (string, bool, error) {

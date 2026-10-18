@@ -43,6 +43,8 @@ type PrewarmReq struct {
 	// policy has l2 does.
 	L2       bool  `json:"l2"`
 	MaxBytes int64 `json:"maxBytes,omitempty"`
+	// Format is the volume's storage format (Policy.Format).
+	Format int `json:"format,omitempty"`
 	// Drop evicts the image's blocks from L1 instead (pinned ones stay): a
 	// benchmark's way to make this host cold for the volume again.
 	Drop bool `json:"drop,omitempty"`
@@ -89,7 +91,7 @@ const prewarmTimeout = 5 * time.Minute
 func (d *Daemon) prewarmOpened(vm VolMount) {
 	ctx, cancel := context.WithTimeout(d.ctx, prewarmTimeout)
 	defer cancel()
-	res, err := d.Prewarm(ctx, PrewarmReq{OrgID: vm.OrgID, VolumeID: vm.VolumeID, Commit: vm.Commit, L2: vm.Policy.L2})
+	res, err := d.Prewarm(ctx, PrewarmReq{OrgID: vm.OrgID, VolumeID: vm.VolumeID, Commit: vm.Commit, L2: vm.Policy.L2, Format: vm.Policy.Format})
 	if err != nil {
 		log.Printf("[vold] prewarm %s/g%d (%s): %v", vm.MountID, vm.Generation, vm.Commit.CommitID, err)
 		return
@@ -192,7 +194,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	if mx := d.l1.Max(); mx > 0 && budget > mx/4 {
 		budget = mx / 4
 	}
-	lctx := d.lane(ctx, "pw/"+req.VolumeID)
+	lctx := d.format(d.lane(ctx, "pw/"+req.VolumeID), req.Format)
 	var (
 		next                         atomic.Int64
 		local, fetched, failed, skip atomic.Int64
@@ -299,7 +301,7 @@ func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off
 		n := min(int64(len(p)), BlockSize-in)
 		if s := m.Blocks[blk]; s.IsZero() {
 			clear(p[:n])
-		} else if _, err := d.readBlock(lctx, req.OrgID, s, p[:n], in, req.L2); err != nil {
+		} else if _, err := d.readBlock(d.format(lctx, req.Format), req.OrgID, s, p[:n], in, req.L2); err != nil {
 			return err
 		}
 		p, off = p[n:], off+n

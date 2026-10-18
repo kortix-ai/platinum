@@ -253,6 +253,8 @@ func runVoldChild() {
 			captureErr(err, where, tags)
 		},
 		Lane: volimg.WithLane,
+		// Format 2 volumes read recipes first (volimg/chunkstore.go).
+		Format: volimg.WithFormat,
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,
@@ -736,8 +738,10 @@ func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
+		body["volChunkV"] = vold.VolChunkV
 	} else {
 		body["volPrewarmV"] = 0
+		body["volChunkV"] = 0
 	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp
