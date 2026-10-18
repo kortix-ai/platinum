@@ -40,7 +40,10 @@ PRESETS = [
     {"id": "resume-storm-vs-everything", "name": "resume storm vs everything",
      "spec": {"target": "lane", "duration_s": 900, "label": "resume storm vs every workflow",
               "load": [{"gen": "C2", "intensity": 1.0}],
-              "workflows": ["W1", "W5", "W6", "W7", "W8", "W9", "W12", "W16"], "checks": ["lifecycle.create_exec_delete"], "reps": 3}},
+              "workflows": ["W1", "W5", "W6", "W7", "W8", "W9", "W12", "W16"], "checks": ["lifecycle.create_exec_delete"], "reps": 3,
+              # 1 GB boxes: C2 'large' is 40 boxes, and at kortix-twin's 4 vCPU that is 160 vCPU on a lane
+              # of 2 x 40, so 23 were refused and the victims graded the lane being full (2026-10-18).
+              "template": "pt-base"}},
     {"id": "cp-deploy-under-load", "name": "CP deploy under load (lane only)",
      "spec": {"target": "lane", "duration_s": 600, "label": "CP blue-green under the prod mix",
               "load": [{"gen": "C16", "intensity": 1.0}, {"gen": "mix", "rate_x": 1.0}],
