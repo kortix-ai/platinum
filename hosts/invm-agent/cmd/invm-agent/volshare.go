@@ -21,7 +21,9 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/kortix-ai/platinum/hosts/invm-agent/internal/nodefsrelay"
 	"github.com/mdlayher/vsock"
@@ -69,6 +71,7 @@ var (
 		}
 	}
 	volShareMountRelay = func(o nodefsrelay.Options) (*nodefsrelay.Relay, error) { return nodefsrelay.Mount(o) }
+	volShareSeal       = volShareSetImmutable
 	volShareFusePath   = "/dev/fuse"
 )
 
@@ -148,9 +151,20 @@ func doVolShareMount(r req) resp {
 	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
+	// The mount point is sealed (immutable) for as long as the share is ours.
+	// Between a relay that gave up being taken off and its replacement going
+	// on (a resume elsewhere, a host-agent restart), the path is the root
+	// disk's own directory: a write there would succeed and never reach the
+	// volume. Sealed, it fails (EPERM), and a writer that retries reaches the
+	// share once it is back. The P7 move gate lost exactly the first append
+	// after each move that way, into /shared/log on the root disk.
+	if err := volShareSeal(r.MountPath, true); err != nil {
+		fmt.Fprintf(os.Stderr, "invm-agent: seal node share mount point %s: %v\n", r.MountPath, err)
+	}
 	rl, err := volShareMountRelay(nodefsrelay.Options{Target: r.MountPath, ReadOnly: r.ReadOnly, Attachment: r.AttachmentID,
 		Dial: volShareDial, HandshakeTimeout: 10 * time.Second})
 	if err != nil {
+		_ = volShareSeal(r.MountPath, false)
 		return volFail(volErrMountFailed, err.Error())
 	}
 	volShares[r.MountPath] = &volShareMount{attachment: r.AttachmentID, readOnly: r.ReadOnly, relay: rl}
@@ -186,5 +200,44 @@ func doVolShareUnmount(r req) resp {
 	// Close tells the host, aborts the connection and detaches the mount.
 	cur.relay.Close()
 	delete(volShares, r.MountPath)
+	// The share is gone for good: the directory is the guest's again (a
+	// private disk may be mounted there next, or a process may use it).
+	if err := volShareSeal(r.MountPath, false); err != nil {
+		fmt.Fprintf(os.Stderr, "invm-agent: unseal %s: %v\n", r.MountPath, err)
+	}
 	return resp{OK: true}
+}
+
+// FS_IOC_GETFLAGS / FS_IOC_SETFLAGS (64-bit) and FS_IMMUTABLE_FL.
+const (
+	fsIocGetFlags = 0x80086601
+	fsIocSetFlags = 0x40086602
+	fsImmutableFl = 0x00000010
+)
+
+// volShareSetImmutable sets or clears the immutable flag of a directory:
+// nothing, root included, can create, remove or rename an entry in it. A
+// file system mounted on it is unaffected. Only for a directory that is not
+// a mount point itself (it must be the root disk's directory, not a share).
+func volShareSetImmutable(dir string, on bool) error {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	var flags int
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), fsIocGetFlags, uintptr(unsafe.Pointer(&flags))); e != 0 {
+		return e
+	}
+	want := flags &^ fsImmutableFl
+	if on {
+		want = flags | fsImmutableFl
+	}
+	if want == flags {
+		return nil
+	}
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), fsIocSetFlags, uintptr(unsafe.Pointer(&want))); e != 0 {
+		return e
+	}
+	return nil
 }

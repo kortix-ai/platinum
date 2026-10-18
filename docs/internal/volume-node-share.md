@@ -844,6 +844,20 @@ back to the source like any migration. The rehome runs in this order:
 5. Without node share across nodes, the target may open a replica only once
    the source's has closed, so the move waits for that close (up to 30 s).
 
+**The lost first append (guest).** The P7 gate lost one acknowledged
+append every few moves, always the writer's first successful one after the
+move. Each lost line went to another inode: the root disk's own `/shared/log`.
+The relay that was refused on the new host was taken off before its
+replacement mounted, and for that moment `/shared` was a plain directory on the
+root disk. An `open(O_CREAT|O_APPEND)` there succeeded, so the next append went
+back to the share without the line. The in-VM agent now seals the mount point
+directory (`FS_IMMUTABLE_FL`) before the share mounts and unseals it when the
+share is unmounted for good. A write in the gap fails with `EPERM`, and a
+writer that retries reaches the share once it is back. The same gap existed
+on a same-host resume and after a host-agent restart. The control-plane
+catch-up conditions (#1732, #1740) stay. The settle wait of #1745, which
+assumed a sync landing after the resume, is reverted.
+
 **Host (`vol_v` 11).**
 
 - The image's share record (`vol-shares.json`) travels in the S3 sidecar.
