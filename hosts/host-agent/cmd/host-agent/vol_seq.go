@@ -35,11 +35,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
@@ -90,6 +92,10 @@ type volSeqRep struct {
 	ver          *volseq.Versions
 	prod         *volseq.Producer
 	app          *volseq.Applier
+
+	placeMu sync.Mutex
+	placeQ  []vold.AdoptEntry
+	placing bool
 
 	idxMu  sync.Mutex
 	idx    *volimg.Index
@@ -268,6 +274,7 @@ func (h *volSeqHost) start(ri vold.ReplicaInfo) {
 		r.gen = ri.Epoch
 	}
 	fs := volSeqFS{HostFS: volseq.HostFS{Root: root}, id: r.id}
+	go fs.sweepTemps()
 	r.prod = volseq.NewProducer(volseq.ProducerConfig{
 		ReplicaID: r.id, Epoch: r.epoch, Boot: h.boot, FS: fs, Versions: r.ver, Hooks: volSeqHooks{r}, Signal: h.signal,
 		Logf: log.Printf,
@@ -451,23 +458,35 @@ type volSeqFS struct {
 
 func (f volSeqFS) abs(rel string) string { return filepath.Join(f.Root, rel) }
 
-func (f volSeqFS) WriteTemp(p string, data []byte, m volseq.Meta) (string, volseq.Stat, error) {
-	tmp, st, err := f.HostFS.WriteTemp(p, data, m)
-	if err == nil {
-		volNoteStaged(f.id, []string{f.abs(tmp)}, true)
+// sweepTemps removes stream temp files an earlier agent left in the replica
+// (it died between a write and its rename), once per replica per agent: a
+// file named .pt-repl.seq*.tmp older than a minute. Commits, merges and
+// syncs ignore those names meanwhile.
+func (f volSeqFS) sweepTemps() {
+	cut := time.Now().Add(-time.Minute)
+	n := 0
+	_ = filepath.WalkDir(f.Root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasPrefix(name, volseq.TempPrefix) || !strings.HasSuffix(name, volseq.TempSuffix) || !d.Type().IsRegular() {
+			return nil
+		}
+		// By ctime: a temp file's mtime is the writer's, and may be old.
+		if fi, err := d.Info(); err == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && time.Unix(st.Ctim.Sec, st.Ctim.Nsec).Before(cut) && os.Remove(p) == nil {
+				n++
+			}
+		}
+		return nil
+	})
+	if n > 0 {
+		log.Printf("[host-agent] vol-seq: %s: removed %d orphaned stream temp files", f.id, n)
 	}
-	return tmp, st, err
-}
-
-func (f volSeqFS) RenameOver(tmp, p string, expect volseq.Stat) (bool, error) {
-	ok, err := f.HostFS.RenameOver(tmp, p, expect)
-	volNoteStaged(f.id, []string{f.abs(tmp)}, false)
-	return ok, err
-}
-
-func (f volSeqFS) RemoveTemp(tmp string) {
-	f.HostFS.RemoveTemp(tmp)
-	volNoteStaged(f.id, []string{f.abs(tmp)}, false)
 }
 
 // ---- what the producer asks the host ----
@@ -569,9 +588,14 @@ func (t volSeqTarget) Begin(ctx context.Context, paths []string) (func(), error)
 		return nil, errVolUnavailable
 	}
 	st := volseq.StagesOf(ctx)
-	tg := time.Now()
-	release := volFileGateStream(t.r.id)
-	st.Add("gate", tg)
+	// No file gate: a change-log run or a sync holds the replica's for
+	// seconds at a time (Development, P3), and a stream apply has nothing to
+	// wait for there. Every write of each side is guarded (a rename lands
+	// only over exactly the version it was decided against), the shared
+	// synced files are only ever written under the gate (volSyncedNote), and
+	// a sync in progress still learns which paths the stream wrote and
+	// leaves them alone.
+	release := func() {}
 	volLogTouch(t.r.id, paths)
 	// A stream holder (vold.StreamHolderPrefix): vold makes it wait only for
 	// a commit in flight to switch epochs, not for its upload.
@@ -615,72 +639,189 @@ func (t volSeqTarget) Adopt(ctx context.Context, recs []volseq.Record) error {
 	return c.Adopt(ctx, t.r.id, t.r.gen, volSeqAdoptEntries(recs, time.Now().UnixMilli()))
 }
 
-// Placed: the copies in place go to vold, and to where the replica's syncs
-// and change-log runs look for the host's own copies.
+// Placed: the copies in place go to where the replica's syncs and
+// change-log runs look for the host's own copies (its log records now, its
+// synced files at the next take of its gate), and to vold in the background:
+// a placement report only decides whether a copy the guest later removes is
+// carried as a removal, and vold's records can take seconds to save under
+// write load (each one rewrites the mount's record files).
 func (t volSeqTarget) Placed(ctx context.Context, recs []volseq.Record) {
-	c := volClient()
 	var files []volseq.Record
-	for _, r := range recs {
-		if !r.Gone && !r.Dir && !r.Pending {
-			files = append(files, r)
-		}
-	}
-	if c != nil && len(files) > 0 {
-		volPlaced(ctx, c, t.r.id, t.r.gen, volSeqAdoptEntries(files, time.Now().UnixMilli()))
-	}
-	synced, _ := volSynced.LoadOrStore(t.r.id, map[string]volSyncedFile{})
-	done := synced.(map[string]volSyncedFile)
 	notes := map[string]volLogRec{}
 	now := time.Now()
 	for _, r := range recs {
 		vid, err := volimg.ParseULID(r.Vid)
 		switch {
 		case r.Gone:
-			delete(done, r.Path)
+			volSyncedNote(t.r.id, r.Path, volSyncedFile{}, true)
 			if err == nil && !r.Dir {
 				notes[r.Path] = volLogRec{op: "del", vid: vid, at: now}
 			}
 		case !r.Dir && err == nil:
-			done[r.Path] = volSyncedFile{vid: vid, raw: volseq.StatLine(r.At)}
+			volSyncedNote(t.r.id, r.Path, volSyncedFile{vid: vid, raw: volseq.StatLine(r.At)}, false)
 			notes[r.Path] = volLogRec{op: "put", vid: vid, at: now}
+		}
+		if !r.Gone && !r.Dir && !r.Pending {
+			files = append(files, r)
 		}
 	}
 	volLogNoteRecs(t.r.id, notes)
+	if len(files) > 0 {
+		t.r.placeLater(volSeqAdoptEntries(files, time.Now().UnixMilli()))
+	}
+}
+
+// placeLater reports placed copies to vold in order, off the stream's path.
+func (r *volSeqRep) placeLater(entries []vold.AdoptEntry) {
+	r.placeMu.Lock()
+	r.placeQ = append(r.placeQ, entries...)
+	run := !r.placing
+	r.placing = true
+	r.placeMu.Unlock()
+	if !run {
+		return
+	}
+	go func() {
+		for {
+			r.placeMu.Lock()
+			q := r.placeQ
+			r.placeQ = nil
+			if len(q) == 0 {
+				r.placing = false
+				r.placeMu.Unlock()
+				return
+			}
+			r.placeMu.Unlock()
+			if c := volClient(); c != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				volPlaced(ctx, c, r.id, r.gen, q)
+				cancel()
+			}
+		}
+	}()
 }
 
 // Base, for a path the table has no record of: a sync's or a run's copy
 // still exactly as written, the log's removal, or the committed version
 // the replica still has untouched (vol_logapply.go volLogCurOf), and a
 // folder the committed index has too.
+//
+// Not the replica's synced files: they are the gate holder's, and the stream
+// takes no gate. The host's other writers' copies are in the stream's table
+// already (volSeqHostPut, volSeqHostGone). A path with nothing there and no
+// record is nothing (a guest removal would be on record), so the index, a
+// read that can go to S3, is only asked about a path that has something.
 func (t volSeqTarget) Base(p string, st volseq.Stat) (string, bool) {
+	if !st.Exists {
+		if rec, ok := volLogRecFor(t.r.id, p); ok && rec.op == "put" {
+			return "", false // the log put something here that is gone: not ours to vouch for
+		}
+		return "", true
+	}
 	idx := t.r.index(context.Background())
 	if idx == nil {
 		return "", false
 	}
-	l := volLocal{exists: st.Exists, isDir: st.IsDir(), size: st.Size, ino: st.Ino, mtimeNs: st.MtimeNs, mtimeMs: st.MtimeNs / 1e6}
-	if st.Exists {
-		l.raw = volseq.StatLine(st)
+	e, ok, err := idx.Lookup(context.Background(), p)
+	if err != nil || !ok {
+		return "", false
 	}
 	if st.IsDir() {
-		e, ok, err := idx.Lookup(context.Background(), p)
-		if err == nil && ok && e.Type == volimg.TypeDir {
+		if e.Type == volimg.TypeDir {
 			return volimg.VidString(e.Vid), true
 		}
 		return "", false
 	}
-	synced, _ := volSynced.LoadOrStore(t.r.id, map[string]volSyncedFile{})
-	return volLogCurOf(context.Background(), t.r.id, idx, synced.(map[string]volSyncedFile), p, l)
+	l := volLocal{exists: true, size: st.Size, ino: st.Ino, mtimeNs: st.MtimeNs, mtimeMs: st.MtimeNs / 1e6, raw: volseq.StatLine(st)}
+	if e.Type == volimg.TypeFile && l.matches(e) {
+		return volimg.VidString(e.Vid), true
+	}
+	return "", false
 }
 
 func (t volSeqTarget) Changed(paths []string) { volShareInvalidate(t.r.root, paths) }
 
-// volSeqHostWrote: a writer of this host other than the stream (a sync, a
-// change-log run) put or removed path in the replica: the stream's record
-// of it is not current any more.
-func volSeqHostWrote(mountID string, paths ...string) {
+// volSeqHostPut: another writer of this host (a sync, a change-log run) put
+// vid at path, its copy's stat line raw: the stream's table follows, so the
+// stream knows the copy without reading the synced files (the gate's).
+func volSeqHostPut(mountID, path string, vid [16]byte, raw string) {
+	r := volSeq.streaming(mountID)
+	if r == nil {
+		return
+	}
+	l := volParseLocal(raw)
+	if !l.exists || l.isDir || l.mtimeNs == 0 {
+		r.ver.Forget(path)
+		return
+	}
+	r.ver.Set(path, volseq.Version{Vid: volimg.VidString(vid), At: volseq.Stat{Exists: true, Type: 0o100000, Size: l.size, Ino: l.ino, MtimeNs: l.mtimeNs}})
+}
+
+// volSeqHostNoted: the change log put vid at path. A record of the stream's
+// for that vid (the copy volSeqHostPut saw placed) stays; any other is not
+// current any more (a move's, a folder op's).
+func volSeqHostNoted(mountID, path string, vid [16]byte) {
+	r := volSeq.streaming(mountID)
+	if r == nil {
+		return
+	}
+	if v, ok := r.ver.Get(path); ok && !v.Gone && v.Vid == volimg.VidString(vid) {
+		return
+	}
+	r.ver.Forget(path)
+}
+
+// volSeqHostGone: another writer of this host removed vid at path.
+func volSeqHostGone(mountID, path string, vid [16]byte) {
 	if r := volSeq.streaming(mountID); r != nil {
-		for _, p := range paths {
-			r.ver.Forget(p)
+		r.ver.Set(path, volseq.Version{Gone: true, Vid: volimg.VidString(vid)})
+	}
+}
+
+// The stream's notes for a replica's synced files. The map is the file
+// gate holder's (every sync and change-log run reads and writes it under
+// the gate), and the stream takes no gate: its notes wait here and go in
+// whenever anyone takes the gate (volFileGateT.lock), before that one reads
+// the map. Until then a sync takes a stream copy for the guest's and leaves
+// it alone, which is the safe way round.
+var (
+	volSyncedPendMu sync.Mutex
+	volSyncedPend   = map[string]map[string]volSyncedPending{}
+)
+
+type volSyncedPending struct {
+	f    volSyncedFile
+	gone bool
+}
+
+func volSyncedNote(mountID, path string, f volSyncedFile, gone bool) {
+	volSyncedPendMu.Lock()
+	defer volSyncedPendMu.Unlock()
+	m := volSyncedPend[mountID]
+	if m == nil {
+		m = map[string]volSyncedPending{}
+		volSyncedPend[mountID] = m
+	}
+	m[path] = volSyncedPending{f: f, gone: gone}
+}
+
+// volSyncedTake moves the stream's notes into the mount's synced files.
+// Called holding the mount's file gate.
+func volSyncedTake(mountID string) {
+	volSyncedPendMu.Lock()
+	m := volSyncedPend[mountID]
+	delete(volSyncedPend, mountID)
+	volSyncedPendMu.Unlock()
+	if len(m) == 0 {
+		return
+	}
+	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
+	done := synced.(map[string]volSyncedFile)
+	for p, n := range m {
+		if n.gone {
+			delete(done, p)
+		} else {
+			done[p] = n.f
 		}
 	}
 }

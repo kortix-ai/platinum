@@ -731,14 +731,6 @@ func (g *volLogGate) between() {
 	if volMountOpWanted(g.mountID) || time.Since(g.since) >= volLogGateSlice && fg.othersWaiting() {
 		fg.unlockForOthers()
 		g.release = nil
-		return
-	}
-	if fg.streamWaiting() {
-		// A sequencer-stream apply (vol_seq.go): one short batch, a fresh
-		// edit of another node's. It goes now; the run takes the gate back
-		// for its next batch.
-		fg.unlock()
-		g.release = nil
 	}
 }
 

@@ -179,52 +179,68 @@ func TestVolSeqEntryOfTheLog(t *testing.T) {
 	}
 }
 
-// A stream apply waits for no change-log run: the run lets go between two
-// of its batches, and a sync between two of its steps.
-func TestVolSeqStreamGoesBeforeALogRunAndASyncStep(t *testing.T) {
-	id := "vnr_GATETEST"
-	waiting := func() bool { return volFileGateOf(id).streamWaiting() }
-	took := func() chan struct{} {
-		got := make(chan struct{})
-		go func() { rel := volFileGateStream(id); close(got); rel() }()
-		deadline := time.Now().Add(2 * time.Second)
-		for !waiting() {
-			if time.Now().After(deadline) {
-				t.Fatal("the stream apply never waited")
-			}
-			time.Sleep(time.Millisecond)
-		}
-		return got
+// The stream takes no file gate: what it notes for the replica's synced
+// files waits, and goes in when anyone next takes the gate, before they read
+// the map.
+func TestVolSeqNotesReachTheSyncedFilesAtTheNextGate(t *testing.T) {
+	id := "vnr_NOTETEST"
+	vid := [16]byte{1, 2, 3}
+	volSyncedNote(id, "a", volSyncedFile{vid: vid, raw: "3|9|regular file|x"}, false)
+	volSyncedNote(id, "b", volSyncedFile{}, true)
+	synced, _ := volSynced.LoadOrStore(id, map[string]volSyncedFile{})
+	done := synced.(map[string]volSyncedFile)
+	done["b"] = volSyncedFile{raw: "old"}
+	if _, ok := done["a"]; ok {
+		t.Fatal("a note reached the map without the gate")
 	}
+	release := volFileGate(id)
+	if done["a"].vid != vid {
+		t.Fatalf("the note is not in the map once the gate is taken: %+v", done)
+	}
+	if _, ok := done["b"]; ok {
+		t.Fatal("a removal note did not remove")
+	}
+	release()
+	// The change log's batches take it the same way.
+	volSyncedNote(id, "c", volSyncedFile{vid: vid}, false)
+	release = volFileGateLog(id)
+	if done["c"].vid != vid {
+		t.Fatal("not taken by a change-log batch's gate")
+	}
+	release()
+}
 
-	// A change-log run holding the gate across its batches.
-	g := volLogGate{mountID: id}
-	g.take()
-	got := took()
-	select {
-	case <-got:
-		t.Fatal("took a gate the run holds")
-	case <-time.After(20 * time.Millisecond):
+// The host's other writers' copies (a sync, a change-log run) go into the
+// stream's table as they are placed, with the stat line they were placed
+// with, so the stream knows them without reading the synced files.
+func TestVolSeqKnowsTheOtherWritersCopies(t *testing.T) {
+	h, r, root := testSeqHost(t)
+	volSeq.mu.Lock()
+	volSeq.reps[r.id] = r
+	volSeq.mu.Unlock()
+	t.Cleanup(func() { volSeq.mu.Lock(); delete(volSeq.reps, r.id); volSeq.mu.Unlock() })
+	_ = h
+	if err := os.WriteFile(filepath.Join(root, "f"), []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	g.between()
-	select {
-	case <-got:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the run did not let the stream apply go")
+	st, _ := volseq.HostFS{Root: root}.Lstat("f")
+	vid := [16]byte{9, 9}
+	volSeqHostPut(r.id, "f", vid, volseq.StatLine(st))
+	v, ok := r.ver.Get("f")
+	if !ok || v.Vid != volimg.VidString(vid) || !v.At.Same(st) {
+		t.Fatalf("%+v %v vs %+v", v, ok, st)
 	}
-	g.take() // the run's next batch takes it back
-	g.drop()
-
-	// A sync step: it lets the stream apply in at its next yield.
-	rel := volFileGate(id)
-	got = took()
-	if !volFileGateYield(id) {
-		t.Fatal("the sync did not yield")
+	// The log noting that same version keeps it; another one drops it.
+	volSeqHostNoted(r.id, "f", vid)
+	if _, ok := r.ver.Get("f"); !ok {
+		t.Fatal("dropped on its own version")
 	}
-	select {
-	case <-got:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the stream apply did not get in")
+	volSeqHostNoted(r.id, "f", [16]byte{7})
+	if _, ok := r.ver.Get("f"); ok {
+		t.Fatal("kept a record another version replaced")
 	}
-	rel()
+	volSeqHostGone(r.id, "g", vid)
+	if g, _ := r.ver.Get("g"); !g.Gone {
+		t.Fatal("a removal is not on record")
+	}
 }

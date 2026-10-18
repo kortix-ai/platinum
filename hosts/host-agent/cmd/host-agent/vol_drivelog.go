@@ -624,11 +624,13 @@ func volLogNote(mountID string, recs map[string]volLogRec) {
 	if len(recs) == 0 {
 		return
 	}
-	paths := make([]string, 0, len(recs))
-	for p := range recs {
-		paths = append(paths, p)
+	for p, r := range recs {
+		if r.op == "del" {
+			volSeqHostGone(mountID, p, r.vid)
+		} else {
+			volSeqHostNoted(mountID, p, r.vid)
+		}
 	}
-	volSeqHostWrote(mountID, paths...)
 	volLogNoteRecs(mountID, recs)
 }
 

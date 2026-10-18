@@ -681,8 +681,7 @@ replica's change-log runs:
   replica's sync and its next commit treat it as the host's copy, never as the
   guest's.
 - The replica's guests are told (`volShareInvalidate`).
-- A stream apply takes the replica's file gate ahead of the change log's own
-  batches, and a change-log run or a sync lets it in between two of its steps.
+- A stream apply takes no file gate (see "The file gate" below).
 
 **Linked commits.** The writer's commit later appends the same change under the
 commit's version. When that commit row has exactly the bytes and metadata of
@@ -901,3 +900,30 @@ node share across nodes on for its org):
   cold-boots, the record travels in the sidecar, prompt remounts.
 
 The Development gate is `verify/good-volumes/e2e/fanout/node-share-move.ts`.
+
+**The file gate.** With the commit hold fixed, the stage timings showed the
+next tail under parallel P2 traffic (the P7 move gate on the same hosts):
+`gate=` 0.1–3.1 s on single-entry pushes, cross p99 0.25–7.2 s. The stream
+took the replica's file gate, which a change-log run or a sync holds through
+whole steps: jailed shell renames, index loads, guest staging. The stream
+does not need it:
+
+- every write on either side is guarded (a rename lands only over exactly
+  the version it was decided against);
+- a sync in progress still learns which paths the stream wrote
+  (`volLogTouch`) and leaves them alone;
+- the replica's synced files are the gate holder's map, so the stream's notes
+  for it wait and go in whenever anyone next takes the gate
+  (`volSyncedTake`); until then a sync takes a stream copy for the guest's
+  and leaves it, the safe way round;
+- the host's other writers' copies are mirrored into the stream's own table
+  as they are placed (`volSeqHostPut`, `volSeqHostGone`), so the stream reads
+  neither the synced files nor, for a path with nothing on it, the index.
+
+vold's placement report moved off the path too (it only decides whether a
+copy a guest later removes is carried as a removal). vold rewrites the
+mount's whole record files (`adopt.json`, the log-applied records) under its
+record lock on every record, placement and settled commit. Under the write
+load of a commit's upload, that write is what a `record=7572` push waited
+behind. The record before the rename stays on the path: it is what keeps the
+copy out of the replica's next commit.
