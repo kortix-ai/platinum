@@ -409,7 +409,27 @@ var volShareRemountSettle = 3 * time.Second
 // whose session this agent no longer has, aborted its mount) and reports
 // each one mounted.
 func volShareRemountAndReport(sandboxID string) {
-	time.Sleep(volShareRemountSettle)
+	volShareRemountAfter(sandboxID, volShareRemountSettle)
+}
+
+// volShareMovedRemounts is when a moved image's shares are mounted again
+// after its restore. Its relay is refused at its first redial, which comes
+// within a few hundred ms of the restore, so the first try usually replaces
+// it; the later ones catch a relay still redialing at the earlier one (the
+// guest keeps a live relay, and would be left with an aborted mount).
+var volShareMovedRemounts = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 2 * time.Second}
+
+// volShareRemountMoved re-issues every guest mount of a sandbox whose image's
+// shares moved here, at volShareMovedRemounts. Each call is idempotent: a
+// relay still serving is kept.
+func volShareRemountMoved(sandboxID string) {
+	for _, d := range volShareMovedRemounts {
+		volShareRemountAfter(sandboxID, d)
+	}
+}
+
+func volShareRemountAfter(sandboxID string, settle time.Duration) {
+	time.Sleep(settle)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	atts, errs := volShareMountAll(ctx, sandboxID)
@@ -509,29 +529,66 @@ func volShareSnapshot(sandboxID, snapDir string) {
 }
 
 // volShareDetachedFromImage names an attachment the memory image has
-// mounted that this boot's set does not have as it was (detached, drained
-// to private, or moved off its replica's host): restored, the guest would
-// keep a share mounted that nothing serves, at a path a private mount now
-// needs. Such an image cold-boots. "" when every one is still served here.
+// mounted that this boot's set does not serve (detached, or drained to
+// private): restored, the guest would keep a share mounted that nothing
+// serves, at a path a private mount now needs. Such an image cold-boots. ""
+// when every one is still served here.
+//
+// An attachment that moved to another replica of the same volume (a
+// cross-host move, P7: the control plane rehomed it onto this host's
+// replica) is still served: same volume, path, subdir and mode. Its relay's
+// session stayed on the old host, so it is refused here and mounted again
+// (volShareMovedInImage, volAfterRestore).
 func volShareDetachedFromImage(sandboxID, snapDir string) string {
-	b, err := os.ReadFile(filepath.Join(snapDir, volShareSnapFile))
-	if err != nil {
-		return ""
-	}
-	var img []volShareAtt
-	if json.Unmarshal(b, &img) != nil {
-		return ""
-	}
+	img := volShareImage(snapDir)
 	have := map[string]volShareAtt{}
 	for _, a := range volSharesOf(sandboxID) {
 		have[a.AttachmentID] = a
 	}
 	for _, a := range img {
-		if h, ok := have[a.AttachmentID]; !ok || h != a {
+		h, ok := have[a.AttachmentID]
+		if !ok || !volShareSameServe(h, a) {
 			return a.AttachmentID
 		}
 	}
 	return ""
+}
+
+// volShareSameServe: the two serve the same files at the same path the same
+// way, from any replica of the volume.
+func volShareSameServe(a, b volShareAtt) bool {
+	a.ReplicaID, b.ReplicaID = "", ""
+	return a == b
+}
+
+// volShareImage is the attachments a memory image has mounted (nil when it
+// has none, or the record is unreadable).
+func volShareImage(snapDir string) []volShareAtt {
+	b, err := os.ReadFile(filepath.Join(snapDir, volShareSnapFile))
+	if err != nil {
+		return nil
+	}
+	var img []volShareAtt
+	if json.Unmarshal(b, &img) != nil {
+		return nil
+	}
+	return img
+}
+
+// volShareMovedInImage: an attachment of the memory image is served here
+// from another replica than the one it was mounted from. Its session is not
+// in this hub, so the relay is refused as soon as it redials.
+func volShareMovedInImage(sandboxID, snapDir string) bool {
+	have := map[string]volShareAtt{}
+	for _, a := range volSharesOf(sandboxID) {
+		have[a.AttachmentID] = a
+	}
+	for _, a := range volShareImage(snapDir) {
+		if h, ok := have[a.AttachmentID]; ok && h.ReplicaID != a.ReplicaID && volShareSameServe(h, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // volShareStartup brings the shares of running VMs back after an agent
