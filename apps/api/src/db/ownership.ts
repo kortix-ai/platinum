@@ -74,6 +74,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  // in-flight create admissions: counted with this region's sandboxes rows
+  'sandbox_spawn_admissions',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it

@@ -66,6 +66,7 @@ import {
   hostInflightUnarchiveCount, unarchiveHomeSpillMax,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
@@ -3447,6 +3448,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is its own outage.
     let reconcileRetriesLeft = 1;
 
+    const inflightExceeded = (inflight: number, cap: number) =>
+      c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
+
+    // Decided once per request, so the in-flight admission below and the lock
+    // decision inside the transaction (and its retries) always agree.
+    const skipSpawnLock = auth.role !== 'admin' && shouldSkipSpawnLock(auth.orgId);
+
+    // THE IN-FLIGHT CAP WHEN THE SPAWN LOCK IS SKIPPED. The in-transaction count
+    // below is only race-free under the per-org lock: without it, concurrent
+    // creates cannot see each other's uncommitted rows and all of them pass (40
+    // of 40 admitted against a cap of 20 on the load lane). So a create that
+    // skips the lock is admitted HERE instead, by one short statement on its own
+    // connection that counts and records the admission atomically, and the
+    // transaction never serializes on it. The admission is consumed by the
+    // sandbox INSERT's own commit or given back in the finally below; a crashed
+    // create's admission expires. See spawnInflightGate.ts.
+    let inflightAdmissionId: string | null = null;
+    let inflightAdmissionConsumed = false;
+    // True when the admission above actually counted this create; false (the
+    // statement failed and the gate let it through) keeps the in-tx count.
+    let inflightGated = false;
+    if (skipSpawnLock) {
+      const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight);
+      if (!adm.admitted) return inflightExceeded(adm.inflight, adm.cap);
+      inflightAdmissionId = adm.id;
+      inflightGated = adm.gated;
+    }
+
     try {
     while (true) {
     // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
@@ -3485,10 +3514,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // it (unique indexes with post-tx 409/503; schedule()'s FOR UPDATE) —
         // which is exactly why the admin path skips it. Behind a fail-safe flag
         // (default OFF = always lock), skip it for such an org so its creates
-        // stop serializing. Finite-pool orgs always keep the lock. Everything
-        // else in this block (idempotency resolution, inflight + pool gates)
-        // still runs unchanged.
-        if (!shouldSkipSpawnLock(auth.orgId)) {
+        // stop serializing. Finite-pool orgs always keep the lock. The in-flight
+        // cap is NOT backstopped by anything here, so a create that skips the
+        // lock was already admitted against it before this transaction (see
+        // inflightAdmissionId above) and skips the count below. Idempotency
+        // resolution and the pool gate still run unchanged.
+        if (!skipSpawnLock) {
           const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
           await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
         }
@@ -3544,8 +3575,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // may hold RUNNING at once. 0 = unlimited (enterprise/default → skipped, so Kortix
         // is never gated). Race-safe: inside the same per-org advisory lock as the count /
         // inflight gates, so SUM+INSERT is atomic.
+        //
+        // Without the lock (skipSpawnLock) this count would race, and the create
+        // was already admitted against the cap before the transaction, so the
+        // query is not sent at all. Only if that admission could not run
+        // (inflightGated false, it failed open) does the old count still apply.
         const [inflightRows, pv] = await Promise.all([
-          tx.execute(sqlExpr`
+          inflightGated ? Promise.resolve(null) : tx.execute(sqlExpr`
             SELECT count(*)::int AS inflight FROM sandboxes
              WHERE org_id = ${auth.orgId}
                AND deleted_at IS NULL
@@ -3553,8 +3589,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any,
           poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb),
         ]);
-        const inflight = inflightRows[0].inflight as number;
-        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
+        if (inflightRows) {
+          const inflight = inflightRows[0].inflight as number;
+          if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
+        }
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
@@ -3747,6 +3785,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // avoids an unhandled rejection.
       const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
       watermarkWrite.catch(() => {});
+      // The in-flight admission ends in the SAME commit that makes this row
+      // provisioning, so the org's in-flight count never sees both or neither.
+      // Lazy, like the INSERT: it rides the same pipelined round trip.
+      const admissionConsume = inflightAdmissionId ? consumeInflight(tx, auth.orgId, inflightAdmissionId) : null;
       // Plain path (no secret bindings, no mounts, no idempotency key): the
       // sandbox row, its billing watermark, and the host_commands enqueue below
       // are three INDEPENDENT INSERTs with no read-back, so they pipeline on the
@@ -3759,9 +3801,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && attachSet.length === 0 && preparedMounts.length === 0 && !idemKey;
       let pendingSpawnWrites: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
-        pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite]);
+        pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
       } else {
-        await Promise.all([sandboxInsert, watermarkWrite]);
+        await Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
       }
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
@@ -4010,6 +4052,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
     }), { alsoRetry: isVsockCidCollision }));
+    // Committed with the sandbox INSERT, so the admission was deleted with it.
+    // Any other outcome committed nothing that holds the slot.
+    if (outcome?.kind === 'cold') inflightAdmissionConsumed = true;
     // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
     // so the advisory lock is released and this request holds no pooled
     // connection. Retry the whole admission once — a leaked allocation dropped
@@ -4084,6 +4129,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'host saturated — could not allocate a vsock cid', code: 'capacity' }, 503);
       }
       throw e;
+    } finally {
+      // Every exit that did not commit a sandbox gives its in-flight slot back
+      // now: a refusal from inside the transaction, a shed, an error. Awaited,
+      // so the next create from this org already sees the slot free.
+      if (inflightAdmissionId && !inflightAdmissionConsumed) await releaseInflight(inflightAdmissionId);
     }
 
     // POST-COMMIT WAKE. The sandbox.create/restore_clone enqueue above runs INSIDE the
@@ -4125,9 +4175,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (outcome.kind === 'name_taken') {
       return c.json({ error: `name '${outcome.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: outcome.name }, 409);
     }
-    if (outcome.kind === 'inflight_exceeded') {
-      return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
-    }
+    if (outcome.kind === 'inflight_exceeded') return inflightExceeded(outcome.inflight, outcome.cap);
     if (outcome.kind === 'pool_exceeded') {
       const unit = outcome.resource === 'cpu' ? 'vCPU' : outcome.resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
       return c.json({

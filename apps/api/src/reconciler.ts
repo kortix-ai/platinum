@@ -2109,6 +2109,27 @@ async function cycle(): Promise<void> {
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
       }
+      // sandbox_spawn_admissions: an expired admission (a create that died
+      // between admission and commit) already stopped counting at expires_at,
+      // and the org's next create deletes it. This catches the orgs that never
+      // create again. SKIP LOCKED: never wait on a row a create is consuming.
+      try {
+        const reapedAdmissions = await db.execute(sql`
+          DELETE FROM sandbox_spawn_admissions
+           WHERE id IN (
+             SELECT id FROM sandbox_spawn_admissions
+              WHERE expires_at < NOW()
+              LIMIT 5000
+                FOR UPDATE SKIP LOCKED
+           )
+           RETURNING id
+        `);
+        if ((reapedAdmissions as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedAdmissions as any[]).length} expired in-flight admissions`);
+        }
+      } catch (e: any) {
+        console.warn(`[reconciler] in-flight admission purge err: ${e?.message ?? e}`);
+      }
     }
 
     // templates: hard-delete rows in state='deprecated' once zero sandboxes
