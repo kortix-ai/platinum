@@ -18,6 +18,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { unapplied, type Entry } from './assert-journal-applied';
+import { migrateRetrying } from './migrateRetry';
 import postgres from 'postgres';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -108,7 +109,7 @@ async function main() {
   });
   await realignRenumberedMigrations();
   const db = drizzle(lockBoundClient as any);
-  await migrate(db, { migrationsFolder });
+  await migrateRetrying(() => migrate(db, { migrationsFolder }));
   await assertNothingWasSkipped();
   console.log('[migrate] up to date');
 }
@@ -249,7 +250,7 @@ main()
   .then(() => sql.end({ timeout: 5 }))
   .then(() => process.exit(0))
   .catch(async (err) => {
-    if (err?.code === '55P03') {
+    if ((err?.code ?? err?.cause?.code) === '55P03') {
       console.error(
         `[migrate] ABORTED: could not acquire a lock within ${LOCK_TIMEOUT} (55P03 lock_not_available).\n` +
           `  Nothing was applied: the whole batch rolled back and the ledger is unchanged, so a re-run is a clean retry.\n` +
