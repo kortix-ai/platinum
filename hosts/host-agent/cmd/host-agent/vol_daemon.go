@@ -253,6 +253,8 @@ func runVoldChild() {
 			captureErr(err, where, tags)
 		},
 		Lane: volimg.WithLane,
+		// Format 2 volumes read recipes first (volimg/chunkstore.go).
+		Format: volimg.WithFormat,
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,
@@ -271,6 +273,9 @@ func runVoldChild() {
 			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1})
 			st.SetMetaFallback(volStoreMetaFallback)
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
+			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
+			// through the control plane's chunk catalog.
+			cfg.Chunks = volChunker{st: st, cat: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} }}
 		}
 	}
 	cfg.Journal = volJournal{}
@@ -736,8 +741,10 @@ func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
+		body["volChunkV"] = vold.VolChunkV
 	} else {
 		body["volPrewarmV"] = 0
+		body["volChunkV"] = 0
 	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp

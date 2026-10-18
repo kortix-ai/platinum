@@ -23,7 +23,8 @@ import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObjec
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, type CommitRecord } from './commits';
-import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment } from './format';
+import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
+import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
@@ -149,6 +150,7 @@ export async function runRetention(now = Date.now()): Promise<{ volumes: number;
     expired += toExpire.length;
   });
   const purged = await purgeExpired(now - trashMs);
+  await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
   const reaped = await reapEndedRows();
   return { volumes: vols.length, expired, purged, reaped };
@@ -319,7 +321,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
           after ? sql`(${volumes.createdAt}, ${volumes.id}) > (${after.at.toISOString()}::timestamptz, ${after.id})` : undefined))
           .orderBy(volumes.createdAt, volumes.id).limit(VOLUME_PAGE);
         if (!page.length) return;
-        yield page.map((v) => ({ id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt }));
+        yield page.map((v) => ({ id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: Number(v.volFormat ?? 1) >= 2 }));
         if (page.length < VOLUME_PAGE) return;
         const last = page[page.length - 1]!;
         after = { at: last.createdAt, id: last.id };
@@ -352,6 +354,17 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
       const body = await readObj('maps', sha);
       return body ? mapSegmentRaw(body) : null;
     },
+    // Format 2: a block's recipe, from the org or its trash (a block stored
+    // whole has none; one only on _platform is the empty image's, whole).
+    async readRecipe(sha) {
+      const body = await getObject(s3, objKey(s3.cfg, org, 'recipes', sha)) ?? await getObject(s3, trashKey(s3.cfg, org, 'recipes', sha));
+      return body ? recipePacksRaw(body) : null;
+    },
+    async chunked() {
+      const [row] = await db.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1);
+      return !!row;
+    },
+    async forgetPacks(shas) { await forgetPacks(org, shas); },
     // Held metadata and fast-acked blocks not in S3 yet are live whatever
     // the walk saw: a commit may reference them before they land.
     async held() {

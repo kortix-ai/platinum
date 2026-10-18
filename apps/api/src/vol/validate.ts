@@ -103,6 +103,22 @@ export function unpinCursor(raw: string | undefined): { commitId: string | null;
   return { commitId: null, cursor: raw };
 }
 
+/**
+ * diff cursors carry both commits the first page compared, so later pages
+ * compare the same two even when `from`/`to` name moving refs. Format
+ * `<from id>..<to id>:<gateway cursor>`.
+ */
+export function pinDiffCursor(fromId: string, toId: string, gwCursor: string | null | undefined): string | null {
+  return gwCursor ? `${fromId}..${toId}:${gwCursor}` : null;
+}
+
+export function unpinDiffCursor(raw: string | undefined): { from: string; to: string; cursor: string } | null {
+  if (!raw) return null;
+  const m = /^([^.:]+)\.\.([^.:]+):(\/.*)$/s.exec(raw);
+  if (!m || !COMMIT_ID_RE.test(m[1]!) || !COMMIT_ID_RE.test(m[2]!)) throw bad('cursor is not one this API returned');
+  return { from: m[1]!, to: m[2]!, cursor: m[3]! };
+}
+
 /** The mkfs directory every volume image carries at its root: kept on the image, never shown or written through the files API. */
 export const LOST_FOUND = 'lost+found';
 

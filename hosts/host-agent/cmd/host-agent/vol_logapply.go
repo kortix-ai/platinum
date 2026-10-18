@@ -731,6 +731,14 @@ func (g *volLogGate) between() {
 	if volMountOpWanted(g.mountID) || time.Since(g.since) >= volLogGateSlice && fg.othersWaiting() {
 		fg.unlockForOthers()
 		g.release = nil
+		return
+	}
+	if fg.streamWaiting() {
+		// A sequencer-stream apply (vol_seq.go): one short batch, a fresh
+		// edit of another node's. It goes now; the run takes the gate back
+		// for its next batch.
+		fg.unlock()
+		g.release = nil
 	}
 }
 
@@ -999,11 +1007,17 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 
 	// over reports whether the guest holds a version the entry applies over
 	// (false: it holds the latest already, or a version the merge decides).
+	// relabels: copies the guest holds as the stream version an entry is
+	// again (StreamVid): the same bytes, recorded under the entry's vid.
+	var relabels []vold.AdoptEntry
 	over := func(e *volLogEff, local volLocal) bool {
 		cur, known := volLogCurOf(ctx, a.mountID, mIdx, done, e.Path, local)
 		switch {
 		case known && e.Op == "put" && cur == e.Vid, known && e.Op == "del" && cur == "" && !local.exists:
 			return false // already there
+		case known && e.Op == "put" && e.StreamVid != "" && cur == e.StreamVid && local.exists && !local.isDir && local.raw != "":
+			relabels = append(relabels, vold.AdoptEntry{Path: e.Path, Vid: e.Vid, Size: local.size, MtimeMs: local.mtimeMs, Ino: local.ino, LogAt: time.Now().UnixMilli()})
+			return false
 		case !known || !e.bases[cur]:
 			n["kept"]++ // the guest's own version, or another base: the merge decides
 			return false
@@ -1086,6 +1100,28 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			}
 		}
 		volLogNote(a.mountID, applied)
+	}
+	if len(relabels) > 0 {
+		release, err := a.hold(ctx)
+		if err != nil {
+			return err
+		}
+		err = c.Adopt(ctx, a.mountID, a.gen, relabels)
+		release()
+		if err != nil {
+			return fmt.Errorf("logapply: record relabelled copies: %w", err)
+		}
+		recs := map[string]volLogRec{}
+		for _, r := range relabels {
+			vid, perr := volimg.ParseULID(r.Vid)
+			if perr != nil {
+				continue
+			}
+			done[r.Path] = volSyncedFile{vid: vid, raw: locals[r.Path].raw}
+			recs[r.Path] = volLogRec{op: "put", vid: vid, at: time.Now()}
+			n["applied"]++
+		}
+		volLogNote(a.mountID, recs)
 	}
 	if len(items) == 0 {
 		return nil

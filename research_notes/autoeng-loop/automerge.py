@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Self-merge with an end-to-end verdict on Dev (owner, 2026-10-18: "be autonomous, self merge, e2e").
+
+  python3 automerge.py              # one pass: verify pending merges on Dev, then merge what is ready
+  python3 automerge.py --dry-run    # say what a pass would do, change nothing
+
+A pass:
+1. VERIFY every merge still waiting for its verdict. Once Dev's control plane (and, for host
+   code, every Dev host agent) runs a main build that contains it, and the Dev regression watch
+   (giga devwatch, /var/lib/bench-suite/giga-dev-regressions.json on the bench CP) has compared
+   that build with the one before:
+     - PASS when no check newly fails after devwatch's own retry;
+     - otherwise each newly failing check runs twice more on Dev. Any pass makes it flaky (noted,
+       no action). Still failing in a range that holds only our merges: open a revert PR (git
+       revert of the squash commit) and merge it once its CI is green. A range with someone
+       else's commits is reported, never reverted.
+2. MERGE what ship.py says is ready ("merge to main…", CI green; never a BLOCKED row), squashed
+   with an explicit subject and body, so no Co-authored-by trailer (and never Claude attribution)
+   reaches main. At most ONE behaviour-changing merge waits for its Dev verdict at a time, so a
+   regression names one PR; merges marked `noop` in ship_track.json (flag off, env unset) go
+   alongside. At most 3 merges per pass.
+
+Prod is untouched: promotions and host rolls keep their own gates (ship.py, pae wins).
+State: automerge_state.json. Log: automerge.jsonl (one line per decision).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+STATE = os.path.join(HERE, "automerge_state.json")
+LOG = os.path.join(HERE, "automerge.jsonl")
+TRACK = os.path.join(HERE, "ship_track.json")
+BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "BatchMode=yes", "root@78.232.61.137"]
+DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+          "ubuntu@151.115.144.133"]
+MAX_MERGES = 3
+STALE_H = 4  # a merge whose Dev build has not landed after this long is reported
+
+
+def run(argv, cwd=REPO, inp=None, timeout=300, check=False):
+    r = subprocess.run(argv, cwd=cwd, input=inp, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        raise RuntimeError(f"{argv[0]} {' '.join(argv[1:3])}: {r.stderr.strip()[:300]}")
+    return r.stdout
+
+
+def git(*a, **kw):
+    return run(["git", *a], **kw)
+
+
+def is_ancestor(a, b):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=REPO, capture_output=True).returncode == 0
+
+
+def log(**row):
+    row["ts"] = time.time()
+    with open(LOG, "a") as f:
+        f.write(json.dumps(row) + "\n")
+    print(json.dumps(row), flush=True)
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {"pending": [], "reverts": [], "verdicts": []}
+
+
+def save_state(s):
+    tmp = STATE + ".tmp"
+    json.dump(s, open(tmp, "w"), indent=1)
+    os.replace(tmp, STATE)
+
+
+def dev_versions():
+    """(CP sha, [host agent shas]) Dev runs now, as 12-char git prefixes; None when unreadable."""
+    cp = run(DEV_CP + ["sudo journalctl -u 'platinum-control-plane@*' --since '-6h' --no-pager -o cat | "
+                       "grep -oE 'source-version = git:[0-9a-f]+' | tail -1 | sed 's/.*git://'"]).strip() or None
+    rows = run(DEV_CP + ["sudo sh -c '. /etc/platinum.env; psql \"$DATABASE_URL\" -At'"],
+               inp="BEGIN READ ONLY;\nselect agent_version from hosts where state = 'ready';\nROLLBACK;\n")
+    hosts = [r.split("git:")[-1] for r in rows.splitlines() if r.startswith("git:")]
+    return cp, hosts
+
+
+def devwatch():
+    out = run(BENCH + ["cat /var/lib/bench-suite/giga-dev-regressions.json"])
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None
+    for k in ("newly_failing", "newly_passing", "flaky", "known"):
+        if isinstance(d.get(k), str):  # older writers stored a repr
+            try:
+                import ast
+                d[k] = ast.literal_eval(d[k])
+            except (ValueError, SyntaxError):
+                d[k] = []
+    return d
+
+
+def recheck(check, n=2):
+    """Run one giga check n more times on Dev; returns the list of statuses."""
+    got = []
+    for _ in range(n):
+        out = run(BENCH + [f"cd /opt/giga && timeout 1500 python3 giga.py run --target dev --check {check} "
+                           f"--cost light,heavy --label automerge-recheck --out /var/lib/giga/automerge-recheck.jsonl"],
+                  timeout=1600)
+        m = re.search(r"^(PASS|FAIL|ERROR|SKIP)\s+" + re.escape(check), out, re.M)
+        got.append(m.group(1).lower() if m else "unknown")
+    return got
+
+
+def range_commits(frm, to):
+    """Commits in frm..to that can change behaviour: docs, research notes and the eval itself can't."""
+    out = []
+    for l in git("log", "--format=%H %s", f"{frm}..{to}").splitlines():
+        if not l:
+            continue
+        h, subj = l.split(" ", 1)
+        paths = [x for x in git("show", "--name-only", "--format=", h).splitlines() if x]
+        if paths and all(x.startswith(("docs/", "research_notes/", "verify/")) or x.endswith(".md") for x in paths):
+            continue
+        out.append([h, subj])
+    return out
+
+
+def verify(state, dry):
+    if not state["pending"]:
+        return
+    git("fetch", "-q", "gh", "main")
+    cp, hosts = dev_versions()
+    dw = devwatch()
+    for p in list(state["pending"]):
+        sha = p["sha"]
+        age_h = (time.time() - p["ts"]) / 3600
+        cp_ok = bool(cp) and is_ancestor(sha, cp)
+        hosts_ok = (not p.get("host_code")) or (hosts and all(is_ancestor(sha, h) for h in hosts))
+        if not (cp_ok and hosts_ok):
+            if age_h > STALE_H and not p.get("stale_reported"):
+                log(event="stale", pr=p["pr"], sha=sha[:9], dev_cp=cp, dev_hosts=hosts,
+                    why=f"Dev has not run a build with this merge after {age_h:.1f} h (main pipeline red or not dispatched?)")
+                p["stale_reported"] = True
+            continue
+        to = (dw or {}).get("sha_to", "").replace("git:", "")
+        if not to or not is_ancestor(sha, to):
+            continue  # Dev runs it, devwatch has not compared that build yet
+        frm = dw.get("sha_from", "").replace("git:", "")
+        fails = [x for x in dw.get("newly_failing") or [] if x.get("retry") in ("fail", "error", None)]
+        if not fails:
+            log(event="verified", pr=p["pr"], sha=sha[:9], devwatch_run=dw.get("run"), range=f"{frm}..{to}",
+                newly_passing=len(dw.get("newly_passing") or []), verdict="PASS")
+            state["verdicts"].append({"pr": p["pr"], "sha": sha, "verdict": "PASS", "run": dw.get("run"), "ts": time.time()})
+            state["pending"].remove(p)
+            continue
+        real = []
+        for f in fails:
+            again = ["skipped (dry run)"] if dry else recheck(f["check"])
+            if "pass" in again:
+                log(event="flaky", pr=p["pr"], check=f["check"], first=f.get("detail", "")[:200], rerun=again)
+            else:
+                real.append({**f, "rerun": again})
+        if not real:
+            log(event="verified", pr=p["pr"], sha=sha[:9], devwatch_run=dw.get("run"), verdict="PASS (flaky checks only)")
+            state["verdicts"].append({"pr": p["pr"], "sha": sha, "verdict": "PASS", "run": dw.get("run"), "ts": time.time()})
+            state["pending"].remove(p)
+            continue
+        ours = {x["sha"] for x in state["pending"]} | {v["sha"] for v in state["verdicts"]}
+        others = [c for c in range_commits(frm, to) if c[0] not in ours]
+        detail = "; ".join(f"{r['check']}: {r.get('detail', '')[:120]}" for r in real)
+        if others:
+            log(event="regression_shared_range", pr=p["pr"], sha=sha[:9], range=f"{frm}..{to}", checks=detail,
+                other_commits=[f"{c[0][:9]} {c[1][:70]}" for c in others][:8], action="reported, not reverted")
+            p["regression"] = detail
+            state["verdicts"].append({"pr": p["pr"], "sha": sha, "verdict": "REGRESSION (shared range)", "checks": detail, "ts": time.time()})
+            state["pending"].remove(p)
+            continue
+        log(event="regression", pr=p["pr"], sha=sha[:9], checks=detail, action="revert PR" if not dry else "would revert")
+        if not dry:
+            n = open_revert(p, detail)
+            state["reverts"].append({"of": p["pr"], "sha": sha, "revert_pr": n, "ts": time.time()})
+        state["verdicts"].append({"pr": p["pr"], "sha": sha, "verdict": "REGRESSION", "checks": detail, "ts": time.time()})
+        state["pending"].remove(p)
+
+
+def open_revert(p, detail):
+    br = f"revert/pr-{p['pr']}"
+    wt = tempfile.mkdtemp(prefix="automerge-revert-")
+    git("worktree", "add", "-q", "-B", br, wt, "gh/main", check=True)
+    try:
+        git("revert", "--no-edit", p["sha"], cwd=wt, check=True)
+        git("push", "-q", "gh", f"HEAD:{br}", cwd=wt, check=True)
+    finally:
+        git("worktree", "remove", "--force", wt)
+    body = (f"Dev end-to-end regression after #{p['pr']} ({p['sha'][:9]}). The regression watch flagged these "
+            f"checks, and each still failed when re-run twice on Dev:\n\n- {detail}\n\n"
+            f"This reverts the squash commit. Re-land #{p['pr']} with a fix and a test for the failing check.")
+    url = run(["gh", "pr", "create", "--base", "main", "--head", br, "--title",
+               f"revert: #{p['pr']} — it broke {detail.split(':')[0]} on Dev", "--body", body], check=True).strip()
+    n = int(url.rstrip("/").rsplit("/", 1)[-1])
+    run(["gh", "pr", "edit", str(n), "--add-label", "ready-for-test"])
+    return n
+
+
+def ci_green(n):
+    out = run(["gh", "pr", "view", str(n), "--json", "statusCheckRollup,state"])
+    d = json.loads(out)
+    pl = [c for c in d.get("statusCheckRollup") or [] if str(c.get("name") or c.get("context") or "").startswith("Platinum /")]
+    return d.get("state") == "OPEN" and pl and all((c.get("conclusion") or c.get("state")) in ("SUCCESS", "SKIPPED", "NEUTRAL") for c in pl)
+
+
+def squash(n, dry):
+    pr = json.loads(run(["gh", "pr", "view", str(n), "--json", "title,body,headRefName"]))
+    body = re.sub(r"(?im)^\s*co-authored-by:.*$", "", pr.get("body") or "").strip()
+    body = re.sub(r"(?im)^.*generated with .*claude.*$", "", body).strip()[:6000]
+    if dry:
+        return None
+    run(["gh", "pr", "merge", str(n), "--squash", "--subject", f"{pr['title']} (#{n})", "--body", body], check=True)
+    sha = json.loads(run(["gh", "pr", "view", str(n), "--json", "mergeCommit"]))["mergeCommit"]["oid"]
+    git("fetch", "-q", "gh", "main")
+    if "claude" in git("log", "-1", "--format=%B", sha).lower():
+        log(event="warning", pr=n, sha=sha[:9], why="the merge commit mentions Claude; check its message")
+    return sha
+
+
+def merge_ready(state, dry):
+    track = json.load(open(TRACK))
+    for r in state["reverts"]:  # our own reverts first, once their CI is green
+        if not r.get("merged") and r.get("revert_pr") and ci_green(r["revert_pr"]):
+            sha = squash(r["revert_pr"], dry)
+            log(event="revert_merged", pr=r["revert_pr"], of=r["of"], sha=(sha or "")[:9])
+            r["merged"] = not dry
+    out = os.path.join(tempfile.gettempdir(), "automerge-wins.json")
+    run([sys.executable, os.path.join(HERE, "ship.py"), "--json", out], cwd=HERE, timeout=900)
+    rows = json.load(open(out))["rows"]
+    ready = [r for r in rows if not r.get("merged") and r.get("ci") == "green"
+             and str(r.get("next", "")).startswith("merge to main") and "BLOCKED" not in str(r.get("next", ""))]
+    busy = any(not p.get("noop") for p in state["pending"])
+    merged = 0
+    for r in ready:
+        if merged >= MAX_MERGES:
+            break
+        t = track.get(str(r["pr"])) or {}
+        noop = bool(t.get("noop"))
+        if busy and not noop:
+            log(event="wait", pr=r["pr"], why="a behaviour-changing merge is still waiting for its Dev verdict")
+            continue
+        if not ci_green(r["pr"]):
+            continue
+        sha = squash(r["pr"], dry)
+        log(event="merged" if not dry else "would_merge", pr=r["pr"], sha=(sha or "")[:9], kind=r.get("kind"), noop=noop)
+        if dry:
+            merged += 1
+            continue
+        state["pending"].append({"pr": r["pr"], "sha": sha, "ts": time.time(), "noop": noop,
+                                 "host_code": "agent" in str(r.get("kind")) or "guest" in str(r.get("kind"))})
+        busy = busy or not noop
+        merged += 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    state = load_state()
+    verify(state, a.dry_run)
+    merge_ready(state, a.dry_run)
+    if not a.dry_run:
+        save_state(state)
+    pend = ", ".join(f"#{p['pr']}" for p in state["pending"]) or "none"
+    print(f"automerge: pending Dev verdict: {pend}; verdicts so far: {len(state['verdicts'])}; reverts: {len(state['reverts'])}")
+
+
+if __name__ == "__main__":
+    main()

@@ -51,6 +51,17 @@ export const VOL_V_NODE_REPLICA = 8;
  */
 export const VOL_V_REPLICA_SYNC = 9;
 /**
+ * Hosts from this vol_v on take part in a volume's sequencer stream
+ * (docs/internal/volume-node-share-plan.md, P3; vol/seqStream.ts): a node
+ * replica's host hands the control plane each closed small-file change as it
+ * happens (a long poll the control plane holds on the host's :18048 channel),
+ * and applies the stream the control plane pushes back in seq order, natively
+ * into the replica's host filesystem. A volume streams only when every host
+ * with a live replica of it is at this vol_v and flags.vol_seq_stream is on
+ * for its org; otherwise its replicas stay on the P2 path.
+ */
+export const VOL_V_SEQ_STREAM = 10;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those

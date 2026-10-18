@@ -1,0 +1,216 @@
+//go:build linux
+
+package vold
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math/rand"
+	"sort"
+	"sync"
+	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// chunkStore is a vold BlockStore over a volimg MemStore, so the daemon's
+// reads assemble format 2 blocks the way host-agent's store does.
+type chunkStore struct{ st *volimg.MemStore }
+
+func (c chunkStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	return c.st.Get(ctx, org, sha)
+}
+func (c chunkStore) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
+	return c.st.Put(ctx, org, raw)
+}
+func (c chunkStore) Has(ctx context.Context, org, sha string) (bool, error) {
+	return c.st.Has(ctx, org, sha)
+}
+
+// testChunker is cmd/host-agent's volChunker in miniature: volimg.WriteChunked
+// over the same MemStore, no catalog.
+type testChunker struct {
+	st   *volimg.MemStore
+	mu   sync.Mutex
+	reqs []ChunkedReq
+}
+
+func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
+	c.mu.Lock()
+	c.reqs = append(c.reqs, r)
+	c.mu.Unlock()
+	shas := map[int64]volimg.SHA{}
+	var blocks []int64
+	for b, s := range r.Blocks {
+		shas[b] = volimg.SHA(s)
+		blocks = append(blocks, b)
+	}
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+	var files []volimg.FileExtents
+	for _, f := range r.Files {
+		fe := volimg.FileExtents{Ino: f.Ino}
+		for _, x := range f.Extents {
+			fe.Extents = append(fe.Extents, volimg.Extent{FileOff: uint64(x.FileOff), ImageOff: uint64(x.ImageOff), Len: uint64(x.Len)})
+		}
+		files = append(files, fe)
+	}
+	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Shas: shas,
+		Plan: volimg.ChunkPlanIn{Blocks: blocks, Files: files, Dirty: r.Dirty,
+			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
+			Base: func(blk int64) (*volimg.Recipe, error) {
+				if r.Base[blk].IsZero() {
+					return nil, nil
+				}
+				rec, err := c.st.GetRecipe(ctx, r.Org, r.Base[blk].String())
+				if errors.Is(err, volimg.ErrNotFound) {
+					return nil, nil
+				}
+				return rec, err
+			}}})
+	return ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
+		DedupChunks: res.DedupChunks, NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes}, err
+}
+
+// filesIndex reports the files the test wrote, as pt-volfs would.
+type filesIndex struct {
+	fakeIndex
+	mu    sync.Mutex
+	files []FileExtents
+}
+
+func (x *filesIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
+	res, err := x.fakeIndex.Build(ctx, r)
+	if r.Files {
+		x.mu.Lock()
+		res.Files = append([]FileExtents(nil), x.files...)
+		x.mu.Unlock()
+	}
+	return res, err
+}
+
+// A format 2 mount commits its changed blocks as recipes: none goes up
+// whole, every block reads back (from the store, L1 emptied) as the guest
+// wrote it, over several commits that change parts of blocks and files.
+func TestChunkedCommitReadsBack(t *testing.T) {
+	const size = 12 * BlockSize
+	ctx := context.Background()
+	m, cp, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	ch := &testChunker{st: ms}
+	idx := &filesIndex{fakeIndex: fakeIndex{pageBytes: 64}}
+	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, idx
+	m.st.Policy.Format = FormatChunked
+	model := make([]byte, size)
+	rng := rand.New(rand.NewSource(3))
+	write := func(off int64, b []byte) {
+		if err := m.writeAt(ctx, b, off); err != nil {
+			t.Fatal(err)
+		}
+		copy(model[off:], b)
+	}
+	text := func(n int) []byte {
+		var b bytes.Buffer
+		for b.Len() < n {
+			b.WriteString("token")
+			b.WriteByte(byte('a' + rng.Intn(26)))
+			b.WriteByte(' ')
+		}
+		return b.Bytes()[:n]
+	}
+	commit := func(round int) {
+		t.Helper()
+		e := takeEpoch(t, m)
+		if _, err := m.commitEpoch(ctx, e); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		last := cp.reqs[len(cp.reqs)-1]
+		if last.Stats.UploadedBlocks == 0 && round == 0 {
+			t.Fatalf("round %d stored nothing", round)
+		}
+		// Nothing went up whole: no format 1 block in the store.
+		for _, blk := range m.ls.Load().base.Blocks {
+			if blk.IsZero() {
+				continue
+			}
+			if _, err := ms.GetRecipe(ctx, "org", blk.String()); err != nil {
+				t.Fatalf("round %d: block %s has no recipe: %v", round, blk, err)
+			}
+		}
+		// Read the whole image back with L1 empty: every block assembles.
+		for _, s := range m.ls.Load().base.Blocks {
+			if !s.IsZero() {
+				m.d.l1.Evict("org", s.String())
+			}
+		}
+		got := make([]byte, size)
+		if err := m.readAt(ctx, got, 0); err != nil {
+			t.Fatalf("round %d: read back: %v", round, err)
+		}
+		if !bytes.Equal(got, model) {
+			for i := range got {
+				if got[i] != model[i] {
+					t.Fatalf("round %d: first difference at %d (block %d)", round, i, i/BlockSize)
+				}
+			}
+		}
+	}
+	// Round 0: two files (one spanning blocks 2..4), and metadata in block 0.
+	f1 := text(2*BlockSize + 12345)
+	write(2*BlockSize, f1)
+	f2 := text(70000)
+	write(7*BlockSize+8192, f2)
+	write(4096, text(3*4096))
+	idx.files = []FileExtents{
+		{Ino: 12, Extents: []FileExtent{{FileOff: 0, ImageOff: 2 * BlockSize, Len: int64(len(f1)+4095) &^ 4095}}},
+		{Ino: 13, Extents: []FileExtent{{FileOff: 0, ImageOff: 7*BlockSize + 8192, Len: int64(len(f2)+4095) &^ 4095}}},
+	}
+	commit(0)
+	// Round 1: an edit in the middle of f1 (one unit), a new copy of f2 in
+	// another block (dedups to f2's chunks), a discard.
+	write(3*BlockSize+4096*7, text(4096))
+	write(10*BlockSize, f2)
+	if err := m.zeroRange(ctx, 4096, 4096); err != nil {
+		t.Fatal(err)
+	}
+	clear(model[4096 : 2*4096])
+	idx.files = []FileExtents{
+		{Ino: 12, Extents: []FileExtent{{FileOff: 0, ImageOff: 2 * BlockSize, Len: int64(len(f1)+4095) &^ 4095}}},
+		{Ino: 14, Extents: []FileExtent{{FileOff: 0, ImageOff: 10 * BlockSize, Len: int64(len(f2)+4095) &^ 4095}}},
+	}
+	before := len(ch.reqs)
+	commit(1)
+	if len(ch.reqs) != before+1 {
+		t.Fatal("the commit did not go through the chunk writer")
+	}
+	// Round 2: random small writes anywhere, no files reported.
+	idx.files = nil
+	for i := 0; i < 20; i++ {
+		off := int64(rng.Intn(size - 8192))
+		write(off, text(1+rng.Intn(8192)))
+	}
+	commit(2)
+}
+
+// Without a chunk writer (a host that only reads format 2) the same mount
+// commits whole blocks, and they read back too.
+func TestChunkedPolicyWithoutWriter(t *testing.T) {
+	const size = 4 * BlockSize
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	m.d.cfg.Store = chunkStore{ms}
+	m.st.Policy.Format = FormatChunked
+	data := bytes.Repeat([]byte("whole "), 50000)
+	if err := m.writeAt(ctx, data, BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	if _, err := m.commitEpoch(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	blk := m.ls.Load().base.Blocks[1]
+	if ok, _ := ms.Has(ctx, "org", blk.String()); !ok {
+		t.Fatal("a mount without a chunk writer did not store the block whole")
+	}
+}

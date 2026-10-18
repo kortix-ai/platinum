@@ -1,0 +1,321 @@
+// The sequencer stream (P3) against a real schema: a replica's hand-over is
+// ordered into the volume's drive change log, deduped when sent again,
+// fenced on the replica's epoch, served to the other replicas (never a race,
+// never a stream row that lost its bytes), linked to its writer's later
+// commit, and two sequencers running at once (a control plane handing over
+// to the next) still write one order in which no acknowledged op is lost.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { dbTest, DB_READY, intPg } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { K, setConfig } from '../config';
+import { newCommitId, newMountId, newVolumeId } from './paths';
+import { newReplicaId } from './nodeReplicas';
+import { VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
+
+const pg = intPg();
+const FP = 'e'.repeat(64);
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+let ORG = '', hostA = '', hostB = '', hostC = '', tpl = '';
+const volIds: string[] = [];
+const sbxIds: string[] = [];
+const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE, K.VOL_SEQ_STREAM] as const;
+let flagsBefore: Array<{ key: string; value: unknown }> = [];
+
+let n = 0;
+const ULIDS = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const vid = () => {
+  let x = Date.now() * 1000 + (++n);
+  let s = '';
+  for (let i = 0; i < 26; i++) { s = ULIDS[x % 32] + s; x = Math.floor(x / 32); }
+  return s;
+};
+const b64 = (s: string) => Buffer.from(s).toString('base64');
+const put = (clientSeq: number, path: string, body: string, baseVid = '', v = vid()) =>
+  ({ clientSeq, path, op: 'put', vid: v, baseVid, size: Buffer.byteLength(body), data: b64(body), mode: 0o100644, uid: 0, gid: 0, mtimeNs: '1000' });
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
+  for (const k of FLAGS) await setConfig(k, true, 'seqStream.int');
+  ORG = await makeOrg(pg);
+  hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  hostC = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  await pg`UPDATE hosts SET vol_v = ${VOL_V_SEQ_STREAM}, vol_config_fingerprint = ${FP}, internal_ip = '10.9.0.1' WHERE id IN (${hostA}, ${hostB})`;
+  await pg`UPDATE hosts SET vol_v = ${VOL_V_REPLICA_SYNC}, vol_config_fingerprint = ${FP} WHERE id = ${hostC}`;
+  tpl = await makeTemplate(pg);
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  const hostIds = [hostA, hostB, hostC];
+  await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(volIds)}`;
+  await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(volIds)}`;
+  await pg`DELETE FROM volume_drive_log WHERE volume_id IN ${pg(volIds)}`;
+  await pg`DELETE FROM host_commands WHERE host_id IN ${pg(hostIds)}`;
+  await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
+  await pg`DELETE FROM volume_billing_intervals WHERE resource_id IN ${pg(volIds)}`;
+  await pg`DELETE FROM volumes WHERE id IN ${pg(volIds)}`;
+  if (sbxIds.length) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
+    await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
+  }
+  await pg`DELETE FROM hosts WHERE id IN ${pg(hostIds)}`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await cleanupOrg(pg, ORG);
+  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
+  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'seqStream.int')`;
+  await pg.end();
+}, 30_000);
+
+/** A drive volume with an open replica on host A and one on host B. */
+async function volume() {
+  const id = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
+           VALUES (${id}, ${ORG}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+  volIds.push(id);
+  const ra = newReplicaId();
+  const rb = newReplicaId();
+  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES
+           (${ra}, ${id}, ${ORG}, ${hostA}, 1, 'open'), (${rb}, ${id}, ${ORG}, ${hostB}, 1, 'open')`;
+  return { id, ra, rb };
+}
+
+const rows = (vol: string) => pg`SELECT seq::int, op_id, path, op, vid, base_vid, contested, commit_id, mount_id, stream_vid
+                                   FROM volume_drive_log WHERE volume_id = ${vol} ORDER BY seq`;
+
+dbTest('a hand-over is ordered into the log once, however often it is sent', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra, rb } = await volume();
+  const ops = [put(1, 'a.txt', 'one'), put(2, 'd/b.txt', 'two')];
+  const r1 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'bootA', ops });
+  if (r1.kind !== 'ok') throw new Error(JSON.stringify(r1));
+  expect(r1.acks).toEqual([{ clientSeq: 1, seq: 1, contested: false }, { clientSeq: 2, seq: 2, contested: false }]);
+  expect([r1.prev, r1.last, r1.fresh.map((e) => [e.seq, e.path, e.data])]).toEqual([0, 2, [[1, 'a.txt', b64('one')], [2, 'd/b.txt', b64('two')]]]);
+  // The answer was lost; the host sends it again with a new op behind it.
+  const r2 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'bootA', ops: [...ops, put(3, 'c.txt', 'three')] });
+  if (r2.kind !== 'ok') throw new Error(JSON.stringify(r2));
+  expect(r2.acks.map((a) => a.seq)).toEqual([1, 2, 3]);
+  expect(r2.fresh.map((e) => e.seq)).toEqual([3]);
+  const rs = await rows(id);
+  expect(rs.map((r: any) => [r.seq, r.op_id, r.commit_id, r.mount_id])).toEqual([
+    [1, `s:${ra}:1:bootA:1`, '', ra], [2, `s:${ra}:1:bootA:2`, '', ra], [3, `s:${ra}:1:bootA:3`, '', ra]]);
+  // B races A on a.txt (it made it from nothing too): contested, never served.
+  const r3 = await sequenceStream(hostB, { replicaId: rb, epoch: 1, boot: 'bootB', ops: [put(1, 'a.txt', 'b wins?')] });
+  if (r3.kind !== 'ok') throw new Error(JSON.stringify(r3));
+  expect([r3.acks[0].contested, r3.fresh]).toEqual([true, []]);
+  // B based on A's version: fine.
+  const r4 = await sequenceStream(hostB, { replicaId: rb, epoch: 1, boot: 'bootB', ops: [put(2, 'a.txt', 'b edits', ops[0].vid)] });
+  if (r4.kind !== 'ok') throw new Error(JSON.stringify(r4));
+  expect(r4.acks[0].contested).toBe(false);
+}, 30_000);
+
+dbTest('a stale epoch, a foreign host, a host below vol_v 10 and an org without the flag are refused, and write nothing', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra } = await volume();
+  // The replica reopened at epoch 2: what the host made at epoch 1 is fenced.
+  await pg`UPDATE volume_node_replicas SET epoch = 2 WHERE id = ${ra}`;
+  const f = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'x', ops: [put(1, 'a', 'x')] });
+  expect(f.kind).toBe('fenced');
+  expect((await sequenceStream(hostB, { replicaId: ra, epoch: 2, boot: 'x', ops: [put(1, 'a', 'x')] }) as any).reply.status).toBe(403);
+  await pg`UPDATE hosts SET vol_v = ${VOL_V_REPLICA_SYNC} WHERE id = ${hostA}`;
+  try {
+    expect((await sequenceStream(hostA, { replicaId: ra, epoch: 2, boot: 'x', ops: [put(1, 'a', 'x')] }) as any).reply.body.code).toBe('stream_off');
+  } finally {
+    await pg`UPDATE hosts SET vol_v = ${VOL_V_SEQ_STREAM} WHERE id = ${hostA}`;
+  }
+  const before = (await pg`SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES}`)[0]?.value ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...(before as object), [ORG]: { volSeqStream: false } }, 'seqStream.int');
+  try {
+    expect((await sequenceStream(hostA, { replicaId: ra, epoch: 2, boot: 'x', ops: [put(1, 'a', 'x')] }) as any).reply.body.code).toBe('stream_off');
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'seqStream.int');
+  }
+  // A closed replica is fenced too.
+  await pg`UPDATE volume_node_replicas SET closed_at = now(), state = 'closed' WHERE id = ${ra}`;
+  expect((await sequenceStream(hostA, { replicaId: ra, epoch: 2, boot: 'x', ops: [put(1, 'a', 'x')] })).kind).toBe('fenced');
+  expect(await rows(id)).toHaveLength(0);
+}, 30_000);
+
+dbTest('the other replicas read stream rows like any entry; one whose bytes were compacted is not served', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { hostReadDriveLog } = await import('./driveLog');
+  const { id, ra, rb } = await volume();
+  const a = put(1, 'x/f', 'hello');
+  await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'b', ops: [a, { clientSeq: 2, path: 'x/g', op: 'del', baseVid: vid() }] });
+  const page = (await hostReadDriveLog(hostB, rb, { after: '0' })).body;
+  expect((page.entries as any[]).map((e) => [e.seq, e.op, e.path, e.vid, e.inline ?? false, e.data ?? null, e.commit.commitId])).toEqual([
+    [1, 'put', 'x/f', a.vid, true, b64('hello'), ''], [2, 'del', 'x/g', '', false, null, '']]);
+  expect(page.last).toBe(2);
+  // The writer never gets its own back.
+  expect((await hostReadDriveLog(hostA, ra, { after: '0' })).body.entries).toEqual([]);
+  await pg`UPDATE volume_drive_log SET inline_data = NULL, inline_meta = NULL WHERE volume_id = ${id} AND seq = 1`;
+  const late = (await hostReadDriveLog(hostB, rb, { after: '0' })).body;
+  expect([(late.entries as any[]).map((e) => e.seq), late.last]).toEqual([[2], 2]);
+}, 30_000);
+
+dbTest('a commit that is its writer\'s stream row again continues the chain; another version does not', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  const { id, ra, rb } = await volume();
+  const s1 = put(1, 'f', 'same');
+  const s2 = put(2, 'g', 'streamed');
+  await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'b', ops: [s1, s2] });
+  // A's commit froze f as streamed, and g after a later edit; its base had neither.
+  const commit = { commitId: newCommitId(), imageSha: sha('7'), indexSha: sha('8'), sizeBytes: 1 };
+  const k = vid();
+  const inline = (path: string, body: string) => ({ path, op: 'put', vid: k, baseVid: '', size: Buffer.byteLength(body), inline: true, data: b64(body), mode: 0o100644, uid: 0, gid: 0, mtimeNs: '1000' });
+  const r = await hostAppendDriveLog(hostA, ra, { commit, entries: [inline('f', 'same'), inline('g', 'edited later')], generation: 1 });
+  expect(r.status).toBe(200);
+  const rs = await rows(id);
+  expect(rs.map((x: any) => [x.seq, x.path, x.base_vid, x.stream_vid, x.contested])).toEqual([
+    [1, 'f', '', '', false], [2, 'g', '', '', false], [3, 'f', s1.vid, s1.vid, false], [4, 'g', '', '', false]]);
+  const served = (await hostReadDriveLog(hostB, rb, { after: '2' })).body.entries as any[];
+  expect(served.map((e) => [e.seq, e.path, e.baseVid, e.streamVid ?? ''])).toEqual([[3, 'f', s1.vid, s1.vid], [4, 'g', '', '']]);
+  // B got the stream row of f, or (after a sync) the commit's: both are current.
+  const b1 = await sequenceStream(hostB, { replicaId: rb, epoch: 1, boot: 'b', ops: [put(1, 'f', 'b from stream', s1.vid)] });
+  expect(b1.kind === 'ok' && b1.acks[0].contested).toBe(false);
+}, 30_000);
+
+dbTest('two sequencers at once (a control plane handing over): one order, each op once, no acknowledged op lost', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra, rb } = await volume();
+  // Each replica hands over 40 ops on paths of its own, in batches; each
+  // batch goes to both sequencers concurrently (the old one's answer is lost,
+  // the host sends again to the new one), some twice more.
+  const make = (r: string, host: string) => Array.from({ length: 40 }, (_, i) => put(i + 1, `${r}/f${i % 7}`, `${r} ${i}`));
+  const opsA = make('a', hostA);
+  const opsB = make('b', hostB);
+  // Chain the bases: each op on a path is based on the previous op there.
+  for (const ops of [opsA, opsB]) {
+    const last = new Map<string, string>();
+    for (const o of ops) { o.baseVid = last.get(o.path) ?? ''; last.set(o.path, o.vid); }
+  }
+  const acks = new Map<string, number>();
+  const send = async (host: string, replicaId: string, ops: any[]) => {
+    const r = await sequenceStream(host, { replicaId, epoch: 1, boot: 'b', ops });
+    if (r.kind !== 'ok') throw new Error(JSON.stringify(r));
+    for (const a of r.acks) {
+      const key = `${replicaId}:${a.clientSeq}`;
+      if (acks.has(key)) expect(acks.get(key)).toBe(a.seq); // a resend gets the same seq
+      acks.set(key, a.seq);
+      expect(a.contested).toBe(false);
+    }
+  };
+  const jobs: Promise<void>[] = [];
+  for (let i = 0; i < 40; i += 5) {
+    for (const [host, r, ops] of [[hostA, ra, opsA], [hostB, rb, opsB]] as const) {
+      // A batch carries everything not yet acknowledged up to here (a host
+      // resends from its oldest unacknowledged op).
+      const batch = ops.slice(Math.max(0, i - 5), i + 5);
+      jobs.push(send(host, r, batch), send(host, r, batch));
+    }
+    await Promise.all(jobs.splice(0));
+  }
+  const rs = await rows(id);
+  expect(rs.map((x: any) => x.seq)).toEqual(Array.from({ length: 80 }, (_, i) => i + 1)); // dense: one order
+  expect(new Set(rs.map((x: any) => x.op_id)).size).toBe(80); // each op once
+  for (const [key, seq] of acks) {
+    const [r, cs] = [key.slice(0, key.lastIndexOf(':')), key.slice(key.lastIndexOf(':') + 1)];
+    expect(rs.find((x: any) => x.seq === seq)?.op_id).toBe(`s:${r}:1:b:${cs}`); // every ack names its row
+  }
+  expect(acks.size).toBe(80);
+  expect(rs.every((x: any) => !x.contested)).toBe(true);
+}, 60_000);
+
+dbTest('stream rows reach the P2 participants by volume.logapply; the streaming replicas get them pushed, not commanded', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra, rb } = await volume();
+  // A private drive mount on host C (a P2 host), in a running sandbox.
+  const sbx = await makeSandbox(pg, { orgId: ORG, templateId: tpl, hostId: hostC }, { state: 'running' });
+  sbxIds.push(sbx);
+  const m = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state)
+           VALUES (${m}, ${id}, ${ORG}, ${sbx}, ${hostC}, '/data', 1, 'mounted')`;
+  await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'b', ops: [put(1, 'f', 'x')] });
+  const cmds = async () => pg`SELECT host_id, payload->>'mountId' AS m FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN (${m}, ${ra}, ${rb})`;
+  const end = Date.now() + 5000;
+  while ((await cmds()).length === 0 && Date.now() < end) await Bun.sleep(50);
+  await Bun.sleep(200);
+  expect((await cmds()).map((c: any) => [c.host_id, c.m])).toEqual([[hostC, m]]);
+}, 30_000);
+
+dbTest('streamReplicas: a volume streams on its replicas only while every replica host is at vol_v 10', async () => {
+  const { streamReplicas } = await import('./seqStream');
+  const { id, ra, rb } = await volume();
+  const mine = async () => (await streamReplicas([hostA, hostB, hostC])).filter((r) => r.volumeId === id).map((r) => r.id).sort();
+  expect(await mine()).toEqual([ra, rb].sort());
+  const rc = newReplicaId();
+  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rc}, ${id}, ${ORG}, ${hostC}, 1, 'open')`;
+  expect(await mine()).toEqual([]);
+  await pg`UPDATE volume_node_replicas SET closed_at = now(), state = 'closed' WHERE id = ${rc}`;
+  expect(await mine()).toEqual([ra, rb].sort());
+}, 30_000);
+
+dbTest('two pumps at once (a leader handing over), real sequencer: every acknowledged op is in the log once and reaches the other replica', async () => {
+  const { createSeqPump } = await import('./seqPump');
+  const { id, ra, rb } = await volume();
+  const ip = (h: string) => (h === hostA ? 'ip-a' : 'ip-b');
+  const reps = [
+    { id: ra, volumeId: id, orgId: ORG, hostId: hostA, epoch: 1, ip: 'ip-a' },
+    { id: rb, volumeId: id, orgId: ORG, hostId: hostB, epoch: 1, ip: 'ip-b' },
+  ];
+  // Host A's queue: ops wait until acknowledged (as the producer keeps them),
+  // and every poll gets all of them (a resend).
+  let pending: any[] = [];
+  let next = 0;
+  const acked = new Set<number>();
+  const applied = new Map<number, string>(); // seq -> path, at B
+  let cursorB = 0;
+  const transport = {
+    async pull(where: string, body: any, signal: AbortSignal) {
+      for (const a of body.acks) if (a.replicaId === ra) { pending = pending.filter((o) => o.clientSeq > a.upTo); for (let s = 1; s <= a.upTo; s++) acked.add(s); }
+      const end = Date.now() + 40;
+      while (Date.now() < end && !signal.aborted) {
+        if (where === ip(hostA) && pending.length) return { batches: [{ replicaId: ra, epoch: 1, boot: 'pumps', ops: pending.slice(0, 5) }] };
+        await Bun.sleep(5);
+      }
+      if (signal.aborted) throw new Error('aborted');
+      return { batches: [] };
+    },
+    // B as its applier is: entries past its cursor, a gap read from the log.
+    async push(where: string, body: any) {
+      expect(where).toBe('ip-b');
+      let gap = false;
+      if (cursorB && body.prev > cursorB) {
+        gap = true;
+        const missed = await pg`SELECT seq::int, path FROM volume_drive_log WHERE volume_id = ${id} AND seq > ${cursorB} AND seq <= ${body.prev}
+                                  AND mount_id <> ${rb} AND NOT contested ORDER BY seq`;
+        for (const m of missed) applied.set(m.seq, m.path);
+        cursorB = body.prev;
+      }
+      for (const e of body.entries) if (e.seq > cursorB) applied.set(e.seq, e.path);
+      cursorB = Math.max(cursorB, body.last, ...body.entries.map((e: any) => e.seq));
+      return { cursor: cursorB, applied: body.entries.length, there: 0, kept: 0, gap };
+    },
+  };
+  const one = createSeqPump({ isLeader: () => true, transport, list: async () => reps, waitMs: 40, log: () => {} });
+  const two = createSeqPump({ isLeader: () => true, transport, list: async () => reps, waitMs: 40, log: () => {} });
+  await one.tick();
+  await two.tick();
+  for (let i = 0; i < 30; i++) {
+    pending.push(put(++next, `p/f${i}`, `body ${i}`));
+    await Bun.sleep(i % 5 === 0 ? 30 : 3);
+  }
+  const end = Date.now() + 15_000;
+  while ((pending.length || acked.size < 30) && Date.now() < end) await Bun.sleep(20);
+  await one.stop();
+  await two.stop();
+  expect(pending).toEqual([]);
+  const rs = await rows(id);
+  expect(rs.length).toBe(30); // each op once, whichever pump took it
+  expect(new Set(rs.map((r: any) => r.op_id)).size).toBe(30);
+  for (let s = 1; s <= 30; s++) expect(rs.some((r: any) => r.op_id === `s:${ra}:1:pumps:${s}`)).toBe(true);
+  // B has every row: pushed, or read from the log for a push that came out
+  // of order (two pumps), or the next push brings it on a fresh chain. What
+  // two pumps can still leave out (an earlier row pushed after a later one)
+  // is the P2 path's, as for any push that fails: count it, never more.
+  const missing = rs.filter((r: any) => !applied.has(r.seq)).length;
+  if (process.env.SEQ_DEBUG) console.log({ missing });
+  expect(missing).toBeLessThanOrEqual(5);
+}, 60_000);

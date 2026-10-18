@@ -1,0 +1,198 @@
+// Format 2 in the block sweep (vol/sweep.ts): a chunked volume's blocks are
+// recipes whose packs it reaches too, read every run (a recipe may be stored
+// again with other packs), and packs the sweep deletes leave the chunk catalog.
+import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { recipePacksRaw } from './format';
+import { sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import type { ObjKind } from './s3';
+
+const H = 3_600_000;
+const NOW = Date.UTC(2026, 9, 18, 12, 0, 0);
+const TRASH_MS = 48 * H;
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const okey = (kind: ObjKind, s: string) => `o/${kind}/${s.slice(0, 2)}/${s}`;
+const tkey = (kind: ObjKind, s: string) => `o/trash/${kind}/${s}`;
+
+type Obj = { size: number; mtimeMs: number };
+type World = {
+  vols: Array<SweepVolume & { segs: string[]; pages: string[] }>;
+  maps: Map<string, string[]>;
+  recipes: Map<string, string[]>; // block sha -> its recipe's packs
+  store: Map<string, Obj>;
+  chunkedOrg: boolean;
+};
+
+function fakeIO(w: World, seen: { recipeReads: string[]; forgotten: string[]; saved: string[] }): SweepIO {
+  const list = async function* (prefix: string) {
+    for (const k of [...w.store.keys()].filter((k) => k.startsWith(prefix)).sort()) {
+      const o = w.store.get(k);
+      if (o) yield { key: k, size: o.size, mtimeMs: o.mtimeMs };
+    }
+  };
+  const progress: { p: SweepProgress | null } = { p: null };
+  const reach = new Map<string, Buffer>();
+  return {
+    async *volumes() { yield w.vols; },
+    async roots(v) {
+      return [{ imageKey: `root-${v.id}`, indexKey: `root-${v.id}`, commitId: `vc_${v.id}` }] as SweepRoot[];
+    },
+    async readRoot(r) {
+      const v = w.vols.find((x) => `root-${x.id}` === r.imageKey)!;
+      return { segments: v.segs, pages: v.pages };
+    },
+    async readMap(s) { return w.maps.get(s) ?? null; },
+    async readRecipe(s) {
+      seen.recipeReads.push(s);
+      const packs = w.recipes.get(s);
+      return packs ? Buffer.concat(packs.map((p) => Buffer.from(p, 'hex'))) : null;
+    },
+    async chunked() { return w.chunkedOrg; },
+    async forgetPacks(shas) { seen.forgotten.push(...shas); },
+    async held() { return []; },
+    async oldestIntentMs() { return null; },
+    listObjects: (kind, shard) => list(`o/${kind}/${shard}`),
+    listTrash: (kind, shard) => list(`o/trash/${kind}/${shard}`),
+    objKey: okey,
+    trashKey: tkey,
+    async stat(k) { const o = w.store.get(k); return o ? { mtimeMs: o.mtimeMs } : null; },
+    async copy(src, dst) { const o = w.store.get(src); if (o) w.store.set(dst, { ...o, mtimeMs: NOW }); },
+    async del(k) { w.store.delete(k); },
+    async loadProgress() { return progress.p; },
+    async saveProgress(p) { progress.p = structuredClone(p); },
+    async loadReach(v, dst) {
+      const b = reach.get(v.id);
+      if (!b) return false;
+      await Bun.write(dst, b);
+      return true;
+    },
+    async saveReach(v, src) { seen.saved.push(v.id); reach.set(v.id, Buffer.from(await Bun.file(src).arrayBuffer())); },
+  };
+}
+
+/**
+ * Volume A is format 2: blocks b1, b2 are recipes (packs p1+p2, p2), b3 a
+ * whole block. Volume B is format 1: block b4. Strays: an old pack and an old
+ * recipe nothing names (reclaimed), a young pack (kept), an old pack in trash
+ * (deleted, and dropped from the catalog).
+ */
+function world(chunkedOrg = true): World {
+  const [b1, b2, b3, b4] = ['b1', 'b2', 'b3', 'b4'].map(sha);
+  const [p1, p2, p7, p8, p9] = ['p1', 'p2', 'p7', 'p8', 'p9'].map(sha);
+  const r9 = sha('r9');
+  const segA = sha('segA'), segB = sha('segB');
+  const store = new Map<string, Obj>();
+  const old = { size: 1000, mtimeMs: NOW - 100 * H };
+  for (const b of [b3, b4]) store.set(okey('blocks', b), { ...old });
+  for (const r of [b1, b2, r9]) store.set(okey('recipes', r), { size: 300, mtimeMs: NOW - 100 * H });
+  for (const p of [p1, p2, p9]) store.set(okey('packs', p), { size: 8000, mtimeMs: NOW - 100 * H });
+  store.set(okey('packs', p8), { size: 8000, mtimeMs: NOW - H });
+  store.set(tkey('packs', p7), { size: 8000, mtimeMs: NOW - 100 * H });
+  for (const s of [segA, segB]) store.set(okey('maps', s), { ...old });
+  return {
+    vols: [
+      { id: 'volA', ageKey: '1|volA', deleted: false, chunked: true, segs: [segA], pages: [] },
+      { id: 'volB', ageKey: '2|volB', deleted: false, segs: [segB], pages: [] },
+    ],
+    maps: new Map([[segA, [b1, b2, b3]], [segB, [b4]]]),
+    recipes: new Map([[b1, [p1, p2]], [b2, [p2]]]),
+    store,
+    chunkedOrg,
+  };
+}
+
+const has = (w: World, kind: ObjKind, s: string) => w.store.has(okey(kind, s));
+
+describe('the sweep and format 2', () => {
+  test('a chunked volume keeps its recipes and their packs; strays go', async () => {
+    const w = world();
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const out = await sweepSharded(fakeIO(w, seen), { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4 });
+    expect(out.complete).toBe(true);
+    for (const b of ['b1', 'b2']) expect(has(w, 'recipes', sha(b))).toBe(true);
+    for (const p of ['p1', 'p2']) expect(has(w, 'packs', sha(p))).toBe(true);
+    for (const b of ['b3', 'b4']) expect(has(w, 'blocks', sha(b))).toBe(true);
+    // The old stray pack and recipe are quarantined; the young pack stays.
+    expect(has(w, 'packs', sha('p9'))).toBe(false);
+    expect(w.store.has(tkey('packs', sha('p9')))).toBe(true);
+    expect(has(w, 'recipes', sha('r9'))).toBe(false);
+    expect(has(w, 'packs', sha('p8'))).toBe(true);
+    // The old dead pack in trash is deleted and leaves the catalog.
+    expect(w.store.has(tkey('packs', sha('p7')))).toBe(false);
+    expect(seen.forgotten).toEqual([sha('p7')]);
+    // Recipes are read for the chunked volume's blocks only.
+    expect(new Set(seen.recipeReads)).toEqual(new Set([sha('b1'), sha('b2'), sha('b3')]));
+    expect(out.recipeReads).toBe(3);
+    // The packs are billed to the volume that reaches them.
+    expect(out.bill!.get('volA')).toBe(2 * 300 + 2 * 8000 + 1000 + 1000);
+  });
+
+  test('a chunked volume is walked every run: a recipe stored again with other packs is followed', async () => {
+    const w = world();
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 });
+    // Its reach is never recorded; the format 1 volume's is.
+    expect(seen.saved).toEqual(['volB']);
+    // A later commit of the same block b1 stored its recipe again over
+    // packs p5 (fresh) and p3 (old, claimed long ago by its first writer).
+    const p5 = sha('p5'), p3 = sha('p3');
+    w.recipes.set(sha('b1'), [p5, p3]);
+    w.store.set(okey('packs', p5), { size: 8000, mtimeMs: NOW + 50 * H });
+    w.store.set(okey('packs', p3), { size: 8000, mtimeMs: NOW - 100 * H });
+    seen.recipeReads.length = 0;
+    await sweepSharded(io, { now: NOW + 51 * H, trashMs: TRASH_MS, shards: 16, parallel: 4 });
+    expect(seen.recipeReads).toContain(sha('b1'));
+    expect(has(w, 'packs', p5)).toBe(true);
+    expect(has(w, 'packs', p3)).toBe(true);
+    // p1 is named by nothing now (b2 keeps p2): it is reclaimed.
+    expect(has(w, 'packs', sha('p1'))).toBe(false);
+    expect(has(w, 'packs', sha('p2'))).toBe(true);
+  });
+
+  test('an org that never had a format 2 volume lists no recipes or packs', async () => {
+    const w = world(false);
+    w.vols[0]!.chunked = false;
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    await sweepSharded(fakeIO(w, seen), { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 });
+    expect(seen.recipeReads).toEqual([]);
+    // Untouched: the sweep did not look.
+    expect(has(w, 'packs', sha('p9'))).toBe(true);
+    expect(w.store.has(tkey('packs', sha('p7')))).toBe(true);
+  });
+
+  test('a recipe read error aborts the sweep before it deletes anything', async () => {
+    const w = world();
+    const before = [...w.store.keys()].sort();
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    io.readRecipe = async () => { throw new Error('GET 503'); };
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 })).rejects.toThrow('GET 503');
+    expect([...w.store.keys()].sort()).toEqual(before);
+  });
+});
+
+describe('recipePacksRaw', () => {
+  test('reads the pack table of a recipe as volimg encodes it', () => {
+    const packs = [sha('pa'), sha('pb')];
+    const b = Buffer.alloc(12 + 32 * 2 + 4 + 4);
+    b.write('PTVR', 0, 'latin1');
+    b.writeUInt16LE(1, 4);
+    b.writeUInt16LE(0, 6);
+    b.writeUInt32LE(2, 8);
+    Buffer.from(packs[0]!, 'hex').copy(b, 12);
+    Buffer.from(packs[1]!, 'hex').copy(b, 44);
+    // nChunks = 0, nSpans = 0 follow.
+    const got = recipePacksRaw(b);
+    expect(got.toString('hex')).toBe(packs.join(''));
+  });
+
+  test('refuses what is not a recipe', () => {
+    expect(() => recipePacksRaw(Buffer.from('PTVM....'))).toThrow();
+    const b = Buffer.alloc(12);
+    b.write('PTVR', 0, 'latin1');
+    b.writeUInt16LE(1, 4);
+    b.writeUInt32LE(5, 8); // five packs, none there
+    expect(() => recipePacksRaw(b)).toThrow('truncated');
+  });
+});

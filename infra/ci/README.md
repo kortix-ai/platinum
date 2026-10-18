@@ -55,6 +55,18 @@ Promotions wait for the returned run ID and exact SHA; failed, cancelled,
 abandoned or mismatched runs cannot report a successful deployment. Receipts
 persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
 
+## Scheduled runs
+
+The controller fires `on.schedule` crons on the first CI branch (`main`). A
+scheduled workflow receives that lane's GitHub Environment (`Development.vars.env`
+and `Development.secrets.env`) only when one of its jobs names that environment,
+as GitHub gives environment secrets only to such jobs (`runs.ts`
+`scheduleEnvironment`). `bench-dev.yml` (`environment: Development`) gets
+`PT_BENCH_TOKEN` this way; `nightly.yml`, which names no environment, still runs
+with only the global `vars.env` / `secrets.env`. A job that names another lane's
+environment never receives it on `main`. `bench-dev.yml` runs on a guest of at
+most 2 CPUs / 4 GiB (`runSize`): it only drives the Platinum API.
+
 ## Release tags publish packages
 
 The controller polls the repository's tags. A new or moved tag runs only the

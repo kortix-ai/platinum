@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""Rate a candidate through the exam (evalspec.py) and put it on the leaderboard.
+
+A candidate is a spec, whoever produced it (an agent swarm, the Codex proposer,
+a human, a branch):
+
+  {"id": "bench-autoeng-57b2798", "producer": "claude", "ref": "bench/autoeng",
+   "sha": "57b2798…", "pr": null, "binary": "/root/cand/<id>/host-agent",
+   "env": {"PT_TEMPLATE_COMPACTION": "1"}, "app_config": {}, "note": "…"}
+
+`binary` is a host-agent built on the bench CP (submit.sh does that from a git
+ref); `env` goes into a systemd drop-in, and `app_config` into the bench CP's live
+config, both for arm B only. `template_overlay` ({guest path: file on the CP},
+e.g. /sbin/pt-init and /usr/local/bin/invm-agent) is written into the twin's
+template for arm B, `base_template_overlay` for arm A: guest-side candidates. Arm A is prod's agent
+(/usr/local/bin/host-agent.orig) with nothing set, or, when the spec names a
+`base_binary`, the candidate's own base: then the score is the patch alone,
+not the patch plus whatever its base differs from prod by.
+
+Blocks run ABBA… under the exam's profile. Each block starts from a pristine
+template plus warm-up creates (so one-time template work lands before measuring)
+and runs the twin preflight; a drifted twin makes the whole rating INVALID rather
+than a wrong number. At the end prod's agent, config and template are restored.
+
+  python3 rate.py rate --spec queue/<id>.json [--profile default] [--blocks 4]
+  python3 rate.py queue            # rate the oldest queued spec if the twin is free
+  python3 rate.py import-ab /root/ab_branch.jsonl --spec spec.json
+  python3 rate.py rebuild          # re-sort leaderboard.json from leaderboard.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+import datetime as dt
+import fcntl
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "ascent"))
+sys.path.insert(0, HERE)
+from ascent.adapters.platinum_live import BenchTarget, apply_app_config, one_task, read_app_config, wait_idle  # noqa: E402
+import evalspec  # noqa: E402
+import suite  # noqa: E402
+import twin  # noqa: E402
+
+STATE = os.environ.get("RATE_STATE", "/var/lib/bench-suite")
+LB_JSONL, LB_JSON = f"{STATE}/leaderboard.jsonl", f"{STATE}/leaderboard.json"
+SUITE_LEDGER = os.environ.get("SUITE_LEDGER", f"{STATE}/suite.jsonl")
+
+
+def suite_rows():
+    try:
+        return [json.loads(x) for x in open(SUITE_LEDGER) if x.strip()]
+    except OSError:
+        return []
+QUEUE = f"{STATE}/queue"
+STATUS = f"{STATE}/rate-status.json"  # what the runner is doing right now (the panel's "now" line)
+LOCK = "/run/bench-twin.lock"
+TPL_FILE = "/var/platinum/data/templates/kortix-twin/rootfs.ext4"
+DROPIN = "/etc/systemd/system/platinum-host-agent.service.d/bench-arm.conf"
+CAND_BIN = "/usr/local/bin/host-agent.cand"
+BASE_BIN = "/usr/local/bin/host-agent.base"  # the candidate's own base, when the spec names one
+# Minutes per scenario on the twin, for the "will this collide with the suite" check.
+EST_MIN = {"solo": 1.7, "burst4": 1.5, "hotgate": 3.0, "churn": 2.7, "burst6": 1.8, "churn2x": 3.0, "resume": 4.5, "resume_remote": 9.0}
+SUITE_HOURS = range(0, 24, 3)  # bench-suite.timer: *-*-* 00/3:15:00
+ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+ENV_VAL = re.compile(r"^[A-Za-z0-9_.,:/=+-]{0,256}$")
+
+
+def sh(cmd, timeout=180):
+    return twin.ssh("epyc", cmd, timeout=timeout)
+
+
+GIGA_SLOTS = ((1, 5), (7, 5), (13, 5), (19, 5))  # giga-bench.timer: the full giga eval twin run (verify/giga)
+
+
+def next_suite_slot(now):
+    """The next time the twin is reserved: a suite run (00/3:15) or a giga eval run
+    (01/07/13/19:05). A rating starts only if a block pair fits before it."""
+    slots = []
+    for d in range(2):
+        day = (now + dt.timedelta(days=d)).date()
+        slots += [dt.datetime(day.year, day.month, day.day, h, 15, tzinfo=dt.timezone.utc) for h in SUITE_HOURS]
+        slots += [dt.datetime(day.year, day.month, day.day, h, m, tzinfo=dt.timezone.utc) for h, m in GIGA_SLOTS]
+    nxt = sorted(s for s in slots if s > now)
+    return nxt[0] if nxt else now + dt.timedelta(hours=3)
+
+
+SUITE_MAX_GAP_H = 9    # the A/A suite runs every 3 h; 3 missed slots in a row = starved
+GIGA_MAX_GAP_H = 12    # the giga twin run is every 6 h; 2 missed = starved
+
+
+def starved_runs(now):
+    """The twin's own regression runs that fix ratings have crowded out for too long."""
+    out = []
+    try:
+        last = json.loads(open(SUITE_LEDGER).read().strip().splitlines()[-1]).get("ts") or 0
+        if (now.timestamp() - last) / 3600 > SUITE_MAX_GAP_H:
+            out.append(f"suite last ran {(now.timestamp() - last) / 3600:.0f} h ago")
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        run = json.load(open(f"{STATE}/giga-report-bench.json"))["scorecard"]["run"]
+        t0 = calendar.timegm(time.strptime(run[:15], "%Y%m%dT%H%M%S"))
+        if (now.timestamp() - t0) / 3600 > GIGA_MAX_GAP_H:
+            out.append(f"giga bench last ran {(now.timestamp() - t0) / 3600:.0f} h ago")
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return out
+
+
+def estimate_min(profile, blocks):
+    giga = (2 * GIGA_MIN + (2 * CONT_MIN if GIGA_CONT else 0.0)) if os.path.exists(GIGA) else 0.0  # one giga pass per arm
+    return blocks * (sum(EST_MIN[s] for s in evalspec.PROFILES[profile]) + 1.5) + 3 + giga
+
+
+def check_spec(spec):
+    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", spec.get("id", "")):
+        raise ValueError(f"bad candidate id {spec.get('id')!r}")
+    for k, v in (spec.get("env") or {}).items():
+        if not ENV_KEY.match(k) or not ENV_VAL.match(str(v)):
+            raise ValueError(f"bad env {k}={v!r}")
+    for key in ("binary", "base_binary"):
+        if spec.get(key) and not os.path.isfile(spec[key]):
+            raise ValueError(f"{key} {spec[key]} not found on the bench CP")
+    for key in ("template_overlay", "base_template_overlay"):
+        for dst, src in (spec.get(key) or {}).items():
+            if not os.path.isfile(src):
+                raise ValueError(f"{key} {dst} <- {src} not found on the bench CP")
+
+
+def arm_on(t, arm, spec, saved_cfg):
+    if arm == "A":
+        base = BASE_BIN if spec.get("base_binary") else "/usr/local/bin/host-agent.orig"
+        sh(f"sudo -n rm -f {DROPIN} && sudo -n systemctl daemon-reload && "
+           f"sudo -n install -m755 {base} /usr/local/bin/host-agent")
+        if spec.get("app_config"):
+            apply_app_config(t, {k: saved_cfg[k] for k in spec["app_config"]})
+    else:
+        binary = CAND_BIN if spec.get("binary") else "/usr/local/bin/host-agent.orig"
+        env = spec.get("env") or {}
+        body = "[Service]\\n" + "".join(f"Environment={k}={v}\\n" for k, v in env.items())
+        sh(f"sudo -n mkdir -p {os.path.dirname(DROPIN)} && printf '{body}' | sudo -n tee {DROPIN} >/dev/null && "
+           f"sudo -n systemctl daemon-reload && sudo -n install -m755 {binary} /usr/local/bin/host-agent")
+        if spec.get("app_config"):
+            apply_app_config(t, spec["app_config"])
+    sh("sudo -n systemctl restart platinum-host-agent")
+    time.sleep(12)
+    wait_idle(t, timeout_s=120)
+    return sh("md5sum /usr/local/bin/host-agent | cut -c1-12").strip()
+
+
+def apply_overlay(files):
+    """Write guest files into the twin's template rootfs (a guest-side candidate:
+    pt-init, invm-agent, …). The template is idle here (warm-ups done, no create in
+    flight), clones are reflinks so existing ones are untouched, and the next
+    create sees a new template identity, so the one-time template jobs (journal,
+    pre-grown variant) redo themselves. Returns {guest path: written sha matches}."""
+    import hashlib
+    sh("sudo -n rm -rf /tmp/ratetpl && mkdir -p /tmp/ratetpl")
+    want, cmds = {}, []
+    for i, (dst, src) in enumerate(sorted(files.items())):
+        if not re.match(r"^/[A-Za-z0-9._/-]+$", dst) or ".." in dst:
+            raise ValueError(f"bad overlay path {dst!r}")
+        want[dst] = hashlib.sha256(open(src, "rb").read()).hexdigest()
+        subprocess.run(["scp", "-q", "-i", twin.KEY, src, f"{twin.HOSTS['epyc']}:/tmp/ratetpl/f{i}"], check=True)
+        cmds.append(f"install -D -m 0755 /tmp/ratetpl/f{i} /mnt/ratetpl{dst}")
+    sh("sudo -n sh -c 'set -e; mkdir -p /mnt/ratetpl; mount -o loop " + TPL_FILE + " /mnt/ratetpl; "
+       + "; ".join(cmds) + "; sync; umount /mnt/ratetpl' && rm -rf /tmp/ratetpl", timeout=300)
+    got = {}
+    for dst, sha in want.items():
+        out = sh(f"sudo -n debugfs -R 'cat {dst}' {TPL_FILE} 2>/dev/null | sha256sum | cut -c1-64").strip()
+        got[dst] = out == sha
+    if not all(got.values()):
+        raise RuntimeError(f"template overlay did not land: {got}")
+    return got
+
+
+def fresh_template(t, label, overlay=None):
+    sh(f"sudo -n sh -c 'rm -f {TPL_FILE} {TPL_FILE}.manifest-etag {TPL_FILE}.manifest-sha256 "
+       f"{TPL_FILE}.prepared.tmp {TPL_FILE}.grown-* {TPL_FILE}.compact*'")
+    outs, landed = [], None
+    w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warm0", hold_s=1.0, ready_timeout=240.0, retries=8)
+    outs.append(w.get("outcome"))
+    time.sleep(25)  # one-time template jobs (compaction, journal, variant) land after the first create
+    if overlay:
+        wait_idle(t)
+        landed = apply_overlay(overlay)
+        for i in (1, 2):  # the overlaid template's own one-time jobs
+            w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warmov{i}", hold_s=1.0, ready_timeout=240.0, retries=8)
+            outs.append(w.get("outcome"))
+            time.sleep(15)
+    w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warm1", hold_s=1.0, ready_timeout=240.0, retries=8)
+    outs.append(w.get("outcome"))
+    time.sleep(5)
+    return outs if overlay is None else {"warm": outs, "overlay": landed}
+
+
+GIGA = os.environ.get("GIGA_PY", "/opt/giga/giga.py")
+GIGA_MIN = 10.0  # minutes per giga correctness pass (light + heavy), counted once per arm in estimate_min
+
+
+def giga_correctness(label, checks=None):
+    """giga eval correctness (verify/giga) against the twin AS IT IS NOW, i.e. the arm
+    just installed. Returns {check: {status, detail}}, {} when giga is not installed,
+    or {"_error": ...}. Runs inside the rating, which already holds the twin lock."""
+    if not os.path.exists(GIGA):
+        return {}
+    out = f"{STATE}/giga-{label}.jsonl"
+    try:
+        sel = ["--check", ",".join(checks)] if checks else []
+        # --parallel 2: every bench create is kortix-twin 4 vCPU; 4 checks at once oversubscribed the
+        # 8-CPU twin and the gate charged the resulting capacity sheds to candidates (#1649, #1651).
+        subprocess.run(["python3", GIGA, "run", "--target", "bench", "--only", "correctness", "--cost", "light,heavy",
+                        "--parallel", "2", *sel, "--out", out], timeout=2400, capture_output=True, text=True)
+    except subprocess.TimeoutExpired:
+        return {"_error": "giga correctness timed out (30 min)"}
+    try:
+        rows = [json.loads(x) for x in open(out) if x.strip()]
+        run = [r for r in rows if r.get("header")][-1]["run"]
+    except (OSError, IndexError, ValueError) as e:
+        return {"_error": f"giga produced no results: {e}"}
+    return {r["check"]: {"status": r["status"], "detail": _clip(r.get("detail") or "")}
+            for r in rows if r.get("run") == run and not r.get("header")}
+
+
+GIGA_CACHE_DIR = f"{STATE}/giga-cache"
+GIGA_CACHE_H = 8  # a baseline's giga results are reused this long; any change to them misses
+
+
+def giga_baseline_key(agent_md5):
+    """Everything arm A's giga results depend on that can differ between ratings: the
+    host-agent binary, the template's guest init, and the giga code itself."""
+    import hashlib
+    ptinit = sh(f"sudo -n debugfs -R 'cat /sbin/pt-init' {TPL_FILE} 2>/dev/null | sha256sum | cut -c1-16").strip()
+    gv = int(os.path.getmtime(GIGA)) if os.path.exists(GIGA) else 0
+    return hashlib.sha1(f"{agent_md5}|{ptinit}|{gv}".encode()).hexdigest()[:16]
+
+
+def giga_baseline_cached(key, label):
+    """A fresh cached baseline, copied to this rating's own arm file (rescore reads it by label)."""
+    try:
+        c = json.load(open(f"{GIGA_CACHE_DIR}/{key}.json"))
+    except (OSError, ValueError):
+        return None
+    if time.time() - c.get("ts", 0) > GIGA_CACHE_H * 3600 or not os.path.exists(c.get("file", "")):
+        return None
+    shutil.copy(c["file"], f"{STATE}/giga-{label}.jsonl")
+    return giga_arm_file(label)
+
+
+def giga_baseline_store(key, label, res):
+    if not res or "_error" in res:
+        return
+    os.makedirs(GIGA_CACHE_DIR, exist_ok=True)
+    with open(f"{GIGA_CACHE_DIR}/{key}.json", "w") as f:
+        json.dump({"ts": time.time(), "file": f"{STATE}/giga-{label}.jsonl", "label": label}, f)
+
+
+def _clip(d, head=140, tail=200):
+    """Head AND tail: a traceback's last line is where the cause is (an SDK's '-> 503 no capacity'
+    sat past a 300-char head cut, so a capacity refusal read as a broken check, #1651)."""
+    return d if len(d) <= head + tail + 5 else d[:head] + " … " + d[-tail:]
+
+
+def giga_arm_file(label):
+    """{check: {status, detail}} from a finished rating's stored giga arm file (latest run in it)."""
+    path = f"{STATE}/giga-{label}.jsonl"
+    try:
+        rows = [json.loads(x) for x in open(path) if x.strip()]
+        run = [r for r in rows if r.get("header")][-1]["run"]
+    except (OSError, IndexError, ValueError):
+        return None
+    return {r["check"]: {"status": r["status"], "detail": _clip(r.get("detail") or "")}
+            for r in rows if r.get("run") == run and not r.get("header")}
+
+
+# Continuity release gate (verify/giga/CONTINUITY.md): the release subset of the workflow × load
+# matrix, once per arm. Off until its wall time on the twin is measured (GIGA_CONTINUITY_GATE=1).
+GIGA_CONT = os.environ.get("GIGA_CONTINUITY_GATE") == "1"
+CONT_MIN = float(os.environ.get("GIGA_CONT_MIN", "20"))
+CONT_ROWS = os.environ.get("GIGA_CONT_GATE_ROWS", "W1,W5,W6,W7,W8")
+CONT_COLS = os.environ.get("GIGA_CONT_GATE_COLS", "C1,C2,C3,C6")
+
+
+def giga_continuity(label):
+    """{cell: grade} of the continuity release subset on the twin as it is now (this arm), plus
+    "_severity1" (state losses) and "_error"; {} when giga is not installed."""
+    if not os.path.exists(GIGA):
+        return {}
+    out = f"{STATE}/giga-cont-{label}.jsonl"
+    env = dict(os.environ, GIGA_CONTINUITY="1", GIGA_CONT_ROWS=CONT_ROWS, GIGA_CONT_COLS=CONT_COLS,
+               GIGA_CONT_REPS=os.environ.get("GIGA_CONT_GATE_REPS", "3"),
+               GIGA_CONT_SLICE_S=os.environ.get("GIGA_CONT_GATE_SLICE_S", "30"))
+    try:
+        subprocess.run(["python3", GIGA, "run", "--target", "bench", "--check", "continuity.matrix", "--cost", "heavy",
+                        "--out", out], timeout=CONT_MIN * 60 * 1.5, capture_output=True, text=True, env=env)
+    except subprocess.TimeoutExpired:
+        return {"_error": f"continuity matrix timed out ({CONT_MIN * 1.5:.0f} min)"}
+    try:
+        rows = [json.loads(x) for x in open(out) if x.strip()]
+        run = [r for r in rows if r.get("header")][-1]["run"]
+        m = next(r for r in rows if r.get("run") == run and r.get("check") == "continuity.matrix")["metrics"]["continuity"]
+    except (OSError, IndexError, ValueError, StopIteration, KeyError, TypeError) as e:
+        return {"_error": f"continuity produced no matrix: {e}"}
+    got = {k: v["grade"] for k, v in m["cells"].items()}
+    got["_severity1"] = m.get("severity1") or []
+    got["_reasons"] = {k: (v.get("reasons") or [])[:2] for k, v in m["cells"].items()}
+    return got
+
+
+def continuity_row(i, a, b):
+    """A cell the baseline arm keeps uninterrupted (✓/~) and the candidate interrupts (✗) is the
+    candidate's; ✗ on both arms is pre-existing; a state loss on the candidate always counts."""
+    cells = [c for c in b if not c.startswith("_")]
+    broke = sorted(c for c in cells if b[c] == "✗" and a.get(c) in ("✓", "~"))
+    pre = sorted(c for c in cells if b[c] == "✗" and a.get(c) == "✗")
+    sev = list(b.get("_severity1") or [])
+    why = b.get("_reasons") or {}
+    return {"block": i, "arm": "B", "scenario": "giga_continuity", "n": len(cells), "verified": len(cells) - len(broke),
+            "continuity_broken": [{"cell": c.replace("|", "×"), "baseline": a.get(c), "why": why.get(c)} for c in broke],
+            "continuity_preexisting": [c.replace("|", "×") for c in pre], "continuity_severity1": sev,
+            "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+
+
+GIGA_FLAKY = os.environ.get("GIGA_FLAKY", "/var/lib/giga/flaky-bench.json")
+
+
+def giga_flaky():
+    """Checks quarantined as flaky on the bench target: `giga.py report --flaky-out`, written after
+    every scheduled bench run from the bench history plus the BASELINE arms of ratings (never a
+    candidate arm, so a candidate cannot launder its own breakage into the quarantine)."""
+    try:
+        return set((json.load(open(GIGA_FLAKY)).get("checks") or {}).keys())
+    except (OSError, ValueError):
+        return set()
+
+
+# Checks that describe the DEPLOYMENT, not the candidate's behaviour: they say whether the
+# fleet runs what we ship, so any candidate that ships a guest fix "breaks" them on a
+# template built before it (release-prod-e4ebc8c, 2026-10-17). Reported, never gated.
+GIGA_NOT_GATED = {
+    "guest.target_template_runs_current_agent": "deployment state: pre-built templates boot the agent they were built with (#1633 / PT_PLATFORM_AGENT close it on the fleet)",
+}
+# Curated quarantine on top of the measured one: a check with documented flakiness and a
+# finding logged, until its fix lands. Each entry names its evidence.
+GIGA_QUARANTINE: dict = {
+    # volume.deep.two_writers_merge left 2026-10-17: the flake was the check's race with vold's
+    # background cadence commit, fixed in the check (feat/giga-eval 333f6b7c6, 10/10 on dev).
+}
+
+
+# A check that failed only because the platform REFUSED (a shed: 503 capacity, 429, or a 409
+# that says retry) on one arm did not show a broken contract; the candidate is charged only if
+# the retry on the candidate fails again (release-gate FAILs of #1649 on a 409 "another policy
+# apply is in progress — retry in a moment" and a 503 "host saturated", 2026-10-17).
+import re as _re
+TRANSIENT = _re.compile(r"-> (503|429)\b|HTTP (503|429)\b|retry in a moment|apply is in progress|host saturated|'code': 'capacity'|rate_limited")
+
+
+def transient(detail):
+    return bool(TRANSIENT.search(detail or ""))
+
+
+def giga_row(i, a, b, flaky=None):
+    """The release gate row: checks that PASS on the baseline arm and FAIL on the
+    candidate are the candidate's; a check failing on both is pre-existing (noted,
+    not charged); a quarantined-flaky check failing only on the candidate is noted
+    as giga_flaky, not charged."""
+    bad = ("fail", "error")
+    flaky = (giga_flaky() if flaky is None else set(flaky)) | set(GIGA_QUARANTINE)
+    broke = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
+    ng = [c for c in broke if c in GIGA_NOT_GATED]
+    broke = [c for c in broke if c not in GIGA_NOT_GATED]
+    tr = [c for c in broke if transient(b[c].get("detail"))]
+    broke = [c for c in broke if c not in tr]
+    new = [c for c in broke if c not in flaky]
+    fl = [c for c in broke if c in flaky]
+    pre = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") in bad)
+    n = len([c for c in b if not c.startswith("_")])
+    return {"block": i, "arm": "B", "scenario": "giga", "n": n, "verified": n - len(new),
+            "giga_failed": [{"check": c, "detail": b[c]["detail"]} for c in new], "giga_preexisting": pre,
+            "giga_flaky": [{"check": c, "detail": b[c]["detail"]} for c in fl],
+            "giga_not_gated": [{"check": c, "detail": b[c]["detail"], "why": GIGA_NOT_GATED[c]} for c in ng],
+            "giga_transient": [{"check": c, "detail": b[c]["detail"]} for c in tr],
+            "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+
+
+def regate(row):
+    """Re-apply today's gate rules to a stored giga row (rescore): move not-gated and
+    quarantined checks out of giga_failed. Never adds a failure the row didn't have."""
+    if row.get("scenario") != "giga":
+        return row
+    keep, ng, fl = [], list(row.get("giga_not_gated") or []), list(row.get("giga_flaky") or [])
+    tr = list(row.get("giga_transient") or [])
+    for f in row.get("giga_failed") or []:
+        if transient(f.get("detail")):
+            tr.append(f)
+            continue
+        if f["check"] in GIGA_NOT_GATED:
+            ng.append({**f, "why": GIGA_NOT_GATED[f["check"]]})
+        elif f["check"] in GIGA_QUARANTINE:
+            fl.append({**f, "why": GIGA_QUARANTINE[f["check"]]})
+        else:
+            keep.append(f)
+    return {**row, "giga_failed": keep, "giga_flaky": fl, "giga_not_gated": ng, "giga_transient": tr,
+            "verified": row["n"] - len(keep)}
+
+
+def run_scenario(t, name):
+    if name in ("solo", "burst4", "hotgate", "churn", "resume", "resume_remote"):
+        return suite.scenario(t, name)
+    wait_idle(t)
+    bg = None
+    if name == "burst6":
+        plan = [(i * 45.0, 6) for i in range(2)]
+    elif name == "churn2x":
+        bg = twin.Churn(t, suite.TPL, suite.SHAPE, pool=4, stops_per_min=12.0)
+        bg.start()
+        plan = [(i * 8.0, 1) for i in range(12)]
+    else:
+        raise ValueError(name)
+    since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
+    try:
+        recs, ids = suite.run_creates(t, name, plan)
+    finally:
+        if bg:
+            bg.stop()
+    time.sleep(3)
+    p = suite.perf_for(since, ids)
+    verified = sum(1 for r in recs if r.get("outcome") == "verified")
+    out = {"n": len(recs), "verified": verified, "phases": {k: v for k, v in p.items() if not k.startswith("_")},
+           "samples": p["_total_samples"], "bg": getattr(bg, "ops", None)}
+    if max(n for _, n in plan) > 1:
+        out["stat"] = {"name": "burst_mean_p50", "value": suite.burst_stat(recs, p["_per"])}
+        out["units"] = suite.burst_units(recs, p["_per"])
+    else:
+        out["units"] = p["_total_samples"]
+    if p["total"]["n"] < verified:
+        out["invalid"] = f"{verified - p['total']['n']}/{verified} verified creates not on the twin"
+    return out
+
+
+def status(**kw):
+    try:
+        tmp = STATUS + ".tmp"
+        json.dump({"ts": time.time(), **kw}, open(tmp, "w"))
+        os.replace(tmp, STATUS)
+        rebuild()
+    except Exception:
+        pass  # status is a convenience; a rating never fails on it
+
+
+def rate(t, spec, profile="default", blocks=4, ledger=None):
+    check_spec(spec)
+    t0 = time.time()
+    est = estimate_min(profile, blocks)
+    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+           block=0, scenario="setup", started=t0, eta=t0 + est * 60)
+    scen = evalspec.PROFILES[profile]
+    for key, dest in (("binary", CAND_BIN), ("base_binary", BASE_BIN)):
+        if spec.get(key):
+            subprocess.run(["scp", "-q", "-i", twin.KEY, spec[key], f"{twin.HOSTS['epyc']}:/tmp/host-agent.up"], check=True)
+            sh(f"sudo -n install -m755 /tmp/host-agent.up {dest} && rm -f /tmp/host-agent.up")
+    saved_cfg = {}
+    if spec.get("app_config"):
+        live = read_app_config(t)
+        # Restore to the live value, or the registry default when the key was never set.
+        saved_cfg = {k: (live.get(k) or {}).get("value", (live.get(k) or {}).get("default")) for k in spec["app_config"]}
+    ledger = ledger or f"{STATE}/rate-{spec['id']}.jsonl"
+    rows, md5s, looks, giga, cont = [], {}, [], {}, {}
+    order = (("B", "A", "A", "B", "B", "A", "A", "B") if spec.get("order") == "BAAB"
+             else ("A", "B", "B", "A", "A", "B", "B", "A"))[:blocks]
+    K = blocks // 2  # planned looks: one per ABBA block pair
+    try:
+        with open(ledger, "a") as led:
+            for i, arm in enumerate(order):
+                md5s[arm] = arm_on(t, arm, spec, saved_cfg)
+                overlay = spec.get("template_overlay") if arm == "B" else spec.get("base_template_overlay")
+                warm = fresh_template(t, f"{spec['id']}-{arm}{i}", overlay)
+                pf = suite.preflight(t)
+                for name in scen:
+                    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+                           block=i + 1, arm=arm, scenario=name, started=t0, eta=t0 + est * 60)
+                    try:
+                        res = run_scenario(t, name)
+                    except Exception as e:  # noqa: BLE001
+                        # A scenario that cannot run is a result. On the candidate it is a FAIL
+                        # (it broke what the scenario needs: a create, an exec, the probe); on
+                        # the baseline the rating is INVALID. It used to abort the whole rating
+                        # into queue/failed with no card (red-team FLAKY, 2026-10-16).
+                        res = {"n": 1, "verified": 0, "samples": [], "units": [], "client_samples": [],
+                               "phases": {"total": {"p50": None}}, "errors": [f"{name} raised {e!r}"[:300]]}
+                        if arm == "A":
+                            res["invalid"] = f"baseline arm: {name} raised {e!r}"[:200]
+                    inv = res.get("invalid") or ("; ".join(pf["invalid"]) if pf.get("invalid") else None)
+                    row = {"block": i, "arm": arm, "md5": md5s[arm], "scenario": name, "warm": warm,
+                           "n": res.get("n"), "verified": res.get("verified"), "samples": res.get("samples") or [],
+                           "units": res.get("units"), "client_samples": res.get("client_samples"),
+                           "stat": (res.get("stat") or {}).get("value") or res["phases"]["total"]["p50"],
+                           "phases": res.get("phases"), "invalid": inv, "bg": res.get("bg"),
+                           "errors": res.get("errors")}  # an unverified trial's reason: without it an INVALID is undiagnosable
+                    rows.append(row)
+                    led.write(json.dumps(row) + "\n")
+                    led.flush()
+                    print(f"[rate {spec['id']}] block {i} {arm} {name:8s} {row['verified']}/{row['n']} stat {row['stat']}"
+                          f"{' INVALID ' + inv if inv else ''}", flush=True)
+                # Release gate: giga correctness once per arm (on the twin with that arm installed);
+                # the row lands with the first pair, before the sequential look can stop the rating.
+                if arm not in giga and not spec.get("no_giga"):
+                    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+                           block=i + 1, arm=arm, scenario="giga", started=t0, eta=t0 + est * 60)
+                    if arm == "A":
+                        # The baseline is usually the same build rating after rating (prod head, or one
+                        # main): reuse its giga results instead of spending ~25 min re-running them.
+                        gkey = giga_baseline_key(md5s["A"])
+                        giga["A"] = giga_baseline_cached(gkey, f"{spec['id']}-A")
+                        if giga["A"] is not None:
+                            print(f"[rate {spec['id']}] giga baseline reused from cache {gkey}", flush=True)
+                        else:
+                            giga["A"] = giga_correctness(f"{spec['id']}-A")
+                            giga_baseline_store(gkey, f"{spec['id']}-A", giga["A"])
+                    else:
+                        giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
+                    if "A" in giga and "B" in giga and giga["A"] != {} and giga["B"] != {}:
+                        row = giga_row(i, giga["A"], giga["B"])
+                        if row["giga_failed"] and arm == "B":
+                            # One retry of just those checks, candidate still installed: a real
+                            # break reproduces; a one-off flake or shed does not.
+                            again = giga_correctness(f"{spec['id']}-B-retry", [f["check"] for f in row["giga_failed"]])
+                            for c, v in again.items():
+                                if not c.startswith("_") and v["status"] == "pass" and c in giga["B"]:
+                                    giga["B"][c] = {**v, "detail": "passed on retry; first run: " + giga["B"][c]["detail"][:200]}
+                            row = giga_row(i, giga["A"], giga["B"], flaky=giga_flaky() | {c for c, v in again.items() if v.get("status") == "pass"})
+                        rows.append(row)
+                        led.write(json.dumps(row) + "\n")
+                        led.flush()
+                        print(f"[rate {spec['id']}] giga correctness: {row['verified']}/{row['n']} on the candidate"
+                              f"{' NEW FAILURES ' + ','.join(f['check'] for f in row['giga_failed']) if row['giga_failed'] else ''}"
+                              f"{' (pre-existing: ' + ','.join(row['giga_preexisting']) + ')' if row['giga_preexisting'] else ''}"
+                              f"{' (flaky, not charged: ' + ','.join(f['check'] for f in row['giga_flaky']) + ')' if row['giga_flaky'] else ''}", flush=True)
+                if GIGA_CONT and arm not in cont and not spec.get("no_giga"):
+                    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+                           block=i + 1, arm=arm, scenario="giga_continuity", started=t0, eta=t0 + est * 60)
+                    cont[arm] = giga_continuity(f"{spec['id']}-{arm}")
+                    if "A" in cont and "B" in cont and cont["A"] != {} and cont["B"] != {}:
+                        row = continuity_row(i, cont["A"], cont["B"])
+                        rows.append(row)
+                        led.write(json.dumps(row) + "\n")
+                        led.flush()
+                        print(f"[rate {spec['id']}] giga continuity: {row['verified']}/{row['n']} cells kept on the candidate"
+                              f"{' NEWLY INTERRUPTED ' + ','.join(f['cell'] for f in row['continuity_broken']) if row['continuity_broken'] else ''}"
+                              f"{' SEVERITY-1 ' + '; '.join(row['continuity_severity1']) if row['continuity_severity1'] else ''}", flush=True)
+                if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
+                    look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
+                    looks.append(look)
+                    print(f"[rate {spec['id']}] look {look}", flush=True)
+                    if look["decision"].startswith("STOP"):
+                        break
+    finally:
+        arm_on(t, "A", spec, saved_cfg)
+        fresh_template(t, "restore")
+        sh(f"sudo -n rm -f {CAND_BIN} {BASE_BIN}")
+    card = evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows())
+    if looks:
+        card["sequential"] = {"looks": looks, "planned_pairs": K, "pairs_run": len({r["block"] for r in rows}) // 2,
+                              "stopped": looks[-1]["decision"] if looks[-1]["decision"].startswith("STOP") else None}
+    entry = publish(spec, card, md5s, len({r["block"] for r in rows}), time.time() - t0)
+    status(state="idle", last=spec["id"], last_verdict=card["verdict"])
+    return entry
+
+
+CONFIRM_AFTER_S = 3 * 3600  # a replication at another time of day, with fresh blocks and template
+
+
+def queue_confirmation(spec):
+    """Winner's curse: the best of many near-null candidates looks faster than it is
+    (E[max of 16 nulls] ~ 0.7 % here). A stage-1 WIN is re-rated from scratch, BAAB,
+    3 h later; only a replicated WIN is CONFIRMED (stats-toolbox.md item 6)."""
+    conf = {k: v for k, v in spec.items() if k not in ("order", "not_before")}
+    conf.update(id=f"{spec['id'][:56]}-confirm", confirm_of=spec["id"], order="BAAB", not_before=time.time() + CONFIRM_AFTER_S)
+    os.makedirs(QUEUE, exist_ok=True)
+    path = f"{QUEUE}/{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S}-{conf['id']}.json"
+    json.dump(conf, open(path, "w"))
+    return conf["id"]
+
+
+def publish(spec, card, md5s, blocks, secs):
+    if card.get("verdict") == "WIN" and not spec.get("confirm_of") and spec.get("binary"):
+        card["confirmation"] = queue_confirmation(spec)
+    entry = {"id": spec["id"], "ts": time.time(), "producer": spec.get("producer"), "ref": spec.get("ref"),
+             "confirm_of": spec.get("confirm_of"),
+             "sha": spec.get("sha"), "pr": spec.get("pr"), "env": spec.get("env") or {},
+             "app_config": spec.get("app_config") or {}, "note": spec.get("note"),
+             "md5": md5s, "blocks": blocks, "duration_min": round(secs / 60, 1), **card}
+    os.makedirs(STATE, exist_ok=True)
+    with open(LB_JSONL, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+    rebuild()
+    print(f"[rate {spec['id']}] {card['verdict']} prod-weighted speedup {card.get('speedup_pct')}% "
+          f"CI {card.get('ci_pct')} certifies {card.get('certifies_pct')}% gates {card.get('gates')}", flush=True)
+    return entry
+
+
+def _power():
+    try:
+        return evalspec.plan(suite_rows(), evalspec.WEIGHTS["default"])
+    except Exception as e:  # the header is a convenience
+        return {"error": repr(e)[:200]}
+
+
+def rebuild():
+    rows = [json.loads(x) for x in open(LB_JSONL)] if os.path.exists(LB_JSONL) else []
+    latest = {}
+    for r in rows:  # a re-score under the same exam replaces the older row
+        latest[(r.get("id"), r.get("exam"))] = r
+    rows = list(latest.values())
+    conf = {r["confirm_of"]: r for r in rows if r.get("confirm_of")}
+    for r in rows:
+        c = conf.get(r.get("id"))
+        if r.get("verdict") == "WIN" and not r.get("confirm_of"):
+            if not c:
+                if r.get("confirmation"):  # only when a replication was actually queued
+                    r["status"] = "awaiting confirmation"
+            elif c.get("verdict") == "WIN":
+                r["status"] = "CONFIRMED"
+                if r.get("se") and c.get("se"):  # precision-weighted log score of both stages
+                    w1, w2 = 1 / r["se"] ** 2, 1 / c["se"] ** 2
+                    L = (w1 * r["log_score"] + w2 * c["log_score"]) / (w1 + w2)
+                    r["combined_speedup_pct"] = round(100 * (1 - math.exp(L)), 2)
+            else:
+                r["status"] = f"NOT REPLICATED ({c.get('verdict')})"
+    # Online FDR over the stream of replications, per exam version, in arrival order:
+    # a CONFIRMED win is an FDR-controlled discovery only if e-LOND accepts its
+    # replication's e-value (fresh data, so the selection does not bias it).
+    for ex in {r.get("exam") for r in rows}:
+        stream = sorted((r for r in rows if r.get("confirm_of") and r.get("exam") == ex), key=lambda r: r.get("ts", 0))
+        for r, (hit, a_t) in zip(stream, evalspec.elond([r.get("evalue") for r in stream])):
+            r["fdr"] = {"discovery": hit, "alpha_t": a_t, "e_needed": round(1 / a_t)}
+    for r in rows:
+        c = conf.get(r.get("id"))
+        if r.get("status") == "CONFIRMED" and c and c.get("fdr"):
+            r["fdr_discovery"] = c["fdr"]["discovery"]
+            if not c["fdr"]["discovery"]:
+                r["status"] = "CONFIRMED (not yet FDR-significant)"
+    rows = [r for r in rows if not r.get("confirm_of")] + [r for r in rows if r.get("confirm_of")]
+    rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
+    rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))
+    queued = sorted((json.load(open(p)) | {"_f": os.path.basename(p)} for p in glob.glob(f"{QUEUE}/*.json")),
+                    key=lambda q: (q.get("priority", 5), q["_f"]))
+    try:
+        now_status = json.load(open(STATUS))
+    except Exception:
+        now_status = {"state": "idle"}
+    now = dt.datetime.now(dt.timezone.utc)
+    t_free = dt.datetime.fromtimestamp(now_status["eta"], dt.timezone.utc) if now_status.get("state") == "rating" else now
+    plan = []
+    for qd in queued:  # the queue's projected starts: each waits for a window that ends before a suite slot
+        if now_status.get("state") == "rating" and qd.get("id") == now_status.get("id"):
+            continue  # the one being rated right now (its spec leaves the queue when it finishes)
+        need_pair = estimate_min(qd.get("profile", "default"), 2)
+        expect = need_pair * 1.3  # sequential stop: ~1.3 pairs on a mixed stream
+        start = max(t_free, now, dt.datetime.fromtimestamp(qd.get("not_before") or 0, dt.timezone.utc))
+        for _ in range(16):
+            slot = next_suite_slot(start)
+            if start + dt.timedelta(minutes=need_pair + 5) <= slot:
+                break
+            start = slot + dt.timedelta(minutes=30)  # after that suite run
+        plan.append({"id": qd.get("id"), "start": start.timestamp(), "minutes": round(expect)})
+        t_free = start + dt.timedelta(minutes=expect)
+    out = {"exam": evalspec.EXAM_VERSION, "weights": evalspec.WEIGHTS, "profiles": evalspec.PROFILES,
+           "now": now_status, "next_suite": next_suite_slot(now).timestamp(), "plan": plan,
+           "power": _power(),
+           "gates": {"regression_tol": evalspec.REGRESSION_TOL, "regression_p": evalspec.REGRESSION_P,
+                     "win_score": evalspec.WIN_SCORE, "win_p": evalspec.WIN_P},
+           "entries": rows, "queue": [{k: q.get(k) for k in ("id", "producer", "ref", "pr", "note")} for q in queued
+                                      if not (now_status.get("state") == "rating" and q.get("id") == now_status.get("id"))],
+           "updated": time.time()}
+    tmp = LB_JSON + ".tmp"
+    json.dump(out, open(tmp, "w"))
+    os.replace(tmp, LB_JSON)
+
+
+def _own_twin(label):
+    """Record who holds /run/bench-twin.lock (twin-run's convention), so nobody guesses."""
+    try:
+        with open("/run/bench-twin.owner", "w") as f:
+            f.write(f"{label} pid={os.getpid()} since={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+        import atexit
+        atexit.register(lambda: os.path.exists("/run/bench-twin.owner") and os.remove("/run/bench-twin.owner"))
+    except OSError:
+        pass
+
+
+def queue_once(t, force=False, profile="default", blocks=4):
+    specs = sorted(glob.glob(f"{QUEUE}/*.json"))
+    if not specs:
+        return None
+    # Order: priority (lower first; default 5), then arrival. The highest expected
+    # value gets the scarce twin first.
+    specs = sorted(specs, key=lambda p: (json.load(open(p)).get("priority", 5), os.path.basename(p)))
+    ready = [p for p in specs if (json.load(open(p)).get("not_before") or 0) <= time.time()]
+    if not ready:
+        print("[rate] queue holds only confirmations that are not due yet", flush=True)
+        return None
+    now = dt.datetime.now(dt.timezone.utc)
+    # Start when ONE block pair fits before the next suite slot: the sequential
+    # stop decides most ratings after one pair (A/A, clear wins). A rating that
+    # needs its second pair runs on, and that one suite run is skipped (the suite
+    # takes the twin lock non-blocking) — throughput over a 3-hourly A/A point.
+    need = estimate_min(profile, 2)
+    slot = next_suite_slot(now)
+    # A release gate or fix rating (priority <= 0) outranks a 3-hourly A/A suite point: it may
+    # start over a suite/giga slot and that one run is skipped (the suite takes the lock non-
+    # blocking). Without this, slots every 1-3 h left no 76-min window and the twin sat idle
+    # with 4 fix ratings queued (2026-10-17 02:09).
+    prio = json.load(open(ready[0])).get("priority", 5)
+    urgent = prio <= 0
+    # ... but not forever: on 2026-10-18 fix ratings had pre-empted every slot for 22 h, so the
+    # 3-hourly A/A suite (the regression baseline) and the 6-hourly giga correctness run had not
+    # run since 10-17 15:15 / 13:05. Once either is starved, only a release gate (priority < 0)
+    # may still take its slot; a fix rating waits for that one run.
+    starved = starved_runs(now)
+    if not force and urgent and prio >= 0 and starved and now + dt.timedelta(minutes=need + 5) > slot:
+        print(f"[rate] waiting: {', '.join(starved)}; the {slot:%H:%M} UTC slot is theirs", flush=True)
+        return None
+    if not force and not urgent and now + dt.timedelta(minutes=need + 5) > slot:
+        print(f"[rate] waiting: next suite run {slot:%H:%M} UTC is closer than the {need:.0f} min a rating needs", flush=True)
+        return None
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _own_twin("rate")
+    except BlockingIOError:
+        print("[rate] the twin is busy (lock held)", flush=True)
+        return None
+    path = ready[0]
+    spec = json.load(open(path))
+    os.makedirs(f"{QUEUE}/done", exist_ok=True)
+    os.makedirs(f"{QUEUE}/failed", exist_ok=True)
+    try:
+        entry = rate(t, spec, spec.get("profile", profile), spec.get("blocks", blocks))
+        shutil.move(path, f"{QUEUE}/done/{os.path.basename(path)}")
+        return entry
+    except Exception as e:
+        print(f"[rate] {spec.get('id')} errored: {e!r}", flush=True)
+        shutil.move(path, f"{QUEUE}/failed/{os.path.basename(path)}")
+        raise
+    finally:
+        rebuild()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("rate")
+    r.add_argument("--spec", required=True)
+    r.add_argument("--profile", default="default", choices=sorted(evalspec.PROFILES))
+    r.add_argument("--blocks", type=int, default=4)
+    qp = sub.add_parser("queue")
+    qp.add_argument("--force", action="store_true")
+    im = sub.add_parser("import-ab")
+    im.add_argument("ledger")
+    im.add_argument("--spec", required=True)
+    im.add_argument("--profile", default="default")
+    im.add_argument("--exam", default=evalspec.EXAM_VERSION, choices=sorted(evalspec.EXAMS))
+    sub.add_parser("rebuild")
+    rs = sub.add_parser("rescore", help="re-score a finished rating from its ledger under today's gate rules")
+    rs.add_argument("--id", required=True)
+    rs.add_argument("--why", required=True, help="the rule change that justifies the re-score (kept on the card)")
+    a = ap.parse_args()
+    if a.cmd == "rebuild":
+        return rebuild()
+    if a.cmd == "rescore":
+        old = [json.loads(x) for x in open(LB_JSONL) if x.strip() and json.loads(x).get("id") == a.id]
+        if not old:
+            raise SystemExit(f"no card for {a.id}")
+        prev = old[-1]
+        rows = [regate(json.loads(x)) for x in open(f"{STATE}/rate-{a.id}.jsonl") if x.strip()]
+        gi = [k for k, r in enumerate(rows) if r.get("scenario") == "giga"]
+        rows = [r for k, r in enumerate(rows) if r.get("scenario") != "giga" or k == (gi[-1] if gi else -1)]
+        ga, gb = giga_arm_file(f"{a.id}-A"), giga_arm_file(f"{a.id}-B")
+        if ga and gb:  # rebuild the gate from the full stored arm results (details head+tail)
+            rows = [giga_row(r["block"], ga, gb) if r.get("scenario") == "giga" else r for r in rows]
+        card = evalspec.score(rows, prev.get("profile") or "default", prev.get("exam") or evalspec.EXAM_VERSION, suite_rows())
+        card["rescored"] = {"why": a.why, "ts": time.time(), "previous_verdict": prev.get("verdict"), "previous_gates": prev.get("gates")}
+        spec = {k: prev.get(k) for k in ("id", "producer", "ref", "confirm_of", "sha", "pr", "env", "app_config", "note")}
+        return publish(spec, card, prev.get("md5") or {}, prev.get("blocks") or len({r["block"] for r in rows}), (prev.get("duration_min") or 0) * 60)
+    if a.cmd == "import-ab":
+        spec = json.load(open(a.spec))
+        rows = [json.loads(x) for x in open(a.ledger)]
+        md5s = {r["arm"]: r.get("md5") for r in rows}
+        return publish(spec, evalspec.score(rows, a.profile, a.exam, suite_rows()), md5s, len({r["block"] for r in rows}), 0)
+    t = BenchTarget()
+    if a.cmd == "rate":
+        with open(LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _own_twin("rate")
+            rate(t, json.load(open(a.spec)), a.profile, a.blocks)
+    else:
+        queue_once(t, a.force)
+
+
+if __name__ == "__main__":
+    main()

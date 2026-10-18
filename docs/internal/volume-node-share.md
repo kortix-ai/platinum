@@ -604,3 +604,180 @@ symlink escapes, the jail running the sync's scripts and confining symlinks,
 the close drain, durable cursors) and `internal/nodefs/hostchange_linux_test.go`.
 The cross-node gate is `verify/good-volumes/e2e/fanout/node-share-xnode.ts`
 on Development.
+
+## P3: the sequencer stream (October 2026, not yet deployed)
+
+P2 brings a replica's change to the other nodes through the writer's next
+commit. In steady state on Development that is 1.2 s at p50, and the
+receiver's apply is only 0.22–0.32 s of it. The rest is on the writer's side:
+the drive-log flush gap, the commit's index, the append, then a host command,
+a log read through the edge and a jailed apply. The stream takes the commit out
+of the path for every change that is safe to replay path by path, and leaves
+the commit and the merge as the authority. It is behind `flags.vol_seq_stream`
+(org override `volSeqStream`, which needs `volNodeShareXnode`), and a volume
+streams only while every host with a live replica of it is at `vol_v` 10.
+
+**What streams.** A guest change on a node replica that becomes one of these
+ops once the path settles:
+
+- a put of a regular file of at most 64 KiB, with its bytes, mode, owner and
+  mtime, once no guest of the node holds it open for writing;
+- a removal of a file the host knows the version of;
+- an empty folder made, or a folder removed.
+
+A big file, a link, a hard link, a type change, a tree moved in whole, a SQLite
+database or one of its sidecars, `.git`, and a file that is still open after
+2 s are not streamed. The commit carries them as before.
+
+**Writer side** (`internal/volseq` Producer, `cmd/host-agent/vol_seq.go`):
+
+- nodefs reports each change and each writable handle's close
+  (`nodefs.Observer`), and counts writable handles per inode (`Hub.Writing`).
+- The producer reads a path 1 ms after its last change, and at most 5 ms after
+  its first.
+- Each op is a version of its own (a ULID made on the host). It names the
+  version it replaced: the host's own table first, then the change log's
+  record, then the replica's committed index. When none of these knows, the
+  change is not streamed.
+- Ops are keyed by (replica, epoch, boot, clientSeq) and stay queued until the
+  control plane acknowledges them.
+
+**Transport and order** (`vol/seqPump.ts`, `vol/seqStream.ts`). The control
+plane opens every connection, on the :18048 channel it already dials (bearer,
+TLS). No host talks to another, and Cloudflare is not in the path. The region
+leader:
+
+1. holds one long poll per streaming host (`POST /v1/vol-seq/pull`). The host
+   answers as soon as a replica has ops.
+2. sequences each hand-over as rows of the volume's drive change log. One
+   transaction takes the per-volume advisory lock, applies the replica's epoch
+   fence (`mount_fenced`), dedupes by op id, runs the log's conflict check
+   (`contestedBy`) and inserts.
+3. polls again at once. That poll carries the acks.
+4. pushes the served rows (`POST /v1/vol-seq/push`) to every other streaming
+   replica of the volume. Pushes are serialized per replica, in seq order.
+
+A contested op is recorded and never served: the merge decides it. Stream rows
+also reach the P2 participants (private drive mounts, replicas that do not
+stream) through `volume.logapply`, like any other row.
+
+A push names what the replica's previous push covered (`prev`):
+
+- A replica that already has a row skips it (its durable cursor,
+  `<dataRoot>/vol-seq/<replica>.cursor`).
+- A replica that sees a push start past its cursor reads the gap from the log.
+  This covers a failed push, a pump that started over, and two control planes
+  at once.
+
+**Receiver side** (`internal/volseq` Applier). Entries are applied in seq
+order, natively into the replica's host filesystem, under the rules of the
+replica's change-log runs:
+
+- An entry is applied only over exactly the version it was based on. A path a
+  guest here changed meanwhile is kept for the merge.
+- Files go through a temp file (no fsync, see below), are recorded with vold
+  first, and then go in with a guarded rename.
+- Every copy is noted in the replica's synced files and log records, so the
+  replica's sync and its next commit treat it as the host's copy, never as the
+  guest's.
+- The replica's guests are told (`volShareInvalidate`).
+- A stream apply takes the replica's file gate ahead of the change log's own
+  batches, and a change-log run or a sync lets it in between two of its steps.
+
+**Linked commits.** The writer's commit later appends the same change under the
+commit's version. When that commit row has exactly the bytes and metadata of
+the stream row its writer appended last at the path, the log links them:
+`base_vid` and `stream_vid` (migration 0143) name the stream version. A later
+change based on either version is then not a race. A receiver that holds the
+stream version only relabels its copy (`AdoptEntry` under the commit's vid, no
+write), in the stream applier and in the P2 log run alike. When the content
+differs (the file was frozen before or after the stream read it), the rows
+stay separate versions, and the sync brings head's in the end.
+
+**Why the control plane and not a cache node.** The plan placed the sequencer
+on the regional-cache owner node. Development has no cache node. A host's
+:18048 is firewalled to the control plane, and host-to-host traffic is not
+allowed. On the other hand, the drive change log already is a per-volume order
+with a fence, a conflict check and durable rows.
+
+The cost of this placement is that the control plane and Postgres sit in the
+hot path: one transaction per hand-over, about six statements. On Development
+a statement costs about a millisecond. A database tens of milliseconds away
+(PlanetScale from a far region) would put the gate at risk; that is the reason
+to move the sequencer next to the hosts later.
+
+Failover is the leader lease. A Postgres `now()` lease with a 30 s TTL is
+handed over within about one renew on a graceful swap, and a holder that loses
+it exits. The lease takes the place of the plan's term table. While the stream
+is down, changes take the P2 path, and nothing is lost.
+
+**Durability and what is not in this step.**
+
+- An op's acknowledgement means it is in Postgres. The guest's `fsync` is
+  unchanged: it reaches the host ext4, and vold schedules a commit. The commit
+  is still what makes a change durable.
+- Not in this step: per-fsync durability levels (`peer`/`s3`), the
+  checkpointer that would fold the stream into head, and write leases.
+
+**Tests.**
+
+- `vol/seqStream.test.ts`: parse and plan. A random multi-replica property
+  test checks three things. Every served op is one the merge model
+  (`vol/mergeModel.ts`) applies to the log's head without deciding anything.
+  The sequencer is never looser than the merge. With no race, every replica
+  ends at the log's replay. The cases it generates are the fixture
+  `internal/volimg/testdata/seqagree.json`, which the Go planner is checked
+  against (`seqagree_test.go`).
+- `vol/seqStream.int.test.ts`: dedupe on a resend, stale epoch and closed
+  replica fenced, refusals, serving and compaction, the link, two sequencers at
+  once with no lost or duplicated acknowledged op, two pumps at once, the P2
+  fan-out, and which volumes stream.
+- `vol/seqPump.test.ts`: poll, ack, push chains, order with two writers, a
+  failed push, fencing, leadership.
+- `internal/volseq`: hand-over to apply on real directories, idempotent and
+  restart-safe pushes, gap reads, races left to the merge, folders, open
+  files, relabel, random disjoint histories converging to the log replay, and
+  `RESOLVE_BENEATH`.
+- `internal/nodefs/observe_linux_test.go`: the observer on real FUSE mounts.
+- `cmd/host-agent/vol_seq_test.go`: handlers, long poll, acks, fencing, the
+  gate order, and the stat-line form.
+
+**On Development.** The gate is `verify/good-volumes/e2e/fanout/node-share-xnode.ts`
+with `GATE=p3`: cross-node p50 < 50 ms and p99 < 200 ms, plus the P2 checks.
+A share ping-pong syncs the clocks, because an exec round trip is too coarse
+at these numbers.
+
+**First runs on Development, and the fsync.** Three gate runs gave a
+cross-node p50 of 15.7–16.8 ms and a p99 of 198.8, 276.6 and 199.5 ms. The
+p99 failed once and passed twice only just. 0 lost, 0 duplicated, all
+converged. The tail was the apply itself: pushes over 50 ms took 104 ms at
+p50 and 229 ms at most, spent in the fsync of each copy. On a replica that
+fsync goes ext4 → ublk → vold's epoch overlay → NVMe.
+
+The fsync bought nothing:
+
+- vold acknowledges a flush at once, because a volume's durability is its S3
+  commit.
+- A daemon or agent restart keeps the host's page cache, so a renamed copy is
+  whole afterwards.
+- A host reboot drops the replica's uncommitted state altogether. vold
+  discards a mount from an earlier boot (`daemon.go`, "state from an earlier
+  boot"), and the replica reopens at its committed head under a new epoch.
+
+So copies now go in without it. The cursor is kept in step with what can
+survive: it is stamped with the kernel boot id and keyed by the replica's
+epoch, so after a reboot it is not taken, and the stream starts again at the
+next push.
+
+Replay never trusts a path it cannot vouch for. A copy the reboot took away,
+left older, or left torn (empty) does not hold the base the next entry names.
+The applier leaves such a path to the change log and the sync, which bring
+head's version, and never hands it over as the replica's own, because no
+guest touched it (`TestCrashReplayWithoutFsync`).
+
+The host's share of a cross-node change on the runner's ext4 disk went from
+12 / 54 ms (p50 / p99) to 1.6 / 6.2 ms (`TestStreamHostShareLatency`).
+
+Rollback: turn the flag off. The pump then holds no connection. A host's
+producers stop at its next poll, or after 90 s with no poll at all. The P2
+path is untouched throughout.

@@ -1,0 +1,166 @@
+// The format 2 chunk catalog (vol/chunks.ts) and its host routes, against a
+// real schema: who stores a chunk, what concurrent uploads are told, takeover
+// of a dead upload's claims, gone packs, and the hosts that may ask.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { createHash, randomBytes } from 'node:crypto';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { newCommitId, newVolumeId } from './paths';
+
+const pg = intPg();
+let orgId = '';
+let hostA = '';
+let hostB = '';
+const vols: string[] = [];
+const FP = createHash('sha256').update(`chunks-int-${randomBytes(8).toString('hex')}`).digest('hex');
+const sha = (s: string) => createHash('sha256').update(`${FP}/${s}`).digest('hex');
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  for (const h of [hostA, hostB]) {
+    await pg`UPDATE hosts SET vol_v = 9, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${h}`;
+  }
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 2}'::jsonb WHERE id = ${hostA}`;
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+  for (const v of vols) {
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volumes WHERE id = ${v}`;
+  }
+  for (const h of [hostA, hostB]) await pg`DELETE FROM hosts WHERE id = ${h}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+async function volume(format: number, gateway: string | null): Promise<string> {
+  const id = newVolumeId();
+  vols.push(id);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${gateway}, ${format}, 0)`;
+  return id;
+}
+
+const ref = (s: string, pack: string, raw = 1000) => ({ sha: s, pack, off: 0, stored: 300, frameRaw: raw, at: 0, raw });
+
+dbTest('the first claim of a chunk stores it; others wait for it, then share it; the first report wins', async () => {
+  const { claimChunks, chunksStored } = await import('./chunks');
+  const [c1, c2, c3] = ['c1', 'c2', 'c3'].map(sha);
+  const p1 = sha('p1'), p2 = sha('p2');
+  const a = await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }, { sha: c2, raw: 1000 }], []);
+  expect(new Map(a.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'mine'], [c2, 'mine']]));
+  // Claimed again by the same upload (a retried commit): still its own.
+  expect((await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }], []))[0]!.state).toBe('mine');
+  const b = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }, { sha: c3, raw: 1000 }], []);
+  expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'pending'], [c3, 'mine']]));
+  expect(await chunksStored(orgId, 'vc_up1', [ref(c1, p1)])).toBe(1);
+  const c = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }], []);
+  expect(c).toEqual([{ sha: c1, state: 'stored', ref: ref(c1, p1) }]);
+  // A second report of a stored chunk does not move it.
+  expect(await chunksStored(orgId, 'vc_up2', [ref(c1, p2)])).toBe(0);
+  expect((await claimChunks(orgId, 'vc_up3', [{ sha: c1, raw: 1000 }], []))[0]!.ref!.pack).toBe(p1);
+  // A report of a chunk nobody claimed (the catalog was away at claim time) records it.
+  const c9 = sha('c9');
+  expect(await chunksStored(orgId, 'vc_up4', [ref(c9, p2)])).toBe(1);
+  expect((await claimChunks(orgId, 'vc_up5', [{ sha: c9, raw: 1000 }], []))[0]!.state).toBe('stored');
+});
+
+dbTest('a claim left pending by a dead upload is taken over by the next writer', async () => {
+  const { claimChunks, PENDING_TAKEOVER_MS } = await import('./chunks');
+  const c = sha('dead');
+  expect((await claimChunks(orgId, 'vc_dead', [{ sha: c, raw: 500 }], []))[0]!.state).toBe('mine');
+  expect((await claimChunks(orgId, 'vc_alive', [{ sha: c, raw: 500 }], []))[0]!.state).toBe('pending');
+  await pg`UPDATE volume_chunks SET updated_at = now() - make_interval(secs => ${PENDING_TAKEOVER_MS / 1000 + 5}) WHERE org_id = ${orgId} AND sha = ${c}`;
+  expect((await claimChunks(orgId, 'vc_alive', [{ sha: c, raw: 500 }], []))[0]!.state).toBe('mine');
+  const [row] = await pg`SELECT owner FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`;
+  expect(row!.owner).toBe('vc_alive');
+});
+
+dbTest('a pack a writer found gone loses its rows; the chunk is the next writer\'s to store', async () => {
+  const { claimChunks, chunksStored, forgetPacks } = await import('./chunks');
+  const c = sha('gone-c'), p = sha('gone-p');
+  await chunksStored(orgId, 'vc_g1', [ref(c, p, 700)]);
+  expect((await claimChunks(orgId, 'vc_g2', [{ sha: c, raw: 700 }], []))[0]!.state).toBe('stored');
+  expect((await claimChunks(orgId, 'vc_g2', [{ sha: c, raw: 700 }], [p]))[0]!.state).toBe('mine');
+  // And the sweep's delete of a pack drops its rows too.
+  const c2 = sha('swept-c'), p2 = sha('swept-p');
+  await chunksStored(orgId, 'vc_g3', [ref(c2, p2)]);
+  expect(await forgetPacks(orgId, [p2])).toBe(1);
+  expect((await claimChunks(orgId, 'vc_g4', [{ sha: c2, raw: 1000 }], []))[0]!.state).toBe('mine');
+});
+
+dbTest('a stored row of another length is not the chunk: the writer stores its own copy', async () => {
+  const { claimChunks, chunksStored } = await import('./chunks');
+  const c = sha('len');
+  await chunksStored(orgId, 'vc_l1', [ref(c, sha('lp'), 100)]);
+  expect(await claimChunks(orgId, 'vc_l2', [{ sha: c, raw: 200 }], [])).toEqual([]);
+});
+
+dbTest('pending claims past their end of life are reaped; stored rows stay', async () => {
+  const { claimChunks, chunksStored, reapPendingChunks, PENDING_REAP_MS } = await import('./chunks');
+  const old = sha('old-pending'), kept = sha('kept-stored');
+  await claimChunks(orgId, 'vc_r1', [{ sha: old, raw: 10 }], []);
+  await chunksStored(orgId, 'vc_r1', [ref(kept, sha('kp'), 10)]);
+  await pg`UPDATE volume_chunks SET updated_at = now() - make_interval(secs => ${PENDING_REAP_MS / 1000 + 60}) WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
+  expect(await reapPendingChunks()).toBeGreaterThanOrEqual(1);
+  const rows = await pg`SELECT sha, state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
+  expect(rows.map((r: any) => r.sha)).toEqual([kept]);
+});
+
+dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
+  const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
+  const v2 = await volume(2, hostA);
+  const v1 = await volume(1, hostA);
+  const body = (volumeId: string) => ({ volumeId, upload: newCommitId(), chunks: [{ sha: sha(`route-${volumeId}`), raw: 4096 }], gone: [] });
+  const ok = await hostClaimChunks(hostA, body(v2));
+  expect(ok.status).toBe(200);
+  expect((ok.body.chunks as any[])[0].state).toBe('mine');
+  expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
+  expect((await hostClaimChunks(hostA, body(v1))).status).toBe(409);
+  expect((await hostClaimChunks(hostA, { volumeId: v2, upload: 'x', chunks: [{ sha: 'nothex', raw: 1 }] })).status).toBe(400);
+  // A mount on another host makes that host an authority too.
+  const sbxMount = `vm_${randomBytes(8).toString('hex')}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, state)
+           VALUES (${sbxMount}, ${v2}, ${orgId}, ${`sbx_${randomBytes(6).toString('hex')}`}, ${hostB}, '/data', '', false, 1, 'mounted')`;
+  expect((await hostClaimChunks(hostB, body(v2))).status).toBe(200);
+  const st = await hostChunksStored(hostB, { volumeId: v2, upload: 'vc_x', refs: [ref(sha(`route-${v2}`), sha('rp'), 4096)] });
+  expect(st.status).toBe(200);
+  expect((await hostChunksStored(hostB, { volumeId: v2, upload: 'vc_x', refs: [{ ...ref(sha('bad'), sha('rp')), at: 900 }] })).status).toBe(400);
+});
+
+dbTest('new volumes are format 2 behind the org override; a format 2 volume needs a reader host', async () => {
+  const { K, patchOrgOverride, setConfig, volChunkedEnabled } = await import('../config');
+  const { newVolumeFormat, volumeFormat } = await import('./service');
+  const { pickGatewayHost } = await import('./gateway');
+  // The org's own override, so no other file's volumes change format. The
+  // namespace switch is on as every vol int file leaves it.
+  await setConfig(K.VOLUMES_ENABLED, true, 'chunks.int');
+  try {
+    await patchOrgOverride(orgId, { set: { volV1: true, volChunked: false } }, 'chunks.int');
+    expect(newVolumeFormat(orgId)).toBe(1);
+    await patchOrgOverride(orgId, { set: { volChunked: true } }, 'chunks.int');
+    expect(volChunkedEnabled(orgId)).toBe(true);
+    expect(newVolumeFormat(orgId)).toBe(2);
+    await patchOrgOverride(orgId, { set: { volV1: false } }, 'chunks.int');
+    expect(newVolumeFormat(orgId)).toBe(1); // volumes off for the org: nothing new at all
+  } finally {
+    await patchOrgOverride(orgId, { unset: ['volChunked', 'volV1'] }, 'chunks.int');
+  }
+  expect(volumeFormat({ volFormat: null })).toBe(1);
+  expect(volumeFormat({ volFormat: 2 })).toBe(2);
+  // Only hostA reads chunked blocks (volChunkV 2): a format 2 gateway is never hostB.
+  for (let i = 0; i < 12; i++) {
+    const gw = await pickGatewayHost(FP, null, undefined, 1);
+    expect(gw?.id).toBe(hostA);
+  }
+  const any = new Set<string>();
+  for (let i = 0; i < 24; i++) any.add((await pickGatewayHost(FP))!.id);
+  expect(any.has(hostB)).toBe(true);
+});

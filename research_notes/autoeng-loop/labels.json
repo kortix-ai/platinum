@@ -1,0 +1,473 @@
+{
+ "about": "Plain names for every internal code the panel shows. The panel never prints a code alone: it prints the name, with the code small after it. Edit here; both pages read this file at start (panel_labels.py).",
+ "workflows": {
+  "W1": {
+   "name": "Quick agent session",
+   "does": "create a sandbox, run a short task, delete it"
+  },
+  "W2": {
+   "name": "Coding session",
+   "does": "an agent builds a small web app: install, run, open it in a browser, stop and start"
+  },
+  "W3": {
+   "name": "CI job",
+   "does": "check out code, install, run tests"
+  },
+  "W4": {
+   "name": "Data job (200 MB)",
+   "does": "upload, process and download 200 MB"
+  },
+  "W5": {
+   "name": "Interactive terminal",
+   "does": "a person typing in a terminal; it must never freeze for more than 1 s"
+  },
+  "W6": {
+   "name": "Live preview app",
+   "does": "a web app open in a browser with a live connection; no gap over 2 s"
+  },
+  "W7": {
+   "name": "Live log stream",
+   "does": "watching a program's output as it prints; no gap over 1 s"
+  },
+  "W8": {
+   "name": "Long-running agent",
+   "does": "keeps its memory and running program through 3 stop/starts"
+  },
+  "W9": {
+   "name": "Copy a sandbox 5 ways",
+   "does": "fork one sandbox into five"
+  },
+  "W10": {
+   "name": "Clone from a snapshot",
+   "does": "save a sandbox and start a copy from it"
+  },
+  "W11": {
+   "name": "Docker inside a sandbox",
+   "does": "build and run a container in the sandbox"
+  },
+  "W12": {
+   "name": "Auto-sleep and wake",
+   "does": "an idle sandbox goes to sleep and wakes on the next visit"
+  },
+  "W13": {
+   "name": "Shared disk",
+   "does": "two sandboxes read and write one volume"
+  },
+  "W14": {
+   "name": "Secrets on outgoing requests",
+   "does": "the platform adds a secret to HTTPS calls without the sandbox seeing it"
+  },
+  "W15": {
+   "name": "E2B and Daytona SDKs",
+   "does": "the competitors' official SDKs pointed at Platinum"
+  },
+  "W16": {
+   "name": "Idle sandbox stays quiet",
+   "does": "an idle sandbox uses no CPU and is not disturbed"
+  }
+ },
+ "loads": {
+  "C0": {
+   "name": "no load",
+   "does": "the same task on a quiet system, the baseline"
+  },
+  "C1": {
+   "name": "Many new sandboxes at once",
+   "does": "bursts of creates within 10 s, each runs one command and is deleted"
+  },
+  "C2": {
+   "name": "Stopped sandboxes all restarting at once",
+   "does": "stopped sandboxes holding memory and a running program all start within seconds"
+  },
+  "C3": {
+   "name": "Many sandboxes stopping at once",
+   "does": "busy sandboxes all stop together, each saving its memory"
+  },
+  "C4": {
+   "name": "One sandbox copied many times",
+   "does": "one sandbox forked into many copies at once"
+  },
+  "C5": {
+   "name": "Brand-new templates",
+   "does": "creates from templates no host has downloaded yet"
+  },
+  "C6": {
+   "name": "Another customer flooding the API",
+   "does": "other organisations sending commands as fast as their limit allows"
+  },
+  "C7": {
+   "name": "Very fast program output",
+   "does": "other sandboxes printing lines as fast as they can, all being watched"
+  },
+  "C8": {
+   "name": "Heavy dashboard and SDK reads",
+   "does": "a stream of list, get and usage calls from other organisations"
+  },
+  "C9": {
+   "name": "Many template builds at once",
+   "does": "several new templates built in parallel"
+  },
+  "C10": {
+   "name": "Heavy network traffic",
+   "does": "other sandboxes downloading and serving large files"
+  },
+  "C11": {
+   "name": "Large file transfers",
+   "does": "other organisations uploading and downloading big files"
+  },
+  "C12": {
+   "name": "Host memory nearly full",
+   "does": "other sandboxes use 90% of their memory until the host is at its limit"
+  },
+  "C13": {
+   "name": "Host disk nearly full",
+   "does": "the host disk is filled to just under its safety limit for a minute"
+  },
+  "C14": {
+   "name": "Noisy neighbours",
+   "does": "other sandboxes max out every CPU and rewrite their disks"
+  },
+  "C15": {
+   "name": "Host software restart",
+   "does": "a fault: the program that runs sandboxes on the host restarts"
+  },
+  "C16": {
+   "name": "Control plane redeploy",
+   "does": "a fault: the API servers are swapped for a new version mid-load"
+  },
+  "C17": {
+   "name": "Slow cloud storage",
+   "does": "a fault: downloads from storage become slow and flaky"
+  },
+  "C18": {
+   "name": "Slow database",
+   "does": "a fault: every database call takes longer"
+  },
+  "C19": {
+   "name": "Host loses contact",
+   "does": "a fault: the host's link to the control plane drops for a while"
+  },
+  "C20": {
+   "name": "Host software upgrade",
+   "does": "a fault: the host gets a new version the way a real rollout does it"
+  },
+  "mix": {
+   "name": "Production-like traffic",
+   "does": "the same kinds of calls production gets, at a multiple of its average rate",
+   "unit": "× production"
+  }
+ },
+ "scenarios": {
+  "api_read_saturation": "Heavy dashboard and SDK reads (full scenario)",
+  "autostop_wake_cycles": "Sandboxes sleeping and waking again and again",
+  "chaos": "Production-like traffic with one fault at a time",
+  "clock_and_timers": "Clocks and timers across stop and start",
+  "cold_template_wave": "Brand-new templates (full scenario)",
+  "create_storm": "Many new sandboxes at once (full scenario)",
+  "density": "Production-like traffic on a crowded host",
+  "disk_pressure": "Host disk nearly full (full scenario)",
+  "drain_under_load": "Moving sandboxes off a host under load",
+  "file_io": "Large file transfers (full scenario)",
+  "fork_storm": "One sandbox copied many times (full scenario)",
+  "fragmentation": "Host filled with sandboxes of mixed sizes",
+  "host_upgrade_roll": "Host software upgrade under load",
+  "lifecycle_churn": "Full lifecycle loop: create, stop, resume, fork, delete",
+  "long_connections": "Many long-lived browser connections",
+  "memory_pressure": "Host memory nearly full (full scenario)",
+  "network": "Heavy network traffic (full scenario)",
+  "noisy_neighbour": "Noisy neighbours (full scenario)",
+  "prod_mix_open": "Production-like traffic, arriving on its own schedule",
+  "ramp_create": "More and more creates until something gives",
+  "rate_limits": "API rate limits",
+  "resume_storm": "Stopped sandboxes all restarting at once (full scenario)",
+  "s3_saturation": "Many restores from storage at once",
+  "soak": "Production-like traffic for hours",
+  "stop_storm": "Many sandboxes stopping at once (full scenario)",
+  "stream_firehose": "Very fast program output (full scenario)",
+  "sustained_prod_mix": "Production-like traffic, steady",
+  "template_build_storm": "Many template builds at once (full scenario)",
+  "tenant_fairness": "One customer hogging a host",
+  "thundering_herd": "Everyone reconnects after an outage"
+ },
+ "presets": {
+  "prod-mix-2x-interactive": "Production traffic ×2 vs terminal, preview and logs",
+  "resume-storm-vs-everything": "Mass restart vs every user task",
+  "cp-deploy-under-load": "API redeploy during normal traffic",
+  "noisy-neighbour-vs-interactive": "Noisy neighbours vs interactive work",
+  "release-continuity-subset": "Release check: the four big storms"
+ },
+ "targets": {
+  "twin": {
+   "name": "Test machine",
+   "does": "one host built like a production host"
+  },
+  "lane": {
+   "name": "Test lane",
+   "does": "several hosts, for bigger and riskier loads"
+  },
+  "dev": {
+   "name": "Development",
+   "does": "the shared development system; small loads only"
+  }
+ },
+ "scales": {
+  "knee": "load-ramp size",
+  "large": "large",
+  "small": "small loads only",
+  "normal": "normal"
+ },
+ "grades": {
+  "✓": {
+   "name": "Kept working",
+   "tone": "ok"
+  },
+  "~": {
+   "name": "Slower",
+   "tone": "warn"
+  },
+  "✗": {
+   "name": "Broke",
+   "tone": "bad"
+  }
+ },
+ "ops": {
+  "start": "starting",
+  "stop": "stopping",
+  "create": "creating",
+  "delete": "deleting",
+  "exec": "a command",
+  "get": "reading status",
+  "expose": "opening a port",
+  "fork": "forking",
+  "resume": "resuming",
+  "resume_1": "1st resume",
+  "resume_2": "2nd resume",
+  "resume_3": "3rd resume",
+  "stop_1": "1st stop",
+  "stop_2": "2nd stop",
+  "stop_3": "3rd stop",
+  "list": "listing",
+  "write": "writing a file",
+  "read": "reading a file",
+  "files": "file transfer",
+  "create_to_first_exec": "a new sandbox's first command",
+  "edge_after_resume": "the first web request after a restart",
+  "exec_after_resume": "the first command after a restart",
+  "start_to_running": "starting",
+  "stop_to_stopped": "stopping",
+  "ttfb": "first byte"
+ },
+ "giga_targets": {
+  "bench": {
+   "name": "Test machine",
+   "does": "every check, every 6 h",
+   "phrase": "the full check run on the test machine"
+  },
+  "prod": {
+   "name": "Production, quick",
+   "does": "a few light checks every 15 min",
+   "phrase": "the quick production self-test"
+  },
+  "prod-journey": {
+   "name": "Production, user journey",
+   "does": "a real user's path end to end: create, use, stop, delete",
+   "phrase": "the production user-journey self-test"
+  }
+ },
+ "start_kinds": {
+  "burst4": "4 creates at once",
+  "churn_create": "Create while others come and go",
+  "clone": "Copy of a sandbox",
+  "create_cold": "Create, template not on the host yet",
+  "create_hot": "Create, template already on the host",
+  "create_large": "Create, large sandbox",
+  "create_small": "Create, small sandbox",
+  "fork": "Fork",
+  "resume_aged10m": "Restart after 10 min stopped",
+  "resume_aged2m": "Restart after 2 min stopped",
+  "resume_disk_only": "Restart, disk only (no memory)",
+  "resume_fresh": "Restart right after stopping",
+  "resume_remote": "Restart, memory downloaded from storage",
+  "snapshot": "Save a snapshot",
+  "unarchive": "Bring back from the archive"
+ },
+ "suite_scenarios": {
+  "solo": "One create on a quiet host",
+  "burst4": "4 creates at once",
+  "hotgate": "Many creates of one template at once",
+  "churn": "Creates while others are deleted",
+  "resume": "Restart a stopped sandbox (memory on the host)",
+  "resume_remote": "Restart a stopped sandbox (memory downloaded from storage)"
+ },
+ "causes": {
+  "guest_boot": "waiting for the sandbox's operating system to boot",
+  "clone_resize": "copying and resizing the disk",
+  "cold_fetch": "downloading the template to the host",
+  "boot_ladder": "retrying a boot",
+  "clone_journal": "copying the disk journal",
+  "startvm": "starting the virtual machine",
+  "hot_gate_wait": "waiting behind other creates of the same template",
+  "materialize": "assembling the template on the host",
+  "placement": "choosing a host",
+  "queue": "waiting in the queue"
+ },
+ "phases": {
+  "total": "Whole create",
+  "cp.work": "Control plane work",
+  "cloneRootfs": "Copying the disk",
+  "waitGuestReady": "Waiting for the sandbox to boot",
+  "startVM": "Starting the VM"
+ },
+ "verdicts": {
+  "WIN": {
+   "name": "clearly faster",
+   "tone": "ok"
+  },
+  "NEUTRAL": {
+   "name": "no regression",
+   "tone": ""
+  },
+  "FAIL": {
+   "name": "slower, blocked",
+   "tone": "bad"
+  },
+  "FAILED": {
+   "name": "slower, blocked",
+   "tone": "bad"
+  },
+  "INVALID": {
+   "name": "test not valid",
+   "tone": "warn"
+  },
+  "CONFIRMED": {
+   "name": "confirmed by a repeat run",
+   "tone": "ok"
+  },
+  "NOT REPLICATED (FAIL)": {
+   "name": "repeat run did not confirm it",
+   "tone": "bad"
+  },
+  "awaiting confirmation": {
+   "name": "repeat run pending",
+   "tone": ""
+  }
+ },
+ "next": [
+  [
+   "measure on prod",
+   "Measure its effect on production"
+  ],
+  [
+   "full-roll gate BLOCKED",
+   "Waiting: the release check has not passed yet"
+  ],
+  [
+   "wait: canary soaking",
+   "On trial on one production host"
+  ],
+  [
+   "measure canary now",
+   "Trial done: measure it now"
+  ],
+  [
+   "hold: a canary is soaking",
+   "On hold until the current trial ends"
+  ],
+  [
+   "roll the rest",
+   "Cleared: roll out to every host"
+  ],
+  [
+   "merge to main",
+   "Ready to merge"
+  ],
+  [
+   "mark ready",
+   "Mark the pull request ready"
+  ],
+  [
+   "promote main -> staging",
+   "Promote to staging"
+  ],
+  [
+   "promote staging -> prod",
+   "Promote to production"
+  ],
+  [
+   "Dev deploy",
+   "Development deploy has not picked it up yet"
+  ],
+  [
+   "release gate",
+   "Run the release speed check first"
+  ],
+  [
+   "canary:",
+   "Start a one-host trial"
+  ],
+  [
+   "deploy-cp to prod",
+   "Deploy the control plane to production"
+  ],
+  [
+   "eval said",
+   "Speed test found no gain: fix it or drop it"
+  ],
+  [
+   "confirmation said",
+   "Repeat speed test did not confirm it"
+  ],
+  [
+   "wait: rating queued",
+   "Waiting for its speed test"
+  ],
+  [
+   "wait: confirmation re-run",
+   "Waiting for a repeat speed test"
+  ],
+  [
+   "queue the BAAB confirmation",
+   "Needs a repeat speed test"
+  ],
+  [
+   "rate it",
+   "Needs a speed test"
+  ],
+  [
+   "CI ",
+   "Automated tests are failing"
+  ],
+  [
+   "BLOCKED",
+   "Blocked"
+  ],
+  [
+   "closed",
+   "Closed, nothing to ship"
+  ],
+  [
+   "done",
+   "Done: shipped and measured"
+  ]
+ ],
+ "terms": {
+  "canary": "A trial: one production host runs the new version for 24 h while the others keep the old one, so any change shows up as a difference between them.",
+  "release check": "The rule a new host version must pass before every host gets it: measured for a full 24 h, and not slower on the thing it was meant to improve.",
+  "test machine": "A host built like production's (same CPU family, disks, kernel and code) where changes are timed before they ship. It is empty, so its times run 15–20% under production's.",
+  "user-weighted speed score": "How much less time users would spend waiting, with each kind of wait counted by how often production users hit it.",
+  "refused (try again)": "The platform said 'busy, retry' (HTTP 429 or 503). SDKs retry automatically; the user sees a delay, not an error.",
+  "time until the first command runs": "From asking for a sandbox to the first command inside it finishing: what a user actually waits for.",
+  "median": "Half of all cases were faster than this.",
+  "slowest 1 in 100": "99 of every 100 cases were faster than this.",
+  "freeze": "The longest time the screen or stream showed nothing new while it should have.",
+  "compared with the other hosts": "The trial host's numbers minus the other hosts' over the same hours, so traffic swings cancel out.",
+  "control plane": "The API servers and database that decide where sandboxes run. Hosts run the sandboxes themselves.",
+  "host agent": "The program on each host that starts, stops and watches its sandboxes."
+ },
+ "schedule": {
+  "loadlab": "02:30 UTC: nightly load battery on the test lane",
+  "suite": "every 3 h",
+  "giga_bench": "every 6 h",
+  "giga_prod": "every 15 min"
+ }
+}

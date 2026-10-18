@@ -174,6 +174,26 @@ export interface VolumePage { volumes: Volume[]; nextCursor: string | null; }
 /** One page of `files.listPage()`. Pass `at: commitId` with `cursor` to keep
  *  reading the same version while others write. */
 export interface VolumeFilePage { entries: VolumeFileEntry[]; nextCursor: string | null; commitId: string; }
+/** One side of a `diff()` change: the entry as one commit holds it. */
+export interface VolumeDiffSide { type: 'file' | 'dir' | 'symlink' | 'other'; size: number; mode: number; mtime: number; }
+/** One changed path between two commits. `path` is the path in `to` (in
+ *  `from` for a delete); `old_path` is set for a rename. */
+export interface VolumeDiffChange {
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  path: string; old_path: string | null; type: 'file' | 'dir' | 'symlink' | 'other';
+  before: VolumeDiffSide | null; after: VolumeDiffSide | null;
+}
+/** One page of `diffPage()`. */
+export interface VolumeDiffPage { fromCommitId: string; toCommitId: string; changes: VolumeDiffChange[]; nextCursor: string | null; }
+export interface VolumeDiffOptions {
+  /** Commit id, tag or `head`. Default: the parent of `to`. */
+  from?: string;
+  /** Commit id, tag or `head` (default). */
+  to?: string;
+  /** Only changes under this directory (either side of a rename). */
+  path?: string;
+  limit?: number;
+}
 export interface VolumeHistoryPage { commits: VolumeCommit[]; nextCursor: string | null; }
 
 /** `files.write` answer: the commit plus what landed. `version` is absent when
@@ -765,6 +785,29 @@ export class Volume {
       query: { limit: opts?.limit, before: opts?.before, include_side: opts?.includeSide ? 'true' : undefined },
     });
     return { commits: r.commits ?? [], nextCursor: r.next_cursor ?? null };
+  }
+
+  /** The file-level changes between two commits (all pages), compared from
+   *  their indexes: added, modified, deleted and renamed paths, sorted by path. */
+  async diff(opts?: VolumeDiffOptions): Promise<VolumeDiffChange[]> {
+    const out: VolumeDiffChange[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const r = await this.diffPage({ ...opts, limit: opts?.limit, cursor });
+      out.push(...r.changes);
+      if (opts?.limit !== undefined && out.length >= opts.limit) return out.slice(0, opts.limit);
+      if (!r.nextCursor) return out;
+      cursor = r.nextCursor;
+    }
+  }
+
+  /** One page of `diff()`. Every later page compares the commits the first
+   *  page resolved, so a moving head never mixes two diffs. */
+  async diffPage(opts?: VolumeDiffOptions & { cursor?: string }): Promise<VolumeDiffPage> {
+    const r = await this.client.request<{ from_commit_id: string; to_commit_id: string; changes: VolumeDiffChange[]; next_cursor: string | null }>('GET', `${this.base}/diff`, undefined, {
+      query: { from: opts?.from, to: opts?.to, path: opts?.path === undefined ? undefined : absPath(opts.path), limit: opts?.limit, cursor: opts?.cursor },
+    });
+    return { fromCommitId: r.from_commit_id, toCommitId: r.to_commit_id, changes: r.changes ?? [], nextCursor: r.next_cursor ?? null };
   }
 
   /** One commit by id, tag, or `head`, with its overwritten list. */

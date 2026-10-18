@@ -1,0 +1,556 @@
+{
+ "1561": {
+  "gate": "release",
+  "cp_live_at": "2026-10-16 01:05"
+ },
+ "1562": {
+  "metric": "fetch",
+  "gate": "release",
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1563": {
+  "gate": "release",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1564": {
+  "gate": "release",
+  "cp_live_at": "2026-10-16 00:41"
+ },
+ "1565": {
+  "gate": "release",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1566": {
+  "metric": "create",
+  "gate": "release",
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1569": {
+  "gate": "release",
+  "cp_live_at": "2026-10-16 00:41"
+ },
+ "1571": {
+  "metric": "create",
+  "gate": "release",
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1575": {
+  "metric": "create",
+  "gate": "release"
+ },
+ "1576": {
+  "metric": "create"
+ },
+ "1579": {
+  "gate": "release",
+  "cp_live_at": "2026-10-16 00:41"
+ },
+ "1588": {
+  "metric": "create",
+  "gate": "release",
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1589": {
+  "metric": "create",
+  "gate": "release",
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1591": {
+  "measure": "failed creates on a kernel-mismatched host (gate must refuse placement)",
+  "gate": "release",
+  "cp_live_at": "2026-10-16 00:41"
+ },
+ "1592": {
+  "measure": "tcp-bindings share of CP request time (23% on 10-15) and /v1/admin p50",
+  "gate": "release",
+  "cp_live_at": "2026-10-16 01:05",
+  "measured_interim": {
+   "at": "2026-10-16 08:20",
+   "tcp_bindings_ms_p50_p90_p99": [
+    [
+     280,
+     5992,
+     12952
+    ],
+    [
+     14,
+     18,
+     40
+    ]
+   ],
+   "cp_request_time_s_per_7h": [
+    55951,
+    498
+   ],
+   "share_of_cp_request_time": [
+    0.164,
+    0.002
+   ],
+   "admin": "no /v1/admin traffic overnight: not measured yet",
+   "verdict": "works",
+   "doc": "cp-0216.md"
+  }
+ },
+ "1593": {
+  "measure": "templates materialize-failed on unreadable chunk (0 expected)",
+  "gate": "release",
+  "cp_live_at": "2026-10-16 00:41",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1594": {
+  "measure": "guest-IP refusals per day in host journals (242/day on 10-15)",
+  "gate": "release",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1595": {
+  "measure": "prod_effect.py --metric warm (then fetch): [resume-timing] memory_pagecache_warm, placebo CI \u00b13% at 12 h",
+  "metric": "warm",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  },
+  "canary_early": "raw, not the DiD gate: fetch-resume on canary .122 p50 971 / p90 3241 ms (n=649, 02:55-07:35) vs control .121 p50 3271 / p90 8031 ms (n=200, last 3 h)"
+ },
+ "1596": {
+  "note": "CP: resident /start may use overcommit headroom; Retry-After",
+  "measure": "share of POST /v1/sandboxes/*/start answered 503 in the prod CP journal, 24 h before vs after (28.6% on 10-14/15)",
+  "baseline": {
+   "window": "2026-10-15 16:45-22:45 UTC (6 h)",
+   "start_200": 4182,
+   "start_202": 2983,
+   "start_503": 1997,
+   "share_503": 0.218,
+   "how": "prod CP journal (platinum-control-plane@*): grep '[req] POST /v1/sandboxes/<id>/start <code>'"
+  },
+  "gate": "release",
+  "cp_live_at": "2026-10-16 00:41",
+  "measure_cmd": "python3 prod_cp_metric.py --metric start503 --at '2026-10-16 00:41' --hours 6",
+  "measured_interim": {
+   "at": "2026-10-16 08:20",
+   "window": "7.7 h before 00:41 vs 7.6 h after",
+   "start503_share": [
+    0.256,
+    0.156
+   ],
+   "boxes_with_503": [
+    744,
+    300
+   ],
+   "giveups_per_day": [
+    4776,
+    3362
+   ],
+   "placebo_note": "the only placebo (one day earlier, same cut) showed -7.9 pp, so most of the raw -9.9 pp drop is diurnal",
+   "remaining_cause": "89% of 503s on .121, which has cpu_allocated 239/240 at cpu_alloc_ratio 1.0, measured CPU 49%, and 1,261 stopped boxes pinned; capacity refusal never relocates (sandboxes.ts:6388); the client ignores Retry-After (gap p50 4.5 s)",
+   "verdict": "partial",
+   "doc": "cp-0216.md"
+  }
+ },
+ "1597": {
+  "note": "fix 2: same-host start after eviction reflinks the jail rootfs, memory only through CAS",
+  "metric": "rootfs",
+  "measure": "prod_effect.py --metric rootfs (then fetch): [resume-timing] rootfs_materialize; est. p50 -1.1 s, p90 -6.1 s",
+  "prod_evidence": "canary .122 (a35360a0, #1595 live) 02:55-07:35, 656 fetch-resumes: rootfs is the longer branch in 32%; removing it saves mean 136 ms/resume (p90 3241->3056 ms), <=0.8 user-h/day fleet: below the twin's resolution (certifies >=6.4%), so twin NEUTRAL (alone -3.3%, stacked +0.9%) is consistent. Candidate for ship_anyway after the #1595 full roll, measured by its own canary."
+ },
+ "1598": {
+  "note": "create pickup: placement disk gate + poolViolation heap-walk every non-deleted row (NOT IN unindexable); partial indexes on the live set",
+  "metric": "create_pickup",
+  "baseline": {
+   "window": "24 h to 2026-10-15 23:00 UTC",
+   "creates": 2843,
+   "pickup_p50_s": 1.45,
+   "pickup_p90_s": 12.41,
+   "pickup_p99_s": 26.35,
+   "over_5s": 803,
+   "user_s_per_day": 12344,
+   "pre_commit_p90_s": 12.19,
+   "post_commit_p90_s": 0.01
+  },
+  "measure": "prod DB read-only, 24 h after the index exists on prod: percentile_cont(.5/.9) of extract(epoch from picked_at-created_at) FROM host_commands WHERE op='sandbox.create' AND picked_at IS NOT NULL AND created_at > now()-interval '24 hours' (before p50 1.45 / p90 12.41 s); also SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid (must be empty)",
+  "gate": "release",
+  "cp_live_at": "2026-10-16 01:05",
+  "measure_cmd": "python3 prod_cp_metric.py --metric create_pickup --at '2026-10-16 01:05' --hours 24",
+  "measured_interim": {
+   "at": "2026-10-16 08:20",
+   "pickup_p50_s": [
+    1.5,
+    0.43
+   ],
+   "pickup_p90_s": [
+    11.33,
+    0.83
+   ],
+   "pickup_p99_s": [
+    22.57,
+    2.59
+   ],
+   "over_5s": [
+    "169/645",
+    "0/369"
+   ],
+   "p90_change_ci_s": [
+    -13.82,
+    -8.66
+   ],
+   "placebos_s": [
+    -0.66,
+    3.42
+   ],
+   "verdict": "works (outside every placebo)",
+   "doc": "cp-0216.md"
+  }
+ },
+ "1599": {
+  "gate": "release",
+  "note": "CI de-flake: regionalcache test FillTimeout",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
+ },
+ "1600": {
+  "gate": "release",
+  "note": "CI de-flake: boot-preflight SIGPIPE under pipefail (blocked main deploys 1 in 7)"
+ },
+ "1601": {
+  "gate": "release",
+  "note": "reconciler: latestCmdCte (LATERAL per candidate sandbox) replaces 6 DISTINCT ON scans of host_commands",
+  "measure": "pg_stat_activity sampler (40 x 1.5 s, active >150 ms): selectStuckTransitionRows seen 20/40, median 9.2 s, max 17.6 s before (2026-10-16 ~08:00 UTC); placement DataFileRead waits median 5.6 s (7/40); GET /v1/sandboxes p90 2,086 ms (was 775). After deploy: same sampler + CP journal [req] GET /v1/sandboxes p90.",
+  "baseline": {
+   "selectStuckTransitionRows_median_s": 9.2,
+   "seen_of_40": 20,
+   "explain_cost_old": 40984,
+   "explain_cost_new": 534,
+   "sandboxes_list_p90_ms": 2086
+  }
+ },
+ "1602": {
+  "note": "TTL 60 min + disk guard; the twin forces eviction, so prod canary only",
+  "metric": "fetch",
+  "gate": "release",
+  "baseline": {
+   "window": "24 h to 2026-10-16 08:40 UTC",
+   "stops_per_h": {
+    "121": 179,
+    "122": 142,
+    "124": 144,
+    "125": 171,
+    "126": 142
+   },
+   "starts_served_locally_extra_per_day": 5237,
+   "avg_held_gib_ttl15_to_60": "85-104 -> 280-347",
+   "peak_held_gib_ttl15_to_60": "170-301 -> 403-617"
+  },
+  "measure": "canary: share of starts that are fetch-resumes ([resume-timing] stop_snapshot_fetch / starts), prod_effect.py --metric fetch DiD, and data-disk % on the canary vs controls"
+ },
+ "1603": {
+  "gate": "release",
+  "note": "bounded CH reap after SIGKILL: a hypervisor wedged in its own exit (uffd/async-PF) no longer parks the stop and the lifecycle fence, which silently hung every later start of that box",
+  "measure": "sandbox.start commands per day running >= 290 s (CP journal/host_commands): before ~14/day from sbx_01M4ZAFR... (.124) + sbx_01M4YDTY... (.126) alone (7+6 in 5.25 h, 2026-10-16 03:00-08:15); after the full roll: 0 caused by a wedged prior stop",
+  "related": "8 wedged hypervisors fleet-wide 2026-10-16 (zombie_vms.sh); the deadlocked processes themselves clear only at reboot"
+ },
+ "1604": {
+  "gate": "release",
+  "note": "CP: /start refused for capacity on its own host re-places from its pushed S3 stop-snap (never: no fresh generation-bound snap, volume mount, GPU, flap cap, switch off); live switch placement.start_relocate_on_capacity",
+  "measure": "python3 prod_cp_metric.py --metric start503 --at '<deploy UTC>' --hours 24 (before 15.6%, 00:41-07:00 10-16); give-ups/day (before ~3,400); '[start] ... re-placed ... (source host full)' lines/day; .121 stopped population",
+  "baseline": {
+   "start503_share": 0.156,
+   "giveups_per_day": 3400,
+   "window": "2026-10-16 00:41-07:00 UTC",
+   "source": "cp-0216.md"
+  }
+ },
+ "1605": {
+  "gate": "release",
+  "note": "CH patch 0005 (unregister before close) + seccomp UFFDIO_UNREGISTER rule (f21c61244); twin 2026-10-16: resume 15/16 (1 bench 503, not CH) + resume_remote 9/9, 0 SIGSYS, 0 zombies; ships via deploy-hosts ch=patched",
+  "measure": "zombie count from research_notes/autoeng-loop/zombie_vms.sh (cloud-hypervisor in D state) plus kworker CPU (kworkers with >10 h CPU, zombie_evidence.sh): 8 zombies / 8 spinning kworkers before; 0 new on hosts with the new CH; heartbeat chUffdLivelockExposure empty",
+  "baseline": {
+   "zombies": 8,
+   "window": "2026-10-12 22:36 .. 2026-10-16 08:40 UTC",
+   "cores_spinning": 8,
+   "rss_gb": 17.5
+  },
+  "ships_with": "CH roll: rebuild with infra/ch/build-patched-ch.sh (hard-gates on 0005) and replace /usr/local/bin/cloud-hypervisor per host; deploy-hosts never replaces CH; running VMs unaffected"
+ },
+ "_train12": {
+  "after_full_roll": [
+   "re-baseline the twin: install the new prod agent build as /usr/local/bin/host-agent.orig on the twin (rate.py's 'prod' arm), else every 'vs prod' rating compares against the retired build",
+   "re-derive exam weights (prod_weights.py --hours 24) once the fleet runs one build; mint exam-v6 when #1602's TTL ships (the mix flips local)",
+   "then release the held train 3 (#1575 #1601 #1602 #1603 #1604 #1605) through a new release-prod rating + canary"
+  ]
+ },
+ "1607": {
+  "note": "local resume reads a cold stop-snap image before the guest starts (sync warm, mincore-gated, 3 s budget)",
+  "metric": "restore",
+  "baseline": {
+   "host": "51.158.248.121",
+   "window": "3 h to 2026-10-16 11:10 UTC",
+   "resumes_lt_60s_after_stop": 131,
+   "guest_ready_lt_60s_p50_ms": 2354,
+   "p90_ms": 7874,
+   "mean_ms": 4022,
+   "guest_ready_all_mean_ms": 1716
+  },
+  "measure": "twin resume scenario (stop then start 1 s later); prod canary DiD prod_effect.py --metric restore, split by stop age (<60 s vs older); memWarmSync log lines"
+ },
+ "1606": {
+  "gate": "release",
+  "note": "gap A: VMM wedged on source (survivor) -> /start relocates via S3 or answers host_wedged_for_sandbox at once",
+  "measure": "/start >= 290 s per day (before 39/day, 38 from wedged VMMs, ~12.7k user-s); count of host_wedged_for_sandbox answers",
+  "baseline": {
+   "window": "24 h to 2026-10-16 ~10:00 UTC",
+   "starts_ge_290s": 39,
+   "from_wedged_vmm": 38
+  }
+ },
+ "1608": {
+  "gate": "release",
+  "note": "gap B: a start that waited past its CP deadline behind another op is refused as expired, not run",
+  "measure": "starts executed after their CP timeout per day (journal 'start refused as expired' vs resumes after the deadline); /start >= 290 s per day",
+  "baseline": {
+   "window": "24 h to 2026-10-16",
+   "late_executions": 1,
+   "example": ".125 resumed 23.5 min after its start, CP had failed it"
+  }
+ },
+ "1609": {
+  "gate": "release",
+  "metric": "restore",
+  "note": "native guest clock_set (invm-agent op) + sh -c fallback; was ~223 ms mean of guest_ready on every resume, up to 1 s behind",
+  "measure": "prod [resume-timing] stop_snapshot_resume phase_ms.guest_ready (canary DiD, metric restore) and clock-sync skew_us after resume; the native op reaches a guest only with templates built after the host roll"
+ },
+ "1610": {
+  "gate": "release",
+  "note": "expose: re-expose of an unchanged HTTP port skips the locked UPDATE; audit not awaited",
+  "baseline": {
+   "window": "2026-10-16 ~09-11 UTC",
+   "expose_p50_ms": 106,
+   "expose_p90_ms": 141,
+   "expose_per_hour": 12270,
+   "sandboxes": 260,
+   "median_gap_s": 5.0
+  },
+  "measure": "CP journal [req] POST /v1/sandboxes/*/expose p50 (before 106 ms); pg_stat_user_tables n_tup_upd on sandboxes per hour before/after"
+ },
+ "1612": {
+  "gate": "release",
+  "note": "env_vars off the CP hot path: exec + GET /:id select no env_vars; exec env cached by trigger-derived env_version (drizzle 0137 + hand-lane backfill)",
+  "baseline": {
+   "exec_p50_ms": 44,
+   "exec_per_day": 238000,
+   "get_p50_ms": 31,
+   "get_per_day": 1000000,
+   "env_vars_avg_kb": 24,
+   "db_hit_ratio_pct": 97.0
+  },
+  "measure": "CP journal [req] POST /v1/sandboxes/*/exec and GET /v1/sandboxes/:id p50/p90, 24 h before vs after on matched hours with placebo days (prod_cp_metric.py-style); DB buffer hit ratio from pg_stat_database"
+ },
+ "1614": {
+  "gate": "release",
+  "note": "CH roll path + deploy-hosts.sh pgrep hang fix: REQUIRED on the prod ref before any roll to a host with zombie VMs",
+  "canary": "dispatch.mjs --workflow deploy-hosts.yml --ref prod --sha <prod head> --input environment=Production --input hosts=51.158.248.122 --input ch=patched (needs #1614 and #1605 on prod)",
+  "metric": "zombies",
+  "measure": "wedged VMMs (zombie_vms.sh) and kvm kworker CPU on .122 vs controls; resume success and stop_snapshot_resume latency (prod_effect.py --metric restore)"
+ },
+ "1616": {
+  "gate": "release",
+  "note": "bounds the last pgrep -af in deploy-hosts.sh: required with #1614 before any roll to a zombie host"
+ },
+ "1643": {
+  "gate": "release",
+  "metric": "fetch",
+  "evidence": "lane A/B same window, L3 1x+4x on 2 hosts (hedge-ab2, 2026-10-17 00:07/00:30): memory_materialize p99 2010->1353 ms, max 8701->3380 ms, fetch_total p99 3250->1725 ms, GETs>5s 1->0; twin exam NEUTRAL (no regression; single-host light load cannot produce the stall)"
+ },
+ "1649": {
+  "gate": "release",
+  "metric": "restore",
+  "evidence": "correctness: start/resume report restore memory|disk_only + ramRestored; prod 233/90,874 resumes (0.26%, 7 d) cold-booted silently. Twin rating NEUTRAL, no gates after the transient-refusal rule (rescored 2026-10-17)"
+ },
+ "1651": {
+  "gate": "release",
+  "evidence": "correctness: agent restart no longer orphans in-flight claims (prod: create orphaned at 2026-10-17 00:17 canary roll); twin NEUTRAL +57.9%, no gates after capacity-shed rescore"
+ },
+ "1654": {
+  "gate": "release",
+  "evidence": "safety: placement refuses before pt-vms.slice throttles (vmSliceMemPct >= overcommit.vm_slice_refuse_pct 95, fails open); giga L14 latent SEVERITY-2; twin NEUTRAL +58.4%, no gates"
+ },
+ "1662": {
+  "gate": "release",
+  "metric": "restore",
+  "evidence": "latency/correctness: a stop that supersedes an in-flight upload no longer waits for its unwind (unit model 951->24 ms; prod 98/3,612 stops (2.7%) superseded, wait max 1.8-6.6 s); twin NEUTRAL +53.8%, no gates"
+ },
+ "1664": {
+  "gate": "release",
+  "metric": "fetch",
+  "evidence": "latency: remote chunk fetches get their own host budget and zero chunks take none; prod .122 13.5 s remote resume spent 6.45 s waiting for one of 64 shared slots; twin NEUTRAL +54.7% [-13.7,+81.9], e-value 90, no gates; merged main 7105001c6 2026-10-18"
+ },
+ "1690": {
+  "gate": "release",
+  "note": "L7 stream data loss: the CP SSE tail read 64 KiB then slept 100 ms (~640 KB/s cap) while the guest ring (256 KiB) overwrites; output above that was lost (Dev: 34% lost at 1 MB/s, 66% at 2 MB/s). procTail reads up to 1 MiB, re-reads at once after a full read.",
+  "evidence": "unit tests drop 376,888 / 378,888 bytes on main and 0 with the fix; local 16 streams x 20 s at 1 and 2 MB/s: 320/320 and 640/640 MB exact (main 202 MB); CP-only, correctness; Dev after merge (CP ec4802c64, 2026-10-18 02:27): l7_repro 256/512/1000/2000 KB/s all 0% lost, sha match (before 4.9/0/34.1/66.4%); giga load.stream_firehose PASS run 20261018T022923-b9b6f6",
+  "measure": "Dev after merge: giga L7 (checks_load_cp) sha-verified bytes at 1 and 2 MB/s per stream; prod CP journal has no metric for it (no prod stream volume measured)"
+ },
+ "1691": {
+  "metric": "restore",
+  "note": "stop-storm noisy neighbour (giga L6): the S3 push SHA-256s the whole rootfs incl. sparse holes; skipping all-zero chunks cuts the rootfs phase ~31 s -> 0.3-2.3 s on the lane; prod hashes 17-30 GiB of holes per stop",
+  "measure": "prod: [snap-upload] rootfs phase per stop + agent CPU during stop bursts (129-333 bursts of >=5 uploads/host/week); lane L6 exec p99 216 -> 27/17 ms with #1687 shaper",
+  "ship_anyway": true,
+  "evidence": "twin NEUTRAL +54.2% e-value 84, 0 gates (the exam has no large sparse-rootfs stop storm); lane L6 stop storm with the #1703 shaper: exec p99 216 -> 27/17 ms, publish p50 117-120 -> 89-106 s, rootfs phase ~31 s -> 0.3-2.3 s; manifest byte-identical to a full read (test fails without the change); prod hashes 17-30 GiB of holes per stop"
+ },
+ "1687": {
+  "gate": "release",
+  "note": "opt-in cake egress shaper (PT_PUBLIC_EGRESS_MBIT); unset on prod = no-op; for the lane/twin whose public link drops above ~1 Gb/s",
+  "measure": "lane L6 with PT_PUBLIC_EGRESS_MBIT=900 on .228/.233"
+ },
+ "1688": {
+  "note": "NVMe I/O scheduler none -> mq-deadline on every host (4 of 5 prod hosts run none, so ionice/ioprio does nothing). Host-wide I/O behaviour change: needs its OWN one-host canary with DiD on restore/fetch/create and stop latency before any full roll; do not bundle with another host change",
+  "measure": "canary one host: prod_effect restore/fetch/create + stop latency + iostat await, 24 h",
+  "blocked": "hold the merge until the train 4 full roll is done: it changes every host's NVMe I/O scheduler, so it must be the ONLY host change in its train and get its own one-host canary (restore/fetch/create DiD + stop latency + iostat await, 24 h)"
+ },
+ "1663": {
+  "gate": "release",
+  "evidence": "correctness: fresh template's first creates on the build host failed-start 'rootfs missing (not built here)' (giga template.deep, Dev 2026-10-16); unit test materialize_concurrent_publish_test.go; twin NEUTRAL +52.5% e-value 64.7, 0 gates, giga_failed [] (template.deep identical A/B)"
+ },
+ "1673": {
+  "note": "2026-10-18 07:5x: flag-ON twin rating INVALID by the consistency check (host restore -28 ms, client -0 ms CI -15..+3): the exam frees no guest RAM, so FPR has nothing to drop. Path: flag-OFF rating (gh-perf-ch-free-page-reporting-d597073-flagoff, head 964b76c) is the merge gate; if NEUTRAL with 0 gates -> gate release + merge with the flag off; the flag gets its own one-host canary later.",
+  "noop": true
+ },
+ "1694": {
+  "gate": "release",
+  "note": "per-org in-flight cap (20) did not hold with limits.spawn_skip_lock_unlimited_orgs=true (prod): count-then-insert raced; lane admitted 40/40. sandbox_spawn_admit() (migration 0142) admits under a ~0.4 ms per-org lock; slots released on commit/exit, 60 s expiry + hourly reconcile",
+  "evidence": "int test sandboxes.inflight-cap.int.test.ts: main 40/40 admitted (peak 40) -> fix 20/20 refused, peak 20; with 14.4 ms DB RTT proxy main 29-33 admitted + ~11 503s, fix 20 and 0 503s; single create p50 210.7 vs 210.1 ms; burst p99 2768 -> 1997 ms; Dev after merge (CP d26a032cc, 11:57 UTC): /health 200, sandbox_spawn_admit present, giga load.rate_limits PASS run 20261018T115736-8eb949 (Dev flag off: locked path)",
+  "measure": "prod (read-only) after the CP deploy: per-org peak in-flight creates per minute vs the cap (sandboxes created_at/state), before vs after; Dev has the flag OFF so Dev L19 only proves the locked path + migration"
+ },
+ "1698": {
+  "metric": "create",
+  "note": "template build storm: CP sent a whole burst to one host (templates.ts:164 ORDER BY last_heartbeat DESC LIMIT 1) and hosts had a flat 2 build slots (buildio.go:589); fix = least-loaded host pick + slots from CPU/RAM (2..8, 2 below 20% free disk)",
+  "measure": "prod: build slot wait (21/872 builds > 5 s in 14 d, worst 226 s) and create latency on hosts while builds run (pt-builds.slice keeps VMs ahead); canary one host; twin rating build-width-1698",
+  "evidence": "int test 8 concurrent /from-spec: main 8/0 on one host, fix 4/4; lane: 4 builds on one host p90 19.2 s = 1.46x solo (was 3.0-3.2x, L10 passes at <=2x); 8 at once on one 8-CPU host 10.9 s total vs ~30 s through 2 slots; CI 25/25 green; twin rating build-width-1698 queued"
+ },
+ "1700": {
+  "metric": "create",
+  "note": "cpu_used_pct summed all /proc/stat columns: guest time counted twice (prod node-2 36.9% published vs 26.9% busy; 85% refuse line fires at ~77% real) and niced background work (backup tar|zstd, restores, builds) counted busy; lane resume storm: hosts >=85% for 275/290 s of 15 min (35/55 s without niced), victims got 503 host saturated / no capacity cpu_saturated",
+  "measure": "prod: start/create 503 cpu_saturated per day (CP journal + audit no_capacity excluded_hosts) and published cpu_used_pct vs /proc/stat busy, canary vs control; twin rating gh-fix-cpu-used-excludes-nice-84b2291"
+ },
+ "1695": {
+  "gate": "release",
+  "note": "compat: a pt-base create served by a guest-contract build echoed inline-<hash>-g<N> instead of pt-base (displayTemplateName missed the -g<N> suffix from #1633)",
+  "measure": "Dev giga compat checks echo pt-base after merge"
+ },
+ "1696": {
+  "gate": "release",
+  "note": "presigned build-context upload 403 SignatureDoesNotMatch for access keys with reserved chars (Scaleway key@project): Bun S3Client.presign() signs the raw unencoded X-Amz-Credential; prod keys unaffected today",
+  "measure": "bench giga template.deep.from_build_context PASS after merge (bench uses key@project)"
+ },
+ "1697": {
+  "gate": "release",
+  "note": "Dev env: PT_E2B_DOMAIN=e2b.sbx-dev.platinum.dev + Caddy sandbox block gets *.e2b.<sbx domain> when PT_E2B_DOMAIN is one label under PT_SBX_DOMAIN (install-sbx-edge.sh runs on every CP deploy)",
+  "measure": "Dev giga compat.e2b_envd_domain PASS; after the next prod CP deploy confirm prod Caddy config unchanged unless prod sets PT_E2B_DOMAIN that way"
+ },
+ "1699": {
+  "gate": "release",
+  "note": "template publish prewarm fan-out (CP), flag flags.template_publish_prewarm default OFF (+ per-org override): no behaviour change on merge",
+  "measure": "Dev before: first-wave creates on non-builder hosts 23.2-24.8 s (2 GB template); prod 7 d: first create on a non-builder host >10 s in 27/521 (5.2%) vs 1.8% later; flag-on lane A/B pending; then a Kortix-org override canary"
+ },
+ "1702": {
+  "gate": "release",
+  "note": "CP read cost: drizzle re-rendered the ~70-column sandbox lookup on every request (30% of JS time), Sentry request span + breadcrumbs with tracing off (19%), eager retry log label; /metrics,/usage,/expose read env_vars (~24 KB/row on prod)",
+  "evidence": "Dev profile at 200 reads/s: 1.53 ms CPU/request (0.98 ms JS); fix local: CPU/request -30..52% at 200/s, -30..36% at 600-1000/s, JS 0.359 -> 0.202 ms; expose p99 beside 200 reads/s 18.5 -> 11.6 / 68.6 -> 15.0 ms; api-unit 5228/0, api-int 2379/1 (known flake)",
+  "measure": "prod after CP deploy: CP journal [req] GET /v1/sandboxes/:id and list p50/p90, CP process CPU per request (pidstat), POST expose p99 \u2014 24 h before vs after"
+ },
+ "1703": {
+  "gate": "release",
+  "note": "prod-safe public egress shaper: prio root, band 1 = cake at PT_PUBLIC_EGRESS_MBIT for untagged IPv4/IPv6 to internet destinations, band 2 unshaped for VLAN pn2832/private destinations/non-IP; tc failure tears down (can only under-shape); unset = kernel default. Merge is a no-op everywhere (env unset).",
+  "evidence": "lane .228 at 950: upload 118-120 -> 111-113 MB/s (-6%), upload retrans 3-3.6% -> 0.02-0.04%, S3 GET-socket retrans 2.1-2.5% -> 0.00%; private path 18.2 -> 16.1 Gb/s alone (prod private peak ~0.8 Gb/s); public held 962-971 Mbit/s under a 15 Gb/s private flood",
+  "measure": "ENABLE on prod only as its own one-host canary AFTER the train 4 full roll: PT_PUBLIC_EGRESS_MBIT=950 on one host; S3 GET-socket retrans, fetch_ms p99 DiD vs controls, publish time (snap_refs_uploaded_at - stopped_at), 24 h",
+  "noop": true
+ },
+ "1617": {
+  "gate": "release",
+  "noop": true,
+  "note": "the giga eval itself (verify/giga, 88 files): eval/benchmark code only, no product runtime change; owner 2026-10-18: land it on main (no hill-climbing)",
+  "measure": "after merge: giga-sync from main still deploys the same /opt/giga; devwatch keeps running"
+ },
+ "1707": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga coverage 311/311 (13 contract checks), cherry-picked onto main; supersedes #1706",
+  "measure": "Dev run of the 13 checks PASS; coverage 100%"
+ }
+}

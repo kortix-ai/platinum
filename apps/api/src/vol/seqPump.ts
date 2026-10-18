@@ -1,0 +1,274 @@
+// The sequencer stream's transport, the control plane's side
+// (docs/internal/volume-node-share-plan.md P3; the sequencer is
+// vol/seqStream.ts, the host's side hosts/host-agent cmd/host-agent/vol_seq.go).
+//
+// The region leader runs one pump. For every host with a replica of a
+// streaming volume it keeps one long poll open on the host's :18048 channel
+// (POST /v1/vol-seq/pull): the host answers the moment a replica has ops,
+// the pump sequences them (sequenceStream) and polls again at once, carrying
+// what it decided (the acks) so the host drops them. Every served op is then
+// pushed (POST /v1/vol-seq/push) to each other streaming replica of the
+// volume, which applies it before it answers.
+//
+// Order. A volume's ops are sequenced one hand-over at a time in this
+// process (a per-volume lock around the transaction and the queueing of its
+// pushes), and each replica's pushes go out one at a time in that order. A
+// push names what the replica's previous push covered (prev); the replica
+// skips what it already has, and reads the log for what it never got (a
+// push that failed, a pump that started over, two control planes at once).
+//
+// Nothing here is needed for correctness: a host that is never polled keeps
+// its changes for its commit, and a replica that is never pushed gets them
+// from the change log and its sync, as in P2. Off the leader, or with the
+// flag off for every org, the pump holds no connection at all.
+
+import { sequenceStream, streamReplicas, type SequenceResult, type StreamReplica } from './seqStream';
+import { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, vsockProxyTLSOpts } from '../invmAgent';
+
+export type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
+export type PullReq = { waitMs: number; acks: SeqAck[]; replicas: Array<{ replicaId: string; volumeId: string; epoch: number }> };
+export type PullBatch = { replicaId: string; epoch: number; boot: string; ops: Array<{ clientSeq: number } & Record<string, unknown>> };
+export type PullResp = { batches: PullBatch[]; cursors?: Record<string, number> };
+export type PushReq = { replicaId: string; epoch: number; prev: number; last: number; entries: unknown[] };
+export type PushResp = { cursor: number; applied: number; there: number; kept: number; gap?: boolean; lagMs?: number };
+
+export type Transport = {
+  pull(ip: string, body: PullReq, signal: AbortSignal): Promise<PullResp>;
+  push(ip: string, body: PushReq): Promise<PushResp>;
+};
+
+/** The long poll a host may hold before it answers with nothing. */
+export const PULL_WAIT_MS = 20_000;
+const PULL_TIMEOUT_MS = PULL_WAIT_MS + 10_000;
+const PUSH_TIMEOUT_MS = 15_000;
+
+async function post<T>(ip: string, path: string, body: unknown, signal: AbortSignal): Promise<T> {
+  const r = await fetch(`https://${ip}:${VSOCK_PROXY_PORT_EXPORT}/v1/vol-seq/${path}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN_EXPORT}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+    // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
+    tls: await vsockProxyTLSOpts(),
+  } as any);
+  const text = await r.text();
+  if (!r.ok) throw Object.assign(new Error(`vol-seq ${path} ${r.status}: ${text.slice(0, 200)}`), { status: r.status });
+  return JSON.parse(text) as T;
+}
+
+/** The :18048 channel, as every control plane dial of a host. */
+export const httpTransport: Transport = {
+  pull: (ip, body, signal) => post<PullResp>(ip, 'pull', body, AbortSignal.any([signal, AbortSignal.timeout(PULL_TIMEOUT_MS)])),
+  push: (ip, body) => post<PushResp>(ip, 'push', body, AbortSignal.timeout(PUSH_TIMEOUT_MS)),
+};
+
+export type PumpStats = {
+  hosts: number; replicas: number; pulls: number; pullErrors: number; batches: number; ops: number;
+  pushes: number; pushErrors: number; gaps: number; fenced: number; refused: number; lastPushMs: number;
+};
+
+export type PumpOpts = {
+  isLeader: () => boolean;
+  transport?: Transport;
+  list?: () => Promise<StreamReplica[]>;
+  sequence?: (hostId: string, body: unknown) => Promise<SequenceResult>;
+  refreshMs?: number;
+  waitMs?: number;
+  log?: (msg: string) => void;
+};
+
+export function createSeqPump(opts: PumpOpts) {
+  const transport = opts.transport ?? httpTransport;
+  const list = opts.list ?? (() => streamReplicas());
+  const sequence = opts.sequence ?? sequenceStream;
+  const waitMs = opts.waitMs ?? PULL_WAIT_MS;
+  const log = opts.log ?? ((m: string) => console.log(m));
+  const stats: PumpStats = { hosts: 0, replicas: 0, pulls: 0, pullErrors: 0, batches: 0, ops: 0, pushes: 0, pushErrors: 0, gaps: 0, fenced: 0, refused: 0, lastPushMs: 0 };
+
+  let replicas: StreamReplica[] = [];
+  const byId = new Map<string, StreamReplica>();
+  const loops = new Map<string, { ctl: AbortController; sig: string; done: Promise<void> }>();
+  /** Per replica: the seq its last successful push covered. */
+  const pushed = new Map<string, number>();
+  /** Per replica: its pushes, one after another. */
+  const chains = new Map<string, Promise<void>>();
+  /** Per volume: hand-overs sequenced one at a time, pushes queued in seq order. */
+  const volLocks = new Map<string, Promise<unknown>>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let stopped = false;
+
+  const onHost = (hostId: string) => replicas.filter((r) => r.hostId === hostId);
+  const sigOf = (rs: StreamReplica[]) => rs.map((r) => `${r.id}:${r.epoch}`).sort().join(',');
+
+  async function withVolume<T>(volumeId: string, fn: () => Promise<T>): Promise<T> {
+    const before = volLocks.get(volumeId) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((r) => { release = r; });
+    const chained = before.then(() => mine);
+    volLocks.set(volumeId, chained);
+    await before.catch(() => {});
+    try { return await fn(); } finally {
+      release();
+      if (volLocks.get(volumeId) === chained) volLocks.delete(volumeId);
+    }
+  }
+
+  function queuePush(t: StreamReplica, r: Extract<SequenceResult, { kind: 'ok' }>) {
+    const run = async () => {
+      const prev = pushed.get(t.id) ?? r.fresh[0].seq - 1;
+      const t0 = Date.now();
+      try {
+        const resp = await transport.push(t.ip, { replicaId: t.id, epoch: t.epoch, prev, last: r.last, entries: r.fresh });
+        stats.pushes++;
+        stats.lastPushMs = Date.now() - t0;
+        if (resp.gap) stats.gaps++;
+        pushed.set(t.id, resp.cursor);
+      } catch (e: any) {
+        stats.pushErrors++;
+        // Its chain is not known any more: the next push starts at its
+        // first entry, and the replica reads the log for what lies between.
+        pushed.delete(t.id);
+        if (stats.pushErrors % 50 === 1) log(`[vol-seq] push to ${t.id} on ${t.hostId}: ${e?.message ?? e}`);
+      }
+    };
+    const next = (chains.get(t.id) ?? Promise.resolve()).then(run, run);
+    chains.set(t.id, next);
+    void next.finally(() => { if (chains.get(t.id) === next) chains.delete(t.id); });
+  }
+
+  async function handle(hostId: string, b: PullBatch): Promise<SeqAck> {
+    const upTo = Math.max(0, ...b.ops.map((o) => Number(o.clientSeq) || 0));
+    const ack: SeqAck = { replicaId: b.replicaId, epoch: b.epoch, boot: b.boot, upTo };
+    const volumeId = byId.get(b.replicaId)?.volumeId ?? b.replicaId;
+    stats.batches++;
+    stats.ops += b.ops.length;
+    const res = await withVolume(volumeId, async () => {
+      const r = await sequence(hostId, b);
+      if (r.kind === 'ok' && r.fresh.length) {
+        for (const t of replicas) if (t.volumeId === r.volumeId && t.id !== b.replicaId) queuePush(t, r);
+      }
+      return r;
+    });
+    if (res.kind === 'fenced') { stats.fenced++; return { ...ack, fenced: true }; }
+    if (res.kind === 'refused') {
+      // Taken off the host's queue all the same: a refused hand-over is
+      // refused again, and the commit carries its changes.
+      stats.refused++;
+      log(`[vol-seq] ${b.replicaId} on ${hostId}: refused ${res.reply.status} ${JSON.stringify(res.reply.body).slice(0, 200)}`);
+    }
+    return ack;
+  }
+
+  async function hostLoop(hostId: string, ctl: AbortController) {
+    let acks: SeqAck[] = [];
+    let backoff = 250;
+    while (!stopped && !ctl.signal.aborted) {
+      const rs = onHost(hostId);
+      if (!rs.length) return;
+      let resp: PullResp;
+      try {
+        resp = await transport.pull(rs[0].ip, { waitMs, acks, replicas: rs.map((r) => ({ replicaId: r.id, volumeId: r.volumeId, epoch: r.epoch })) }, ctl.signal);
+        acks = [];
+        backoff = 250;
+        stats.pulls++;
+      } catch (e: any) {
+        if (ctl.signal.aborted) return;
+        stats.pullErrors++;
+        if (stats.pullErrors % 20 === 1) log(`[vol-seq] pull from ${hostId}: ${e?.message ?? e}`);
+        await Bun.sleep(backoff);
+        backoff = Math.min(backoff * 2, 10_000);
+        continue;
+      }
+      for (const b of resp.batches ?? []) {
+        if (!b || !Array.isArray(b.ops) || !b.ops.length) continue;
+        try { acks.push(await handle(hostId, b)); } catch (e: any) {
+          // The database went away mid-hand-over: not acknowledged, so the
+          // host sends it again (the log dedupes what was written).
+          log(`[vol-seq] sequence ${b.replicaId}: ${e?.message ?? e}`);
+          await Bun.sleep(500);
+        }
+      }
+    }
+  }
+
+  function startLoop(hostId: string, sig: string) {
+    const ctl = new AbortController();
+    const entry = { ctl, sig, done: Promise.resolve() };
+    loops.set(hostId, entry);
+    entry.done = hostLoop(hostId, ctl).catch((e) => log(`[vol-seq] loop ${hostId}: ${e?.message ?? e}`)).finally(() => {
+      if (loops.get(hostId) === entry) loops.delete(hostId);
+    });
+  }
+
+  async function tick() {
+    if (stopped) return;
+    if (!opts.isLeader()) {
+      for (const [, l] of loops) l.ctl.abort();
+      replicas = [];
+      byId.clear();
+      return;
+    }
+    let next: StreamReplica[];
+    try { next = await list(); } catch (e: any) { log(`[vol-seq] list: ${e?.message ?? e}`); return; }
+    replicas = next.filter((r) => r.ip);
+    byId.clear();
+    for (const r of replicas) byId.set(r.id, r);
+    for (const id of [...pushed.keys()]) if (!byId.has(id)) pushed.delete(id);
+    const hosts = new Set(replicas.map((r) => r.hostId));
+    for (const [h, l] of loops) {
+      // Gone, or its set changed: the poll in flight carries the old set, so
+      // it is cut short and the next one carries the new.
+      if (!hosts.has(h) || l.sig !== sigOf(onHost(h))) l.ctl.abort();
+    }
+    for (const h of hosts) {
+      const l = loops.get(h);
+      if (!l || l.ctl.signal.aborted) {
+        if (l) await l.done;
+        if (!stopped && opts.isLeader()) startLoop(h, sigOf(onHost(h)));
+      }
+    }
+    stats.hosts = hosts.size;
+    stats.replicas = replicas.length;
+  }
+
+  return {
+    stats: () => ({ ...stats }),
+    tick,
+    start() {
+      if (timer) return;
+      stopped = false;
+      void tick();
+      timer = setInterval(() => { void tick(); }, opts.refreshMs ?? 2000);
+      (timer as any).unref?.();
+    },
+    async stop() {
+      stopped = true;
+      if (timer) clearInterval(timer);
+      timer = null;
+      for (const [, l] of loops) l.ctl.abort();
+      await Promise.all([...loops.values()].map((l) => l.done));
+      await Promise.all([...chains.values()]);
+    },
+    /** Tests: wait for every queued push. */
+    async drain() {
+      for (;;) {
+        const c = [...chains.values()];
+        if (!c.length) return;
+        await Promise.all(c);
+      }
+    },
+  };
+}
+
+let pump: ReturnType<typeof createSeqPump> | null = null;
+
+/** Starts the region's pump (it idles off the leader). */
+export function startSeqPump(isLeader: () => boolean): void {
+  if (pump) return;
+  pump = createSeqPump({ isLeader });
+  pump.start();
+}
+
+export function seqPumpStats(): PumpStats | null {
+  return pump?.stats() ?? null;
+}

@@ -65,6 +65,8 @@ func volCmdReplicaClose(ctx context.Context, payload json.RawMessage) (any, erro
 	// for: none may hold the filesystem (a jail's bind of it) while the
 	// daemon unmounts it, and none starts until the close is over.
 	defer volReplicaGateOf(p.ReplicaID).drain(30 * time.Second)()
+	// Its stream ends with it (vol_seq.go).
+	volSeqStop(p.ReplicaID)
 	// No attachment of this replica is live any more (the control plane
 	// closes it after its last): end the sessions still holding its root,
 	// dormant ones included, or the unmount is refused as busy.

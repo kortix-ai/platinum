@@ -500,6 +500,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVDiff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/files/content": {
         parameters: {
             query?: never;
@@ -1331,6 +1347,27 @@ export interface components {
             /** @description Its data was imported (or given up) and the row is kept for the record. */
             retired: boolean;
             created_at: string | null;
+        };
+        VolumeDiffSide: {
+            /** @enum {string} */
+            type: "file" | "dir" | "symlink" | "other";
+            size: number;
+            /** @description Permission bits (mode & 07777). */
+            mode: number;
+            /** @description Unix milliseconds. */
+            mtime: number;
+        };
+        VolumeDiffChange: {
+            /** @enum {string} */
+            status: "added" | "modified" | "deleted" | "renamed";
+            /** @description Path in `to` (in `from` for a delete). */
+            path: string;
+            /** @description Path in `from`, for a rename. */
+            old_path: string | null;
+            /** @enum {string} */
+            type: "file" | "dir" | "symlink" | "other";
+            before: components["schemas"]["VolumeDiffSide"] | null;
+            after: components["schemas"]["VolumeDiffSide"] | null;
         };
         FileEntry: {
             /** @description Absolute path within the volume. */
@@ -3469,6 +3506,64 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeCommit"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1VolumesVDiff: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                path?: string;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        from_commit_id: string;
+                        to_commit_id: string;
+                        changes: components["schemas"]["VolumeDiffChange"][];
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */

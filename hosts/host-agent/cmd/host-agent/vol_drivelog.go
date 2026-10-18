@@ -412,6 +412,10 @@ type volLogEntry struct {
 	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
 	Holes   bool   `json:"holes,omitempty"`
 	Data    []byte `json:"data,omitempty"`
+	// StreamVid: a commit's entry that is a stream row of this version again
+	// (the sequencer stream, vol_seq.go): a mount holding that version
+	// exactly holds this one, and only relabels its copy.
+	StreamVid string `json:"streamVid,omitempty"`
 }
 
 // commitPath is where the writer's commit holds the log path p. A sub_path
@@ -617,6 +621,19 @@ func volLogRestore(mi vold.MountInfo) {
 
 // volLogNote records what the log did at paths of a mount.
 func volLogNote(mountID string, recs map[string]volLogRec) {
+	if len(recs) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(recs))
+	for p := range recs {
+		paths = append(paths, p)
+	}
+	volSeqHostWrote(mountID, paths...)
+	volLogNoteRecs(mountID, recs)
+}
+
+// volLogNoteRecs keeps the records (volLogNote without telling the stream).
+func volLogNoteRecs(mountID string, recs map[string]volLogRec) {
 	if len(recs) == 0 {
 		return
 	}

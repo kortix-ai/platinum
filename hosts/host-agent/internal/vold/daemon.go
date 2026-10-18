@@ -25,15 +25,18 @@ import (
 
 // Config configures the daemon.
 type Config struct {
-	DataDir     string // /var/platinum/data/vol (overlays, state)
-	L1Dir       string // /var/platinum/data/vol-blocks
-	L1MaxBytes  int64
-	Store       BlockStore
-	Objects     ObjectStore
-	CP          CPClient
-	Guest       Guest // used by background commits
-	L2          L2    // optional; used per mount when policy.l2 is set
-	Index       IndexBuilder
+	DataDir    string // /var/platinum/data/vol (overlays, state)
+	L1Dir      string // /var/platinum/data/vol-blocks
+	L1MaxBytes int64
+	Store      BlockStore
+	Objects    ObjectStore
+	CP         CPClient
+	Guest      Guest // used by background commits
+	L2         L2    // optional; used per mount when policy.l2 is set
+	Index      IndexBuilder
+	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
+	// such a mount commits whole blocks, which its volume reads as well.
+	Chunks      ChunkWriter
 	Journal     JournalReplayer
 	Backend     string // "ublk"
 	Parallelism int
@@ -47,6 +50,10 @@ type Config struct {
 	// Lane tags a context so the store queues its requests fairly per lane
 	// (volimg.WithLane). Optional.
 	Lane func(ctx context.Context, lane string) context.Context
+	// Format tags a context with the volume format its block reads are for
+	// (volimg.WithFormat), so a format 2 volume's look for recipes first.
+	// Optional.
+	Format func(ctx context.Context, format int) context.Context
 	// CacheAdmit is asked before a block enters the block cache (L1); a
 	// refusal serves the block without keeping it. Optional.
 	CacheAdmit func() bool
@@ -55,6 +62,14 @@ type Config struct {
 // startMountDevice brings up a mount's block device (Mount.startDevice); a
 // test serves mounts without ublk.
 var startMountDevice = func(m *Mount, recover bool) error { return m.startDevice(recover) }
+
+// format tags ctx with the volume format reads under it are for.
+func (d *Daemon) format(ctx context.Context, format int) context.Context {
+	if d.cfg.Format == nil || format <= 0 {
+		return ctx
+	}
+	return d.cfg.Format(ctx, format)
+}
 
 // lane tags ctx with a store lane.
 func (d *Daemon) lane(ctx context.Context, lane string) context.Context {

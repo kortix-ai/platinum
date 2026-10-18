@@ -100,6 +100,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks',
+  // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
+  'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger
   // by the region's own finalizer through dbGlobal (billing_usage_outbox is the
   // hand-off queue and lives with its producer)

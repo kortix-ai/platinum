@@ -117,7 +117,7 @@ type volFileGateT struct {
 	mu        sync.Mutex
 	cond      sync.Cond
 	held      bool
-	logWait   int  // change-log applies waiting
+	logWait   int  // change-log applies waiting (stream applies included)
 	otherWait int  // others waiting (a sync, a pull, an unmount; a yield)
 	logOnly   bool // a holder yielded: only a change-log apply may take it
 	otherTurn bool // a change-log run let go for the others: it waits for one of them
@@ -127,6 +127,10 @@ type volFileGateT struct {
 	// logCur: the paths the change-log batches holding the gate reported,
 	// until it is released.
 	logCur []string
+	// streamWait: sequencer-stream applies waiting (vol_seq.go). They go
+	// before the change log's own batches, and a change-log run holding the
+	// gate across its batches lets go for them at once (volLogGate.between).
+	streamWait int
 }
 
 func volFileGateOf(mountID string) *volFileGateT {
@@ -146,7 +150,7 @@ func (g *volFileGateT) lock(log bool) {
 	} else {
 		g.otherWait++
 	}
-	for g.held || (g.logOnly && !log) || (g.otherTurn && log) {
+	for g.held || (g.logOnly && !log) || (g.otherTurn && log) || (log && g.streamWait > 0) {
 		g.cond.Wait()
 	}
 	if log {
@@ -190,6 +194,36 @@ func (g *volFileGateT) othersWaiting() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.otherWait > 0
+}
+
+// lockStream takes the gate for one sequencer-stream apply: as a change-log
+// batch does (a sync lets it in between two steps), and before any of those.
+func (g *volFileGateT) lockStream() {
+	g.mu.Lock()
+	g.logWait++
+	g.streamWait++
+	for g.held || g.otherTurn {
+		g.cond.Wait()
+	}
+	g.logWait--
+	g.streamWait--
+	g.held, g.logOnly = true, false
+	g.mu.Unlock()
+	g.cond.Broadcast()
+}
+
+// streamWaiting: a stream apply waits for the gate.
+func (g *volFileGateT) streamWaiting() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.streamWait > 0
+}
+
+// volFileGateStream takes the file gate for one stream apply.
+func volFileGateStream(mountID string) func() {
+	g := volFileGateOf(mountID)
+	g.lockStream()
+	return g.unlock
 }
 
 // volFileGate takes mountID's file gate and returns its release.
@@ -744,6 +778,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		n.applied++
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+		volSeqHostWrote(mi.MountID, items[opItem[k]].path)
 		placed = append(placed, adopt[k])
 	}
 	if g.record == nil {

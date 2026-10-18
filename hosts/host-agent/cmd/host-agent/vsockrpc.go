@@ -442,6 +442,10 @@ func startVsockRPCProxy(addr string) {
 	// sandbox, same bearer, plus a per-request signed grant.
 	mux.HandleFunc("/v1/vol-gw/", volGatewayHTTP(expectedHeader))
 
+	// The node replicas' sequencer stream (vol_seq.go): the control plane's
+	// long poll for their ops, and its push of the ordered stream.
+	mux.HandleFunc("/v1/vol-seq/", volSeqHTTP(expectedHeader))
+
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,

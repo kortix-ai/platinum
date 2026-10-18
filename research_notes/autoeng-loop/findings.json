@@ -1,0 +1,362 @@
+{
+ "updated": "2026-10-18",
+ "about": "Problems the test and load system found in Platinum, in plain words: what users experienced, how big it is, and where the fix is.",
+ "status_legend": {
+  "live": "Fixed and running in production",
+  "shipping": "Fixed in code, waiting for the next production rollout",
+  "testing": "Fix written, being proven on the test machines",
+  "fixing": "Being worked on now",
+  "closed": "Investigated, not a real problem (or not reproducible)"
+ },
+ "items": [
+  {
+   "title": "The first sandboxes from a just-built template could fail to start",
+   "users_saw": "Right after building a template, the first creates on the host that built it ended in failed-start with \"rootfs missing (not built here)\".",
+   "size": "Intermittent: hit 2 of 2 first creates in one Dev run; later creates and other hosts were fine",
+   "status": "shipping",
+   "where": "main f69782a9f: a stale freshness check no longer deletes the rootfs another create just published",
+   "prs": [
+    1663
+   ]
+  },
+  {
+   "title": "Fast program output was lost in live streams",
+   "users_saw": "Following a process's output live (logs, build output) silently skipped data whenever the program wrote faster than ~640 KB/s.",
+   "size": "Dev, one stream for 20 s: lost 4.9% at 256 KB/s, 34% at 1 MB/s, 66% at 2 MB/s before → 0 bytes lost at all four rates after (every byte sha-checked)",
+   "status": "shipping",
+   "where": "main eb503bf88, live on Dev 2026-10-18 02:27 UTC; giga stream check passes on Dev; reaches prod with the next promotion",
+   "prs": [
+    1690
+   ]
+  },
+  {
+   "title": "Starting a stopped sandbox often failed with \"host saturated\"",
+   "users_saw": "About 1 in 6 restarts failed and SDKs gave up (~3,400 times a day).",
+   "size": "16.6% of starts failed before → 0.1% after",
+   "status": "live",
+   "where": "control-plane deploy e4ebc8cd8 (2026-10-16 19:13)",
+   "prs": [
+    1596,
+    1604
+   ]
+  },
+  {
+   "title": "New sandboxes waited in line before a host picked them up",
+   "users_saw": "A create sat queued for seconds before any host started working on it; 1 in 10 waited over 12 s.",
+   "size": "Wait before pickup: typical 1.38 s → 0.35 s, slowest 10% 12.3 s → 0.8 s (prod, 25 h before vs after)",
+   "status": "live",
+   "where": "control-plane deploy a35360a0 (2026-10-16 01:04): a database index on the command queue",
+   "prs": [
+    1598
+   ]
+  },
+  {
+   "title": "One organisation could exceed its limit of creates in flight",
+   "users_saw": "Not visible to the org itself: a burst from one org could start far more sandboxes at once than its limit (20), crowding other orgs on the same hosts.",
+   "size": "40 simultaneous creates: all 40 admitted (prod settings, load lane) → exactly 20 with the fix; no extra latency for a single create",
+   "status": "shipping",
+   "where": "main d26a032cc, live on Dev 2026-10-18 11:57 UTC (migration applied, rate-limit load test passes); reaches prod with the next promotion",
+   "prs": [
+    1694
+   ]
+  },
+  {
+   "title": "Snapshot uploads filled each host's internet link and slowed reopening sandboxes",
+   "users_saw": "While a host uploaded snapshots, reopening sandboxes from storage on that host got slower: their downloads lost packets to the full link.",
+   "size": "Prod hosts sit at their ~1.05 Gb/s cap for minutes with ~6% packet loss; with the shaper (lane): download-side loss 2.1–2.5% → 0%, uploads 6% slower",
+   "status": "testing",
+   "where": "PR #1703: shape only internet traffic just under the cap; enable on one prod host as its own canary",
+   "prs": [
+    1703
+   ]
+  },
+  {
+   "title": "Heavy API reading slowed everyone's writes",
+   "users_saw": "When many clients polled sandbox status, exposes and other writes got up to 3× slower.",
+   "size": "Control-plane CPU per request −30–52% with the fix (local); expose p99 beside 200 reads/s 18.5 → 11.6 ms",
+   "status": "testing",
+   "where": "PR #1702: cheaper per-request work in the control plane",
+   "prs": [
+    1702
+   ]
+  },
+  {
+   "title": "Idle hosts refused starts as \"host saturated\"",
+   "users_saw": "Starts, forks and creates came back 503 host saturated / no capacity while the host's sandboxes were nearly idle, whenever the host ran its own background work (backups, restores, builds).",
+   "size": "Prod CPU reading inflated by double-counted guest time (e.g. 36.9% reported vs 26.9% real); load lane: hosts read ≥85% for 275 of 290 s while sandboxes used ~3%",
+   "status": "testing",
+   "where": "PR #1700: count guest time once and ignore niced background work; test-host rating queued",
+   "prs": [
+    1700
+   ]
+  },
+  {
+   "title": "Building several templates at once was 3× slower than one",
+   "users_saw": "Teams publishing a few templates together waited three times as long; one prod build waited 226 s just for a free slot.",
+   "size": "8 builds at once: 3.0–3.2× a solo build before → 1.46× with builds split across hosts (lane); prod 21 of 872 builds waited > 5 s in 14 days, worst 226 s",
+   "status": "testing",
+   "where": "PR #1698: builds spread across hosts and use more slots on big hosts; test-host rating queued",
+   "prs": [
+    1698
+   ]
+  },
+  {
+   "title": "Resuming a sandbox from storage was slow",
+   "users_saw": "Waiting ~3 s or more when reopening a sandbox that had been stopped for a while.",
+   "size": "The memory-warming step is 83% faster on the canary host than on the rest of the fleet (24 h, prod)",
+   "status": "testing",
+   "where": "canary host .122 only. The fleet rollout was held on 2026-10-18 because the whole-resume numbers were inconclusive: resumes from storage dropped about 20× fleet-wide on 2026-10-17, so 24 h gave too little data. The next canary carries it again.",
+   "prs": [
+    1595,
+    1599
+   ]
+  },
+  {
+   "title": "Reopening a sandbox from storage waited for a free download slot",
+   "users_saw": "Some reopens took 10 s or more. Each download was fast, but every piece waited its turn for one of 64 slots shared by the whole host.",
+   "size": "One prod reopen took 13.5 s, 6.45 s of it waiting for a slot. Test host: about 55% faster on average (range −14% to +82%, not yet conclusive)",
+   "status": "shipping",
+   "where": "main 7105001c6 (2026-10-18)",
+   "prs": [
+    1664
+   ]
+  },
+  {
+   "title": "Typing into a sandbox process was rate-limited",
+   "users_saw": "Agents streaming input to a running program got \"too many requests\" errors: 12% of those writes were refused.",
+   "size": "170,860 refused writes in 7 days, almost all from one Kortix workspace",
+   "status": "shipping",
+   "where": "main d338ee177",
+   "prs": [
+    1657
+   ]
+  },
+  {
+   "title": "A restart could silently lose the sandbox's memory",
+   "users_saw": "The sandbox came back but every running program was gone, with no error.",
+   "size": "233 of 90,874 restarts in 7 days (0.26%)",
+   "status": "shipping",
+   "where": "now reported to the caller (restore: memory | cold); root cause under investigation",
+   "prs": [
+    1648,
+    1649
+   ]
+  },
+  {
+   "title": "Stop answered \"running\" during a network blip, then commands failed",
+   "users_saw": "After a short host↔control-plane outage, a start said OK but the next command said \"not running\".",
+   "size": "13 failures in one 30-second outage test",
+   "status": "shipping",
+   "where": "a wait that runs out now answers 202 + Retry-After",
+   "prs": [
+    1648
+   ]
+  },
+  {
+   "title": "A host-agent restart could leave a create hanging for 40 minutes",
+   "users_saw": "A sandbox create during a deploy never finished.",
+   "size": "1 seen in 30 days of prod deploys (caught live by the test system)",
+   "status": "shipping",
+   "where": "agent shutdown now drains and releases work",
+   "prs": [
+    1650,
+    1651
+   ]
+  },
+  {
+   "title": "Downloading memory from storage occasionally stalled for 8 seconds",
+   "users_saw": "Some reopens took 8–9 s instead of ~1 s under load.",
+   "size": "Worst case 8.7 s → 3.4 s; slow tail p99 −47% under load",
+   "status": "shipping",
+   "where": "a stalled download is retried in parallel",
+   "prs": [
+    1643
+   ]
+  },
+  {
+   "title": "Many sandboxes starting at once were refused instead of queued",
+   "users_saw": "In a burst (morning rush, mass restart) many starts failed and had to be retried.",
+   "size": "Burst of 72: 0 started on first try → 64; wait p50 30.5 s → 3.9 s",
+   "status": "shipping",
+   "where": "behind a switch, turned on after the next rollout",
+   "prs": [
+    1656
+   ]
+  },
+  {
+   "title": "Freed memory was saved into every snapshot",
+   "users_saw": "Stopping and reopening big sandboxes was slow even when they used little memory.",
+   "size": "Snapshot 5.6 GB → 0.6 GB; second stop 10.1 s → 0.75 s; reopen 1.9 s → 0.8 s (test host)",
+   "status": "testing",
+   "where": "behind a switch; rating on the test host",
+   "prs": [
+    1673
+   ]
+  },
+  {
+   "title": "Repeated stops of the same sandbox got slower each time",
+   "users_saw": "Auto-stop/wake sandboxes took several seconds longer to stop on the 2nd and 3rd stop.",
+   "size": "2.7% of prod stops waited up to 6.6 s",
+   "status": "shipping",
+   "where": "main 68398db3a",
+   "prs": [
+    1662
+   ]
+  },
+  {
+   "title": "Ctrl-C did nothing inside sandboxes",
+   "users_saw": "Interrupting a program in a terminal didn't work.",
+   "size": "Every sandbox",
+   "status": "shipping",
+   "where": "needs updated templates to reach existing sandboxes",
+   "prs": [
+    1621,
+    1633
+   ]
+  },
+  {
+   "title": "HOME pointed at / instead of /root",
+   "users_saw": "Tools that write to the home folder (git, pip) wrote to the wrong place.",
+   "size": "Every sandbox",
+   "status": "shipping",
+   "where": "same rollout as the Ctrl-C fix",
+   "prs": [
+    1621,
+    1633
+   ]
+  },
+  {
+   "title": "Snapshot \"scrub\" options left secrets in clones",
+   "users_saw": "A snapshot marked to remove secrets still contained environment secrets and the private SSH key.",
+   "size": "No prod snapshot used it in the last 4 weeks",
+   "status": "shipping",
+   "where": "scrubbing fixed; old templates refuse with a clear error",
+   "prs": [
+    1619,
+    1632
+   ]
+  },
+  {
+   "title": "Secret injection over HTTPS failed from commands",
+   "users_saw": "Commands using a bound secret got a certificate error on some images.",
+   "size": "No active bindings right now; would hit Kortix templates",
+   "status": "shipping",
+   "where": "main",
+   "prs": [
+    1640
+   ]
+  },
+  {
+   "title": "Terminal dropped the first keystrokes",
+   "users_saw": "Typing right after opening a terminal lost characters when the client was close to the server.",
+   "size": "0 of 9 delivered in the fastest case → 5 of 5",
+   "status": "shipping",
+   "where": "main",
+   "prs": [
+    1639
+   ]
+  },
+  {
+   "title": "E2B SDK create could leave a running, billed sandbox behind",
+   "users_saw": "An E2B create errored but the sandbox kept running.",
+   "size": "No prod E2B traffic in 7 days (latent)",
+   "status": "shipping",
+   "where": "main",
+   "prs": [
+    1625,
+    1626,
+    1631
+   ]
+  },
+  {
+   "title": "Mistakes returned 500 errors instead of clear messages",
+   "users_saw": "Wrong paths, bad ports, unknown IDs, a full disk or an oversized upload returned a generic server error.",
+   "size": "11 different cases",
+   "status": "shipping",
+   "where": "main",
+   "prs": [
+    1618,
+    1620,
+    1623,
+    1624,
+    1660,
+    1661
+   ]
+  },
+  {
+   "title": "Capacity numbers promised room that wasn't there",
+   "users_saw": "/v1/capacity said a sandbox fits, then the create was refused.",
+   "size": "Dev and prod",
+   "status": "shipping",
+   "where": "main",
+   "prs": [
+    1623
+   ]
+  },
+  {
+   "title": "Memory guard admitted sandboxes into a slow zone",
+   "users_saw": "Under heavy memory use every sandbox on a host could get throttled before new ones were refused.",
+   "size": "Latent on prod (hosts at 17–40% today)",
+   "status": "shipping",
+   "where": "main",
+   "prs": [
+    1654
+   ]
+  },
+  {
+   "title": "Production storage key is an admin key on every host",
+   "users_saw": "Not visible to users: a compromised host could take over the whole cloud account.",
+   "size": "All prod hosts + control plane",
+   "status": "fixing",
+   "where": "a storage-only key is created and verified; rotation right after the next host rollout",
+   "prs": []
+  },
+  {
+   "title": "Stopping many sandboxes at once slowed everyone on the host",
+   "users_saw": "Commands on other sandboxes got ~13× slower while a wave of stops wrote snapshots.",
+   "size": "Reproduced 3 out of 3 times (test host and load lane)",
+   "status": "fixing",
+   "where": "isolating snapshot writes",
+   "prs": []
+  },
+  {
+   "title": "Forking one sandbox into many paused the parent once per copy",
+   "users_saw": "Fanning out 20 copies paused the original 20 times; at 36 copies, 6 were refused.",
+   "size": "Fork call at 20 copies 1.1 s → 0.47 s; 36 copies: 6 refused → 0. End-to-end still ~3.4× one fork (limited by host CPU for booting).",
+   "status": "testing",
+   "where": "shared snapshot (#1679) on the test-host rating; RAM headroom (#1680) merged",
+   "prs": [
+    1679,
+    1680
+   ]
+  },
+  {
+   "title": "8 GB of reserved memory per host was never used",
+   "users_saw": "Not visible: less room for sandboxes than the hardware allows.",
+   "size": "~40 GB across 5 hosts",
+   "status": "testing",
+   "where": "new hosts fixed; existing hosts after the rollout",
+   "prs": [
+    1659
+   ]
+  },
+  {
+   "title": "Cross-organisation isolation",
+   "users_saw": "Nothing: no case found where one organisation could read or touch another's sandboxes.",
+   "size": "148 cross-org requests + live terminal tests",
+   "status": "closed",
+   "where": "checked continuously",
+   "prs": []
+  },
+  {
+   "title": "The first sandboxes from a brand-new template wait 10–16 s",
+   "users_saw": "Right after a new 2 GB template is published, the first wave of creates is 4–5× slower than usual.",
+   "size": "Each host downloads the template once (9–13 s), then creates are fast; Dev: 23–25 s on non-builder hosts; prod: 5.2% of first creates on another host take > 10 s",
+   "status": "testing",
+   "where": "PR #1699: new templates are pre-assembled on every host at publish (flag off by default). Dev: first wave 23-25 s before, 1.5-3.4 s when the prewarm finishes before the first create",
+   "prs": [
+    1699
+   ]
+  }
+ ]
+}

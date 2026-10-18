@@ -2289,6 +2289,42 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ retention: retained, sweeps });
   })
 
+  // POST /internal/admin/vol/storage {volumes, org_id?, sweep?}
+  // What a set of volumes stores (P5, docs/internal/volume-node-share-plan.md):
+  // each one's storage format, logical bytes and billed unique bytes (each
+  // object charged once, to the oldest volume that reaches it, as the block
+  // sweep measures them). sweep: run the org's block sweep first, so the
+  // numbers are current (it reclaims only what the trash window allows).
+  // volumes are names or ids in org_id (default: the caller's org).
+  .post('/vol/storage', async (c) => {
+    const body = z.object({
+      volumes: z.array(z.string().min(1).max(128)).min(1).max(200), org_id: z.string().min(1).max(64).optional(),
+      sweep: z.boolean().default(false),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const auth = c.get('auth');
+    const orgId = body.data.org_id ?? auth?.orgId;
+    if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
+    const { resolveVolume, volumeFormat } = await import('../vol/service');
+    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrg(orgId) : null;
+    const out: Array<Record<string, unknown>> = [];
+    for (const name of body.data.volumes) {
+      const v = await resolveVolume(orgId, name);
+      if (!v) return c.json({ error: `volume ${name} not found in ${orgId}`, code: 'not_found' }, 404);
+      out.push({ id: v.id, name: v.name, format: volumeFormat(v), logical_bytes: Number(v.logicalBytes), unique_bytes: Number(v.uniqueBytes),
+        file_count: Number(v.fileCount), head_commit_id: v.headCommitId, swept_at: v.sweptAt ? new Date(v.sweptAt).toISOString() : null });
+    }
+    const logical = out.reduce((a, v) => a + Number(v.logical_bytes), 0);
+    const unique = out.reduce((a, v) => a + Number(v.unique_bytes), 0);
+    // A sweep run here reclaims and bills like the daily one: audited as gc/run is.
+    await auditRaw({
+      orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.storage.read', resourceType: 'volume', resourceId: orgId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { volumes: out.length, sweep: body.data.sweep, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ org_id: orgId, sweep, volumes: out, totals: { logical_bytes: logical, unique_bytes: unique, ratio: unique ? +(logical / unique).toFixed(2) : null } });
+  })
+
   // GET /internal/admin/vol/legacy: rows of the retired volume engines still
   // live (by type, driver and state). Gate the prod roll on it: every one is
   // either imported into a v1 volume and retired, or deliberately given up.
@@ -2310,6 +2346,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { force: body.data.force, ...out, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json(out);
+  })
+
+  // GET /internal/admin/vol/seq-stream: the sequencer stream's pump in this
+  // process (vol/seqPump.ts): hosts polled, hand-overs and ops sequenced,
+  // pushes and their failures, gaps receivers read from the log. null off
+  // the process that runs it (a follower answers what it would hold: none).
+  .get('/vol/seq-stream', async (c) => {
+    const { seqPumpStats } = await import('../vol/seqPump');
+    return c.json({ pump: seqPumpStats() });
   })
 
   // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
@@ -2336,7 +2381,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!commit) return c.json({ error: 'ref not found', code: 'not_found' }, 404);
     const pw = await import('../vol/prewarm');
     if (!(await pw.hostTakesPrewarm(body.data.host_id))) return c.json({ error: 'the host does not run volume.prewarm (heartbeat volPrewarmV)', code: 'conflict' }, 409);
-    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit) },
+    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit), format: Number(vol.volFormat ?? 1) },
       { force: true, drop: body.data.drop, maxBytes: body.data.max_bytes });
     if (!id) return c.json({ error: 'could not queue volume.prewarm', code: 'unavailable' }, 503);
     await auditRaw({

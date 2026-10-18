@@ -653,6 +653,28 @@ class Volume(_VolumeBase):
         return dict(self._c.request("GET", f"{self._base}/commits",
                                     query={"limit": limit, "before": before, "include_side": _flag(include_side)}))
 
+    def diff_page(self, *, from_: Optional[str] = None, to: Optional[str] = None, path: Optional[str] = None,
+                  limit: Optional[int] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        """One page of the file-level changes between two commits (compared from their
+        indexes): ``{"from_commit_id", "to_commit_id", "changes": [...], "next_cursor"}``.
+        ``from_`` defaults to the parent of ``to``; ``to`` to ``head``."""
+        return dict(self._c.request("GET", f"{self._base}/diff", query={
+            "from": from_, "to": to, "path": None if path is None else _abs_path(path),
+            "limit": limit, "cursor": cursor}))
+
+    def diff(self, *, from_: Optional[str] = None, to: Optional[str] = None,
+             path: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Every change between two commits (all pages), sorted by path. Each is
+        ``{"status": added|modified|deleted|renamed, "path", "old_path", "type", "before", "after"}``."""
+        out: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            page = self.diff_page(from_=from_, to=to, path=path, cursor=cursor)
+            out.extend(page.get("changes") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return out
+
     def get_commit(self, ref: str) -> Dict[str, Any]:
         """One commit by id, tag, or ``head``, with its overwritten list."""
         return dict(self._c.request("GET", f"{self._base}/commits/{_ref_segment(ref)}"))
@@ -1268,6 +1290,23 @@ class AsyncVolume(_VolumeBase):
         return dict(await self._c.request("GET", f"{self._base}/commits",
                                           query={"limit": limit, "before": before,
                                                  "include_side": _flag(include_side)}))
+
+    async def diff_page(self, *, from_: Optional[str] = None, to: Optional[str] = None, path: Optional[str] = None,
+                        limit: Optional[int] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/diff", query={
+            "from": from_, "to": to, "path": None if path is None else _abs_path(path),
+            "limit": limit, "cursor": cursor}))
+
+    async def diff(self, *, from_: Optional[str] = None, to: Optional[str] = None,
+                   path: Optional[str] = None) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            page = await self.diff_page(from_=from_, to=to, path=path, cursor=cursor)
+            out.extend(page.get("changes") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return out
 
     async def get_commit(self, ref: str) -> Dict[str, Any]:
         return dict(await self._c.request("GET", f"{self._base}/commits/{_ref_segment(ref)}"))

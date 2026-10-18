@@ -78,12 +78,16 @@ type S3Store struct {
 
 	meta   *lru
 	blocks *lru
+	frames *lru // decoded format 2 frames (chunkstore.go)
 
 	puts   atomic.Int64 // PUTs in flight
 	hedges atomic.Int64 // hedge requests in flight
 
 	fallback atomic.Pointer[MetaFallback]
 	blockFB  atomic.Pointer[BlockFallback]
+
+	// chunkedOrgs: org -> when a read without a format last found a recipe.
+	chunkedOrgs sync.Map
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit
@@ -285,6 +289,9 @@ func NewS3Store(cfg S3Config) *S3Store {
 		sem:    newFairSem(cfg.Parallelism),
 		known:  map[knownKey]time.Time{},
 		meta:   newLRU(cfg.CacheBytes),
+		// A frame is shared by the blocks around it: a cold read of a run of
+		// blocks fetches each once.
+		frames: newLRU(64 << 20),
 	}
 	if bc > 0 {
 		s.blocks = newLRU(bc)
@@ -356,6 +363,11 @@ func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration
 // abandoned and reports errGetStalled, so the caller resends at once rather
 // than wait out timeout; a caller's last attempt passes cut=false.
 func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool) ([]byte, error) {
+	return s.getHedgedRange(ctx, key, timeout, limit, cut, 0, -1)
+}
+
+// getHedgedRange is getHedged for n bytes at off (n < 0: the whole object).
+func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool, off, n int64) ([]byte, error) {
 	hedge := hedgeAfter
 	if !strings.Contains(key, "/"+string(KindBlocks)+"/") {
 		hedge = smallGetHedge
@@ -387,9 +399,25 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 			defer wd.Stop()
 		}
 		b, err := func() ([]byte, error) {
-			obj, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
-			if err != nil {
-				return nil, err
+			var obj io.ReadCloser
+			if n >= 0 {
+				// A ranged read goes through Core, which sends the Range as
+				// given (the Object reader manages offsets of its own).
+				opts := minio.GetObjectOptions{}
+				if err := opts.SetRange(off, off+n-1); err != nil {
+					return nil, err
+				}
+				body, _, _, err := minio.Core{Client: s.mc}.GetObject(rctx, s.bucket, key, opts)
+				if err != nil {
+					return nil, err
+				}
+				obj = body
+			} else {
+				o, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
+				if err != nil {
+					return nil, err
+				}
+				obj = o
 			}
 			defer obj.Close()
 			var out bytes.Buffer
@@ -819,7 +847,23 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 			return b, nil
 		}
 	}
-	raw, err := s.getObject(ctx, KindBlocks, org, sha)
+	// A format 2 block is a recipe (chunkstore.go). A format 2 volume looks
+	// there first; anything else only when no format 1 copy exists, so a
+	// reader of either format reads both.
+	var raw []byte
+	err = ErrNotFound
+	first := s.recipeFirst(ctx, org)
+	if first {
+		raw, err = assembleBlock(ctx, s, org, shaHex)
+	}
+	if errors.Is(err, ErrNotFound) {
+		raw, err = s.getObject(ctx, KindBlocks, org, sha)
+		if errors.Is(err, ErrNotFound) && !first {
+			if raw, err = assembleBlock(ctx, s, org, shaHex); err == nil {
+				s.noteChunked(ctx, org)
+			}
+		}
+	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.waitBlock(ctx, org, sha)
 	}

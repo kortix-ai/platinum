@@ -25,7 +25,11 @@ export class GatewayError extends Error {
   }
 }
 
-export type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null };
+export type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null; volFormat?: number | null };
+
+/** A format 2 volume's gateway must read chunked blocks (heartbeat volChunkV, vol/mounts.ts VOL_CHUNK_READ_V). */
+const chunkNeed = (vol: { volFormat?: number | null }): number => (Number(vol.volFormat ?? 1) >= 2 ? 1 : 0);
+const chunkGate = (minChunkV: number) => minChunkV > 0 ? sql`COALESCE((h.metadata->>'volChunkV')::int, 0) >= ${minChunkV}` : sql`true`;
 type GatewayHost = { id: string; url: string };
 
 /** Healthy vol-capable hosts: ready, beating within 60 s, not cordoned, and reachable from this CP on :18048 (a host that beats but cannot be dialled would take every file call down with it). */
@@ -37,13 +41,14 @@ const HEALTHY = sql`h.state = 'ready' AND h.vol_v >= 1 AND h.last_heartbeat > no
  * A random healthy gateway candidate. With a fingerprint, only hosts on that
  * object store; without one (a brand-new volume), any host this CP serves.
  */
-export async function pickGatewayHost(fingerprint: string | null, exclude: string | string[] | null = null, ex: any = db): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
+export async function pickGatewayHost(fingerprint: string | null, exclude: string | string[] | null = null, ex: any = db, minChunkV = 0): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
   const dcs = myDatacenters();
   const skip = (Array.isArray(exclude) ? exclude : exclude ? [exclude] : []).filter(Boolean);
   const rows = await ex.execute(sql`
     SELECT h.id, h.vol_config_fingerprint AS fp, h.region FROM hosts h
      WHERE ${HEALTHY}
        AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`}
+       AND ${chunkGate(minChunkV)}
        AND ${skip.length ? sql`h.id <> ALL(ARRAY[${sql.join(skip.map((x) => sql`${x}`), sql`, `)}]::text[])` : sql`true`}
        AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
      ORDER BY random() LIMIT 1
@@ -54,18 +59,19 @@ export async function pickGatewayHost(fingerprint: string | null, exclude: strin
 
 const hostUrlCache = new Map<string, { url: string; healthy: boolean; until: number }>();
 
-async function hostState(hostId: string, fingerprint: string | null): Promise<{ url: string; healthy: boolean } | null> {
+async function hostState(hostId: string, fingerprint: string | null, minChunkV = 0): Promise<{ url: string; healthy: boolean } | null> {
   const now = Date.now();
-  const hit = hostUrlCache.get(hostId);
+  const key = minChunkV ? `${hostId}/c${minChunkV}` : hostId;
+  const hit = hostUrlCache.get(key);
   if (hit && hit.until > now) return hit;
   const rows = await db.execute(sql`
     SELECT COALESCE(NULLIF(h.internal_ip, ''), h.public_ip) AS ip,
-           (${HEALTHY} AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`}) AS healthy
+           (${HEALTHY} AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`} AND ${chunkGate(minChunkV)}) AS healthy
       FROM hosts h WHERE h.id = ${hostId}
   `) as any[];
   if (!rows[0]?.ip) return null;
   const v = { url: `https://${rows[0].ip}:${VSOCK_PROXY_PORT_EXPORT}`, healthy: rows[0].healthy === true, until: now + 5000 };
-  hostUrlCache.set(hostId, v);
+  hostUrlCache.set(key, v);
   return v;
 }
 
@@ -75,11 +81,12 @@ async function hostState(hostId: string, fingerprint: string | null): Promise<{ 
  * concurrent callers converge on one host.
  */
 export async function ensureGateway(vol: GatewayVolume): Promise<GatewayHost> {
+  const need = chunkNeed(vol);
   if (vol.gatewayHostId) {
-    const st = await hostState(vol.gatewayHostId, vol.storageConfigFingerprint);
+    const st = await hostState(vol.gatewayHostId, vol.storageConfigFingerprint, need);
     if (st?.healthy) return { id: vol.gatewayHostId, url: st.url };
   }
-  const pick = await pickGatewayHost(vol.storageConfigFingerprint, vol.gatewayHostId);
+  const pick = await pickGatewayHost(vol.storageConfigFingerprint, vol.gatewayHostId, db, need);
   if (!pick) throw new GatewayError(503, 'unavailable', 'no volume gateway host is available; retry shortly');
   const rows = await db.execute(sql`
     UPDATE volumes SET gateway_host_id = ${pick.id}
