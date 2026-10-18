@@ -1,0 +1,611 @@
+"""The control plane's own public surface: the manifest (GET /), liveness and DB-writability
+probes, the status page and its feed, the OpenAPI document, the admin-only Prometheus
+endpoint, the host-install bundle's bootstrap-token gate, and the OAuth login/consent screens
+an agent's browser lands on. Each check asserts the contract its handler documents
+(apps/api/src/server.ts, status.ts, hostBootstrapAuth.ts, oauth.ts), never just a 200.
+
+Prod: every check here is a pure read of a public endpoint with no key, the target's own key
+or a junk credential, EXCEPT the two marked mutating(): minting a host bootstrap token (admin,
+Dev only) and POSTing the OAuth forms. Those Skip on prod. No check prints a credential, a
+minted token or the body of /metrics (it names hosts and their IPs).
+
+Every request goes through _http(), which records it in ctx.calls so `giga.py coverage`
+sees it, and never follows a redirect: where an answer sends the browser is part of it.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+import core
+from checks_deep_account import mutating
+from core import Fail, Skip, check
+
+LEVELS = ("operational", "degraded", "partial_outage", "major_outage")    # status.ts Level, best first
+BANNER = {"operational": "All systems operational", "degraded": "Degraded performance",
+          "partial_outage": "Partial outage", "major_outage": "Major outage"}
+METRICS_REFUSAL = "# /metrics requires the admin token"
+BOOTSTRAP_DENIED = "forbidden: valid host bootstrap token required"   # hostBootstrapAuth.BOOTSTRAP_DENIED
+OAUTH_INVALID = "Invalid or expired authorization request."
+# What a leaked credential looks like in a body: an API key, a host bootstrap token, an
+# OAuth access/refresh token or authorization code handed to the caller.
+SECRET_SHAPES = re.compile(rb"pt_live_[A-Za-z0-9]{8,}|htok_[A-Za-z0-9]{8,}|\"(access|refresh|id)_token\"\s*:")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # noqa: D401 — answer the 3xx itself, do not chase it
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _http(ctx, method, path, key=None, data=None, headers=None, timeout=60, stream=False):
+    """(status, {header: value} lower-cased, body bytes) as a client sees it. key=None sends the
+    target's key, key=False none, any other string that key. A 429 (the org's rate limit, never
+    the contract here) is retried like core's client, its back-off kept out of timings.
+    stream=True returns the open response instead of the body (caller reads and closes it)."""
+    h = {"User-Agent": "giga-eval/1", **(headers or {})}
+    if key is not False:
+        h["Authorization"] = f"Bearer {key or ctx.t.key}"
+    for attempt in range(6):
+        req = urllib.request.Request(ctx.t.api + path, data=data, method=method, headers=h)
+        t0 = time.perf_counter()
+        try:
+            resp = _OPENER.open(req, timeout=timeout)
+            code = resp.status
+        except urllib.error.HTTPError as e:
+            resp, code = e, e.code
+        except Exception as e:  # noqa: BLE001 — a connection failure is an answer too
+            ctx.calls.append((method.upper(), path.split("?")[0], 0))
+            return 0, {}, str(e).encode()[:300]
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        hdrs["set-cookie"] = "; ".join(resp.headers.get_all("Set-Cookie") or [])
+        if code == 429 and attempt < 5:
+            resp.read()
+            pause = min(10.0, 1.5 * (attempt + 1))
+            core._tls.backoff = getattr(core._tls, "backoff", 0.0) + pause + (time.perf_counter() - t0)
+            ctx.rate_limited[0] += 1
+            ctx.rate_limited[1] += pause * 1000.0
+            time.sleep(pause)
+            continue
+        ctx.calls.append((method.upper(), path.split("?")[0], code))
+        if stream:
+            return code, hdrs, resp
+        return code, hdrs, resp.read()
+    return code, hdrs, b""
+
+
+def _json(body):
+    try:
+        return json.loads(body or b"null")
+    except ValueError:
+        return None
+
+
+def _text(body, n=160):
+    return body[:n].decode("utf-8", "replace").replace("\n", " ")
+
+
+def _no_secret(body, what):
+    m = SECRET_SHAPES.search(body or b"")
+    if m:
+        raise Fail(f"{what}: the body carries a credential-shaped value ({m.group(0)[:12].decode(errors='replace')}…)")
+
+
+def _admin_key(ctx):
+    """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _source_version(ctx):
+    code, _, body = _http(ctx, "GET", "/", key=False, timeout=20)
+    b = _json(body) if code == 200 else None
+    return (b or {}).get("sourceVersion") if isinstance(b, dict) else None
+
+
+# ---------------------------------------------------------------- manifest + probes
+
+@check("meta.root_manifest", "meta")
+def root_manifest(ctx):
+    """GET / with no key: 200 JSON manifest naming Platinum, a sourceVersion the deploy gates can
+    pin ("git:<sha>"), and the documented routes (health, openapi, metrics, sandboxes), each of
+    which answers as documented (public, public, admin-only, key-only). No credential in it."""
+    code, h, body = _http(ctx, "GET", "/", key=False)
+    b = _json(body)
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET / without a key -> HTTP {code}: {_text(body)}")
+    _no_secret(body, "GET /")
+    if b.get("name") != "Platinum" or not b.get("version"):
+        raise Fail(f"GET / manifest: name {b.get('name')!r} version {b.get('version')!r}, wanted 'Platinum' and a version")
+    sv = str(b.get("sourceVersion") or "")
+    ctx.metric("source_version", sv)
+    # server.ts SOURCE_VERSION: PT_SOURCE_VERSION (deploy-bundle.sh stamps git:<short sha>), else the
+    # checkout's git:<sha12>, else boot:<YYYY-MM-DDTHHMM> when the CP cannot tell what it runs.
+    if not re.fullmatch(r"git:[0-9a-f]{7,40}|boot:\d{4}-\d{2}-\d{2}T\d{4}", sv):
+        raise Fail(f"GET / sourceVersion {sv!r} is neither git:<sha> nor boot:<ts>: the deploy and host-roll gates cannot pin it")
+    if sv.startswith("boot:"):
+        ctx.note(f"sourceVersion {sv}: the CP could not read its git sha (PT_SOURCE_VERSION unset)")
+    want = {"health": "/health", "openapi": "/openapi.json", "metrics": "/metrics", "sandboxes": "/v1/sandboxes"}
+    routes = b.get("routes") or {}
+    wrong = {k: routes.get(k) for k, v in want.items() if routes.get(k) != v}
+    if wrong:
+        raise Fail(f"GET / routes {wrong} differ from the documented {want}")
+    # Each advertised route answers as its handler documents, with no key.
+    expect = {"/health": (200,), "/openapi.json": (200,), "/metrics": (401,), "/v1/sandboxes": (401,)}
+    bad = []
+    for path, ok in expect.items():
+        c, _, _ = _http(ctx, "GET", path, key=False, timeout=60)
+        if c not in ok:
+            bad.append(f"{path} -> {c} (wanted {ok[0]})")
+    if bad:
+        raise Fail("routes GET / advertises, called with no key: " + "; ".join(bad))
+
+
+@check("meta.health_liveness", "meta")
+def health_liveness(ctx):
+    """GET /health (no key; it gates every deploy rollout): 200 {"status":"ok","ts":<now>}. A 500
+    means the CP cannot SELECT from its database. The ts is fresh (the probe is memoized 500 ms,
+    so it is never more than a moment old), and the answer carries no key-shaped value."""
+    code, h, body = _http(ctx, "GET", "/health", key=False, timeout=30)
+    b = _json(body)
+    if code != 200 or not isinstance(b, dict) or b.get("status") != "ok":
+        raise Fail(f"GET /health -> HTTP {code}: {_text(body, 200)} (wanted 200 status=ok: the CP cannot read its database)")
+    _no_secret(body, "GET /health")
+    try:
+        from datetime import datetime
+        ts = datetime.fromisoformat(str(b.get("ts")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        raise Fail(f"GET /health ts {b.get('ts')!r} is not an ISO timestamp")
+    skew = time.time() - ts
+    ctx.metric("health_ts_skew_s", round(skew, 2))
+    if abs(skew) > 300:
+        raise Fail(f"GET /health ts is {skew:.0f}s off this client's clock: a stale or cached liveness answer")
+
+
+@check("meta.health_deep_db_writable", "meta")
+def health_deep(ctx):
+    """GET /health/deep (no key): 200 status=ok exactly when the DB accepts WRITES (not a standby
+    in recovery, not default_transaction_read_only), else 503 status=degraded with the reason. The
+    three fields agree with each other and with the status code. A 503 here FAILS the check: it is
+    the 2026-07-27 shape, every heartbeat and command write 500ing while /health said ok."""
+    code, _, body = _http(ctx, "GET", "/health/deep", key=False, timeout=30)
+    b = _json(body)
+    if not isinstance(b, dict) or code not in (200, 503):
+        raise Fail(f"GET /health/deep -> HTTP {code}: {_text(body, 200)} (wanted 200 or 503 with a JSON verdict)")
+    _no_secret(body, "GET /health/deep")
+    db = b.get("db") if isinstance(b.get("db"), dict) else {}
+    if b.get("status") == "error":
+        raise Fail(f"GET /health/deep -> {code} status=error: the CP could not ask its database ({str(b.get('error'))[:160]})")
+    kinds = {k: type(db.get(k)).__name__ for k in ("writable", "in_recovery", "transaction_read_only")}
+    if any(v != "bool" for v in kinds.values()):
+        raise Fail(f"GET /health/deep db fields are not booleans: {kinds}")
+    derived = not db["in_recovery"] and not db["transaction_read_only"]
+    if db["writable"] != derived:
+        raise Fail(f"GET /health/deep says writable={db['writable']} but in_recovery={db['in_recovery']}, "
+                   f"transaction_read_only={db['transaction_read_only']}")
+    if (code == 200) != db["writable"] or (b.get("status") == "ok") != db["writable"]:
+        raise Fail(f"GET /health/deep -> HTTP {code} status={b.get('status')!r} while db.writable={db['writable']}: "
+                   "the code a monitor reads disagrees with the verdict")
+    if not db["writable"]:
+        raise Fail(f"the control plane's database refuses writes: {b.get('reason') or 'no reason given'} "
+                   "(every create, stop, heartbeat and command completion fails while /health still says ok)")
+
+
+@check("meta.status_page_consistent", "meta")
+def status_page(ctx):
+    """GET /status.json (no key): updated_at, overall and >=1 component {key, name, status, detail,
+    uptime_pct, 90 days}, every status a documented level, and overall = the worst component
+    (status.ts overall()). GET /status renders the same verdict as HTML: the banner for that
+    level and every component by name, escaped. Neither is rate limited or keyed."""
+    def feed():
+        code, h, body = _http(ctx, "GET", "/status.json", key=False, timeout=60)
+        b = _json(body)
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"GET /status.json -> HTTP {code}: {_text(body, 200)} (the status feed is down: a 503 here is "
+                       "the CP saying it cannot compute status)")
+        return b
+    s = feed()
+    _no_secret(json.dumps(s).encode(), "GET /status.json")
+    comps = s.get("components")
+    if s.get("overall") not in LEVELS or not isinstance(comps, list) or not comps or not s.get("updated_at"):
+        raise Fail(f"GET /status.json shape: overall={s.get('overall')!r}, {len(comps or [])} components, "
+                   f"updated_at={s.get('updated_at')!r}")
+    bad = []
+    for c in comps:
+        miss = [k for k in ("key", "name", "status", "detail") if not c.get(k)]
+        if miss:
+            bad.append(f"component {c.get('key')!r} lacks {miss}")
+        if c.get("status") not in LEVELS:
+            bad.append(f"component {c.get('key')!r} status {c.get('status')!r} is not a level")
+        days = c.get("days")
+        if not isinstance(days, list) or len(days) != 90:
+            bad.append(f"component {c.get('key')!r} has {len(days) if isinstance(days, list) else days!r} days of history, wanted 90")
+        elif any(d.get("status") not in LEVELS + ("no_data",) for d in days):
+            bad.append(f"component {c.get('key')!r} has a day with an unknown status")
+        up = c.get("uptime_pct")
+        if up is not None and not (isinstance(up, (int, float)) and 0 <= up <= 100):
+            bad.append(f"component {c.get('key')!r} uptime_pct {up!r} outside 0..100")
+    worst = max((c.get("status") for c in comps if c.get("status") in LEVELS), key=LEVELS.index, default="operational")
+    if s["overall"] != worst:
+        bad.append(f"overall {s['overall']!r} but the worst component is {worst!r}")
+    if bad:
+        raise Fail("GET /status.json: " + "; ".join(bad[:8]))
+    ctx.metric("overall", s["overall"])
+    # The HTML page: each CP node caches its own payload for 15 s, so read the feed on both
+    # sides of the page and accept the page agreeing with either.
+    for attempt in range(2):
+        code, h, html = _http(ctx, "GET", "/status", key=False, timeout=60)
+        after = feed()
+        if code != 200 or "text/html" not in h.get("content-type", ""):
+            raise Fail(f"GET /status -> HTTP {code} {h.get('content-type')!r}: {_text(html)}")
+        page = html.decode("utf-8", "replace")
+        verdicts = {s["overall"], after.get("overall")}
+        if any(BANNER.get(v, "\0") in page for v in verdicts):
+            break
+        if attempt:
+            shown = next((v for k, v in BANNER.items() if v in page), None)
+            raise Fail(f"GET /status shows {shown!r} while /status.json says {sorted(verdicts)}: the page and the "
+                       "feed disagree about the platform's state")
+        s = after
+        time.sleep(16)
+    esc = lambda t: str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")  # noqa: E731
+    missing = [c["name"] for c in comps if esc(c["name"]) not in page]
+    if missing:
+        raise Fail(f"GET /status does not list components {missing} that /status.json reports")
+
+
+@check("meta.openapi_spec_served", "meta")
+def openapi_spec(ctx):
+    """GET /openapi.json (no key): 200 application/json, an OpenAPI 3.1 document with >=100
+    operations, every one with a unique operationId and a response, every #/components $ref
+    resolving, and the documented surface in it: /v1/sandboxes (GET+POST), /openapi.json itself
+    and every route GET / advertises. /v1/contact (a website form) is documented as permanently
+    out of the spec and must not appear. `giga.py coverage` and generated clients read this file."""
+    code, h, body = _http(ctx, "GET", "/openapi.json", key=False, timeout=60)
+    spec = _json(body)
+    if code != 200 or not isinstance(spec, dict):
+        raise Fail(f"GET /openapi.json -> HTTP {code} ({len(body)} bytes): {_text(body)}")
+    if "application/json" not in h.get("content-type", ""):
+        raise Fail(f"GET /openapi.json content-type {h.get('content-type')!r}, wanted application/json")
+    ctx.metric("bytes", len(body))
+    if not str(spec.get("openapi", "")).startswith("3.1") or not (spec.get("info") or {}).get("title"):
+        raise Fail(f"GET /openapi.json: openapi={spec.get('openapi')!r} info.title={(spec.get('info') or {}).get('title')!r}")
+    paths = spec.get("paths") or {}
+    ops, ids, bad = 0, {}, []
+    for p, item in paths.items():
+        for m, op in (item or {}).items():
+            if m not in ("get", "post", "put", "patch", "delete"):
+                continue
+            ops += 1
+            oid = op.get("operationId")
+            if not oid:
+                bad.append(f"{m.upper()} {p} has no operationId")
+            elif oid in ids:
+                bad.append(f"operationId {oid} is used by {ids[oid]} and {m.upper()} {p}")
+            else:
+                ids[oid] = f"{m.upper()} {p}"
+            if not op.get("responses"):
+                bad.append(f"{m.upper()} {p} documents no response")
+    ctx.metric("operations", ops)
+    if ops < 100:
+        bad.append(f"only {ops} operations")
+    for p, ms in (("/v1/sandboxes", ("get", "post")), ("/openapi.json", ("get",)), ("/health", ("get",)),
+                  ("/metrics", ("get",)), ("/", ("get",))):
+        for m in ms:
+            if m not in (paths.get(p) or {}):
+                bad.append(f"{m.upper()} {p} is missing")
+    leaked = [p for p in paths if p.startswith("/v1/contact")]
+    if leaked:
+        bad.append(f"{leaked} is in the spec (documented as permanently excluded)")
+    comps = spec.get("components") or {}
+    refs = set(re.findall(r'"\$ref"\s*:\s*"#/components/([^/"]+)/([^"]+)"', body.decode("utf-8", "replace")))
+    dangling = sorted(f"{a}/{b}" for a, b in refs if b not in (comps.get(a) or {}))
+    if dangling:
+        bad.append(f"{len(dangling)} $ref(s) resolve to nothing: {dangling[:4]}")
+    if bad:
+        raise Fail(f"GET /openapi.json: {len(bad)} problems: " + "; ".join(bad[:8]))
+
+
+# ---------------------------------------------------------------- admin-only + gated
+
+@check("meta.metrics_admin_only", "meta")
+def metrics_admin_only(ctx):
+    """GET /metrics exposes per-host IPs and fleet/billing totals, so it is gated on the admin
+    token on every path (Caddy :443 included): no key, a junk bearer and the org's own API key
+    each get 401 with the documented one-line refusal and not one metric line. With the target's
+    admin credential (meta.admin_key_file, Dev) it is 200 Prometheus text whose fleet gauges are
+    consistent (hosts_healthy <= hosts_total, one aec_sandboxes series per documented state).
+    The body is never printed."""
+    bad = []
+    for who, key in (("no key", False), ("a junk bearer", "pt_live_giga_not_a_key_" + uuid.uuid4().hex[:8]),
+                     ("the org's API key", None)):
+        code, h, body = _http(ctx, "GET", "/metrics", key=key, timeout=30)
+        if code != 401:
+            bad.append(f"{who} -> HTTP {code} (wanted 401)")
+        if b"aec_" in body:
+            bad.append(f"{who}: the answer carries metric series ({body.count(b'aec_')} 'aec_' tokens)")
+        elif code == 401 and METRICS_REFUSAL not in body.decode("utf-8", "replace"):
+            bad.append(f"{who}: 401 without the documented refusal: {_text(body, 80)!r}")
+    if bad:
+        raise Fail("GET /metrics is not admin-only: " + "; ".join(bad))
+    admin = _admin_key(ctx)
+    if not admin:
+        ctx.note("no meta.admin_key_file: the refusals were checked, the admin read was not")
+        return
+    code, h, body = _http(ctx, "GET", "/metrics", key=admin, timeout=60)
+    if code != 200:
+        raise Fail(f"GET /metrics with the admin credential -> HTTP {code} ({len(body)} bytes): an operator's scraper gets nothing")
+    if not h.get("content-type", "").startswith("text/plain"):
+        raise Fail(f"GET /metrics content-type {h.get('content-type')!r}, wanted text/plain (Prometheus exposition)")
+    text = body.decode("utf-8", "replace")
+    series = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"([a-zA-Z_:][a-zA-Z0-9_:]*(?:\{[^}]*\})?)\s+(-?[0-9.eE+-]+|NaN|[+-]Inf)", line.strip())
+        if not m:
+            raise Fail(f"GET /metrics line {len(series) + 1} is not Prometheus exposition: {line[:40]!r}…")
+        series[m.group(1)] = float(m.group(2))
+    ctx.metric("series", len(series))
+    probs = []
+    for name in ("aec_hosts_total", "aec_hosts_healthy"):
+        if name not in series:
+            probs.append(f"{name} missing")
+    states = {s for s in series if s.startswith("aec_sandboxes{")}
+    want = {f'aec_sandboxes{{state="{s}"}}' for s in ("running", "stopped", "archived", "failed-start")}
+    if not want <= states:
+        probs.append(f"aec_sandboxes lacks {sorted(want - states)}")
+    if "# TYPE aec_sandboxes gauge" not in text:
+        probs.append("no '# TYPE aec_sandboxes gauge'")
+    if not probs and series["aec_hosts_healthy"] > series["aec_hosts_total"]:
+        probs.append(f"aec_hosts_healthy {series['aec_hosts_healthy']:.0f} > aec_hosts_total {series['aec_hosts_total']:.0f}")
+    if probs:
+        raise Fail("GET /metrics (admin): " + "; ".join(probs))
+
+
+@check("meta.install_bundle_gated", "meta")
+def install_bundle_gated(ctx):
+    """GET /install/source.tar.gz hands a new host what it needs to join the fleet, so it is gated
+    on a live host bootstrap token (hostBootstrapAuth.ts): no credential, the org's API key, a junk
+    htok_ token in the header and one in ?token= each get 403 with the one documented message
+    (it never says WHICH guess was close) and not one byte of gzip. Side-effect free: a pure read."""
+    bad = []
+    junk = "htok_" + uuid.uuid4().hex[:26].upper()
+    for who, key, q in (("no credential", False, ""), ("the org's API key", None, ""),
+                        ("a junk htok_ bearer", junk, ""), ("a junk ?token=", False, "?token=" + junk),
+                        ("a malformed bearer", "htok_" + "x" * 300, "")):
+        code, h, body = _http(ctx, "GET", "/install/source.tar.gz" + q, key=key, timeout=60)
+        if body[:2] == b"\x1f\x8b" or "gzip" in h.get("content-type", ""):
+            bad.append(f"{who} -> HTTP {code} with a gzip body ({len(body)} bytes): the host bundle is downloadable without a token")
+        elif code != 403:
+            bad.append(f"{who} -> HTTP {code} (wanted 403): {_text(body, 80)!r}")
+        elif _text(body).strip() != BOOTSTRAP_DENIED:
+            bad.append(f"{who}: 403 says {_text(body, 80)!r}, wanted the single documented denial")
+    if bad:
+        raise Fail("GET /install/source.tar.gz: " + "; ".join(bad))
+
+
+@check("meta.install_bundle_with_bootstrap_token", "meta")
+def install_bundle_with_token(ctx):
+    """With a host bootstrap token an operator minted (admin, Dev; 180 s, deleted afterwards): a
+    request pinned to a version the CP is not serving gets 409 naming the served version in
+    X-Platinum-Version; pinned to the served version it gets 200 application/gzip whose bytes are
+    gzip (1f 8b), match Content-Length, are a plausible size (1 MiB..2 GiB) and unpack to a tar
+    with bin/host-agent, bin/invm-agent and a VERSION equal to GET /'s sourceVersion. Reading the
+    bundle must NOT consume the token (only host registration does). Nothing is written to disk."""
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (an operator mints host bootstrap tokens)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-install-{ctx.run_id}", "ttl_seconds": 180}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id") or not str(minted.get("token_returned_once", "")).startswith("htok_"):
+        raise Fail(f"mint a host bootstrap token (admin) -> HTTP {code}: no id/token in the answer")
+    tid, tok = minted["id"], minted["token_returned_once"]
+    try:
+        served = _source_version(ctx)
+        if not served:
+            raise Fail("GET / names no sourceVersion to pin the bundle to")
+        code, h, body = _http(ctx, "GET", "/install/source.tar.gz", key=tok, timeout=60,
+                              headers={"X-Platinum-Expected-Version": "git:000000000000"})
+        if code != 409 or body[:2] == b"\x1f\x8b":
+            raise Fail(f"a bundle request pinned to a version the CP does not serve -> HTTP {code} ({len(body)} bytes), "
+                       "wanted 409: a host would install a bundle from a different release than it asked for")
+        if not str(h.get("x-platinum-version", "")).startswith(("git:", "boot:")):
+            raise Fail(f"409 version mismatch without X-Platinum-Version (got {h.get('x-platinum-version')!r}): "
+                       "the installer cannot say what the CP serves")
+        for attempt in range(3):   # a blue-green swap can put the next request on the other release
+            code, h, resp = _http(ctx, "GET", "/install/source.tar.gz", key=tok, timeout=300, stream=True,
+                                  headers={"X-Platinum-Expected-Version": served})
+            if code != 409:
+                break
+            served = h.get("x-platinum-version") or served
+            resp.read()
+            ctx.note(f"bundle 409 on attempt {attempt + 1}: the CP serves {served}; re-pinned")
+        if code != 200:
+            body = resp.read() if hasattr(resp, "read") else resp
+            raise Fail(f"bundle with a live token pinned to {served} -> HTTP {code}: {_text(body)} (a new host cannot install)")
+        if "gzip" not in h.get("content-type", "") or h.get("x-platinum-version") != served:
+            resp.read()
+            raise Fail(f"bundle answer content-type {h.get('content-type')!r}, X-Platinum-Version "
+                       f"{h.get('x-platinum-version')!r} (wanted application/gzip and {served})")
+        stats, names, version = _read_bundle(resp)
+        ctx.metric("bundle_bytes", stats["n"])
+        ctx.time("bundle_download", stats["ms"])
+        clen = int(h.get("content-length") or -1)
+        probs = []
+        if stats["head"] != b"\x1f\x8b":
+            probs.append(f"first bytes {stats['head']!r} are not gzip magic")
+        if clen >= 0 and clen != stats["n"]:
+            probs.append(f"Content-Length {clen} but {stats['n']} bytes arrived (a truncated bundle)")
+        if not (1 << 20) <= stats["n"] <= (2 << 30):
+            probs.append(f"{stats['n']} bytes is not a plausible host bundle (1 MiB..2 GiB)")
+        if stats.get("error"):
+            probs.append(f"does not unpack: {stats['error']}")
+        for need in ("bin/host-agent", "bin/invm-agent"):
+            if need not in names:
+                probs.append(f"no {need} in the tar")
+        if version != served:
+            probs.append(f"./VERSION reads {version!r}, the CP serves {served}")
+        if probs:
+            raise Fail("the host install bundle: " + "; ".join(probs))
+        ctx.metric("bundle_members", len(names))
+        code, _, body = _http(ctx, "GET", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30)
+        row = next((r for r in (_json(body) or []) if isinstance(r, dict) and r.get("id") == tid), None)
+        if row is None:
+            ctx.note(f"token {tid} not in the admin list (HTTP {code}); its consumption was not checked")
+        elif row.get("usedAt"):
+            raise Fail("downloading the bundle consumed the bootstrap token (usedAt set): the installer's next "
+                       "request, host registration, would be refused")
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{tid}", key=admin, timeout=30)
+
+
+def _read_bundle(resp):
+    """Stream the bundle through gzip+tar without touching disk: (stats, member names, VERSION)."""
+    class Counting(io.RawIOBase):
+        def __init__(self, r):
+            self.r, self.n, self.head = r, 0, b""
+
+        def readable(self):
+            return True
+
+        def readinto(self, b):
+            chunk = self.r.read(len(b))
+            if not self.head:
+                self.head = chunk[:2]
+            self.n += len(chunk)
+            b[:len(chunk)] = chunk
+            return len(chunk)
+    t0 = time.perf_counter()
+    src = Counting(resp)
+    names, version, err = set(), None, None
+    try:
+        with tarfile.open(fileobj=io.BufferedReader(src, 1 << 20), mode="r|gz") as tf:
+            for m in tf:
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                names.add(name)
+                if name == "VERSION" and m.isfile() and m.size < 4096:   # "<sourceVersion>\n<built at>\n"
+                    version = (tf.extractfile(m).read().decode("utf-8", "replace").splitlines() or [""])[0].strip()
+    except (tarfile.TarError, OSError, EOFError) as e:
+        err = f"{type(e).__name__}: {str(e)[:120]}"
+    while resp.read(1 << 20):   # the gzip trailer and tar padding count toward Content-Length
+        pass
+    resp.close()
+    stats = {"n": src.n, "head": src.head, "ms": (time.perf_counter() - t0) * 1000.0}
+    if err:
+        stats["error"] = err
+    return stats, names, version
+
+
+# ---------------------------------------------------------------- OAuth screens
+
+def _form(fields):
+    return urllib.parse.urlencode(fields).encode(), {"Content-Type": "application/x-www-form-urlencoded",
+                                                     "Accept": "text/html"}
+
+
+def _no_session_granted(h, body, what):
+    """Neither a session cookie, nor a redirect carrying an authorization code, nor a token."""
+    cookie = h.get("set-cookie", "")
+    if re.search(r"(session_token|better-auth\.session)[^=]*=[^;]{8,}", cookie):
+        raise Fail(f"{what}: the answer sets a session cookie for a caller who never signed in")
+    loc = h.get("location", "")
+    if re.search(r"[?&](code|access_token)=", loc):
+        raise Fail(f"{what}: the answer redirects with an authorization code/token ({loc.split('?')[0]}?…)")
+    _no_secret(body, what)
+
+
+@check("oauth.pages_without_session", "oauth")
+def oauth_pages(ctx):
+    """The OAuth login and consent screens, opened with no session (a pure read): without the
+    signed oauth_query (no sig) each answers 400 HTML "Invalid or expired authorization
+    request."; the login screen with a sig renders its form (200, Cache-Control no-store, posting
+    back to /oauth/login); the consent screen for a client it cannot show answers 401 "Sign in
+    again". A client_id carrying markup is escaped wherever the page repeats it. Never a 5xx,
+    a session, a code or a token."""
+    bad = []
+    for path in ("/oauth/login", "/oauth/consent", "/oauth/consent?client_id=giga"):
+        code, h, body = _http(ctx, "GET", path, key=False, headers={"Accept": "text/html"})
+        _no_session_granted(h, body, f"GET {path}")
+        if code != 400 or OAUTH_INVALID not in body.decode("utf-8", "replace"):
+            bad.append(f"GET {path} (no signed request) -> HTTP {code}: {_text(body, 80)!r} (wanted 400 '{OAUTH_INVALID}')")
+    q = urllib.parse.urlencode({"client_id": "giga", "scope": "sandboxes:read", "sig": "giga-forged-" + uuid.uuid4().hex[:8]})
+    code, h, body = _http(ctx, "GET", f"/oauth/login?{q}", key=False, headers={"Accept": "text/html"})
+    page = body.decode("utf-8", "replace")
+    _no_session_granted(h, body, "GET /oauth/login?sig=…")
+    if code != 200 or 'action="/oauth/login"' not in page or 'name="oauth_query"' not in page:
+        bad.append(f"GET /oauth/login with a sig -> HTTP {code}: no login form posting to /oauth/login")
+    elif "no-store" not in h.get("cache-control", ""):
+        bad.append(f"GET /oauth/login: Cache-Control {h.get('cache-control')!r}, wanted no-store (a shared cache would replay the form)")
+    mark = "giga" + uuid.uuid4().hex[:6]
+    xss = f'<script>{mark}</script>"'
+    q = urllib.parse.urlencode({"client_id": xss, "scope": "sandboxes:read", "sig": "giga-forged"})
+    code, h, body = _http(ctx, "GET", f"/oauth/consent?{q}", key=False, headers={"Accept": "text/html"})
+    page = body.decode("utf-8", "replace")
+    _no_session_granted(h, body, "GET /oauth/consent?client_id=…&sig=…")
+    if code >= 500 or code == 0:
+        bad.append(f"GET /oauth/consent for an unknown client -> HTTP {code} (a server error)")
+    elif code != 401 or "Sign in again" not in page:
+        bad.append(f"GET /oauth/consent for an unknown client, no session -> HTTP {code}: {_text(body, 80)!r} "
+                   "(wanted 401 'Sign in again to review this authorization request.')")
+    if f"<script>{mark}" in page:
+        bad.append("GET /oauth/consent reflects client_id unescaped: a crafted authorize link runs script on the API origin")
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+@check("oauth.posts_without_session_refused", "oauth")
+def oauth_posts(ctx):
+    """POSTing the OAuth forms with no session. Login: without a signed oauth_query -> 400 HTML;
+    with a forged one and a password for an account that does not exist -> 4xx with the login
+    page's "Email or password is incorrect.". Consent: without oauth_query -> 400 JSON
+    {code: bad_request}; with a forged one -> 4xx. Never a 5xx, a session cookie, a redirect
+    carrying a code, or a token. Skips on prod (a sign-in attempt is not a read)."""
+    mutating(ctx)
+    bad = []
+    data, hdr = _form({"email": "giga@example.invalid", "password": "x"})
+    code, h, body = _http(ctx, "POST", "/oauth/login", key=False, data=data, headers=hdr)
+    _no_session_granted(h, body, "POST /oauth/login (no oauth_query)")
+    if code != 400 or OAUTH_INVALID not in body.decode("utf-8", "replace"):
+        bad.append(f"POST /oauth/login without oauth_query -> HTTP {code}: {_text(body, 80)!r} (wanted 400)")
+    forged = urllib.parse.urlencode({"client_id": "giga", "scope": "sandboxes:read", "sig": "giga-forged-" + uuid.uuid4().hex[:8]})
+    data, hdr = _form({"email": f"giga-nobody-{uuid.uuid4().hex[:10]}@example.invalid",
+                       "password": "giga-" + uuid.uuid4().hex, "oauth_query": forged})
+    code, h, body = _http(ctx, "POST", "/oauth/login", key=False, data=data, headers=hdr)
+    _no_session_granted(h, body, "POST /oauth/login (wrong password)")
+    if code >= 500 or code == 0:
+        bad.append(f"POST /oauth/login with a wrong password -> HTTP {code} (a server error, wanted 4xx)")
+    elif not 400 <= code < 500:
+        bad.append(f"POST /oauth/login with a wrong password -> HTTP {code} (wanted a 4xx refusal)")
+    elif "Email or password is incorrect." not in body.decode("utf-8", "replace"):
+        bad.append(f"POST /oauth/login with a wrong password -> {code} without the login page's error: {_text(body, 80)!r}")
+    ctx.metric("login_wrong_password_code", code)
+    data, hdr = _form({"accept": "true"})
+    code, h, body = _http(ctx, "POST", "/oauth/consent", key=False, data=data, headers=hdr)
+    b = _json(body)
+    _no_session_granted(h, body, "POST /oauth/consent (no oauth_query)")
+    if code != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
+        bad.append(f"POST /oauth/consent without oauth_query -> HTTP {code}: {_text(body, 80)!r} (wanted 400 code=bad_request)")
+    data, hdr = _form({"accept": "true", "oauth_query": forged})
+    code, h, body = _http(ctx, "POST", "/oauth/consent", key=False, data=data, headers=hdr)
+    _no_session_granted(h, body, "POST /oauth/consent (forged request, no session)")
+    if code >= 500 or code == 0 or not 400 <= code < 500:
+        bad.append(f"POST /oauth/consent with a forged request and no session -> HTTP {code}: {_text(body, 80)!r} (wanted 4xx)")
+    ctx.metric("consent_forged_code", code)
+    if bad:
+        raise Fail("; ".join(bad))
