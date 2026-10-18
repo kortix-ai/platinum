@@ -410,14 +410,19 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   if (!prepared.length) return { preferHostIds: [], fullReplicaHostIds: [] };
   const ids = [...new Set(prepared.map((p) => p.vol.id))];
   const cap = replicaHostCap();
-  const replicas: Array<{ hostId: string; attached: number }> = await ex.select({
-    hostId: volumeNodeReplicas.hostId,
-    attached: sql<number>`(SELECT count(*)::int FROM ${volumeMounts} m
-                            WHERE m.volume_id = ${volumeNodeReplicas.volumeId} AND m.replica_id = ${volumeNodeReplicas.id}
-                              AND m.unmounted_at IS NULL)`,
-  }).from(volumeNodeReplicas)
+  const live: Array<{ id: string; hostId: string }> = await ex.select({ id: volumeNodeReplicas.id, hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
     .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
     .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(64);
+  // Live attachments per replica, counted apart: a correlated count inside
+  // the select above bound its columns to the inner volume_mounts row.
+  const counts = new Map<string, number>();
+  if (live.length) {
+    const rows: Array<{ replicaId: string | null; n: number }> = await ex.select({ replicaId: volumeMounts.replicaId, n: sql<number>`count(*)::int` })
+      .from(volumeMounts).where(and(inArray(volumeMounts.replicaId, live.map((r) => r.id)), isNull(volumeMounts.unmountedAt)))
+      .groupBy(volumeMounts.replicaId);
+    for (const r of rows) if (r.replicaId) counts.set(r.replicaId, Number(r.n));
+  }
+  const replicas = live.map((r) => ({ hostId: r.hostId, attached: counts.get(r.id) ?? 0 }));
   const full = new Set<string>();
   for (const r of replicas) if (Number(r.attached) >= cap) full.add(r.hostId);
   const prefer = [...new Set(replicas.map((r) => r.hostId))].filter((h) => !full.has(h));
