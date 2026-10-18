@@ -103,3 +103,6 @@ apps/api/openapi.json
 # giga eval: per-runner targets (keys are referenced by file/env, but the file stays local)
 verify/giga/targets.json
 verify/giga/__pycache__/
+
+# Bench results (verify/bench/run.ts); the durable copy lives in the platinum-bench volume
+verify/bench/results/

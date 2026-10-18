@@ -38,7 +38,7 @@ import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
 import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, scheduleEnvironment, testsReceiptFor, type RunReceipt } from './runs.ts';
 import { ConcurrencyGroups, type GroupRun } from './groups.ts';
 import { GuestBudget } from './guests.ts';
 
@@ -505,7 +505,7 @@ async function pollSchedule() {
   const wfs = await workflowsAt(sha);
   for (const wf of wfs) {
     if (!workflowTriggered(wf.doc.on, { name: 'schedule', at: now })) continue;
-    await schedule({ name: 'schedule', at: now }, sha, `refs/heads/${branch}`, { schedule: minute, repository: { full_name: REPO } }, null, wf.path);
+    await schedule({ name: 'schedule', at: now }, sha, `refs/heads/${branch}`, { schedule: minute, repository: { full_name: REPO } }, scheduleEnvironment(branch, wf.doc.jobs), wf.path);
   }
 }
 
