@@ -832,9 +832,16 @@ back to the source like any migration. The rehome runs in this order:
    holds the barrier.
 3. A source replica left with no attachment is released and closes with a
    final commit.
-4. A live target replica is given up to 10 s to apply the source's last
-   change-log rows (`applied_seq`), so the guest reads its own writes when it
-   resumes. After that the move goes on, and the rows still arrive.
+4. A live target replica is given up to 20 s to catch up, so the guest reads
+   its own writes when it resumes. It counts as caught up when the source's
+   rows have stopped arriving for 1.5 s, the barrier commit's own rows are in
+   (a drive-log append trails its commit), and its change-log cursor
+   (`applied_seq`) is at the volume's newest row. A target behind it is sent
+   a logapply of its own: stream pushes do not move the cursor. Its
+   `mounted_commit_id` does not count, because a replica's own merged commit
+   reports head as mounted while its files lack the other side's changes.
+   Resuming on a stale copy lost one acknowledged append in 10 moves on
+   Development (#1732 and its follow-up).
 5. Without node share across nodes, the target may open a replica only once
    the source's has closed, so the move waits for that close (up to 30 s).
 

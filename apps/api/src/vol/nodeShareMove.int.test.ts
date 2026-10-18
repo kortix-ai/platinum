@@ -374,3 +374,32 @@ dbTest('the catch-up waits for the barrier commit\'s change-log rows, which trai
     commitResult = { outcome: 'noop' };
   }
 }, 40_000);
+
+dbTest('a target replica counts as caught up by its change-log cursor only: not by a mounted commit at head; one behind is sent a logapply', async () => {
+  const v = await makeVolume();
+  const s1 = await sandbox(hostA);
+  await nodeAttach(s1, v);
+  const b1 = await sandbox(hostB);
+  await nodeAttach(b1, v);
+  const reps = await openReplicas(v.id, 2);
+  const ra = reps.find((r: any) => r.host_id === hostA)!, rb = reps.find((r: any) => r.host_id === hostB)!;
+  // The source's row, and a later stream-pushed row of another writer: the cursor must pass both.
+  await pg`INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, mount_id)
+           VALUES (${v.id}, 120, ${'op120_' + v.id}, 'log', 'put', ${newCommitId()}, ${sha('3')}, ${sha('4')}, ${ra.id}),
+                  (${v.id}, 121, ${'op121_' + v.id}, 'other', 'put', ${newCommitId()}, ${sha('3')}, ${sha('4')}, ${'vm_other'})`;
+  // The target's own merged commit reports head as mounted: that says nothing about its files.
+  await pg`UPDATE volume_node_replicas SET mounted_commit_id = ${v.head}, applied_seq = 100 WHERE id = ${rb.id}`;
+  await pg`UPDATE sandboxes SET state = 'migrating', host_id = ${hostB} WHERE id = ${s1}`;
+  const run = rehomeNodeAttachments(s1, hostB);
+  const [la] = await until(async () => {
+    const c = await pg`SELECT payload FROM host_commands WHERE host_id = ${hostB} AND op = 'volume.logapply' AND status = 'pending' AND payload->>'mountId' = ${rb.id}`;
+    return c.length ? c : null;
+  }, 10_000);
+  expect(la.payload).toMatchObject({ replicaId: rb.id, mountId: rb.id, from: 101, cursor: 100 });
+  await pg`UPDATE volume_node_replicas SET applied_seq = 120 WHERE id = ${rb.id}`;
+  await Bun.sleep(500);
+  expect(await Promise.race([run.then(() => 'done'), Bun.sleep(10).then(() => 'waiting')])).toBe('waiting');
+  await pg`UPDATE volume_node_replicas SET applied_seq = 121 WHERE id = ${rb.id}`;
+  expect((await run).replicas[0]!.waited).toBe('caught_up');
+  await pg`UPDATE host_commands SET status = 'done' WHERE host_id = ${hostB} AND op = 'volume.logapply' AND status = 'pending'`;
+}, 40_000);

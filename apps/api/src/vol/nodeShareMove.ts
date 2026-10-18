@@ -17,8 +17,8 @@
 //      boot on the target places one (nodeReplicas.ts nodeBootEntry: it opens
 //      at head, which holds the barrier commit).
 //   4. a live replica on the target is given up to REHOME_CATCHUP_MS to hold
-//      the barrier (targetCaughtUp: head synced, or every change-log row of
-//      the source applied once they stop arriving), so the guest reads its
+//      the barrier (targetCaughtUp: its change-log cursor at the volume's
+//      newest row once the source's rows stop arriving), so the guest reads its
 //      own writes when it resumes. Past that the move goes on: the rows still
 //      arrive (P2/P3 convergence), and a write the guest makes meanwhile over
 //      a stale copy is merged with a conflict copy kept.
@@ -190,32 +190,56 @@ const srcLogMax = async (volumeId: string, srcId: string): Promise<number> => {
   return Number(m?.s ?? 0);
 };
 
-const commitSeq = async (id: string | null | undefined): Promise<number> => {
-  if (!id) return 0;
-  const [r] = await db.execute(sql`SELECT seq FROM volume_commits WHERE id = ${id}`) as Array<{ seq: string | number }>;
-  return Number(r?.seq ?? 0);
-};
 
 /**
  * Whether the target replica holds everything the source replica wrote up to
- * its barrier: it shows head as of the barrier (a sync), or it has applied
- * every change-log row the source appended, the barrier commit's rows are in
- * (a drive-log append trails its commit), and no row has arrived for
- * REHOME_QUIET_MS. A guest that resumed before this could append to a stale
- * copy of a file and win over the source's version.
+ * its barrier. A guest that resumed before this could append to a stale copy
+ * of a file, and that copy would win over the source's version (the lost
+ * append the P7 gate found on Development).
+ *
+ * All of:
+ *   - the source's change-log rows have stopped arriving (none for
+ *     REHOME_QUIET_MS since the barrier), and the barrier commit's own rows
+ *     are in (a drive-log append trails its commit: vold queues it);
+ *   - the target's change-log cursor (applied_seq, recorded by its logapply
+ *     completions) is at the volume's newest row. A logapply run reads every
+ *     row after its cursor, stream rows included, so the cursor there means
+ *     each one was applied (or kept for the merge).
+ *
+ * Not the target's mounted_commit_id: a replica's own commit reports its
+ * merged result as mounted, while its filesystem still lacks what the merge
+ * took from the other side until a logapply or a sync brings it.
+ *
+ * A streaming target gets stream rows by push, which does not move its
+ * cursor, so a target behind the newest row is sent one logapply of its own
+ * (at most one waiting, then once a second).
  */
-async function targetCaughtUp(volumeId: string, srcId: string, targetId: string, b: Barrier, headSeq: number,
-  st: { lastMax: number; since: number }): Promise<boolean> {
+async function targetCaughtUp(volumeId: string, srcId: string, targetId: string, b: Barrier,
+  st: { lastMax: number; since: number; pokedAt?: number }): Promise<boolean> {
   const t = await replicaById(targetId);
-  if (!t) return false;
-  if (headSeq && (await commitSeq(t.mountedCommitId)) >= headSeq) return true;
+  if (!t || t.closedAt) return false;
   const max = await srcLogMax(volumeId, srcId);
   if (max !== st.lastMax) { st.lastMax = max; st.since = Date.now(); return false; }
   if (b.commitId && b.outcome && b.outcome !== 'noop') {
     const [row] = await db.execute(sql`SELECT 1 AS x FROM volume_drive_log WHERE volume_id = ${volumeId} AND commit_id = ${b.commitId} LIMIT 1`) as Array<{ x: number }>;
     if (!row) return false;
   }
-  return Number(t.appliedSeq ?? 0) >= max && Date.now() - st.since >= REHOME_QUIET_MS;
+  if (Date.now() - st.since < REHOME_QUIET_MS) return false;
+  const [n] = await db.execute(sql`SELECT max(seq)::bigint AS s FROM volume_drive_log WHERE volume_id = ${volumeId}`) as Array<{ s: string | null }>;
+  const newest = Number(n?.s ?? 0);
+  const applied = Number(t.appliedSeq ?? 0);
+  if (applied >= newest) return true;
+  if (!st.pokedAt || Date.now() - st.pokedAt >= 1_000) {
+    st.pokedAt = Date.now();
+    const [waiting] = await db.select({ id: hostCommands.id }).from(hostCommands)
+      .where(and(eq(hostCommands.hostId, t.hostId), eq(hostCommands.op, 'volume.logapply'), inArray(hostCommands.status, ['pending', 'in_progress']),
+        sql`${hostCommands.payload}->>'mountId' = ${t.id}`)).limit(1);
+    if (!waiting) {
+      const { replicaLogApplyPayload } = await import('./driveLog');
+      await enqueue(t.hostId, null, 'volume.logapply', replicaLogApplyPayload({ id: t.id, epoch: t.epoch, appliedSeq: t.appliedSeq ?? null }, applied + 1));
+    }
+  }
+  return false;
 }
 
 /** How long the source's change-log rows must stay still before a target counts as caught up. */
@@ -253,8 +277,6 @@ export async function rehomeNodeAttachments(sandboxId: string, targetHostId: str
     if (!src || src.hostId === targetHostId) continue;
     const b = await (barriers.get(srcId) ?? replicaBarrier(src));
     const barrier = b.status;
-    const [vh] = await db.select({ head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, src.volumeId)).limit(1);
-    const headSeq = Math.max(await commitSeq(b.headCommitId), await commitSeq(vh?.head));
     const vol = { id: src.volumeId, orgId: src.orgId };
     const live = await liveReplicas(vol.id);
     const there = live.find((r) => r.hostId === targetHostId && r.state !== 'closing') ?? null;
@@ -267,7 +289,7 @@ export async function rehomeNodeAttachments(sandboxId: string, targetHostId: str
     if (there) {
       // Quiet is counted from the barrier (it ran while the snapshot uploaded).
       const st = { lastMax: b.srcMax ?? -1, since: b.doneAt ?? Date.now() };
-      const ok = await until(() => targetCaughtUp(vol.id, src.id, there.id, b, headSeq, st), REHOME_CATCHUP_MS);
+      const ok = await until(() => targetCaughtUp(vol.id, src.id, there.id, b, st), REHOME_CATCHUP_MS);
       waited = ok ? 'caught_up' : 'catchup_timeout';
     } else if (!there) {
       const others = (await liveReplicas(vol.id)).filter((r) => r.hostId !== targetHostId);
