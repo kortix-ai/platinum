@@ -1528,3 +1528,30 @@ Platform bugs are the three sections above: #1695, #1696 and #1705.
   - compat.daytona_preview_token: the twin's edge proxy dates from 10-14, before #1635.
   - compat.e2b_envd_domain: there is no E2B domain on the bench.
 - **template.deep.from_build_context, template.deep.from_patch_new_template_source_untouched:** PLATFORM, #1696. They stay failing until the fix is on the bench CP.
+
+### Results after the triage (2026-10-18 17:00 UTC)
+- **Dev: 204 pass / 8 fail → 211 / 1.**
+  - Run `20261018T142033-b74a10` (git:55d3bf317351) has #1695 and #1697 deployed.
+  - The 1 failure left, `compat.e2b_envd_domain`, was a probe bug: no access token on envd `/health`. Fixed in #1714 (harness). It passes in `20261018T150837-62547c`, and a forged token gets 401.
+  - The real e2b SDK now passes 10/10 rows with envd over `e2b.sbx-dev.platinum.dev`.
+  - A forced run at 15:25, `20261018T152513-75d6e8`, failed 6 start-kind checks with capacity 503s. Two hosts were full on paper and the big host was excluded (cpu_saturated / disk_commitment_limit) under another org's load. All 6 pass alone in `20261018T164239-b1139d`.
+  - `startkind.unarchive` passed that time with `unarchive_ttfc` = 78 s. That is #1705's stall again, now inside the start.
+- **bench: 184 / 30 → 207 / 10 after the CP move (`20261018T134916-4f55f4`) → 209 / 2 with #1713 (`20261018T165634-448aec`).**
+  - The two SDK checks pass on pt-base.
+  - Six checks skip as n/a.
+  - The 2 still failing are `template.deep.from_build_context` and `template.deep.from_patch_new_template_source_untouched`. They are #1696, which is merged to main but not yet in prod, so the bench CP does not have it.
+
+## Load Lab: finished runs left 62 sandboxes behind on the lane (2026-10-18)
+
+- **What:** runs `ll-20261018T121207-f5c9` and `ll-20261018T144108-ae50` ended, but 62 of their boxes stayed running across 5 lane orgs, holding 62 of the lane's 80 vCPU. Every later lane number was skewed by them.
+- **Why giga's sweep missed them:** the boxes carry the run id in their *name*, not in `metadata.giga_run`. They are also spread over several orgs, while `giga.py sweep` lists with a single target key.
+- **Cleanup:** 62 deleted per org with each lane org's own key under the lane lock (`/root/ll-sweep.py` on the bench CP).
+- **Fix wanted:**
+  - the Load Lab engine's own end-of-run sweep must cover every org it created boxes in;
+  - Load Lab creates should carry `metadata.giga_run=<ll id>`;
+  - `giga.py sweep` should take a multi-org key list for the lane;
+  - LOADLAB.md's 'leave nothing behind' rule needs a nightly assertion: 0 `ll-*` boxes older than their run's end.
+- **Correction (root cause, PR #1738):** the boxes *were* tagged with `metadata.giga_run`, and their names were empty.
+  - **Cause:** under C6's flood their DELETEs drew 429 six times in a row. `aggressors.py:62-68` then dropped them from the books, and the end-of-run sweep (`loadlab_engine.py:1040-1047`) only checked.
+  - **Other exit paths:** an exception mid-run, a stop that outlasted the grace period (SIGKILL), crash or reboot with no startup recovery, and a single-key `giga.py sweep`.
+  - **Proof on the lane:** 0 boxes left in all 12 orgs across a normal run, a SIGKILL plus restart, and a stop with 6 refused deletes.

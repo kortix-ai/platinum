@@ -146,7 +146,7 @@ except four, each with a cause that is not the bench env:
 
 - **Why:** the bench CP had run `/opt/platinum` ≈ main of 10-15 (stamp `git:9082a45e0ba0`) while prod moved to `62b3e0c`. 18 bench giga failures were CP fixes that prod already had: #1618, #1620, #1622–#1626, #1634, #1639, #1648 and #1680. That breaks the FIDELITY RULE.
 - **How:** `/root/checks-cp-upgrade.sh /opt/platinum.stage-62b3e0c 62b3e0c7e288`, run under `twin-run` between ratings. In order:
-  1. backups: code `/opt/platinum.bak-20261018T134857Z`, env `control-plane.env.bak-upgrade-20261018T134857Z`, DB `/root/db-pre-upgrade-20261018T134857Z.dump`;
+  1. backups: code `/opt/platinum.bak-20261018T134856Z`, env `control-plane.env.bak-upgrade-20261018T134856Z`, DB `/root/db-pre-upgrade-20261018T134856Z.dump`;
   2. rsync of a `git archive gh/prod` (no .git, node_modules, /dist or .env);
   3. `bun install --frozen-lockfile --force`;
   4. `infra/migrate.sh` (drizzle was already up to date) plus the four 2026-10-15/16 hand migrations;
@@ -154,7 +154,7 @@ except four, each with a cause that is not the bench env:
   6. a bench-only random `PT_COMPAT_TOKEN_SECRET`, as on Dev (#1627);
   7. a restart, then a create/exec/delete smoke test.
 - **Result:** healthy 2 s after the restart, with no error lines in the journal.
-- **Rollback:** `/root/checks-cp-rollback.sh 20261018T134857Z`. DB migrations are expand-only and stay.
+- **Rollback:** `/root/checks-cp-rollback.sh 20261018T134856Z`. DB migrations are expand-only and stay.
 - **Not moved:** the twin's host-agent (`host-agent.orig`), its edge proxy and the kortix-twin template are the ratings' arm-A baseline, so they stay as they were. `/opt/platinum/dist` still holds the 10-14 binaries, so `/install/source.tar.gz` would 503 for a new host until they are rebuilt with the new stamp.
 - **Suite:** absolute create and resume numbers in `bench-suite` can step at 13:49 UTC on 10-18. Re-baseline before reading a regression across that line.
 - **giga after the move (run `20261018T134916-4f55f4`):** 207 pass / 10 fail / 35 skip, up from 184 / 30 / 35. 18 checks were fixed and `startkind.resume.local_under_host_load` produced a result for the first time.

@@ -567,5 +567,35 @@
   "gate": "release",
   "noop": true,
   "note": "Load Lab resume-storm preset uses 1 GB boxes (eval-only)"
+ },
+ "1705": {
+  "metric": "restore",
+  "note": "unarchived box stalled ~50-57 s on its first flush (Dev 251 GB host): archives kept the rootfs in a state that made the first write expensive; host-agent fix, needs a twin rating",
+  "measure": "giga startkind.unarchive TTFC on Dev after the host roll (44-69 s today); prod unarchive first-write latency read-only"
+ },
+ "1713": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga harness: bench runs vendor-SDK checks on pt-base; marks six guest/edge checks n/a on bench while it reports git:62b3e0c7e288 (eval-only)"
+ },
+ "1714": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga harness: compat.e2b_envd_domain probes envd /health with the create's access token (eval-only)"
+ },
+ "1727": {
+  "gate": "release",
+  "noop": true,
+  "note": "CI: go test -timeout 18m + go job 25 min (cmd/host-agent -race timed out at the 10 min default under CI load, 3x on 10-18)"
+ },
+ "1738": {
+  "gate": "release",
+  "noop": true,
+  "note": "Load Lab leak fix (eval-only): refused (429) deletes kept on the books, sweep on every end path incl. SIGKILL/startup recovery, multi-org giga sweep, nightly leak guard"
+ },
+ "1737": {
+  "gate": "release",
+  "noop": true,
+  "note": "CI de-flake (test-only): vol/directory.int.test.ts fixture ids could collide (HERE==GONE or FAR in 2/32 draws); 9/101 CI failures before, 300/300 after"
  }
 }

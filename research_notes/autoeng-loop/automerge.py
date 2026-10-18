@@ -44,7 +44,8 @@ DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "Bat
           "ubuntu@151.115.144.133"]
 MAX_MERGES = 3
 FREEZE = os.path.join(HERE, "automerge_freeze.json")  # {"until": epoch, "why": "..."}: verify only, push nothing to main
-STALE_H = 4  # a merge whose Dev build has not landed after this long is reported
+STALE_H = 4
+CAPACITY = re.compile(r"no capacity|host saturated|cannot place|'code': 'capacity'|ram_allocation_limit|cpu_saturated|memory_saturated")  # a merge whose Dev build has not landed after this long is reported
 
 
 def run(argv, cwd=REPO, inp=None, timeout=300, check=False):
@@ -156,6 +157,16 @@ def verify(state, dry):
             continue  # Dev runs it, devwatch has not compared that build yet
         frm = dw.get("sha_from", "").replace("git:", "")
         fails = [x for x in dw.get("newly_failing") or [] if x.get("retry") in ("fail", "error", None)]
+        cap = [x for x in fails if CAPACITY.search(x.get("detail") or "")]
+        if fails and len(cap) >= max(3, len(fails) // 2):
+            # Dev was full (another org's load test: 2026-10-18 18:20, 268 boxes and 4,297 refusals/h made
+            # 148 checks "newly fail"). Capacity refusals say nothing about our code; re-running them would
+            # only hammer a saturated Dev. Wait for the next devwatch run instead.
+            if not p.get("saturated_reported"):
+                log(event="dev_saturated", pr=p["pr"], devwatch_run=dw.get("run"), capacity_fails=len(cap), fails=len(fails),
+                    why="most newly failing checks are capacity refusals; the verdict waits for a run on an unsaturated Dev")
+                p["saturated_reported"] = dw.get("run")
+            continue
         if not fails:
             log(event="verified", pr=p["pr"], sha=sha[:9], devwatch_run=dw.get("run"), range=f"{frm}..{to}",
                 newly_passing=len(dw.get("newly_passing") or []), verdict="PASS")
@@ -246,6 +257,16 @@ def merge_ready(state, dry):
              and str(r.get("next", "")).startswith("merge to main") and "BLOCKED" not in str(r.get("next", ""))]
     busy = any(not p.get("noop") for p in state["pending"])
     merged = 0
+    # Our own eval-sync PRs are eval-only by construction: merge them on green without needing a
+    # ship_track row (a row written only to the local copy was lost to a later sync, 2026-10-18 #1723).
+    syncs = json.loads(run(["gh", "pr", "list", "--state", "open", "--search", "head:eval/sync-", "--json", "number,headRefName"]) or "[]")
+    for sp in syncs:
+        if sp["headRefName"].startswith("eval/sync-") and ci_green(sp["number"]) and merged < MAX_MERGES:
+            sha = squash(sp["number"], dry)
+            log(event="merged" if not dry else "would_merge", pr=sp["number"], sha=(sha or "")[:9], kind="eval-sync", noop=True)
+            if not dry:
+                state["pending"].append({"pr": sp["number"], "sha": sha, "ts": time.time(), "noop": True, "host_code": False})
+            merged += 1
     for r in ready:
         if merged >= MAX_MERGES:
             break
@@ -285,9 +306,24 @@ def eval_sync(dry):
         try:
             r = subprocess.run(["git", "merge", "--no-edit", "-q", "gh/main"], cwd=wt, capture_output=True, text=True)
             if r.returncode:
-                git("merge", "--abort", cwd=wt)
-                log(event="eval_sync_blocked", why="merging main into bench/main conflicts; run pae sync and resolve", detail=r.stdout[-300:] + r.stderr[-300:])
-                return
+                # Each sync squash-merges bench/main's eval files onto main, so the next catch-up sees the
+                # same edits twice. research_notes/ is authored on bench/main: keep ours. verify/ fixes land
+                # on main by PR: keep theirs. Anything else is a real conflict for a human.
+                bad = []
+                for f in git("diff", "--name-only", "--diff-filter=U", cwd=wt).split():
+                    if f.startswith("research_notes/"):
+                        git("checkout", "--ours", "--", f, cwd=wt)
+                    elif f.startswith("verify/"):
+                        git("checkout", "--theirs", "--", f, cwd=wt)
+                    else:
+                        bad.append(f)
+                        continue
+                    git("add", "--", f, cwd=wt)
+                if bad:
+                    git("merge", "--abort", cwd=wt)
+                    log(event="eval_sync_blocked", why="merging main into bench/main conflicts outside the eval paths", detail=" ".join(bad)[:300])
+                    return
+                git("commit", "-q", "--no-edit", cwd=wt, check=True)
             git("push", "-q", "gh", "HEAD:bench/main", cwd=wt, check=True)
             log(event="bench_main_caught_up", sha=git("rev-parse", "--short=9", "HEAD", cwd=wt).strip())
         finally:
