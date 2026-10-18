@@ -1,0 +1,10 @@
+== PT_PUBLIC_EGRESS_MBIT=950: agent=active root=[qdisc prio e5: root refcnt 593 bands 2 p]
+   journal: egress-shape: eno12399np0 public egress shaped to 950 Mbit/s (cake, e5:1); VLAN-tagged and private destinations unshaped (e5:2)
+== PT_PUBLIC_EGRESS_MBIT=50 (refused): agent=active root=[qdisc prio e5: root refcnt 593 bands 2 p]
+   journal: egress-shape: PT_PUBLIC_EGRESS_MBIT=50 is below 100 Mbit/s, which would starve the host; leaving eno12399np0 as it is
+== unset: agent=active root=[qdisc mq 0: root ]
+   journal: egress-shape: eno12399np0 unshaped (PT_PUBLIC_EGRESS_MBIT unset); kernel default qdisc restored
+== tc broken (PT_TC_BIN=/bin/false): agent=active root=[qdisc mq 0: root ]
+   journal: egress-shape: FAILED on eno12399np0 at: root prio; restoring the kernel default qdisc (unshaped)
+== restored: agent=active root=[qdisc mq 0: root ] dropin=[ls: cannot access '/etc/systemd/system/platinum-host-agent.service.d': No such file or directory] script=[ls: cannot access '/opt/platinum/infra/scripts/egress-shape.sh': No such file or directory] unit=1f0d6e276988f9ef
+
