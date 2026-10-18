@@ -513,7 +513,7 @@ def cmd_sweep(a):
             for r in lk.run_boxes(live, run):
                 if r.get("id") not in seen:
                     seen.add(r.get("id"))
-                    found.append((label, c, r.get("id"), run, r.get("state")))
+                    found.append((label, c, r.get("id"), a.run or run, r.get("state")))
     for label, c, sid, run, st in found:
         code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
         deleted += code in lk.GONE
