@@ -26,8 +26,21 @@ export type CapacityRelocationFacts = {
   refsFresh: boolean;
   /** ...and is bound to an immutable generation (hasCompleteImmutableResumeRefs). */
   immutableRefs: boolean;
-  /** Live volume mounts (sandboxMountPlacement().minVolV > 0). */
+  /**
+   * Live PRIVATE volume mounts (a disk per sandbox). Node attachments are not
+   * counted here: their data lives in a replica on the host, not in the
+   * sandbox, and they follow the sandbox (nodeAttachments below).
+   */
   volumeMounts: number;
+  /** Live node attachments (share_effective 'node'); 0 when unknown. */
+  nodeAttachments?: number;
+  /**
+   * Node attachments may follow a relocated sandbox (P7,
+   * vol/nodeShareMove.ts): node share is on for the org. The target is then
+   * held to a host that resumes a memory image whose share moved
+   * (VOL_V_SHARE_MOVE), and the attachments are rehomed onto its replica.
+   */
+  nodeMayFollow?: boolean;
   gpus: number;
 };
 
@@ -38,9 +51,11 @@ export type CapacityRelocationFacts = {
  * - the source is alive (a dead source or an IP conflict relocates anyway, through
  *   the paths that already own those cases);
  * - the memory image in S3 is the current stop's, generation-bound;
- * - nothing the snapshot does not carry lives on the source: a volume mount can
- *   hold an unflushed generation that only that host's vold can reattach
- *   (vol/mounts.ts VolMount.reopen), and a GPU box's device state is host-bound;
+ * - nothing the snapshot does not carry lives on the source: a private volume
+ *   mount can hold an unflushed generation that only that host's vold can
+ *   reattach (vol/mounts.ts VolMount.reopen), and a GPU box's device state is
+ *   host-bound. A node attachment does not pin (P7): the replica commits and
+ *   the attachment comes back on the target's replica, when nodeMayFollow;
  * - the operator has not switched it off (placement.start_relocate_on_capacity).
  * The anti-flap cap is checked by the caller after the refusal (it costs a query).
  */
@@ -51,5 +66,6 @@ export function capacityRelocationEligible(f: CapacityRelocationFacts): boolean 
     && f.refsFresh
     && f.immutableRefs
     && f.volumeMounts === 0
+    && ((f.nodeAttachments ?? 0) === 0 || f.nodeMayFollow === true)
     && f.gpus === 0;
 }

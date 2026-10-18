@@ -184,8 +184,10 @@ var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 
 // optionalSidecarFileNames travel with the sidecar when present. vol-meta.json
 // names the volume mounts a memory resume must reopen (vol_attach.go); the
-// volume overlays themselves never travel.
-var optionalSidecarFileNames = []string{volMetaFile}
+// volume overlays themselves never travel. vol-shares.json names the node
+// shares the guest has mounted (vol_share.go): without it a cross-host resume
+// could not tell that a share the image holds is no longer served (VolCapability 11).
+var optionalSidecarFileNames = []string{volMetaFile, volShareSnapFile}
 
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever

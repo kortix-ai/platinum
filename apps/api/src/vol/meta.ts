@@ -62,6 +62,17 @@ export const VOL_V_REPLICA_SYNC = 9;
  */
 export const VOL_V_SEQ_STREAM = 10;
 /**
+ * Hosts from this vol_v on resume a memory image whose node share moved to
+ * another replica of the same volume (docs/internal/volume-node-share-plan.md,
+ * P7; vol/nodeShareMove.ts): the image's share record travels with the S3
+ * stop-snap, a share served here from a different replica of the same volume
+ * at the same path is not a reason to cold-boot, and the guest's relay, whose
+ * session stayed on the old host, is mounted again at once. A sandbox with
+ * node attachments moves (POST /move, the rebalancer, a capacity relocation)
+ * only onto such a host; elsewhere its memory image would be discarded.
+ */
+export const VOL_V_SHARE_MOVE = 11;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those

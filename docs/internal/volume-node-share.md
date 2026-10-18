@@ -781,3 +781,98 @@ The host's share of a cross-node change on the runner's ext4 disk went from
 Rollback: turn the flag off. The pump then holds no connection. A host's
 producers stop at its next poll, or after 90 s with no poll at all. The P2
 path is untouched throughout.
+
+## P7: moves and rebalance (October 2026, not yet deployed)
+
+A sandbox with node attachments can now leave its host. Its attachments come
+back on the target's replica of the same volume: the live one there, or one
+the target's boot opens (one per host, P2). Code: `apps/api/src/vol/nodeShareMove.ts`.
+
+**API.** `POST /v1/sandboxes/:id/move {to?: "replica" | <host id>}`.
+
+- `"replica"` (the default) picks the busiest other host with an open replica
+  of the sandbox's node volumes, below `vol.node_share_replica_cap`.
+- Naming a host is an operator action (admin token), as for `/migrate`.
+- The response is held until the move ends, at most about 55 s (`?wait=0`
+  answers 202 at once). The outcome and its phases are in
+  `metadata.nodeShareMove`.
+- Refusals, checked before anything changes: `volume_mounts_pin` (a private
+  mount), `no_node_attachments`, `no_replica_elsewhere`, `target_too_old`
+  (below `vol_v` 11), `target_cannot_share` (another host serves the volume
+  and node share across nodes is off), `sandbox_not_movable`, `target_full`.
+
+**Move.** A running sandbox is paused, its stop-snap goes to the target
+through S3 (`migrateSandbox`), its attachments are rehomed, and it resumes
+there. A stopped one moves the same way and stays stopped. A failed move rolls
+back to the source like any migration. The rehome runs in this order:
+
+1. While the snapshot uploads, each source replica commits (`volume.commit`
+   with the replica id as the mount, waiting for the merge). Head then holds
+   everything the paused guest wrote.
+2. The attachments point at the target's live replica, or at none. In that
+   case the boot on the target places one (`nodeBootEntry`), at a head that
+   holds the barrier.
+3. A source replica left with no attachment is released and closes with a
+   final commit.
+4. A live target replica is given up to 10 s to apply the source's last
+   change-log rows (`applied_seq`), so the guest reads its own writes when it
+   resumes. After that the move goes on, and the rows still arrive.
+5. Without node share across nodes, the target may open a replica only once
+   the source's has closed, so the move waits for that close (up to 30 s).
+
+**Host (`vol_v` 11).**
+
+- The image's share record (`vol-shares.json`) travels in the S3 sidecar.
+  Before this, a cross-host resume could not see which shares the image held.
+- A share served from another replica of the same volume, at the same path,
+  subdir and mode, is not a reason to cold-boot.
+- The relay's session stayed in the old host's hub, so it is refused at its
+  first redial. The host mounts the share again at 250 ms, 1 s and 3 s, not
+  after the 3 s settle of a same-host resume.
+- Processes keep running. A file a process held open through the share
+  across the move answers `ENOTCONN`, and new opens see the target replica.
+  Moving a session's open handles between hubs is not in this step.
+- A sidecar with the record is refused by a host below 11 (unexpected tar
+  entry). Moves of sandboxes with shares go only to hosts at 11, and a
+  failed fetch rolls back, but a dead-host relocation onto an older host
+  during the host roll fails its fetch.
+
+**Capacity relocation.** A `/start` refused for capacity relocates a box
+with node attachments only. Private mounts still pin it. The target must be
+at `vol_v` 11 and prefers the volume's replica hosts. The attachments are
+rehomed after the host flip, and in the background path after a slow fetch.
+
+**Rebalancer.** It is off by default (`flags.vol_node_share_rebalance`). The
+region leader runs a pass every minute; `POST
+/internal/admin/vol/node-share/rebalance {volume_id?, dry_run?, force?}` runs
+one on demand. For each volume served from two or more replica hosts (and
+node share across nodes on for its org):
+
+- The sink is the replica host with the most attachments that accepts moves:
+  ready, fresh heartbeat, not cordoned, `vol_v` 11, and with the
+  sandboxes' microarchitecture and pool.
+- A replica host with between 1 and `vol.node_share_rebalance_small`
+  (default 4) attachments, and no more than the sink's, moves whole. It
+  moves only when the sink has CPU, RAM and disk for all of its sandboxes
+  and stays within the replica cap, so its replica closes.
+- At most `vol.node_share_rebalance_moves_per_cycle` (2) moves a pass.
+- A sandbox is busy, and its host's group stays, when:
+  - it is not running;
+  - it had API activity within `vol.node_share_rebalance_idle_s` (600 s);
+  - it moved within `vol.node_share_rebalance_cooldown_s` (3600 s);
+  - a host command for it is in flight;
+  - it has a private mount or node attachments of several volumes;
+  - it has a running managed process, or its process list cannot be read.
+
+**Tests.**
+
+- `vol/nodeShareMove.test.ts`: the replica-host choice and the rebalance
+  planner.
+- `vol/nodeShareMove.int.test.ts`: move planning and refusals, the rehome
+  (barrier, release, catch-up, close wait, a replica opened by the target's
+  boot), the rebalancer's decisions and limits, and the relocation inputs.
+- `startCapacityRelocation.test.ts`.
+- `cmd/host-agent/vol_share_test.go`: a moved image resumes, a changed share
+  cold-boots, the record travels in the sidecar, prompt remounts.
+
+The Development gate is `verify/good-volumes/e2e/fanout/node-share-move.ts`.

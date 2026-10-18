@@ -835,6 +835,8 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   });
   // flags.vol_node_share_drain: node attachments back to private (a no-op while it is off).
   every(15_000, 'node-share-drain', async () => (await import('./nodeReplicas')).reconcileNodeShareDrain());
+  // flags.vol_node_share_rebalance (P7): consolidate node attachments onto fewer replica hosts (a no-op while it is off).
+  every(60_000, 'node-share-rebalance', async () => { await (await import('./nodeShareMove')).rebalanceNodeShares(); });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
