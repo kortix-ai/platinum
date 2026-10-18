@@ -86,9 +86,11 @@ LimitCORE=0
 MemorySwapMax=0
 
 # Public egress shaper, opt-in with PT_PUBLIC_EGRESS_MBIT (infra/scripts/egress-shape.sh):
-# on a host whose public uplink is policed and also carries the CP<->agent traffic, a burst
-# of S3 pushes otherwise drops the CP's packets too. Runs at boot and on every roll; "-"
-# because a missing script or a refused value must never keep the agent down.
+# on a host whose public uplink is policed (~1.05 Gb/s on Elastic Metal), a burst of S3
+# pushes otherwise drops every other public flow's packets too: S3 GETs, ACKs, and on the lane
+# the CP's. Only untagged traffic to internet destinations is shaped; the private VLAN and
+# private destinations bypass it. Runs at boot and on every roll; "-" because a missing
+# script, a refused value or a tc failure must never keep the agent down.
 ExecStartPre=-/opt/platinum/infra/scripts/egress-shape.sh
 ExecStart=/usr/local/bin/host-agent
 Restart=always
