@@ -46,6 +46,7 @@ import { GENERAL_POOL } from './hostPools';
 import { servedHere } from './crossRegionProxy';
 import { publicRegionForDatacenter, resolveRegionToDatacenters } from './regions';
 import { PT_REGION } from './cpRegion';
+import { templatePublishPrewarmScope } from './config';
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -666,4 +667,288 @@ export async function prewarmTemplates(): Promise<void> {
       console.warn(`[prewarm] enqueue failed for ${r.template_id} on ${r.host_id}: ${e?.message ?? e}`);
     }
   }
+}
+
+// ── Publish prewarm: warm a NEW template on every host before its first wave ──
+//
+// LANE 2026-10-17 (giga load.cold_template_wave): a fresh from-spec template
+// with 2 GB of unique data, 32 creates at once across two hosts. TTFC p50
+// 10.4-12.8 s, p99 12.2-15.9 s, against 2.3 s / 3.0 s once warm. Each host
+// pulled the template once (dedup held), and every create in the wave waited
+// for that one 9-13 s materialize.
+//
+// The two warmers above both start too late for that. prewarmTemplates() only
+// warms a template something has already spawned from, and then one host at a
+// time (one active materialization per template). The heartbeat chunk warmer
+// (api/hosts.ts "Popularity gate") also waits for a first spawn, and it only
+// fetches chunks: the first create on each host still assembles the rootfs.
+// So a brand-new template is on its builder host and nowhere else until users
+// arrive.
+//
+// PROD, 7 days to 2026-10-18 (527 new ready chunked templates, ~75 a day, 20
+// GiB apparent each): 81 of the 336 that were used saw their first create
+// within 10 s of becoming ready, 104 within 60 s. The first create on a
+// non-builder host was over 10 s 27 times (5.2%), against 1.8% for every
+// later create; within 10 minutes of publish its p90 was 6.6 s against 3.3 s.
+//
+// This pass queues the same template.materialize the warmers use, on every
+// eligible host, as soon as the build completes (api/hosts.ts) and again each
+// reconciler cycle for hosts that were busy then. Off unless
+// flags.template_publish_prewarm (or the org's templatePublishPrewarm
+// override). Bounds, because "every new template on every host" is the storm
+// the popularity gate exists to prevent:
+//   - templates built in the last PUBLISH_WINDOW only, newest first, whose org
+//     spawned from any of its templates in the last PUBLISH_ORG_ACTIVE_WINDOW
+//     (a global template counts as used);
+//   - ready, healthy, general-pool hosts in this region, with S3, the same
+//     guest kernel, room for the template's default shape, and the data disk
+//     under PUBLISH_MAX_DISK_PCT (the host's own chunk warmer resumes there);
+//   - one template.materialize in flight per host, whatever started it;
+//   - PUBLISH_PER_HOST_PER_HOUR publish prewarms per host per hour, and
+//     PUBLISH_MAX_INFLIGHT in flight in the region, so an org that publishes
+//     fifty templates at once costs each host six fetches an hour, not fifty;
+//   - once per (host, template) per window: a host that ran ANY command for the
+//     template (its build, a create, an earlier materialize) is skipped, which
+//     also keeps the builder's own fresh rootfs untouched;
+//   - the template's failure backoff the recurring pass uses (3 failures in an
+//     hour anywhere stops it).
+// On the host it runs under heavyOpBackground: one background slot, and any
+// user create that wants the disk goes first. The I/O class is NOT a bound on
+// prod: 4 of 5 EU hosts run the `none` scheduler, which ignores ioprio.
+//
+// Disk: a prewarm adds only the chunks the host lacks (prod generations share
+// most of theirs: 200-700 MB fetched per new Kortix template) plus a reflinked
+// rootfs. Nothing is evicted to make room (cas.CacheAdmit refuses writes in the
+// reserve). Unused, it ages out like any template: chunks unpinned after
+// overcommit.template_hot_hours, the rootfs after the host's
+// PT_TEMPLATE_EVICT_AFTER_HOURS idle sweep.
+
+const PUBLISH_WINDOW = '2 hours';
+const PUBLISH_ORG_ACTIVE_WINDOW = '24 hours';
+export const PUBLISH_PER_HOST_PER_HOUR = 6;
+export const PUBLISH_MAX_INFLIGHT = 8;
+export const PUBLISH_MAX_DISK_PCT = 75;
+const PUBLISH_CANDIDATE_TEMPLATES = 16;
+/** payload.reason on a publish prewarm; the per-host rate counts it. */
+export const PUBLISH_REASON = 'publish';
+
+export type PublishCandidate = Row & { created_at: string | Date };
+
+/**
+ * Which candidates to queue now: one per host (a host runs one materialize at a
+ * time), the newest template first (it is the one a wave is about to hit), and
+ * at most `budget` in all. Pure, so the bounds are unit-tested.
+ */
+export function pickPublishPrewarms(rows: PublishCandidate[], budget: number): PublishCandidate[] {
+  if (budget <= 0) return [];
+  const sorted = [...rows].sort((a, b) =>
+    new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    || a.host_id.localeCompare(b.host_id));
+  const taken = new Set<string>();
+  const out: PublishCandidate[] = [];
+  for (const r of sorted) {
+    if (out.length >= budget) break;
+    if (!r.dir || taken.has(r.host_id)) continue;
+    taken.add(r.host_id);
+    out.push(r);
+  }
+  return out;
+}
+
+const textArray = (xs: string[]): SQL =>
+  xs.length ? sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]` : sql`'{}'::text[]`;
+
+/**
+ * Queue template.materialize for new templates on the hosts that lack them.
+ * `templateId` narrows the pass to one template (the build-completion
+ * trigger). Returns how many commands it queued. Never throws for a single
+ * host: one failed enqueue is a warn line, the rest still go.
+ */
+export async function prewarmFreshTemplates(opts: { templateId?: string } = {}): Promise<number> {
+  const scope = templatePublishPrewarmScope();
+  if (!scope.all && scope.on.length === 0) return 0;
+
+  // Every host_commands read below is either a live-status lookup by host
+  // (cmd_host_status_idx) or a scan of the last PUBLISH_WINDOW by created_at
+  // (host_cmd_created_idx), so the pass stays cheap at a 10 s cadence. The
+  // recurring pass's flat form once took 85% of the database (see above).
+  const [inflight] = await db.execute(sql`
+    SELECT count(*)::int AS n
+      FROM ${hostCommands} c
+     WHERE c.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
+       AND c.op = 'template.materialize'
+       AND c.status IN ('pending', 'running', 'in_progress')
+       AND c.payload->>'reason' = ${PUBLISH_REASON}
+       AND c.host_id IN (SELECT h.id FROM ${hosts} h WHERE ${regionScope(sql`h.region`)})
+  `) as Array<{ n: number }>;
+  const budget = PUBLISH_MAX_INFLIGHT - Number(inflight?.n ?? 0);
+  if (budget <= 0) return 0;
+
+  const orgGate = sql`(
+    ${scope.all ? sql`(t.org_id IS NULL OR NOT (t.org_id = ANY(${textArray(scope.off)})))` : sql`false`}
+    OR t.org_id = ANY(${textArray(scope.on)})
+  )`;
+  const residency = residencySql(sql`t`);
+  const rows = (await db.execute(sql`
+    WITH recent_cmds AS MATERIALIZED (
+      SELECT c.host_id, c.op, c.status, c.created_at,
+             c.payload->>'templateId' AS template_id,
+             c.payload->>'reason' AS reason,
+             (c.status = 'failed' AND c.error_message ILIKE '%unknown op%') AS unknown_op
+        FROM ${hostCommands} c
+       WHERE c.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
+    ),
+    ready_hosts AS MATERIALIZED (
+      SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
+             (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) AS cpu_free,
+             (${hosts.ramTotalMb} * ${ramAllocRatio()}::float8 - ${hosts.ramAllocatedMb}) AS ram_free,
+             (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) AS disk_free
+        FROM ${hosts}
+       WHERE ${hosts.state} = 'ready'
+         AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
+         AND ${hostHealthGate()}
+         AND ${diskOverProvisionGate()}
+         AND ${hosts.pool} = ${GENERAL_POOL}
+         AND ${regionScope(sql`${hosts.region}`)}
+         AND COALESCE((${hosts.metadata}->>'s3Configured')::boolean, false)
+         -- Optional bytes wait for an authoritative disk reading, and stop
+         -- below the 85% reclaim valve (the host warmer resumes at 75%).
+         AND COALESCE((1 - (${hosts.metadata}->'diskUsage'->>'fsAvailBytes')::float
+                         / NULLIF((${hosts.metadata}->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 100)
+             < ${PUBLISH_MAX_DISK_PCT}
+         -- one materialize in flight per host, whoever queued it
+         AND NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} c
+            WHERE c.host_id = ${hosts.id}
+              AND c.status IN ('pending', 'running', 'in_progress')
+              AND c.op = 'template.materialize')
+         -- an un-rolled agent answers "unknown op" (see prewarmTemplates)
+         AND NOT EXISTS (
+           SELECT 1 FROM recent_cmds r
+            WHERE r.host_id = ${hosts.id} AND r.op = 'template.materialize' AND r.unknown_op)
+         AND (SELECT count(*) FROM recent_cmds r
+               WHERE r.host_id = ${hosts.id}
+                 AND r.op = 'template.materialize'
+                 AND r.reason = ${PUBLISH_REASON}
+                 AND r.created_at > NOW() - INTERVAL '1 hour') < ${PUBLISH_PER_HOST_PER_HOUR}
+    ),
+    presence AS MATERIALIZED (
+      SELECT rh.id AS host_id, e.value->>'name' AS dir
+        FROM ready_hosts rh
+        CROSS JOIN LATERAL jsonb_array_elements(
+               CASE WHEN jsonb_typeof(rh.metadata->'templatePresence'->'templates') = 'array'
+                    THEN rh.metadata->'templatePresence'->'templates'
+                    ELSE '[]'::jsonb END) e
+       WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
+    ),
+    fresh AS MATERIALIZED (
+      SELECT t.id, t.rootfs_path, t.manifest_s3_key,
+             ${residency.bucket} AS manifest_s3_bucket,
+             t.total_size_bytes, t.guest_kernel, t.created_at,
+             t.default_cpu, t.default_ram_mb, t.default_disk_gb,
+             (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
+        FROM ${templates} t
+       WHERE t.state = 'ready'
+         AND t.manifest_s3_key IS NOT NULL
+         AND t.rootfs_path IS NOT NULL
+         AND t.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
+         ${opts.templateId ? sql`AND t.id = ${opts.templateId}` : sql``}
+         AND ${residency.resident}
+         -- the dir we create is the one the reaper keeps (see prewarmTemplates)
+         AND (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1]
+             = CASE WHEN t.org_id IS NULL THEN t.name
+                    ELSE lower(t.org_id) || '__' || t.name END
+         AND ${orgGate}
+         -- popularity: the org spawns. templates.last_used_at is bumped on
+         -- every create, so this is one probe of a small table per template.
+         AND (t.org_id IS NULL OR EXISTS (
+               SELECT 1 FROM ${templates} used
+                WHERE used.org_id = t.org_id
+                  AND used.last_used_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_ORG_ACTIVE_WINDOW}'`)}))
+         -- a failure on three hosts in an hour is the template, not the hosts
+         AND (SELECT count(*) FROM recent_cmds r
+               WHERE r.op = 'template.materialize'
+                 AND r.status = 'failed'
+                 AND r.template_id = t.id
+                 AND r.created_at > NOW() - INTERVAL '1 hour') < 3
+       ORDER BY t.created_at DESC
+       LIMIT ${PUBLISH_CANDIDATE_TEMPLATES}
+    ),
+    -- Every host that already ran a command for a fresh template: its build,
+    -- a create, an earlier materialize. Once per (host, template) per window,
+    -- and the builder's own new rootfs is never touched.
+    touched AS MATERIALIZED (
+      SELECT DISTINCT r.host_id, r.template_id
+        FROM recent_cmds r
+       WHERE r.template_id IN (SELECT id FROM fresh)
+    )
+    SELECT rh.id AS host_id, f.id AS template_id, f.rootfs_path,
+           f.manifest_s3_key, f.manifest_s3_bucket, f.total_size_bytes, f.dir, f.created_at
+      FROM ready_hosts rh
+      CROSS JOIN fresh f
+     WHERE f.dir IS NOT NULL
+       AND rh.cpu_free >= f.default_cpu
+       AND rh.ram_free >= f.default_ram_mb
+       AND rh.disk_free >= f.default_disk_gb
+       AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`f.guest_kernel`)}
+       AND NOT EXISTS (SELECT 1 FROM presence p WHERE p.host_id = rh.id AND p.dir = f.dir)
+       AND NOT EXISTS (SELECT 1 FROM touched x WHERE x.host_id = rh.id AND x.template_id = f.id)
+     ORDER BY f.created_at DESC, rh.id
+  `)) as PublishCandidate[];
+
+  let queued = 0;
+  for (const r of pickPublishPrewarms(rows, budget)) {
+    try {
+      const commandId = await db.transaction(async (tx) => {
+        // The build-completion trigger and the leader's cycle can pick the
+        // same (host, template); the shared per-template lock serializes them
+        // and the re-check below sees the winner's command.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${r.template_id}`}))`);
+        await retireUndeliverableTemplateMaterializations(tx, r.template_id);
+        const check = await tx.execute(sql`
+          SELECT (
+            h.state <> 'ready'
+            OR COALESCE(h.metadata->>'cordoned', '') = 'true'
+            OR extract(epoch from now() - h.last_heartbeat) >= 30
+            OR COALESCE(h.metadata->'templatePresence'->'templates', '[]'::jsonb)
+                 @> jsonb_build_array(jsonb_build_object('name', ${r.dir}::text, 'hasRootfs', true))
+            OR ${recentTemplateMaterialization(r.template_id, sql`h.metadata`)}
+            OR EXISTS (
+              SELECT 1 FROM ${hostCommands} c
+               WHERE c.host_id = h.id
+                 AND c.status IN ('pending', 'running', 'in_progress')
+                 AND c.op = 'template.materialize')
+            OR EXISTS (
+              SELECT 1 FROM ${hostCommands} c
+               WHERE c.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
+                 AND c.host_id = h.id
+                 AND c.payload->>'templateId' = ${r.template_id})
+          ) AS skip
+            FROM ${hosts} h
+           WHERE h.id = ${r.host_id}
+        `) as Array<{ skip: boolean }>;
+        if (!check.length || check[0].skip) return null;
+        return enqueueHostCommand({
+          hostId: r.host_id,
+          sandboxId: null,
+          op: 'template.materialize',
+          payload: {
+            templateId: r.template_id,
+            manifestS3Key: r.manifest_s3_key,
+            ...(r.manifest_s3_bucket ? { manifestS3Bucket: r.manifest_s3_bucket } : {}),
+            rootfsPath: r.rootfs_path,
+            totalSizeBytes: Number(r.total_size_bytes ?? 0) || undefined,
+            reason: PUBLISH_REASON,
+          },
+        }, tx);
+      });
+      if (!commandId) continue;
+      wakeHost(r.host_id);
+      queued++;
+      console.log(`[prewarm] publish ${r.template_id} → host ${r.host_id} (${r.dir}) — new template, warmed before its first create`);
+    } catch (e: any) {
+      console.warn(`[prewarm] publish enqueue failed for ${r.template_id} on ${r.host_id}: ${e?.message ?? e}`);
+    }
+  }
+  return queued;
 }

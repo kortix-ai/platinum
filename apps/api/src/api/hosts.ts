@@ -4203,6 +4203,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             void import('../vol/rootVolume').then((m) => m.buildRootSeedsForTemplate(t.id)).catch((e: any) =>
               console.warn(`[rootvol] seeds for ${t.id}: ${e?.message ?? e}`));
           }
+          // A NEW generation is on its builder and nowhere else, so the first
+          // create on every other host fetched and assembled it inside a user's
+          // session (lane 2026-10-17: 10-16 s for a 2 GB template). Warm the
+          // other hosts now, before the first wave. Bounded and flag-gated in
+          // templatePrewarm.ts prewarmFreshTemplates; the reconciler retries
+          // the hosts that were busy.
+          if (isDone && t?.manifestS3Key && (isBuildOp(origCmd?.op) || origCmd?.op === 'template.patch')) {
+            void import('../templatePrewarm').then((m) => m.prewarmFreshTemplates({ templateId: t.id }))
+              .catch((e: any) => console.warn(`[prewarm] publish ${t.id}: ${e?.message ?? e}`));
+          }
           if (isDone && t?.capture === 'stateful') {
             const { invalidateStatefulSnapshot } = await import('../seedBaker');
             void invalidateStatefulSnapshot(t.id).catch((e: any) =>
