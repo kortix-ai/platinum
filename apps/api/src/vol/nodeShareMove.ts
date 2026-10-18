@@ -53,7 +53,7 @@ type SandboxRow = typeof sandboxes.$inferSelect;
 /** How long the barrier commit of one source replica may take. */
 export const REHOME_BARRIER_MS = 20_000;
 /** How long a live target replica is given to apply the source's last rows. */
-export const REHOME_CATCHUP_MS = 20_000;
+export const REHOME_CATCHUP_MS = 5_000;
 /** How long a move waits for a source replica to close where the target may not open a second one. */
 export const REHOME_CLOSE_WAIT_MS = 30_000;
 

@@ -113,6 +113,15 @@ try {
   }));
   for (const m of made) byHost.set(m.host, [...(byHost.get(m.host) ?? []), m.id]);
   let two = [...byHost.entries()].sort((a, b) => b[1].length - a[1].length);
+  // Placement spread them one per host: bring a second one next to the writer.
+  if (MODE === 'replica' && two.length >= 2 && two[0]![1].length < 2) {
+    const extra = two[2] ?? two[1]!;
+    const mover = extra[1][0]!;
+    await call('POST', `/v1/sandboxes/${mover}/migrate`, { target_host_id: two[0]![0] }, 300_000);
+    byHost.set(two[0]![0], [...two[0]![1], mover]);
+    byHost.set(extra[0], extra[1].slice(1));
+    two = [...byHost.entries()].filter(([, v]) => v.length).sort((a, b) => b[1].length - a[1].length);
+  }
   if (two.length < 2) {
     const hl: any = await call('GET', '/v1/admin/hosts');
     const rows: any[] = Array.isArray(hl) ? hl : (hl.hosts ?? hl.rows ?? []);
