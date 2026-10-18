@@ -61,10 +61,12 @@ try {
   const parent = await boot('p'); owned.push(parent.id);
   const child = await boot('c'); owned.push(child.id);
   for (const s of [parent, child]) if ((await mountOf(s.id)).share_effective !== 'node') throw new Error(`${s.id} runs private: ${(await mountOf(s.id)).share_fallback_reason}`);
-  const hostId = (await call('GET', `/v1/sandboxes/${child.id}`)).host_id;
+  // The public sandbox view has no host: find the host that runs the child's VM.
   const hosts = await call('GET', '/v1/admin/hosts');
-  const ip = (hosts.hosts ?? hosts).find((h: any) => h.id === hostId)?.public_ip;
-  out.host = { hostId, ip };
+  const ip = (hosts.hosts ?? hosts).map((h: any) => h.public_ip as string)
+    .find((h: string) => ssh(h, `sudo test -d /var/platinum/data/vms/${child.id} && echo y`).stdout.trim() === 'y');
+  if (!ip) throw new Error(`no host runs ${child.id}`);
+  out.host = { ip };
   await startWriter(child.id); await sleep(2000);
 
   // ── restart ──
@@ -87,7 +89,7 @@ try {
   await exec(child.id, 'pkill -f "[w]riter.py"; true'); await sleep(500);
   const content = await exec(parent.id, 'sha256sum /shared/log | cut -d" " -f1');
   const t1 = Date.now();
-  out.checks.drain_response = await call('POST', '/internal/admin/vol/node-share/drain', { volume_id: vol.id ?? vol.volume?.id });
+  out.checks.drain_response = await call('POST', '/internal/admin/vol/node-share/drain', { volume_id: vol.id ?? vol.volume?.id, force: true });
   await until('drained to private', async () => {
     const ms = (await call('GET', `/v1/volumes/${run}/mounts`)).mounts;
     return ms.length === 2 && ms.every((m: any) => m.share_effective === 'private' && m.state === 'mounted');
