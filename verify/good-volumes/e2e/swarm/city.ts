@@ -28,9 +28,9 @@ const TOKEN = process.env.PT_TOKEN!;
 const N = Number(process.env.N ?? 704);
 const TEMPLATE = process.env.TEMPLATE ?? 'swarm-city';
 const RAM_MB = Number(process.env.RAM_MB ?? 256);
-// A city agent writes one small file: a 1 GiB root disk keeps a host's disk
+// A city agent writes one small file: a 2 GiB root disk (the template minimum) keeps a host's disk
 // commitment (scheduler disk_commitment_limit) from capping the swarm.
-const DISK_GB = Number(process.env.DISK_GB ?? 1);
+const DISK_GB = Number(process.env.DISK_GB ?? 2);
 const CONC = Number(process.env.CONC ?? 96);
 const BUILD_TIMEOUT_S = Number(process.env.BUILD_TIMEOUT_S ?? 300);
 const OUT_DIR = process.env.OUT_DIR ?? `${import.meta.dir}/../../../bench/results`;
