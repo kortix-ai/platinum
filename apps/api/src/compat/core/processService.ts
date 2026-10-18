@@ -26,6 +26,7 @@
 import { internalRequest } from './dispatch';
 import { CompatError, resolveFullId } from './sandboxService';
 import type { AuthCtx } from './types';
+import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, PROC_TAIL_MAX_MS, nextTailNapMs } from '../../procTail';
 
 /** The guest agent predates the proc_* verbs.
  *
@@ -271,15 +272,12 @@ export type TailEvent =
   | { type: 'end'; reason: 'max_duration'; stdoutOffset: number; stderrOffset: number }
   | { type: 'error'; message: string };
 
-// Interval floor/ceiling and decay copied from the native SSE tail so the two
-// surfaces cost the guest the same: ~100ms while output is flowing (a build log
-// reads as live), decaying 1.5× to 1s when quiet so an idle overnight process
-// costs one RPC a second instead of ten.
-const TAIL_MIN_MS = 100;
-const TAIL_MAX_MS = 1000;
-// The guest's own default per-stream cap; a bigger window would only move the
-// same bytes in lumpier frames.
-const TAIL_LIMIT = 64 * 1024;
+// Window, poll interval and idle decay are the native SSE tail's (procTail.ts),
+// so the two surfaces cost the guest the same: ~100ms while output is flowing (a
+// build log reads as live), sooner for a process writing faster than ~640 KB/s
+// (a fixed 64 KiB per 100ms lost everything above that to the guest ring),
+// decaying 1.5× to 1s when quiet so an idle overnight process costs one RPC a
+// second instead of ten.
 // One transient failure is a resume rebinding a vsock listener; five in a row is
 // a guest that is not coming back.
 const TAIL_MAX_FAILURES = 5;
@@ -302,9 +300,10 @@ const TAIL_MAX_MS_DEFAULT = 30 * 60 * 1000;
  *
  *  A 429 is treated as transient rather than fatal: the native /processes routes
  *  share one flood bucket with /exec per sandbox, so a busy tenant can briefly
- *  push a long-lived tail over it. Backing off to the ceiling and retrying is
- *  correct — dropping the stream would make the vendor client reconnect, which
- *  costs strictly more of the same budget. */
+ *  push a long-lived tail over it. Backing off and retrying is correct —
+ *  dropping the stream would make the vendor client reconnect, which costs
+ *  strictly more of the same budget. The back-off is the poll floor, not the
+ *  idle ceiling: while the tail sleeps the guest ring keeps filling. */
 export async function* tailProcess(
   auth: AuthCtx, id: string, handle: string,
   opts: {
@@ -331,9 +330,14 @@ export async function* tailProcess(
   });
 
   try {
-    let interval = TAIL_MIN_MS;
+    let interval = PROC_TAIL_MIN_MS;
+    // Empty reads in a row: a quiet stream slows down from the second one.
+    let quietReads = 0;
     let failures = 0;
     let lastKeepalive = Date.now();
+    // When the previous read returned, so the pace can learn the output rate.
+    // The first read covers an unknown span and is taken as one normal interval.
+    let lastReadAt = Date.now() - PROC_TAIL_MIN_MS;
 
     for (;;) {
       if (opts.signal?.aborted) return;
@@ -344,7 +348,7 @@ export async function* tailProcess(
 
       let poll: NeutralProcLogs;
       try {
-        poll = await readProcessLogsResolved(auth, full, handle, { stdoutOffset, stderrOffset, limit: TAIL_LIMIT });
+        poll = await readProcessLogsResolved(auth, full, handle, { stdoutOffset, stderrOffset, limit: PROC_TAIL_WINDOW });
         failures = 0;
       } catch (e) {
         // A 404/409/501 is an answer, not a blip: the process is gone, the
@@ -360,10 +364,14 @@ export async function* tailProcess(
           yield { type: 'error', message: `lost contact with the sandbox: ${e instanceof Error ? e.message : String(e)}` };
           return;
         }
-        interval = TAIL_MAX_MS;
+        // A 429 asks again after the poll floor (the refusal itself was already
+        // braked): a tail that sleeps a whole second at 256 KB/s has already lost
+        // bytes to the guest ring, and the next read takes up to 1 MiB anyway.
+        interval = status === 429 ? PROC_TAIL_FLOOR_MS : PROC_TAIL_MAX_MS;
         await nap(interval);
         continue;
       }
+      const readAt = Date.now();
 
       let produced = 0;
       if (poll.stdout.length) {
@@ -389,10 +397,13 @@ export async function* tailProcess(
         return;
       }
 
-      if (produced > 0) {
-        interval = TAIL_MIN_MS;
-      } else {
-        interval = Math.min(Math.round(interval * 1.5), TAIL_MAX_MS);
+      quietReads = produced === 0 ? quietReads + 1 : 0;
+      interval = nextTailNapMs({
+        stdout: poll.stdout.length, stderr: poll.stderr.length, window: PROC_TAIL_WINDOW,
+        sinceLastReadMs: readAt - lastReadAt, quietReads,
+      });
+      lastReadAt = readAt;
+      if (produced === 0) {
         if (keepaliveMs > 0 && Date.now() - lastKeepalive >= keepaliveMs) {
           lastKeepalive = Date.now();
           yield { type: 'keepalive' };
