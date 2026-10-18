@@ -334,9 +334,20 @@ def e2b_envd_domain(ctx):
     url = f"https://49983-{sid}.{dom}/health"
     if not gutil.resolvable(url):
         raise Fail(f"envd host for {sid} does not resolve ({url})")
-    code, body = gutil.raw(ctx, "GET", url, absolute=True, auth=False, timeout=30)
+    # The SDK sends the create's envdAccessToken as X-Access-Token on every envd call, /health
+    # included, so that is how the probe asks too. Without it this server answers 401, which
+    # is not the contract under test (it failed exactly that way on Dev, 2026-10-18, the day
+    # Dev got its E2B domain, while the real SDK's commands/files rows passed 10/10).
+    tok = b.get("envdAccessToken")
+    if not tok:
+        raise Fail(f"e2b create names domain {dom!r} but no envdAccessToken: the SDK cannot authenticate to envd")
+    code, body = gutil.raw(ctx, "GET", url, absolute=True, auth=False, timeout=30, headers={"X-Access-Token": tok})
     if code not in (200, 204):
-        raise Fail(f"envd /health {url} -> HTTP {code}: {body[:160]!r}")
+        raise Fail(f"envd /health {url} with the create's access token -> HTTP {code}: {body[:160]!r}")
+    code, _ = gutil.raw(ctx, "GET", url, absolute=True, auth=False, timeout=30, headers={"X-Access-Token": tok[:-4] + "AAAA"})
+    ctx.metric("envd_forged_token_status", code)
+    if code in (200, 204):
+        raise Fail(f"envd /health accepted a forged access token (HTTP {code}): the envd channel is not authenticated")
 
 
 # ---------------------------------------------------------------- Daytona REST, every operation
