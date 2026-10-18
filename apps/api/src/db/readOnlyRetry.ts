@@ -29,7 +29,7 @@
 // on the client every query already goes through, and no call site opts in.
 
 import type { Sql } from 'postgres';
-import { isReadOnlyDbError } from '../dbErrors';
+import { isDroppedConnectionError, isReadOnlyDbError } from '../dbErrors';
 
 // Hardcoded on purpose (no new env knobs). 4 attempts over ~230ms: long enough
 // for the pooler to route us somewhere else several times, short enough that the
@@ -56,6 +56,25 @@ const BACKOFF_MS = [20, 60, 150, 200, 200, 250, 300];
 
 /** Retry counters, so pooler misrouting is a NUMBER instead of a log grep. */
 export const readOnlyRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
+
+// A DROPPED CONNECTION under a pure read is retried too, twice.
+//
+// Prod, 2026-10-18, with no load problem left: 5-17 CONNECTION_CLOSED and ~3
+// SQLSTATE 57P01 ("terminating connection due to administrator command") an
+// hour, almost all under GET /v1/sandboxes and GET /v1/sandboxes/:id. Each was a
+// 503 to a customer for a read the next connection answers at once. A write
+// stays unretried: the server may have committed it before the socket died, and
+// the caller cannot tell. So does a transaction, which can die inside COMMIT.
+export const DROP_ATTEMPTS = 3;
+const DROP_BACKOFF_MS = [25, 100];
+export const droppedReadRetryStats = { retries: 0, recovered: 0 };
+
+// A statement whose re-run changes nothing. Locking reads, sequence calls,
+// advisory locks, NOTIFY and SELECT INTO are excluded.
+export function isPureRead(text: string): boolean {
+  return /^\s*select\b/i.test(text)
+    && !/\b(for\s+(no\s+key\s+)?update|for\s+(key\s+)?share|nextval|setval|pg_advisory\w*|pg_try_advisory\w*|pg_notify|into)\b/i.test(text);
+}
 
 /** One line, bounded — enough to identify the statement without dumping a query. */
 function brief(text: string): string {
@@ -112,15 +131,24 @@ function exhausted(last: unknown, what: StatementLabel): Error {
 /**
  * Run one attempt-producing thunk until it stops hitting a read-only backend.
  *
- * ONLY SQLSTATE 25006 is retried. Everything else — a constraint violation, a
- * dropped connection, a bug — rethrows on the first attempt, because retrying
- * those hides real problems and doubles the damage of a non-idempotent write.
+ * SQLSTATE 25006 is retried, and a dropped connection when pureRead() says the
+ * statement is a plain SELECT (DROP_ATTEMPTS). Everything else — a constraint
+ * violation, a dropped write, a bug — rethrows on the first attempt, because
+ * retrying those hides real problems and doubles the damage of a
+ * non-idempotent write.
  */
-async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel): Promise<T> {
+async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel, pureRead?: () => boolean): Promise<T> {
+  let drops = 0;
   for (let attempt = 1; ; attempt++) {
     try {
       const out = await run();
-      if (attempt > 1) {
+      if (drops > 0) {
+        droppedReadRetryStats.recovered++;
+        console.warn(
+          `[db.dropped] recovered after ${drops} dropped connection(s) under ${label(what)} ` +
+          `(total retries=${droppedReadRetryStats.retries}, recovered=${droppedReadRetryStats.recovered})`,
+        );
+      } else if (attempt > 1) {
         readOnlyRetryStats.recovered++;
         // The success line is the point of the whole exercise: before this, a
         // misrouted transaction was either a 503 or nothing at all, so the true
@@ -133,7 +161,14 @@ async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel): Pro
       }
       return out;
     } catch (e) {
-      if (!isReadOnlyDbError(e)) throw e;
+      if (!isReadOnlyDbError(e)) {
+        if (drops + 1 < DROP_ATTEMPTS && isDroppedConnectionError(e) && pureRead?.()) {
+          droppedReadRetryStats.retries++;
+          await new Promise((r) => setTimeout(r, DROP_BACKOFF_MS[drops++]));
+          continue;
+        }
+        throw e;
+      }
       if (attempt >= ATTEMPTS) {
         readOnlyRetryStats.exhausted++;
         const err = exhausted(e, what);
@@ -179,7 +214,7 @@ class RetryingQuery extends Promise<any> {
   finally(...a: any[]) { this.start?.(); return super.finally(...(a as [any])); }
 }
 
-function retryingQuery(make: () => any, what: StatementLabel): any {
+function retryingQuery(make: () => any, what: StatementLabel, text?: () => string): any {
   const chain: string[] = [];
   const build = () => chain.reduce((q: any, m) => q[m](), make());
   let live: any;
@@ -191,7 +226,7 @@ function retryingQuery(make: () => any, what: StatementLabel): any {
   q.start = () => {
     if (started) return;
     started = true;
-    retrying(() => build(), what).then(resolve, reject);
+    retrying(() => build(), what, text && (() => isPureRead(text()))).then(resolve, reject);
   };
   for (const m of REPLAYABLE) q[m] = () => (chain.push(m), q);
   for (const m of STREAMING) q[m] = (...a: any[]) => (live ??= build())[m](...a);
@@ -241,12 +276,13 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
       return retryingQuery(
         () => Reflect.apply(target as any, thisArg, args),
         () => brief((strings as any).raw.join('?')),
+        () => (strings as any).raw.join(' '),
       );
     },
     get(target, prop, recv) {
       if (prop === 'unsafe') {
         return (...args: any[]) =>
-          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')));
+          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')), () => String(args[0] ?? ''));
       }
       if (prop === 'begin') {
         return (...args: any[]) => {

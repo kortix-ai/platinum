@@ -6,7 +6,7 @@
 // cannot be re-executed), which is why the retry must rebuild per attempt.
 
 import { test, expect, describe, beforeEach } from 'bun:test';
-import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS } from './readOnlyRetry';
+import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS, DROP_ATTEMPTS, droppedReadRetryStats, isPureRead } from './readOnlyRetry';
 
 /** SQLSTATE 25006 exactly as postgres.js surfaces it — verified against a real
  *  PostgreSQL 16: PostgresError, code is the STRING '25006', message from
@@ -278,5 +278,59 @@ describe('the wrapper stays transparent', () => {
     expect(readOnlyRetryStats.retries).toBe(3);
     expect(readOnlyRetryStats.recovered).toBe(2);
     expect(readOnlyRetryStats.exhausted).toBe(0);
+  });
+});
+
+// Prod 2026-10-18: PlanetScale closes or terminates sessions 10-20 times an hour
+// on a healthy database, and every one under a read became a customer 503.
+describe('a dropped connection under a pure read', () => {
+  const closed = () => Object.assign(new Error('write CONNECTION_CLOSED eu-central-1.pg.psdb.cloud:5432'), { code: 'CONNECTION_CLOSED' });
+  const terminated = () => Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' });
+  const quiet = async (f: () => any): Promise<any> => {
+    const warn = console.warn; console.warn = () => {};
+    try { return await f(); } finally { console.warn = warn; }
+  };
+
+  test('a drizzle select is answered by the next connection', async () => {
+    const { sql, calls } = wrap([closed(), 'rows']);
+    expect((await quiet(() => sql.unsafe('select "id" from "sandboxes" where "id" = $1', ['sbx_1']).values())).value).toBe('rows');
+    expect(calls.executed).toBe(2);
+    expect(droppedReadRetryStats.recovered).toBeGreaterThan(0);
+  });
+
+  test('so is a tagged-template SELECT after an admin termination', async () => {
+    const { sql, calls } = wrap([terminated(), 'rows']);
+    expect((await quiet(() => sql`SELECT count(*) FROM sandboxes WHERE org_id = ${'org_1'}`)).value).toBe('rows');
+    expect(calls.executed).toBe(2);
+  });
+
+  test('it gives up after DROP_ATTEMPTS and surfaces the original error (still a 503)', async () => {
+    const { sql, calls } = wrap(Array.from({ length: DROP_ATTEMPTS + 1 }, () => closed()));
+    expect((await rejection(sql.unsafe('select 1', []))).code).toBe('CONNECTION_CLOSED');
+    expect(calls.executed).toBe(DROP_ATTEMPTS);
+  });
+
+  test('a write is never re-run — it may have committed', async () => {
+    for (const text of ['update "sandboxes" set "state" = $1', 'insert into t values (1)', 'delete from t', 'with x as (update t set n = 1 returning n) select * from x']) {
+      const { sql, calls } = wrap([closed(), 'ok']);
+      expect((await rejection(sql.unsafe(text, []))).code).toBe('CONNECTION_CLOSED');
+      expect(calls.executed).toBe(1);
+    }
+  });
+
+  test('neither is a transaction, which can die inside COMMIT', async () => {
+    const { sql, calls } = wrap([closed(), undefined]);
+    expect((await rejection(sql.begin(async () => 'x'))).code).toBe('CONNECTION_CLOSED');
+    expect(calls.begins).toBe(1);
+  });
+
+  test('reads with side effects are not pure', () => {
+    expect(isPureRead('select "id" from "sandboxes" where "org_id" = $1')).toBe(true);
+    expect(isPureRead('  SELECT 1')).toBe(true);
+    for (const t of ['select * from t for update', 'select * from t for no key update skip locked', 'select * from t for share',
+      "select nextval('s')", 'select pg_advisory_lock(1)', 'select pg_try_advisory_xact_lock(1)', "select pg_notify('c', 'x')",
+      'select * into t2 from t', 'with x as (delete from t returning *) select * from x', 'update t set n = 1']) {
+      expect(isPureRead(t)).toBe(false);
+    }
   });
 });

@@ -89,6 +89,23 @@ function isTransientConnectionLink(err: unknown): boolean {
 }
 
 /**
+ * The connection died under a statement that was already sent: the socket
+ * closed (CONNECTION_ENDED/CLOSED/DESTROYED) or the server ended the session
+ * (57P01 admin_shutdown, 57P02 crash_shutdown). PlanetScale ends sessions
+ * several times an hour on a healthy database. Unlike CONNECT_TIMEOUT the
+ * statement may have run, so only a pure read is safe to re-run
+ * (readOnlyRetry.ts).
+ */
+export function isDroppedConnectionError(err: unknown): boolean {
+  return anyLink(err, isDroppedConnectionLink);
+}
+
+function isDroppedConnectionLink(err: unknown): boolean {
+  const e = err as { code?: string } | null | undefined;
+  return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', '57P01', '57P02'].includes(String(e?.code ?? ''));
+}
+
+/**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.
  *
  * Without this every failing statement is its own exception — different SQL,
