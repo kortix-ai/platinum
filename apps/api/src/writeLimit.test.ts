@@ -58,26 +58,26 @@ test('mutations are still limited at 20/s sustained, burst 60 (unchanged)', () =
   expect(refused).toBeLessThan(160);
 });
 
-test('process I/O keeps an org-wide ceiling: 200/s sustained, burst 400', () => {
-  // 400/s for 5 s = 2000; admitted ~400 + 200*5 = ~1400, so ~600 refused.
+test('process I/O keeps an org-wide ceiling: 1000/s sustained, burst 2000', () => {
+  // 2000/s for 5 s = 10000; admitted ~2000 + 1000*5 = ~7000, so ~3000 refused.
   const o = org();
-  const refused = drive(o, 'POST', STDIN, 400, 5);
-  expect(refused).toBeGreaterThan(450);
-  expect(refused).toBeLessThan(700);
+  const refused = drive(o, 'POST', STDIN, 2000, 5);
+  expect(refused).toBeGreaterThan(2500);
+  expect(refused).toBeLessThan(3500);
   expect(orgProcIoCounters().denied).toBe(refused);
 });
 
 test('the two budgets are separate: a stdin flood leaves the org able to create', () => {
   const o = org();
-  drive(o, 'POST', STDIN, 400, 3);
+  drive(o, 'POST', STDIN, 3000, 3);
   expect(orgWriteDecision(o, 'POST', CREATE, 1_000_000 + 3000).ok).toBe(true);
 });
 
 test('PT_ORG_PROC_IO_RATE=0 disables the process I/O ceiling; garbage keeps the default', () => {
   process.env.PT_ORG_PROC_IO_RATE = '0';
   expect(drive(org(), 'POST', STDIN, 1000, 2)).toBe(0);
-  process.env.PT_ORG_PROC_IO_RATE = '200/s';
-  expect(orgProcIoCounters().ratePerS).toBe(200);
+  process.env.PT_ORG_PROC_IO_RATE = 'lots';
+  expect(orgProcIoCounters().ratePerS).toBe(1000);
 });
 
 // The decision is applied in a Hono middleware no unit test reaches without the

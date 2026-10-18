@@ -26,8 +26,14 @@
 //                 PT_SBX_RPC_RATE / PT_SBX_RPC_BURST, 50 / 100) and, so a leaked
 //                 key cannot fan a flood across a thousand sandboxes, by an
 //                 org-wide process-I/O ceiling: PT_ORG_PROC_IO_RATE /
-//                 PT_ORG_PROC_IO_BURST, 200 / 400 — 2.5x the measured org peak
-//                 (79/s) and 10x the mutation rate. `0` disables.
+//                 PT_ORG_PROC_IO_BURST, 1000 / 2000. It was 200 / 400 (2.5x the
+//                 org peak of 79/s measured 2026-10-17). One org's interactive
+//                 agents reached 213/s on 2026-10-18 and were refused 5.5k times
+//                 in 10 minutes. A stdin call costs the database nothing now that
+//                 its audit row is folded per process (sandboxes.ts
+//                 auditProcIo), so the ceiling only has to stop a leaked key
+//                 fanning out across sandboxes; the per-sandbox guard (50/s)
+//                 still bounds each guest. `0` disables.
 //
 // Process READS (the stream, logs, list) are GETs and were never in either org
 // budget; they stay under the per-sandbox guard only.
@@ -36,8 +42,8 @@ import { envInt, rateCheck } from './rateLimit';
 import { orgMutationCheck } from './orgMutationLimit';
 
 /** Documented in OPS.md. */
-const DEFAULT_PROC_IO_RATE = 200;
-const DEFAULT_PROC_IO_BURST = 400;
+const DEFAULT_PROC_IO_RATE = 1000;
+const DEFAULT_PROC_IO_BURST = 2000;
 
 export const orgProcIoRatePerS = (): number => envInt('PT_ORG_PROC_IO_RATE', DEFAULT_PROC_IO_RATE);
 export const orgProcIoBurst = (): number => envInt('PT_ORG_PROC_IO_BURST', DEFAULT_PROC_IO_BURST);

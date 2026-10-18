@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRow } from '../procIoAuditFold';
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
@@ -2291,6 +2292,14 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   }
   bumpActivity(id);
   return { sbx, auth, id };
+}
+
+// stdin/resize audit is folded per process and window (procIoAuditFold.ts):
+// one row per call saturated the shared database on 2026-10-18.
+function auditProcIo(auth: AuthCtx, action: string, sbxId: string, handle: string, c: any): void {
+  const row = procIoAuditRow(action, sbxId, handle);
+  if (!row) return;
+  fireForget('audit', audit(auth, action, sbxId, c, { handle, calls_since_last_row: row.callsSinceLastRow, window_ms: PROC_IO_AUDIT_WINDOW_MS }));
 }
 
 // Handles are opaque to the control plane — the guest mints them (`p_<16 hex>`,
@@ -5186,7 +5195,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { r = await procStdin(t.sbx.id, handle, data, body.close); }
     catch (e: any) { return guestTransportError(c, e); }
     if (!r.ok) return procError(c, r);
-    fireForget('audit', audit(t.auth, 'sandbox.proc_stdin', t.id, c));
+    auditProcIo(t.auth, 'sandbox.proc_stdin', t.id, handle, c);
     return c.json({ written: r.written ?? 0, closed: body.close });
   })
 
@@ -5224,7 +5233,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { r = await procResize(t.sbx.id, handle, body.cols, body.rows); }
     catch (e: any) { return guestTransportError(c, e); }
     if (!r.ok) return procError(c, r);
-    fireForget('audit', audit(t.auth, 'sandbox.proc_resize', t.id, c));
+    auditProcIo(t.auth, 'sandbox.proc_resize', t.id, handle, c);
     return c.json({ ok: true, cols: body.cols, rows: body.rows });
   })
 
