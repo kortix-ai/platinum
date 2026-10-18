@@ -16,10 +16,12 @@
 //   3. the attachments point at the target's live replica, or at none, and the
 //      boot on the target places one (nodeReplicas.ts nodeBootEntry: it opens
 //      at head, which holds the barrier commit).
-//   4. a live replica on the target is given up to REHOME_CATCHUP_MS to apply
-//      the source replica's last change-log rows (applied_seq), so the guest
-//      reads its own writes when it resumes. Past that the move goes on: the
-//      rows still arrive (P2/P3 convergence), nothing is lost.
+//   4. a live replica on the target is given up to REHOME_CATCHUP_MS to hold
+//      the barrier (targetCaughtUp: head synced, or every change-log row of
+//      the source applied once they stop arriving), so the guest reads its
+//      own writes when it resumes. Past that the move goes on: the rows still
+//      arrive (P2/P3 convergence), and a write the guest makes meanwhile over
+//      a stale copy is merged with a conflict copy kept.
 //   5. where the target may not open a second replica of the volume (P1, no
 //      volNodeShareXnode), the source replica must be closed before the boot
 //      places one; the move waits for that close.
@@ -51,7 +53,7 @@ type SandboxRow = typeof sandboxes.$inferSelect;
 /** How long the barrier commit of one source replica may take. */
 export const REHOME_BARRIER_MS = 20_000;
 /** How long a live target replica is given to apply the source's last rows. */
-export const REHOME_CATCHUP_MS = 10_000;
+export const REHOME_CATCHUP_MS = 20_000;
 /** How long a move waits for a source replica to close where the target may not open a second one. */
 export const REHOME_CLOSE_WAIT_MS = 30_000;
 
@@ -160,24 +162,64 @@ async function enqueue(hostId: string, sandboxId: string | null, op: string, pay
   return id;
 }
 
+export type Barrier = { status: string; commitId?: string; headCommitId?: string; outcome?: string; doneAt?: number; srcMax?: number };
+
 /**
  * Commit a source replica now and wait for the merge: everything its guests
  * wrote is in head when it returns 'done'. Anything else is reported, never
  * thrown: the replica keeps its writes and commits them on its own cadence.
  */
-export async function replicaBarrier(r: ReplicaRow, timeoutMs = REHOME_BARRIER_MS): Promise<string> {
-  if (r.closedAt || (r.state !== 'open' && r.state !== 'opening')) return `skipped:${r.state}`;
+export async function replicaBarrier(r: ReplicaRow, timeoutMs = REHOME_BARRIER_MS): Promise<Barrier> {
+  if (r.closedAt || (r.state !== 'open' && r.state !== 'opening')) return { status: `skipped:${r.state}` };
   try {
     const id = await enqueue(r.hostId, null, 'volume.commit', { mountId: r.id, reason: 'move' });
     const { waitForCommand } = await import('../api/_helpers');
     const cmd = await waitForCommand(id, timeoutMs);
-    if (!cmd) return 'timeout';
-    if (cmd.status !== 'done') return `failed:${String(cmd.errorMessage ?? '').slice(0, 120)}`;
-    return 'done';
+    if (!cmd) return { status: 'timeout' };
+    if (cmd.status !== 'done') return { status: `failed:${String(cmd.errorMessage ?? '').slice(0, 120)}` };
+    const res = (cmd.result ?? {}) as any;
+    return { status: 'done', commitId: res.commitId || undefined, headCommitId: res.headCommitId || undefined, outcome: res.outcome || undefined,
+      doneAt: Date.now(), srcMax: await srcLogMax(r.volumeId, r.id) };
   } catch (e: any) {
-    return `error:${String(e?.message ?? e).slice(0, 120)}`;
+    return { status: `error:${String(e?.message ?? e).slice(0, 120)}` };
   }
 }
+
+const srcLogMax = async (volumeId: string, srcId: string): Promise<number> => {
+  const [m] = await db.execute(sql`SELECT max(seq)::bigint AS s FROM volume_drive_log WHERE volume_id = ${volumeId} AND mount_id = ${srcId}`) as Array<{ s: string | null }>;
+  return Number(m?.s ?? 0);
+};
+
+const commitSeq = async (id: string | null | undefined): Promise<number> => {
+  if (!id) return 0;
+  const [r] = await db.execute(sql`SELECT seq FROM volume_commits WHERE id = ${id}`) as Array<{ seq: string | number }>;
+  return Number(r?.seq ?? 0);
+};
+
+/**
+ * Whether the target replica holds everything the source replica wrote up to
+ * its barrier: it shows head as of the barrier (a sync), or it has applied
+ * every change-log row the source appended, the barrier commit's rows are in
+ * (a drive-log append trails its commit), and no row has arrived for
+ * REHOME_QUIET_MS. A guest that resumed before this could append to a stale
+ * copy of a file and win over the source's version.
+ */
+async function targetCaughtUp(volumeId: string, srcId: string, targetId: string, b: Barrier, headSeq: number,
+  st: { lastMax: number; since: number }): Promise<boolean> {
+  const t = await replicaById(targetId);
+  if (!t) return false;
+  if (headSeq && (await commitSeq(t.mountedCommitId)) >= headSeq) return true;
+  const max = await srcLogMax(volumeId, srcId);
+  if (max !== st.lastMax) { st.lastMax = max; st.since = Date.now(); return false; }
+  if (b.commitId && b.outcome && b.outcome !== 'noop') {
+    const [row] = await db.execute(sql`SELECT 1 AS x FROM volume_drive_log WHERE volume_id = ${volumeId} AND commit_id = ${b.commitId} LIMIT 1`) as Array<{ x: number }>;
+    if (!row) return false;
+  }
+  return Number(t.appliedSeq ?? 0) >= max && Date.now() - st.since >= REHOME_QUIET_MS;
+}
+
+/** How long the source's change-log rows must stay still before a target counts as caught up. */
+export const REHOME_QUIET_MS = 1_500;
 
 async function until(fn: () => Promise<boolean>, ms: number, step = 200): Promise<boolean> {
   const end = Date.now() + ms;
@@ -196,7 +238,7 @@ async function until(fn: () => Promise<boolean>, ms: number, step = 200): Promis
  * left to the boot's placement, which runs it private with its reason.
  */
 export async function rehomeNodeAttachments(sandboxId: string, targetHostId: string,
-  barriers: Map<string, Promise<string>> = new Map()): Promise<RehomeReport> {
+  barriers: Map<string, Promise<Barrier>> = new Map()): Promise<RehomeReport> {
   const t0 = Date.now();
   const rows = await nodeAttachmentsOf(sandboxId);
   const out: RehomeReport = { replicas: [], ms: 0 };
@@ -209,24 +251,23 @@ export async function rehomeNodeAttachments(sandboxId: string, targetHostId: str
   for (const [srcId, mine] of bySource) {
     const src = await replicaById(srcId);
     if (!src || src.hostId === targetHostId) continue;
-    const barrier = await (barriers.get(srcId) ?? replicaBarrier(src));
+    const b = await (barriers.get(srcId) ?? replicaBarrier(src));
+    const barrier = b.status;
+    const [vh] = await db.select({ head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, src.volumeId)).limit(1);
+    const headSeq = Math.max(await commitSeq(b.headCommitId), await commitSeq(vh?.head));
     const vol = { id: src.volumeId, orgId: src.orgId };
     const live = await liveReplicas(vol.id);
     const there = live.find((r) => r.hostId === targetHostId && r.state !== 'closing') ?? null;
-    // The source's last change-log row: what a live target replica must have applied.
-    const [mark] = await db.execute(sql`SELECT max(seq)::bigint AS s FROM volume_drive_log WHERE volume_id = ${vol.id} AND mount_id = ${src.id}`) as Array<{ s: string | null }>;
     const ids = mine.map((m) => m.id);
     await db.update(volumeMounts).set({ replicaId: there?.id ?? null, updatedAt: new Date() })
       .where(and(inArray(volumeMounts.id, ids), isNull(volumeMounts.unmountedAt), eq(volumeMounts.replicaId, src.id)));
     // Released only when no other attachment is served from it (releaseReplica checks).
     const released = await releaseReplica(src.id);
     let waited: string | null = null;
-    if (there && mark?.s != null) {
-      const need = Number(mark.s);
-      const ok = await until(async () => {
-        const r = await replicaById(there.id);
-        return !!r && Number(r.appliedSeq ?? 0) >= need;
-      }, REHOME_CATCHUP_MS);
+    if (there) {
+      // Quiet is counted from the barrier (it ran while the snapshot uploaded).
+      const st = { lastMax: b.srcMax ?? -1, since: b.doneAt ?? Date.now() };
+      const ok = await until(() => targetCaughtUp(vol.id, src.id, there.id, b, headSeq, st), REHOME_CATCHUP_MS);
       waited = ok ? 'caught_up' : 'catchup_timeout';
     } else if (!there) {
       const others = (await liveReplicas(vol.id)).filter((r) => r.hostId !== targetHostId);
@@ -341,7 +382,7 @@ export async function moveSandbox(sandboxId: string, to: MoveTargetSpec, opts: {
     booked = true;
   }
   await stampMove(sandboxId, { state: 'moving', from: fromHostId, to: targetHostId, at: new Date().toISOString(), by: opts.by ?? 'api' });
-  const barriers = new Map<string, Promise<string>>();
+  const barriers = new Map<string, Promise<Barrier>>();
   let stoppedAt = 0, startAt = 0;
   let rehome: RehomeReport | null = null;
   const sources = [...new Set(nodeRows.map((m) => m.replicaId).filter((x): x is string => !!x))];
@@ -351,7 +392,7 @@ export async function moveSandbox(sandboxId: string, to: MoveTargetSpec, opts: {
       targetHostId, keepStopped: !running,
       afterStop: () => {
         stoppedAt = Date.now();
-        for (const id of sources) barriers.set(id, replicaById(id).then((r) => (r ? replicaBarrier(r) : 'gone')));
+        for (const id of sources) barriers.set(id, replicaById(id).then((r) => (r ? replicaBarrier(r) : { status: 'gone' })));
       },
       beforeStart: async (tgt) => {
         const t = Date.now();

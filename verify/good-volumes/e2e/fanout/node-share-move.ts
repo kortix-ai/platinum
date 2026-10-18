@@ -171,8 +171,9 @@ try {
     await sleep(SETTLE_MS);
     const after = await stats(writer);
     if (!(after.acked > before.acked)) fail('writer_stalled', { before, after });
-    const live = await exec(writer, 'pgrep -f "[w]riter.py" | head -1');
-    if (live !== pid) fail('alive', { was: pid, now: live });
+    // The same python process (its pid file is written once, at start).
+    const live = await exec(writer, `cat /root/writer.pid; kill -0 ${pid} 2>/dev/null && echo " alive"`);
+    if (live !== `${pid} alive`) fail('alive', { was: pid, now: live });
     for (const s of [writer, ...anchors]) { const d = await dState(s); if (d) fail('d_state', { sandbox: s, d }); }
     const m = await shareOf(writer);
     if (m.share_effective !== 'node') fail('share', m.share_fallback_reason);

@@ -41,6 +41,7 @@ const attach = (sbx: string, body: Record<string, unknown>) => app.request(`/v1/
 // holds while `holdClose` is set (a test that needs the replica to stay closing).
 let hostRunning = true;
 let holdClose = false;
+let commitResult: any = { outcome: 'noop' };
 const commits: Array<{ host: string; mountId: string }> = [];
 const hostLoop = (async () => {
   const { onVolCommandComplete } = await import('./hostApi');
@@ -55,7 +56,7 @@ const hostLoop = (async () => {
         if (c.op === 'volume.replica.open') result = { replicaId: c.payload.replica.replicaId, epoch: c.payload.replica.epoch, mountpoint: `/x/${c.payload.replica.volumeId}/mnt`, mountedCommitId: c.payload.replica.commit.commitId };
         if (c.op === 'volume.replica.close') result = { commit: null };
         if (c.op === 'volume.share.attach') result = { attachmentId: c.payload.attachmentId };
-        if (c.op === 'volume.commit') { commits.push({ host: c.host_id, mountId: c.payload.mountId }); result = { outcome: 'noop' }; }
+        if (c.op === 'volume.commit') { commits.push({ host: c.host_id, mountId: c.payload.mountId }); result = commitResult; }
         await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(result)}, finished_at = now() WHERE id = ${c.id}`;
         await onVolCommandComplete({ id: c.id, op: c.op, hostId: c.host_id, sandboxId: c.sandbox_id, payload: c.payload }, { status: 'done', result }, null);
       }
@@ -343,3 +344,33 @@ dbTest('relocation inputs: node attachments are counted apart from private mount
   expect(capacityRelocationEligible({ ...base, volumeMounts: 0, nodeAttachments: 1, nodeMayFollow: true })).toBe(true);
   expect(capacityRelocationEligible({ ...base, volumeMounts: await privateMountCount(s), nodeAttachments: 1, nodeMayFollow: true })).toBe(false);
 }, 30_000);
+
+dbTest('the catch-up waits for the barrier commit\'s change-log rows, which trail the commit (a lost append on Development)', async () => {
+  const v = await makeVolume();
+  const s1 = await sandbox(hostA);
+  await nodeAttach(s1, v);
+  const b1 = await sandbox(hostB);
+  await nodeAttach(b1, v);
+  const reps = await openReplicas(v.id, 2);
+  const ra = reps.find((r: any) => r.host_id === hostA)!, rb = reps.find((r: any) => r.host_id === hostB)!;
+  const c = newCommitId();
+  commitResult = { outcome: 'merged', commitId: c, headCommitId: v.head };
+  try {
+    await pg`UPDATE sandboxes SET state = 'migrating', host_id = ${hostB} WHERE id = ${s1}`;
+    // The target is at every row the source has so far; the barrier's own row lands 600 ms later.
+    const late = (async () => {
+      await Bun.sleep(600);
+      await pg`INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, mount_id)
+               VALUES (${v.id}, 91, ${'op91_' + v.id}, 'log', 'put', ${c}, ${sha('3')}, ${sha('4')}, ${ra.id})`;
+      await Bun.sleep(300);
+      await pg`UPDATE volume_node_replicas SET applied_seq = 91 WHERE id = ${rb.id}`;
+    })();
+    const t0 = Date.now();
+    const rep = await rehomeNodeAttachments(s1, hostB);
+    await late;
+    expect(rep.replicas[0]!.waited).toBe('caught_up');
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(900);
+  } finally {
+    commitResult = { outcome: 'noop' };
+  }
+}, 40_000);
