@@ -629,9 +629,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // in-flight create gate for a create that skips the spawn lock):
   // 1792320124440.
   //
+  // Moved for 0143 (volume_drive_log.stream_vid, the sequencer stream's link
+  // of a commit row to its writer's stream row): 1792331108952.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792320124440);
+  expect(finalMigration.folderMillis).toBe(1792331108952);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
