@@ -23,7 +23,21 @@ import { guestKernelCompatible } from './guestKernel';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 import { GENERAL_POOL } from './hostPools';
 
-export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
+export type MigrateOpts = {
+  targetHostId: string; keepStopped?: boolean;
+  /**
+   * Called once the box is stopped on the source (at once for a box that was
+   * stopped already), while its snapshot uploads. Not awaited: a node-share
+   * move (vol/nodeShareMove.ts) starts its replica barrier here.
+   */
+  afterStop?: () => void;
+  /**
+   * Awaited after the host pointer flips to the target and before the start
+   * there (only when the box was running and keepStopped is not set). A throw
+   * rolls the migration back like any other failure.
+   */
+  beforeStart?: (targetHostId: string) => Promise<void>;
+};
 
 // Cross-host S3 restore is safe only when every object is bound to one
 // immutable generation descriptor. Legacy rows intentionally remain nullable
@@ -448,6 +462,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // the dir; restored to 'stopped' (or 'starting') below.
     await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, sandboxId));
   }
+  try { opts.afterStop?.(); } catch (e: any) { console.warn(`[migrate] ${sandboxId}: afterStop: ${e?.message ?? e}`); }
 
   // Step 2: get the sandbox's bytes onto the target host.
   //
@@ -643,6 +658,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // the duration), restore 'stopped' now so callers don't see a
   // permanently-stuck 'migrating' row.
   if (startedRunning && !opts.keepStopped) {
+    if (opts.beforeStart) await opts.beforeStart(tgt.id);
     await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
     // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
     // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently

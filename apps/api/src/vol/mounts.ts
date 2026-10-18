@@ -10,7 +10,7 @@ import { hosts, sandboxes, templates, volumes, volumeMounts, volumeNodeReplicas,
 import { cfgBool, cfgNumber, K, volLimits, volPrewarmEnabled } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { resolveRef, resolveVolume, LIVE_MOUNT_STATES } from './service';
+import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
@@ -391,13 +391,31 @@ export async function waitForDepartingWriters(vol: { id: string; name: string },
   return true;
 }
 
-/** Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes' object store. */
-export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVolV: number; volFingerprint: string | null } {
+/** What a host needs to mount a set of volumes (scheduler.ts volGate). */
+export type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number };
+
+/** A host that reads format 2 (chunked) blocks advertises volChunkV >= this. */
+export const VOL_CHUNK_READ_V = 1;
+/** A host that writes them (chunks a format 2 volume's commits) advertises volChunkV >= this. */
+export const VOL_CHUNK_WRITE_V = 2;
+
+/** The heartbeat's volChunkV of a host row (hosts.metadata), 0 when absent. */
+export function hostChunkV(host: { metadata?: unknown } | null | undefined): number {
+  const v = Number((host?.metadata as Record<string, unknown> | null | undefined)?.volChunkV ?? 0);
+  return Number.isFinite(v) ? v : 0;
+}
+
+/**
+ * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
+ * object store, and one that reads chunked blocks when any is format 2.
+ */
+export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
   const fps = new Set(prepared.map((p) => p.vol.storageConfigFingerprint ?? ''));
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
-  return { minVolV: 1, volFingerprint: fp };
+  const chunked = prepared.some((p) => volumeFormat(p.vol) >= VOL_FORMAT_CHUNKED);
+  return { minVolV: 1, volFingerprint: fp, ...(chunked ? { minVolChunkV: VOL_CHUNK_READ_V } : {}) };
 }
 
 /**
@@ -459,17 +477,19 @@ export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }
 }
 
 /** The same requirement for an existing sandbox, from its live mount rows. */
-export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Promise<{ minVolV: number; volFingerprint: string | null }> {
-  const rows = await ex.select({ fp: volumes.storageConfigFingerprint }).from(volumeMounts)
+export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Promise<VolNeeds> {
+  const rows = await ex.select({ fp: volumes.storageConfigFingerprint, format: volumes.volFormat }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
   if (!rows.length) return { minVolV: 0, volFingerprint: null };
-  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null };
+  const chunked = rows.some((r: { format: number | null }) => volumeFormat({ volFormat: r.format }) >= VOL_FORMAT_CHUNKED);
+  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(chunked ? { minVolChunkV: VOL_CHUNK_READ_V } : {}) };
 }
 
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
-export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?: string | null } | null | undefined, needs: { minVolV: number; volFingerprint: string | null }): boolean {
+export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?: string | null; metadata?: unknown } | null | undefined, needs: VolNeeds): boolean {
   if (needs.minVolV <= 0) return true;
+  if ((needs.minVolChunkV ?? 0) > 0 && hostChunkV(host) < needs.minVolChunkV!) return false;
   return !!host && Number(host.volV ?? 0) >= needs.minVolV && (!needs.volFingerprint || host.volConfigFingerprint === needs.volFingerprint);
 }
 
@@ -539,6 +559,16 @@ export type VolPolicy = {
    * Never on a root disk. A host that predates it ignores the field.
    */
   prewarm?: boolean;
+  /**
+   * The volume's storage format, sent for format 2 (vol/chunks.ts): its
+   * blocks are mostly recipes, so the host looks for a recipe first when it
+   * reads one, and a host that writes them (volChunkV >= VOL_CHUNK_WRITE_V)
+   * commits changed blocks as recipes of chunks deduplicated through the
+   * chunk catalog. Such a mount has no write-behind and no fast ack: both
+   * store whole blocks. A host that predates it reads and writes whole
+   * blocks, which a format 2 volume holds as well.
+   */
+  format?: number;
 };
 
 /**
@@ -568,7 +598,7 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1): VolPolicy {
   const l2 = cfgBool(K.VOL_L2_ENABLED);
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -584,6 +614,11 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
+  if (format >= VOL_FORMAT_CHUNKED && !root) {
+    policy.format = VOL_FORMAT_CHUNKED;
+    policy.writeBehind = false;
+    policy.fastAck = false;
+  }
   if (root) {
     policy.backgroundMs = Math.max(policy.backgroundMs, ROOT_POLICY.backgroundMs);
     policy.minIntervalMs = Math.max(policy.minIntervalMs, cfgNumber(K.VOL_ROOT_MIN_INTERVAL_MS) || ROOT_POLICY.minIntervalMs);
@@ -594,8 +629,8 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
   return policy;
 }
 
-export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null): VolMount {
-  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/');
+export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1): VolMount {
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format);
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/'
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
   // Only a sub_path writer: its commits merge into a subtree no other child's
@@ -618,12 +653,12 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   };
 }
 
-/** Each volume's sync mode, for the payloads of these mount rows. */
-async function syncModesOf(rows: MountRow[], ex: Tx): Promise<Map<string, string>> {
+/** Each volume's sync mode and format, for the payloads of these mount rows. */
+async function syncModesOf(rows: MountRow[], ex: Tx): Promise<Map<string, { syncMode: string; volFormat: number | null }>> {
   const ids = [...new Set(rows.map((r) => r.volumeId))];
   if (!ids.length) return new Map();
-  const vs = await ex.select({ id: volumes.id, syncMode: volumes.syncMode }).from(volumes).where(inArray(volumes.id, ids));
-  return new Map(vs.map((v: { id: string; syncMode: string }) => [v.id, v.syncMode]));
+  const vs = await ex.select({ id: volumes.id, syncMode: volumes.syncMode, volFormat: volumes.volFormat }).from(volumes).where(inArray(volumes.id, ids));
+  return new Map(vs.map((v: { id: string; syncMode: string; volFormat: number | null }) => [v.id, { syncMode: v.syncMode, volFormat: v.volFormat }]));
 }
 
 
@@ -662,7 +697,9 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   const modes = await syncModesOf(rows, ex);
   const out: Array<VolMount | VolShareMount> = [];
   for (let row of rows) {
-    const mode = modes.get(row.volumeId);
+    const vinfo = modes.get(row.volumeId);
+    const mode = vinfo?.syncMode;
+    const format = vinfo ? volumeFormat(vinfo) : 1;
     if (row.shareEffective === 'node') {
       // A node attachment has no device to re-point: on its replica's host
       // it is listed as a share (vol/nodeReplicas.ts); anywhere else it runs
@@ -691,11 +728,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       // exactly what it boots on.
       const [updated] = await ex.update(volumeMounts).set({ state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() })
         .where(eq(volumeMounts.id, row.id)).returning();
-      const vm = volMountPayload(updated, ref, volV, mode);
+      const vm = volMountPayload(updated, ref, volV, mode, format);
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode);
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format);
       }
       out.push(vm);
       continue;
@@ -704,7 +741,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
       if (!c) continue;
       const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
-      if (ref) out.push(volMountPayload(row, ref, volV, mode));
+      if (ref) out.push(volMountPayload(row, ref, volV, mode, format));
       continue;
     }
     const at = await headRefFor(row, ex);
@@ -713,7 +750,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
-    out.push(volMountPayload(updated, at.ref, volV, mode));
+    out.push(volMountPayload(updated, at.ref, volV, mode, format));
   }
   return { volMounts: out, hasRw };
 }

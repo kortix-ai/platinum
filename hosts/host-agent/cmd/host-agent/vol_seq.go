@@ -77,6 +77,10 @@ type volSeqHost struct {
 
 var volSeq = &volSeqHost{reps: map[string]*volSeqRep{}, byRoot: map[string]*volSeqRep{}, wake: make(chan struct{})}
 
+// cursorKey is what the replica's applied cursor is kept under: its epoch
+// too (a replica reopened at a new epoch is back at its commit).
+func (r *volSeqRep) cursorKey() string { return fmt.Sprintf("%s.e%d", r.id, r.epoch) }
+
 // volSeqRep is one streaming replica of this host.
 type volSeqRep struct {
 	id, volumeID string
@@ -97,7 +101,9 @@ type volSeqRep struct {
 func (h *volSeqHost) init() {
 	h.once.Do(func() {
 		h.boot = volseq.NewBoot()
-		h.cursors = &volseq.FileCursors{Dir: filepath.Join(dataRoot, "vol-seq")}
+		// Stamped with this boot: an earlier boot's cursor describes copies a
+		// reboot took away with the replica's uncommitted state.
+		h.cursors = &volseq.FileCursors{Dir: filepath.Join(dataRoot, "vol-seq"), Stamp: vold.BootID()}
 		h.signal = make(chan struct{}, 1)
 		go h.fanOut()
 		go h.idleWatch()
@@ -192,7 +198,7 @@ func (h *volSeqHost) stop(r *volSeqRep, dropCursor bool) {
 	h.mu.Unlock()
 	r.prod.Close()
 	if dropCursor {
-		h.cursors.Drop(r.id)
+		h.cursors.Drop(r.cursorKey())
 	}
 	log.Printf("[host-agent] vol-seq: %s stopped streaming (epoch %d)", r.id, r.epoch)
 }
@@ -266,7 +272,7 @@ func (h *volSeqHost) start(ri vold.ReplicaInfo) {
 		Logf: log.Printf,
 	})
 	r.app = volseq.NewApplier(volseq.ApplierConfig{
-		ReplicaID: r.id, FS: fs, Versions: r.ver, Target: volSeqTarget{r}, Cursors: h.cursors, Logf: log.Printf,
+		ReplicaID: r.id, CursorKey: r.cursorKey(), FS: fs, Versions: r.ver, Target: volSeqTarget{r}, Cursors: h.cursors, Logf: log.Printf,
 		Read: func(ctx context.Context, after int64) ([]volseq.Entry, int64, bool, error) {
 			entries, last, more, err := volReadDriveLog(ctx, r.id, after)
 			if err != nil {
@@ -309,7 +315,7 @@ func (h *volSeqHost) collect() volseq.PullResp {
 	h.mu.Unlock()
 	resp := volseq.PullResp{Batches: []volseq.Batch{}, Cursors: map[string]int64{}}
 	for _, r := range reps {
-		if c, ok := h.cursors.Load(r.id); ok {
+		if c, ok := h.cursors.Load(r.cursorKey()); ok {
 			resp.Cursors[r.id] = c
 		}
 		if ops := r.prod.Pending(volSeqPullOps, volSeqPullBytes); len(ops) > 0 {

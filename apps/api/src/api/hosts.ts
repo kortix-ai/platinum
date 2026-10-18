@@ -64,7 +64,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -539,7 +539,7 @@ const HeartbeatBody = z.object({
   // volume.prewarm (vol/prewarm.ts): 1 once the host runs it. Sent on every
   // beat with volV; an agent that stops sending it stops being sent prewarms.
   volPrewarmV: z.number().int().min(0).max(1_000_000).optional(),
-  // Volume format 2 (volimg/chunked.go): 1 once the host reads chunked blocks
+  // Volume format 2 (vol/chunks.ts): 1 once the host reads chunked blocks
   // (recipes and packs), 2 once it also writes them. Sent on every beat with
   // volV; an agent that stops sending it stops getting format 2 volumes.
   volChunkV: z.number().int().min(0).max(1_000_000).optional(),
@@ -2881,6 +2881,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // Format 2: the chunk catalog a commit dedups its new chunks against
+  // (vol/chunks.ts), and where it stored them.
+  .post('/:id/vol/chunks/claim', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostClaimChunks(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/vol/chunks/stored', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostChunksStored(id, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
   .get('/:id/vol/meta/:kind/:sha', async (c) => {

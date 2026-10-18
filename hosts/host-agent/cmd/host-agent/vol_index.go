@@ -171,6 +171,9 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if base != nil && len(r.Adopt) > 0 {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
 	}
+	if r.Files {
+		res.Files = volChangedFiles(ops)
+	}
 	if r.DriveLog {
 		gone := map[string]bool{}
 		for _, a := range r.Adopt {
@@ -382,4 +385,24 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 		}
 	}
 	return files > 0
+}
+
+// volChangedFiles lists the regular files an index delta writes, with their
+// extents, once per inode (hard links share their data).
+func volChangedFiles(ops []volimg.EntryOp) []vold.FileExtents {
+	seen := map[uint64]bool{}
+	var out []vold.FileExtents
+	for _, op := range ops {
+		e := op.Entry
+		if op.Del || e == nil || e.Type != volimg.TypeFile || len(e.Extents) == 0 || seen[e.Ino] {
+			continue
+		}
+		seen[e.Ino] = true
+		fe := vold.FileExtents{Ino: e.Ino, Extents: make([]vold.FileExtent, len(e.Extents))}
+		for i, x := range e.Extents {
+			fe.Extents[i] = vold.FileExtent{FileOff: int64(x.FileOff), ImageOff: int64(x.ImageOff), Len: int64(x.Len)}
+		}
+		out = append(out, fe)
+	}
+	return out
 }

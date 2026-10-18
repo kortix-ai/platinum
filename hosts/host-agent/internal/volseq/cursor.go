@@ -9,11 +9,19 @@ import (
 )
 
 // FileCursors keeps each replica's applied cursor in a file of its own
-// (<Dir>/<replica>.cursor), so an agent that restarts takes up the stream
+// (<Dir>/<key>.cursor), so an agent that restarts takes up the stream
 // where it was: a push it already applied is then a no-op, and one it
 // missed a gap it reads from the log.
+//
+// Stamp (the kernel boot id) is written with each cursor, and a cursor of
+// another stamp is not one: after a reboot the replica is back at its
+// commit (vold drops what it held uncommitted), so what an earlier boot's
+// cursor says was applied may not be there. Such a replica starts again at
+// its next push, as a new one does; the change log and its sync bring what
+// came before.
 type FileCursors struct {
-	Dir string
+	Dir   string
+	Stamp string
 
 	mu sync.Mutex
 	m  map[string]int64
@@ -31,7 +39,16 @@ func (c *FileCursors) Load(id string) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	v, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	f := strings.Fields(string(b))
+	stamp := ""
+	if len(f) > 1 {
+		stamp = f[1]
+	}
+	if len(f) == 0 || stamp != c.Stamp {
+		_ = os.Remove(c.file(id)) // an earlier boot's (or torn): not this replica's state
+		return 0, false
+	}
+	v, err := strconv.ParseInt(f[0], 10, 64)
 	if err != nil || v < 0 {
 		return 0, false
 	}
@@ -56,7 +73,11 @@ func (c *FileCursors) Save(id string, v int64) {
 		return
 	}
 	tmp := c.file(id) + ".tmp"
-	if os.WriteFile(tmp, []byte(strconv.FormatInt(v, 10)), 0o600) == nil {
+	line := strconv.FormatInt(v, 10)
+	if c.Stamp != "" {
+		line += " " + c.Stamp
+	}
+	if os.WriteFile(tmp, []byte(line), 0o600) == nil {
 		_ = os.Rename(tmp, c.file(id))
 	}
 }

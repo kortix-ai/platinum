@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs/nodefstest"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 // volShareTestEnv gives a test its own data root, replica mount root and
@@ -27,6 +29,8 @@ func volShareTestEnv(t *testing.T) (mntRoot string) {
 	volShares = map[string]map[string]volShareAtt{}
 	volSharesMu.Unlock()
 	t.Cleanup(func() {
+		// Background remounts call the hooks restored below: let them finish.
+		volShareRemounts.Wait()
 		volSharesMu.Lock()
 		ids := make([]string, 0, len(volShareListeners))
 		for id := range volShareListeners {
@@ -113,10 +117,23 @@ func TestVolShareImageWithAnAttachmentNotServedHereColdBoots(t *testing.T) {
 	if gone := volShareDetachedFromImage("sbx_A", snap); gone != "" {
 		t.Fatalf("still served, but %q", gone)
 	}
-	// Drained to private (the boot no longer lists it), or moved to another replica.
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_1", MountPath: "/a"}})
-	if gone := volShareDetachedFromImage("sbx_A", snap); gone != "vm_1" {
-		t.Fatalf("moved replica: %q", gone)
+	if volShareMovedInImage("sbx_A", snap) {
+		t.Fatal("served from the same replica, but reads as moved")
+	}
+	// Served differently: another path, another subdir, read-only, another volume.
+	for name, b := range map[string]volShareAtt{
+		"path":     {AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/b"},
+		"subdir":   {AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids"},
+		"readonly": {AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", ReadOnly: true},
+		"volume":   {AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_2", MountPath: "/a"},
+	} {
+		volShareSet("sbx_A", []volShareAtt{b})
+		if gone := volShareDetachedFromImage("sbx_A", snap); gone != "vm_1" {
+			t.Fatalf("%s changed: %q", name, gone)
+		}
+		if volShareMovedInImage("sbx_A", snap) {
+			t.Fatalf("%s changed, but reads as moved", name)
+		}
 	}
 	volShareSet("sbx_A", nil)
 	if gone := volShareDetachedFromImage("sbx_A", snap); gone != "vm_1" {
@@ -125,6 +142,108 @@ func TestVolShareImageWithAnAttachmentNotServedHereColdBoots(t *testing.T) {
 	// An image with no shares never cold-boots for them.
 	if gone := volShareDetachedFromImage("sbx_A", t.TempDir()); gone != "" {
 		t.Fatalf("no image shares: %q", gone)
+	}
+}
+
+// P7: an attachment moved to another replica of the same volume (a
+// cross-host move rehomed it onto this host's replica) is still served, so
+// the memory image resumes, and it reads as moved, so its relay is mounted
+// again at once.
+func TestVolShareImageMovedToAnotherReplicaResumes(t *testing.T) {
+	volShareTestEnv(t)
+	snap := t.TempDir()
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids/a"}})
+	volShareSnapshot("sbx_A", snap)
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids/a"}})
+	if gone := volShareDetachedFromImage("sbx_A", snap); gone != "" {
+		t.Fatalf("moved replica cold-boots: %q", gone)
+	}
+	if !volShareMovedInImage("sbx_A", snap) {
+		t.Fatal("moved replica does not read as moved")
+	}
+}
+
+// The image's share record travels in the S3 sidecar, so the host that
+// resumes a memory image elsewhere reads the same record.
+func TestVolShareRecordTravelsInTheSidecar(t *testing.T) {
+	volShareTestEnv(t)
+	src := t.TempDir()
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a"}})
+	volShareSnapshot("sbx_A", src)
+	rec, err := os.ReadFile(filepath.Join(src, volShareSnapFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []struct {
+		name     string
+		typeflag byte
+		body     string
+	}{
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
+		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
+		{volShareSnapFile, tar.TypeReg, string(rec)},
+	}
+	dst := t.TempDir()
+	if err := untarBytesInto(tarBody(t, entries), dst); err != nil {
+		t.Fatalf("sidecar with the share record rejected: %v", err)
+	}
+	got := volShareImage(dst)
+	if len(got) != 1 || got[0].ReplicaID != "vnr_1" || got[0].MountPath != "/a" {
+		t.Fatalf("share record after the sidecar: %+v", got)
+	}
+	found := false
+	for _, n := range optionalSidecarFileNames {
+		found = found || n == volShareSnapFile
+	}
+	if !found {
+		t.Fatal("vol-shares.json is not packed into the sidecar")
+	}
+}
+
+// A moved image's shares are mounted again within volShareMovedRemounts,
+// not after the 3 s settle of a same-host resume.
+func TestVolShareMovedImageRemountsPromptly(t *testing.T) {
+	volShareTestEnv(t)
+	snap := t.TempDir()
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a"}})
+	volShareSnapshot("sbx_A", snap)
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_1", MountPath: "/a"}})
+	oldSched, oldSettle := volShareMovedRemounts, volShareRemountSettle
+	volShareMovedRemounts = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	volShareRemountSettle = time.Hour
+	t.Cleanup(func() { volShareMovedRemounts, volShareRemountSettle = oldSched, oldSettle })
+	var mu sync.Mutex
+	var mounts []time.Time
+	volShareGuestFn = func(_ context.Context, _ string, r volGuestReq, _ time.Duration) (volGuestResp, error) {
+		if r.Op == "vol_share_mount" {
+			mu.Lock()
+			mounts = append(mounts, time.Now())
+			mu.Unlock()
+		}
+		return volGuestResp{OK: true}, nil
+	}
+	volReportFn = func(context.Context, string, vold.MountReport) error { return nil }
+	t0 := time.Now()
+	volAfterRestore("sbx_A", snap)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(mounts)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("moved image: %d remounts within 2 s", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	first := mounts[0].Sub(t0)
+	mu.Unlock()
+	if first > time.Second {
+		t.Fatalf("first remount after %v", first)
 	}
 }
 

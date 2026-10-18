@@ -63,6 +63,8 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
   'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
   'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
+  'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',
+  'hosts.ts:POST:/:id/vol/chunks/stored': 'machine channel — where a format 2 commit stored a pack of chunks; recorded in volume_chunks',
   // Volume data-plane traffic from a user credential.
   'volumes.ts:POST:/:v/heartbeat': 'a temporary volume\'s keep-alive every 30 s; one row each would bury the log',
   'volumes.ts:PUT:/:v/files/upload/:uploadId/blocks/:sha': 'one request per MiB of an upload; the plan and the commit are audited',

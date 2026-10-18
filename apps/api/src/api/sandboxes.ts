@@ -1428,6 +1428,12 @@ export async function startWhenRelocated(
     return;
   }
   console.warn(`[start] ${id}: re-placed on ${o.targetHostId} after a slow S3 stop-snap fetch — starting`);
+  // Node attachments follow onto the target's replica (P7, vol/nodeShareMove.ts).
+  const nsm = await import('../vol/nodeShareMove');
+  if ((await nsm.nodeAttachmentsOf(id)).length) {
+    const rh = await nsm.rehomeNodeAttachments(id, o.targetHostId).catch((e: any) => ({ error: String(e?.message ?? e) }));
+    console.log(`[start] ${id}: node attachments rehomed onto ${o.targetHostId}: ${JSON.stringify(rh)}`);
+  }
   const res = await asCaller(auth).request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
   if (res.status >= 400 && res.status !== 409) {
     console.warn(`[start-after-relocation] ${id}: /start answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -6251,6 +6257,51 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // ── node share move (docs/internal/volume-node-share-plan.md, P7) ──
+  // POST /:id/move {to?: 'replica' | <host id>}: pause, resume on another host,
+  // and bring the node attachments back on that host's replica of their volume
+  // (vol/nodeShareMove.ts). 'replica' (the default) picks the host with a live
+  // replica of the sandbox's volumes; naming a host is an operator action, as
+  // for /migrate. Holds the response until the move ends, at most ~55 s
+  // (?wait=0 not at all), then answers 202 with state 'moving' while it goes on;
+  // the outcome is in metadata.nodeShareMove.
+  .post('/:id/move', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { to?: unknown } | null;
+    const toRaw = body?.to == null ? 'replica' : String(body.to);
+    const { sbx } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const admin = auth?.role === 'admin';
+    if (toRaw !== 'replica' && !admin) return c.json({ error: 'forbidden — naming a target host is an operator (admin) action; use to: "replica"', code: 'forbidden' }, 403);
+    const nsm = await import('../vol/nodeShareMove');
+    if (!admin && !(await import('../config')).volNodeShareEnabled(sbx.orgId)) {
+      return c.json({ error: 'moves are available with node share', code: 'not_enabled' }, 409);
+    }
+    const to: import('../vol/nodeShareMove').MoveTargetSpec = toRaw === 'replica' ? 'replica' : { hostId: toRaw };
+    try {
+      await nsm.planMove(sbx, to); // refuse up front, before anything changes
+    } catch (e: any) {
+      if (e instanceof nsm.MoveRefused) return c.json({ error: e.message, code: e.code }, e.status);
+      throw e;
+    }
+    await audit(auth, 'sandbox.move', id, c);
+    const run = nsm.moveSandbox(id, to, { by: admin ? 'admin' : 'api' });
+    const settled = run.then((r) => ({ r }), (e: any) => ({ e }));
+    run.catch((e: any) => console.warn(`[move] ${id}: ${e?.message ?? e}`));
+    const waitMs = c.req.query('wait') === '0' ? 0 : 55_000;
+    const out = await Promise.race([settled, Bun.sleep(waitMs).then(() => null)]);
+    if (!out) return c.json({ id, state: 'moving' }, 202);
+    if ('e' in out) {
+      const e = out.e;
+      if (e instanceof nsm.MoveRefused) return c.json({ error: e.message, code: e.code }, e.status);
+      return c.json({ error: `move failed: ${e?.message ?? e}`, code: 'move_failed' }, 409);
+    }
+    const r = out.r;
+    return c.json({ id, state: r.state, ms: r.ms, phases: r.phases,
+      ...(admin ? { from_host_id: r.from_host_id, host_id: r.to_host_id, rehome: r.rehome } : {}) });
+  })
+
   // ── stop / start lifecycle (identity preserved) ──
   .post('/:id/stop', async (c) => {
     const auth = c.get('auth');
@@ -6642,10 +6693,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // relocate through the S3 stop-snap only when it refuses and relocation is
       // provably lossless (startCapacityRelocation.ts).
       let capacityRefused = false;
+      // P7: node attachments do not pin (vol/nodeShareMove.ts); private mounts do.
+      const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
+      const nodeAttachments = nsm ? (await nsm.nodeAttachmentsOf(id)).length : 0;
+      const privateMounts = nsm ? await nsm.privateMountCount(id) : 0;
       // Never book a wedged source: the box is leaving it regardless.
       if (!wedged && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
-        volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
+        volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
+        gpus: sbx.gpus ?? 0,
       })) {
         const src = await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
@@ -6696,6 +6752,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // keeps a heartbeat race from handing it back while this request is
             // in flight. A conflicting live host is otherwise a top candidate.
             excludeHostIds: [sbx.hostId!],
+            // A capacity relocation of a box with node attachments (P7) lands
+            // only on a host that resumes a memory image whose share moved,
+            // and prefers the hosts with a replica of its volumes.
+            ...(capacityRefused && nodeAttachments ? await (async () => {
+              const { VOL_V_SHARE_MOVE } = await import('../vol/meta');
+              const rows = await nsm!.nodeAttachmentsOf(id);
+              const reps = await nsm!.replicaHostsOf([...new Set(rows.map((m) => m.volumeId))]);
+              const prefer = [...new Set(reps.filter((r) => r.state === 'open' && r.hostId !== sbx.hostId).map((r) => r.hostId))];
+              return { minVolV: Math.max(volNeeds.minVolV, VOL_V_SHARE_MOVE), ...(prefer.length ? { preferHostIds: prefer } : {}) };
+            })() : {}),
             // This /start path has no rsync fallback: fetch_snap reads CAS refs
             // from S3. Filter capability before schedule() books capacity.
             requireS3Configured: true,
@@ -6774,6 +6840,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (!moved.length) throw new Error('sandbox relocation claim changed before host handoff');
           reservedTarget = null; // the sandbox now owns schedule()'s booking
           invalidateSbx(id);
+          // Node attachments follow onto the target's replica (P7).
+          if (nodeAttachments) {
+            const rh = await nsm!.rehomeNodeAttachments(id, sched.hostId).catch((e: any) => ({ error: String(e?.message ?? e) }));
+            console.log(`[start] ${id}: node attachments rehomed onto ${sched.hostId}: ${JSON.stringify(rh)}`);
+          }
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
             + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {

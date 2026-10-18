@@ -66,6 +66,21 @@ export function mapSegmentRaw(raw: Uint8Array): Buffer {
   return out.subarray(0, m * 32);
 }
 
+/**
+ * The packs a format 2 recipe ("PTVR", volimg/chunked.go) names, as raw
+ * 32-byte records: what GC needs of it. Layout: magic, u16 version, u16
+ * flags, u32 nPacks, nPacks x 32-byte sha, then the chunks and spans.
+ */
+export function recipePacksRaw(raw: Uint8Array): Buffer {
+  const buf = Buffer.from(decodeEnvelope(raw));
+  if (buf.length < 12 || buf.toString('latin1', 0, 4) !== 'PTVR') throw new Error('recipe: bad magic');
+  const v = buf.readUInt16LE(4);
+  if (v !== 1) throw new Error(`recipe: unsupported version ${v}`);
+  const n = buf.readUInt32LE(8);
+  if (n > 4096 || 12 + n * 32 > buf.length) throw new Error('recipe: truncated');
+  return buf.subarray(12, 12 + n * 32);
+}
+
 /** Page and ino-page shas named by an index root ("PTVI"). */
 export function parseIndexRoot(raw: Uint8Array): { pages: string[]; inoPages: string[]; entryCount: number } {
   const buf = decodeEnvelope(raw);

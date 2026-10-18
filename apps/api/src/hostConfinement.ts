@@ -114,6 +114,10 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',
   'POST /internal/hosts/:hostId/vol/blocks/flushed',
   'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
+  // Format 2 (vol/chunks.ts): the chunk catalog a commit claims its new
+  // chunks in, and where it stored them.
+  'POST /internal/hosts/:hostId/vol/chunks/claim',
+  'POST /internal/hosts/:hostId/vol/chunks/stored',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

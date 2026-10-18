@@ -1,0 +1,181 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// Volume format 2 for the daemon: a commit's changed blocks become recipes of
+// chunks (volimg.WriteChunked), deduplicated through the control plane's
+// chunk catalog (apps/api/src/vol/chunks.ts).
+
+// volChunker is the daemon's vold.ChunkWriter.
+type volChunker struct {
+	st  volimg.ChunkWriteStore
+	cat func(volumeID string) volimg.ChunkCatalog // nil: no catalog
+}
+
+func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.ChunkedResult, error) {
+	shas := make(map[int64]volimg.SHA, len(r.Blocks))
+	blocks := make([]int64, 0, len(r.Blocks))
+	for blk, s := range r.Blocks {
+		shas[blk] = volimg.SHA(s)
+		blocks = append(blocks, blk)
+	}
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+	files := make([]volimg.FileExtents, 0, len(r.Files))
+	for _, f := range r.Files {
+		fe := volimg.FileExtents{Ino: f.Ino, Extents: make([]volimg.Extent, 0, len(f.Extents))}
+		for _, x := range f.Extents {
+			if x.FileOff < 0 || x.ImageOff < 0 || x.Len <= 0 {
+				continue
+			}
+			fe.Extents = append(fe.Extents, volimg.Extent{FileOff: uint64(x.FileOff), ImageOff: uint64(x.ImageOff), Len: uint64(x.Len)})
+		}
+		files = append(files, fe)
+	}
+	var cat volimg.ChunkCatalog
+	if c.cat != nil {
+		cat = c.cat(r.VolumeID)
+	}
+	logf := func(format string, a ...any) {
+		log.Printf("[vold] chunked %s/%s: "+format, append([]any{r.VolumeID, r.CommitID}, a...)...)
+	}
+	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{
+		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf,
+		Plan: volimg.ChunkPlanIn{
+			Blocks: blocks, Files: files, Dirty: r.Dirty,
+			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
+			Base: func(blk int64) (*volimg.Recipe, error) {
+				b := r.Base[blk]
+				if b.IsZero() {
+					return nil, nil
+				}
+				rec, err := c.st.GetRecipe(ctx, r.Org, b.String())
+				if err != nil {
+					if !errors.Is(err, volimg.ErrNotFound) {
+						// Only dedup is lost: the block's unchanged units are
+						// stored again as pieces.
+						logf("base recipe of block %d: %v", blk, err)
+					}
+					return nil, nil
+				}
+				return rec, nil
+			},
+		},
+	})
+	return vold.ChunkedResult{
+		Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs,
+		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
+		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
+		PlanMs: res.PlanDur.Milliseconds(), WaitMs: res.WaitDur.Milliseconds(),
+	}, err
+}
+
+// volCatalog is the control plane's chunk catalog for one volume's commits.
+type volCatalog struct{ volumeID string }
+
+type volCatChunk struct {
+	Sha string `json:"sha"`
+	Raw uint32 `json:"raw"`
+}
+
+type volCatRef struct {
+	Sha      string `json:"sha"`
+	Pack     string `json:"pack"`
+	Off      uint64 `json:"off"`
+	Stored   uint32 `json:"stored"`
+	FrameRaw uint32 `json:"frameRaw"`
+	At       uint32 `json:"at"`
+	Raw      uint32 `json:"raw"`
+}
+
+func volCatRefOf(r volimg.ChunkRef) volCatRef {
+	return volCatRef{Sha: r.Sha.String(), Pack: r.Pack.String(), Off: r.Off, Stored: r.Stored, FrameRaw: r.FrameRaw, At: r.At, Raw: r.Raw}
+}
+
+func (r volCatRef) ref() (volimg.ChunkRef, error) {
+	sha, err := volimg.ParseSHA(r.Sha)
+	if err != nil {
+		return volimg.ChunkRef{}, err
+	}
+	pack, err := volimg.ParseSHA(r.Pack)
+	if err != nil {
+		return volimg.ChunkRef{}, err
+	}
+	return volimg.ChunkRef{Sha: sha, Pack: pack, Off: r.Off, Stored: r.Stored, FrameRaw: r.FrameRaw, At: r.At, Raw: r.Raw}, nil
+}
+
+// volCatalogTimeout bounds one catalog call: the catalog is a hint, and a
+// commit that waits longer stores its chunks without it.
+const volCatalogTimeout = 15 * time.Second
+
+func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chunks []volimg.CatalogChunk, gone []volimg.SHA) ([]volimg.CatalogEntry, error) {
+	body := struct {
+		VolumeID string        `json:"volumeId"`
+		Upload   string        `json:"upload"`
+		Chunks   []volCatChunk `json:"chunks"`
+		Gone     []string      `json:"gone"`
+	}{VolumeID: volumeID, Upload: upload, Chunks: make([]volCatChunk, len(chunks)), Gone: make([]string, len(gone))}
+	for i, ch := range chunks {
+		body.Chunks[i] = volCatChunk{Sha: hex.EncodeToString(ch.Sha[:]), Raw: ch.Raw}
+	}
+	for i, g := range gone {
+		body.Gone[i] = g.String()
+	}
+	var out struct {
+		Chunks []struct {
+			Sha   string     `json:"sha"`
+			State string     `json:"state"`
+			Ref   *volCatRef `json:"ref"`
+		} `json:"chunks"`
+	}
+	if err := volPost(ctx, volPath("chunks/claim"), body, &out, volCatalogTimeout); err != nil {
+		return nil, err
+	}
+	res := make([]volimg.CatalogEntry, 0, len(out.Chunks))
+	for _, e := range out.Chunks {
+		sha, err := volimg.ParseSHA(e.Sha)
+		if err != nil {
+			return nil, fmt.Errorf("catalog answered a bad sha %q", e.Sha)
+		}
+		ce := volimg.CatalogEntry{Sha: sha, State: e.State}
+		if e.State == volimg.CatalogStored {
+			if e.Ref == nil {
+				continue // left out: the chunk is ours to store
+			}
+			if ce.Ref, err = e.Ref.ref(); err != nil || ce.Ref.Sha != sha {
+				continue
+			}
+		}
+		res = append(res, ce)
+	}
+	return res, nil
+}
+
+func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, refs []volimg.ChunkRef) error {
+	for len(refs) > 0 {
+		n := min(len(refs), 4096)
+		body := struct {
+			VolumeID string      `json:"volumeId"`
+			Upload   string      `json:"upload"`
+			Refs     []volCatRef `json:"refs"`
+		}{VolumeID: volumeID, Upload: upload, Refs: make([]volCatRef, n)}
+		for i, r := range refs[:n] {
+			body.Refs[i] = volCatRefOf(r)
+		}
+		if err := volPost(ctx, volPath("chunks/stored"), body, nil, volCatalogTimeout); err != nil {
+			return err
+		}
+		refs = refs[n:]
+	}
+	return nil
+}
