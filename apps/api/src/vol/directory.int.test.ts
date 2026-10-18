@@ -17,15 +17,20 @@ const pg = intPg();
 // Crockford base32, as VOLUME_ID_RE requires: an I, L, O or U would make the
 // ids below plain names and their lookups 404.
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-const RUN = Array.from({ length: 26 }, () => CROCKFORD[Math.floor(Math.random() * 32)]).join('');
+// 25 random characters; each id below adds its own fixed 26th. The ids used
+// to share 25 and take the 26th from RUN for HERE only, so 2 runs in 32 drew
+// an F or a G and HERE became FAR (the lookup by id found the local volume:
+// 200, not 409) or GONE (the reconcile saw a live volume and kept the row).
+const RUN = Array.from({ length: 25 }, () => CROCKFORD[Math.floor(Math.random() * 32)]).join('');
 const ACTOR = 'directory-int-test';
 const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.ORG_OVERRIDES, K.REGIONS] as const;
 let snapshot: any[] = [];
 let ORG = '';
 let TPL = '';
-const HERE = `vol_${RUN}`;            // a local volume of this region (us-east)
-const FAR = `vol_${RUN.slice(0, 25)}F`; // lives in eu-west: only a directory row here
-const GONE = `vol_${RUN.slice(0, 25)}G`; // a directory row of this region whose volume is gone
+const HERE = `vol_${RUN}H`;   // a local volume of this region (us-east)
+const FAR = `vol_${RUN}F`;    // lives in eu-west: only a directory row here
+const GONE = `vol_${RUN}G`;   // a directory row of this region whose volume is gone
+const SHADOW = `vol_${RUN}D`; // HERE's name, in eu-west: the local volume must win
 const forwarded: Array<{ path: string; body: any }> = [];
 let eu: ReturnType<typeof Bun.serve> | null = null;
 
@@ -54,7 +59,7 @@ beforeAll(async () => {
            VALUES (${FAR}, ${ORG}, 'far-vol', 'eu-west', now()),
                   (${GONE}, ${ORG}, 'gone-vol', 'us-east', now()),
                   -- the same name as the local volume, in another region: local wins
-                  (${'vol_' + RUN.slice(0, 25) + 'D'}, ${ORG}, 'here-vol', 'eu-west', now())`;
+                  (${SHADOW}, ${ORG}, 'here-vol', 'eu-west', now())`;
 });
 
 afterAll(async () => {
