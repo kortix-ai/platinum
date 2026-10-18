@@ -1,0 +1,559 @@
+package volimg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The format 2 commit writer: plans the changed blocks (chunkplan.go), asks
+// the chunk catalog which chunks the org already stores, packs and uploads
+// the rest, and stores each block's recipe.
+//
+// Catalog first: one claim per batch of new chunks, instead of a HEAD per
+// chunk. The catalog answers each chunk with where it is stored (the writer
+// claims that pack, as a block is claimed on dedup), that this upload is to
+// store it, or that another upload is storing it right now. Ten sessions
+// that commit the same files at the same moment share them this way: each
+// stores the chunks it was first to claim and waits, a bounded time, for
+// the others'. The catalog is only ever a hint. A pack it names that is gone
+// is reported and the chunk stored again; a catalog that cannot be reached
+// costs dedup, not the commit.
+
+// Catalog states of a chunk.
+const (
+	CatalogStored  = "stored"
+	CatalogMine    = "mine"
+	CatalogPending = "pending"
+)
+
+// CatalogChunk is one chunk a writer asks the catalog about.
+type CatalogChunk struct {
+	Sha SHA
+	Raw uint32
+}
+
+// CatalogEntry is the catalog's answer for one chunk. Ref is set when the
+// chunk is stored.
+type CatalogEntry struct {
+	Sha   SHA
+	State string
+	Ref   ChunkRef
+}
+
+// ChunkCatalog is the control plane's per-org chunk catalog.
+type ChunkCatalog interface {
+	// Claim answers each chunk; rows naming a pack in gone are dropped
+	// first (the writer found it missing). Chunks the answer leaves out
+	// are the writer's to store.
+	Claim(ctx context.Context, org, volumeID, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error)
+	// Stored records where an upload stored chunks.
+	Stored(ctx context.Context, org, volumeID, upload string, refs []ChunkRef) error
+}
+
+// ChunkWriteStore is the store a format 2 commit writes to.
+type ChunkWriteStore interface {
+	ChunkStore
+	Put(ctx context.Context, org string, raw []byte) (string, bool, error)
+}
+
+// ChunkedWrite is one commit's format 2 write.
+type ChunkedWrite struct {
+	Org, VolumeID string
+	// Upload names this write to the catalog (the commit id): a retry
+	// of the same commit owns the same chunks.
+	Upload  string
+	Store   ChunkWriteStore
+	Catalog ChunkCatalog // nil: dedup only within the commit and the base
+	Plan    ChunkPlanIn  // Plan.New is the writer's
+	// Shas are the planned blocks' shas, the keys their recipes go under.
+	Shas map[int64]SHA
+	// Parallel bounds pack and recipe uploads (default 8).
+	Parallel int
+	// PendingWait bounds the wait for chunks another upload is storing
+	// (default 30 s); past it the writer stores them itself.
+	PendingWait time.Duration
+	Logf        func(format string, a ...any)
+}
+
+// ChunkedResult describes one format 2 write.
+type ChunkedResult struct {
+	Plan          ChunkPlanStats
+	Recipes       int
+	RawBlocks     int // blocks stored whole after a plan failed its check
+	Packs         int
+	NewChunks     int // stored by this write
+	DedupChunks   int // found stored (catalog) or inherited
+	WaitedChunks  int // another upload stored them while this one waited
+	NewBytes      int64
+	UploadedBytes int64 // packs, recipes and any whole blocks
+	CatalogErrors int
+	PlanDur       time.Duration
+	WaitDur       time.Duration
+	TotalDur      time.Duration
+}
+
+const (
+	chunkBatchBytes  = 32 << 20
+	catalogClaimMax  = 4096
+	pendingPollEvery = 300 * time.Millisecond
+)
+
+type chunkWriter struct {
+	w   *ChunkedWrite
+	ctx context.Context
+	res ChunkedResult
+
+	mu      sync.Mutex
+	refs    map[int]ChunkRef // plan chunk -> where it is stored
+	pending []int
+	gone    map[SHA]bool
+	claimed map[SHA]error // packs claimed for this write
+	plan    *ChunkPlan
+
+	batch      []batchChunk
+	batchBytes int
+	pb         *PackBuilder
+	pbIdx      map[SHA][]int
+
+	uploads sync.WaitGroup
+	upSem   chan struct{}
+	upErr   atomic.Pointer[error]
+	catErrs atomic.Int64
+	// uploadedBytes: pack bytes, counted as the uploads seal them.
+	uploadedBytes atomic.Int64
+}
+
+type batchChunk struct {
+	idx int
+	sha SHA
+	raw []byte
+}
+
+// WriteChunked stores one commit's changed blocks in format 2.
+func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
+	t0 := time.Now()
+	if w.Parallel <= 0 {
+		w.Parallel = 8
+	}
+	if w.PendingWait <= 0 {
+		w.PendingWait = 30 * time.Second
+	}
+	if w.Logf == nil {
+		w.Logf = func(string, ...any) {}
+	}
+	cw := &chunkWriter{w: &w, ctx: ctx, refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
+		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
+	in := w.Plan
+	in.New = func(idx int, sha SHA, raw []byte) error {
+		cw.batch = append(cw.batch, batchChunk{idx: idx, sha: sha, raw: append([]byte(nil), raw...)})
+		cw.batchBytes += len(raw)
+		if cw.batchBytes >= chunkBatchBytes {
+			return cw.flushBatch()
+		}
+		return cw.upErrNow()
+	}
+	plan, err := PlanChunks(in)
+	cw.res.PlanDur = time.Since(t0)
+	if err != nil {
+		cw.uploads.Wait()
+		return cw.res, err
+	}
+	cw.plan = plan
+	cw.res.Plan = plan.Stats
+	for i, c := range plan.Chunks {
+		if c.Inherited {
+			cw.refs[i] = c.Ref
+			cw.res.DedupChunks++
+		}
+	}
+	if err := cw.flushBatch(); err != nil {
+		cw.uploads.Wait()
+		return cw.res, err
+	}
+	cw.finishPack()
+	cw.uploads.Wait()
+	if err := cw.upErrNow(); err != nil {
+		return cw.res, err
+	}
+	tw := time.Now()
+	if err := cw.resolvePending(); err != nil {
+		cw.uploads.Wait()
+		return cw.res, err
+	}
+	cw.res.WaitDur = time.Since(tw)
+	if err := cw.writeRecipes(); err != nil {
+		return cw.res, err
+	}
+	cw.res.TotalDur = time.Since(t0)
+	cw.res.CatalogErrors = int(cw.catErrs.Load())
+	cw.res.UploadedBytes += cw.uploadedBytes.Load()
+	return cw.res, nil
+}
+
+func (cw *chunkWriter) upErrNow() error {
+	if p := cw.upErr.Load(); p != nil {
+		return *p
+	}
+	return cw.ctx.Err()
+}
+
+// flushBatch asks the catalog about the batch and packs what is this
+// write's to store.
+func (cw *chunkWriter) flushBatch() error {
+	batch := cw.batch
+	cw.batch, cw.batchBytes = nil, 0
+	if len(batch) == 0 {
+		return cw.upErrNow()
+	}
+	req := make([]CatalogChunk, len(batch))
+	for i, c := range batch {
+		req[i] = CatalogChunk{Sha: c.sha, Raw: uint32(len(c.raw))}
+	}
+	states := cw.claim(req)
+	for _, c := range batch {
+		e, ok := states[c.sha]
+		switch {
+		case ok && e.State == CatalogStored && e.Ref.Raw == uint32(len(c.raw)) && e.Ref.validate() == nil && cw.claimPack(e.Ref.Pack) == nil:
+			cw.setRef(c.idx, e.Ref)
+			cw.res.DedupChunks++
+		case ok && e.State == CatalogPending:
+			cw.pending = append(cw.pending, c.idx)
+		default:
+			cw.addToPack(c.idx, c.sha, c.raw)
+		}
+	}
+	return cw.upErrNow()
+}
+
+// claim asks the catalog about chunks; anything it cannot answer is this
+// write's to store.
+func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
+	out := map[SHA]CatalogEntry{}
+	if cw.w.Catalog == nil {
+		return out
+	}
+	for len(req) > 0 {
+		n := min(len(req), catalogClaimMax)
+		got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
+		if err != nil {
+			cw.catErrs.Add(1)
+			cw.w.Logf("chunk catalog claim of %d chunks: %v; storing them without it", n, err)
+		}
+		for _, e := range got {
+			out[e.Sha] = e
+		}
+		req = req[n:]
+	}
+	return out
+}
+
+func (cw *chunkWriter) goneList() []SHA {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	out := make([]SHA, 0, len(cw.gone))
+	for p := range cw.gone {
+		out = append(out, p)
+	}
+	return out
+}
+
+// claimPack claims a pack the catalog named, once per write.
+func (cw *chunkWriter) claimPack(p SHA) error {
+	cw.mu.Lock()
+	err, done := cw.claimed[p]
+	cw.mu.Unlock()
+	if done {
+		return err
+	}
+	err = cw.w.Store.ClaimPack(cw.ctx, cw.w.Org, p)
+	cw.mu.Lock()
+	cw.claimed[p] = err
+	if errors.Is(err, ErrNotFound) {
+		cw.gone[p] = true
+	}
+	cw.mu.Unlock()
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		cw.w.Logf("claim pack %s: %v; storing its chunks again", p, err)
+	}
+	return err
+}
+
+func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
+	cw.mu.Lock()
+	cw.refs[idx] = r
+	cw.mu.Unlock()
+}
+
+func (cw *chunkWriter) addToPack(idx int, sha SHA, raw []byte) {
+	cw.pb.Add(sha, raw)
+	cw.pbIdx[sha] = append(cw.pbIdx[sha], idx)
+	cw.res.NewChunks++
+	cw.res.NewBytes += int64(len(raw))
+	if cw.pb.Len() >= PackTarget {
+		cw.finishPack()
+	}
+}
+
+// finishPack hands the open pack to an upload, which compresses and stores
+// it in the background.
+func (cw *chunkWriter) finishPack() {
+	if cw.pb.Count() == 0 {
+		return
+	}
+	pb, idx := cw.pb, cw.pbIdx
+	cw.pb, cw.pbIdx = NewPackBuilder(), map[SHA][]int{}
+	cw.res.Packs++
+	cw.uploads.Add(1)
+	cw.upSem <- struct{}{}
+	go func() {
+		defer cw.uploads.Done()
+		defer func() { <-cw.upSem }()
+		body, sha, refs := pb.Finish()
+		cw.uploadedBytes.Add(int64(len(body)))
+		if err := cw.w.Store.PutPack(cw.ctx, cw.w.Org, sha, body); err != nil {
+			err = fmt.Errorf("put pack %s: %w", sha, err)
+			cw.upErr.CompareAndSwap(nil, &err)
+			return
+		}
+		for _, r := range refs {
+			for _, i := range idx[r.Sha] {
+				cw.setRef(i, r)
+			}
+		}
+		if cw.w.Catalog != nil {
+			if err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs); err != nil {
+				cw.catErrs.Add(1)
+				cw.w.Logf("chunk catalog: record pack %s: %v", sha, err)
+			}
+		}
+	}()
+}
+
+// resolvePending waits for chunks another upload is storing, and stores
+// the ones it does not finish in time.
+func (cw *chunkWriter) resolvePending() error {
+	deadline := time.Now().Add(cw.w.PendingWait)
+	for len(cw.pending) > 0 && time.Now().Before(deadline) {
+		select {
+		case <-cw.ctx.Done():
+			return cw.ctx.Err()
+		case <-time.After(pendingPollEvery):
+		}
+		req := make([]CatalogChunk, len(cw.pending))
+		for i, idx := range cw.pending {
+			req[i] = CatalogChunk{Sha: cw.plan.Chunks[idx].Sha, Raw: cw.plan.Chunks[idx].Raw}
+		}
+		states := cw.claim(req)
+		var still []int
+		for _, idx := range cw.pending {
+			c := cw.plan.Chunks[idx]
+			e, ok := states[c.Sha]
+			switch {
+			case ok && e.State == CatalogPending:
+				still = append(still, idx)
+			case ok && e.State == CatalogStored && e.Ref.Raw == c.Raw && e.Ref.validate() == nil && cw.claimPack(e.Ref.Pack) == nil:
+				cw.setRef(idx, e.Ref)
+				cw.res.DedupChunks++
+				cw.res.WaitedChunks++
+			default:
+				if err := cw.storeAgain(idx); err != nil {
+					return err
+				}
+			}
+		}
+		cw.pending = still
+	}
+	for _, idx := range cw.pending {
+		if err := cw.storeAgain(idx); err != nil {
+			return err
+		}
+	}
+	if len(cw.pending) > 0 {
+		cw.w.Logf("%d chunks another upload had not stored in %s: stored again", len(cw.pending), cw.w.PendingWait)
+	}
+	cw.pending = nil
+	cw.finishPack()
+	cw.uploads.Wait()
+	return cw.upErrNow()
+}
+
+// storeAgain reads a new chunk's bytes back from the image and packs it.
+func (cw *chunkWriter) storeAgain(idx int) error {
+	c := cw.plan.Chunks[idx]
+	raw := make([]byte, 0, c.Raw)
+	for _, x := range c.Src {
+		b := make([]byte, x.Len)
+		if err := cw.w.Plan.Read(int64(x.ImageOff), b); err != nil {
+			return err
+		}
+		raw = append(raw, b...)
+	}
+	if Sum(raw) != c.Sha {
+		return fmt.Errorf("volimg: chunk %s changed under the commit", c.Sha)
+	}
+	cw.addToPack(idx, c.Sha, raw)
+	return nil
+}
+
+// writeRecipes builds, checks and stores every planned block's recipe.
+func (cw *chunkWriter) writeRecipes() error {
+	blocks := cw.plan.Blocks
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Blk < blocks[j].Blk })
+	var mu sync.Mutex
+	var bytesUp int64
+	var raws, recs int
+	g, gctx := newGroup(cw.ctx, cw.w.Parallel)
+	for _, b := range blocks {
+		g.Go(func() error {
+			sha, ok := cw.w.Shas[b.Blk]
+			if !ok {
+				return fmt.Errorf("volimg: no sha for planned block %d", b.Blk)
+			}
+			rec, err := cw.recipe(b)
+			if err == nil {
+				err = cw.check(b, rec)
+			}
+			if err != nil {
+				// Never a wrong recipe: the block goes up whole instead.
+				cw.w.Logf("block %d: %v; storing it whole", b.Blk, err)
+				buf := make([]byte, BlockSize)
+				if rerr := cw.w.Plan.Read(b.Blk*BlockSize, buf); rerr != nil {
+					return rerr
+				}
+				if Sum(buf) != sha {
+					return fmt.Errorf("volimg: block %d changed under the commit", b.Blk)
+				}
+				if _, _, perr := cw.w.Store.Put(gctx, cw.w.Org, buf); perr != nil {
+					return perr
+				}
+				mu.Lock()
+				raws++
+				bytesUp += BlockSize
+				mu.Unlock()
+				return nil
+			}
+			if err := cw.w.Store.PutRecipe(gctx, cw.w.Org, sha.String(), rec); err != nil {
+				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
+			}
+			mu.Lock()
+			recs++
+			bytesUp += int64(len(EncodeRecipe(rec)))
+			mu.Unlock()
+			return nil
+		})
+	}
+	err := g.Wait()
+	cw.res.Recipes, cw.res.RawBlocks = recs, raws
+	cw.res.UploadedBytes += bytesUp
+	return err
+}
+
+// recipe turns a planned block into a recipe with every chunk located.
+func (cw *chunkWriter) recipe(b PlannedBlock) (*Recipe, error) {
+	rec := &Recipe{}
+	at := map[int]uint32{}
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	for _, s := range b.Spans {
+		ci, ok := at[s.Chunk]
+		if !ok {
+			ref, located := cw.refs[s.Chunk]
+			if !located {
+				return nil, fmt.Errorf("chunk %s was never stored", cw.plan.Chunks[s.Chunk].Sha)
+			}
+			ci = uint32(len(rec.Chunks))
+			at[s.Chunk] = ci
+			rec.Chunks = append(rec.Chunks, ref)
+		}
+		rec.Spans = append(rec.Spans, RecipeSpan{Off: s.Off, Len: s.Len, Chunk: ci, ChunkOff: s.ChunkOff})
+	}
+	return rec, rec.Validate()
+}
+
+// check proves a recipe against the image: the bytes of every span of a new
+// chunk are the block's bytes there, and every byte no span covers is zero.
+// A span is first matched by where its chunk was read from; a chunk cut once
+// and used again (two identical files) is read back and compared. Inherited
+// spans come from the base recipe, which was checked when it was written.
+func (cw *chunkWriter) check(b PlannedBlock, rec *Recipe) error {
+	buf := make([]byte, BlockSize)
+	if err := cw.w.Plan.Read(b.Blk*BlockSize, buf); err != nil {
+		return err
+	}
+	base := b.Blk * BlockSize
+	var end uint32
+	for _, s := range b.Spans {
+		if !IsZero(buf[end:s.Off]) {
+			return fmt.Errorf("non-zero bytes at %d no span covers", end)
+		}
+		end = s.Off + s.Len
+		c := cw.plan.Chunks[s.Chunk]
+		if len(c.Src) == 0 {
+			continue // inherited
+		}
+		got, inPlace, err := cw.spanSource(c, s, base)
+		if err != nil {
+			return err
+		}
+		if !inPlace && string(got) != string(buf[s.Off:s.Off+s.Len]) {
+			return fmt.Errorf("span at %d differs from its chunk", s.Off)
+		}
+	}
+	if !IsZero(buf[end:]) {
+		return fmt.Errorf("non-zero bytes at %d no span covers", end)
+	}
+	return nil
+}
+
+// spanSource walks a new chunk's sources to the bytes a span takes. inPlace:
+// they are read from exactly where the span lies (nothing to compare);
+// otherwise got holds them.
+func (cw *chunkWriter) spanSource(c PlanChunk, s PlanSpan, base int64) (got []byte, inPlace bool, err error) {
+	var pos uint64
+	want := int64(s.Off) + base
+	need := uint64(s.Len)
+	from := uint64(s.ChunkOff)
+	inPlace = true
+	type piece struct{ off, n int64 }
+	var pieces []piece
+	for _, x := range c.Src {
+		if need == 0 {
+			break
+		}
+		if from >= pos+x.Len {
+			pos += x.Len
+			continue
+		}
+		lo := from - pos
+		n := min(x.Len-lo, need)
+		at := int64(x.ImageOff + lo)
+		if at != want {
+			inPlace = false
+		}
+		pieces = append(pieces, piece{at, int64(n)})
+		want += int64(n)
+		need -= n
+		from += n
+		pos += x.Len
+	}
+	if need != 0 {
+		return nil, false, fmt.Errorf("span at %d runs past its chunk", s.Off)
+	}
+	if inPlace {
+		return nil, true, nil
+	}
+	got = make([]byte, 0, s.Len)
+	for _, p := range pieces {
+		b := make([]byte, p.n)
+		if err := cw.w.Plan.Read(p.off, b); err != nil {
+			return nil, false, err
+		}
+		got = append(got, b...)
+	}
+	return got, false, nil
+}

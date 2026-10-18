@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'templatePublishPrewarm']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -175,7 +175,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
   'templatePublishPrewarm',
 ]);
 
@@ -676,6 +676,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
+  'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'Volume format 2 (P5, docs/internal/volume-node-share-plan.md): a NEW volume stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog, so sessions that write the same files store them once. Existing volumes keep their format; forks keep their source\'s. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Off stops new format 2 volumes; it never converts one. Per-org: limits.org_overrides[orgId].volChunked = true / false.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume prewarm (P4, docs/internal/volume-node-share-plan.md): when a node replica opens, or a create or hot attach places a volume on a host, the control plane sends that host volume.prewarm, which pulls the commit\'s blocks (ext4 metadata first) into its block cache in the background, ahead of the first reads. Advisory: nothing waits on it. Only hosts that advertise volPrewarmV >= 1. Per-org: limits.org_overrides[orgId].volPrewarm = true/false.' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
@@ -1054,6 +1055,7 @@ export const K = {
   VOL_SEQ_STREAM:   'flags.vol_seq_stream',
   VOL_PREWARM:      'flags.vol_prewarm_enabled',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
+  VOL_CHUNKED:      'flags.vol_chunked_format',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
   VOL_NODE_SHARE_REPLICA_CAP: 'vol.node_share_replica_cap',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
@@ -1780,6 +1782,20 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
     else if (o?.templatePublishPrewarm === false) off.push(orgId);
   }
   return { all: cfgBool(K.TEMPLATE_PUBLISH_PREWARM), on, off };
+}
+
+/**
+ * Volume format 2 for an org's new volumes (vol/chunks.ts): volumes v1 for
+ * the org AND (the org's volChunked override, else flags.vol_chunked_format).
+ */
+export function volChunkedEnabled(orgId: string): boolean {
+  if (!volV1Enabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_CHUNKED);
 }
 
 /** flags.vol_node_share_drain: every attachment runs private. */

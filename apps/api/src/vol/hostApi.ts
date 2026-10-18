@@ -19,6 +19,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
+import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
@@ -388,6 +389,43 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
   const body = await loadMetaBody(vol.orgId, kind as MetaKind, shaHex, q.commitId ?? null);
   if (!body) return { status: 404, body: { error: 'not held; read object storage', code: 'not_found' } };
   return { status: 200, bytes: body };
+}
+
+/**
+ * The org a host may use the chunk catalog for: the volume's, when the host
+ * mounts it, holds a node replica of it or is its gateway (the hosts that
+ * commit it). Only format 2 volumes write chunks.
+ */
+async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId: string } | HostReply> {
+  const [vol] = await db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
+  if (vol.gw !== hostId) {
+    const [m] = await db.select({ id: volumeMounts.id }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
+    if (!m && !(await hostHasReplica(hostId, volumeId))) return deny('this host neither mounts that volume nor is its gateway');
+  }
+  if (Number(vol.format ?? 1) < 2) return { status: 409, body: { error: 'the volume stores whole blocks (format 1)', code: 'conflict' } };
+  return { orgId: vol.orgId };
+}
+
+/** POST /vol/chunks/claim: the catalog's answer for a batch of a commit's new chunks (vol/chunks.ts). */
+export async function hostClaimChunks(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = ChunkClaimBody.parse(raw);
+    const auth = await chunkAuthority(hostId, b.volumeId);
+    if ('status' in auth) return auth;
+    return ok({ chunks: await claimChunks(auth.orgId, b.upload, b.chunks, b.gone) });
+  } catch (e) { return fail(e); }
+}
+
+/** POST /vol/chunks/stored: where an upload stored a pack's chunks. */
+export async function hostChunksStored(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = ChunkStoredBody.parse(raw);
+    const auth = await chunkAuthority(hostId, b.volumeId);
+    if ('status' in auth) return auth;
+    return ok({ recorded: await chunksStored(auth.orgId, b.upload, b.refs) });
+  } catch (e) { return fail(e); }
 }
 
 /**

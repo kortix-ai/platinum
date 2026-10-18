@@ -552,16 +552,19 @@ export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 // Volumes v1 placement gate, the same shape as minSecretPolicyV: a sandbox with
 // at least one mount passes minVolV 1 and the volumes' object-store
 // fingerprint. Inert (TRUE) for every sandbox without mounts.
-type VolRequirement = { minVolV: number; fingerprint: string | null };
-const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null };
-function volRequirement(req: { minVolV?: number; volFingerprint?: string | null }): VolRequirement {
-  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null };
+// A format 2 volume (vol/chunks.ts) also needs a host that reads chunked
+// blocks: heartbeat volChunkV, kept in hosts.metadata like volPrewarmV.
+type VolRequirement = { minVolV: number; fingerprint: string | null; minChunkV: number };
+const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null, minChunkV: 0 };
+function volRequirement(req: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number }): VolRequirement {
+  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null, minChunkV: Math.max(0, req.minVolChunkV ?? 0) };
 }
 function volGate(v: VolRequirement) {
   if (v.minVolV <= 0) return sql`TRUE`;
+  const chunk = v.minChunkV > 0 ? sql` AND COALESCE((${hosts.metadata}->>'volChunkV')::int, 0) >= ${v.minChunkV}` : sql``;
   return v.fingerprint
-    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint})`
-    : sql`${hosts.volV} >= ${v.minVolV}`;
+    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint}${chunk})`
+    : sql`(${hosts.volV} >= ${v.minVolV}${chunk})`;
 }
 
 async function tryAllocateOnAnyHost(
@@ -939,6 +942,8 @@ export async function schedule(
     // the volumes' object store (hosts.vol_config_fingerprint).
     minVolV?: number;
     volFingerprint?: string | null;
+    // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
+    minVolChunkV?: number;
     // The host that last mounted those volumes, or the sandbox's own host on
     // a start: preferred among the eligible hosts, never required.
     preferHostId?: string | null;
@@ -1054,6 +1059,8 @@ export async function scheduleOnHost(
     // See schedule(): volume mounts need vol_v and the volumes' object store.
     minVolV?: number;
     volFingerprint?: string | null;
+    // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
+    minVolChunkV?: number;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -1183,6 +1190,8 @@ export async function reserveCapacity(
     // See schedule(): volume mounts need vol_v and the volumes' object store.
     minVolV?: number;
     volFingerprint?: string | null;
+    // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
+    minVolChunkV?: number;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must

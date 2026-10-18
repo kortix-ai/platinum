@@ -9,7 +9,7 @@
 import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgNumber, K, volLimits } from '../config';
+import { cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
@@ -203,6 +203,19 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  */
 export type SyncMode = 'drive' | 'git';
 
+/** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
+export const VOL_FORMAT_CHUNKED = 2;
+
+/** A volume's storage format (a NULL vol_format predates the column: 1). */
+export function volumeFormat(v: { volFormat?: number | null }): number {
+  return Number(v.volFormat ?? 1) >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
+}
+
+/** The format of an org's new volume: 2 behind flags.vol_chunked_format (or the org's volChunked), else 1. */
+export function newVolumeFormat(orgId: string): number {
+  return volChunkedEnabled(orgId) ? VOL_FORMAT_CHUNKED : 1;
+}
+
 /** A sync_mode from a request: absent is drive, the default for new volumes. */
 export function parseSyncMode(v: unknown): SyncMode | null {
   if (v === undefined || v === null || v === '') return 'drive';
@@ -223,7 +236,14 @@ export async function createVolume(orgId: string, opts: {
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
   // any healthy host turned namespace drift into a CopyObject 500.
-  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg));
+  // A format 2 volume's gateway must read chunked blocks; with none, the
+  // volume is made format 1 rather than not at all.
+  let format = newVolumeFormat(orgId);
+  let gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0);
+  if (!gw && format >= VOL_FORMAT_CHUNKED) {
+    format = 1;
+    gw = await pickGatewayHost(volStorageFingerprint(s3.cfg));
+  }
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
   const sizeGiB = volLimits(orgId).volMaxGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
@@ -247,7 +267,7 @@ export async function createVolume(orgId: string, opts: {
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
-        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, createdBy: opts.author.userId ?? null, updatedAt: now,
+        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
       }).returning();
       init = await appendHead(tx, v, {
         id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
@@ -287,7 +307,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
-        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
+        // A fork shares its source's blocks, recipes included: it is read,
+        // and swept, as its source is (vol/sweep.ts SweepVolume.chunked).
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: volumeFormat(src), createdBy: author.userId ?? null, updatedAt: now,
       }).returning();
       head = await appendHead(tx, v, {
         id: commitId, kind: 'fork', ref: { ...refOf(at), commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),

@@ -133,3 +133,148 @@ Findings:
 - **The P4 gate is restated in storage terms**: a cold-host attach < 3 s (measured 155–318 ms), and first-read throughput from a cold host ≥ 500 MB/s (measured 618 MB/s; 1.4 GB/s once prewarmed).
 - **Making a 100k-file walk faster is guest-side work**, not cache work: more vCPU for the session, or a file index served from the commit (the P5 catalog-first lookups).
 - **Placement**: the replica-set preference and the 64-attachment cap are covered by `volumes.nodeShare.int.test.ts` and `scheduler.volaffinity.int.test.ts`.
+
+## P5 design: volume format 2, chunked block storage
+
+The image, its map segments and its file index stay as they are. A map still
+names each 1 MiB block by the sha256 of its bytes, so L1, the L2, the merge,
+fork, restore, sub_path images and the gateway still deal in whole blocks.
+Format 2 changes how a block is **stored**:
+
+- `blocks/<sha>` (format 1) holds the block whole.
+- `recipes/<sha>` (format 2) holds a recipe: the block as spans of chunks.
+  Each chunk is a slice of a frame of a pack, `packs/<packsha>`. Frames are
+  about 256 KiB of new chunks, zstd-compressed together. A recipe lists its
+  packs first, so GC reads only that part.
+
+A reader that finds no format 1 copy assembles the block from its recipe. It
+fetches the frames with ranged GETs (adjacent ones in one request), checks
+each chunk's sha, then the block's. A format 2 volume can hold format 1
+blocks too: the empty image's, the gateway's and a merge's.
+
+How a commit cuts a changed block (`hosts/host-agent/internal/volimg/chunkplan.go`):
+
+1. **File data.** The changed units of each changed regular file are read in
+   file order and cut with FastCDC (min/avg/max 8/32/256 KiB, normalized
+   chunking; the gear table and masks are pinned by `TestFastCDCGolden`).
+   The cuts run across 1 MiB block boundaries, so the same file content
+   becomes the same chunks wherever it lies in any image. The extents come
+   from the commit's index build (`IndexResult.Files`).
+2. **Unchanged units of a block whose base is chunked** keep the base
+   recipe's spans. Nothing is read or stored again.
+3. **Everything else that is not zero** (ext4 metadata, mostly) is stored in
+   pieces cut at 64 KiB-aligned image offsets.
+
+Before checking the next block, the writer (`chunkwrite.go`) verifies each
+recipe against the image. A block that fails the check is stored whole and
+never with a wrong recipe.
+
+**Catalog first.** The `volume_chunks` table is a per-org catalog of where
+each chunk is stored (`apps/api/src/vol/chunks.ts`). A commit makes one claim
+per batch of up to 4096 new chunks. It never sends a HEAD per chunk. For
+each chunk the catalog answers one of three things:
+
+- the chunk is stored: the writer claims that pack (claim-on-dedup, as for
+  blocks);
+- the chunk is this upload's to store;
+- another upload is storing it: the writer waits up to 30 s and then stores
+  the chunk itself.
+
+So sessions that save the same files at the same moment still store them
+once. The catalog is only a hint. A writer that finds a named pack gone
+reports it, and its rows are dropped. A catalog that cannot be reached costs
+dedup, never the commit.
+
+**GC** (`vol/sweep.ts`) treats recipes and packs like blocks: an object is
+reclaimed only when nothing retained reaches it, it is older than the trash
+window and the oldest intent, and its mtime did not move. A chunked volume's
+blocks are followed into their recipes, and its reach is never cached. A
+later commit of the same block may store the recipe again with other packs.
+Every pack such a recipe names was written or claimed with it, so it is
+younger than the trash window, and the next run reads the new recipe. Packs
+the sweep deletes leave the catalog.
+
+**Rollout.** Format 2 has its own capability, separate from `vol_v` so it
+never races other volume work for a step: heartbeat `volChunkV`, kept in
+`hosts.metadata`. 1 means the host reads chunked blocks; 2 means it also
+writes them.
+
+- A format 2 volume mounts only on, and is served only by, hosts at
+  `volChunkV >= 1` (`scheduler.ts volGate`, `vol/gateway.ts`).
+- Its commits are chunked on hosts at 2. A host at 1 commits whole blocks
+  into it, which the volume reads as well.
+- `flags.vol_chunked_format`, or the org override `volChunked`, makes new
+  volumes format 2 (`volumes.vol_format`). Existing volumes keep format 1;
+  forks keep their source's.
+- A format 2 mount gets `policy.format = 2`, which also turns write-behind
+  and fast ack off: both store whole blocks.
+
+### Why this option
+
+Measured with `TestChunkStudy` (`internal/volimg/chunkstudy_test.go`). The
+input was 10 independent sessions of the `depot-indep.ts` workload: the same
+20,000 files (577 MB) written in a different order by each session. Each was
+written by a real kernel, through a loop mount of one canonical 50 GiB empty
+image (256 MiB journal). Changed units are those that differ from the empty
+image, as a commit's dirty set would. Each file's extents came from FIEMAP.
+
+| Strategy | Dedup (10 × one / all) | One session stored | 10 stored | Index or recipes per session | Catalog rows per session | Cold random 4 KiB read fetches | Cold 1 MiB block GETs |
+|---|---|---|---|---|---|---|---|
+| 1 MiB blocks (format 1) | 1.27× | 107 MB | 846 MB | — | — | 166 KB | 1 |
+| 64 KiB fixed | 1.43× | 146 MB | 1020 MB | 0.5 MB map | 7.4k | 14 KB | 1.1 |
+| (b) 4 KiB fixed, packed | 9.20× | 151 MB | 164 MB | 7.7 MB map | 20.4k | 0.9 KB | 5.7 |
+| file-aligned CDC 8/32/256, per-chunk zstd | 9.05× | 150 MB | 166 MB | 1.6 MB recipes | 3.8k | 7.8 KB | 6.9 |
+| **file-aligned CDC 8/32/256, 256 KiB frames (chosen)** | **8.90×** | **124 MB** | **140 MB** | **1.6 MB recipes** | **3.8k** | **53 KB** | **6.1** |
+| the same, 512 KiB frames | 8.81× | 114 MB | 129 MB | 1.6 MB | 3.8k | 93 KB | 5.8 |
+| CDC 4/16/128 | 9.07× | 153 MB | 168 MB | 2.3 MB | 5.1k | 4.4 KB | 6.9 |
+| CDC 16/64/256 | 9.03× | 146 MB | 162 MB | 1.3 MB | 3.2k | 14 KB | 6.9 |
+| CDC 4/16/128, dead journal blocks as holes | 9.60× | 152 MB | 158 MB | 2.3 MB | 4.8k | 4.4 KB | 7.1 |
+
+All sizes are stored (zstd) bytes. The logical-to-stored ratio over the 10
+sessions is 6.8× for format 1 and 37× for the choice; both include
+compression. Planner CPU, which reads, cuts, hashes and compresses, ran at
+110–130 MB/s on one core of the runner, against 108 MB/s for format 1's
+hash and compress.
+
+- **The gate's dedup needs file alignment, not small blocks.** 4 KiB fixed
+  blocks get it on identical files too, because ext4 starts every file on a
+  block. But they cost 5× the index and catalog, and they cannot dedup
+  content that shifts within a file. CDC cuts cost the same dedup.
+- **Option (a) as worded** has the index reference chunks per extent. It
+  dedups the same as this design, but it changes the map and index formats
+  for every image producer: vold, the gateway's merge, fold, sub_path and
+  upload paths, and the TS GC parsers. Keeping the 1 MiB block identity and
+  changing only how a block is stored confines the format change to the
+  store, the commit writer and the sweep.
+- **Frames.** A lone chunk of text compresses a third worse than the same
+  bytes in a 256 KiB frame. 256 KiB frames recover most of that, and a cold
+  random read still fetches a third of what format 1 fetches.
+- **Dead journal blocks** add 0.7× of dedup in the study. Zeroing them
+  changes the image the guest wrote, which is not worth it at a gate of 5×.
+
+### Costs and risks
+
+- **Cold reads.** A cold read of a deduplicated block is about 6 ranged GETs
+  (one recipe, then frames in several packs) against 1. L1 and the L2 still
+  hold assembled blocks, and prewarm (P4) pulls them ahead of the guest.
+- **GC reads every chunked block's recipe on every run.** That is
+  proportional to format 2 data, and an in-run cache shares a recipe among
+  the commits and volumes that reach it. To bound it later: record recipe
+  edges with the sweep's reach, or move pack lists into the map segments as
+  a format 3.
+- **The catalog is one Postgres row per stored chunk:** about 4k rows per
+  600 MB of unique data. Rows of deleted packs and dead claims are reaped.
+- **A large first save is slower than with write-behind,** which format 2
+  turns off: the chunks are cut and uploaded at the save. Turn-end saves are
+  small either way.
+
+### Gate results on Development
+
+To be run after deploy:
+
+- `depot-indep.ts` with S=10 (all sessions save at the same moment), then
+  `depot-stored.ts` for stored bytes from the API, and `depot-chunks.ts`.
+- `depot-bars.ts` for turn-end save time and `uploaded_bytes`.
+
+The run needs `flags.vol_chunked_format`, or the org's `volChunked`, and
+every host at `volChunkV` 2.

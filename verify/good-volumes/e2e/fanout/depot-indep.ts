@@ -4,13 +4,19 @@
 // only shares what lands in identical 1 MiB-aligned blocks. MODE=same writes
 // them in the same order (the best case for blocks) for comparison.
 //
-//   PT_API_URL=... PT_TOKEN=... S=5 FILES=20000 MODE=shuffled bun depot-indep.ts
+//   PT_API_URL=... PT_TOKEN=... S=10 FILES=20000 MODE=shuffled bun depot-indep.ts
 //
-// Leaves the volumes (names in RESULT): run the block sweep, then sum their
-// unique_bytes for what is stored, and delete them.
+// Every session saves at the same moment, as independent sessions do: with
+// volume format 2 (flags.vol_chunked_format, or the org's volChunked) they
+// share the files' chunks through the chunk catalog even then. Measured per
+// session: the save's time in the guest and its uploaded bytes (commit
+// history). Then the org's block sweep runs and RESULT.stored has what the
+// volumes store (depot-stored.ts; STORED=0 skips it). Leaves the volumes
+// (names in RESULT) for depot-chunks.ts; delete them after.
 const API = process.env.PT_API_URL ?? 'https://api-dev.platinum.dev';
 const TOKEN = process.env.PT_TOKEN!;
-const S = Number(process.env.S ?? 5), FILES = Number(process.env.FILES ?? 20000), MODE = process.env.MODE ?? 'shuffled';
+import { storedBytes } from './depot-stored';
+const S = Number(process.env.S ?? 10), FILES = Number(process.env.FILES ?? 20000), MODE = process.env.MODE ?? 'shuffled';
 const run = `di-${MODE.slice(0, 2)}-${Date.now().toString(36)}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function call(method: string, path: string, body?: unknown, timeoutMs = 900_000): Promise<any> {
@@ -66,19 +72,25 @@ for p, b in files:
     with open(p, "wb") as f: f.write(b)
 print(sum(len(b) for _, b in files))
 `;
-const out: any = { run, S, FILES, MODE, volumes: [] as string[], logical: 0 };
+const out: any = { run, S, FILES, MODE, volumes: [] as string[], logical: 0, saves: [] as unknown[] };
 const owned: string[] = [];
 try {
   await Promise.all(Array.from({ length: S }, async (_, i) => {
     const name = `${run}-${i}`; await call('PUT', `/v1/volumes/${name}`, { sync_mode: 'git' }); out.volumes.push(name);
     const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: 'pt-base', cpu: 1, ram_mb: 1024, name: `${name}-b`, volumes: { '/workspace': { volume: name } } }); owned.push(b.id);
     await exec(b.id, `cat > /tmp/gen.py <<'EOF'\n${GEN}\nEOF`);
-    await exec(b.id, `python3 /tmp/gen.py /workspace ${FILES} ${MODE === 'same' ? -1 : i + 1} && pt-vol commit /workspace`);
+    await exec(b.id, `python3 /tmp/gen.py /workspace ${FILES} ${MODE === 'same' ? -1 : i + 1} > /dev/null`);
+    // The save, timed in the guest; its uploaded bytes from the commit it made.
+    const saveMs = Number(await exec(b.id, `s=$(date +%s%N); pt-vol commit /workspace >/dev/null; e=$(date +%s%N); echo $(( (e-s)/1000000 ))`));
+    const h = await call('GET', `/v1/volumes/${name}/commits?limit=1`).catch(() => null);
+    const c = h?.commits?.[0] ?? h?.data?.[0] ?? null;
+    out.saves.push({ volume: name, save_ms: saveMs, uploaded_bytes: c?.stats?.uploaded_bytes ?? null, uploaded_blocks: c?.stats?.uploaded_blocks ?? null, dirty_blocks: c?.stats?.dirty_blocks ?? null });
     await call('DELETE', `/v1/sandboxes/${b.id}`);
   }));
   await sleep(10_000);
   const vols = await Promise.all(out.volumes.map((n: string) => call('GET', `/v1/volumes/${n}`)));
   out.logical = vols.reduce((a: number, v: any) => a + Number(v.logical_bytes), 0);
+  if (process.env.STORED !== '0') out.stored = await storedBytes(out.volumes, { orgId: process.env.ORG_ID || undefined });
 } catch (e: any) { out.fatal = e.message; }
 finally {
   for (const id of owned) await call('DELETE', `/v1/sandboxes/${id}`).catch(() => {});

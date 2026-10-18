@@ -35,7 +35,8 @@ export const VOL_PREWARM_V = 1;
 const DEDUPE_WINDOW_S = 600;
 const MAX_PENDING_PER_HOST = 4;
 
-export type PrewarmTarget = { hostId: string; orgId: string; volumeId: string; commit: CommitRef };
+/** format: the volume's storage format (vol/chunks.ts); a format 2 volume's blocks are read as recipes first. */
+export type PrewarmTarget = { hostId: string; orgId: string; volumeId: string; commit: CommitRef; format?: number };
 
 /** Whether the host runs volume.prewarm (heartbeat volPrewarmV). */
 export async function hostTakesPrewarm(hostId: string, ex: Tx = db): Promise<boolean> {
@@ -54,6 +55,7 @@ export function prewarmPayload(t: PrewarmTarget, opts: { drop?: boolean; maxByte
   return {
     orgId: t.orgId, volumeId: t.volumeId, commit: t.commit, l2: cfgBool(K.VOL_L2_ENABLED),
     ...(maxBytes > 0 ? { maxBytes } : {}), ...(opts.drop ? { drop: true } : {}),
+    ...((t.format ?? 1) >= 2 ? { format: t.format } : {}),
   };
 }
 
@@ -99,12 +101,12 @@ export async function prewarmVolumeOnHost(t: PrewarmTarget, opts: { force?: bool
  * volume's image there while the box boots. Root disks are left out (a boot
  * reads a sliver of them; the cache is better spent elsewhere).
  */
-export async function prewarmForPlacement(hostId: string, orgId: string, mounts: Array<{ vol: { id: string }; commit: CommitRef; mountPath: string }>): Promise<void> {
+export async function prewarmForPlacement(hostId: string, orgId: string, mounts: Array<{ vol: { id: string; volFormat?: number | null }; commit: CommitRef; mountPath: string }>): Promise<void> {
   if (!mounts.length || !volPrewarmEnabled(orgId)) return;
   const seen = new Set<string>();
   for (const m of mounts) {
     if (m.mountPath === '/' || seen.has(m.commit.imageSha)) continue;
     seen.add(m.commit.imageSha);
-    await prewarmVolumeOnHost({ hostId, orgId, volumeId: m.vol.id, commit: m.commit });
+    await prewarmVolumeOnHost({ hostId, orgId, volumeId: m.vol.id, commit: m.commit, format: Number(m.vol.volFormat ?? 1) });
   }
 }

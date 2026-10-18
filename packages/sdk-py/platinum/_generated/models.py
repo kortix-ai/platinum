@@ -218,6 +218,29 @@ class Type1(Enum):
     other = 'other'
 
 
+class VolumeDiffSide(BaseModel):
+    type: Type1
+    size: int
+    mode: int = Field(..., description='Permission bits (mode & 07777).')
+    mtime: int = Field(..., description='Unix milliseconds.')
+
+
+class Status(Enum):
+    added = 'added'
+    modified = 'modified'
+    deleted = 'deleted'
+    renamed = 'renamed'
+
+
+class VolumeDiffChange(BaseModel):
+    status: Status
+    path: str = Field(..., description='Path in `to` (in `from` for a delete).')
+    old_path: str | None = Field(..., description='Path in `from`, for a rename.')
+    type: Type1
+    before: VolumeDiffSide | None
+    after: VolumeDiffSide | None
+
+
 class FileEntry(BaseModel):
     path: str = Field(..., description='Absolute path within the volume.')
     type: Type1
@@ -380,7 +403,7 @@ class State2(Enum):
     ready = 'ready'
 
 
-class Status(Enum):
+class Status1(Enum):
     ready = 'ready'
 
 
@@ -391,7 +414,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State2
-    status: Status
+    status: Status1
 
 
 class State3(Enum):
@@ -400,7 +423,7 @@ class State3(Enum):
     failed = 'failed'
 
 
-class Status1(Enum):
+class Status2(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -413,11 +436,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State3
-    status: Status1
+    status: Status2
     retry_after_ms: conint(ge=1)
 
 
-class Status2(Enum):
+class Status3(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -426,7 +449,7 @@ class Status2(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status2
+    status: Status3
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None

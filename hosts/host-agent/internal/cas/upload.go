@@ -282,6 +282,17 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	sem := make(chan struct{}, opts.Parallelism)
 	var wg sync.WaitGroup
 	var readErr error
+	holes := newHoleCursor(f)
+	holeChunks := 0 // chunks named without a read (producer goroutine only)
+	zeroDigests := map[int]string{}
+	zeroDigest := func(n int) string {
+		if d, ok := zeroDigests[n]; ok {
+			return d
+		}
+		d := zeroChunkSHA(n)
+		zeroDigests[n] = d
+		return d
+	}
 
 	for i := 0; i < chunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
@@ -293,24 +304,43 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload cancelled: %w", ctx.Err()))
 			break
 		}
-		// Read the chunk on the producer goroutine so f.ReadAt's serial
-		// behaviour doesn't bottleneck the workers. Each goroutine gets
-		// its own slice.
-		buf := make([]byte, ChunkSize)
 		offset := int64(i) * int64(ChunkSize)
-		n, rerr := f.ReadAt(buf, offset)
-		if rerr != nil && rerr != io.EOF {
-			readErr = fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
-			break
+		size := totalSize - offset
+		if size > int64(ChunkSize) {
+			size = int64(ChunkSize)
 		}
-		chunk := buf[:n]
-		if len(chunk) == 0 {
-			// Should never happen given the chunkCount math, but guard.
-			continue
+		var chunk []byte
+		var shaHex string
+		if holes.covers(offset, size) {
+			// All hole: it reads as zeros, so its digest is known without reading
+			// or hashing it (see holeCursor). Same manifest, same one worker for
+			// the zero chunk; no read, no 1 MiB buffer, no SHA-256.
+			holeChunks++
+			shaHex = zeroDigest(int(size))
+			if _, attempted := uploadAttempted[shaHex]; attempted {
+				manifest.Chunks[i] = shaHex
+				dupSkipped++
+				continue
+			}
+			chunk = make([]byte, size)
+		} else {
+			// Read the chunk on the producer goroutine so f.ReadAt's serial
+			// behaviour doesn't bottleneck the workers. Each goroutine gets
+			// its own slice.
+			buf := make([]byte, ChunkSize)
+			n, rerr := f.ReadAt(buf, offset)
+			if rerr != nil && rerr != io.EOF {
+				readErr = fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
+				break
+			}
+			chunk = buf[:n]
+			if len(chunk) == 0 {
+				// Should never happen given the chunkCount math, but guard.
+				continue
+			}
+			h := sha256.Sum256(chunk)
+			shaHex = hex.EncodeToString(h[:])
 		}
-
-		h := sha256.Sum256(chunk)
-		shaHex := hex.EncodeToString(h[:])
 		manifest.Chunks[i] = shaHex
 		// Memory snapshots repeat the zero-page SHA thousands of times. Prod saw
 		// 2,151 cancelled chunk PUTs in two hours and one zero SHA PUT 387 times;
@@ -495,8 +525,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), dupSkipped, refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d holes=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), dupSkipped, holeChunks, refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
 		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }

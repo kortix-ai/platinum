@@ -827,6 +827,99 @@
           "created_at"
         ]
       },
+      "VolumeDiffSide": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "file",
+              "dir",
+              "symlink",
+              "other"
+            ]
+          },
+          "size": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "integer",
+            "description": "Permission bits (mode & 07777)."
+          },
+          "mtime": {
+            "type": "integer",
+            "description": "Unix milliseconds."
+          }
+        },
+        "required": [
+          "type",
+          "size",
+          "mode",
+          "mtime"
+        ]
+      },
+      "VolumeDiffChange": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "added",
+              "modified",
+              "deleted",
+              "renamed"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "description": "Path in `to` (in `from` for a delete)."
+          },
+          "old_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path in `from`, for a rename."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "file",
+              "dir",
+              "symlink",
+              "other"
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VolumeDiffSide"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "after": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VolumeDiffSide"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "path",
+          "old_path",
+          "type",
+          "before",
+          "after"
+        ]
+      },
       "FileEntry": {
         "type": "object",
         "properties": {
@@ -4865,6 +4958,128 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VolumeCommit"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/diff": {
+      "get": {
+        "operationId": "getV1VolumesVDiff",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The file-level changes between two commits, compared from their indexes (no file data is read). Sorted by path; page with next_cursor.",
+                  "properties": {
+                    "from_commit_id": {
+                      "type": "string"
+                    },
+                    "to_commit_id": {
+                      "type": "string"
+                    },
+                    "changes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/VolumeDiffChange"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "from_commit_id",
+                    "to_commit_id",
+                    "changes",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }

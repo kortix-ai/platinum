@@ -39,7 +39,8 @@ export const commitDir = (cfg: S3Cfg, org: string, volumeId: string, commitId: s
   `${orgPrefix(cfg, org)}${volumeId}/commits/${commitId}/`;
 export const tagsKey = (cfg: S3Cfg, org: string, volumeId: string) => `${orgPrefix(cfg, org)}${volumeId}/tags.json`;
 export const platformEmptyDir = (cfg: S3Cfg, sizeGiB: number) => `${volRoot(cfg)}_platform/empty/${sizeGiB}/`;
-export type ObjKind = 'blocks' | 'maps' | 'idx';
+/** Content-addressed namespaces: blocks, map segments and index pages, and format 2's recipes (keyed by their block's sha) and packs. */
+export type ObjKind = 'blocks' | 'maps' | 'idx' | 'recipes' | 'packs';
 export const objKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}${kind}/${sha.slice(0, 2)}/${sha}`;
 export const platformObjKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>

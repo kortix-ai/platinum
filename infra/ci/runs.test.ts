@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RunLedger, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, settledPushBase, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, scheduleEnvironment, settledPushBase, testsReceiptFor, type RunReceipt } from './runs.ts';
 import { workflowTriggered } from './triggers.ts';
 
 test('dispatch cannot borrow another release lane’s credentials', () => {
@@ -173,4 +173,16 @@ test('a head whose own pipeline already ran to a verdict schedules nothing new',
   const r = await pushChanges([push(A2, 'success', '2026-10-02T17:00:00Z')], 'refs/heads/main', A2, compare);
   expect(r).toEqual({ base: A2, changed: [] });
   expect(triggers(r.changed)).toEqual({ deployCp: false, quality: true });
+});
+
+test('a scheduled run gets the lane environment only when a job names it', () => {
+  expect(scheduleEnvironment('main', { bench: { environment: 'Development' } })).toBe('Development');
+  expect(scheduleEnvironment('main', { tests: { uses: './.github/workflows/tests.yml' }, race: {} })).toBeNull();
+  // A job naming another lane never borrows that lane's credentials on main.
+  expect(scheduleEnvironment('main', { bench: { environment: 'Production' } })).toBeNull();
+  expect(scheduleEnvironment('feature', { bench: { environment: 'Development' } })).toBeNull();
+});
+
+test('the bench workflow runs on a small guest', () => {
+  expect(runSize(['.github/workflows/bench-dev.yml'], { cpu: 8, ramMb: 16384 })).toEqual({ cpu: 2, ramMb: 4096 });
 });

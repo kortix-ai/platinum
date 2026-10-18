@@ -675,8 +675,8 @@ replica's change-log runs:
 
 - An entry is applied only over exactly the version it was based on. A path a
   guest here changed meanwhile is kept for the merge.
-- Files go through a temp file and an fsync, are recorded with vold first, and
-  then go in with a guarded rename.
+- Files go through a temp file (no fsync, see below), are recorded with vold
+  first, and then go in with a guarded rename.
 - Every copy is noted in the replica's synced files and log records, so the
   replica's sync and its next commit treat it as the host's copy, never as the
   guest's.
@@ -747,11 +747,36 @@ with `GATE=p3`: cross-node p50 < 50 ms and p99 < 200 ms, plus the P2 checks.
 A share ping-pong syncs the clocks, because an exec round trip is too coarse
 at these numbers.
 
-Measured on the dev runner, the host's share of a cross-node change is 12 ms
-at p50 and 54 ms at p99 on an ext4 VM disk, mostly the fsync. The same path on
-tmpfs is 1.4 / 4.2 ms. This covers the producer's debounce, the read, the
-sequencing and the apply, with no network
-(`TestStreamHostShareLatency`).
+**First runs on Development, and the fsync.** Three gate runs gave a
+cross-node p50 of 15.7–16.8 ms and a p99 of 198.8, 276.6 and 199.5 ms. The
+p99 failed once and passed twice only just. 0 lost, 0 duplicated, all
+converged. The tail was the apply itself: pushes over 50 ms took 104 ms at
+p50 and 229 ms at most, spent in the fsync of each copy. On a replica that
+fsync goes ext4 → ublk → vold's epoch overlay → NVMe.
+
+The fsync bought nothing:
+
+- vold acknowledges a flush at once, because a volume's durability is its S3
+  commit.
+- A daemon or agent restart keeps the host's page cache, so a renamed copy is
+  whole afterwards.
+- A host reboot drops the replica's uncommitted state altogether. vold
+  discards a mount from an earlier boot (`daemon.go`, "state from an earlier
+  boot"), and the replica reopens at its committed head under a new epoch.
+
+So copies now go in without it. The cursor is kept in step with what can
+survive: it is stamped with the kernel boot id and keyed by the replica's
+epoch, so after a reboot it is not taken, and the stream starts again at the
+next push.
+
+Replay never trusts a path it cannot vouch for. A copy the reboot took away,
+left older, or left torn (empty) does not hold the base the next entry names.
+The applier leaves such a path to the change log and the sync, which bring
+head's version, and never hands it over as the replica's own, because no
+guest touched it (`TestCrashReplayWithoutFsync`).
+
+The host's share of a cross-node change on the runner's ext4 disk went from
+12 / 54 ms (p50 / p99) to 1.6 / 6.2 ms (`TestStreamHostShareLatency`).
 
 Rollback: turn the flag off. The pump then holds no connection. A host's
 producers stop at its next poll, or after 90 s with no poll at all. The P2

@@ -1,0 +1,92 @@
+name: Bench (Development)
+
+# Continuous benchmark and load test of Platinum volumes and node share
+# against Development (verify/bench/README.md). Informational: nothing gates on
+# it. A red run means a gate in verify/bench/gates.ts failed on the live lane.
+#
+#   schedule          nightly at 04:30 UTC (nightly.yml runs at 03:00): every
+#                     CI-safe suite with the nightly profile, swarm-city at N=704
+#   workflow_dispatch suites (default: ci), profile (default: quick, swarm-city
+#                     at N=20) and an optional swarm-city N
+#
+#   node infra/ci/dispatch.mjs --workflow bench-dev.yml --ref main --input suites=swarm-city --input swarm_n=100 --wait
+#
+# Every record is stored in the platinum-bench volume on Development
+# (runs/<suite>/<day>/<run>.json, index/<suite>.jsonl) and the trend report
+# at report/index.html. PT_BENCH_TOKEN is a Development API key with admin
+# rights (some harnesses call /internal/admin/*); see the README for the
+# operator step that provisions it. node-share-chaos needs ssh to the hosts
+# and never runs here.
+
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: 'Comma list of suites, or ci (every suite but node-share-chaos)'
+        type: string
+        required: false
+        default: 'ci'
+      profile:
+        description: 'quick (small, the default) or nightly (the plan doc parameters)'
+        type: choice
+        options: [quick, nightly]
+        required: false
+        default: 'quick'
+      swarm_n:
+        description: 'swarm-city sandboxes (empty: the profile default, 20 quick / 704 nightly)'
+        type: string
+        required: false
+        default: ''
+
+# One bench at a time: Development is shared, and two swarms would measure each other.
+concurrency:
+  group: bench-dev
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    environment: Development
+    # Below the CI guest age cap (infra/ci/expire.py refuses < 250 min).
+    timeout-minutes: 230
+    env:
+      PT_BENCH_TOKEN: ${{ secrets.PT_BENCH_TOKEN }}
+      BENCH_VOLUME: platinum-bench
+      BENCH_SUITES: ${{ inputs.suites || 'ci' }}
+      BENCH_PROFILE: ${{ inputs.profile || (github.event_name == 'schedule' && 'nightly') || 'quick' }}
+      BENCH_SWARM_N: ${{ inputs.swarm_n }}
+    steps:
+      - name: Check for the bench token
+        id: gate
+        run: |
+          if [ -n "$PT_BENCH_TOKEN" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::PT_BENCH_TOKEN is not set for the Development environment; see verify/bench/README.md (operator step)."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: oven-sh/setup-bun@v2
+        if: steps.gate.outputs.run == 'true'
+        with: { bun-version: 1.4.2 }
+      - name: Run suites
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          case "$BENCH_SWARM_N" in ''|*[!0-9]*) set -- ;; *) set -- --set "swarm-city.N=$BENCH_SWARM_N" ;; esac
+          bun verify/bench/run.ts --env dev --suite "$BENCH_SUITES" --profile "$BENCH_PROFILE" --budget-min 215 "$@"
+      - name: Trend report
+        if: always() && steps.gate.outputs.run == 'true'
+        run: bun verify/bench/report.ts --source volume --upload --out "$RUNNER_TEMP/bench-report.html"
+      - name: Upload results
+        if: always() && steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-dev
+          path: |
+            verify/bench/results/
+            ${{ runner.temp }}/bench-report.html
+          retention-days: 30

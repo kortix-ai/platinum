@@ -163,10 +163,21 @@ export function dispatchEnvironment(ref: string, requested?: unknown): string {
   return lane;
 }
 
+// A scheduled run fires on the first CI branch (main). It gets that lane's
+// GitHub Environment (its vars and secrets) only when one of its jobs names
+// that environment, as GitHub gives environment secrets only to such jobs:
+// bench-dev.yml (environment: Development) reads PT_BENCH_TOKEN, while
+// nightly.yml, which names none, still runs with no lane credentials.
+export function scheduleEnvironment(branch: string, jobs: Record<string, Record<string, unknown>> | undefined): string | null {
+  const lane = ({ main: 'Development', staging: 'Staging', prod: 'Production' } as Record<string, string>)[branch];
+  if (!lane) return null;
+  return Object.values(jobs ?? {}).some(j => typeof j.environment === 'string' && j.environment.toLowerCase() === lane.toLowerCase()) ? lane : null;
+}
+
 // Promotions hold their guest while waiting for an 8-GiB deployment guest.
 // Keep the small orchestration jobs from consuming that deployment capacity.
 export function runSize(workflows: string[] | undefined, configured: { cpu?: number; ramMb?: number; diskGb?: number }) {
-  if (workflows?.length === 1 && /^\.github\/workflows\/(promote-staging|promote-prod|smoke)\.yml$/.test(workflows[0])) {
+  if (workflows?.length === 1 && /^\.github\/workflows\/(promote-staging|promote-prod|smoke|bench-dev)\.yml$/.test(workflows[0])) {
     return { ...configured, cpu: Math.min(configured.cpu ?? 2, 2), ramMb: Math.min(configured.ramMb ?? 4096, 4096) };
   }
   return configured;

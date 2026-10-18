@@ -1163,7 +1163,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := withGuestIP6(map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}, newIP, egressRefusesIP6(egress))
-	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
+	if err := guestSendRetry(sandboxID, cfg, reconfigureNetBudget); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
@@ -1907,6 +1907,48 @@ func scrubSupportErr(caps []string, capsErr error) error {
 		}
 	}
 	return errors.New("snapshot refused: this sandbox's template was built with an agent whose scrub_env/clear_ssh_keys leave secrets on the disk; build a new template (for example 'pt template build my-template --image <image> --wait') and snapshot a sandbox created from it, or snapshot without those flags")
+}
+
+// reconfigureNetBudget bounds how long a restore keeps asking a resumed guest
+// for reconfigure_net. One 2 s attempt was the whole budget, and under a burst
+// of restores on one host (hundreds of guests resuming at once) a guest agent
+// can take longer than that to answer: 17 of 300 swarm restores on Development
+// (2026-10-18) failed start on "reconfigure_net: i/o timeout" although the
+// guest was fine. reconfigure_net is idempotent (the IP check below re-sends
+// it), so a slow answer is retried, not fatal.
+var reconfigureNetBudget = 30 * time.Second
+
+// guestSendRawFn is guestSendRaw; tests replace it.
+var guestSendRawFn = guestSendRaw
+
+// guestSendRetry sends an idempotent guest request until one attempt answers
+// or the budget is spent; each attempt's timeout doubles from 2 s.
+func guestSendRetry(sandboxID string, payload map[string]any, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	timeout := 2 * time.Second
+	for attempt := 1; ; attempt++ {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return fmt.Errorf("no answer within %s", budget)
+		}
+		if timeout > left {
+			timeout = left
+		}
+		err := guestSendRawFn(sandboxID, payload, timeout)
+		if err == nil {
+			if attempt > 1 {
+				log.Printf("[host-agent] %s %v answered on attempt %d", sandboxID, payload["op"], attempt)
+			}
+			return nil
+		}
+		if time.Until(deadline) <= 0 {
+			return err
+		}
+		log.Printf("[host-agent] %s %v attempt %d: %v (retrying)", sandboxID, payload["op"], attempt, err)
+		if timeout < 8*time.Second {
+			timeout *= 2
+		}
+	}
 }
 
 func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duration) error {

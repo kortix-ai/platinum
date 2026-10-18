@@ -56,6 +56,10 @@ type Reader func(ctx context.Context, after int64) ([]Entry, int64, bool, error)
 // ApplierConfig sets an applier up.
 type ApplierConfig struct {
 	ReplicaID string
+	// CursorKey is what its cursor is kept under (default ReplicaID). The
+	// host keys it by the replica's epoch too: a replica reopened at a new
+	// epoch is back at its commit, and starts its cursor afresh.
+	CursorKey string
 	FS        FS
 	Versions  *Versions
 	Target    Target
@@ -74,12 +78,15 @@ func NewApplier(cfg ApplierConfig) *Applier {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
+	if cfg.CursorKey == "" {
+		cfg.CursorKey = cfg.ReplicaID
+	}
 	return &Applier{cfg: cfg}
 }
 
 // Cursor is the last seq this replica has applied (or decided to leave).
 func (a *Applier) Cursor() int64 {
-	c, _ := a.cfg.Cursors.Load(a.cfg.ReplicaID)
+	c, _ := a.cfg.Cursors.Load(a.cfg.CursorKey)
 	return c
 }
 
@@ -89,7 +96,7 @@ func (a *Applier) Cursor() int64 {
 func (a *Applier) Push(ctx context.Context, req PushReq) (PushResp, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	cur, ok := a.cfg.Cursors.Load(a.cfg.ReplicaID)
+	cur, ok := a.cfg.Cursors.Load(a.cfg.CursorKey)
 	if !ok {
 		// A replica the stream reaches for the first time: what came before
 		// is the P2 path's (the log run and the sync), this is where the
@@ -102,7 +109,7 @@ func (a *Applier) Push(ctx context.Context, req PushReq) (PushResp, error) {
 		next, err := a.catchUp(ctx, cur, req.Prev, &resp)
 		if err != nil {
 			resp.Cursor = next
-			a.cfg.Cursors.Save(a.cfg.ReplicaID, next)
+			a.cfg.Cursors.Save(a.cfg.CursorKey, next)
 			return resp, err
 		}
 		cur = next
@@ -122,7 +129,7 @@ func (a *Applier) Push(ctx context.Context, req PushReq) (PushResp, error) {
 	for _, e := range todo {
 		cur = max(cur, e.Seq)
 	}
-	a.cfg.Cursors.Save(a.cfg.ReplicaID, cur)
+	a.cfg.Cursors.Save(a.cfg.CursorKey, cur)
 	resp.Cursor = cur
 	return resp, nil
 }

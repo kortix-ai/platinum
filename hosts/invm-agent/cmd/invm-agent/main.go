@@ -619,6 +619,33 @@ func ptyShellCmd() *exec.Cmd {
 // where the alternative is blocking until that process exits. See finish().
 const outputDrainGrace = 1 * time.Second
 
+// execOut is one exec stream's capture. finish() seals it once the reply is
+// built. Bytes that arrive later come from a detached process still holding the
+// inherited pipe. They are read and discarded, never refused: closing the read
+// end instead kills that process with SIGPIPE on its next write.
+type execOut struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	sealed bool
+}
+
+func (o *execOut) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	if !o.sealed {
+		o.buf.Write(p)
+	}
+	o.mu.Unlock()
+	return len(p), nil
+}
+
+// seal returns what was captured and discards everything after it.
+func (o *execOut) seal() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sealed = true
+	return o.buf.String()
+}
+
 func doExec(args []string, timeoutMs int) resp {
 	if len(args) == 0 {
 		return resp{OK: false, Error: "empty cmd"}
@@ -660,11 +687,13 @@ func doExec(args []string, timeoutMs int) resp {
 	outW.Close()
 	errW.Close()
 
-	var so, se bytes.Buffer
+	// Each copy owns its read end and closes it at EOF, which can be long after
+	// the reply when a detached process holds the write end (see finish()).
+	var so, se execOut
 	var cw sync.WaitGroup
 	cw.Add(2)
-	go func() { defer cw.Done(); _, _ = io.Copy(&so, outR) }()
-	go func() { defer cw.Done(); _, _ = io.Copy(&se, errR) }()
+	go func() { defer cw.Done(); _, _ = io.Copy(&so, outR); outR.Close() }()
+	go func() { defer cw.Done(); _, _ = io.Copy(&se, errR); errR.Close() }()
 
 	pgid := cmd.Process.Pid // == new pgid (Setpgid with Pgid 0)
 	killGroup := func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }
@@ -687,32 +716,32 @@ func doExec(args []string, timeoutMs int) resp {
 		// reported as a broken sandbox. Both this path and the timeout path go
 		// through finish(), so both wedged.
 		//
-		// Drain what the command actually wrote, then stop waiting: closing the
-		// read ends unblocks the copy goroutines. `setsid nohup … &` is how you
-		// start a long-running server, so the detached process is deliberate and
-		// must be left alone — we return when the COMMAND finishes, not when the
-		// last fd-holder does.
+		// Drain what the command actually wrote, then stop waiting. `setsid
+		// nohup … &` is how you start a long-running server, so the detached
+		// process is deliberate and must be left alone: we return when the
+		// COMMAND finishes, not when the last fd-holder does.
+		//
+		// Left alone includes its stdout. This used to close the read ends here,
+		// and the detached process then died of SIGPIPE at its first write after
+		// the reply. The server printed its banner, then vanished 10–60 s later
+		// with no exit status, while launches that wrote nothing survived (prod,
+		// 2026-10-18). nohup does not help, because it redirects only a terminal,
+		// not a pipe. So the copies keep reading into sealed buffers until the
+		// process lets go of the pipe.
 		drained := make(chan struct{})
 		go func() { cw.Wait(); close(drained) }()
 		select {
 		case <-drained:
 			// Everything closed the pipe: the normal path, no added latency.
 		case <-time.After(outputDrainGrace):
-			outR.Close()
-			errR.Close()
-			// Only read so/se AFTER the copies have returned — otherwise this
-			// races the goroutines still appending to those buffers.
-			<-drained
 		}
-		outR.Close()
-		errR.Close()
 		exit := 0
 		if timedOut {
 			exit = -1
 		} else if st != nil {
 			exit = st.ExitCode()
 		}
-		out := resp{OK: !timedOut, ExitCode: exit, Stdout: so.String(), Stderr: se.String()}
+		out := resp{OK: !timedOut, ExitCode: exit, Stdout: so.seal(), Stderr: se.seal()}
 		if timedOut {
 			// Set ONLY when true. exec has never emitted a `timed_out` key on a
 			// command that finished, and this reply is parsed by host agents and
