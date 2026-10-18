@@ -2372,8 +2372,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // pushes and their failures, gaps receivers read from the log. null off
   // the process that runs it (a follower answers what it would hold: none).
   .get('/vol/seq-stream', async (c) => {
-    const { seqPumpStats } = await import('../vol/seqPump');
-    return c.json({ pump: seqPumpStats() });
+    const { seqPumpStats, seqPumpTimings } = await import('../vol/seqPump');
+    return c.json({ pump: seqPumpStats(), timings: seqPumpTimings() });
   })
 
   // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
