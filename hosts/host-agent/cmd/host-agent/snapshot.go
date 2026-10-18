@@ -1130,8 +1130,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// IP" race is gone — we just probe the socket the host owns.)
 	// Timeout scales with the snapshot size: 8 GiB Kortix snapshots can take
 	// several seconds to mmap on a cold page cache; the pt-base 256 MB
-	// snapshot was always sub-second.
-	postRestoreTimeout := 5 * time.Second
+	// snapshot was always sub-second. Under a burst of restores on one host
+	// (hundreds of guests resuming at once) a healthy guest's agent can take
+	// longer than 5 s to listen: one of 300 swarm restores on Development
+	// (2026-10-18) failed start on exactly that. A dead guest only costs the
+	// wait, so the default is 20 s.
+	postRestoreTimeout := 20 * time.Second
 	if v := os.Getenv("PT_POST_RESTORE_TIMEOUT_S"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 120 {
 			postRestoreTimeout = time.Duration(n) * time.Second

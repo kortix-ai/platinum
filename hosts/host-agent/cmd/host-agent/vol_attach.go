@@ -1662,7 +1662,11 @@ func volAfterRestore(sandboxID, snapDir string) {
 	// relay that gave up meanwhile is mounted again. Either way each is
 	// reported mounted (the start left its row pending).
 	if len(volSharesOf(sandboxID)) > 0 {
-		go volShareRemountAndReport(sandboxID)
+		if volShareMovedInImage(sandboxID, snapDir) {
+			volShareBackground(func() { volShareRemountMoved(sandboxID) })
+		} else {
+			volShareBackground(func() { volShareRemountAndReport(sandboxID) })
+		}
 	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if err != nil {

@@ -54,6 +54,8 @@ Ground rules: `share` is a request; CP records `share_effective` and silently fa
 
 **P7 — moves & rebalance (~3–4 eng-wk).** `move: true` = pause → resume on the replica's node; rebalancer consolidates (`reconciler.ts`); lift "volume mounts pin a sandbox" (`startCapacityRelocation.ts:41-53`) for node attachments. Gate: move < 5 s with files open, 0 lost writes.
 
+*P7 as built (first step, October 2026; volume-node-share.md, "P7").* `POST /v1/sandboxes/:id/move {to?: 'replica' | <host id>}` (`vol/nodeShareMove.ts`): pause, cross-host resume through the S3 stop-snap (`migrateSandbox`), and a rehome of the node attachments onto the target's replica, live or opened there. A barrier commit of the source replica runs while the snapshot uploads, so head holds every write before the target's replica opens or catches up. The rebalancer (`rebalanceNodeShares`, region leader every minute, `flags.vol_node_share_rebalance` default off) moves the sandboxes of a replica host serving at most `vol.node_share_rebalance_small` attachments onto the volume's busiest replica host, whole groups only, at most `vol.node_share_rebalance_moves_per_cycle` a pass, never a busy sandbox. Capacity relocation no longer counts node attachments as pins (private mounts still pin). Hosts at `vol_v` 11 carry the image's share record in the S3 sidecar and resume a moved share instead of cold-booting.
+
 Effort: P1 ≈ 12–14 eng-wk, P1–P4 ≈ 26–30, P5–P7 +16–20.
 
 ## Races (cross-node) and resolution

@@ -17,8 +17,14 @@ test.each([
   ['guest-IP conflict (the conflict path owns it)', { ipConflict: true }],
   ['snapshot older than the current stop', { refsFresh: false }],
   ['snapshot not bound to a generation', { immutableRefs: false }],
-  ['volume mount (unflushed generation on the source)', { volumeMounts: 1 }],
+  ['private volume mount (unflushed generation on the source)', { volumeMounts: 1 }],
+  ['private mount beside a node attachment that may follow', { volumeMounts: 1, nodeAttachments: 1, nodeMayFollow: true }],
+  ['node attachment while node share is off for the org', { nodeAttachments: 1, nodeMayFollow: false }],
   ['GPU box', { gpus: 1 }],
 ])('refused: %s', (_why, change) => {
   expect(capacityRelocationEligible({ ...ok, ...change })).toBe(false);
+});
+
+test('node attachments alone follow the sandbox when node share is on (P7)', () => {
+  expect(capacityRelocationEligible({ ...ok, nodeAttachments: 2, nodeMayFollow: true })).toBe(true);
 });
