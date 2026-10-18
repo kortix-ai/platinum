@@ -92,3 +92,18 @@ Findings along the way:
 - **Handle leak:** a guest that disappeared mid-`listdir` left a directory fd open under the replica, so `volume.replica.close` failed `volume_busy` every 2 min. Fixed in #1681.
 - **A host-agent restart during a pause/resume cycle** (a host roll at 23:25 on 2026-10-17) cold-booted the child it was resuming, and a resume answered 503 `relocation_snapshot_pending` until the snapshot was off-host. The data stayed intact.
 - **The drain endpoint acts only while `flags.vol_node_share_drain` is on**, unless the call passes `force: true`.
+
+### P2, across nodes (2026-10-18)
+`verify/good-volumes/e2e/fanout/node-share-xnode.ts`, run with an admin token from an operator machine. It places a writer and a reader on each of two hosts; each host serves the volume from its own node replica, and the two converge through the drive change log. Template `ns-python`, with `volNodeShare` and `volNodeShareXnode` set for the org. Same-node latency is corrected by each reader's clock offset, measured through the share itself (nodefs RTT 2–5 ms). Two guests on one host keep their own clocks, 7–23 ms apart, so subtracting raw stamps (as runs x2–x4 did) reads the skew as latency.
+
+| Run | Same-node p50 / p99 | Cross-node p50 / p90 / p99 | Converged | Lost / dup | Contested (20 paths) |
+|---|---|---|---|---|---|
+| x5 | 4.9 / 19.3 ms | 1.23 / 2.04 / 2.24 s | 1.0 s | 0 / 0 | 0 bad, 20 conflict copies |
+| x6 | 4.8 / 16.3 ms | 1.25 / 2.04 / 2.24 s | 1.1 s | 0 / 0 | 0 bad, 20 conflict copies |
+| x7 | 5.6 / 18.2 ms | 1.24 / 2.04 / **50.6 s** | 1.2 s | 0 / 0 | 0 bad, 20 conflict copies |
+
+Gate: same-node p99 < 20 ms and cross-node p50 < 1.5 s. It holds in all three runs.
+
+x7's cross-node p99 is a host roll in the middle of the run. P4's Deploy Hosts restarted host-agent on 62.210.94.136 at 02:28:44, and that host's first replica `volume.logapply` afterwards applied changes 47 s old. The durable cursor resumed with no write lost or duplicated, and same-node writes were unaffected, because vold and the replica outlive host-agent.
+
+In steady state a replica apply takes 0.22–0.32 s, at a lag of 0.25–0.46 s. The rest of the 1.2 s cross-node p50 is the writer side: the drive-log flush gap, the commit, and the merge. P3's sequencer stream targets that path (cross-node p50 < 50 ms).

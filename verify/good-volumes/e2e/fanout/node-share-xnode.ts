@@ -85,6 +85,22 @@ const WRITER = String.raw`
 import os, time, sys, json
 me, r, gap, contested, start = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]) / 1000, int(sys.argv[4]), float(sys.argv[5])
 d = "/shared/x"; os.makedirs(d, exist_ok=True)
+# Clock sync with the reader beside this writer, through the share itself
+# (a nodefs round trip is a few ms, an exec round trip tens): ping s-<me>-k,
+# the reader answers a-<me>-k with its clock; the fastest exchange gives the
+# reader's offset against this clock to within half its round trip.
+best = (1e9, 0.0)
+for k in range(15):
+    t0 = time.time() * 1000
+    open(os.path.join(d, "s-%s-%d" % (me, k)), "w").close()
+    a = os.path.join(d, "a-%s-%d" % (me, k))
+    while not os.path.exists(a):
+        if time.time() * 1000 - t0 > 5000: break
+        time.sleep(0.0002)
+    t1 = time.time() * 1000
+    try: tr = float(open(a).read())
+    except Exception: continue
+    if t1 - t0 < best[0]: best = (t1 - t0, tr - (t0 + t1) / 2)
 while time.time() < start: time.sleep(0.001)
 stamps = {}
 def put(name, body):
@@ -98,14 +114,18 @@ for i in range(r):
     if i < contested:
         put("c-%d" % i, "%s wrote c-%d at %.3f\n" % (me, i, t))
     time.sleep(gap)
-print(json.dumps(stamps))
+print(json.dumps({"stamps": stamps, "sync_rtt_ms": best[0], "reader_offset_ms": best[1]}))
 `;
 const READER = String.raw`
 import os, time, sys, json
-writers, r, deadline = sys.argv[1].split(","), int(sys.argv[2]), time.time() + float(sys.argv[3])
-d = "/shared/x"; nxt = {w: 0 for w in writers}; seen = {}
+writers, r, deadline, me = sys.argv[1].split(","), int(sys.argv[2]), time.time() + float(sys.argv[3]), sys.argv[4]
+d = "/shared/x"; os.makedirs(d, exist_ok=True); nxt = {w: 0 for w in writers}; seen = {}; sk = 0
 open("/tmp/reader.ready", "w").close()
 while time.time() < deadline and any(nxt[w] < r for w in writers):
+    while sk < 15 and os.path.exists(os.path.join(d, "s-%s-%d" % (me, sk))):
+        a = os.path.join(d, "a-%s-%d" % (me, sk))
+        with open(a + ".t", "w") as f: f.write("%.3f" % (time.time() * 1000))
+        os.rename(a + ".t", a); sk += 1
     for w in writers:
         while nxt[w] < r:
             name = "w-%s-%d" % (w, nxt[w])
@@ -115,6 +135,14 @@ while time.time() < deadline and any(nxt[w] < r for w in writers):
 print(json.dumps(seen))
 `;
 const DIGEST = `cd /shared/x 2>/dev/null && find . -type f ! -name '*.t' ! -name '.pt-repl.*' -print0 | sort -z | xargs -0 -r sha256sum`;
+
+// The public sandbox view carries no host: the admin listing does (the
+// driver's token is an admin token on Development).
+async function hostOf(id: string): Promise<string> {
+  const r = await call('GET', `/internal/admin/sandboxes.json?q=${encodeURIComponent(id)}&limit=5`);
+  const row = (r.rows ?? []).find((x: any) => x.id === id);
+  return (row?.hostId ?? (await call('GET', `/v1/sandboxes/${id}`)).host_id) as string;
+}
 
 const out: any = { run, R, GAP, CONTESTED };
 const owned: string[] = [];
@@ -127,7 +155,7 @@ try {
     const made = await Promise.all(Array.from({ length: POOL }, async (_, i) => {
       const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: 1024, name: `${run}-${round}-${i}` });
       owned.push(b.id);
-      return { id: b.id, host: (await call('GET', `/v1/sandboxes/${b.id}`)).host_id as string };
+      return { id: b.id, host: await hostOf(b.id) };
     }));
     for (const m of made) byHost.set(m.host, [...(byHost.get(m.host) ?? []), m.id]);
   }
@@ -160,14 +188,23 @@ try {
   // Visibility + contested writes.
   const writers = role.filter((r) => r.kind === 'writer'), readers = role.filter((r) => r.kind === 'reader');
   const names = writers.map((w) => w.name);
-  await Promise.all(readers.map((r) => startJob(r.id, `python3 - ${names.join(',')} ${R} ${(R * GAP) / 1000 + 180} <<'EOF'\n${READER}\nEOF`, '/tmp/reader')));
+  await Promise.all(readers.map((r) => startJob(r.id, `python3 - ${names.join(',')} ${R} ${(R * GAP) / 1000 + 180} ${r.name} <<'EOF'\n${READER}\nEOF`, '/tmp/reader')));
   for (const r of readers) for (let i = 0; i < 60; i++) { if ((await exec(r.id, 'test -f /tmp/reader.ready && echo y')).out.trim() === 'y') break; await sleep(250); }
-  const startAt = Date.now() + 5000;
+  const startAt = Date.now() + 8000;
   await Promise.all(writers.map((w) => startJob(w.id, `python3 - ${w.name} ${R} ${GAP} ${CONTESTED} ${(startAt - off[w.id]) / 1000} <<'EOF'\n${WRITER}\nEOF`, '/tmp/writer')));
-  // Raw stamps: two sandboxes on one host share its clock, so a same-node
-  // latency is measured raw; a cross-node one through both offsets.
+  // Two guests on one host do NOT share a clock (each keeps its own, a few
+  // ms apart): a same-node latency is corrected by the reader's offset the
+  // writer measured through the share; a cross-node one through both
+  // offsets against this driver.
   const stamps: Record<string, { t: number; w: string }> = {};
-  for (const w of writers) for (const [k, t] of Object.entries(JSON.parse(await waitJob(w.id, '/tmp/writer')) as Record<string, number>)) stamps[k] = { t, w: w.id };
+  const syncOff: Record<string, number> = {};
+  out.same_node_sync = {};
+  for (const w of writers) {
+    const res = JSON.parse(await waitJob(w.id, '/tmp/writer')) as { stamps: Record<string, number>; sync_rtt_ms: number; reader_offset_ms: number };
+    for (const [k, t] of Object.entries(res.stamps)) stamps[k] = { t, w: w.id };
+    syncOff[w.name] = res.reader_offset_ms;
+    out.same_node_sync[w.name] = { rtt_ms: +res.sync_rtt_ms.toFixed(2), reader_offset_ms: +res.reader_offset_ms.toFixed(2) };
+  }
   const same: number[] = [], cross: number[] = [];
   let missed = 0;
   for (const r of readers) {
@@ -175,7 +212,7 @@ try {
     for (const [k, s0] of Object.entries(stamps)) {
       const t = seen[k];
       if (t === undefined) { missed++; continue; }
-      if (k.startsWith(`w-${r.name}-`)) same.push(t - s0.t);
+      if (k.startsWith(`w-${r.name}-`)) same.push(t - syncOff[r.name] - s0.t);
       else cross.push(t + off[r.id] - (s0.t + off[s0.w]));
     }
   }
