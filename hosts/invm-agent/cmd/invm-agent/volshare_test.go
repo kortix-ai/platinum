@@ -89,7 +89,9 @@ func TestVolShareMountFailsCleanlyWhenTheHostDoesNotAnswer(t *testing.T) {
 // never land on the root disk (the P7 move gate's lost first append).
 func TestVolShareSealsTheMountPointForTheShareLifetime(t *testing.T) {
 	oldFuse, oldDial, oldSeal, oldMount := volShareFusePath, volShareDial, volShareSeal, volShareMountRelay
-	t.Cleanup(func() { volShareFusePath, volShareDial, volShareSeal, volShareMountRelay = oldFuse, oldDial, oldSeal, oldMount })
+	t.Cleanup(func() {
+		volShareFusePath, volShareDial, volShareSeal, volShareMountRelay = oldFuse, oldDial, oldSeal, oldMount
+	})
 	volShareFusePath = filepath.Join(t.TempDir(), "fuse")
 	os.WriteFile(volShareFusePath, nil, 0o600)
 	var calls []string
