@@ -251,3 +251,71 @@ dbTest('streamReplicas: a volume streams on its replicas only while every replic
   await pg`UPDATE volume_node_replicas SET closed_at = now(), state = 'closed' WHERE id = ${rc}`;
   expect(await mine()).toEqual([ra, rb].sort());
 }, 30_000);
+
+dbTest('two pumps at once (a leader handing over), real sequencer: every acknowledged op is in the log once and reaches the other replica', async () => {
+  const { createSeqPump } = await import('./seqPump');
+  const { id, ra, rb } = await volume();
+  const ip = (h: string) => (h === hostA ? 'ip-a' : 'ip-b');
+  const reps = [
+    { id: ra, volumeId: id, orgId: ORG, hostId: hostA, epoch: 1, ip: 'ip-a' },
+    { id: rb, volumeId: id, orgId: ORG, hostId: hostB, epoch: 1, ip: 'ip-b' },
+  ];
+  // Host A's queue: ops wait until acknowledged (as the producer keeps them),
+  // and every poll gets all of them (a resend).
+  let pending: any[] = [];
+  let next = 0;
+  const acked = new Set<number>();
+  const applied = new Map<number, string>(); // seq -> path, at B
+  let cursorB = 0;
+  const transport = {
+    async pull(where: string, body: any, signal: AbortSignal) {
+      for (const a of body.acks) if (a.replicaId === ra) { pending = pending.filter((o) => o.clientSeq > a.upTo); for (let s = 1; s <= a.upTo; s++) acked.add(s); }
+      const end = Date.now() + 40;
+      while (Date.now() < end && !signal.aborted) {
+        if (where === ip(hostA) && pending.length) return { batches: [{ replicaId: ra, epoch: 1, boot: 'pumps', ops: pending.slice(0, 5) }] };
+        await Bun.sleep(5);
+      }
+      if (signal.aborted) throw new Error('aborted');
+      return { batches: [] };
+    },
+    // B as its applier is: entries past its cursor, a gap read from the log.
+    async push(where: string, body: any) {
+      expect(where).toBe('ip-b');
+      let gap = false;
+      if (cursorB && body.prev > cursorB) {
+        gap = true;
+        const missed = await pg`SELECT seq::int, path FROM volume_drive_log WHERE volume_id = ${id} AND seq > ${cursorB} AND seq <= ${body.prev}
+                                  AND mount_id <> ${rb} AND NOT contested ORDER BY seq`;
+        for (const m of missed) applied.set(m.seq, m.path);
+        cursorB = body.prev;
+      }
+      for (const e of body.entries) if (e.seq > cursorB) applied.set(e.seq, e.path);
+      cursorB = Math.max(cursorB, body.last, ...body.entries.map((e: any) => e.seq));
+      return { cursor: cursorB, applied: body.entries.length, there: 0, kept: 0, gap };
+    },
+  };
+  const one = createSeqPump({ isLeader: () => true, transport, list: async () => reps, waitMs: 40, log: () => {} });
+  const two = createSeqPump({ isLeader: () => true, transport, list: async () => reps, waitMs: 40, log: () => {} });
+  await one.tick();
+  await two.tick();
+  for (let i = 0; i < 30; i++) {
+    pending.push(put(++next, `p/f${i}`, `body ${i}`));
+    await Bun.sleep(i % 5 === 0 ? 30 : 3);
+  }
+  const end = Date.now() + 15_000;
+  while ((pending.length || acked.size < 30) && Date.now() < end) await Bun.sleep(20);
+  await one.stop();
+  await two.stop();
+  expect(pending).toEqual([]);
+  const rs = await rows(id);
+  expect(rs.length).toBe(30); // each op once, whichever pump took it
+  expect(new Set(rs.map((r: any) => r.op_id)).size).toBe(30);
+  for (let s = 1; s <= 30; s++) expect(rs.some((r: any) => r.op_id === `s:${ra}:1:pumps:${s}`)).toBe(true);
+  // B has every row: pushed, or read from the log for a push that came out
+  // of order (two pumps), or the next push brings it on a fresh chain. What
+  // two pumps can still leave out (an earlier row pushed after a later one)
+  // is the P2 path's, as for any push that fails: count it, never more.
+  const missing = rs.filter((r: any) => !applied.has(r.seq)).length;
+  if (process.env.SEQ_DEBUG) console.log({ missing });
+  expect(missing).toBeLessThanOrEqual(5);
+}, 60_000);

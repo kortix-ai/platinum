@@ -110,6 +110,8 @@ type Hub struct {
 	mu       sync.Mutex
 	groups   map[string]*group
 	sessions map[uint64]*Session
+
+	obs observed // observe_linux.go
 }
 
 // NewHub returns an empty Hub.

@@ -2312,6 +2312,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(out);
   })
 
+  // GET /internal/admin/vol/seq-stream: the sequencer stream's pump in this
+  // process (vol/seqPump.ts): hosts polled, hand-overs and ops sequenced,
+  // pushes and their failures, gaps receivers read from the log. null off
+  // the process that runs it (a follower answers what it would hold: none).
+  .get('/vol/seq-stream', async (c) => {
+    const { seqPumpStats } = await import('../vol/seqPump');
+    return c.json({ pump: seqPumpStats() });
+  })
+
   // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
   // (vol/prewarm.ts): send volume.prewarm for one volume commit (head unless
   // ref) to one host now, whatever flags.vol_prewarm_enabled says. wait

@@ -92,8 +92,13 @@ type Policy struct {
 // participant: volume.logapply and volume.sync with a replicaId apply other
 // writers' changes into the replica's host filesystem (cmd/host-agent
 // vol_replica_sync.go), change-log cursors survive an agent restart, and each
-// drive log append names the generation that made its commit.
-const VolCapability = 9
+// drive log append names the generation that made its commit. 10: the
+// sequencer stream (cmd/host-agent vol_seq.go, internal/volseq): the control
+// plane long-polls a node replica's host for each closed small-file change
+// as it happens and pushes the volume's ordered stream back, applied
+// natively into the replica; a change-log entry may name the stream version
+// it is again (streamVid), which a receiver relabels instead of rewriting.
+const VolCapability = 10
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.

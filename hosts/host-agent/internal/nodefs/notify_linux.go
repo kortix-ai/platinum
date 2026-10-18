@@ -52,6 +52,7 @@ func (s *Session) changedEntry(dirVolPath, name string) {
 var notifyOff atomic.Bool
 
 func (s *Session) publish(ev event) {
+	s.noteChange(ev)
 	g := s.group
 	queued := false
 	if g != nil && !notifyOff.Load() {

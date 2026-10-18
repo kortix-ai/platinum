@@ -46,6 +46,11 @@ type file struct {
 
 	closeOnce sync.Once
 	closeErr  syscall.Errno
+
+	// counted: the handle was opened for writing, and is counted in its
+	// hub's writers of wkey until it closes (observe_linux.go).
+	counted bool
+	wkey    inoKey
 }
 
 // hostFile is one host fd. lf wraps f; both close together.
@@ -61,6 +66,9 @@ func newHostFile(fd int) *hostFile {
 
 func newFile(n *node, fd int, flags uint32) *file {
 	f := &file{n: n, flags: flags}
+	if writable(flags) && n.s.hub != nil {
+		f.wkey, f.counted = n.s.hub.obs.openedForWrite(fd)
+	}
 	f.cur.Store(newHostFile(fd))
 	return f
 }
@@ -295,6 +303,7 @@ func (f *file) Release(ctx context.Context) syscall.Errno {
 // session tore down underneath it.
 func (f *file) close() syscall.Errno {
 	f.closeOnce.Do(func() {
+		defer f.noteClosed()
 		f.hold.release()
 		f.mu.Lock()
 		f.released = true
