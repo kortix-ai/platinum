@@ -93,9 +93,14 @@ func (a *Applier) Cursor() int64 {
 // Push applies one push: the entries after req.Prev up to req.Last, in seq
 // order. A push this replica is already past is a no-op; one that starts
 // past its cursor first reads what it missed from the log.
-func (a *Applier) Push(ctx context.Context, req PushReq) (PushResp, error) {
+func (a *Applier) Push(ctx context.Context, req PushReq) (resp PushResp, err error) {
+	t0 := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	stages := &Stages{}
+	stages.Add("lock", t0)
+	ctx = context.WithValue(ctx, stagesKey{}, stages)
+	defer func() { resp.StagesMs = stages.Ms() }()
 	cur, ok := a.cfg.Cursors.Load(a.cfg.CursorKey)
 	if !ok {
 		// A replica the stream reaches for the first time: what came before
@@ -103,7 +108,6 @@ func (a *Applier) Push(ctx context.Context, req PushReq) (PushResp, error) {
 		// stream starts.
 		cur = req.Prev
 	}
-	var resp PushResp
 	if req.Prev > cur {
 		resp.Gap = true
 		next, err := a.catchUp(ctx, cur, req.Prev, &resp)
@@ -129,7 +133,9 @@ func (a *Applier) Push(ctx context.Context, req PushReq) (PushResp, error) {
 	for _, e := range todo {
 		cur = max(cur, e.Seq)
 	}
+	tc := time.Now()
 	a.cfg.Cursors.Save(a.cfg.CursorKey, cur)
+	stages.Add("cursor", tc)
 	resp.Cursor = cur
 	return resp, nil
 }
@@ -140,7 +146,9 @@ func (a *Applier) catchUp(ctx context.Context, cur, to int64, resp *PushResp) (i
 		return cur, errors.New("volseq: a gap in the stream and no log to read it from")
 	}
 	for cur < to {
+		tr := time.Now()
 		entries, last, more, err := a.cfg.Read(ctx, cur)
+		StagesOf(ctx).Add("read", tr)
 		if err != nil {
 			return cur, fmt.Errorf("volseq: read the log after %d: %w", cur, err)
 		}
@@ -275,6 +283,7 @@ func (a *Applier) apply(ctx context.Context, entries []Entry, resp *PushResp) er
 		list = append(list, p)
 	}
 	sort.Strings(list)
+	st := StagesOf(ctx)
 	end, err := a.cfg.Target.Begin(ctx, list)
 	if err != nil {
 		return err
@@ -294,12 +303,16 @@ func (a *Applier) apply(ctx context.Context, entries []Entry, resp *PushResp) er
 		c, err := a.step(ctx, mine[i:j], resp)
 		changed = append(changed, c...)
 		if err != nil {
+			tn := time.Now()
 			a.cfg.Target.Changed(changed)
+			st.Add("notify", tn)
 			return err
 		}
 		i = j
 	}
+	tn := time.Now()
 	a.cfg.Target.Changed(changed)
+	st.Add("notify", tn)
 	return nil
 }
 
@@ -327,6 +340,7 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 	}()
 	for i := range entries {
 		e := &entries[i]
+		ts := time.Now()
 		l, err := a.localOf(e.Path)
 		if err != nil {
 			resp.Kept++
@@ -339,6 +353,7 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 			resp.Kept++
 			continue
 		}
+		StagesOf(ctx).Add("stat", ts)
 		switch judge(e, l, parent) {
 		case vKept:
 			resp.Kept++
@@ -354,7 +369,9 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 		p := &planned{e: e, l: l}
 		switch e.Op {
 		case "put":
+			tw := time.Now()
 			tmp, st, err := a.cfg.FS.WriteTemp(e.Path, e.Data, Meta{Mode: e.Mode, UID: e.UID, GID: e.GID, MtimeNs: e.MtimeNs})
+			StagesOf(ctx).Add("write", tw)
 			if err != nil {
 				a.cfg.Logf("[volseq] %s: stage %s: %v", a.cfg.ReplicaID, e.Path, err)
 				resp.Kept++
@@ -389,7 +406,10 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 	}
 	// Recorded before anything is renamed or removed: a commit in between
 	// would otherwise send the copy (or the removal) back as this replica's.
-	if err := a.cfg.Target.Adopt(ctx, recs); err != nil {
+	trec := time.Now()
+	err = a.cfg.Target.Adopt(ctx, recs)
+	StagesOf(ctx).Add("record", trec)
+	if err != nil {
 		return changed, fmt.Errorf("volseq: record copies: %w", err)
 	}
 	var placed []Record
@@ -399,7 +419,9 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 		var err error
 		switch e.Op {
 		case "put":
+			tr := time.Now()
 			ok, err = a.cfg.FS.RenameOver(p.tmp, e.Path, p.l.st)
+			StagesOf(ctx).Add("rename", tr)
 			p.tmp = ""
 			if ok {
 				a.cfg.Versions.Set(e.Path, Version{Vid: e.Vid, At: p.tmpS})
@@ -450,7 +472,9 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 		}
 	}
 	if len(placed) > 0 {
+		tp := time.Now()
 		a.cfg.Target.Placed(ctx, placed)
+		StagesOf(ctx).Add("placed", tp)
 	}
 	return changed, nil
 }
