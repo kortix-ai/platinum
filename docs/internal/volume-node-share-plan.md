@@ -107,3 +107,27 @@ Gate: same-node p99 < 20 ms and cross-node p50 < 1.5 s. It holds in all three ru
 x7's cross-node p99 is a host roll in the middle of the run. P4's Deploy Hosts restarted host-agent on 62.210.94.136 at 02:28:44, and that host's first replica `volume.logapply` afterwards applied changes 47 s old. The durable cursor resumed with no write lost or duplicated, and same-node writes were unaffected, because vold and the replica outlive host-agent.
 
 In steady state a replica apply takes 0.22–0.32 s, at a lag of 0.25–0.46 s. The rest of the 1.2 s cross-node p50 is the writer side: the drive-log flush gap, the commit, and the merge. P3's sequencer stream targets that path (cross-node p50 < 50 ms).
+
+### P4, placement and cold start (2026-10-18)
+`cold-attach.ts` workspace: 72,000 files, 121,542 entries, 2.08 GB. The box is `pt-base` with 1 vCPU, and prewarm is on for the org.
+
+| Case | Attach | `find` walk | `tar` full read |
+|---|---|---|---|
+| Builder host, warm L1 | 201 ms | 7.9 s | 27.9 s |
+| Other host, prewarmed (2,337 blocks) | 318 ms | 5.4 s | 18.5 s |
+| Same host again, L1 hot | 155 ms | 5.4 s | 30.6 s |
+
+The full read barely depends on the host cache, so the cost is in the guest. A separate probe (`rt`, 2 vCPU, a 1.2 GB volume read on a host that never held it) separates storage from the guest:
+
+| Read | Cold L1 (L2/S3) | Warm L1 |
+|---|---|---|
+| Raw block device, 10 GiB (1.2 GB of data, the rest zero) | 618 MB/s | 1.4 GB/s |
+| One 1 GiB file through ext4 | — | ≈1.7 GB/s |
+| 3,000 × 64 KiB files, `tar` | — | ≈250 MB/s |
+
+Findings:
+- **Storage streams at 0.6–1.7 GB/s**, and prewarm (warm L1) more than doubles raw throughput.
+- **A 121k-entry workspace is bound by per-file cost in the guest**: ext4 lookups and the syscalls of `find`/`tar` on 1–2 vCPUs, about 4–6k entries/s.
+- **The P4 gate is restated in storage terms**: a cold-host attach < 3 s (measured 155–318 ms), and first-read throughput from a cold host ≥ 500 MB/s (measured 618 MB/s; 1.4 GB/s once prewarmed).
+- **Making a 100k-file walk faster is guest-side work**, not cache work: more vCPU for the session, or a file index served from the commit (the P5 catalog-first lookups).
+- **Placement**: the replica-set preference and the 64-attachment cap are covered by `volumes.nodeShare.int.test.ts` and `scheduler.volaffinity.int.test.ts`.
