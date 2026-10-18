@@ -479,6 +479,9 @@ func (m *Mount) guestHas(c string) bool {
 func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, err error) {
 	m.commitMu.Lock()
 	defer m.commitMu.Unlock()
+	m.switchMu.Lock()
+	switched := sync.OnceFunc(m.switchMu.Unlock)
+	defer switched()
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("vold: commit of %s failed: panic: %v", m.key(), p)
@@ -520,6 +523,10 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	}
 	m.cleanCut.Store(0)
 	e, pause, err := m.freezeSwitch(ctx, o)
+	// The guest is thawed and new writes (and copy records) belong to the
+	// next epoch: a stream step's hold need not wait for this commit's
+	// upload (HoldFor).
+	switched()
 	if err != nil {
 		m.noteFailure(err)
 		return res, err

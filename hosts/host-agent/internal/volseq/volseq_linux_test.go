@@ -1069,3 +1069,21 @@ func TestCrashReplayWithoutFsync(t *testing.T) {
 		t.Fatalf("after the sync x is %q", xb)
 	}
 }
+
+func TestAPushSaysWhereItsTimeWent(t *testing.T) {
+	c := newCluster(t, 2)
+	a, b := c.reps[0], c.reps[1]
+	a.write(t, "f", "x")
+	a.settle()
+	ops := a.prod.Pending(10, 1<<20)
+	_, served, _ := c.s.hand(Batch{ReplicaID: a.id, Epoch: 1, Boot: a.prod.Boot(), Ops: ops})
+	resp, err := b.app.Push(context.Background(), PushReq{ReplicaID: b.id, Epoch: 1, Prev: 0, Last: served[0].Seq, Entries: served})
+	if err != nil || resp.Applied != 1 {
+		t.Fatalf("%+v %v", resp, err)
+	}
+	for _, k := range []string{"lock", "stat", "write", "record", "rename", "placed", "notify", "cursor"} {
+		if _, ok := resp.StagesMs[k]; !ok {
+			t.Fatalf("no %s stage in %v", k, resp.StagesMs)
+		}
+	}
+}

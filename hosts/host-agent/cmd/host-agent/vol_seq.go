@@ -36,6 +36,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,23 +413,27 @@ func (h *volSeqHost) push(w http.ResponseWriter, r *http.Request) {
 		volSeqReply(w, http.StatusConflict, map[string]any{"code": "not_streaming", "error": "this host does not stream that replica at that epoch"})
 		return
 	}
+	t0 := time.Now()
 	ctx, release, skip := volReplicaApplyBegin(r.Context(), volApplyTarget{ReplicaID: rep.id, MountID: rep.id,
 		SandboxID: vold.ReplicaOwner(rep.id), Epoch: rep.epoch})
+	admit := time.Since(t0)
 	defer release()
 	if skip != "" {
 		volSeqReply(w, http.StatusConflict, map[string]any{"code": skip, "error": "the replica takes no applies now"})
 		return
 	}
-	t0 := time.Now()
 	resp, err := rep.app.Push(ctx, req)
+	if resp.StagesMs != nil {
+		resp.StagesMs["admit"] = float64(admit.Microseconds()) / 1000
+	}
 	if err != nil {
 		log.Printf("[host-agent] vol-seq: push to %s (prev %d last %d, %d entries): %v", rep.id, req.Prev, req.Last, len(req.Entries), err)
 		volSeqReply(w, http.StatusServiceUnavailable, map[string]any{"code": "apply_failed", "error": err.Error(), "cursor": resp.Cursor})
 		return
 	}
 	if d := time.Since(t0); d > 50*time.Millisecond || resp.Gap {
-		log.Printf("[perf] vol-seq push %s entries=%d applied=%d there=%d kept=%d gap=%v lag=%dms took=%s",
-			rep.id, len(req.Entries), resp.Applied, resp.There, resp.Kept, resp.Gap, resp.LagMs, d.Round(time.Millisecond))
+		log.Printf("[perf] vol-seq push %s entries=%d applied=%d there=%d kept=%d gap=%v lag=%dms took=%s stages=%s",
+			rep.id, len(req.Entries), resp.Applied, resp.There, resp.Kept, resp.Gap, resp.LagMs, d.Round(time.Millisecond), volSeqStagesLine(resp.StagesMs))
 	}
 	volSeqReply(w, http.StatusOK, resp)
 }
@@ -563,12 +568,20 @@ func (t volSeqTarget) Begin(ctx context.Context, paths []string) (func(), error)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
+	st := volseq.StagesOf(ctx)
+	tg := time.Now()
 	release := volFileGateStream(t.r.id)
+	st.Add("gate", tg)
 	volLogTouch(t.r.id, paths)
-	holder := fmt.Sprintf("%sseq%d", vold.StepHolderPrefix, volSeqHolds.Add(1))
+	// A stream holder (vold.StreamHolderPrefix): vold makes it wait only for
+	// a commit in flight to switch epochs, not for its upload.
+	holder := fmt.Sprintf("%s%d", vold.StreamHolderPrefix, volSeqHolds.Add(1))
 	hctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := c.HoldAs(hctx, t.r.id, t.r.gen, holder, volLogHoldLease); err != nil {
+	th := time.Now()
+	err := c.HoldAs(hctx, t.r.id, t.r.gen, holder, volLogHoldLease)
+	st.Add("hold", th)
+	if err != nil {
 		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = c.HoldAs(rctx, t.r.id, t.r.gen, holder, 0)
 		rcancel()
@@ -576,10 +589,12 @@ func (t volSeqTarget) Begin(ctx context.Context, paths []string) (func(), error)
 		return nil, fmt.Errorf("vol-seq: hold commits: %w", err)
 	}
 	return func() {
+		tu := time.Now()
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = c.HoldAs(rctx, t.r.id, t.r.gen, holder, 0)
 		cancel()
 		release()
+		st.Add("unhold", tu)
 	}, nil
 }
 
@@ -678,3 +693,17 @@ func volSeqStop(replicaID string) {
 }
 
 var _ = errors.New
+
+// volSeqStagesLine is a push's stages for its [perf] line: "stage=ms ...".
+func volSeqStagesLine(ms map[string]float64) string {
+	keys := make([]string, 0, len(ms))
+	for k := range ms {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%.1f", k, ms[k]))
+	}
+	return strings.Join(parts, ",")
+}
