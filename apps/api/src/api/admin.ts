@@ -1425,7 +1425,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
     const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
     const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
-    const allowance = allocationHeadroom(hostRows as any[], ramAllocRatio(), cpuAllocRatio(), std_ram_mb, std_cpu);
+    const allowance = allocationHeadroom(hostRows as any[], ramAllocRatio(), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
     const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
@@ -2310,6 +2310,46 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { force: body.data.force, ...out, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json(out);
+  })
+
+  // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
+  // (vol/prewarm.ts): send volume.prewarm for one volume commit (head unless
+  // ref) to one host now, whatever flags.vol_prewarm_enabled says. wait
+  // returns the host's result (blocks, fetched, metaMs, elapsedMs); drop
+  // empties that host's cache of the image instead (a benchmark's cold node).
+  // volume is a name or id in org_id (default: the caller's org).
+  .post('/vol/prewarm', async (c) => {
+    const body = z.object({
+      volume: z.string().min(1).max(128), org_id: z.string().min(1).max(64).optional(), host_id: z.string().min(1).max(64),
+      ref: z.string().min(1).max(128).optional(), wait: z.boolean().default(false), drop: z.boolean().default(false),
+      max_bytes: z.number().int().min(1 << 20).max(2 ** 40).optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const auth = c.get('auth');
+    const orgId = body.data.org_id ?? auth?.orgId;
+    if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
+    const { resolveVolume, resolveRef } = await import('../vol/service');
+    const { refOf } = await import('../vol/commits');
+    const vol = await resolveVolume(orgId, body.data.volume);
+    if (!vol) return c.json({ error: 'volume not found', code: 'not_found' }, 404);
+    const commit = await resolveRef(vol, body.data.ref ?? 'head');
+    if (!commit) return c.json({ error: 'ref not found', code: 'not_found' }, 404);
+    const pw = await import('../vol/prewarm');
+    if (!(await pw.hostTakesPrewarm(body.data.host_id))) return c.json({ error: 'the host does not run volume.prewarm (heartbeat volPrewarmV)', code: 'conflict' }, 409);
+    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit) },
+      { force: true, drop: body.data.drop, maxBytes: body.data.max_bytes });
+    if (!id) return c.json({ error: 'could not queue volume.prewarm', code: 'unavailable' }, 503);
+    await auditRaw({
+      orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.prewarm', resourceType: 'volume', resourceId: vol.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { host_id: body.data.host_id, commit_id: commit.id, drop: body.data.drop, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    if (!body.data.wait) return c.json({ command_id: id, commit_id: commit.id, state: 'queued' }, 202);
+    const { waitForCommand } = await import('./_helpers');
+    const done = await waitForCommand(id, 330_000);
+    if (!done) return c.json({ command_id: id, commit_id: commit.id, state: 'running' }, 202);
+    return c.json({ command_id: id, commit_id: commit.id, state: done.status, ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null },
+      done.status === 'done' ? 200 : 502);
   })
 
   .get('/vol/legacy', async (c) => {

@@ -578,7 +578,7 @@ async function tryAllocateOnAnyHost(
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
   vol: VolRequirement = NO_VOL,
-  preferHostId: string | null = null,
+  preferHostIds: string[] | null = null,
   pollingHostIds: string[] | null = null,
   // ONE host pool per attempt (src/hostPools.ts). schedule() walks the
   // request's tiers — the named pool, then general when its fallback allows —
@@ -588,6 +588,7 @@ async function tryAllocateOnAnyHost(
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
+  const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
@@ -710,14 +711,17 @@ async function tryAllocateOnAnyHost(
               THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
-        -- Volume locality: the host that last mounted the sandbox's volumes
-        -- still holds their blocks in its local cache; anywhere else the
-        -- first reads fetch them lazily (up to 7-9 s for a build-heavy
-        -- session). Below template locality, whose miss can cost a full
-        -- materialize, and above queue depth and the lottery, which would
-        -- otherwise scatter a volume's sessions across the fleet. A soft key
-        -- like the others: the WHERE above already decided eligibility.
-        ${preferHostId ? sql`(id = ${preferHostId}) DESC,` : sql``}
+        -- Volume locality: the hosts holding a live node replica of the
+        -- sandbox's volumes (below its per-host cap), else the host that last
+        -- mounted them, still hold their blocks in their local cache;
+        -- anywhere else the first reads fetch them lazily (up to 7-9 s for a
+        -- build-heavy session). Every preferred host ranks the same, so the
+        -- keys below spread a fan-out across them. Below template locality,
+        -- whose miss can cost a full materialize, and above queue depth and
+        -- the lottery, which would otherwise scatter a volume's sessions
+        -- across the fleet. A soft key like the others: the WHERE above
+        -- already decided eligibility.
+        ${prefer ? sql`(id = ANY(ARRAY[${sql.join(prefer.map((h) => sql`${h}`), sql`, `)}]::text[])) DESC,` : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
         --
         -- This used to square the CPU-idle term and multiply it by free-RAM%:
@@ -935,9 +939,12 @@ export async function schedule(
     // the volumes' object store (hosts.vol_config_fingerprint).
     minVolV?: number;
     volFingerprint?: string | null;
-    // The host that last mounted those volumes (mounts.ts volumeAffinityHost):
-    // preferred among the eligible hosts, never required.
+    // The host that last mounted those volumes, or the sandbox's own host on
+    // a start: preferred among the eligible hosts, never required.
     preferHostId?: string | null;
+    // Hosts preferred equally (mounts.ts volumeAffinityHosts: every live
+    // replica host of the volumes below its cap). Merged with preferHostId.
+    preferHostIds?: string[] | null;
     // The guest kernel the template was built with (templates.guest_kernel).
     // Only hosts reporting the same guest kernel — or none — are eligible. See
     // guestKernel.ts. Omitted/null = no constraint.
@@ -983,7 +990,7 @@ export async function schedule(
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const vol = volRequirement(req);
-  const preferHost = req.preferHostId && req.preferHostId.length ? req.preferHostId : null;
+  const preferHosts = [...new Set([...(req.preferHostIds ?? []), ...(req.preferHostId ? [req.preferHostId] : [])].filter((h) => h && h.length))];
   const guestKernel = req.guestKernel && req.guestKernel.length ? req.guestKernel : null;
   // Prefer a host currently holding an open command long-poll, so the create's
   // post-commit wakeHost() lands and it is claimed with no poll-window wait.
@@ -1000,7 +1007,7 @@ export async function schedule(
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
     for (const pool of tiers) {
       const r = await tryAllocateOnAnyHost(
-        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pollingHostIds, pool, guestKernel,
+        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
       );
       if (r) return { id: r.id, pool };
     }

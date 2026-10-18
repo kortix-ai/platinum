@@ -734,6 +734,11 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	if volCapable.Load() {
+		body["volPrewarmV"] = volPrewarmV
+	} else {
+		body["volPrewarmV"] = 0
+	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp
 	} else {

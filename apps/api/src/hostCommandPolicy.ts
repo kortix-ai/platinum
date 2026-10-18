@@ -169,6 +169,8 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.replica.close':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.share.attach':          { visibilityTimeoutS: 180,  maxAttempts: 1 },
   'volume.share.detach':          { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  // P4 prewarm (vol/prewarm.ts): advisory; the host bounds a run at 5 minutes.
+  'volume.prewarm':               { visibilityTimeoutS: 420,  maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -745,6 +747,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.replica.close':         'no-tap',
   'volume.share.attach':          'no-tap',
   'volume.share.detach':          'no-tap',
+  'volume.prewarm':               'no-tap',
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────

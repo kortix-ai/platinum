@@ -446,6 +446,22 @@ func (l *L1) removeLocked(key string) *l1Entry {
 	return e
 }
 
+// Evict removes one block unless it is pinned, and reports whether it did.
+func (l *L1) Evict(org, sha string) bool {
+	key := l1Key(org, sha)
+	l.mu.Lock()
+	if l.pinned[key] > 0 || l.removeLocked(key) == nil {
+		l.mu.Unlock()
+		return false
+	}
+	l.mu.Unlock()
+	if err := os.Remove(l.path(key)); err != nil && !os.IsNotExist(err) {
+		log.Printf("[vold] l1 evict %s: %v", key, err)
+	}
+	l.Evictions.Add(1)
+	return true
+}
+
 func (l *L1) maybeEvict() {
 	if l.max <= 0 {
 		return

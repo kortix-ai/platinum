@@ -110,7 +110,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -3374,7 +3374,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostId?: string | null } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
@@ -3386,7 +3386,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             { template_id: tpl.id });
         }
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth) });
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -3402,7 +3402,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         throw e;
@@ -4088,6 +4088,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Measured on dev without this: sandbox.create dispatch p50 was 19,994 ms — the full
     // long-poll window — because nothing woke the host. With it, 2-48 ms.
     if (outcome?.kind === 'cold' && outcome.placement?.hostId) wakeHost(outcome.placement.hostId);
+    // P4 prewarm (vol/prewarm.ts): the host pulls the mounts' blocks into its
+    // cache while the box boots. Off unless flags.vol_prewarm_enabled; never
+    // fails the create.
+    if (outcome?.kind === 'cold' && outcome.placement?.hostId && preparedMounts.length) {
+      const prewarmHost = outcome.placement.hostId, prewarmMounts = preparedMounts;
+      fireForget('vol-prewarm', import('../vol/prewarm').then((m) => m.prewarmForPlacement(prewarmHost, auth.orgId, prewarmMounts)));
+    }
 
     // ── post-tx: surface errors as HTTP, run side effects on success ──
     // Replay resolved under the advisory lock. maybeWait runs out here, never

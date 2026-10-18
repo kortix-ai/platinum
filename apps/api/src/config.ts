@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volPrewarm']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -175,7 +175,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volPrewarm', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
 ]);
 
 /**
@@ -673,6 +673,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
+  'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume prewarm (P4, docs/internal/volume-node-share-plan.md): when a node replica opens, or a create or hot attach places a volume on a host, the control plane sends that host volume.prewarm, which pulls the commit\'s blocks (ext4 metadata first) into its block cache in the background, ahead of the first reads. Advisory: nothing waits on it. Only hosts that advertise volPrewarmV >= 1. Per-org: limits.org_overrides[orgId].volPrewarm = true/false.' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
   'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
@@ -979,10 +980,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'A temporary volume is deleted this long after its last heartbeat or live mount.' },
   'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
   'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
+  'vol.node_share_replica_cap': { type: 'number', default: 64, min: 1, max: 100000, category: 'volumes', description: 'Placement (P4, docs/internal/volume-node-share-plan.md): a host serving this many live node attachments of a volume stops being preferred for more sandboxes of it, so a fan-out of hundreds of children spills over the other hosts instead of filling one. A spilled node attachment runs private with share_fallback_reason "replica_host_full" until multi-host replicas (P2) land. Soft: CPU, RAM and the other placement gates still decide.' },
+  'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'The most one volume.prewarm pulls into a host block cache (bytes); the host also caps it at a quarter of its cache.' },
   'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
   'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. Mount commits are never refused.' },
   'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Tags per volume. Each tag pins its commit (and its blocks) forever.' },
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
+  'placement.warm_spare_hosts': { type: 'number', default: 0, min: 0, max: 1000, category: 'placement', description: 'Warm spares (P4, docs/internal/volume-node-share-plan.md): how many healthy hosts with nothing allocated the fleet should keep, because a new bare-metal node takes 3-45 min to join. Below it the admin capacity recommendation says consider. Advisory only: nothing is bought or provisioned. 0 = off.' },
   'placement.resume_flap_host_cap': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'A stopped box whose resume keeps being REFUSED for a guest-IP conflict is re-placed onto another host each retry. When the conflict is a stale/leaked host-agent reservation (no live neighbour actually holds the IP) relocating does not help: the reservation follows the box, and each hop tears down its process and leaks the reservation onto one more host (prod 2026-10-13: ~1,003 boxes walking all 5 hosts, 30+ hops). Once a box has (re)started across this many DISTINCT hosts in the last 10 minutes, a further relocate for a stale-IP conflict is suppressed and it is held on its source to settle. A live IP neighbour or a dead/unreachable source still relocates. Read per-call; set very high to disable the guard.' },
   'placement.unarchive_home_spill_max': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'Max in-flight (pending + in_progress) sandbox.unarchive commands a /start restore lets pile on the archived box ORIGINAL host before spilling to the scheduler, which spreads the overflow across same-CPU-family hosts that can fetch from S3. /start re-homes an archived box to its prior host for CPUID and local-snap reasons, but a burst serializes behind that host 2-wide heavyOpsGate (prod 2026-10-13: 18 unarchives piled on one host, ~9-min tail while peers were idle). Spilling trades a one-time S3 refetch on another host for parallelism. Set very high to disable (pure affinity). Only applies when the archive has an S3 key and a target host can fetch it; read per-call so it retunes live like ram_alloc_ratio.' },
   'placement.unreported_guest_kernel': { type: 'string', default: '', category: 'placement', validate: validateGuestKernelSetting, description: 'The guest kernel (e.g. 6.8.0-88-generic) that a host NOT reporting one, and a template built before kernels were recorded, are taken to stage. Empty (the default) = unknown is compatible with everything, the rollout behaviour. A template boots only on a host staging its own guest kernel (pt-init loads vsock from /lib/modules/$(uname -r)), and fail-open lets a host with a NEW kernel take every legacy template, and its builds land on silent legacy hosts: prod 2026-10-15, a 6.8.0-100 host joined four unreporting 6.8.0-88 hosts and 118 creates failed in 2 h. Set it to the kernel the unreporting hosts actually stage. Read per-call.' },
@@ -1044,6 +1048,9 @@ export const K = {
   VOL_NODE_SHARE:   'flags.vol_node_share_enabled',
   VOL_NODE_SHARE_DRAIN: 'flags.vol_node_share_drain',
   VOL_NODE_SHARE_XNODE: 'flags.vol_node_share_xnode',
+  VOL_PREWARM:      'flags.vol_prewarm_enabled',
+  VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
+  VOL_NODE_SHARE_REPLICA_CAP: 'vol.node_share_replica_cap',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
@@ -1146,6 +1153,7 @@ export const K = {
   TOPUP_INVOICES:        'flags.topup_invoices',
   REGIONS:          'placement.regions',
   RESUME_FLAP_HOST_CAP: 'placement.resume_flap_host_cap',
+  WARM_SPARE_HOSTS: 'placement.warm_spare_hosts',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
   START_RELOCATE_ON_CAPACITY: 'placement.start_relocate_on_capacity',
@@ -1716,6 +1724,20 @@ export function volNodeShareXnode(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.VOL_NODE_SHARE_XNODE);
+}
+
+/**
+ * Volume prewarm (vol/prewarm.ts): volumes v1 for the org AND (the org's
+ * volPrewarm override, else flags.vol_prewarm_enabled).
+ */
+export function volPrewarmEnabled(orgId: string): boolean {
+  if (!volV1Enabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volPrewarm?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volPrewarm; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_PREWARM);
 }
 
 /** flags.vol_node_share_drain: every attachment runs private. */

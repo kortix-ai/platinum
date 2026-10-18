@@ -40,7 +40,13 @@ export type ShareFallbackReason =
    */
   | 'replica_elsewhere'
   /** The volume's replica on this host is closing; a new attachment would race its final commit. */
-  | 'replica_closing';
+  | 'replica_closing'
+  /**
+   * P4 spill: the volume's replica host serves vol.node_share_replica_cap
+   * attachments, so placement sent this sandbox elsewhere. Until multi-host
+   * replicas (P2) it runs private there.
+   */
+  | 'replica_host_full';
 
 /** Whether a node attachment can actually be served (P1d: the replica and the nodefs relay exist). */
 export const NODE_SHARE_RUNTIME = true;

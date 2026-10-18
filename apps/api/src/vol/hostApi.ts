@@ -741,6 +741,9 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
       case 'volume.flush_l2':
         await onFlushL2Complete(cmd, body.status, r);
         return;
+      case 'volume.prewarm':
+        // Advisory (vol/prewarm.ts): the result stays on the command row.
+        return;
       case 'volume.gateway.mkempty':
         if (body.status === 'done' && r.imageSha && r.indexSha && Number(p.sizeGiB) > 0) {
           const [h] = await db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, cmd.hostId)).limit(1);

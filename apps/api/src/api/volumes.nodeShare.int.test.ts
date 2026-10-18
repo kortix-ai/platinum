@@ -20,7 +20,7 @@ const FP = 'c'.repeat(64);
 let ORG = '', hostA = '', hostB = '', tpl = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN] as const;
+const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.VOL_NODE_SHARE_REPLICA_CAP, K.VOL_PREWARM] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -376,3 +376,69 @@ dbTest('placement prefers the host of a live replica over the host that mounted 
   await pg`UPDATE volume_mounts SET updated_at = now() + interval '1 second' WHERE sandbox_id = ${s2}`;
   expect(await volumeAffinityHost([{ vol: { id: v.id } }])).toBe(hostB);
 });
+
+dbTest('a replica host at its cap stops attracting placements, and a spilled node attach records replica_host_full (P4)', async () => {
+  const { volumeAffinityHosts } = await import('../vol/mounts');
+  await setConfig(K.VOL_NODE_SHARE_REPLICA_CAP, 2, 'volumes.nodeShare.int');
+  try {
+    const v = await makeVolume();
+    const s1 = await sandbox(hostA);
+    expect([201, 202]).toContain((await attach(s1, { mount_path: '/shared', volume: v.name, share: 'node' })).status);
+    await until(async () => (await replicasOf(v.id))[0]?.state === 'open');
+    expect(await volumeAffinityHosts([{ vol: { id: v.id } }])).toEqual({ preferHostIds: [hostA], fullReplicaHostIds: [] });
+    const s2 = await sandbox(hostA);
+    expect([201, 202]).toContain((await attach(s2, { mount_path: '/shared', volume: v.name, share: 'node' })).status);
+    // Two attachments on a cap of two: hostA is full, and the newest mount
+    // (also on hostA) is no fallback either.
+    expect(await volumeAffinityHosts([{ vol: { id: v.id } }])).toEqual({ preferHostIds: [], fullReplicaHostIds: [hostA] });
+    // The spill lands on hostB and runs private, with the reason recorded.
+    const s3 = await sandbox(hostB);
+    const r3 = await attach(s3, { mount_path: '/shared', volume: v.name, share: 'node' });
+    expect([201, 202]).toContain(r3.status);
+    const b3 = await r3.json() as any;
+    expect([b3.share, b3.share_effective, b3.share_fallback_reason]).toEqual(['node', 'private', 'replica_host_full']);
+    // One attachment leaves: hostA has room again and wins the preference back.
+    expect((await detach(s2, '/shared')).status).toBeLessThan(300);
+    await until(async () => !(await liveMount(s2)));
+    expect((await volumeAffinityHosts([{ vol: { id: v.id } }])).preferHostIds).toEqual([hostA]);
+    for (const s of [s1, s3]) expect((await detach(s, '/shared')).status).toBeLessThan(300);
+  } finally {
+    await setConfig(K.VOL_NODE_SHARE_REPLICA_CAP, 64, 'volumes.nodeShare.int');
+  }
+}, 30_000);
+
+dbTest('volume.prewarm goes only to hosts that run it, once per image, and mounts carry policy.prewarm under the flag (P4)', async () => {
+  const { prewarmVolumeOnHost } = await import('../vol/prewarm');
+  const { mountPolicy } = await import('../vol/mounts');
+  const v = await makeVolume();
+  const commit = { commitId: v.head, imageSha: sha('1'), indexSha: sha('e'), sizeBytes: 1073741824 };
+  const target = { hostId: hostB, orgId: ORG, volumeId: v.id, commit };
+  const prewarms = () => cmdsOf('volume.prewarm', (p) => p.volumeId === v.id);
+  await setConfig(K.VOL_PREWARM, false, 'volumes.nodeShare.int');
+  expect(mountPolicy(ORG, VOL_V_NODE_REPLICA).prewarm).toBeUndefined();
+  expect(mountPolicy(ORG, VOL_V_NODE_REPLICA, true).prewarm).toBeUndefined();
+  // Flag off: nothing, even to a host that runs it.
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volPrewarmV": 1}'::jsonb WHERE id = ${hostB}`;
+  expect(await prewarmVolumeOnHost(target)).toBeNull();
+  await setConfig(K.VOL_PREWARM, true, 'volumes.nodeShare.int');
+  try {
+    expect(mountPolicy(ORG, VOL_V_NODE_REPLICA).prewarm).toBe(true);
+    // Never on a root disk.
+    expect(mountPolicy(ORG, VOL_V_NODE_REPLICA, true).prewarm).toBeUndefined();
+    // A host that does not advertise it gets nothing.
+    expect(await prewarmVolumeOnHost({ ...target, hostId: hostA })).toBeNull();
+    const id = await prewarmVolumeOnHost(target);
+    expect(id).toBeTruthy();
+    const [cmd] = await prewarms();
+    expect(cmd.payload).toMatchObject({ orgId: ORG, volumeId: v.id, commit, maxBytes: 8589934592 });
+    // The same image again inside the window: deduplicated, even once done.
+    await until(async () => (await prewarms())[0]?.status === 'done');
+    expect(await prewarmVolumeOnHost(target)).toBeNull();
+    // The admin route forces one (a benchmark's drop, here).
+    expect(await prewarmVolumeOnHost(target, { force: true, drop: true })).toBeTruthy();
+    expect((await prewarms()).at(-1)!.payload.drop).toBe(true);
+  } finally {
+    await setConfig(K.VOL_PREWARM, false, 'volumes.nodeShare.int');
+    await pg`UPDATE hosts SET metadata = metadata - 'volPrewarmV' WHERE id = ${hostB}`;
+  }
+}, 30_000);

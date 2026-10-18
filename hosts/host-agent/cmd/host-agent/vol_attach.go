@@ -538,6 +538,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.replica.close": volCmdReplicaClose,
 	"volume.share.attach":  volCmdShareAttach,
 	"volume.share.detach":  volCmdShareDetach,
+
+	"volume.prewarm": volCmdPrewarm,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.

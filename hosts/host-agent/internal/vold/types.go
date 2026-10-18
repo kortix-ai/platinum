@@ -67,6 +67,10 @@ type Policy struct {
 	// is put off, for at most MaxDeferMs; explicit commits never wait.
 	SyncBudgetMs int64 `json:"syncBudgetMs,omitempty"`
 	MaxDeferMs   int64 `json:"maxDeferMs,omitempty"`
+	// Prewarm: a mount opened fresh (not reopened, not a root disk) pulls its
+	// commit's blocks into L1 in the background (prewarm.go), ahead of the
+	// guest's first walk and full read.
+	Prewarm bool `json:"prewarm,omitempty"`
 }
 
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds

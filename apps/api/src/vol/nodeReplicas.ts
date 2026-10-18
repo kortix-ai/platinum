@@ -101,7 +101,14 @@ export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Re
   };
 }
 
-export type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' };
+export type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
+
+/** Live node attachments a replica serves. */
+async function replicaAttachments(tx: Tx, r: ReplicaRow): Promise<number> {
+  const [row] = await tx.select({ n: sql<number>`count(*)::int` }).from(volumeMounts)
+    .where(and(eq(volumeMounts.volumeId, r.volumeId), eq(volumeMounts.replicaId, r.id), isNull(volumeMounts.unmountedAt)));
+  return Number(row?.n ?? 0);
+}
 
 /** The live replicas of a volume, every host. */
 export async function liveReplicas(volumeId: string, ex: Tx = db): Promise<ReplicaRow[]> {
@@ -139,7 +146,14 @@ export async function placeReplica(tx: Tx, vol: { id: string; orgId: string }, h
   if (here && here.state === 'closing') return { reason: 'replica_closing' };
   if (here) return { replica: here };
   const elsewhere = live.filter((r) => r.hostId !== hostId);
-  if (elsewhere.length && !(await mayReplicateOn(tx, vol.orgId, hostId, elsewhere))) return { reason: 'replica_elsewhere' };
+  if (elsewhere.length && !(await mayReplicateOn(tx, vol.orgId, hostId, elsewhere))) {
+    // A spill (P4): placement passed the replica's host over because it is at
+    // its cap (mounts.ts volumeAffinityHosts). Recorded apart from a plain
+    // elsewhere so the fallback breakdown shows when fan-outs outgrow a host.
+    const { replicaHostCap } = await import('./mounts');
+    const full = (await Promise.all(elsewhere.map((r) => replicaAttachments(tx, r)))).every((n) => n >= replicaHostCap());
+    return { reason: full ? 'replica_host_full' : 'replica_elsewhere' };
+  }
   const now = new Date();
   const [prev] = await tx.select().from(volumeNodeReplicas)
     .where(and(eq(volumeNodeReplicas.volumeId, vol.id), eq(volumeNodeReplicas.hostId, hostId), isNotNull(volumeNodeReplicas.closedAt)))

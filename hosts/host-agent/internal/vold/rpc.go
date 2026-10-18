@@ -299,6 +299,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, out)
 	case strings.HasPrefix(p, "mounts/"):
 		s.serveMount(w, r, strings.TrimPrefix(p, "mounts/"))
+	case p == "prewarm" && r.Method == http.MethodPost:
+		// volume.prewarm: pull a commit's blocks into L1 ahead of its reads.
+		var req PrewarmReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.Prewarm(r.Context(), req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
 	case p == "replicas" && r.Method == http.MethodGet:
 		out, err := s.d.Replicas()
 		if err != nil {
@@ -788,6 +801,13 @@ func (c *Client) OpenReplica(ctx context.Context, spec ReplicaSpec) (ReplicaInfo
 func (c *Client) CloseReplica(ctx context.Context, req ReplicaCloseReq) (ReplicaCloseResult, error) {
 	var out ReplicaCloseResult
 	err := c.do(ctx, http.MethodPost, "replicas/close", req, &out)
+	return out, err
+}
+
+// Prewarm pulls a commit's blocks into the host's L1 (Daemon.Prewarm).
+func (c *Client) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, error) {
+	var out PrewarmResult
+	err := c.do(ctx, http.MethodPost, "prewarm", req, &out)
 	return out, err
 }
 

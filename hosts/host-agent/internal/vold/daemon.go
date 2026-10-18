@@ -334,6 +334,9 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	}
 	d.mu.Unlock()
 	m.startLoop()
+	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
+		go d.prewarmOpened(spec.VolMount)
+	}
 	for _, o := range stale {
 		log.Printf("[vold] %s: dropping the kept view of %s", key, o.key())
 		o.stopLoop()

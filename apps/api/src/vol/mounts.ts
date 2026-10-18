@@ -7,7 +7,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'driz
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { cfgBool, cfgNumber, K, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, volLimits, volPrewarmEnabled } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES } from './service';
@@ -382,24 +382,56 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVol
 }
 
 /**
- * The host a sandbox with these mounts should prefer: the host of a live node
- * replica of any of them (a node attachment runs there and only there in P1,
- * and its blocks are hot there), else the host that most recently mounted any
- * of them, whose local cache likely still holds their blocks. The scheduler
- * prefers it among the hosts that pass every hard constraint; one that is
- * full, cordoned or elsewhere just loses the preference.
+ * Where a sandbox with these mounts should land (P4 replica-set affinity,
+ * docs/internal/volume-node-share-plan.md).
+ *
+ * preferHostIds: every host holding a live node replica of any of the volumes
+ * (a node attachment runs only on a replica's host, and the blocks are hot
+ * there) that serves fewer than vol.node_share_replica_cap live attachments of
+ * it. When none qualifies, the host that most recently mounted any of the
+ * volumes (its block cache likely still holds them), unless that host is one
+ * of the full replica hosts. The scheduler ranks all of them first, equally,
+ * among the hosts that pass every hard constraint; one that is full, cordoned
+ * or elsewhere just loses the preference.
+ *
+ * fullReplicaHostIds: replica hosts at the cap. A sandbox they no longer
+ * attract spills to another host, where its node attachment runs private
+ * (share_fallback_reason replica_host_full, nodeReplicas.ts placeReplica)
+ * until multi-host replicas (P2) let that host open a replica of its own.
  */
-export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
-  if (!prepared.length) return null;
+export type VolumeAffinity = { preferHostIds: string[]; fullReplicaHostIds: string[] };
+
+export function replicaHostCap(): number {
+  const n = Math.floor(cfgNumber(K.VOL_NODE_SHARE_REPLICA_CAP));
+  return Number.isFinite(n) && n >= 1 ? n : 64;
+}
+
+export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } }>, ex: Tx = db): Promise<VolumeAffinity> {
+  if (!prepared.length) return { preferHostIds: [], fullReplicaHostIds: [] };
   const ids = [...new Set(prepared.map((p) => p.vol.id))];
-  const [replica] = await db.select({ hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
+  const cap = replicaHostCap();
+  const replicas: Array<{ hostId: string; attached: number }> = await ex.select({
+    hostId: volumeNodeReplicas.hostId,
+    attached: sql<number>`(SELECT count(*)::int FROM ${volumeMounts} m
+                            WHERE m.volume_id = ${volumeNodeReplicas.volumeId} AND m.replica_id = ${volumeNodeReplicas.id}
+                              AND m.unmounted_at IS NULL)`,
+  }).from(volumeNodeReplicas)
     .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
-    .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(1);
-  if (replica) return replica.hostId;
-  const [row] = await db.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId)))
+    .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(64);
+  const full = new Set<string>();
+  for (const r of replicas) if (Number(r.attached) >= cap) full.add(r.hostId);
+  const prefer = [...new Set(replicas.map((r) => r.hostId))].filter((h) => !full.has(h));
+  if (prefer.length) return { preferHostIds: prefer, fullReplicaHostIds: [...full] };
+  const [row]: Array<{ hostId: string | null }> = await ex.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
+    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId),
+      ...(full.size ? [notInArray(volumeMounts.hostId, [...full])] : [])))
     .orderBy(desc(volumeMounts.updatedAt)).limit(1);
-  return row?.hostId ?? null;
+  return { preferHostIds: row?.hostId ? [row.hostId] : [], fullReplicaHostIds: [...full] };
+}
+
+/** The first preferred host of volumeAffinityHosts (the newest live replica's), or null. */
+export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
+  return (await volumeAffinityHosts(prepared)).preferHostIds[0] ?? null;
 }
 
 /** The same requirement for an existing sandbox, from its live mount rows. */
@@ -477,6 +509,12 @@ export type VolPolicy = {
   driveLog?: boolean;
   /** A drive-log mount's flush-commit spacing (vold driveLogFlushGap); absent = the host default. */
   driveLogFlushGapMinMs?: number; driveLogFlushGapMaxMs?: number;
+  /**
+   * P4 prewarm (vol/prewarm.ts): a mount the host opens fresh pulls its
+   * commit's blocks into the host cache in the background, metadata first.
+   * Never on a root disk. A host that predates it ignores the field.
+   */
+  prewarm?: boolean;
 };
 
 /**
@@ -521,6 +559,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
     policy.writeBehind = true;
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
+  if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
   if (root) {
     policy.backgroundMs = Math.max(policy.backgroundMs, ROOT_POLICY.backgroundMs);
     policy.minIntervalMs = Math.max(policy.minIntervalMs, cfgNumber(K.VOL_ROOT_MIN_INTERVAL_MS) || ROOT_POLICY.minIntervalMs);
