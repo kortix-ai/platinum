@@ -133,9 +133,9 @@ beforeAll(async () => {
   await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.nodeShareXnode.int');
   await setConfig(K.VOL_NODE_SHARE_XNODE, true, 'volumes.nodeShareXnode.int');
   ORG = await makeOrg(pg);
-  hostA = await makeHost(pg, { state: 'ready' });
-  hostB = await makeHost(pg, { state: 'ready' });
-  hostOld = await makeHost(pg, { state: 'ready' });
+  hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
+  hostOld = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   // unarchive_refs_v: int files run in parallel and the archive fleet gate reads
   // every ready host; a test host must not look like a lagging one.
   await pg`UPDATE hosts SET vol_v = ${VOL_V_REPLICA_SYNC}, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id IN (${hostA}, ${hostB})`;

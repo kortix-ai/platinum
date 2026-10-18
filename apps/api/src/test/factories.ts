@@ -61,13 +61,16 @@ export async function makeTemplate(
 
 export async function makeHost(
   pg: PG,
-  opts: { id?: string; state?: string; region?: string; lastHeartbeat?: Date } = {},
+  // unarchiveRefsV: int files run in parallel and the archive fleet gate
+  // (archiveTarballReap.ts) reads every ready/draining host, so a host that
+  // must not look like a lagging one sets it in the same INSERT.
+  opts: { id?: string; state?: string; region?: string; lastHeartbeat?: Date; unarchiveRefsV?: number } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('host_test');
   await pg`INSERT INTO hosts
-           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
+           (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v)
            VALUES (${id}, ${opts.region ?? 'test-dc'}, 'tz', '203.0.113.97', ${opts.state ?? 'draining'}, 0, 0, 0,
-                   ${opts.lastHeartbeat ?? new Date()}, now())`;
+                   ${opts.lastHeartbeat ?? new Date()}, now(), ${opts.unarchiveRefsV ?? 0})`;
   return id;
 }
 

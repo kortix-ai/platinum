@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -296,8 +298,9 @@ func TestReplicaGateDrain(t *testing.T) {
 	go func() {
 		<-ctx.Done()
 		time.Sleep(20 * time.Millisecond)
-		release()
+		// done first: drain may return the instant release runs.
 		close(done)
+		release()
 	}()
 	t0 := time.Now()
 	reopen := g.drain(5 * time.Second)
@@ -378,5 +381,38 @@ func TestLogCursorDurable(t *testing.T) {
 	volLogMu.Unlock()
 	if ok {
 		t.Fatal("a dropped cursor came back")
+	}
+}
+
+// A jailed command is PID 1 of its own PID namespace, has no network, cannot
+// mount or set the hostname (no CAP_SYS_ADMIN), and still writes and chowns
+// the replica's files as the sync needs.
+func TestReplicaJailDropsPrivileges(t *testing.T) {
+	jailOK(t)
+	g, root, _ := replicaFS(t)
+	ctx := context.Background()
+	in := func(script string) volGuestFileResp {
+		t.Helper()
+		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", script}}, nil, 10*time.Second)
+		if err != nil || !r.OK {
+			t.Fatalf("exec %q: %+v %v", script, r, err)
+		}
+		return r
+	}
+	if r := in("echo $$"); strings.TrimSpace(r.Stdout) != "1" {
+		t.Fatalf("not PID 1 of its own namespace: %q", r.Stdout)
+	}
+	if r := in("hostname pt-jail-test 2>/dev/null; echo $?"); strings.TrimSpace(r.Stdout) == "0" {
+		t.Fatal("sethostname succeeded: CAP_SYS_ADMIN survived")
+	}
+	if err := os.WriteFile(filepath.Join(root, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := in(fmt.Sprintf("cd %q && chown 1234:1234 f && echo y > g && chown 1234 g && echo ok", root))
+	if strings.TrimSpace(r.Stdout) != "ok" {
+		t.Fatalf("file work in the jail: %+v", r)
+	}
+	if st, err := os.Stat(filepath.Join(root, "g")); err != nil || st.Sys().(*syscall.Stat_t).Uid != 1234 {
+		t.Fatalf("chown in the jail: %v %+v", err, st)
 	}
 }

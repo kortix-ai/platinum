@@ -141,7 +141,14 @@ func volLocalExec(ctx context.Context, root string, argv []string, timeoutMs int
 	cmd := exec.CommandContext(ctx, "/proc/self/exe", args...)
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS, Pdeathsig: syscall.SIGKILL, Setpgid: true}
+	// Its own mount namespace (Unshareflags: the Go runtime makes "/" private
+	// in it), and its own PID, network, IPC and UTS namespaces: a command in the
+	// jail can see or signal no host process and reach no network.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Unshareflags: syscall.CLONE_NEWNS,
+		Cloneflags:   syscall.CLONE_NEWPID | syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS,
+		Pdeathsig:    syscall.SIGKILL, Setpgid: true,
+	}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	var stdout, stderr capWriter
 	stdout.max, stderr.max = volLocalExecOut, volLocalExecOut
@@ -206,9 +213,50 @@ func runVolJailChild() {
 		}
 		bin = p
 	}
+	if err := volJailDropPrivs(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s %v\n", volJailMarker, err)
+		os.Exit(125)
+	}
 	err := syscall.Exec(bin, argv, os.Environ())
 	fmt.Fprintf(os.Stderr, "%s exec %s: %v\n", volJailMarker, bin, err)
 	os.Exit(127)
+}
+
+// volJailKeepCaps are the only capabilities a jailed command keeps: what a
+// sync needs to write tenant files as their owners (chown, override file
+// modes and directory search, act as the owner, keep setgid bits). No mount,
+// mknod, ptrace, module, raw I/O, network or namespace capability survives.
+var volJailKeepCaps = []uintptr{unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_DAC_READ_SEARCH, unix.CAP_FOWNER, unix.CAP_FSETID}
+
+// volJailDropPrivs runs last before the exec, once the jail is built:
+// no_new_privs (no setuid or file-capability gain across exec), then every
+// capability outside volJailKeepCaps leaves the bounding set and the
+// effective, permitted and inheritable sets, so the exec'd root process holds
+// exactly those.
+func volJailDropPrivs() error {
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("no_new_privs: %w", err)
+	}
+	keep := map[uintptr]bool{}
+	var mask [2]uint32
+	for _, c := range volJailKeepCaps {
+		keep[c] = true
+		mask[c/32] |= 1 << (c % 32)
+	}
+	for c := uintptr(0); c <= 63; c++ {
+		if keep[c] {
+			continue
+		}
+		if err := unix.Prctl(unix.PR_CAPBSET_DROP, c, 0, 0, 0); err != nil && err != unix.EINVAL {
+			return fmt.Errorf("drop capability %d: %w", c, err)
+		}
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	data := [2]unix.CapUserData{{Effective: mask[0], Permitted: mask[0], Inheritable: mask[0]}, {Effective: mask[1], Permitted: mask[1], Inheritable: mask[1]}}
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capset: %w", err)
+	}
+	return nil
 }
 
 // volJailSystemDirs are bound (or, where the host has a symlink, linked) into

@@ -83,7 +83,7 @@ beforeAll(async () => {
   await setConfig(K.VOL_NODE_SHARE, false, 'volumes.share.int');
   await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.share.int');
   ORG = await makeOrg(pg);
-  hostId = await makeHost(pg, { state: 'ready' });
+  hostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   // unarchive_refs_v: int files run in parallel and the archive fleet gate reads
   // every ready host; a test host must not look like a lagging one.
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id = ${hostId}`;
