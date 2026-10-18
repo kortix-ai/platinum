@@ -217,14 +217,15 @@ print(json.dumps([json.load(open(f)) for f in sorted(os.listdir('.')) if f.endsw
   const mounts = (await call('GET', `/v1/volumes/${run}/mounts`)).mounts as any[];
   out.share = { attachments: mounts.length, node: mounts.filter((m) => m.share_effective === 'node').length,
     fallbacks: Object.fromEntries(Object.entries(mounts.filter((m) => m.share_effective !== 'node').reduce((m: any, x) => (m[x.share_fallback_reason ?? 'unknown'] = (m[x.share_fallback_reason ?? 'unknown'] ?? 0) + 1, m), {}))) };
-  // Hosts that ran the swarm (the guest's own hostname is the template's).
-  const ids = created.filter((c: any) => c.id).map((c: any) => c.id);
+  // Hosts that ran the swarm (the guest's own hostname is the template's):
+  // the admin listing matches one sandbox id per query.
+  const ids = created.filter((c: any) => c.id).map((c: any) => c.id as string);
   const hostCount: Record<string, number> = {};
-  for (let off = 0; off < 2000 && ids.length; off += 500) {
-    const page = await call('GET', `/internal/admin/sandboxes.json?q=${encodeURIComponent(run)}&limit=500&offset=${off}`).catch(() => null);
-    const rows = page?.rows ?? []; for (const r of rows) if (ids.includes(r.id)) hostCount[r.hostId ?? 'unknown'] = (hostCount[r.hostId ?? 'unknown'] ?? 0) + 1;
-    if (rows.length < 500) break;
-  }
+  await pool(ids, 24, async (id) => {
+    const r = await call('GET', `/internal/admin/sandboxes.json?q=${encodeURIComponent(id)}&limit=5`).catch(() => null);
+    const h = (r?.rows ?? []).find((x: any) => x.id === id)?.hostId ?? 'unknown';
+    hostCount[h] = (hostCount[h] ?? 0) + 1;
+  });
   out.hosts = hostCount;
 
   out.ok = out.launch.accepted === N && out.built.all_ms !== null && out.correctness.missing === 0 && out.correctness.invalid === 0 && out.share.node === mounts.length;
