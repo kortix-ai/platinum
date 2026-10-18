@@ -21,6 +21,12 @@
 # usage: install-sbx-edge.sh <sbx-domain> [main-caddyfile] [conf-dir] [region ...]
 #   CADDY=<command>  the caddy binary (tests pass a docker wrapper)
 #   NO_RELOAD=1      validate and install, do not reload the service
+#   PT_E2B_DOMAIN    the E2B-compat domain (apps/api/src/compat/e2b/host.ts). When it is ONE label
+#                    under <sbx-domain> (e2b.sbx-dev.platinum.dev), *.<label>.<sbx-domain> joins the
+#                    block: api.<e2b>, the envd channel 49983-<id>.<e2b> and <port>-<id>.<e2b> are all
+#                    one wildcard below the sandbox domain, whose DNS wildcard already points here, so
+#                    the E2B SDK's commands/files reach the CP with no new record. Any other value is
+#                    left alone (a dedicated domain needs its own DNS and certificate).
 set -euo pipefail
 DOM=${1:?sbx domain, e.g. sbx-dev.platinum.dev}
 MAIN=${2:-/etc/caddy/Caddyfile}
@@ -43,6 +49,14 @@ serves() { # is $1 already a site-block key in the main file?
   local n; n=$(printf '%s' "$1" | sed 's/[.*]/\\&/g')
   grep -qE "(^|,[[:space:]]*)$n([[:space:]]*,|[[:space:]]*\{|[[:space:]]*$)" "$MAIN"
 }
+E2B=$(printf '%s' "${PT_E2B_DOMAIN:-}" | tr 'A-Z' 'a-z' | sed -E 's/^\.+|\.+$//g')
+case "$E2B" in
+  "") ;;
+  *.$DOM) LABEL=${E2B%".$DOM"}
+          if printf '%s' "$LABEL" | grep -qE '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'; then REGIONS+=("$LABEL")
+          else echo "install-sbx-edge: PT_E2B_DOMAIN=$E2B is more than one label under $DOM — not served here"; fi ;;
+  *) echo "install-sbx-edge: PT_E2B_DOMAIN=$E2B is not under $DOM — it needs its own DNS and certificate; not served here" ;;
+esac
 KEYS=()
 serves "*.$DOM" || KEYS+=("*.$DOM")
 for r in "${REGIONS[@]}"; do serves "*.$r.$DOM" || KEYS+=("*.$r.$DOM"); done
