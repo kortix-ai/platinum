@@ -1663,9 +1663,9 @@ func volAfterRestore(sandboxID, snapDir string) {
 	// reported mounted (the start left its row pending).
 	if len(volSharesOf(sandboxID)) > 0 {
 		if volShareMovedInImage(sandboxID, snapDir) {
-			go volShareRemountMoved(sandboxID)
+			volShareBackground(func() { volShareRemountMoved(sandboxID) })
 		} else {
-			go volShareRemountAndReport(sandboxID)
+			volShareBackground(func() { volShareRemountAndReport(sandboxID) })
 		}
 	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))

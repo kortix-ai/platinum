@@ -29,6 +29,8 @@ func volShareTestEnv(t *testing.T) (mntRoot string) {
 	volShares = map[string]map[string]volShareAtt{}
 	volSharesMu.Unlock()
 	t.Cleanup(func() {
+		// Background remounts call the hooks restored below: let them finish.
+		volShareRemounts.Wait()
 		volSharesMu.Lock()
 		ids := make([]string, 0, len(volShareListeners))
 		for id := range volShareListeners {

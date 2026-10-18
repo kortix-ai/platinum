@@ -80,9 +80,9 @@ beforeAll(async () => {
            VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 4)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path)
            VALUES (${c1}, ${volId}, ${orgId}, 1, NULL,   true,  'init',   'system', ${sha('1')}, ${sha('a')}, 1073741824, true, ''),
-                  (${c2}, ${volId}, ${orgId}, 2, ${c1}, true,  'commit', 'system', ${sha('2')}, ${sha('b')}, 1073741824, true, ''),
-                  (${c3}, ${volId}, ${orgId}, 3, ${c2}, true,  'commit', 'system', ${sha('3')}, ${sha('c')}, 1073741824, true, ''),
-                  (${side}, ${volId}, ${orgId}, 4, ${c2}, false, 'commit', 'system', ${sha('4')}, ${sha('e')}, 1073741824, true, 'sub')`;
+                  (${c2}, ${volId}, ${orgId}, 2, ${c1}, true,  'fast', 'system', ${sha('2')}, ${sha('b')}, 1073741824, true, ''),
+                  (${c3}, ${volId}, ${orgId}, 3, ${c2}, true,  'fast', 'system', ${sha('3')}, ${sha('c')}, 1073741824, true, ''),
+                  (${side}, ${volId}, ${orgId}, 4, ${c2}, false, 'side', 'system', ${sha('4')}, ${sha('e')}, 1073741824, true, 'sub')`;
   await pg`INSERT INTO volume_tags (volume_id, name, commit_id) VALUES (${volId}, 'v1', ${c1})`;
   await pg`UPDATE volumes SET head_commit_id = ${c2} WHERE id = ${volId}`;
 });

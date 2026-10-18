@@ -398,6 +398,19 @@ func volShareMountAll(ctx context.Context, sandboxID string) (atts []volShareAtt
 	return atts, errs
 }
 
+// volShareRemounts counts the background remounts in flight, so a test can
+// wait for them before it swaps the hooks they call.
+var volShareRemounts sync.WaitGroup
+
+// volShareBackground runs a remount in the background, counted in volShareRemounts.
+func volShareBackground(f func()) {
+	volShareRemounts.Add(1)
+	go func() {
+		defer volShareRemounts.Done()
+		f()
+	}()
+}
+
 // volShareRemountSettle is how long a remount waits first: a relay that is
 // redialing (its backoff tops out at 500 ms) either resumes its session or
 // is refused and aborts in that time. Asked earlier, the guest would find it
@@ -610,7 +623,7 @@ func volShareStartup() {
 			continue
 		}
 		volShareEnsureListener(sid)
-		go volShareRemountAndReport(sid)
+		volShareBackground(func() { volShareRemountAndReport(sid) })
 	}
 }
 
