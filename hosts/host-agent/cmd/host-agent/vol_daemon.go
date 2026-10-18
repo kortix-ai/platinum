@@ -415,6 +415,11 @@ func startVolSupervisor(ctx context.Context) {
 			if c == nil {
 				if err := volEnsureDaemon(ctx); err != nil {
 					log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+				} else if volClient() != nil {
+					// A new daemon (or one that was unresponsive) serves no
+					// share socket and knows no grant: give it the registry,
+					// and remount the guests whose sessions went with the old.
+					go volShareResync()
 				}
 				volRefreshCapability()
 				continue
@@ -449,6 +454,9 @@ func startVolSupervisor(ctx context.Context) {
 			volUnflushedWire.Store(&unflushed)
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
+				// A grant push that failed (the daemon was busy) is repaired
+				// within a minute.
+				go volSharePushNoted()
 			}
 		}
 	}()

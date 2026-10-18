@@ -312,6 +312,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, res)
+	case p == "shares" || strings.HasPrefix(p, "shares/"):
+		if s.d.shares == nil {
+			writeJSON(w, 404, rpcError{Error: "node shares are not served here"})
+			return
+		}
+		s.d.shares.ServeHTTP(w, r)
 	case p == "replicas" && r.Method == http.MethodGet:
 		out, err := s.d.Replicas()
 		if err != nil {

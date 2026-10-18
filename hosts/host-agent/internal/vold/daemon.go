@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
 
@@ -108,6 +109,9 @@ type Daemon struct {
 	// until EnableReplicas.
 	replicas atomic.Pointer[replicaSet]
 
+	// shares serves node shares into guests (shares.go).
+	shares *Shares
+
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
 	commitUploads atomic.Int64
@@ -119,6 +123,9 @@ type Daemon struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 }
+
+// Shares is the daemon's node share server (shares.go).
+func (d *Daemon) Shares() *Shares { return d.shares }
 
 // New builds the daemon. Call Recover before serving new mounts.
 func New(cfg Config) (*Daemon, error) {
@@ -155,7 +162,7 @@ func New(cfg Config) (*Daemon, error) {
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
 		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
-		metaQ: make(chan string, 1024)}
+		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
 	for i := 0; i < 16; i++ {

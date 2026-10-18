@@ -561,6 +561,13 @@ func (d *Daemon) OpenReplica(ctx context.Context, spec ReplicaSpec) (ReplicaInfo
 // mount's freezeMu held when it has one). A busy filesystem stays mounted
 // unless detach is set.
 func (rs *replicaSet) unmount(r *replica, m *Mount, detach bool) error {
+	// No attachment of the replica is live any more (the control plane
+	// closes it after its last; a retired epoch has none): end the share
+	// sessions still holding its root, dormant ones included, or the
+	// unmount is refused as busy.
+	if sh := rs.d.shares; sh != nil && r.st.Mountpoint != "" {
+		sh.CloseRoot(r.st.Mountpoint, 5*time.Second)
+	}
 	if m != nil {
 		m.freezeMu.Lock()
 		defer m.freezeMu.Unlock()
