@@ -70,3 +70,18 @@ Eval and bench meanwhile: the load plans run on the twin and the lane, and the D
 - **14:46:20 UTC: prod CP on `f16ca051e7a6`.** US swapped first (45 s), then EU (73 s); smoke passed. Migrations 0141 (volume_directory) and 0142 (sandbox_spawn_admissions) are in the journal. stdin audit dropped 199.8 → 0.04 rows/s.
   - CP wins now live, to measure 24 h before/after from 14:46: #1690 stream loss, #1694 in-flight cap, #1702 CPU per request, #1695 / #1696 / #1697.
   - `release-prod-f16ca05` queued at priority -1, then canary .122.
+- **~15:40 UTC: another urgent CP-only promote is coming,** main `6fe4feb4d` with #1712. The folded stdin calls skipped audit(), so auditSafetyNet wrote an unaudited_mutation row per call: ~10k rows/min from one org since 14:50Z.
+  - The promote also carries #1703 (shaper, host-side, inert without a host roll and the env), #1707, #1711, and #1708 (vol sequencer, inert; migration 0143 ADD COLUMN with a default).
+  - Host code f16ca05..6fe4feb4d differs: the new `volseq` package and #1703's unit/script. So `release-prod-f16ca05` (running) cannot gate a canary of the new head.
+  - It finishes (~16:55) and the twin is restored. Then `release-prod-<new head>` is queued at priority -1, and the canary uses that.
+  - #1716 (invm-agent: /exec closed pipe read ends after its 1 s drain, so a setsid'd child that later wrote stdout was SIGPIPE-killed) should be in that promote if it merges in time; otherwise it rides the next train.
+  - The 24 h after-windows for the CP-win measurements from 14:46 now overlap this second CP deploy. Measure each fix against the deploy that first carried it, and note the overlap.
+- **Plan change 16:0x UTC:** the other session promotes exactly `c48504921` (#1712); #1709 had superseded 6fe4feb4d. Prod delta vs f16ca05: #1703, #1707, #1711, #1712. No migration, no vol code.
+  - `hosts/` is identical f16ca05..c48504921; only infra/egress-shape (inert without the env) differs.
+  - So `release-prod-f16ca05` gates a .122 canary of `c48504921`.
+  - #1716 (invm-agent) is merged (8e7d001d) for the next train.
+- **Guest fixes need a template rebuild to reach sandboxes.**
+  - Why: `PT_PLATFORM_AGENT` is unset on prod and Dev, so guests run the invm-agent / pt-init their template was built with.
+  - What is waiting on it: #1716 (setsid child SIGPIPE), #1633 (Ctrl-C, HOME), and every other guest-side fix.
+  - New step after each host train's full roll: rebuild the platform base templates (pt-base and friends) as their own staged change. Rebuild one template first and verify a fresh sandbox (setsid tick repro, Ctrl-C, HOME, giga guest checks), then the rest. Never inside a canary window.
+  - This changes what every new prod sandbox boots, so it needs **owner sign-off**.

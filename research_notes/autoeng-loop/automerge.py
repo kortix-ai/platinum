@@ -43,6 +43,7 @@ BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "Batc
 DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
           "ubuntu@151.115.144.133"]
 MAX_MERGES = 3
+FREEZE = os.path.join(HERE, "automerge_freeze.json")  # {"until": epoch, "why": "..."}: verify only, push nothing to main
 STALE_H = 4  # a merge whose Dev build has not landed after this long is reported
 
 
@@ -266,13 +267,84 @@ def merge_ready(state, dry):
         merged += 1
 
 
+EVAL_PATHS = ["research_notes/autoeng-loop", "verify"]
+
+
+def eval_sync(dry):
+    """Main holds the eval toolchain (#1711) but its fixes land on bench/main first: keep one open
+    PR that brings research_notes/autoeng-loop and verify/ from bench/main to main (eval-only, noop,
+    gitleaks-clean), merged by a later pass once CI is green."""
+    git("fetch", "-q", "gh", "main", "bench/main")
+    if not is_ancestor("gh/main", "gh/bench/main"):
+        # bench/main must contain main first, or copying its verify/ would revert newer files on main
+        if dry:
+            log(event="would_merge_main_into_bench")
+            return
+        wt = tempfile.mkdtemp(prefix="automerge-benchmerge-")
+        git("worktree", "add", "-q", "--detach", wt, "gh/bench/main", check=True)
+        try:
+            r = subprocess.run(["git", "merge", "--no-edit", "-q", "gh/main"], cwd=wt, capture_output=True, text=True)
+            if r.returncode:
+                git("merge", "--abort", cwd=wt)
+                log(event="eval_sync_blocked", why="merging main into bench/main conflicts; run pae sync and resolve", detail=r.stdout[-300:] + r.stderr[-300:])
+                return
+            git("push", "-q", "gh", "HEAD:bench/main", cwd=wt, check=True)
+            log(event="bench_main_caught_up", sha=git("rev-parse", "--short=9", "HEAD", cwd=wt).strip())
+        finally:
+            git("worktree", "remove", "--force", wt)
+        git("fetch", "-q", "gh", "bench/main")
+    if not git("diff", "--name-only", "gh/main", "gh/bench/main", "--", *EVAL_PATHS).strip():
+        return
+    openprs = json.loads(run(["gh", "pr", "list", "--state", "open", "--search", "head:eval/sync-", "--json", "number,headRefName"]) or "[]")
+    if any(p["headRefName"].startswith("eval/sync-") for p in openprs):
+        return  # one at a time; the next sync starts after it merges
+    if dry:
+        log(event="would_open_eval_sync")
+        return
+    br = "eval/sync-" + time.strftime("%Y%m%d-%H%M", time.gmtime())
+    wt = tempfile.mkdtemp(prefix="automerge-evalsync-")
+    git("worktree", "add", "-q", "-B", br, wt, "gh/main", check=True)
+    try:
+        git("checkout", "gh/bench/main", "--", *EVAL_PATHS, cwd=wt, check=True)
+        if not git("diff", "--cached", "--name-only", cwd=wt).strip():
+            return
+        leaks = subprocess.run(["gitleaks", "protect", "--staged", "--redact", "--no-banner"], cwd=wt, capture_output=True, text=True)
+        if leaks.returncode != 0:
+            log(event="eval_sync_blocked", why="gitleaks found something in the staged eval tree", detail=leaks.stdout[-400:])
+            return
+        n_files = len(git("diff", "--cached", "--name-only", cwd=wt).splitlines())
+        git("commit", "-q", "-m", "eval: sync the benchmark and eval toolchain from bench/main", cwd=wt, check=True)
+        git("push", "-q", "gh", f"HEAD:{br}", cwd=wt, check=True)
+    finally:
+        git("worktree", "remove", "--force", wt)
+    url = run(["gh", "pr", "create", "--base", "main", "--head", br, "--title", "eval: sync the benchmark and eval toolchain from bench/main",
+               "--body", f"Routine sync of eval and test tooling only ({n_files} files under research_notes/autoeng-loop and verify/) from bench/main, "
+                         "where the rater, panel, Load Lab and giga fixes land first. No product code. gitleaks: clean."], check=True).strip()
+    n = url.rstrip("/").rsplit("/", 1)[-1]
+    run(["gh", "pr", "edit", n, "--add-label", "ready-for-test"])
+    track = json.load(open(TRACK))
+    track[n] = {"gate": "release", "noop": True, "note": "eval toolchain sync from bench/main (eval-only)"}
+    json.dump(track, open(TRACK, "w"), indent=1)
+    log(event="eval_sync_opened", pr=int(n), files=n_files)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     state = load_state()
     verify(state, a.dry_run)
-    merge_ready(state, a.dry_run)
+    try:
+        fz = json.load(open(FREEZE))
+    except (OSError, ValueError):
+        fz = {}
+    if fz.get("until", 0) > time.time():
+        # Any push to main supersedes main's queued pipeline (CI controller): an urgent fix on its way
+        # to prod waits a whole extra pipeline for each merge made now.
+        log(event="frozen", why=fz.get("why"), until=time.strftime("%H:%M UTC", time.gmtime(fz["until"])))
+    else:
+        merge_ready(state, a.dry_run)
+        eval_sync(a.dry_run)
     if not a.dry_run:
         save_state(state)
     pend = ", ".join(f"#{p['pr']}" for p in state["pending"]) or "none"

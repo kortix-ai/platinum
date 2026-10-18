@@ -394,7 +394,12 @@ def hotgate(t, trials=6, pool=4):
     try:
         for sid in ids:
             e10b_hotgate.state(t, sid, {"running"})
-        armed = [sid for sid in ids if e10b_hotgate.arm(t, sid)]
+        # Arming (stop + PUBLISHED upload + evict) is 34-93 s per box and happens before any timed
+        # trial, so the boxes arm side by side: ~15 of hotgate's 28 min per rating were these waits
+        # run one after another (twin 2026-10-18). The trial itself is unchanged.
+        with cf.ThreadPoolExecutor(len(ids) or 1) as ex:
+            ok_arm = list(ex.map(lambda sid: e10b_hotgate.arm(t, sid), ids))
+        armed = [sid for sid, ok in zip(ids, ok_arm) if ok]
         mats, tots, ok = [], [], 0
         for k in range(trials):
             pair = [armed[(2 * k) % len(armed)], armed[(2 * k + 1) % len(armed)]]
@@ -410,9 +415,11 @@ def hotgate(t, trials=6, pool=4):
                 mats.append(m)
             if tot is not None:
                 tots.append(tot)
-            for sid in pair:  # re-arm for the next trial that uses this pair
+            def rearm(sid):  # re-arm for the next trial that uses this pair (both at once)
                 e10b_hotgate.state(t, sid, {"running"})
                 e10b_hotgate.arm(t, sid)
+            with cf.ThreadPoolExecutor(2) as ex:
+                list(ex.map(rearm, dict.fromkeys(pair)))  # one box armed: the "pair" is it twice
     finally:
         for sid in ids:
             t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)

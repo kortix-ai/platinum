@@ -552,5 +552,20 @@
   "noop": true,
   "note": "giga coverage 311/311 (13 contract checks), cherry-picked onto main; supersedes #1706",
   "measure": "Dev run of the 13 checks PASS; coverage 100%"
+ },
+ "1711": {
+  "gate": "release",
+  "noop": true,
+  "note": "the benchmark/eval toolchain (research_notes/autoeng-loop) lands on main; eval-only, no product code"
+ },
+ "1710": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga harness: W8 RAM state fits a 1 GB box (eval-only)"
+ },
+ "1720": {
+  "gate": "release",
+  "noop": true,
+  "note": "Load Lab resume-storm preset uses 1 GB boxes (eval-only)"
  }
 }

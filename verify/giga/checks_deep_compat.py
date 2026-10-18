@@ -198,9 +198,16 @@ def _ewait(ctx, sid, states, timeout=300):
 
 
 def _sdk_env(ctx, **extra):
-    """Child env: the target key travels in the environment, never argv."""
+    """Child env: the target key travels in the environment, never argv.
+
+    PT_TEMPLATE is meta.sdk_template when the target names one. The SDK flows create with the
+    template's own shape, and the bench's kortix-twin is 4 vCPU / 8 GB a box on one 8-CPU host:
+    in the parallel pass compat.own_clients_core_flow's create answered 503 no capacity and the
+    Daytona TS fork 503 'host saturated' (2026-10-18). What these checks prove is the client
+    surface, not the image, so the bench runs them on pt-base as Dev does."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DAYTONA_", "E2B_", "PT_", "PLATINUM_"))}
-    env.update({"PT_TEMPLATE": ctx.t.template, "GIGA_RUN": ctx.run_id, "PLATINUM_NO_UPDATE_NOTIFIER": "1", **extra})
+    env.update({"PT_TEMPLATE": ctx.t.meta.get("sdk_template") or ctx.t.template, "GIGA_RUN": ctx.run_id,
+                "PLATINUM_NO_UPDATE_NOTIFIER": "1", **extra})
     return env
 
 
@@ -334,9 +341,20 @@ def e2b_envd_domain(ctx):
     url = f"https://49983-{sid}.{dom}/health"
     if not gutil.resolvable(url):
         raise Fail(f"envd host for {sid} does not resolve ({url})")
-    code, body = gutil.raw(ctx, "GET", url, absolute=True, auth=False, timeout=30)
+    # The SDK sends the create's envdAccessToken as X-Access-Token on every envd call, /health
+    # included, so that is how the probe asks too. Without it this server answers 401, which
+    # is not the contract under test (it failed exactly that way on Dev, 2026-10-18, the day
+    # Dev got its E2B domain, while the real SDK's commands/files rows passed 10/10).
+    tok = b.get("envdAccessToken")
+    if not tok:
+        raise Fail(f"e2b create names domain {dom!r} but no envdAccessToken: the SDK cannot authenticate to envd")
+    code, body = gutil.raw(ctx, "GET", url, absolute=True, auth=False, timeout=30, headers={"X-Access-Token": tok})
     if code not in (200, 204):
-        raise Fail(f"envd /health {url} -> HTTP {code}: {body[:160]!r}")
+        raise Fail(f"envd /health {url} with the create's access token -> HTTP {code}: {body[:160]!r}")
+    code, _ = gutil.raw(ctx, "GET", url, absolute=True, auth=False, timeout=30, headers={"X-Access-Token": tok[:-4] + "AAAA"})
+    ctx.metric("envd_forged_token_status", code)
+    if code in (200, 204):
+        raise Fail(f"envd /health accepted a forged access token (HTTP {code}): the envd channel is not authenticated")
 
 
 # ---------------------------------------------------------------- Daytona REST, every operation
