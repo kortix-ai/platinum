@@ -17,7 +17,7 @@ alongside the victim. Each cell is graded:
 
 A cell is never graded on one run. It needs ≥3 repetitions:
 - ✗ if any repetition is interrupted;
-- ~ if the median is degraded.
+- ~ if any repetition is degraded (a slow one is a wait a user had; the step noise floor below keeps jitter out).
 
 The evidence (step timings, gaps, error bodies) is kept per cell.
 

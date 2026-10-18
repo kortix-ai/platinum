@@ -637,12 +637,17 @@ def grade_rep(row, rep, base):
 
 
 def grade_cell(reps):
+    """The cell's grade is its worst repetition's: ✗ if any was interrupted, ~ if any was over its
+    latency budget, ✓ only when every graded one was within it. A majority rule let one slow
+    repetition out of three read as ✓ while the cell's reasons still named it (Load Lab run
+    ll-20261018T144111-84c1: W12 "kept working" beside a 63 s wake, 104× its no-load 604 ms).
+    One-off noise is already kept out per step by grade_rep's floor (budget × baseline and SLACK_MS)."""
     gs = [r["grade"] for r in reps if r["grade"] != "—"]
     if not gs:
         return "—"
     if "✗" in gs:
         return "✗"
-    return "~" if sum(1 for x in gs if x == "~") * 2 >= len(gs) else "✓"
+    return "~" if "~" in gs else "✓"
 
 
 # ============================================================================= the matrix
