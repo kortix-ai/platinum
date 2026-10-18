@@ -36,7 +36,7 @@ import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
-import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
+import { contextStatus, matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
 import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, scheduleEnvironment, testsReceiptFor, type RunReceipt } from './runs.ts';
 import { ConcurrencyGroups, type GroupRun } from './groups.ts';
@@ -373,14 +373,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       // A per-job unit is one job (one matrix leg); a coupled unit reports
       // the workflow as a whole.
       const mine = res.jobs.filter(j => matchesResult(j, c.job, c.workflowName ?? '', c.name ?? '', c.matrix));
-      const result = c.job === '*' ? (res.ok ? 'success' : 'failure')
-        : mine.some(j => j.result === 'failure') ? 'failure'
-        : mine.some(j => j.result === 'success') ? 'success'
-        : mine.length ? mine[0].result : null;
-      const state = res.cleanupError || res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
-      const desc = res.cleanupError ? 'Cleanup failed; sandbox retained in retry ledger'
-        : res.cancelled ? 'Cancelled: superseded, closed, or controller shutting down'
-        : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum${note}`;
+      const { state, desc } = contextStatus(res, c.job, mine, secs, note);
       await gh.setStatus(sha, c.context, state, desc, url);
     }
     log('finished', { ...label, ok: res.ok, secs, error: res.error });

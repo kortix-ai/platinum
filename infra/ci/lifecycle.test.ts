@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { matchesResult, parseResults, serialWorkflow, runUnit, type RunInput } from './run.ts';
+import { contextStatus, matchesResult, parseResults, serialWorkflow, runUnit, type RunInput } from './run.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -239,4 +239,17 @@ test('the real clone shell clears all temporary Git auth configuration before ch
   const result = Bun.spawnSync(['bash', '-c', script]);
   expect(result.stderr.toString()).toBe(''); expect(result.exitCode).toBe(0);
   expect(result.stdout.toString()).toContain('fixture');
+});
+
+test('a job its if left out of a passing run reports a skip, not an error', () => {
+  const job = (result: string) => ({ job: 'x', name: 'Quality/x', matrix: {}, result });
+  // api-coverage on a push: no result, and the rest of the run passed.
+  expect(contextStatus({ ok: true }, 'api-coverage', [], 12).state).toBe('success');
+  expect(contextStatus({ ok: true }, 'api-coverage', [], 12).desc).toStartWith('skipped');
+  // No result because the run broke is still an error.
+  expect(contextStatus({ ok: false, error: 'act exited 1' }, 'api-coverage', [], 12)).toEqual({ state: 'error', desc: 'Did not run: act exited 1' });
+  expect(contextStatus({ ok: true, cancelled: true }, 'x', [job('success')], 1).state).toBe('error');
+  expect(contextStatus({ ok: true }, 'x', [job('failure'), job('success')], 1).state).toBe('failure');
+  expect(contextStatus({ ok: true }, 'x', [job('skipped')], 1).state).toBe('success');
+  expect(contextStatus({ ok: false }, '*', [], 1).state).toBe('failure');
 });
