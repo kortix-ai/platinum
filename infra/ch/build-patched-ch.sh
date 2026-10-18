@@ -99,7 +99,11 @@ if [ "$RUNTIME" = native ]; then
   # nice'd so a build on a (drained but live) host doesn't starve any VMs.
   ( cd "$WORK" && nice -n 19 cargo build --release --bin cloud-hypervisor )
 else
-  "$RUNTIME" run --rm -v "$WORK:/src" -w /src "$RUST_IMAGE" \
+  # --network host: a CI guest runs with IPv4 forwarding off, so a bridged
+  # container has no network ("IPv4 forwarding is disabled") and cargo cannot
+  # fetch the git dependencies (micro_http). deploy-hosts ch=patched failed
+  # exactly so on 2026-10-18.
+  "$RUNTIME" run --rm --network host -v "$WORK:/src" -w /src "$RUST_IMAGE" \
     cargo build --release --bin cloud-hypervisor
 fi
 
