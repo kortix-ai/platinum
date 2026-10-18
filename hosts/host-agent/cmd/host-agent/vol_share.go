@@ -556,3 +556,13 @@ func volShareStartup() {
 		go volShareRemountAndReport(sid)
 	}
 }
+
+// volShareInvalidate tells the guests served from a replica's root that the
+// host changed these volume-relative paths there itself (a sync or a
+// change-log apply into the replica, vol_replica_local.go). A no-op before
+// any share was served.
+func volShareInvalidate(root string, rels []string) {
+	if h := volShareHubV.Load(); h != nil && len(rels) > 0 {
+		h.Changed(root, rels)
+	}
+}

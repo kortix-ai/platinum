@@ -515,3 +515,92 @@ is not changed. Fewer round trips per op is what reduces the exposure.
 | open+read 1 B | 0.57–0.58 / 1.8–1.9 ms | 0.45–0.66 / 1.8–2.2 ms |
 | 4 children → listdir-loop parent RTT | 48–50 / 149–150 ms | 9.8–10.3 / 28 ms |
 | ping-pong RTT | 1.9 / 3.7–3.8 ms | 1.6–1.7 / 3.3–3.6 ms |
+
+## P2: the replica is the participant (October 2026, not yet deployed)
+
+P2 closes the P1 gap: a node replica now receives other writers' changes
+while it is open, and a volume can be node-shared on several hosts at once,
+one replica per host. It is behind `flags.vol_node_share_xnode` (org
+override `volNodeShareXnode`), off by default, and needs every host involved
+at `vol_v` 9. No migration: `volume_node_replicas` already allowed one live
+row per (volume, host) and had `applied_seq`.
+
+**Participants are nodes.** A replica already appended its own commits'
+changes to the drive change log (P1d). Now the control plane also sends each
+open replica on a `vol_v` 9 host the same commands a private drive mount gets:
+
+| Command | Payload | Result |
+|---|---|---|
+| `volume.logapply` | `{replicaId, mountId: replicaId, epoch, from, cursor?}` | `{applied, kept, skipped, cursor}` |
+| `volume.sync` | `{replicaId, mountId: replicaId, epoch}` | `{mountedCommitId, applied, conflicts}` |
+
+`vol/driveLog.ts` `fanOutLogApply` and `vol/driveSync.ts` `enqueueStale`
+select replicas beside private mounts. Node attachments still get neither:
+they show their replica. 40 children on 2 nodes are 2 participants. A
+logapply completion records the replica's `applied_seq`, and the next logapply
+names it as `cursor`, where a host that lost its own cursor resumes. A sync
+completion (and the sync's mount report) moves `mounted_commit_id`.
+
+**Applied into the host filesystem.** The host runs the mount's own
+`volCmdLogApply` / `volCmdSync` with the replica's owner id
+(`vold.ReplicaOwner`) as the sandbox, so the planner, the folds, the guarded
+renames and the adoption records are unchanged. Where a mount's verbs go to
+the guest agent, a replica's run on the host
+(`cmd/host-agent/vol_replica_local.go`):
+
+- `stat_file`, `delete_path`, `mkdir`, `write_file`, `replace_file`,
+  `stage_files` natively, every path resolved beneath the replica's
+  mountpoint with `openat2(RESOLVE_BENEATH)`, and the folders of a write
+  with `RESOLVE_NO_SYMLINKS`, as the guest agent does with `req.Root`.
+- `exec` (the sync's shell scripts) in a jail: the host-agent binary re-run
+  as `__vol-jail` in a new mount namespace that pivots into a read-only tmpfs
+  with read-only binds of `/usr` (and `/bin`, `/lib*` or their symlinks), a
+  private `/dev/null`, and the replica bound at its own path (nosuid, nodev,
+  noexec). The host's other mounts are detached before the command starts. A
+  tenant's symlink resolves inside that root, so it can reach the read-only
+  system files at most. A jailed exec costs 10 to 20 ms.
+
+A replica's applies and its close never overlap: `volume.replica.close`
+cancels them and waits for them (up to 30 s) before the daemon unmounts, and
+a command for an epoch the host no longer holds is skipped
+(`replica_fenced`).
+
+**Guests see host-side changes** through nodefs. After a verb changes paths,
+`nodefs.Hub.Changed(root, paths)` pushes `FUSE_NOTIFY_INVAL_INODE` and
+`FUSE_NOTIFY_INVAL_ENTRY` to every session of that root whose guest caches
+them, the same notifications a peer session's change sends. Correctness does
+not depend on them, as before: attributes are not cached, a replaced inode
+answers `ESTALE`, and an open validates the guest's cache.
+
+**Fixed gaps:**
+
+- *Append fence.* An append names the generation that made its commit
+  (`DriveLogReq.Generation`, a replica's epoch). The control plane checks it
+  inside the append transaction with the writer's row locked `FOR SHARE`:
+  a replica must be live at exactly that epoch (a `vol_v` 9 host must name
+  one), a mount must not have moved past it. Otherwise `409 mount_fenced`,
+  which vold never retries, and nothing reaches the log.
+- *Durable cursors.* A mount's change-log cursor is kept in
+  `<dataRoot>/vol-sync/<mount>.logcursor.json`, never past an entry a run
+  deferred, so an agent restart resumes where it was. It is removed when the
+  mount ends; files untouched for 7 days are swept.
+
+**Placement.** `placeReplica` opens a replica on the attachment's host when
+the volume has live replicas elsewhere only if `mayReplicateOn`: the flag is
+on for the org and this host and every other replica's host are at `vol_v`
+9. Otherwise the P1 rule stands (`replica_elsewhere`). `volumeAffinityHost`
+still prefers the most recently active replica's host (P4 turns it into
+replica-set affinity).
+
+**Turning it off.** With the flag off, no new second-host replica opens and
+replicas stop receiving applies. Replicas already open on several hosts
+then diverge until they close, so a full revert is the flag off plus
+`flags.vol_node_share_drain` on.
+
+**Tests.** `apps/api/src/api/volumes.nodeShareXnode.int.test.ts` (placement,
+fan-out, fence, sync and cursor recording), `vol/driveLog.test.ts` (the
+fence rule), `cmd/host-agent/vol_replica_local_test.go` (the native verbs,
+symlink escapes, the jail running the sync's scripts and confining symlinks,
+the close drain, durable cursors) and `internal/nodefs/hostchange_linux_test.go`.
+The cross-node gate is `verify/good-volumes/e2e/fanout/node-share-xnode.ts`
+on Development.

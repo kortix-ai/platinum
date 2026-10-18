@@ -11,7 +11,9 @@
 // The runtime path (vol/nodeReplicas.ts: the host replica, the nodefs relay)
 // ships with P1d, still behind the flag and the org override, both off by
 // default. In P1 a volume has node share on at most one host at a time: a
-// node request on any other host runs private (replica_elsewhere).
+// node request on any other host runs private (replica_elsewhere). P2
+// (volNodeShareXnode, hosts at VOL_V_REPLICA_SYNC) lifts that: one replica per
+// host, converging through the drive change log.
 
 import { eq } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -31,7 +33,11 @@ export type ShareFallbackReason =
   | 'flag_off' | 'draining' | 'root' | 'not_drive' | 'host_too_old' | 'guest_lacks_nodefs'
   /** Everything else allows node, but the runtime path has not shipped. */
   | 'not_implemented'
-  /** The volume's node replica is on another host (P1: one replica host per volume). */
+  /**
+   * The volume's node replica is on another host, and it may not have one
+   * here too: P1, or P2 off for the org, or a host involved below
+   * VOL_V_REPLICA_SYNC (vol/nodeReplicas.ts mayReplicateOn).
+   */
   | 'replica_elsewhere'
   /** The volume's replica on this host is closing; a new attachment would race its final commit. */
   | 'replica_closing';

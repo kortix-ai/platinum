@@ -704,6 +704,11 @@ func main() {
 		runVoldChild()
 		return
 	}
+	// A node replica's sync command, run in its jail (vol_replica_local.go).
+	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
+		runVolJailChild()
+		return
+	}
 	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
 	// operator can invoke it alongside the live agent:
 	//   host-agent --cas-gc-dryrun   (report orphaned chunks, delete nothing)

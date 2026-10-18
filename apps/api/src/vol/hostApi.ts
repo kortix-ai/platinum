@@ -582,6 +582,24 @@ export async function failVolCommandsOfDeadAgent(hostId: string, held: string[])
 }
 
 type Cmd ={ id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
+
+/**
+ * A node replica's volume.sync finished (P2). Done at head: it shows head now
+ * (its mount report says so too; this covers a lost report). Partial: the next
+ * one goes on. A sync of an older epoch says nothing about the replica now.
+ */
+async function onReplicaSyncComplete(replicaId: string, epoch: number, body: Completion, r: any): Promise<void> {
+  const now = new Date();
+  const live = and(eq(volumeNodeReplicas.id, replicaId), eq(volumeNodeReplicas.epoch, epoch), isNull(volumeNodeReplicas.closedAt));
+  if (body.status === 'done' && typeof r.mountedCommitId === 'string' && r.mountedCommitId) {
+    const got = await db.update(volumeNodeReplicas).set({ mountedCommitId: r.mountedCommitId, hbAt: now, updatedAt: now })
+      .where(live).returning({ v: volumeNodeReplicas.volumeId });
+    if (got[0]) notifyVol(appliedKey(got[0].v));
+  } else if (body.status === 'done' && r.partial) {
+    void scheduleMountSync(replicaId);
+  }
+}
+
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
 /**
@@ -682,6 +700,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         // what it now shows is the head it synced to.
         const mountId = p.mountId;
         if (!mountId) return;
+        if (isReplicaId(mountId)) return await onReplicaSyncComplete(mountId, Number(p.epoch), body, r);
         if (body.status === 'done' && r.mountedCommitId) {
           const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId), error: null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
@@ -697,8 +716,15 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         return;
       }
       case 'volume.logapply':
-        // Advisory: the host keeps its own cursor, and volume.sync still
-        // catches the mount up with head. Nothing to record.
+        // Advisory: the host keeps its own cursor (durable from
+        // VOL_V_REPLICA_SYNC on), and volume.sync still catches the mount up
+        // with head. A replica's cursor is also recorded (applied_seq): the
+        // lag it is behind the log, and where a host that lost its own
+        // resumes (vol/driveLog.ts replicaLogApplyPayload).
+        if (isReplicaId(p.mountId) && body.status === 'done' && Number.isSafeInteger(r.cursor) && r.cursor > 0) {
+          await db.update(volumeNodeReplicas).set({ appliedSeq: sql`GREATEST(COALESCE(${volumeNodeReplicas.appliedSeq}, 0), ${r.cursor})`, hbAt: now })
+            .where(and(eq(volumeNodeReplicas.id, p.mountId), eq(volumeNodeReplicas.epoch, Number(p.epoch)), isNull(volumeNodeReplicas.closedAt)));
+        }
         return;
       case 'volume.gateway.merge':
         // A done merge already handed off through /vol/merges/complete; only

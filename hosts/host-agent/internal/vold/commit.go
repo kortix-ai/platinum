@@ -835,7 +835,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 		if len(early) > 0 {
 			e.logEarly = indexSha
-			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, Entries: early})
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, Entries: early, Generation: st.Generation})
 		}
 	}
 	var meta []MetaObject // sent inline
@@ -1023,7 +1023,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			for i, c := range idx.LogChanges {
 				entries[i] = c.plain()
 			}
-			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: entries})
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: entries, Generation: st.Generation})
 		}
 	}
 	return res, nil

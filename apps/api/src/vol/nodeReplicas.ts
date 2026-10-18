@@ -10,10 +10,16 @@
 // the commit participant: its commits, intents and reports arrive under the
 // replica id as the mount id and its epoch as the generation (vol/hostApi.ts).
 //
-// P1 placement: a volume has node share on at most one host at a time. A node
-// request on any other host runs private (replica_elsewhere). The replica
-// opens with the first attachment and closes, with a final commit, when its
-// last attachment ends (a reaper closes any the immediate path missed).
+// Placement: one replica per (volume, host). In P1 a volume has node share on
+// at most one host at a time, and a node request on any other host runs
+// private (replica_elsewhere). With P2 (volNodeShareXnode for the org, every
+// host involved at VOL_V_REPLICA_SYNC) each host opens its own replica, and
+// the replicas converge as drive-sync participants: each appends its commits'
+// changes to the drive change log and receives the others' through
+// volume.logapply and volume.sync (vol/driveLog.ts, vol/driveSync.ts), applied
+// into its host filesystem by the host agent. The replica opens with the
+// first attachment on its host and closes, with a final commit, when its last
+// attachment ends (a reaper closes any the immediate path missed).
 //
 // Host command contracts:
 //   volume.replica.open  {replica: {replicaId, volumeId, orgId, epoch, commit,
@@ -31,11 +37,11 @@ import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
-import { volNodeShareDraining } from '../config';
+import { volNodeShareDraining, volNodeShareXnode } from '../config';
 import { commitById, refOf } from './commits';
 import { headKey, mountKey, notifyVol } from './events';
 import { hostVolV } from './fastack';
-import { VOL_V_DRIVE_LOG, VOL_V_NODE_REPLICA } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_NODE_REPLICA, VOL_V_REPLICA_SYNC } from './meta';
 import { shareColumns, type ShareColumns, type ShareMode } from './nodeShare';
 
 type Tx = any;
@@ -97,28 +103,54 @@ export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Re
 
 export type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' };
 
+/** The live replicas of a volume, every host. */
+export async function liveReplicas(volumeId: string, ex: Tx = db): Promise<ReplicaRow[]> {
+  return ex.select().from(volumeNodeReplicas)
+    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt)));
+}
+
+/**
+ * Whether a volume with live replicas on `others` may open one on `hostId`
+ * too (P2): node share across nodes is on for the org, and this host and
+ * every other replica's host run replicas as sync participants
+ * (VOL_V_REPLICA_SYNC). A replica on an older host would never receive the
+ * new one's changes until it reopened.
+ */
+export async function mayReplicateOn(tx: Tx, orgId: string, hostId: string, others: ReplicaRow[]): Promise<boolean> {
+  if (!volNodeShareXnode(orgId)) return false;
+  for (const h of new Set([hostId, ...others.map((r) => r.hostId)])) {
+    if ((await hostVolV(h, tx)) < VOL_V_REPLICA_SYNC) return false;
+  }
+  return true;
+}
+
 /**
  * The replica a node attachment on `hostId` is served from: the volume's live
- * one when it is on this host, a reopened one (epoch + 1) when this host had
- * one before, else a new one (epoch 1). Opening enqueues volume.replica.open
- * in the caller's transaction. A live replica elsewhere, or one closing here,
- * is a fallback reason instead.
+ * one on this host, a reopened one (epoch + 1) when this host had one before,
+ * else a new one (epoch 1). Opening enqueues volume.replica.open in the
+ * caller's transaction. One closing here is a fallback reason, and so is a
+ * live replica on another host unless the volume may be replicated here too
+ * (mayReplicateOn).
  */
 export async function placeReplica(tx: Tx, vol: { id: string; orgId: string }, hostId: string): Promise<Placement> {
   await lockVolume(tx, vol.id);
-  const live = await liveReplica(vol.id, tx);
-  if (live && live.hostId !== hostId) return { reason: 'replica_elsewhere' };
-  if (live && live.state === 'closing') return { reason: 'replica_closing' };
-  if (live) return { replica: live };
+  const live = await liveReplicas(vol.id, tx);
+  const here = live.find((r) => r.hostId === hostId);
+  if (here && here.state === 'closing') return { reason: 'replica_closing' };
+  if (here) return { replica: here };
+  const elsewhere = live.filter((r) => r.hostId !== hostId);
+  if (elsewhere.length && !(await mayReplicateOn(tx, vol.orgId, hostId, elsewhere))) return { reason: 'replica_elsewhere' };
   const now = new Date();
   const [prev] = await tx.select().from(volumeNodeReplicas)
     .where(and(eq(volumeNodeReplicas.volumeId, vol.id), eq(volumeNodeReplicas.hostId, hostId), isNotNull(volumeNodeReplicas.closedAt)))
     .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(1);
   let r: ReplicaRow;
   if (prev) {
-    // The same replica id, one epoch on: anything the old epoch still sends is fenced.
+    // The same replica id, one epoch on: anything the old epoch still sends is
+    // fenced. Its change-log cursor goes with the old filesystem: the new one
+    // opens at head.
     [r] = await tx.update(volumeNodeReplicas).set({
-      epoch: sql`${volumeNodeReplicas.epoch} + 1`, state: 'opening', closedAt: null, mountedCommitId: null, hbAt: null, updatedAt: now,
+      epoch: sql`${volumeNodeReplicas.epoch} + 1`, state: 'opening', closedAt: null, mountedCommitId: null, appliedSeq: null, hbAt: null, updatedAt: now,
     }).where(eq(volumeNodeReplicas.id, prev.id)).returning();
   } else {
     [r] = await tx.insert(volumeNodeReplicas).values({ id: newReplicaId(), volumeId: vol.id, orgId: vol.orgId, hostId, epoch: 1, state: 'opening' }).returning();

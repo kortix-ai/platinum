@@ -84,8 +84,12 @@ type Policy struct {
 // (volume.replica.open/close): one read/write mount of a volume per host,
 // served by no VM, its filesystem mounted by the host kernel and frozen there
 // for commits. A host advertises 8 only once its daemon set replicas up
-// (VolCapabilityNoReplica otherwise).
-const VolCapability = 8
+// (VolCapabilityNoReplica otherwise). 9: a node replica is a full drive-sync
+// participant: volume.logapply and volume.sync with a replicaId apply other
+// writers' changes into the replica's host filesystem (cmd/host-agent
+// vol_replica_sync.go), change-log cursors survive an agent restart, and each
+// drive log append names the generation that made its commit.
+const VolCapability = 9
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.
@@ -569,6 +573,10 @@ func (c LogChange) plain() LogChange {
 type DriveLogReq struct {
 	Commit  CommitRef   `json:"commit"`
 	Entries []LogChange `json:"entries"`
+	// Generation is the mount generation that made the commit (a replica's
+	// epoch). The control plane fences an append from a generation that is no
+	// longer the writer (409 mount_fenced, never retried).
+	Generation int `json:"generation,omitempty"`
 }
 
 // DriveLogCP appends to a drive volume's change log. A CPClient that lacks
