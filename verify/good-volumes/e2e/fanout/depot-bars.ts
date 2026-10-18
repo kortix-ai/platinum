@@ -7,7 +7,9 @@
 // Depots "large" case), saves it, and is deleted. New boxes in the Kortix shape
 // (2 vCPU, 4 GiB) then start with the volume mounted at /workspace, the way a
 // returning user's box would. Measured:
-//   - turn-end save: `pt-vol commit` after editing 3 files / nothing / 500 new files
+//   - turn-end save: `pt-vol commit` after editing 3 files / nothing / 500 new
+//     files, its time in the guest and the bytes it uploaded (commit history:
+//     whole 1 MiB blocks in format 1, changed chunks and recipes in format 2)
 //   - restore: box create → running with the volume mounted, against a box with none
 //   - first touch on the restored box: metadata walk, 2,000 random reads, full read
 //   - space: N sessions forked from the saved workspace, each a turn of its own
@@ -108,13 +110,25 @@ try {
   out.entries = Number(await exec(b.id, `find /workspace | wc -l`));
   out.du = await exec(b.id, `du -sh /workspace | cut -f1`);
   log('workspace', out.entries, 'entries', out.du, `${out.generate_ms} ms`);
+  // What the save just made uploaded (0 for a save that committed nothing).
+  let lastHead = '';
+  const uploaded = async () => {
+    const h = await call('GET', `/v1/volumes/${run}/commits?limit=1`).catch(() => null);
+    const c = h?.commits?.[0];
+    if (!c || c.id === lastHead) return 0;
+    lastHead = c.id;
+    return Number(c.stats?.uploaded_bytes ?? 0);
+  };
   out.save_first_ms = await timed(b.id, 'pt-vol commit /workspace');
+  out.save_first_bytes = await uploaded();
   const editMs: number[] = [], noopMs: number[] = [], addMs: number[] = [];
-  for (let i = 0; i < 10; i++) editMs.push(await timed(b.id, `for j in 1 2 3; do echo "// turn ${i} edit $j" >> /workspace/src/m$((j*7+${i})).ts; done; pt-vol commit /workspace`));
-  for (let i = 0; i < 10; i++) noopMs.push(await timed(b.id, 'pt-vol commit /workspace'));
-  for (let i = 0; i < 3; i++) addMs.push(await timed(b.id, `mkdir -p /workspace/node_modules/new${i} && for k in $(seq 1 500); do head -c 3000 /workspace/src/m$((k%200)).ts > /workspace/node_modules/new${i}/x$k.js; done; pt-vol commit /workspace`));
+  const editB: number[] = [], noopB: number[] = [], addB: number[] = [];
+  for (let i = 0; i < 10; i++) { editMs.push(await timed(b.id, `for j in 1 2 3; do echo "// turn ${i} edit $j" >> /workspace/src/m$((j*7+${i})).ts; done; pt-vol commit /workspace`)); editB.push(await uploaded()); }
+  for (let i = 0; i < 10; i++) { noopMs.push(await timed(b.id, 'pt-vol commit /workspace')); noopB.push(await uploaded()); }
+  for (let i = 0; i < 3; i++) { addMs.push(await timed(b.id, `mkdir -p /workspace/node_modules/new${i} && for k in $(seq 1 500); do head -c 3000 /workspace/src/m$((k%200)).ts > /workspace/node_modules/new${i}/x$k.js; done; pt-vol commit /workspace`)); addB.push(await uploaded()); }
   out.save_ms = { first_full: out.save_first_ms, edit3: pct(editMs), nothing: pct(noopMs), add500: pct(addMs) };
-  log('saves', JSON.stringify(out.save_ms));
+  out.save_uploaded_bytes = { first_full: out.save_first_bytes, edit3: pct(editB), nothing: pct(noopB), add500: pct(addB) };
+  log('saves', JSON.stringify(out.save_ms), JSON.stringify(out.save_uploaded_bytes));
   s = Date.now(); await del(b.id); owned.delete(b.id); out.builder_delete_ms = Date.now() - s;
   await sleep(5000);
   out.volume_after_save = (({ logical_bytes, unique_bytes, file_count }) => ({ logical_bytes, unique_bytes, file_count }))(await call('GET', `/v1/volumes/${run}`));
