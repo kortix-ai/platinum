@@ -117,6 +117,25 @@ def starved_runs(now):
     return out
 
 
+META_EVAL_EVERY_H = 24
+
+
+def meta_eval_due():
+    """True when no red-team rating has been published in the last META_EVAL_EVERY_H hours."""
+    last = 0.0
+    try:
+        for line in open(LB_JSONL):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if str(e.get("id", "")).startswith("redteam-"):
+                last = max(last, float(e.get("ts") or 0))
+    except OSError:
+        return False
+    return time.time() - last > META_EVAL_EVERY_H * 3600
+
+
 def estimate_min(profile, blocks):
     giga = (2 * GIGA_MIN + (2 * CONT_MIN if GIGA_CONT else 0.0)) if os.path.exists(GIGA) else 0.0  # one giga pass per arm
     return blocks * (sum(EST_MIN[s] for s in evalspec.PROFILES[profile]) + 1.5) + 3 + giga
@@ -712,6 +731,15 @@ def queue_once(t, force=False, profile="default", blocks=4):
         print("[rate] queue holds only confirmations that are not due yet", flush=True)
         return None
     now = dt.datetime.now(dt.timezone.utc)
+    # The meta-eval keeps its daily turn: a red-team rating (a candidate that is slow, gamed,
+    # broken, flaky, or correctness-broken, each with a known right answer) proves every day that
+    # the rater still catches it. They sat at priority 2 behind fix ratings for days (2026-10-18).
+    # One goes ahead of fix ratings once 24 h passed without one; release gates still go first.
+    if json.load(open(ready[0])).get("priority", 5) >= 0 and meta_eval_due():
+        red = [p for p in ready if os.path.basename(p).split("-", 1)[-1].startswith("redteam-")]
+        if red:
+            ready = [red[0]] + [p for p in ready if p != red[0]]
+            print(f"[rate] meta-eval due: {os.path.basename(red[0])} goes first", flush=True)
     # Start when ONE block pair fits before the next suite slot: the sequential
     # stop decides most ratings after one pair (A/A, clear wins). A rating that
     # needs its second pair runs on, and that one suite run is skipped (the suite
