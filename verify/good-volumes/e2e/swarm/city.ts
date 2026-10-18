@@ -33,6 +33,10 @@ const BUILD_TIMEOUT_S = Number(process.env.BUILD_TIMEOUT_S ?? 300);
 const OUT_DIR = process.env.OUT_DIR ?? `${import.meta.dir}/../../../bench/results`;
 const RESULTS = process.env.RESULTS ?? `${OUT_DIR}/swarm-city.jsonl`;
 const KEEP = process.env.KEEP === '1';
+// ATTACH=hot: boot without the volume (a stateful template then forks from its
+// memory snapshot, ~0.4 s; any mount at create forces a cold boot) and attach
+// /city right after. ATTACH=create mounts it at create (cold boot).
+const ATTACH = process.env.ATTACH ?? 'hot';
 const SIDE = Math.ceil(Math.sqrt(N));
 const run = `city-${Date.now().toString(36)}`;
 import { mkdirSync, appendFileSync, writeFileSync } from 'node:fs';
@@ -114,7 +118,7 @@ while time.time() - t0 < limit:
 json.dump(tl, open("/tmp/timeline.json", "w"))
 `;
 
-const out: any = { suite: 'swarm-city', run, at: new Date().toISOString(), api: API, N, side: SIDE, template: TEMPLATE, ram_mb: RAM_MB, conc: CONC };
+const out: any = { suite: 'swarm-city', run, at: new Date().toISOString(), api: API, N, side: SIDE, template: TEMPLATE, attach: ATTACH, ram_mb: RAM_MB, conc: CONC };
 const owned: string[] = [];
 let observer = '';
 try {
@@ -156,18 +160,29 @@ try {
       // The template's entrypoint is not started by pt-init, so each agent is
       // started as a managed process once its sandbox runs; its env (the agent
       // and its lot) comes from the create.
-      const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: RAM_MB, name: `${run}-${l.x}-${l.y}`, volumes: spec,
+      const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: RAM_MB, name: `${run}-${l.x}-${l.y}`,
+        ...(ATTACH === 'create' ? { volumes: spec } : {}),
         env: { SWARM_AGENT: AGENT, X: String(l.x), Y: String(l.y), SIDE: String(SIDE) }, auto_delete_days: 1 }, 300_000);
       owned.push(b.id);
+      // wait_for_state answers after its own timeout with whatever state the
+      // sandbox is in; under a burst a restore can still be queued, so poll.
+      for (let st = b.state; st !== 'running';) {
+        if (st === 'error' || st === 'failed' || Date.now() - s > 300_000) throw new Error(`sandbox ${b.id} ended ${st}`);
+        await sleep(250);
+        st = (await call('GET', `/v1/sandboxes/${b.id}`)).state;
+      }
       const running = Date.now() - s;
+      if (ATTACH !== 'create') await call('POST', `/v1/sandboxes/${b.id}/volumes/_`, { mount_path: '/city', volume: run, share: 'node' }, 120_000);
+      const attached = Date.now() - s;
       await call('POST', `/v1/sandboxes/${b.id}/processes`, { cmd: `bash -c 'exec python3 -c "$SWARM_AGENT"'` });
-      return { i, id: b.id, ms: running, started_ms: Date.now() - s, at: Date.now() - t0 };
+      return { i, id: b.id, ms: running, attached_ms: attached, started_ms: Date.now() - s, at: Date.now() - t0 };
     } catch (e: any) { return { i, err: String(e.message).slice(0, 200), ms: Date.now() - s, at: Date.now() - t0 }; }
   });
   const launchMs = Date.now() - t0;
   const ok = created.filter((c: any) => c.id);
   out.launch = { ms: launchMs, accepted: ok.length, failed: created.length - ok.length,
     create_to_running_ms: { p50: pct(ok.map((c: any) => c.ms), 0.5), p99: pct(ok.map((c: any) => c.ms), 0.99) },
+    create_to_attached_ms: { p50: pct(ok.map((c: any) => c.attached_ms), 0.5), p99: pct(ok.map((c: any) => c.attached_ms), 0.99) },
     create_to_agent_started_ms: { p50: pct(ok.map((c: any) => c.started_ms), 0.5), p99: pct(ok.map((c: any) => c.started_ms), 0.99) },
     errors: [...new Set(created.filter((c: any) => c.err).map((c: any) => c.err))].slice(0, 5) };
   console.log(`launched ${ok.length}/${N} in ${launchMs} ms`);
@@ -202,9 +217,15 @@ print(json.dumps([json.load(open(f)) for f in sorted(os.listdir('.')) if f.endsw
   const mounts = (await call('GET', `/v1/volumes/${run}/mounts`)).mounts as any[];
   out.share = { attachments: mounts.length, node: mounts.filter((m) => m.share_effective === 'node').length,
     fallbacks: Object.fromEntries(Object.entries(mounts.filter((m) => m.share_effective !== 'node').reduce((m: any, x) => (m[x.share_fallback_reason ?? 'unknown'] = (m[x.share_fallback_reason ?? 'unknown'] ?? 0) + 1, m), {}))) };
-  const hostOf: Record<string, number> = {};
-  for (const b of city) hostOf[b.host] = (hostOf[b.host] ?? 0) + 1;
-  out.guests_by_vm_host = Object.keys(hostOf).length;
+  // Hosts that ran the swarm (the guest's own hostname is the template's).
+  const ids = created.filter((c: any) => c.id).map((c: any) => c.id);
+  const hostCount: Record<string, number> = {};
+  for (let off = 0; off < 2000 && ids.length; off += 500) {
+    const page = await call('GET', `/internal/admin/sandboxes.json?q=${encodeURIComponent(run)}&limit=500&offset=${off}`).catch(() => null);
+    const rows = page?.rows ?? []; for (const r of rows) if (ids.includes(r.id)) hostCount[r.hostId ?? 'unknown'] = (hostCount[r.hostId ?? 'unknown'] ?? 0) + 1;
+    if (rows.length < 500) break;
+  }
+  out.hosts = hostCount;
 
   out.ok = out.launch.accepted === N && out.built.all_ms !== null && out.correctness.missing === 0 && out.correctness.invalid === 0 && out.share.node === mounts.length;
   mkdirSync(OUT_DIR, { recursive: true });

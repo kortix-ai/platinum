@@ -26,7 +26,7 @@ test('swarm-city gates scale with N and use the baseline', () => {
   const m = { 'launch.accepted': 704, 'built.n': 704, 'built.all_ms': 60_000, 'correctness.missing': 0, 'correctness.invalid': 0, 'share.node': 705, 'share.attachments': 705 };
   const g = GATES['swarm-city'](m, { params: { N: '704' }, raw: {}, baseline: () => 50_000 });
   expect(Object.values(g).every((x) => x.pass)).toBe(true);
-  expect(g.built_all_ms.limit).toBe(75_000);
+  expect(g.built_all_ms.limit).toBe(75_000); // max(1.5x, +5 s)
   const slow = GATES['swarm-city']({ ...m, 'built.all_ms': 80_000, 'launch.accepted': 700 }, { params: { N: '704' }, raw: {}, baseline: () => 50_000 });
   expect(slow.built_all_ms.pass).toBe(false);
   expect(slow.launch_accepted.pass).toBe(false);

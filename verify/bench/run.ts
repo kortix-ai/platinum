@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Api, ENVS, LocalStore, RESULTS_DIR, VolumeStore, benchToken, flatten, gitSha, parseResult, sleep, type BenchRecord, type Store } from './lib.ts';
-import { BASELINE_METRICS, BASELINE_RUNS, GATES, runnerGates } from './gates.ts';
+import { BASELINE_METRICS, BASELINE_MIN_RUNS, BASELINE_RUNS, GATES, runnerGates } from './gates.ts';
 import { selectSuites, type Profile, type Suite } from './suites.ts';
 import { sweep } from './cleanup.ts';
 
@@ -134,7 +134,11 @@ async function runSuite(s: Suite, o: ReturnType<typeof args>, api: Api, token: s
   const key = s.baselineKey?.(params) ?? 'default';
   const committed = readBaselines()[s.name]?.[key] ?? {};
   const past = (await history(s.name).catch(() => [])).filter((r) => r.ok && (s.baselineKey?.(r.params) ?? 'default') === key).slice(-BASELINE_RUNS);
-  const baseline = (metric: string) => committed[metric] ?? median(past.map((r) => r.metrics[metric]).filter((x) => typeof x === 'number'));
+  const baseline = (metric: string) => {
+    if (committed[metric] !== undefined) return committed[metric];
+    const xs = past.map((r) => r.metrics[metric]).filter((x) => typeof x === 'number');
+    return xs.length >= BASELINE_MIN_RUNS ? median(xs) : null;
+  };
   const gates = { ...runnerGates({ parsed, fatal, cleanupErrors: cleanup.errors.length }), ...(parsed ? GATES[s.name]?.(metrics, { params, raw, baseline }) ?? {} : {}) };
 
   const artifacts: Array<{ name: string; path: string }> = [{ name: 'harness.log', path: logPath }];

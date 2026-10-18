@@ -7,7 +7,11 @@ import type { Gate } from './lib.ts';
 
 /** A baseline gate fails when the value is more than this many times its baseline. */
 export const BASELINE_FACTOR = 1.5;
+/** A history baseline is the median of the last BASELINE_RUNS passing runs, once there are BASELINE_MIN_RUNS. */
 export const BASELINE_RUNS = 5;
+export const BASELINE_MIN_RUNS = 3;
+/** Absolute slack per baseline metric, so a seconds-long run is not failed by a second of noise. */
+export const BASELINE_SLACK: Record<string, number> = { 'built.all_ms': 5000, 'save_ms.edit3.p50': 500, 'restore_ms.box_boot_with_workspace.p50': 2000, 'cases.cold.full_read_ms': 5000, wave1_s: 30 };
 
 export const LIMITS = {
   // P1d, one node: one-way visibility ≤ RTT/2, p99 < 20 ms (PAIRS=1 N=8 R=300).
@@ -37,11 +41,12 @@ export function gate(value: number | null, op: Gate['op'], limit: number | null,
 }
 const isTrue = (m: Record<string, number>, k: string) => gate(v(m, k), '==', 1);
 const zero = (m: Record<string, number>, k: string) => gate(v(m, k), '==', 0);
-/** value ≤ BASELINE_FACTOR × baseline; with no baseline yet it records the value and passes, advisory. */
+/** value ≤ max(BASELINE_FACTOR × baseline, baseline + slack); with no baseline yet it records the value and passes, advisory. */
 function vsBaseline(m: Record<string, number>, k: string, ctx: GateCtx): Gate {
   const b = ctx.baseline(k);
   if (b === null) return { value: v(m, k), limit: null, op: '<=', pass: true, advisory: true, note: 'no baseline yet for these params' };
-  return gate(v(m, k), '<=', Math.round(b * BASELINE_FACTOR), { note: `${BASELINE_FACTOR}x baseline ${b}` });
+  const slack = BASELINE_SLACK[k] ?? 0;
+  return gate(v(m, k), '<=', Math.round(Math.max(b * BASELINE_FACTOR, b + slack)), { note: `max(${BASELINE_FACTOR}x, +${slack}) of baseline ${b}` });
 }
 /** The metrics a suite's baseline gates read, so `run.ts --set-baseline` knows what to store. */
 export const BASELINE_METRICS: Record<string, string[]> = {

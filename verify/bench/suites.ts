@@ -72,9 +72,10 @@ export const SUITES: Suite[] = [
     what: "Swarm load test: N sandboxes on one share:\"node\" volume build a city together (Archil's 704-sandbox demo); launch, built, correctness, share.",
     ci: true, prefix: 'city',
     timeoutMin: { quick: 20, nightly: 45 },
-    steps: one(`${SWARM}/city.ts`, { N: '20', CONC: '20' }, { N: '704', CONC: '96' }),
-    shape: (r) => drop(r, 'collaboration', 'render', 'observer_clock', 'volume_id', 'git', 'api', 'template', 'suite', 'run', 'at'),
-    baselineKey: (p) => `N=${p.N}`,
+    steps: one(`${SWARM}/city.ts`, { N: '20', CONC: '20', ATTACH: 'hot' }, { N: '704', CONC: '96', ATTACH: 'hot' }),
+    shape: (r) => ({ ...drop(r, 'collaboration', 'render', 'observer_clock', 'volume_id', 'git', 'api', 'template', 'suite', 'run', 'at', 'hosts'), hosts_used: Object.keys(r.hosts ?? {}).length }),
+    // Runs before ATTACH existed mounted at create.
+    baselineKey: (p) => `N=${p.N},ATTACH=${p.ATTACH ?? 'create'}`,
     charts: ['launch.ms', 'built.half_ms', 'launch.create_to_running_ms.p99'],
   },
   {

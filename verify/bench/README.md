@@ -29,7 +29,7 @@ sweep could delete everything that was left over).
 |---|---|---|---|
 | `node-share` | Same-node visibility (P1d). Children ping in pairs over a `share:"node"` volume; also flock, rename, and content checks | one-way p99 **< 20 ms**; 0 RTT timeouts; flock exact; 0 content mismatches; all N children `node`; harness ok | `PAIRS=1 N=4 R=100` / `PAIRS=1 N=8 R=300` |
 | `node-share-xnode` | Cross-node visibility (P2). A writer and a reader on each of two hosts; convergence; contested writes | same-node p99 **< 20 ms**; cross-node p50 **< 1.5 s** (`GATE=p3`: p50 **< 50 ms**, p99 **< 200 ms**); converged; 0 lost; 0 duplicated; 0 bad contested; 0 reader misses | `R=60` / `R=150 CONTESTED=20` |
-| `swarm-city` | Load. N sandboxes on one node-share volume build a city (the recreation of Archil's 704-sandbox demo) | launch accepted **== N**; built **== N**; every building visible; 0 missing; 0 invalid; every attachment `node`; `built.all_ms` **≤ 1.5× baseline** | `N=20` / `N=704 CONC=96` |
+| `swarm-city` | Load. N sandboxes on one node-share volume build a city (the recreation of Archil's 704-sandbox demo) | launch accepted **== N**; built **== N**; every building visible; 0 missing; 0 invalid; every attachment `node`; `built.all_ms` **≤ 1.5× baseline** | `N=20 ATTACH=hot` / `N=704 CONC=96 ATTACH=hot` |
 | `node-share-life` | Pause → resume while a writer holds a file open on the share | 0 failures (alive, flowing, no D state, still `node`); gapless log | `CYCLES=20` / `CYCLES=100` |
 | `node-share-restore` | `/snapshot` → `/restore`, which cold-boots the disk | 0 failures (the share comes back `node`, a new writer flows) | `CYCLES=10` / `CYCLES=50` |
 | `node-share-chaos` | Host-agent restart and a forced drain while a writer runs. **Needs ssh** (`SSH_KEY`), so it runs manually only and never in CI | harness ok | — |
@@ -41,10 +41,13 @@ sweep could delete everything that was left over).
 `ci` selects every suite except `node-share-chaos`. `all` selects every suite.
 
 **Baseline gates** compare against `baselines.json[suite][params]`, where the
-params are, for example, `N=704` for swarm-city. When `baselines.json` has no
+params are, for example, `N=704,ATTACH=hot` for swarm-city. When `baselines.json` has no
 value for those params, the gate uses the median of the last 5 passing runs
-with the same params from the stored history. Before any such run exists, the
-gate is *advisory*: it records the value and passes. To store a baseline,
+with the same params from the stored history, once there are at least 3. The
+limit is `max(1.5 × baseline, baseline + slack)`; the per-metric slack
+(`BASELINE_SLACK`, 5 s for `built.all_ms`) keeps a seconds-long run from
+failing on a second of noise. Until there are 3 such runs, the gate is
+*advisory*: it records the value and passes. To store a baseline,
 re-run on a known-good build with `--set-baseline` and commit the change to
 `baselines.json`.
 
@@ -122,13 +125,16 @@ Each run writes in two places:
 The record shape:
 
 ```json
-{ "suite": "swarm-city", "run": "city-mve0yt4m", "at": "2026-10-18T16:13:33.021Z",
-  "git_sha": "8e7d001d3c…", "env": "dev", "params": { "profile": "quick", "N": "20", "CONC": "20" },
-  "metrics": { "launch.ms": 2591, "launch.accepted": 20, "built.all_ms": 2860, "share.node": 21, "…": 0 },
+{ "suite": "swarm-city", "run": "city-mve1ch71", "at": "2026-10-18T16:24:10.748Z",
+  "git_sha": "cde4c9712bd5…", "env": "dev", "params": { "profile": "quick", "N": "20", "CONC": "20", "ATTACH": "hot" },
+  "metrics": { "launch.ms": 4113, "launch.accepted": 20, "launch.create_to_attached_ms.p50": 2053,
+               "built.all_ms": 6467, "share.node": 21, "share.attachments": 21, "…": 0 },
   "gates": { "launch_accepted": { "value": 20, "limit": 20, "op": "==", "pass": true },
-             "built_all_ms": { "value": 2860, "limit": 8028, "op": "<=", "pass": true, "note": "1.5x baseline 5352" } },
-  "ok": true, "artifacts": ["/runs/swarm-city/2026-10-18/city-mve0yt4m/city.html", "…"],
-  "duration_s": 17, "exit_code": 0, "fatal": null, "cleanup": { "sandboxes": 0, "volumes": 0, "errors": [] } }
+             "attachments_node": { "value": 21, "limit": 21, "op": "==", "pass": true },
+             "built_all_ms": { "value": 6467, "limit": null, "op": "<=", "pass": true, "advisory": true,
+                               "note": "no baseline yet for these params" } },
+  "ok": true, "artifacts": ["/runs/swarm-city/2026-10-18/city-mve1ch71/harness.log", "…/result.json", "…/city.html"],
+  "duration_s": 20, "exit_code": 0, "fatal": null, "cleanup": { "sandboxes": 0, "volumes": 0, "errors": [] } }
 ```
 
 ## Report and compare
