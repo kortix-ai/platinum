@@ -110,8 +110,10 @@ const VolCapability = 10
 // 1: the host reads chunked blocks (volimg/chunked.go): a block stored as a
 // recipe of chunks in packs reads like a whole one, wherever the host reads
 // blocks (mounts, the gateway, prewarm). The control plane places format 2
-// volumes only on such hosts. 2 adds the writer.
-const VolChunkV = 1
+// volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
+// changed blocks as recipes (Config.Chunks), deduplicated through the chunk
+// catalog.
+const VolChunkV = 2
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.
@@ -453,6 +455,8 @@ type IndexReq struct {
 	// DriveLog asks for IndexResult.LogChanges, small files and new folders
 	// with their content inline (LogChange.Inline).
 	DriveLog bool
+	// Files asks for IndexResult.Files (a format 2 commit).
+	Files bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
@@ -532,6 +536,21 @@ type IndexResult struct {
 	// image no longer holds and the delta does not decide: see RemovedCopy.
 	// Their paths are in Adopted too.
 	Removed []RemovedCopy
+	// Files are the regular files the commit created or changed, with their
+	// extents: a format 2 commit cuts their data along each file
+	// (ChunkWriter), so the same file stores the same chunks in any image.
+	Files []FileExtents
+}
+
+// FileExtents is one regular file's data in the image.
+type FileExtents struct {
+	Ino     uint64
+	Extents []FileExtent
+}
+
+// FileExtent maps Len bytes of a file at FileOff to the image at ImageOff.
+type FileExtent struct {
+	FileOff, ImageOff, Len int64
 }
 
 // LogChange is one ordinary change a commit made itself: "put" (a file
@@ -605,6 +624,37 @@ type DriveLogReq struct {
 // it never appends.
 type DriveLogCP interface {
 	AppendDriveLog(ctx context.Context, mountID string, r DriveLogReq) error
+}
+
+// ChunkWriter stores a format 2 commit's changed blocks: each as a recipe
+// of file-aligned, content-defined chunks in packs, deduplicated through the
+// control plane's chunk catalog (volimg.WriteChunked).
+type ChunkWriter interface {
+	WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error)
+}
+
+// ChunkedReq is one commit's format 2 write.
+type ChunkedReq struct {
+	Org, VolumeID, CommitID string
+	// Image is the new image, frozen.
+	Image ImageView
+	// Dirty reports a 4 KiB unit the commit changed; a changed block's other
+	// units are its base block's.
+	Dirty func(unit int64) bool
+	// Blocks are the changed blocks to store (none all zero) and their shas;
+	// Base the base image's sha of each (zero: a hole).
+	Blocks map[int64]Sha
+	Base   map[int64]Sha
+	// Files are the commit's changed regular files (IndexResult.Files).
+	Files []FileExtents
+}
+
+// ChunkedResult describes a format 2 write.
+type ChunkedResult struct {
+	Recipes, RawBlocks, Packs                           int
+	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
+	NewBytes, UploadedBytes                             int64
+	PlanMs, WaitMs                                      int64
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's

@@ -946,6 +946,13 @@
       "when": 1792331108952,
       "tag": "0143_vol_seq_stream",
       "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "7",
+      "when": 1792340481875,
+      "tag": "0144_vol_chunk_catalog",
+      "breakpoints": true
     }
   ]
 }

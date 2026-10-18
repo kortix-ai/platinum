@@ -1,0 +1,35 @@
+//go:build linux
+
+package vold
+
+import "context"
+
+// FormatChunked is the volume format of chunked block storage
+// (volimg.FormatChunked, Policy.Format).
+const FormatChunked = 2
+
+// writeChunked stores a format 2 commit's changed blocks through the chunk
+// writer. A changed block that composed back to its base's sha is already
+// stored (its base reaches it, recipe or whole), and a hole needs nothing.
+func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents) (ChunkedResult, error) {
+	blocks := map[int64]Sha{}
+	bases := map[int64]Sha{}
+	for _, blk := range dirty {
+		sha := next.Blocks[blk]
+		if sha.IsZero() || sha == base.Blocks[blk] {
+			continue
+		}
+		blocks[blk] = sha
+		bases[blk] = base.Blocks[blk]
+	}
+	if len(blocks) == 0 {
+		return ChunkedResult{}, nil
+	}
+	pin := &layerSet{frozen: []*epoch{e}, base: base}
+	return m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, FormatChunked), ChunkedReq{
+		Org: m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
+		Image:  view{ls: pin, br: m},
+		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.replay.Has(u) },
+		Blocks: blocks, Base: bases, Files: files,
+	})
+}

@@ -707,7 +707,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		log.Printf("[vold] %s commit %s: uploading %d dirty blocks", m.key(), e.commitID, len(dirty))
 	}
 	stats := CommitStats{DirtyBlocks: len(dirty), PauseMs: e.pause.Milliseconds(), CrashConsistent: e.crash}
-	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil
+	// Format 2: the changed blocks go up as recipes of chunks, once the
+	// index has named the changed files (below). No fast ack and no
+	// write-behind reuse: both deal in whole blocks.
+	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
+	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	org := st.OrgID
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
@@ -716,7 +720,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
 	if err := m.parallel(ctx, len(dirty), func(i int, buf []byte) error {
-		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok {
+		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && !chunked {
 			newMap.Blocks[dirty[i]] = sha
 			reused[i] = true
 			nReused.Add(1)
@@ -764,7 +768,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	var logical, files int64
 	var wg sync.WaitGroup
 	var tBlocks, tIndex, tMeta time.Duration
-	errs := make(chan error, 4)
+	errs := make(chan error, 6)
+	if chunked {
+		jobs = nil // stored by writeChunked, after the index
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -810,7 +817,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent, DriveLog: st.Policy.DriveLog})
+				Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
 			return berr
 		})
 		if err != nil {
@@ -821,6 +828,23 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
+	var chunkRes ChunkedResult
+	var tChunks time.Duration
+	if chunked && idxErr == nil {
+		// Beside the map and index uploads: the commit is invisible until
+		// the head CAS, so their order is free.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { tChunks = time.Since(t0) }()
+			var err error
+			chunkRes, err = m.writeChunked(ctx, e, base, newMap, dirty, idx.Files)
+			if err != nil {
+				err = fmt.Errorf("chunked blocks: %w", err)
+			}
+			errs <- err
+		}()
+	}
 	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
 		// file's bytes, a removal, a folder made or removed) go on the log
@@ -933,6 +957,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	newMap.adoptSegments(desc)
 	stats.UploadedBlocks = int(uploaded.Load())
 	stats.UploadedBytes = uploaded.Load() * BlockSize
+	if chunked {
+		stats.UploadedBlocks = chunkRes.Recipes + chunkRes.RawBlocks
+		stats.UploadedBytes = chunkRes.UploadedBytes
+	}
 	stats.DurationMs = time.Since(t0).Milliseconds()
 	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
@@ -1005,6 +1033,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	res.HeadCommitID = resp.HeadCommitID
 	res.MergeJobID = resp.MergeJobID
 	res.DurationMs = time.Since(t0).Milliseconds()
+	if chunked {
+		log.Printf("[vold] %s commit %s chunked: recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B catalogErrors=%d plan=%dms wait=%dms chunks=%s",
+			m.key(), e.commitID, chunkRes.Recipes, chunkRes.RawBlocks, chunkRes.Packs, chunkRes.NewChunks, chunkRes.NewBytes, chunkRes.DedupChunks,
+			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))
+	}
 	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s",
 		m.key(), e.commitID, resp.Outcome, len(dirty), stats.UploadedBlocks, nReused.Load(), len(req.PendingBlocks), len(meta),
 		e.sync.Round(time.Millisecond), e.pause.Round(time.Millisecond), tReplay.Round(time.Millisecond), tCompose.Round(time.Millisecond),

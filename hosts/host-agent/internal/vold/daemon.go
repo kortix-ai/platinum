@@ -25,15 +25,18 @@ import (
 
 // Config configures the daemon.
 type Config struct {
-	DataDir     string // /var/platinum/data/vol (overlays, state)
-	L1Dir       string // /var/platinum/data/vol-blocks
-	L1MaxBytes  int64
-	Store       BlockStore
-	Objects     ObjectStore
-	CP          CPClient
-	Guest       Guest // used by background commits
-	L2          L2    // optional; used per mount when policy.l2 is set
-	Index       IndexBuilder
+	DataDir    string // /var/platinum/data/vol (overlays, state)
+	L1Dir      string // /var/platinum/data/vol-blocks
+	L1MaxBytes int64
+	Store      BlockStore
+	Objects    ObjectStore
+	CP         CPClient
+	Guest      Guest // used by background commits
+	L2         L2    // optional; used per mount when policy.l2 is set
+	Index      IndexBuilder
+	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
+	// such a mount commits whole blocks, which its volume reads as well.
+	Chunks      ChunkWriter
 	Journal     JournalReplayer
 	Backend     string // "ublk"
 	Parallelism int

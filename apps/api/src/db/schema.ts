@@ -1553,6 +1553,33 @@ export const volumePendingBlocks = pgTable('volume_pending_blocks', {
   lostIdx: index('volume_pending_blocks_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
 }));
 
+// The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
+// that holds each chunk, so a writer dedups a commit's chunks with one claim
+// instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
+// follows recipes, never this table. 'pending': upload `owner` (a commit id)
+// claimed the chunk and is storing it; 'stored': where it is. A row whose
+// pack the sweep deleted is dropped with it, or by the next writer to find
+// the pack gone.
+export const volumeChunks = pgTable('volume_chunks', {
+  orgId: text('org_id').notNull(),
+  sha: text('sha').notNull(),
+  state: text('state').notNull(), // pending | stored
+  owner: text('owner').notNull(),
+  rawLen: integer('raw_len').notNull(),
+  packSha: text('pack_sha'),
+  frameOff: bigint('frame_off', { mode: 'number' }),
+  frameStored: integer('frame_stored'),
+  frameRaw: integer('frame_raw'),
+  frameAt: integer('frame_at'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.sha] }),
+  packIdx: index('volume_chunks_pack_idx').on(t.orgId, t.packSha).where(sql`${t.packSha} is not null`),
+  pendingIdx: index('volume_chunks_pending_idx').on(t.updatedAt).where(sql`${t.state} = 'pending'`),
+  stateCk: check('volume_chunks_state_ck', sql`${t.state} in ('pending','stored')`),
+}));
+
 export const volumeTags = pgTable('volume_tags', {
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),

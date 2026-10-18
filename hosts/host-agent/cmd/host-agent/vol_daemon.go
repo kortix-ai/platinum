@@ -273,6 +273,9 @@ func runVoldChild() {
 			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1})
 			st.SetMetaFallback(volStoreMetaFallback)
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
+			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
+			// through the control plane's chunk catalog.
+			cfg.Chunks = volChunker{st: st, cat: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} }}
 		}
 	}
 	cfg.Journal = volJournal{}

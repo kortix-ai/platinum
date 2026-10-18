@@ -632,9 +632,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0143 (volume_drive_log.stream_vid, the sequencer stream's link
   // of a commit row to its writer's stream row): 1792331108952.
   //
+  // Moved for 0144 (volume_chunks, the format-2 chunk catalog): 1792340481875.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792331108952);
+  expect(finalMigration.folderMillis).toBe(1792340481875);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -466,7 +466,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
         // orgs): spread to another gateway host rather than fail the org.
         // A per-org refusal (429) is this org's own limit and stands.
         if (!(e instanceof GatewayError) || e.status !== 503 || tried.length > UPLOAD_SPREAD) throw e;
-        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried);
+        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried, undefined, Number((vol as { volFormat?: number | null }).volFormat ?? 1) >= 2 ? 1 : 0);
         if (!next) throw e;
         tried.push(next.id);
         hostId = next.id;
