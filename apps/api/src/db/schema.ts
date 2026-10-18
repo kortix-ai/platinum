@@ -1674,6 +1674,13 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   // NULL: it reads the commit.
   inlineMeta: jsonb('inline_meta'),
   inlineData: bytea('inline_data'),
+  // The sequencer stream (P3, vol/seqStream.ts). A stream row has no commit
+  // (commit_id ''): a node replica handed the change over as it happened,
+  // under a version of its own (vid). A commit row whose change is exactly a
+  // stream row its writer appended before (same bytes and metadata) names
+  // that row's vid here: the two are one version, so a receiver that applied
+  // the stream row only relabels it. '' otherwise.
+  streamVid: text('stream_vid').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.volumeId, t.seq] }),

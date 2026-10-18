@@ -1,0 +1,276 @@
+// The sequencer stream (docs/internal/volume-node-share-plan.md, P3).
+//
+// P2 gets a node replica's change to the volume's other replicas through the
+// writer's next cadence commit: the drive-log flush gap, the commit's index,
+// the append, a host command, a log read and a jailed apply. About 1.2 s at
+// p50 on Development, most of it on the writer's side. The stream takes the
+// commit out of that path for what is safe to replay path by path:
+//
+//   - The writer replica's host sees each change a guest makes through nodefs
+//     as it happens. Once a file is closed (no writer has it open) it reads
+//     it, and hands the change over: a put of a file up to 64 KiB with its
+//     bytes, a removal, an empty folder made or removed. Each op has its own
+//     version (a ULID the host makes), the version it replaced (`baseVid`,
+//     or `baseUnknown` when the host cannot tell), and a key
+//     (replica, epoch, boot, clientSeq) the log dedupes it by.
+//   - The control plane is the sequencer. Ops are entries of the volume's
+//     drive change log (vol/driveLog.ts), ordered under the same per-volume
+//     advisory lock, fenced by the replica's epoch, and checked against the
+//     other writers' served entries by the same rule (contestedBy). One
+//     ordering authority per volume, durable in Postgres before an op is
+//     acknowledged.
+//   - Every other streaming replica of the volume is pushed the new entries
+//     at once (vol/seqPump.ts), and applies them in seq order natively into
+//     its host filesystem (hosts/host-agent/internal/volseq). A contested op
+//     is recorded and never served: the merge decides it, as before.
+//
+// The commit and the merge stay the authority. The writer's commit carries
+// the same change later, and the merge folds it into head as it always did;
+// the receivers adopt what the stream gave them (it is never their own
+// change), and their sync brings head's version in the end. When the commit
+// row is exactly the stream row (same bytes and metadata) the log links them
+// (driveLog.ts linkStreamRows) and a receiver relabels instead of rewriting.
+//
+// Placement. The plan put the sequencer on the regional-cache owner node so
+// that no host talks to another. Development has no cache node, and a host's
+// :18048 accepts only the control plane, so P3 starts with the sequencer in
+// the control plane, on the channel it already dials. The control plane opens
+// every connection (no host-to-host traffic, no Cloudflare in the path): it
+// holds a long poll on each streaming host for its ops, and pushes the
+// ordered stream to the others. Ordering does not depend on which control
+// plane process runs the pump: seqs come from the advisory lock in one
+// transaction, so two pumps (a blue-green overlap, a leader handover) still
+// write one order, and a receiver that sees a gap in the stream reads the
+// log for it.
+
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { volumeDriveLog, volumeNodeReplicas, volumes } from '../db/schema';
+import { volSeqStream } from '../config';
+import { hostVolV } from './fastack';
+import { VOL_V_SEQ_STREAM } from './meta';
+import {
+  DRIVE_LOG_APPEND_INLINE_MAX, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_MAX_ENTRIES, DRIVE_LOG_MAX_PATH_BYTES, DRIVE_LOG_MAX_PATH_KEYS,
+  Fenced, ancestorsOf, applyServed, entryPaths, fanOutLogApply, fenceDecision, lockedWriter, maxSeq, pathKeyCost, planAppend,
+  servedAt, validLogPath, type DriveLogEntryIn, type PathState,
+} from './driveLog';
+import type { HostReply } from './hostApi';
+
+type Tx = any;
+
+export const STREAM_OPS: readonly string[] = ['put', 'del', 'mkdir', 'rmdir'];
+/** Ops one hand-over carries, at most (the host sends the rest in its next one). */
+export const STREAM_MAX_OPS = 1000;
+const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const BOOT = /^[A-Za-z0-9]{1,32}$/;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const U32 = 0xffff_ffff;
+const u32 = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= U32);
+
+/** One op as a writer replica hands it over. */
+export type StreamOpIn = DriveLogEntryIn & { clientSeq: number };
+
+export type StreamBatch = { replicaId: string; epoch: number; boot: string; ops: StreamOpIn[] };
+
+/** The log's key of one op: dedupes a hand-over sent again after a lost answer. */
+export function streamOpId(replicaId: string, epoch: number, boot: string, clientSeq: number): string {
+  return `s:${replicaId}:${epoch}:${boot}:${clientSeq}`;
+}
+
+/** A row of the log that came from the stream: it has no commit. */
+export function isStreamRow(r: { commitId: string }): boolean {
+  return r.commitId === '';
+}
+
+/**
+ * A hand-over, checked: every op a stream op (no moves: those need the
+ * writer's commit), clientSeqs strictly increasing, paths and inline bytes
+ * within the append's bounds. A string is why it is refused (400).
+ */
+export function parseStreamBatch(body: any): StreamBatch | string {
+  if (!body || typeof body !== 'object') return 'body must be a JSON object';
+  const { replicaId, epoch, boot } = body;
+  if (typeof replicaId !== 'string' || !/^vnr_[0-9A-Za-z]{1,64}$/.test(replicaId)) return 'replicaId must be a replica id';
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) return 'epoch must be a positive integer';
+  if (typeof boot !== 'string' || !BOOT.test(boot)) return 'boot must be 1-32 letters or digits';
+  if (!Array.isArray(body.ops)) return 'ops must be an array';
+  if (body.ops.length > STREAM_MAX_OPS) return `at most ${STREAM_MAX_OPS} ops`;
+  const ops: StreamOpIn[] = [];
+  let keys = 0;
+  let bytes = 0;
+  let inlineBytes = 0;
+  let prev = 0;
+  for (const [i, o] of body.ops.entries()) {
+    if (!o || typeof o !== 'object') return `ops[${i}] must be an object`;
+    if (!Number.isSafeInteger(o.clientSeq) || o.clientSeq <= prev) return `ops[${i}].clientSeq must be an integer above the previous op's`;
+    prev = o.clientSeq;
+    if (!validLogPath(o.path)) return `ops[${i}].path must be relative, without '.' or '..' parts`;
+    const c = pathKeyCost(o.path);
+    keys += c.keys;
+    bytes += c.bytes;
+    if (keys > DRIVE_LOG_MAX_PATH_KEYS || bytes > DRIVE_LOG_MAX_PATH_BYTES) return `the ops' paths and parent folders exceed ${DRIVE_LOG_MAX_PATH_KEYS} paths or ${DRIVE_LOG_MAX_PATH_BYTES} bytes`;
+    if (!STREAM_OPS.includes(o.op)) return `ops[${i}].op must be one of ${STREAM_OPS.join(', ')}`;
+    const baseUnknown = o.baseUnknown === true;
+    if (o.baseUnknown !== undefined && typeof o.baseUnknown !== 'boolean') return `ops[${i}].baseUnknown must be a boolean`;
+    const baseVid = o.baseVid ?? '';
+    if (typeof baseVid !== 'string' || (baseVid !== '' && !ULID.test(baseVid))) return `ops[${i}].baseVid must be a version id or ''`;
+    if (baseUnknown && baseVid !== '') return `ops[${i}]: a baseVid with baseUnknown`;
+    const out: StreamOpIn = { clientSeq: o.clientSeq, path: o.path, op: o.op, vid: '', baseVid, size: 0, ...(baseUnknown ? { baseUnknown } : {}) };
+    if (o.op === 'put' || o.op === 'mkdir') {
+      if (typeof o.vid !== 'string' || !ULID.test(o.vid)) return `ops[${i}].vid must be a version id`;
+      out.vid = o.vid;
+      if (!u32(o.mode) || !u32(o.uid) || !u32(o.gid)) return `ops[${i}].mode, uid and gid must be 32-bit unsigned integers`;
+      const mtimeNs = o.mtimeNs ?? '0';
+      if (typeof mtimeNs !== 'string' || !/^-?[0-9]{1,19}$/.test(mtimeNs)) return `ops[${i}].mtimeNs must be a decimal string`;
+      if (o.holes !== undefined && typeof o.holes !== 'boolean') return `ops[${i}].holes must be a boolean`;
+      out.inline = { mode: o.mode ?? 0, uid: o.uid ?? 0, gid: o.gid ?? 0, mtimeNs, holes: o.holes === true };
+      if (o.op === 'put') {
+        const size = Number(o.size ?? 0);
+        if (!Number.isSafeInteger(size) || size < 0 || size > DRIVE_LOG_INLINE_MAX) return `ops[${i}].size must be 0..${DRIVE_LOG_INLINE_MAX}`;
+        const data = o.data ?? '';
+        if (typeof data !== 'string' || data.length > 4 * Math.ceil(DRIVE_LOG_INLINE_MAX / 3) || !BASE64.test(data)) return `ops[${i}].data must be base64`;
+        const raw = new Uint8Array(Buffer.from(data, 'base64'));
+        if (raw.length !== size) return `ops[${i}].data must be exactly size bytes`;
+        inlineBytes += raw.length;
+        if (inlineBytes > DRIVE_LOG_APPEND_INLINE_MAX) return `the ops' bytes exceed ${DRIVE_LOG_APPEND_INLINE_MAX}`;
+        out.size = size;
+        out.data = raw;
+      } else if (o.data !== undefined) {
+        return `ops[${i}]: only a put carries data`;
+      }
+    } else {
+      if (o.vid !== undefined && o.vid !== '') return `ops[${i}]: a ${o.op} has no vid`;
+      if (o.data !== undefined) return `ops[${i}]: only a put carries data`;
+      if (!baseUnknown && baseVid === '') return `ops[${i}]: a ${o.op} names the version it removes (or baseUnknown)`;
+    }
+    out.opId = streamOpId(replicaId, epoch, boot, o.clientSeq);
+    ops.push(out);
+  }
+  return { replicaId, epoch, boot, ops };
+}
+
+/** What sequencing one op decided. */
+export type StreamAck = { clientSeq: number; seq: number; contested: boolean };
+
+/**
+ * The sequencing decision for one hand-over, pure (planAppend under the
+ * stream's keys). `existing` holds the op ids already in the log (a resend
+ * after a lost answer reuses their seqs and decides nothing again).
+ */
+export function planStream(args: {
+  replicaId: string; ops: StreamOpIn[]; existing: Map<string, number>; maxSeq: number; paths: Map<string, PathState>;
+}) {
+  const plan = planAppend({ mountId: args.replicaId, commitId: '', entries: args.ops, existing: args.existing, maxSeq: args.maxSeq, paths: args.paths });
+  const contested = new Map(plan.rows.map((r) => [r.seq, r.contested]));
+  const acks: StreamAck[] = args.ops.map((o, i) => ({ clientSeq: o.clientSeq, seq: plan.seqs[i], contested: contested.get(plan.seqs[i]) ?? false }));
+  return { ...plan, acks };
+}
+
+/** An entry as a receiver is pushed it: the shape hostReadDriveLog serves. */
+export type StreamEntryOut = Record<string, unknown> & { seq: number; path: string; op: string; mountId: string };
+
+export function streamEntryOut(p: { seq: number; entry: DriveLogEntryIn }, replicaId: string, at: number): StreamEntryOut {
+  const e = p.entry;
+  const out: StreamEntryOut = {
+    seq: p.seq, path: e.path, op: e.op, vid: e.vid, baseVid: e.baseVid, size: e.size, mountId: replicaId, at,
+    commit: { commitId: '', imageSha: '', indexSha: '', sizeBytes: 0 },
+  };
+  if (e.inline) {
+    Object.assign(out, { inline: true, mode: e.inline.mode, uid: e.inline.uid, gid: e.inline.gid, mtimeNs: e.inline.mtimeNs });
+    if (e.inline.holes) out.holes = true;
+    if (e.op === 'put' && e.data?.length) out.data = Buffer.from(e.data).toString('base64');
+  }
+  return out;
+}
+
+export type SequenceResult =
+  | { kind: 'ok'; volumeId: string; orgId: string; acks: StreamAck[]; last: number; prev: number; fresh: StreamEntryOut[] }
+  | { kind: 'fenced'; why: string }
+  | { kind: 'refused'; reply: HostReply };
+
+/**
+ * Sequence one replica's hand-over: the replica must be this host's, its
+ * volume a drive volume that streams, and the replica live at the epoch the
+ * ops were made under. Every op gets a seq (a contested one is recorded but
+ * never served). `fresh` is what the receivers are pushed: the served ops
+ * this call wrote, in seq order; `prev` is the volume's newest seq before
+ * them. Fans the change out to the P2 participants (private drive mounts,
+ * replicas that do not stream) as an append would.
+ */
+export async function sequenceStream(hostId: string, body: unknown): Promise<SequenceResult> {
+  const parsed = parseStreamBatch(body);
+  if (typeof parsed === 'string') return { kind: 'refused', reply: { status: 400, body: { error: parsed, code: 'invalid_request' } } };
+  const { replicaId, epoch, ops } = parsed;
+  const [row] = await db.select({ r: volumeNodeReplicas, v: volumes }).from(volumeNodeReplicas).innerJoin(volumes, eq(volumes.id, volumeNodeReplicas.volumeId))
+    .where(and(eq(volumeNodeReplicas.id, replicaId), eq(volumeNodeReplicas.hostId, hostId))).limit(1);
+  if (!row) return { kind: 'refused', reply: { status: 403, body: { error: 'this host does not hold that replica', code: 'forbidden' } } };
+  const v = row.v;
+  if (v.syncMode !== 'drive' || v.deletedAt) return { kind: 'refused', reply: { status: 409, body: { error: 'only a drive volume streams', code: 'not_drive_writer' } } };
+  const volV = await hostVolV(hostId);
+  if (volV < VOL_V_SEQ_STREAM || !volSeqStream(v.orgId)) return { kind: 'refused', reply: { status: 409, body: { error: 'this volume does not stream', code: 'stream_off' } } };
+  if (!ops.length) return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: [], last: await maxSeq(v.id), prev: 0, fresh: [] };
+
+  const opIds = ops.map((o) => o.opId!);
+  const paths = [...new Set(ops.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
+  const dirs = [...new Set(ops.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
+  const res = await db.transaction(async (tx: Tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${v.id}`}))`);
+    const why = fenceDecision(await lockedWriter(tx, replicaId), epoch, volV);
+    if (why) return new Fenced(why);
+    const existing = new Map<string, number>();
+    for (let i = 0; i < opIds.length; i += 1000) {
+      for (const r of await tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
+        .where(and(eq(volumeDriveLog.volumeId, v.id), inArray(volumeDriveLog.opId, opIds.slice(i, i + 1000))))) existing.set(r.opId, Number(r.seq));
+    }
+    const top = await maxSeq(v.id, tx);
+    const state = new Map<string, PathState>();
+    for (const r of await servedAt(tx, v.id, paths, dirs)) applyServed(state, r.mountId, r);
+    const plan = planStream({ replicaId, ops, existing, maxSeq: top, paths: state });
+    for (let i = 0; i < plan.rows.length; i += 500) {
+      await tx.insert(volumeDriveLog).values(plan.rows.slice(i, i + 500).map((p) => ({
+        volumeId: v.id, seq: p.seq, opId: p.opId, path: p.entry.path, op: p.entry.op,
+        commitId: '', imageSha: '', indexSha: '', commitSizeBytes: 0,
+        vid: p.entry.vid, baseVid: p.entry.baseVid, fileSize: p.entry.size, mountId: replicaId, commitSubPath: '', contested: p.contested,
+        srcPath: '', srcBaseVid: '',
+        inlineMeta: p.entry.inline ?? null,
+        inlineData: p.entry.op === 'put' && p.entry.inline ? (p.entry.data ?? new Uint8Array()) : null,
+      })));
+    }
+    return { plan, top };
+  });
+  if (res instanceof Fenced) return { kind: 'fenced', why: res.why };
+  const now = Date.now();
+  const fresh = res.plan.rows.filter((p) => !p.contested).map((p) => streamEntryOut(p, replicaId, now));
+  const last = Math.max(res.top, ...res.plan.seqs);
+  if (fresh.length) void fanOutLogApply(v.id, replicaId, fresh[0].seq, { streamOnly: true });
+  return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: res.plan.acks, last, prev: res.top, fresh };
+}
+
+/** A replica of a streaming volume, as the pump reaches it. */
+export type StreamReplica = { id: string; volumeId: string; orgId: string; hostId: string; epoch: number; ip: string };
+
+/**
+ * The open replicas of every streaming volume in this control plane's
+ * reach: a drive volume whose org has volSeqStream and whose every open
+ * replica is on a host at VOL_V_SEQ_STREAM. A volume with one replica host
+ * below it streams on none (all of them stay on P2). `hostIds`: only these
+ * hosts' (null: all).
+ */
+export async function streamReplicas(hostIds: string[] | null = null): Promise<StreamReplica[]> {
+  const rows = await db.execute(sql`
+    SELECT r.id, r.volume_id, r.org_id, r.host_id, r.epoch, COALESCE(NULLIF(h.internal_ip, ''), h.public_ip) AS ip
+      FROM volume_node_replicas r
+      JOIN volumes v ON v.id = r.volume_id
+      JOIN hosts h ON h.id = r.host_id
+     WHERE r.closed_at IS NULL AND r.state = 'open'
+       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+       AND h.vol_v >= ${VOL_V_SEQ_STREAM}
+       AND NOT EXISTS (
+         SELECT 1 FROM volume_node_replicas o JOIN hosts oh ON oh.id = o.host_id
+          WHERE o.volume_id = r.volume_id AND o.closed_at IS NULL AND oh.vol_v < ${VOL_V_SEQ_STREAM})
+     LIMIT 5000
+  `) as any[];
+  return rows
+    .filter((r) => volSeqStream(r.org_id) && (!hostIds || hostIds.includes(r.host_id)))
+    .map((r) => ({ id: r.id, volumeId: r.volume_id, orgId: r.org_id, hostId: r.host_id, epoch: Number(r.epoch), ip: String(r.ip ?? '') }));
+}
