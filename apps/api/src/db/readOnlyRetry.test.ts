@@ -237,6 +237,39 @@ describe('the wrapper stays transparent', () => {
     expect(calls.executed).toBe(0);
   });
 
+  test('the statement label is rendered only when a message needs it', async () => {
+    // The label (a whitespace-collapsed copy of the SQL) used to be built for
+    // every statement before it ran: 2-4% of the control plane's JavaScript time
+    // on the read path for text read only on a retry. String(args[0]) is the
+    // render, so a text that counts its own toString() calls shows when it runs.
+    let renders = 0;
+    const text = { toString: () => { renders++; return 'SELECT   "id"\n  FROM "sandboxes"   WHERE "id" = $1'; } };
+
+    const ok = wrap(['rows']);
+    expect((await ok.sql.unsafe(text, ['sbx_1'])).value).toBe('rows');
+    expect(renders, 'the happy path must not render the label').toBe(0);
+
+    // A recovery still names the statement, collapsed to one line.
+    const warned: string[] = [];
+    const warn = console.warn;
+    console.warn = (m: string) => { warned.push(String(m)); };
+    try {
+      const once = wrap([roErr('SELECT'), 'rows']);
+      expect((await once.sql.unsafe(text, ['sbx_1'])).value).toBe('rows');
+    } finally { console.warn = warn; }
+    expect(renders).toBeGreaterThan(0);
+    expect(warned.join('\n')).toContain('SELECT "id" FROM "sandboxes" WHERE "id" = $1');
+
+    // So does an exhaustion, in the error it throws.
+    const error = console.error;
+    console.error = () => {};
+    try {
+      const dead = wrap(Array.from({ length: ATTEMPTS }, () => roErr()));
+      const caught = await rejection(dead.sql.unsafe(text, ['sbx_1']));
+      expect(caught.message).toContain('Statement: SELECT "id" FROM "sandboxes" WHERE "id" = $1.');
+    } finally { console.error = error; }
+  });
+
   test('counters make the true misrouting rate visible', async () => {
     const a = wrap([roErr(), 'ok']);
     await a.sql`UPDATE t SET n = 1`;

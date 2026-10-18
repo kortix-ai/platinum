@@ -254,6 +254,77 @@ describe('tracing defaults off', () => {
   });
 });
 
+// ─── No per-request work while tracing is off ────────────────────────────────
+//
+// CPU profile of the Dev control plane at 200 reads/s (2026-10-18): the SDK's
+// default BunServer and Console integrations were 18% of all JavaScript time on
+// the read path (~0.18 ms per request), on a process whose header comment said
+// error tracking "costs nothing on the hot path".
+
+describe('no per-request work while tracing is off', () => {
+  test('BunServer and Console are not installed; the error integrations are', async () => {
+    const Sentry = await import('@sentry/bun');
+    const client = Sentry.getClient();
+    expect(client).toBeDefined();
+    expect([...obs.PER_REQUEST_INTEGRATIONS].sort()).toEqual(['BunServer', 'Console']);
+    for (const name of obs.PER_REQUEST_INTEGRATIONS) {
+      expect(client!.getIntegrationByName(name), `${name} is back on the request path`).toBeUndefined();
+    }
+    // What error tracking actually needs stays: uncaught exceptions and
+    // unhandled rejections, cause chains, and the ignoreErrors filter.
+    for (const name of ['OnUncaughtException', 'OnUnhandledRejection', 'LinkedErrors', 'InboundFilters']) {
+      expect(client!.getIntegrationByName(name), `${name} must stay installed`).toBeDefined();
+    }
+  });
+
+  test('a request served by Bun.serve runs without a per-request Sentry scope', async () => {
+    // BunServer forks an isolation scope (and starts a span) around every fetch.
+    // Without it the handler sees the process's own isolation scope.
+    const Sentry = await import('@sentry/bun');
+    const outer = Sentry.getIsolationScope();
+    const srv = Bun.serve({ port: 0, fetch: () => new Response(String(Sentry.getIsolationScope() === outer)) });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${srv.port}/v1/sandboxes`)).text()).toBe('true');
+    } finally { srv.stop(true); }
+  });
+
+  test('a log line is not turned into a breadcrumb', async () => {
+    console.log('[req] GET /v1/sandboxes/sbx_breadcrumb_marker 200 1ms org:org_marker');
+    obs.captureException(new Error('boom-after-a-log-line'));
+    await settle(obs);
+    const e = parseItems().events.find((x) => x.exceptionValue === 'boom-after-a-log-line');
+    expect(e).toBeDefined();
+    expect(JSON.stringify(e!.raw.breadcrumbs ?? [])).not.toContain('sbx_breadcrumb_marker');
+  });
+
+  test('an error still ships with the context the caller passes', async () => {
+    // apiOnError passes method, path, org and key itself, which is why the
+    // request integration is not needed for a useful event.
+    obs.captureException(new Error('boom-in-a-handler'), { method: 'GET', path: '/v1/sandboxes/sbx_x', orgId: 'org_ctx', apiKeyId: 'key_ctx' });
+    await settle(obs);
+    const e = parseItems().events.find((x) => x.exceptionValue === 'boom-in-a-handler');
+    expect(e?.tags.orgId).toBe('org_ctx');
+    expect(e?.extra.path).toBe('/v1/sandboxes/sbx_x');
+  });
+
+  test('with tracing on, the SDK defaults are kept', async () => {
+    const script = `
+      const o = await import('${import.meta.dir}/observability.ts');
+      o.initObservability({ release: 'git:traced' });
+      const S = await import('@sentry/bun');
+      const c = S.getClient();
+      console.log('NAMES=' + ['BunServer', 'Console'].filter((n) => c.getIntegrationByName(n)).join(','));
+    `;
+    const proc = Bun.spawn(['bun', '-e', script], {
+      stdout: 'pipe', stderr: 'pipe',
+      env: { ...process.env, PT_SENTRY_DSN: `http://x@127.0.0.1:${server.port}/1`, PT_SENTRY_TRACES_SAMPLE_RATE: '1' },
+    });
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    expect(out).toContain('NAMES=BunServer,Console');
+  });
+});
+
 // ─── Disabled / no-op path (fresh cold import, no DSN) ────────────────────────
 
 describe('disabled when PT_SENTRY_DSN is unset', () => {

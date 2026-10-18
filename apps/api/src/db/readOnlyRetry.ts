@@ -64,6 +64,21 @@ function brief(text: string): string {
 }
 
 /**
+ * The statement label, rendered only when a message actually needs it.
+ *
+ * It used to be rendered for EVERY statement, before the statement ran: a
+ * whitespace-collapsing regex over the full SQL text, and drizzle's text for a
+ * `sandboxes` row is ~3 KB of quoted column names. The label is read only on a
+ * retry or an exhaustion, which is to say almost never, so the work was 2-4% of
+ * the control plane's JavaScript time on the read path (CPU profile, Dev,
+ * 2026-10-18) for a string nobody looked at.
+ */
+type StatementLabel = string | (() => string);
+function label(what: StatementLabel): string {
+  return typeof what === 'function' ? what() : what;
+}
+
+/**
  * The loud, DIFFERENT error for "every attempt hit a read-only backend".
  *
  * Requirement born from this incident: the page we got said `cannot execute
@@ -76,13 +91,13 @@ function brief(text: string): string {
  * Keeps code '25006' so the existing classifiers (dbErrors.infraFingerprint,
  * server.ts onError) still group it as infrastructure rather than a 500.
  */
-function exhausted(last: unknown, what: string): Error {
+function exhausted(last: unknown, what: StatementLabel): Error {
   const original = (last as { message?: string })?.message ?? String(last);
   const spent = BACKOFF_MS.reduce((a, b) => a + b, 0);
   return Object.assign(
     new Error(
       `[db.readonly] EXHAUSTED after ${ATTEMPTS} attempts over ~${spent}ms: every attempt was refused ` +
-      `by a read-only backend (SQLSTATE 25006). Statement: ${what}. Original: ${original}. ` +
+      `by a read-only backend (SQLSTATE 25006). Statement: ${label(what)}. Original: ${original}. ` +
       `THIS IS NOT CONNECTION SATURATION AND NOT POOL SIZING — do not start in pg_stat_activity; ` +
       `that misread cost the first 15 minutes of the 2026-08-11 incident. Behind a transaction pooler ` +
       `each attempt is routed independently, so ${ATTEMPTS} refusals in a row means it is no longer one ` +
@@ -101,7 +116,7 @@ function exhausted(last: unknown, what: string): Error {
  * dropped connection, a bug — rethrows on the first attempt, because retrying
  * those hides real problems and doubles the damage of a non-idempotent write.
  */
-async function retrying<T>(run: () => PromiseLike<T>, what: string): Promise<T> {
+async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       const out = await run();
@@ -112,7 +127,7 @@ async function retrying<T>(run: () => PromiseLike<T>, what: string): Promise<T> 
         // rate of pooler misrouting was invisible.
         console.warn(
           `[db.readonly] recovered on attempt ${attempt}/${ATTEMPTS} — the pooler had handed us a ` +
-          `read-only backend for ${what} (total retries=${readOnlyRetryStats.retries}, ` +
+          `read-only backend for ${label(what)} (total retries=${readOnlyRetryStats.retries}, ` +
           `recovered=${readOnlyRetryStats.recovered})`,
         );
       }
@@ -164,7 +179,7 @@ class RetryingQuery extends Promise<any> {
   finally(...a: any[]) { this.start?.(); return super.finally(...(a as [any])); }
 }
 
-function retryingQuery(make: () => any, what: string): any {
+function retryingQuery(make: () => any, what: StatementLabel): any {
   const chain: string[] = [];
   const build = () => chain.reduce((q: any, m) => q[m](), make());
   let live: any;
@@ -225,13 +240,13 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
       }
       return retryingQuery(
         () => Reflect.apply(target as any, thisArg, args),
-        brief((strings as any).raw.join('?')),
+        () => brief((strings as any).raw.join('?')),
       );
     },
     get(target, prop, recv) {
       if (prop === 'unsafe') {
         return (...args: any[]) =>
-          retryingQuery(() => (target as any).unsafe(...args), brief(String(args[0] ?? '')));
+          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')));
       }
       if (prop === 'begin') {
         return (...args: any[]) => {

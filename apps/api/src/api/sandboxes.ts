@@ -25,7 +25,8 @@ import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, isNull, ne, or, getTableColumns } from 'drizzle-orm';
+import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
+import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
@@ -1929,29 +1930,86 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
   return state;
 }
 
+/**
+ * The by-id sandbox read behind loadSbx, loadSbxLite and loadSbxCached, rendered
+ * to SQL ONCE per process instead of once per request.
+ *
+ * drizzle renders a query from the schema every time it runs. For `sandboxes`
+ * that means walking, quoting and joining ~70 columns plus the WHERE tree, for
+ * text that never changes. CPU profile of the Dev control plane under the L9
+ * read load (200 reads/s, 2026-10-18): drizzle was 30% of the JavaScript time on
+ * the read path, ~0.2 ms of it per by-id row load. That made it the largest
+ * single cost on GET /:id, /metrics and /usage, and on every write that loads
+ * its row first (expose, and exec on a cache miss). The single control-plane
+ * thread serves both, so a write queued behind that work.
+ *
+ * A prepared drizzle query keeps the rendered text and binds only `id` (and
+ * `orgId`). The rows are the same as before:
+ *   - scoped caller:  `id = $id AND org_id = $orgId`, which is orgScope() for
+ *     everyone but bare ADMIN_TOKEN;
+ *   - cross-org:      `id = $id`, which is orgScope()'s `true` for bare
+ *     ADMIN_TOKEN.
+ * The branch is isCrossOrgActor(), the predicate orgScope() itself uses, so the
+ * two cannot drift apart.
+ *
+ * A `db` that is not a drizzle database (the route unit tests stub the client
+ * with a bare select→from→where→limit chain) takes the per-call build, exactly
+ * the query this replaced.
+ */
+let preparable: boolean | undefined;
+const canPrepare = () => preparable ??= is(db, PgDatabase);
+const byIdWhere = (crossOrg: boolean) => crossOrg
+  ? eq(sandboxes.id, sqlExpr.placeholder('id'))
+  : and(eq(sandboxes.id, sqlExpr.placeholder('id')), eq(sandboxes.orgId, sqlExpr.placeholder('orgId')));
+const prepFull = (crossOrg: boolean) => db.select().from(sandboxes)
+  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_full_any' : 'sbx_by_id_full_org');
+const prepLite = (crossOrg: boolean) => db.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
+  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_lite_any' : 'sbx_by_id_lite_org');
+const sbxByIdQ: { full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>; lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>> } = { full: {}, lite: {} };
+const byIdParams = (auth: AuthCtx, id: string, crossOrg: boolean) => crossOrg ? { id } : { id, orgId: auth.orgId };
+
+/** Every column, env_vars included. */
+export async function sandboxRowById(auth: AuthCtx, id: string): Promise<typeof sandboxes.$inferSelect | undefined> {
+  if (!canPrepare()) {
+    const [row] = await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    return row;
+  }
+  const crossOrg = isCrossOrgActor(auth);
+  const q = sbxByIdQ.full[crossOrg ? 'any' : 'org'] ??= prepFull(crossOrg);
+  const [row] = await q.execute(byIdParams(auth, id, crossOrg));
+  return row;
+}
+
+/** Every column but env_vars (SANDBOX_LIST_COLUMNS). */
+export async function sandboxLiteRowById(auth: AuthCtx, id: string): Promise<SandboxRow | undefined> {
+  if (!canPrepare()) {
+    const [row] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    return row;
+  }
+  const crossOrg = isCrossOrgActor(auth);
+  const q = sbxByIdQ.lite[crossOrg ? 'any' : 'org'] ??= prepLite(crossOrg);
+  const [row] = await q.execute(byIdParams(auth, id, crossOrg));
+  return row;
+}
+
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
+// Super-admin via SESSION (cookie / dashboard) scopes to active org — a
+// logged-in operator browsing as themselves should see what their current org
+// sees, not every org's data. ADMIN_TOKEN bearer still bypasses (ops scripts /
+// SDK need cross-org access). Both rules live in orgScope()/isCrossOrgActor().
 async function loadSbx(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
-  const [sbx] = await db.select().from(sandboxes).where(and(
-    eq(sandboxes.id, id),
-    // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-  )).limit(1);
+  const sbx = await sandboxRowById(auth, id);
   return { sbx, auth, id };
 }
 
-// loadSbx without env_vars, for routes that never use the values (GET /:id).
+// loadSbx without env_vars, for routes that never use the values (GET /:id,
+// /metrics, /usage, /expose).
 async function loadSbxLite(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
-  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
-    eq(sandboxes.id, id),
-    orgScope(auth, sandboxes),
-  )).limit(1);
+  const sbx = await sandboxLiteRowById(auth, id);
   return { sbx, auth, id };
 }
 
@@ -2194,14 +2252,9 @@ async function loadSbxCached(c: any) {
   const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
-  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
-    eq(sandboxes.id, id),
-    // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-  )).limit(1);
+  // Same org scope as the key above (orgScope/isCrossOrgActor), every column but
+  // env_vars.
+  const sbx = await sandboxLiteRowById(auth, id);
   sbxCache.set(key, { row: sbx, expires: Date.now() + CACHE_TTL_MS });
   // Bound the map; 10k entries is plenty for any realistic burst.
   if (sbxCache.size > 10_000) {
@@ -5744,7 +5797,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // SAME source as /:id/usage, so the two endpoints never disagree — and no
   // per-call guest exec. E2B Sandbox.getMetrics()-ish shape.
   .get('/:id/metrics', async (c) => {
-    const { sbx } = await loadSbx(c);
+    const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Metrics poll = user action → reset the auto-stop timer so a dashboard
     // left open on the metrics panel doesn't auto-stop an ephemeral sandbox.
@@ -5779,7 +5832,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // by the heartbeat, so the caller gets storage pressure for free.
   .get('/:id/usage', async (c) => {
     const id = c.req.param('id');
-    const { sbx, auth } = await loadSbx(c);
+    const { sbx, auth } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
     const usage = await getSandboxUsage(auth.orgId, id, since);
@@ -8459,7 +8512,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = exposeReqSchema.parse(await c.req.json());
 
-    const { sbx } = await loadSbx(c);
+    // Lite: the handler reads state and deletedAt, and exposePorts reads the row
+    // itself. The full row carried env_vars (prod: ~24 KB average) on every
+    // re-expose, which clients send every ~5 s.
+    const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 

@@ -165,8 +165,19 @@ dbTest('the hot paths select every column but env_vars', async () => {
   expect('envVersion' in SANDBOX_LIST_COLUMNS).toBe(true);
   const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
   const fn = (start: string, end: string) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
-  // loadSbxCached (exec, logs, proc_*, the capability gate)
-  expect(fn('async function loadSbxCached', 'return { sbx, auth, id };')).toContain('db.select(SANDBOX_LIST_COLUMNS)');
+  // loadSbxCached (exec, logs, proc_*, the capability gate) reads through the
+  // prepared lite by-id query, and both of that query's builds (prepared and the
+  // per-call fallback) select the lean projection.
+  expect(fn('async function loadSbxCached', 'return { sbx, auth, id };')).toContain('await sandboxLiteRowById(auth, id)');
+  expect(fn('const prepLite = ', ';')).toContain('db.select(SANDBOX_LIST_COLUMNS)');
+  expect(fn('export async function sandboxLiteRowById', '\n}')).toContain('db.select(SANDBOX_LIST_COLUMNS)');
+  expect(fn('export async function sandboxLiteRowById', '\n}')).not.toMatch(/db\.select\(\)/);
+  // The routes that never read env values take the lite load too.
+  for (const route of [".get('/:id/metrics', async (c) => {", ".get('/:id/usage', async (c) => {", ".post('/:id/expose', async (c) => {"]) {
+    const body = fn(route, '\n  })');
+    expect(body, route).toContain('await loadSbxLite(c)');
+    expect(body, route).not.toContain('await loadSbx(c)');
+  }
   // GET /:id, both the owner and the host-key read
   const get = fn(".get('/:id', async (c) => {", '\n  })');
   expect(get).toContain('loadSbxLite(c)');

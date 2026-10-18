@@ -11,8 +11,10 @@
 //     (tracesSampleRate = 0). server.ts deliberately dropped the per-request
 //     logger middleware because at 600+ req/s it was pure write amplification;
 //     re-adding a span per request would undo that. This layer costs nothing
-//     on the hot path — it fires only when something actually throws. Opt into
-//     perf tracing with PT_SENTRY_TRACES_SAMPLE_RATE if you ever want it.
+//     on the hot path — it fires only when something actually throws — but
+//     only because PER_REQUEST_INTEGRATIONS are removed below; the SDK's
+//     defaults alone cost ~0.18 ms of CPU per request. Opt into perf tracing
+//     with PT_SENTRY_TRACES_SAMPLE_RATE if you ever want it.
 //
 //   - Capture is EXPLICIT, at the handful of sites that own an error
 //     (onError, unhandledRejection, uncaughtException). We do NOT monkeypatch
@@ -37,6 +39,31 @@ import * as Sentry from '@sentry/bun';
 import { infraFingerprint } from './dbErrors';
 
 let enabled = false;
+
+/**
+ * Default integrations that do work on EVERY request or log line, and buy
+ * nothing while tracing is off.
+ *
+ * "Errors only" above was true of what we SEND and false of what we RUN. The
+ * SDK's defaults include:
+ *   - BunServer: wraps every Bun.serve fetch in an isolation scope, parses the
+ *     URL, converts the request headers to span attributes (twice: request and
+ *     response), and starts an http.server span — a non-recording one when the
+ *     sample rate is 0, but every step before the sampling decision still runs.
+ *   - Console: wraps console.* and turns each line into a breadcrumb, and the
+ *     access log writes one line per request.
+ * CPU profile of the Dev control plane under the L9 read load (2026-10-18, 200
+ * reads/s): the Sentry packages were 18% of all JavaScript time on the read
+ * path, about 0.18 ms per request, ahead of every handler. Nothing was gained
+ * for it. Capture is explicit (apiOnError and the process handlers pass method,
+ * path, org and key themselves), so a captured error carries the same context
+ * without them, and uncaught exceptions and unhandled rejections still come from
+ * their own integrations.
+ *
+ * With PT_SENTRY_TRACES_SAMPLE_RATE > 0 the defaults are kept: someone who asked
+ * for per-request traces has accepted per-request work.
+ */
+export const PER_REQUEST_INTEGRATIONS: readonly string[] = ['BunServer', 'Console'];
 
 // Headers that must never leave the process. Platinum authenticates hosts with
 // HMAC and bootstraps them with tokens, so the usual auth/cookie set is not
@@ -76,6 +103,9 @@ export function initObservability(opts: { release: string }): void {
     environment: ENV,
     release: `control-plane@${opts.release}`,
     tracesSampleRate: TRACES_SAMPLE_RATE,
+    integrations: (defaults) => TRACES_SAMPLE_RATE > 0
+      ? defaults
+      : defaults.filter((i) => !PER_REQUEST_INTEGRATIONS.includes(i.name)),
     // Never attach IPs/emails automatically; we enrich with non-PII tenant ids
     // (orgId, apiKeyId) explicitly at the capture site instead.
     sendDefaultPii: false,
