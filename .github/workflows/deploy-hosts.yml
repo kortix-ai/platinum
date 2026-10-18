@@ -126,6 +126,10 @@ on:
         options: [none, patched, prev]
         default: none
         required: false
+      ch_only:
+        description: 'With ch=patched or ch=prev: replace only the Cloud Hypervisor binary. No source sync, no host-agent restart, no agent readback. Running VMs keep their binary; new launches and restores use the new one. For a CH fix that must not carry a host-agent change.'
+        required: false
+        default: 'false'
 
 concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
@@ -327,7 +331,7 @@ jobs:
           done
 
       - name: Build host binaries (linux/amd64, version-stamped)
-        if: ${{ github.event.inputs.edge_only != 'true' }}
+        if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' }}
         run: infra/build-host-binaries.sh
 
       - name: Build the patched Cloud Hypervisor (ch=patched)
@@ -390,8 +394,13 @@ jobs:
           PT_LEGACY_VOLUME_CLEANUP: ${{ (github.event_name == 'workflow_dispatch' && inputs.legacy_volume_cleanup) && '1' || '0' }}
           # A push roll never touches CH; only an explicit dispatch does.
           CH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.ch || 'none' }}
+          CH_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.ch_only || 'false' }}
         run: |
           set -euo pipefail
+          if [ "${CH_ONLY:-false}" = true ] && [ "${CH_MODE:-none}" = none ]; then
+            echo "::error::ch_only=true needs ch=patched or ch=prev"
+            exit 1
+          fi
           read -r -a target_hosts <<< "$HOSTS_INPUT"
           printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
           expected_agent="git:${GITHUB_SHA:0:12}"
@@ -420,6 +429,16 @@ jobs:
               patched) infra/deploy-ch.sh patched "$host" infra/ch/cloud-hypervisor ;;
               prev)    infra/deploy-ch.sh prev "$host" ;;
             esac
+            if [ "${CH_ONLY:-false}" = true ]; then
+              # CH only: the host keeps its source and its host-agent, so a CH
+              # security fix reaches hosts whose agent roll is still gated. The
+              # agent re-probes CH at its next restart; until then it reports what
+              # it read at start, which the new binary still carries (deploy-ch.sh
+              # refuses a binary missing any required marker).
+              infra/deploy-ch.sh verify "$host"
+              verify_all_cp
+              continue
+            fi
             PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "$host"
             [ "${CH_MODE:-none}" = none ] || infra/deploy-ch.sh verify "$host"
             verify_all_cp
