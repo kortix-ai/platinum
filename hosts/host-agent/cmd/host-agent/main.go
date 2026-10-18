@@ -7589,8 +7589,9 @@ func publishSandboxFailed(sandboxID, errMsg string) {
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
 
-// readCPUUsedPct returns the host's (user+nice+system+iowait+irq+softirq)
-// CPU% over the interval since the previous call, plus load1. Used by the
+// readCPUUsedPct returns the host's (user+system+irq+softirq+steal, guests
+// counted once, niced background work and iowait counted as free; see
+// parseCPUStatLine) CPU% over the interval since the previous call, plus load1. Used by the
 // heartbeat so the CP can alert on actual saturation rather than just
 // declared-vCPU sum (cpu_allocated, which says nothing about whether
 // customers are actually using their tickets).
@@ -7993,35 +7994,59 @@ func readCPUStat() (total, idle, steal int64, ok bool) {
 	if err != nil {
 		return 0, 0, 0, false
 	}
-	// First line: "cpu  user nice sys idle iowait irq softirq steal guest guest_nice"
-	line := strings.SplitN(string(b), "\n", 2)[0]
+	return parseCPUStatLine(strings.SplitN(string(b), "\n", 2)[0])
+}
+
+// parseCPUStatLine reads the aggregate line of /proc/stat,
+//
+//	cpu  user nice system idle iowait irq softirq steal guest guest_nice
+//
+// and returns the clock ticks the host had (total), the ticks it could have
+// given a new guest (idle), and steal. cpu_used_pct = (Δtotal − Δidle) / Δtotal
+// is what the CP's cpu_saturated refuse line (85%) and a resident /start read.
+//
+// Three columns are NOT busy-for-placement, and each was counted as busy:
+//
+//   - iowait: the CPU was free to run anything. On this kernel line a thread
+//     parked in io_uring_enter with requests outstanding counts as iowait:
+//     every volume device's server queues sit there, so one mount read as 66%
+//     busy on an idle 6-core host and the scheduler refused it as cpu_saturated.
+//   - guest, guest_nice: the kernel ALREADY adds guest time to user / nice
+//     (account_guest_time), so summing all ten columns counted every vCPU tick
+//     twice, in the denominator and the numerator. A prod host with 26.9% of
+//     its CPU busy, 15.8 points of it guests, reported 36.9% (2026-10-18), and a
+//     host at ~77% real with most of it guest time crosses 85% and is refused.
+//   - nice minus guest_nice: work this agent deliberately runs at nice 19
+//     (backup tar|zstd, restore extract, low-priority builds) so it yields to
+//     guests. Counting it as saturation turned a job designed not to starve VMs
+//     into a placement outage: on the load lane's 8-core hosts the 4 in-flight
+//     continuous backups kept the hosts over 85% for 275–290 s of a 15-minute
+//     resume storm, against 35–55 s without them, and other tenants' starts,
+//     forks and creates got 503 "host saturated" / "no capacity: cpu_saturated"
+//     while VMs used ~3% of the host (2026-10-18 Load Lab nightly rerun). A
+//     niced vCPU (guest_nice) is still a guest and still counts as busy.
+func parseCPUStatLine(line string) (total, idle, steal int64, ok bool) {
 	fields := strings.Fields(line)
 	if len(fields) < 5 || fields[0] != "cpu" {
 		return 0, 0, 0, false
 	}
-	var sum int64
-	var idleVal, stealVal int64
-	for i := 1; i < len(fields); i++ {
+	var col [11]int64 // 1-indexed: col[1] user … col[10] guest_nice; absent columns stay 0
+	for i := 1; i < len(fields) && i <= 10; i++ {
 		v, err := strconv.ParseInt(fields[i], 10, 64)
 		if err != nil {
 			return 0, 0, 0, false
 		}
-		sum += v
-		// /proc/stat columns 1..N; field 4 (1-indexed) = idle, 5 = iowait.
-		// iowait is idle time too: the CPU was free to run anything. It is
-		// not a load signal on this kernel line either, where a thread
-		// parked in io_uring_enter with requests outstanding counts as
-		// iowait: every volume device's server queues sit there, so one
-		// mount read as 66% busy on an idle 6-core host and the scheduler
-		// refused it as cpu_saturated.
-		if i == 4 || i == 5 {
-			idleVal += v
-		}
-		if i == 8 {
-			stealVal = v
-		} // field 8 = steal
+		col[i] = v
 	}
-	return sum, idleVal, stealVal, true
+	for i := 1; i <= 8; i++ { // user..steal; guest and guest_nice are inside user and nice
+		total += col[i]
+	}
+	background := col[2] - col[10] // nice outside guests
+	if background < 0 {
+		background = 0
+	}
+	idle = col[4] + col[5] + background
+	return total, idle, col[8], true
 }
 
 func hostVCPUTotal() int {
