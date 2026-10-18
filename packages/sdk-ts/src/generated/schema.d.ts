@@ -1418,6 +1418,18 @@ export interface components {
             unflushed?: boolean;
             /** @description Why the mount could not last catch up, commit or pull; null when the last attempt worked. */
             error?: string | null;
+            /**
+             * @description The share mode the attach asked for ("private" when it named none).
+             * @enum {string}
+             */
+            share?: "node" | "private";
+            /**
+             * @description The share mode the mount actually runs.
+             * @enum {string}
+             */
+            share_effective?: "node" | "private";
+            /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise. */
+            share_fallback_reason?: string | null;
             created_at?: string;
         };
         VolumeTag: {
@@ -1434,6 +1446,12 @@ export interface components {
             subdir?: string;
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
+            /**
+             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+             * @default private
+             * @enum {string}
+             */
+            share: "node" | "private";
         };
         ApiError: {
             error: string;
@@ -1935,6 +1953,12 @@ export interface operations {
                     ref?: string;
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
+                    /**
+                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+                     * @default private
+                     * @enum {string}
+                     */
+                    share?: "node" | "private";
                 };
             };
         };

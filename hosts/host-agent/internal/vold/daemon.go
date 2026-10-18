@@ -52,6 +52,10 @@ type Config struct {
 	CacheAdmit func() bool
 }
 
+// startMountDevice brings up a mount's block device (Mount.startDevice); a
+// test serves mounts without ublk.
+var startMountDevice = func(m *Mount, recover bool) error { return m.startDevice(recover) }
+
 // lane tags ctx with a store lane.
 func (d *Daemon) lane(ctx context.Context, lane string) context.Context {
 	if d.cfg.Lane == nil {
@@ -84,6 +88,10 @@ type Daemon struct {
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string
+
+	// replicas are the node replicas this host mounts (replica.go); nil
+	// until EnableReplicas.
+	replicas atomic.Pointer[replicaSet]
 
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
@@ -310,7 +318,7 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := m.startDevice(false); err != nil {
+	if err := startMountDevice(m, false); err != nil {
 		m.closeFiles()
 		return nil, err
 	}
@@ -326,6 +334,9 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	}
 	d.mu.Unlock()
 	m.startLoop()
+	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
+		go d.prewarmOpened(spec.VolMount)
+	}
 	for _, o := range stale {
 		log.Printf("[vold] %s: dropping the kept view of %s", key, o.key())
 		o.stopLoop()
@@ -862,7 +873,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 		m.stMu.Unlock()
 	}
 	if !m.st.Closed {
-		if err := m.startDevice(true); err != nil {
+		if err := startMountDevice(m, true); err != nil {
 			m.closeFiles()
 			return nil, err
 		}
@@ -881,6 +892,12 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 func (d *Daemon) Shutdown() {
 	for _, m := range d.All() {
 		m.freezeMu.Lock() // never leave mid-freeze
+	}
+	// A replica's host filesystem frozen past its commit (a thaw that
+	// failed and waits for its watchdog) must not outlive this process: the
+	// watchdog goes with it.
+	if rs := d.replicas.Load(); rs != nil {
+		rs.thawAll()
 	}
 	d.cancel()
 }

@@ -1,5 +1,5 @@
 {
-  "id": "833581a1-e72e-4c66-b3c7-69534acb3b3a",
+  "id": "43eb991c-731c-49cc-a479-a77e7a4c7e92",
   "prevId": "ad27ecbf-5924-4caa-8efd-708f46dacc01",
   "version": "7",
   "dialect": "postgresql",
@@ -17310,107 +17310,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.volume_directory": {
-      "name": "volume_directory",
-      "schema": "",
-      "columns": {
-        "volume_id": {
-          "name": "volume_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "region": {
-          "name": "region",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "storage_fingerprint": {
-          "name": "storage_fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "deleted_at": {
-          "name": "deleted_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "volume_directory_org_name_idx": {
-          "name": "volume_directory_org_name_idx",
-          "columns": [
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "lower(\"name\")",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"volume_directory\".\"deleted_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "volume_directory_region_idx": {
-          "name": "volume_directory_region_idx",
-          "columns": [
-            {
-              "expression": "region",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"volume_directory\".\"deleted_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.volume_drive_log": {
       "name": "volume_drive_log",
       "schema": "",
@@ -17922,6 +17821,30 @@
           "primaryKey": false,
           "notNull": false
         },
+        "share_requested": {
+          "name": "share_requested",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "share_effective": {
+          "name": "share_effective",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "replica_id": {
+          "name": "replica_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "share_fallback_reason": {
+          "name": "share_fallback_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_commit_id": {
           "name": "last_commit_id",
           "type": "text",
@@ -18121,6 +18044,172 @@
         "volume_mounts_state_ck": {
           "name": "volume_mounts_state_ck",
           "value": "\"volume_mounts\".\"state\" in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.volume_node_replicas": {
+      "name": "volume_node_replicas",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "volume_id": {
+          "name": "volume_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "host_id": {
+          "name": "host_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "epoch": {
+          "name": "epoch",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'opening'"
+        },
+        "mounted_commit_id": {
+          "name": "mounted_commit_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_commit_id": {
+          "name": "last_commit_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "applied_seq": {
+          "name": "applied_seq",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "hb_at": {
+          "name": "hb_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "closed_at": {
+          "name": "closed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "volume_node_replicas_live_volume_host_uq": {
+          "name": "volume_node_replicas_live_volume_host_uq",
+          "columns": [
+            {
+              "expression": "volume_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "host_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"volume_node_replicas\".\"closed_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_node_replicas_host_idx": {
+          "name": "volume_node_replicas_host_idx",
+          "columns": [
+            {
+              "expression": "host_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_node_replicas\".\"closed_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "volume_node_replicas_volume_id_volumes_id_fk": {
+          "name": "volume_node_replicas_volume_id_volumes_id_fk",
+          "tableFrom": "volume_node_replicas",
+          "tableTo": "volumes",
+          "columnsFrom": [
+            "volume_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "volume_node_replicas_host_id_hosts_id_fk": {
+          "name": "volume_node_replicas_host_id_hosts_id_fk",
+          "tableFrom": "volume_node_replicas",
+          "tableTo": "hosts",
+          "columnsFrom": [
+            "host_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "volume_node_replicas_state_ck": {
+          "name": "volume_node_replicas_state_ck",
+          "value": "\"volume_node_replicas\".\"state\" in ('opening','open','closing','closed','fenced','failed')"
         }
       },
       "isRLSEnabled": false

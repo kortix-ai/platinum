@@ -34,6 +34,23 @@ export const VOL_V_DRIVE_LOG_VIEW = 6;
  */
 export const VOL_V_DRIVE_LOG_SUBDIR = 7;
 /**
+ * Hosts from this vol_v on open a volume's node replica (volume.replica.open/
+ * close): one host-mounted filesystem that every node-shared attachment on the
+ * host serves from (vol/nodeShare.ts). Below it a share "node" request runs
+ * private.
+ */
+export const VOL_V_NODE_REPLICA = 8;
+/**
+ * Hosts from this vol_v on run a node replica as a full drive-sync
+ * participant (docs/internal/volume-node-share-plan.md, P2): its host applies
+ * other writers' changes into the replica's host filesystem (volume.logapply
+ * and volume.sync with a replicaId), keeps its change-log cursor across
+ * restarts, and sends the mount generation (a replica's epoch) with each
+ * drive log append. A volume is node-shared on a second host only when every
+ * host with a live replica of it is at this vol_v (vol/nodeReplicas.ts).
+ */
+export const VOL_V_REPLICA_SYNC = 9;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those

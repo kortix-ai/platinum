@@ -437,6 +437,14 @@ func reportCHCapabilities() {
 		captureErr(fmt.Errorf("cloud-hypervisor at %s lacks the hole-aware prefault (infra/ch/patches/0004): every resumed VM on this host becomes fully resident, and under memory pressure stops discard guest RAM — reinstall the patched CH", chBinary),
 			"ch-capability", map[string]string{"host": hostID, "ch": chBinary, "cause": "no-hole-aware-prefault"})
 	}
+	// See uffd_livelock.go: a hole-aware CH that closes its userfaultfd with holes
+	// still registered wedges a VMM for good on kernels without fe4cdc2c4e24.
+	rel := hostKernelRelease()
+	if why := uffdLivelockExposure(holeAware, chHasUffdUnregister(), rel); why != "" {
+		log.Printf("[host-agent] CH capability probe: UFFD-close livelock exposure: %s", why)
+		captureErr(fmt.Errorf("cloud-hypervisor at %s can wedge a VMM for good: %s; a resume whose prefault ends while KVM's async page-fault worker touches a snapshot hole livelocks (VMM stuck in exit_mm, one kworker at 100%% CPU until reboot) — reinstall CH with infra/ch/patches/0005 or move the host to Ubuntu >= 6.8.0-98", chBinary, why),
+			"ch-capability", map[string]string{"host": hostID, "ch": chBinary, "cause": "uffd-close-livelock", "kernel": rel})
+	}
 }
 
 // prefaultWaitBudget is how long the snapshot-safety gate waits for CH's UFFD
@@ -1341,6 +1349,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// resume, and the devices closed. Before the stop-snap upload below, which
 	// carries vol-meta.json to whichever host resumes it.
 	volPause.finish(snapDir)
+	volShareSnapshot(sandboxID, snapDir)
 	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
 	// complete and canonical, so memory provenance resets here too.
@@ -1936,6 +1945,10 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 	}
 	if !meta.DiskOnly {
+		if gone := volShareDetachedFromImage(sandboxID, snapDir); gone != "" {
+			log.Printf("[host-agent] sandbox %s: node share %s of the memory image is not served on this host any more; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
+			meta.DiskOnly = true
+		}
 		if gone := volDetachedFromImage(sandboxID, volReadMetas(snapDir)); gone != "" {
 			log.Printf("[host-agent] sandbox %s: volume mount %s was detached while stopped but the memory image still has it mounted; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
 			meta.DiskOnly = true

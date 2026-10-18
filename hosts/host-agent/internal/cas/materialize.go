@@ -687,10 +687,17 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			case herr == nil:
 				log.Printf("[cas] template=%s manifest changed (etag %q → %q) — re-materializing",
 					templateID, cachedEtag, curEtag)
-				if expectedManifestSHA == "" {
-					_ = os.Remove(rootfsPath)
-					_ = os.Remove(sidecarPath)
-				} else {
+				// Nothing is deleted here. This check runs OUTSIDE the per-path
+				// singleflight below, so what it saw can be stale by the time it
+				// acts: a concurrent caller may have published a fresh rootfs (and
+				// its sidecar) between this caller's stat and its HEAD. Deleting
+				// then removed the file the other caller's create was about to
+				// boot from — both creates of a just-built template failed with
+				// "rootfs missing on this host (not built here)" on the build host
+				// itself (giga, dev 2026-10-16). doMaterialize publishes with an
+				// atomic rename over the old bytes, so the stale copy never needs
+				// removing first; the sidecar is rewritten after the rename.
+				if expectedManifestSHA != "" {
 					// Descriptor-pinned restores validate the remote manifest before
 					// creating their replacement. Preserve the last complete local
 					// generation until that proof succeeds.
@@ -716,9 +723,9 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			// truncated file. Remove and re-materialize.
 			log.Printf("[cas] template=%s rootfs at %s has wrong size (%d, want %d) — re-materializing",
 				templateID, rootfsPath, fi.Size(), expectedSize)
-			_ = os.Remove(rootfsPath)
-			_ = os.Remove(sidecarPath)
-			_ = os.Remove(manifestSHAPath)
+			// Not deleted here either (see the manifest-changed case): the atomic
+			// rename in doMaterialize replaces it, and a concurrent caller may
+			// already be publishing the right bytes at this path.
 		}
 	}
 
@@ -825,6 +832,28 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 // p50 2.90s inside vs 2.56s outside, n=30; create clone 1.84s vs 1.97s, n=2).
 // Yielding the GC to clones would have bought that and risked a disk leak.
 var materializeInflight = make(chan struct{}, defaultParallelism)
+
+// fetchInflight bounds NETWORK chunk fetches in flight across the host (L1 read
+// miss → L2 → S3 GET → decode → verify → L1 publish), separately from
+// materializeInflight's local clone/pwrite work — see the worker loop in
+// doMaterialize for why one shared budget was the remote-resume tail.
+// PT_CAS_FETCH_INFLIGHT sizes it (default: defaultParallelism, i.e. the same
+// S3 fan-out ceiling as before, now without clones and pwrites competing for
+// it); 0 restores the single shared budget. Capped at 256 for the same reason
+// PT_CAS_PARALLELISM is: minio-go opens a connection per in-flight request.
+var fetchInflight = func() chan struct{} {
+	n := defaultParallelism
+	if v := os.Getenv("PT_CAS_FETCH_INFLIGHT"); v != "" {
+		if k, err := strconv.Atoi(v); err == nil && k >= 0 && k <= 256 {
+			n = k
+			log.Printf("[cas] fetch in-flight budget = %d (from PT_CAS_FETCH_INFLIGHT; 0 = shared with clones)", n)
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	return make(chan struct{}, n)
+}()
 
 // casMaterializeManifestTries is the per-manifest retry budget on the START
 // path. The GC sweep has had one since it was written —
@@ -1090,29 +1119,6 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 					defer unlock()
 				}
 			}
-			// Host-wide budget, held across ONE chunk operation. Per-chunk, not
-			// per-materialize: a slot comes back in milliseconds, so a queued
-			// worker's wait is bounded by the queue ahead of it and no
-			// materialize can ever be parked behind another's whole run.
-			//
-			// slot_wait is timed around this exact select, acquired or not: a
-			// zero chunk still passes through it (the zero check is below,
-			// not above), so it is counted like every other chunk rather than
-			// silently excluded from the phase it genuinely waited in.
-			slotStart := time.Now()
-			c.slotOcc.enter(slotStart)
-			select {
-			case materializeInflight <- struct{}{}:
-			case <-ctx.Done():
-				c.slotOcc.exit(time.Now())
-				e := ctx.Err()
-				firstErr.CompareAndSwap(nil, &e)
-				return
-			}
-			slotAcquired := time.Now()
-			c.slotOcc.exit(slotAcquired)
-			c.slotWait.observe(slotAcquired.Sub(slotStart))
-			defer func() { <-materializeInflight }()
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)
 
@@ -1121,12 +1127,77 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			// Zeros are already there (see zeroFull above). Compared against
 			// the digest for THIS chunk's length so the short tail is judged
 			// by its own length and not the full one.
+			//
+			// BEFORE any host-wide budget: comparing two digests needs no slot.
+			// It used to sit below the slot acquire, so every zero chunk took and
+			// returned a host-wide slot — 10,075 of a 10,240-chunk snapshot
+			// rootfs, 2,303 of a 4,096-chunk memory file — and a resume's real
+			// fetches queued behind its own zeros (prod .122, 2026-10-17).
 			zeroSHA := zeroFull
 			if expectedLen != manifest.ChunkSize {
 				zeroSHA = zeroTail
 			}
 			if sha == zeroSHA {
 				c.zeroed.Add(1)
+				return
+			}
+
+			// Host-wide budgets, held across ONE chunk operation. Per-chunk, not
+			// per-materialize: a slot comes back in milliseconds, so a queued
+			// worker's wait is bounded by the queue ahead of it and no
+			// materialize can ever be parked behind another's whole run.
+			//
+			// TWO budgets (fetchInflight, below): materializeInflight governs
+			// the LOCAL work — the FICLONERANGE it was sized for and the pwrite —
+			// and fetchInflight the NETWORK fetch. One shared budget made a remote
+			// chunk hold a local slot for its whole GET + decode + verify +
+			// publish (100-200 ms on prod against a 25-50 ms GET), so concurrent
+			// resumes' fetches and every clone on the host queued for the same 64
+			// slots: on prod .122 a 13.5 s remote resume spent 6.45 s of its
+			// 6.67 s memory phase with workers waiting for a slot.
+			//
+			// slot_wait stays ONE sample per chunk that touched a host budget:
+			// the sum of its waits, acquired or not (a chunk that fetches waits
+			// up to three times: local, fetch, local). slot_occupied_ms is the
+			// wall-clock union of every wait, as before.
+			var held chan struct{}
+			var waited time.Duration
+			waitedAny := false
+			defer func() {
+				if held != nil {
+					<-held
+				}
+				if waitedAny {
+					c.slotWait.observe(waited)
+				}
+			}()
+			take := func(sem chan struct{}) bool {
+				slotStart := time.Now()
+				waitedAny = true
+				c.slotOcc.enter(slotStart)
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					now := time.Now()
+					c.slotOcc.exit(now)
+					waited += now.Sub(slotStart)
+					e := ctx.Err()
+					firstErr.CompareAndSwap(nil, &e)
+					return false
+				}
+				slotAcquired := time.Now()
+				c.slotOcc.exit(slotAcquired)
+				waited += slotAcquired.Sub(slotStart)
+				held = sem
+				return true
+			}
+			drop := func() {
+				if held != nil {
+					<-held
+					held = nil
+				}
+			}
+			if !take(materializeInflight) {
 				return
 			}
 
@@ -1147,6 +1218,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				return
 			}
 
+			if fetchInflight != nil {
+				drop()
+				if !take(fetchInflight) {
+					return
+				}
+			}
 			fetchStart := time.Now()
 			c.fetchOcc.enter(fetchStart)
 			data, source, trace, err := m.fetchChunkTraced(ctx, bucket, sha, expectedLen, chunkPrefix)
@@ -1158,10 +1235,18 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				return
 			}
 			c.consume(source, trace, len(data), fetchEnd.Sub(fetchStart))
+			if fetchInflight != nil {
+				drop()
+				if !take(materializeInflight) {
+					return
+				}
+			}
 
 			// An S3 fetch has just written the chunk to the local cache, so a
 			// clone can still succeed here and save the pwrite.
+			placeStart := time.Now()
 			didClone, err := placeChunk(out, sha, data, offset)
+			c.place.observe(time.Since(placeStart))
 			if err != nil {
 				e := fmt.Errorf("chunk %d pwrite: %w", idx, err)
 				firstErr.CompareAndSwap(nil, &e)
@@ -1413,9 +1498,9 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			var data []byte
 			var derr error
 			if verifiedPlaintext != nil {
-				data, derr = m.acceptVerifiedCache(verifiedPlaintext, expectedLen, localPath)
+				data, derr = m.acceptVerifiedCacheTraced(verifiedPlaintext, expectedLen, localPath, &tr)
 			} else {
-				data, derr = m.decodeVerifyCache(blob, sha, expectedLen, localPath)
+				data, derr = m.decodeVerifyCacheTraced(blob, sha, expectedLen, localPath, &tr)
 			}
 			if derr == nil {
 				tr.l2 = l2Hit
@@ -1465,7 +1550,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			tr.s3Errors++
 			continue
 		}
-		data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath)
+		data, derr := m.decodeVerifyCacheTraced(blob, sha, expectedLen, localPath, &tr)
 		if derr != nil {
 			lastErr = derr
 			tr.s3Errors++
@@ -1600,10 +1685,18 @@ func restoreFromQuarantine(mc *minio.Client, bucket, trashKey, liveKey, sha stri
 // acceptVerifiedCache completes the manifest-specific checks after the cache
 // client has already decoded and SHA-verified the immutable object.
 func (m *Materializer) acceptVerifiedCache(data []byte, expectedLen int, localPath string) ([]byte, error) {
+	return m.acceptVerifiedCacheTraced(data, expectedLen, localPath, nil)
+}
+
+func (m *Materializer) acceptVerifiedCacheTraced(data []byte, expectedLen int, localPath string, tr *fetchTrace) ([]byte, error) {
 	if len(data) != expectedLen {
 		return nil, fmt.Errorf("chunk size mismatch (post-decode): got %d, want %d", len(data), expectedLen)
 	}
+	publishStart := time.Now()
 	_ = publishChunkFile(localPath, data)
+	if tr != nil {
+		tr.publishWait = time.Since(publishStart)
+	}
 	return data, nil
 }
 
@@ -1659,6 +1752,13 @@ func (m *Materializer) fillEncodedChunkCache(ctx context.Context, sha string, bl
 // the local cache. Split out so the live and quarantine paths cannot drift on
 // how strictly they check what they got.
 func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen int, localPath string) ([]byte, error) {
+	return m.decodeVerifyCacheTraced(blob, sha, expectedLen, localPath, nil)
+}
+
+// decodeVerifyCacheTraced is decodeVerifyCache that also records, on tr when it
+// is non-nil, how long the decode+verify and the L1 publish each took.
+func (m *Materializer) decodeVerifyCacheTraced(blob []byte, sha string, expectedLen int, localPath string, tr *fetchTrace) ([]byte, error) {
+	decodeStart := time.Now()
 	// Decode handles both v1 (raw, no envelope) and v2 (zstd-wrapped)
 	// formats. The codec auto-detects via 4-byte magic so the reader
 	// stays agnostic to whichever producer wrote the object. Manifest
@@ -1688,6 +1788,10 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 	if got != sha {
 		return nil, fmt.Errorf("hash mismatch for %s: got %s", sha, got)
 	}
+	publishStart := time.Now()
+	if tr != nil {
+		tr.decodeWait = publishStart.Sub(decodeStart)
+	}
 	// Cache locally. Best-effort — a failed write here just means
 	// the next sandbox refetches. We DON'T return an error.
 	//
@@ -1695,6 +1799,9 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 	// cache-write sites: it runs once per S3 chunk miss, at the full fetch
 	// fan-out, which is precisely where two fetchers of one sha collide.
 	_ = publishChunkFile(localPath, data)
+	if tr != nil {
+		tr.publishWait = time.Since(publishStart)
+	}
 	return data, nil
 }
 

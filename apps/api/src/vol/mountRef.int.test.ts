@@ -62,7 +62,7 @@ dbTest('a read-only mount at a tag stays on the tagged commit across boots and p
 
   // A later boot re-points live mounts; a pinned one stays on its commit.
   const boot = await db.transaction((tx: any) => volMountsForCommand(tx, sandboxId, hostId, 'sandbox.start', true));
-  expect(boot.volMounts!.map((m) => m.commit.commitId)).toEqual([oldId]);
+  expect(boot.volMounts!.map((m) => (m as import('./mounts').VolMount).commit.commitId)).toEqual([oldId]);
 
   // The host's head lookup (a pull after resume) answers with the pinned commit.
   const head = await hostMountHead(hostId, row!.id, { waitMs: '0' });

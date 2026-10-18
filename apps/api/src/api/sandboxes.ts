@@ -32,6 +32,7 @@ import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
+import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
@@ -111,7 +112,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -2307,16 +2308,9 @@ function procHandleOr400(c: any): string | Response {
   return h;
 }
 
-// SSE tail tuning. The floor is 100ms because that is where a scrolling build
-// log stops reading as "polled" to a human; the ceiling is 1s because an idle
-// process must not cost ten RPCs a second for hours. 1.5× decay reaches the
-// ceiling in ~6 quiet polls (~2s), so the first silence after a burst is still
-// covered at near-full rate.
-const PROC_STREAM_MIN_MS = 100;
-const PROC_STREAM_MAX_MS = 1000;
-// Matches the guest's default per-stream cap. A larger window would just move
-// the same bytes in fewer, lumpier frames.
-const PROC_STREAM_LIMIT = 64 * 1024;
+// SSE tail pacing (window, poll interval, idle decay) lives in procTail.ts,
+// shared with the compat tail: a fixed 64 KiB per 100 ms here capped every
+// stream at ~640 KB/s and the guest ring dropped the rest (giga L7).
 // Well under the 30-60s idle timeout of every proxy in the path (Bun, nginx,
 // Cloudflare), and far enough apart that it is invisible in the RPC budget.
 const PROC_STREAM_KEEPALIVE_MS = 15_000;
@@ -3387,7 +3381,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostId?: string | null } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
@@ -3399,7 +3393,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             { template_id: tpl.id });
         }
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth) });
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -3415,7 +3409,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         throw e;
@@ -3952,7 +3946,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : undefined;
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
-      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts);
+      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
       if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
@@ -4101,6 +4095,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Measured on dev without this: sandbox.create dispatch p50 was 19,994 ms — the full
     // long-poll window — because nothing woke the host. With it, 2-48 ms.
     if (outcome?.kind === 'cold' && outcome.placement?.hostId) wakeHost(outcome.placement.hostId);
+    // P4 prewarm (vol/prewarm.ts): the host pulls the mounts' blocks into its
+    // cache while the box boots. Off unless flags.vol_prewarm_enabled; never
+    // fails the create.
+    if (outcome?.kind === 'cold' && outcome.placement?.hostId && preparedMounts.length) {
+      const prewarmHost = outcome.placement.hostId, prewarmMounts = preparedMounts;
+      fireForget('vol-prewarm', import('../vol/prewarm').then((m) => m.prewarmForPlacement(prewarmHost, auth.orgId, prewarmMounts)));
+    }
 
     // ── post-tx: surface errors as HTTP, run side effects on success ──
     // Replay resolved under the advisory lock. maybeWait runs out here, never
@@ -5214,8 +5215,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // connection is recovered with a single request and no duplicated bytes.
   //
   // The poll interval starts fast and backs off: ~100ms while output is flowing
-  // (a build's log feels live), decaying by 1.5× to 1s when the process is
-  // quiet, so an idle overnight process costs one RPC a second instead of ten.
+  // (a build's log feels live), sooner when the process writes faster than
+  // ~640 KB/s, decaying by 1.5× to 1s when the process is quiet, so an idle
+  // overnight process costs one RPC a second instead of ten (procTail.ts).
   //
   // TERMINATION is the part that has to be exactly right, because a leaked loop
   // here is an RPC every 100ms against a guest for as long as the process lives:
@@ -5248,9 +5250,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // template is too old" is an error event inside a stream the client has
     // already been told is fine.
     let first: ProcLogs;
-    try { first = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_STREAM_LIMIT }); }
+    try { first = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_TAIL_WINDOW }); }
     catch (e: any) { return guestTransportError(c, e); }
     if (!first.ok) return procError(c, first);
+    const firstAt = Date.now();
 
     const { streamSSE } = await import('hono/streaming');
     return streamSSE(c, async (stream) => {
@@ -5275,10 +5278,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
 
       const deadline = Date.now() + maxSeconds * 1000;
-      let interval = PROC_STREAM_MIN_MS;
+      let interval = PROC_TAIL_MIN_MS;
+      // Empty reads in a row: a quiet stream slows down from the second one.
+      let quietReads = 0;
       let failures = 0;
       let lastKeepalive = Date.now();
       let poll: ProcLogs | null = first;
+      // When the previous read returned: the span the next read's bytes piled
+      // up over, which is how the pace learns the process's output rate. The
+      // first read covers an unknown span; it is taken as one normal interval.
+      let lastReadAt = firstAt - PROC_TAIL_MIN_MS;
+      let readAt = firstAt;
 
       while (true) {
         if (aborted || stream.aborted || stream.closed) return;
@@ -5290,15 +5300,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Opening the SSE response was one admission, not a lifetime pass.
           // Every subsequent guest read consumes the same per-sandbox bucket as
           // /exec and /logs. A busy stream backs off instead of multiplying
-          // unmetered vsock traffic per viewer.
+          // unmetered vsock traffic per viewer. It asks again after the poll
+          // floor, not the idle ceiling: the check is a Map lookup, the bucket
+          // refills a token every 20 ms, and a stream that slept a whole second
+          // at 256 KB/s had already lost bytes. A throttled stream still moves
+          // everything, in fewer and larger reads (the window is 1 MiB).
           if (execFlood(t.id, t.auth)) {
-            interval = PROC_STREAM_MAX_MS;
-            await nap(interval);
+            await nap(PROC_TAIL_FLOOR_MS);
             continue;
           }
           bumpActivity(t.id);
           try {
-            poll = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_STREAM_LIMIT });
+            poll = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_TAIL_WINDOW });
+            readAt = Date.now();
             failures = 0;
           } catch (e: any) {
             // A single blip (agent rebinding its listener after a resume, a
@@ -5308,7 +5322,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               await emit('error', { type: 'error', error: `lost contact with the in-VM agent: ${String(e?.message ?? e)}` });
               return;
             }
-            await nap(interval);
+            await nap(Math.max(interval, PROC_TAIL_MIN_MS));
             continue;
           }
         }
@@ -5341,6 +5355,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const exitCode = poll.exit_code;
         const procTimedOut = poll.timed_out;
         const procSignal = poll.signal;
+        const outLen = poll.stdout.length;
+        const errLen = poll.stderr.length;
         poll = null;
 
         // Exit only once the buffers are drained. Checking `running` alone would
@@ -5359,10 +5375,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return;
         }
 
-        if (produced > 0) {
-          interval = PROC_STREAM_MIN_MS;
-        } else {
-          interval = Math.min(Math.round(interval * 1.5), PROC_STREAM_MAX_MS);
+        quietReads = produced === 0 ? quietReads + 1 : 0;
+        interval = nextTailNapMs({
+          stdout: outLen, stderr: errLen, window: PROC_TAIL_WINDOW,
+          sinceLastReadMs: readAt - lastReadAt, quietReads,
+        });
+        lastReadAt = readAt;
+        if (produced === 0) {
           // Comment frame, not an event: it keeps proxies and load balancers
           // from reaping an idle connection without the client having to filter
           // synthetic messages out of its own event handler.

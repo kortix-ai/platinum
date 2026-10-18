@@ -122,6 +122,8 @@ async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   for (const j of jobs) add(j.c);
   for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
+  // A node replica's open commit and its last one: what its next commit diffs against.
+  for (const c of await (await import('./nodeReplicas')).replicaPinnedCommits(volumeId)) add(c);
   return pins;
 }
 
@@ -666,6 +668,7 @@ export async function runReapers(): Promise<void> {
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
+  await step('idle-node-replicas', async () => (await import('./nodeReplicas')).reapIdleReplicas());
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-compact', compactDriveLog);
@@ -691,7 +694,7 @@ async function settleStuckMountCommands(): Promise<void> {
        AND m.updated_at < now() - interval '2 minutes'
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
-          WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull')
+          WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull', 'volume.share.detach')
             AND c.status IN ('pending', 'in_progress') AND c.payload->>'mountId' = m.id)
     RETURNING m.id
   `) as Array<{ id: string }>;
@@ -817,6 +820,8 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     await reconcileFastAck().catch((e) => console.warn(`[vol] fast-ack reconcile: ${e?.message ?? e}`));
     await healStalePending().catch((e) => console.warn(`[vol] fast-ack heal: ${e?.message ?? e}`));
   });
+  // flags.vol_node_share_drain: node attachments back to private (a no-op while it is off).
+  every(15_000, 'node-share-drain', async () => (await import('./nodeReplicas')).reconcileNodeShareDrain());
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();

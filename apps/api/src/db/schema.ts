@@ -1563,6 +1563,16 @@ export const volumeMounts = pgTable('volume_mounts', {
   // markSubCurrent). Only valid next to the mounted commit it was set beside:
   // every write of a different mounted commit clears it (clearSubCurrent).
   subCurrentCommitId: text('sub_current_commit_id'),
+  // Node share (docs/internal/volume-node-share-plan.md). share_requested is
+  // what the caller asked for ('node' | 'private'; NULL = never asked, which
+  // reads as 'private'). share_effective is what the control plane decided
+  // ('node' | 'private'; NULL = a mount from before the column), with
+  // share_fallback_reason saying why a 'node' request runs private.
+  // replica_id points a node attachment at its volume_node_replicas row.
+  shareRequested: text('share_requested'),
+  shareEffective: text('share_effective'),
+  replicaId: text('replica_id'),
+  shareFallbackReason: text('share_fallback_reason'),
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
@@ -1582,6 +1592,30 @@ export const volumeMounts = pgTable('volume_mounts', {
   // The unflushed gauge and alert, on every scrape.
   unflushedIdx: index('volume_mounts_unflushed_idx').on(t.updatedAt).where(sql`${t.state} = 'unflushed' and ${t.unmountedAt} is null`),
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
+}));
+
+// A volume's replica on one compute node: one host-mounted read-write
+// filesystem that every node-shared attachment on that host serves from
+// (docs/internal/volume-node-share-plan.md, P1). At most one live replica per
+// (volume, host); epoch fences a reopened replica's stale writers.
+export const volumeNodeReplicas = pgTable('volume_node_replicas', {
+  id: text('id').primaryKey(), // vnr_<ulid>
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  hostId: text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
+  epoch: integer('epoch').notNull().default(1),
+  state: text('state').notNull().default('opening'),
+  mountedCommitId: text('mounted_commit_id'),
+  lastCommitId: text('last_commit_id'),
+  appliedSeq: bigint('applied_seq', { mode: 'number' }),
+  hbAt: timestamp('hb_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+}, (t) => ({
+  liveVolHostUq: uniqueIndex('volume_node_replicas_live_volume_host_uq').on(t.volumeId, t.hostId).where(sql`${t.closedAt} is null`),
+  hostIdx: index('volume_node_replicas_host_idx').on(t.hostId).where(sql`${t.closedAt} is null`),
+  stateCk: check('volume_node_replicas_state_ck', sql`${t.state} in ('opening','open','closing','closed','fenced','failed')`),
 }));
 
 // The drive change log: per-file changes a writable drive mount appends after

@@ -67,6 +67,11 @@ Copies claim the target region's shared SQL row atomically. A concurrent control
 plane cannot start a second copy or reset a ready copy, and delayed attempts
 cannot overwrite the current attempt's progress, success, or failure.
 
+You do not always need to call prepare. When your org created a sandbox in a
+region within the last 7 days, that region copies each new template built in
+the last 24 hours as soon as it is `ready`. Prepare is still the proof that the
+copy has finished.
+
 Preparation requires ownership, template-write permission, regional access, and a
 ready chunked template. Foreign, tenant-inaccessible global, missing, and deleted
 templates return `404`; unsupported regions or invalid bodies return `400`.

@@ -171,6 +171,7 @@ func TestResumeTimingTierBlockHasFixedKeys(t *testing.T) {
 		"s3_attempts": true, "s3_errors": true, "s3_hedges": true, "s3_hedge_wins": true,
 		"fill_offered": true, "fill_accepted": true, "fill_declined": true, "fill_disabled": true,
 		"slot_wait": true, "l2_get": true, "s3_get": true, "fetch": true,
+		"decode": true, "publish": true, "place": true,
 		"slot_occupied_ms": true, "fetch_occupied_ms": true,
 	}
 	if len(rootfs) != len(wantKeys) {

@@ -292,6 +292,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // The drive change log is advisory: the block merge and volume.sync still
   // carry every change, so a log apply that failed is never an incident.
   if (op === 'volume.logapply') return true;
+  // A prewarm only warms a cache the mount fills on demand anyway (vol/prewarm.ts).
+  if (op === 'volume.prewarm') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 

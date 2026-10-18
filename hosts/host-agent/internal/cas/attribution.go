@@ -33,10 +33,16 @@ import (
 //     wall_ms - fetch_occupied_ms - slot_occupied_ms is the floor spent on
 //     local clone/assembly work with no worker blocked on either.
 //
-// Deliberately NOT recorded: averages, decode/verify/publish CPU time, trash
-// GET latency (the quarantine path is rare and diagnostic, not a tier to
-// optimize), and the intra-materialize `sem` wait — that throttles the
-// producer loop that hands out chunk indices, not a worker doing tier work.
+// decode (codec decode + sha256 verify), publish (the L1 cache-file write) and
+// place (the clone-or-pwrite into the assembled file) ARE recorded, per chunk
+// that did that work: on prod a remote memory chunk's GET took 25-50 ms while
+// its whole fetch took 100-200 ms (2026-10-17, .122), and the difference is
+// time a host-wide budget slot was held for — invisible until these existed.
+//
+// Deliberately NOT recorded: averages, trash GET latency (the quarantine path
+// is rare and diagnostic, not a tier to optimize), and the intra-materialize
+// `sem` wait — that throttles the producer loop that hands out chunk indices,
+// not a worker doing tier work.
 
 // LatencyBuckets is the fixed histogram width shared by every latency field in
 // MaterializeStats. Bucket LatencyBuckets-1 is the +Inf overflow bucket.
@@ -271,6 +277,8 @@ type fetchTrace struct {
 	trash       bool
 	fill        fillOutcome
 	coalesced   bool
+	decodeWait  time.Duration // codec decode + sha256 verify of the bytes that served the chunk
+	publishWait time.Duration // writing them into the local (L1) chunk cache
 }
 
 // Fixed outcome labels for MaterializeStats.Outcome. "fresh" and "coalesced"
@@ -357,6 +365,12 @@ type MaterializeStats struct {
 	L2Get    TierLatency `json:"l2_get"`
 	S3Get    TierLatency `json:"s3_get"`
 	Fetch    TierLatency `json:"fetch"`
+	// Decode/Publish: per remote-served chunk, recorded by the leader only (a
+	// coalesced follower did neither). Place: per chunk assembled from fetched
+	// bytes (clone from the just-published cache file, else pwrite).
+	Decode  TierLatency `json:"decode"`
+	Publish TierLatency `json:"publish"`
+	Place   TierLatency `json:"place"`
 
 	SlotOccupiedMS  int64 `json:"slot_occupied_ms"`
 	FetchOccupiedMS int64 `json:"fetch_occupied_ms"`
@@ -381,6 +395,7 @@ type materializeCounters struct {
 	fillOffered, fillAccepted, fillDeclined, fillDisabled  atomic.Int64
 
 	slotWait, l2Get, s3Get, fetch latencyHist
+	decode, publish, place        latencyHist
 	slotOcc, fetchOcc             occupancy
 }
 
@@ -457,6 +472,12 @@ func (c *materializeCounters) consume(source ChunkSource, tr fetchTrace, n int, 
 		c.s3Get.observe(tr.s3Wait[i])
 	}
 	c.s3Errors.Add(int64(tr.s3Errors))
+	if tr.decodeWait > 0 {
+		c.decode.observe(tr.decodeWait)
+	}
+	if tr.publishWait > 0 {
+		c.publish.observe(tr.publishWait)
+	}
 	c.s3Hedges.Add(int64(tr.s3Hedges))
 	c.s3HedgeWins.Add(int64(tr.s3HedgeWins))
 
@@ -519,6 +540,9 @@ func (c *materializeCounters) snapshot(outcome string, wall time.Duration) Mater
 		L2Get:    c.l2Get.snapshot(),
 		S3Get:    c.s3Get.snapshot(),
 		Fetch:    c.fetch.snapshot(),
+		Decode:   c.decode.snapshot(),
+		Publish:  c.publish.snapshot(),
+		Place:    c.place.snapshot(),
 
 		SlotOccupiedMS:  c.slotOcc.totalMS(),
 		FetchOccupiedMS: c.fetchOcc.totalMS(),

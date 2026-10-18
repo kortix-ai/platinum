@@ -85,6 +85,11 @@ EnvironmentFile=-/etc/platinum/host.env
 LimitCORE=0
 MemorySwapMax=0
 
+# Public egress shaper, opt-in with PT_PUBLIC_EGRESS_MBIT (infra/scripts/egress-shape.sh):
+# on a host whose public uplink is policed and also carries the CP<->agent traffic, a burst
+# of S3 pushes otherwise drops the CP's packets too. Runs at boot and on every roll; "-"
+# because a missing script or a refused value must never keep the agent down.
+ExecStartPre=-/opt/platinum/infra/scripts/egress-shape.sh
 ExecStart=/usr/local/bin/host-agent
 Restart=always
 RestartSec=2

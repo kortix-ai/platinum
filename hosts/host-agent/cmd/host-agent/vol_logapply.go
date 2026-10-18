@@ -84,17 +84,31 @@ var volLogPending = map[string][]*volLogEff{}
 // round and returns at once; the running one takes the new entries before
 // its next batch.
 func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
-	var p struct {
-		SandboxID string `json:"sandboxId"`
-		MountID   string `json:"mountId"`
-		From      int64  `json:"from"`
+	p, err := volParseApplyTarget("volume.logapply", payload)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
-		return nil, fmt.Errorf("volume.logapply: invalid payload")
+	if p.replica() {
+		// A node replica (vol_replica_sync.go): applied into its host
+		// filesystem, at the epoch the control plane sent it for.
+		rctx, release, skip := volReplicaApplyBegin(ctx, p)
+		defer release()
+		if skip != "" {
+			return map[string]any{"skipped": skip}, nil
+		}
+		ctx = rctx
 	}
+	volLogCursorLoad(p.MountID)
 	volLogMu.Lock()
-	if _, ok := volLogCursors[p.MountID]; !ok && p.From > 0 {
-		volLogCursors[p.MountID] = p.From - 1
+	if _, ok := volLogCursors[p.MountID]; !ok {
+		// No cursor of this host's: where the control plane last saw this
+		// replica, else just before the append that sent this.
+		switch {
+		case p.Cursor > 0:
+			volLogCursors[p.MountID] = p.Cursor
+		case p.From > 0:
+			volLogCursors[p.MountID] = p.From - 1
+		}
 	}
 	if r := volLogRuns[p.MountID]; r != nil {
 		r.again = true
@@ -170,6 +184,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			volLogMu.Lock()
 			delete(volLogPending, p.MountID)
 			volLogMu.Unlock()
+			volLogCursorDrop(p.MountID)
 			return nil, err
 		}
 		// What was not applied stays in memory: the cursor moves past it,
@@ -181,6 +196,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		}
 		again := run.again || more || len(rest) > 0
 		volLogMu.Unlock()
+		volLogCursorSave(p.MountID)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +204,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			break
 		}
 	}
-	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"]}, nil
+	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(p.MountID)}, nil
 }
 
 // volLogDefer keeps effs for the mount's next round, before anything a round
@@ -266,6 +282,7 @@ type volLogEff struct {
 	bases map[string]bool
 	skip  bool  // entries the run cannot fold (two writers): left to the merge
 	last  int64 // seq of the latest entry folded in
+	first int64 // seq of the first entry folded in (the durable cursor stays below it)
 }
 
 // volLogFold folds entries (in seq order) per path, onto prev (a deferred
@@ -297,7 +314,7 @@ func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
 		if volLogNamespaceOp(e.Op) {
 			if !f.nsSeen[e.Seq] {
 				f.nsSeen[e.Seq] = true
-				f.push(&volLogEff{volLogEntry: e, last: e.Seq})
+				f.push(&volLogEff{volLogEntry: e, last: e.Seq, first: e.Seq})
 			}
 			continue
 		}
@@ -309,7 +326,7 @@ func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
 			continue
 		}
 		if !ok || f.crossed(e.Path, i) {
-			f.push(&volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq})
+			f.push(&volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq, first: e.Seq})
 			continue
 		}
 		cur := f.order[i]

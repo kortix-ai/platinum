@@ -67,11 +67,31 @@ for p in "$PATCH_DIR"/*.patch; do
   else
     echo "  • $(basename "$p") already on $CH_REF — skip"
   fi
+  # A stopgap says when it can go and when to look again; past that date
+  # infra/test/ch-patches.test.sh fails. Printed so every roll's log shows it.
+  temp=$(sed -n 's/^Platinum-Temporary: *//p' "$p" | head -1)
+  [ -z "$temp" ] || echo "    TEMPORARY until: $temp (review by $(sed -n 's/^Platinum-Review-By: *//p' "$p" | head -1))"
 done
 # HARD gate: the RX-stall fix MUST be present (in the branch or just applied), or
 # every restored VM stalls ~35% — don't ship a binary that silently lacks it.
 grep -q "FAA patch (Platinum)\|register the TAP RX" "$WORK/virtio-devices/src/net.rs" 2>/dev/null \
   || { echo "[!] FATAL: net.rs RX-stall fix absent after reconciliation"; exit 2; }
+# HARD gate: the UFFD unregister-before-close fix (patches/0005) MUST be present.
+# Without it, on kernels older than Ubuntu 6.8.0-98, a resume whose hole-aware
+# prefault ends while KVM's async page-fault worker touches a hole wedges the VMM
+# for good (it can never exit) and pins a kworker at 100% CPU until reboot.
+grep -q "fn unregister_uffd_ranges" "$WORK/vmm/src/memory_manager.rs" 2>/dev/null \
+  || { echo "[!] FATAL: UFFD unregister-before-close fix (patches/0005) absent after reconciliation"; exit 2; }
+# ...and the seccomp rule that lets the uffd-handler thread issue that ioctl. The
+# handler runs under the vmm thread's filter; without UFFDIO_UNREGISTER on its
+# ioctl allow-list the unregister traps and seccomp kills the VMM right after
+# every on-demand restore's prefault (twin 2026-10-16). Never ship one without it.
+grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
+  || { echo "[!] FATAL: seccomp allow-list lacks UFFDIO_UNREGISTER (patches/0005): every restored VM would be SIGSYS-killed"; exit 2; }
+# HARD gate: patches/0006 MUST be present, or a guest can hand the host kernel
+# a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
+grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \
+  || { echo "[!] FATAL: net_util TX checksum guard (0006) absent after reconciliation"; exit 2; }
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —
@@ -83,7 +103,11 @@ if [ "$RUNTIME" = native ]; then
   # nice'd so a build on a (drained but live) host doesn't starve any VMs.
   ( cd "$WORK" && nice -n 19 cargo build --release --bin cloud-hypervisor )
 else
-  "$RUNTIME" run --rm -v "$WORK:/src" -w /src "$RUST_IMAGE" \
+  # --network host: a CI guest runs with IPv4 forwarding off, so a bridged
+  # container has no network ("IPv4 forwarding is disabled") and cargo cannot
+  # fetch the git dependencies (micro_http). deploy-hosts ch=patched failed
+  # exactly so on 2026-10-18.
+  "$RUNTIME" run --rm --network host -v "$WORK:/src" -w /src "$RUST_IMAGE" \
     cargo build --release --bin cloud-hypervisor
 fi
 

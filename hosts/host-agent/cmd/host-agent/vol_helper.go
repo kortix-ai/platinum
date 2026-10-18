@@ -225,6 +225,7 @@ func volGuestDataMount(mountPath string) bool {
 func volStartup(ctx context.Context) {
 	volSeedKnownFromDisk()
 	volGatewayInit()
+	defer volShareStartup()
 	startVolSupervisor(ctx)
 	if volClient() == nil {
 		return
@@ -240,6 +241,9 @@ func volStartup(ctx context.Context) {
 		volViewLogSweep(all)
 	}
 	for _, m := range all {
+		if vold.IsReplicaOwner(m.SandboxID) {
+			continue // a node replica: no VM, the daemon re-adopted it
+		}
 		volNoteSandbox(m.SandboxID)
 		if m.Closed {
 			continue

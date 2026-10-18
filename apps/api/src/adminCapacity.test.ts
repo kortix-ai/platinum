@@ -49,3 +49,15 @@ test('51st row distinguishes exactly 50 from a capped rejection count', () => {
     .toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: true });
   expect(rejectionSummary([], now).last_hour).toBe(0);
 });
+
+test('warm spares: off by default, and a fleet short of them is a consider, never a buy', () => {
+  const busy = host(100);
+  const idle = { ...host(0), cpu_allocated: 0 };
+  expect(allocationHeadroom([busy, busy], 0.95, 1, 16384, 4).recommendation.action).toBe('ok');
+  const short = allocationHeadroom([busy, idle], 0.95, 1, 16384, 4, 2);
+  expect(short.warm_spares).toEqual({ want: 2, have: 1 });
+  expect(short.recommendation.action).toBe('consider');
+  expect(allocationHeadroom([busy, idle, idle], 0.95, 1, 16384, 4, 2).recommendation.action).toBe('ok');
+  // An unhealthy idle host is no spare.
+  expect(allocationHeadroom([busy, { ...idle, placement_healthy: false }], 0.95, 1, 16384, 4, 1).warm_spares.have).toBe(0);
+});

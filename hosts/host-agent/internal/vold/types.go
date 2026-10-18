@@ -67,6 +67,10 @@ type Policy struct {
 	// is put off, for at most MaxDeferMs; explicit commits never wait.
 	SyncBudgetMs int64 `json:"syncBudgetMs,omitempty"`
 	MaxDeferMs   int64 `json:"maxDeferMs,omitempty"`
+	// Prewarm: a mount opened fresh (not reopened, not a root disk) pulls its
+	// commit's blocks into L1 in the background (prewarm.go), ahead of the
+	// guest's first walk and full read.
+	Prewarm bool `json:"prewarm,omitempty"`
 }
 
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
@@ -80,8 +84,20 @@ type Policy struct {
 // small files' bytes inline. 7: a writable sub_path drive mount appends to the
 // change log too (its paths relative to its subdir; the control plane puts the
 // subdir in front), and a receiver cuts an entry's commitSubPath off before it
-// looks the path up in the writer's commit.
-const VolCapability = 7
+// looks the path up in the writer's commit. 8: node replicas
+// (volume.replica.open/close): one read/write mount of a volume per host,
+// served by no VM, its filesystem mounted by the host kernel and frozen there
+// for commits. A host advertises 8 only once its daemon set replicas up
+// (VolCapabilityNoReplica otherwise). 9: a node replica is a full drive-sync
+// participant: volume.logapply and volume.sync with a replicaId apply other
+// writers' changes into the replica's host filesystem (cmd/host-agent
+// vol_replica_sync.go), change-log cursors survive an agent restart, and each
+// drive log append names the generation that made its commit.
+const VolCapability = 9
+
+// VolCapabilityNoReplica is what a host whose daemon could not set node
+// replicas up advertises: everything VolCapability holds but them.
+const VolCapabilityNoReplica = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -561,6 +577,10 @@ func (c LogChange) plain() LogChange {
 type DriveLogReq struct {
 	Commit  CommitRef   `json:"commit"`
 	Entries []LogChange `json:"entries"`
+	// Generation is the mount generation that made the commit (a replica's
+	// epoch). The control plane fences an append from a generation that is no
+	// longer the writer (409 mount_fenced, never retried).
+	Generation int `json:"generation,omitempty"`
 }
 
 // DriveLogCP appends to a drive volume's change log. A CPClient that lacks

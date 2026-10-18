@@ -741,7 +741,7 @@ func TestAttribution_CancellationUnchanged(t *testing.T) {
 	}()
 
 	deadline := time.After(10 * time.Second)
-	for len(materializeInflight) == 0 {
+	for hostSlotsHeld() == 0 {
 		select {
 		case err := <-done:
 			t.Fatalf("materialize finished before it could be cancelled: %v", err)
@@ -767,10 +767,10 @@ func TestAttribution_CancellationUnchanged(t *testing.T) {
 	}
 
 	waitForDrain := time.After(10 * time.Second)
-	for len(materializeInflight) != 0 {
+	for hostSlotsHeld() != 0 {
 		select {
 		case <-waitForDrain:
-			t.Fatalf("%d slot(s) leaked after a cancelled materialize", len(materializeInflight))
+			t.Fatalf("%d slot(s) leaked after a cancelled materialize", hostSlotsHeld())
 		default:
 			time.Sleep(time.Millisecond)
 		}

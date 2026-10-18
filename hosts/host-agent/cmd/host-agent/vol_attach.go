@@ -70,6 +70,8 @@ func volSpec(sandboxID string, m vold.VolMount) vold.MountSpec {
 // volPrepareBoot opens every mount's device ahead of a cold boot, so startVM
 // can put them on the CH command line.
 func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMount) error {
+	// A new VM: no node share session of the old one can be resumed.
+	volShareColdBoot(sandboxID)
 	if len(mounts) == 0 {
 		return nil
 	}
@@ -338,13 +340,14 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	disks := volBootDisks[sandboxID]
 	delete(volBootDisks, sandboxID)
 	volBootMu.Unlock()
+	shares := volSharesOf(sandboxID)
 	steps := newVolSteps()
 	defer func() {
-		if len(disks) > 0 {
-			log.Printf("[perf] %s volAfterBoot mounts=%d%s", sandboxID, len(disks), steps)
+		if len(disks) > 0 || len(shares) > 0 {
+			log.Printf("[perf] %s volAfterBoot mounts=%d shares=%d%s", sandboxID, len(disks), len(shares), steps)
 		}
 	}()
-	if len(disks) == 0 {
+	if len(disks) == 0 && len(shares) == 0 {
 		return nil
 	}
 	supported, caps, cerr := volGuestSupportFn(ctx, sandboxID, false)
@@ -359,6 +362,9 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			log.Printf("[host-agent] %s: guest agent has no %s capability; volume %s at %s is not mounted", sandboxID, vold.GuestCap, d.Mount.MountID, d.Mount.MountPath)
 			volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
 				GuestCaps: caps, Error: volUnsupportedErr().Msg})
+		}
+		for _, a := range shares {
+			volReport(sandboxID, a.AttachmentID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, GuestCaps: caps, Error: volUnsupportedErr().Msg})
 		}
 		return &volBootRefused{CodedError: ce, disks: disks}
 	}
@@ -389,6 +395,22 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
+	// Node shares: no device; the guest mounts its replica over nodefs.
+	shareErrs := make([]error, len(shares))
+	for i, a := range shares {
+		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a)
+		steps.mark("shareMount")
+		if shareErrs[i] != nil && refused == nil && failState != volBootGoesOn {
+			code := volMountFailed
+			var ce *vold.CodedError
+			if errors.As(shareErrs[i], &ce) && ce.Code != "" {
+				code = ce.Code
+			}
+			refused = &volBootRefused{CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
+				Msg: fmt.Sprintf("the node share for %s could not be mounted in the sandbox: %v", a.MountPath, shareErrs[i])},
+				disks: disks, mountFailed: true}
+		}
+	}
 	for i, d := range disks {
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
@@ -410,6 +432,23 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		}
 		volReport(sandboxID, d.Mount.MountID, r)
 		steps.mark("report")
+	}
+	for i, a := range shares {
+		r := vold.MountReport{State: "mounted"}
+		switch {
+		case refused != nil:
+			r = vold.MountReport{State: failState, Error: "not mounted: " + refused.Msg}
+			if shareErrs[i] != nil {
+				r.Code = refused.Code
+				r.Error = "guest share mount failed: " + shareErrs[i].Error()
+			}
+		case shareErrs[i] != nil:
+			r = vold.MountReport{State: "unmounted", Error: "guest share mount failed: " + shareErrs[i].Error()}
+		}
+		if cerr == nil {
+			r.GuestCaps = caps
+		}
+		volReport(sandboxID, a.AttachmentID, r)
 	}
 	return refused
 }
@@ -459,10 +498,23 @@ func volParseMounts(raw json.RawMessage) []vold.VolMount {
 	if len(raw) == 0 {
 		return nil
 	}
-	var ms []vold.VolMount
-	if err := json.Unmarshal(raw, &ms); err != nil {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
 		log.Printf("[host-agent] volMounts: %v", err)
 		return nil
+	}
+	// Node attachments have no device (volParseShares takes them).
+	var ms []vold.VolMount
+	for _, e := range entries {
+		if isVolShareEntry(e) {
+			continue
+		}
+		var m vold.VolMount
+		if err := json.Unmarshal(e, &m); err != nil {
+			log.Printf("[host-agent] volMounts: %v", err)
+			return nil
+		}
+		ms = append(ms, m)
 	}
 	return ms
 }
@@ -481,6 +533,13 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.sync":     volCmdSync,
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
+
+	"volume.replica.open":  volCmdReplicaOpen,
+	"volume.replica.close": volCmdReplicaClose,
+	"volume.share.attach":  volCmdShareAttach,
+	"volume.share.detach":  volCmdShareDetach,
+
+	"volume.prewarm": volCmdPrewarm,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.
@@ -555,7 +614,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 	return res, "", true
 }
 
-var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()
@@ -1382,6 +1441,14 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 // is still dirty keeps retrying its commit; orphan marks one whose sandbox is
 // gone, so the retry goes through the merge path.
 func volCloseAll(sandboxID string, orphan bool) {
+	// Node shares: the VM is down, so its socket goes. A stopped or paused
+	// sandbox keeps its sessions (a memory resume here resumes them); a gone
+	// one ends them and leaves the registry.
+	if orphan {
+		volShareDropSandbox(sandboxID)
+	} else {
+		volShareStopListener(sandboxID)
+	}
 	c := volClient()
 	if c == nil || !volMayHaveMounts(sandboxID) {
 		volStopHelperListener(sandboxID)
@@ -1470,6 +1537,8 @@ func volReapStaleVM(sandboxID string) {
 // be restored with its memory image here (its final commit failed on another
 // host), in which case the caller cold-boots on head instead.
 func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldBoot bool, err error) {
+	// The guest's share relays redial the moment it runs again.
+	volShareEnsureListener(sandboxID)
 	b, rerr := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
@@ -1589,6 +1658,12 @@ func volEnsureMountedAfterRestore(sandboxID, snapDir string) error {
 // volAfterRestore thaws what the pause froze. The guest's own watchdog may
 // have thawed it already; the verb is idempotent.
 func volAfterRestore(sandboxID, snapDir string) {
+	// Node shares resume on their own (their sessions outlived the VM); a
+	// relay that gave up meanwhile is mounted again. Either way each is
+	// reported mounted (the start left its row pending).
+	if len(volSharesOf(sandboxID)) > 0 {
+		go volShareRemountAndReport(sandboxID)
+	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if err != nil {
 		return

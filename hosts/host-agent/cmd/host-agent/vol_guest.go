@@ -31,6 +31,8 @@ type volGuestReq struct {
 	Mode   uint32 `json:"mode,omitempty"`
 	Path   string `json:"path,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
+	// vol_share_mount / vol_share_unmount: the node attachment (vol_share.go).
+	AttachmentID string `json:"attachment_id,omitempty"`
 }
 
 // volApplyOp is one file change vol_apply makes under a view path (see the
@@ -117,6 +119,11 @@ func (g volGuest) Caps(ctx context.Context, sandboxID string) ([]string, error) 
 
 // nativeCaps is what the guest's agent itself reports.
 func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, error) {
+	if vold.IsReplicaOwner(sandboxID) {
+		// A node replica's verbs run on this host (vol_replica_local.go),
+		// replace_file and stage_files included.
+		return []string{vold.GuestCap, volGuestStageCap}, nil
+	}
 	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "agent_info"}, 3*time.Second)
 	if err != nil {
 		return nil, err

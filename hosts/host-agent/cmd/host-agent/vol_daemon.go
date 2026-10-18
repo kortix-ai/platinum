@@ -47,6 +47,7 @@ var (
 	volClientV  *vold.Client
 
 	volCapable    atomic.Bool  // heartbeat volV
+	volReplicaOK  atomic.Bool  // the daemon set node replicas up (volV 8)
 	volL1Bytes    atomic.Int64 // heartbeat volL1Bytes, refreshed by the supervisor
 	volL1MaxBytes atomic.Int64 // the L1 limit: disk the cache may still take
 	volOverlay    atomic.Int64 // bytes in the overlays of read/write mounts
@@ -106,6 +107,22 @@ func voldBuildID(version, envFP string) string {
 }
 
 func volDataDir() string { return filepath.Join(dataRoot, "vol") }
+
+// volReplicaDir holds each node replica's pseudo-jail (device node and state).
+func volReplicaDir() string { return filepath.Join(dataRoot, "vol-replicas") }
+
+// volReplicaMntRoot is where node replicas' filesystems are mounted on the
+// host: outside the data root, so nothing that walks the data root (disk
+// accounting, sweeps, jail binds) ever descends into a volume.
+func volReplicaMntRoot() string {
+	if v := os.Getenv("PT_VOL_REPLICA_MNT_ROOT"); v != "" {
+		return v
+	}
+	if dataRoot == "/var/platinum/data" {
+		return "/var/platinum/vol-replicas"
+	}
+	return dataRoot + "-vol-replicas"
+}
 
 // volRunDir holds the daemon's socket and lock. It is on tmpfs, not the data
 // disk: binding a unix socket creates an inode, and on a full data disk that
@@ -279,6 +296,13 @@ func runVoldChild() {
 		log.Printf("[vold] recover: %v", err)
 	}
 	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
+	// Node replicas, after Recover brought their devices back: the replicas
+	// an earlier daemon mounted are still mounted, and are re-adopted.
+	if os.Getenv("PT_VOL_REPLICAS") != "0" {
+		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
+			log.Printf("[vold] node replicas disabled: %v", err)
+		}
+	}
 	srv := vold.NewServer(d, vold.ServerHooks{
 		Version: voldBuildID(agentVersion, os.Getenv(voldEnvKey)),
 		Configure: func(raw json.RawMessage) error {
@@ -457,7 +481,16 @@ func volSetClient(c *vold.Client) {
 	volClientMu.Lock()
 	volClientV = c
 	volClientMu.Unlock()
+	volReplicaOK.Store(c != nil && volProbeReplicas(c))
 	volCapable.Store(c != nil && volCapabilityOK())
+}
+
+// volProbeReplicas reports whether the daemon serves node replicas.
+func volProbeReplicas(c *vold.Client) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := c.Replicas(ctx)
+	return err == nil
 }
 
 // volEnsureDaemon adopts a running daemon of this build, replaces one of
@@ -701,6 +734,11 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	if volCapable.Load() {
+		body["volPrewarmV"] = volPrewarmV
+	} else {
+		body["volPrewarmV"] = 0
+	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp
 	} else {
@@ -772,10 +810,13 @@ func volPushS3Share() {
 // can run volumes. The control plane places mounts on volV >= 1 and turns
 // the inline commit metadata on (policy.inlineMeta) for volV >= 2.
 func volAdvertisedV() int {
-	if volCapable.Load() {
+	if !volCapable.Load() {
+		return 0
+	}
+	if volReplicaOK.Load() {
 		return vold.VolCapability
 	}
-	return 0
+	return vold.VolCapabilityNoReplica
 }
 
 // volConfigFingerprint is sha256(endpoint|region|bucket|P/vol/), or "" when S3

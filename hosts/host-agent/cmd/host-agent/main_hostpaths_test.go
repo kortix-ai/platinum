@@ -25,6 +25,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// A node replica's jailed exec re-runs this binary (vol_replica_local.go):
+	// the test binary must be the jail too.
+	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
+		runVolJailChild()
+		return
+	}
 	// /proc/self is a file-backed directory: no component of this can be
 	// created, as root or otherwise.
 	cellS3HostSecretPath = "/proc/self/cell-s3-host-secret-must-be-redirected-in-tests"

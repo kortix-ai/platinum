@@ -123,9 +123,10 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export async function reserveCapacity'));
   expect(onHost.includes('mem_used_pct')).toBe(false);
   expect(onHost.includes('hostCpuRefusePct()')).toBe(true);      // the cpu twin IS there — proves the slice is real
-  // …and on reserveCapacity only inside the overcommit extension, behind the raw line.
+  // …and on reserveCapacity only inside the overcommit extension, behind the raw line
+  // (for resident starts and, since 2026-10-17, clone/fork placement alike).
   const reserve = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
-  expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \$\{req\.newPlacement \? sql`FALSE`/);
+  expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \(\(ram_total_mb \* \$\{ramAllocRatio\(\)\}::float8 - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*AND COALESCE\(\(metadata->>'mem_used_pct'\)::float, 100\) < \$\{hostRamRefusePct\(\)\}\)\)/);
   expect((reserve.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
   // residentStartFits is that same rule as a pure function, for /resume's
   // "can the source take its own box back" decision. Same shape: the raw line

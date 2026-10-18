@@ -95,12 +95,19 @@ type volSyncedFile struct {
 }
 
 func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
-	var p struct {
-		SandboxID string `json:"sandboxId"`
-		MountID   string `json:"mountId"`
+	p, err := volParseApplyTarget("volume.sync", payload)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
-		return nil, fmt.Errorf("volume.sync: invalid payload")
+	if p.replica() {
+		// A node replica (vol_replica_sync.go): head's changes go into its
+		// host filesystem, at the epoch the control plane sent this for.
+		rctx, release, skip := volReplicaApplyBegin(ctx, p)
+		defer release()
+		if skip != "" {
+			return map[string]any{"skipped": skip}, nil
+		}
+		ctx = rctx
 	}
 	volSyncMu.Lock()
 	if r := volSyncRuns[p.MountID]; r != nil {
@@ -121,7 +128,6 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		volSyncFollowUp(p.SandboxID, p.MountID, behind)
 	}()
 	var res map[string]any
-	var err error
 	for pass := 1; ; pass++ {
 		res, err = volSync(ctx, p.SandboxID, p.MountID)
 		volSyncMu.Lock()
@@ -307,7 +313,8 @@ func volMountEnded(sandboxID, mountID string, gen int) bool {
 	if err != nil {
 		return false
 	}
-	return mi.Closed || mi.SandboxID != sandboxID || (gen > 0 && mi.Generation != gen) || !volSandboxRunning(sandboxID)
+	// A node replica has no VM: it is live while vold holds it open.
+	return mi.Closed || mi.SandboxID != sandboxID || (gen > 0 && mi.Generation != gen) || !vold.IsReplicaOwner(sandboxID) && !volSandboxRunning(sandboxID)
 }
 
 // volSandboxRunning reports whether the sandbox's VM is on this host.
@@ -1660,7 +1667,7 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 		part := paths[i:min(i+chunk, len(paths))]
 		// A symlink's line gets "|<target>" appended; raw stays the stat
 		// part, which is what the guarded batch compares.
-		args := []string{"sh", "-c", `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`, "sh"}
+		args := []string{"sh", "-c", volStatAllScript, "sh"}
 		for _, p := range part {
 			args = append(args, g.abs(p))
 		}
@@ -1682,6 +1689,10 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 	}
 	return out, nil
 }
+
+// volStatAllScript stats each argument: "size|ino|type|mtime", with
+// "|<target>" appended for a symlink, or MISSING. It only reads.
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
 
 // volParseLocal reads one line of statAll's batched stat.
 func volParseLocal(line string) volLocal {
@@ -1741,6 +1752,11 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 	}
 	if timeout <= 0 {
 		return out, context.DeadlineExceeded
+	}
+	if vold.IsReplicaOwner(g.sandboxID) {
+		// A node replica has no VM: its filesystem is this host's
+		// (vol_replica_local.go).
+		return volLocalCall(ctx, g.root, r, body, timeout)
 	}
 	switch r.Op {
 	case "write_file", "replace_file", "stage_files":
