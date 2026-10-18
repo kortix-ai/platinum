@@ -291,6 +291,10 @@ else
   sent() { a tc -s qdisc show dev es0 | awk -v h="$1" '$1=="qdisc" {on=($3==h)} on && $1=="Sent" {print $4; exit}'; }
   if ! setup >"$T/ns.err" 2>&1; then
     fail "netns setup" "$(cat "$T/ns.err")"
+  elif ! command -v ping >/dev/null 2>&1 || ! a ping -c 1 -W 2 -q 198.51.100.2 >"$T/ping0.err" 2>&1; then
+    # CI's job containers are root but have no ping, or cannot pass ICMP across a veth: a
+    # check that cannot send a packet before the shaper exists cannot judge the shaper.
+    echo "  skip (no packet crosses the veth here before shaping: $(command -v ping >/dev/null 2>&1 && head -c 160 "$T/ping0.err" || echo 'ping not installed'))"
   elif ! a env -u PT_PUBLIC_EGRESS_MBIT PT_PUBLIC_EGRESS_MBIT=500 PT_HOST_ENV_FILE=/dev/null bash "$SCRIPT" >"$T/k.out" 2>&1; then
     fail "script on the real kernel" "$(cat "$T/k.out")"
   else
