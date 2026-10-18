@@ -20,7 +20,25 @@ import (
 // the root without following a symlink or crossing a mount, as the guest
 // agent and the replica's native verbs do (vol_replica_local.go), so a
 // tenant's symlink can never point a read or a write outside the replica.
-type HostFS struct{ Root string }
+//
+// A copy is not fsynced unless Sync is set, and on a node replica it must
+// not be. An fsync makes nothing more durable there: vold acknowledges a
+// flush at once (the volume's durability is its S3 commit). A daemon or
+// agent restart keeps the host's page cache, so a renamed copy is whole.
+// A host reboot discards the replica's uncommitted state altogether: vold
+// drops a mount from an earlier boot, and the replica reopens at its
+// committed head under a new epoch. The fsync only waited for the copy to
+// be written back through ublk and vold to disk, which took 100-200 ms
+// under load on Development and was all of the stream's p99. The cursor is
+// kept in step with that: FileCursors is stamped with the boot it was
+// written in, and an applier's cursor is keyed by the replica's epoch, so
+// no persisted cursor ever claims a copy the replica lost.
+type HostFS struct {
+	Root string
+	// Sync: fsync each copy before its rename (tests, and a filesystem
+	// whose own crash keeps state, which no node replica's is).
+	Sync bool
+}
 
 const resolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV
 
@@ -203,8 +221,10 @@ func (f HostFS) WriteTemp(p string, data []byte, m Meta) (string, Stat, error) {
 	if err := setMeta(fd, dfd, name, m); err != nil {
 		return fail(err)
 	}
-	if err := unix.Fsync(fd); err != nil {
-		return fail(err)
+	if f.Sync {
+		if err := unix.Fsync(fd); err != nil {
+			return fail(err)
+		}
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {

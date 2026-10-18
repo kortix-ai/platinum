@@ -935,3 +935,137 @@ func TestStreamHostShareLatency(t *testing.T) {
 	t.Logf("write on a -> visible on b, host share: p50 %s p90 %s p99 %s max %s",
 		lat[len(lat)/2], lat[len(lat)*9/10], lat[len(lat)*99/100], lat[len(lat)-1])
 }
+
+func TestACursorFromAnEarlierBootIsNotOne(t *testing.T) {
+	dir := t.TempDir()
+	(&FileCursors{Dir: dir, Stamp: "boot1"}).Save("vnr_X.e1", 42)
+	if v, ok := (&FileCursors{Dir: dir, Stamp: "boot1"}).Load("vnr_X.e1"); !ok || v != 42 {
+		t.Fatalf("same boot: %d %v", v, ok)
+	}
+	if _, ok := (&FileCursors{Dir: dir, Stamp: "boot2"}).Load("vnr_X.e1"); ok {
+		t.Fatal("a cursor of an earlier boot was taken")
+	}
+	// The stale file is gone: the same boot does not get it back either.
+	if _, ok := (&FileCursors{Dir: dir, Stamp: "boot1"}).Load("vnr_X.e1"); ok {
+		t.Fatal("the stale cursor came back")
+	}
+	// A cursor written before stamps (or torn) is not one either.
+	_ = os.WriteFile(filepath.Join(dir, "vnr_Y.e1.cursor"), []byte("7"), 0o600)
+	if _, ok := (&FileCursors{Dir: dir, Stamp: "boot1"}).Load("vnr_Y.e1"); ok {
+		t.Fatal("an unstamped cursor was taken")
+	}
+	_ = os.WriteFile(filepath.Join(dir, "vnr_Z.e1.cursor"), nil, 0o600)
+	if _, ok := (&FileCursors{Dir: dir, Stamp: "boot1"}).Load("vnr_Z.e1"); ok {
+		t.Fatal("an empty cursor was taken")
+	}
+}
+
+// Copies go in with no fsync. What a crash leaves, and what replay does:
+//
+//   - An agent or daemon restart keeps the page cache: every renamed copy is
+//     whole, the cursor (same boot) is taken, and a push delivered again is
+//     a no-op.
+//   - A host reboot takes the replica back to its commit, with any copy the
+//     stream put since possibly gone, older, or torn (empty) at its path, and
+//     the replica reopens at a new epoch in a new boot: the cursor is not
+//     taken, the stream starts again at the next push, and the applier never
+//     writes over a path that does not hold exactly the version an entry was
+//     based on. A path left behind that way is the change log's and the
+//     sync's to bring to head; a new path applies at once; nothing is ever
+//     handed over as the replica's own (no guest touched it).
+func TestCrashReplayWithoutFsync(t *testing.T) {
+	c := newCluster(t, 2)
+	a, b := c.reps[0], c.reps[1]
+	curDir := t.TempDir()
+	mk := func(boot string, epoch int, ver *Versions) *Applier {
+		return NewApplier(ApplierConfig{ReplicaID: b.id, CursorKey: fmt.Sprintf("%s.e%d", b.id, epoch), FS: b.fs, Versions: ver,
+			Target: b.tgt, Cursors: &FileCursors{Dir: curDir, Stamp: boot}, Read: c.reader(b.id)})
+	}
+	b.app = mk("boot1", 1, b.ver)
+	if b.fs.Sync {
+		t.Fatal("the test replica fsyncs")
+	}
+	// The replica's committed state: x and y.
+	a.write(t, "x", "x1")
+	a.write(t, "y", "y1")
+	a.settle()
+	c.hand(a, false)
+	committed := tree(t, b.root)
+	// Since the commit, the stream put x2, z and w on b.
+	a.write(t, "x", "x2")
+	a.write(t, "z", "z1")
+	a.write(t, "w", "w1")
+	a.settle()
+	c.hand(a, false)
+	if got := tree(t, b.root); got["z"] == "" || got["x"] == committed["x"] {
+		t.Fatalf("before the crash %v", got)
+	}
+
+	// 1. An agent restart (same boot, same epoch): the cursor holds; the
+	// same push again applies nothing.
+	b.app = mk("boot1", 1, NewVersions())
+	last := c.s.log[len(c.s.log)-1].Seq
+	r, err := b.app.Push(context.Background(), PushReq{ReplicaID: b.id, Epoch: 1, Prev: 0, Last: last, Entries: c.s.log})
+	if err != nil || r.Applied != 0 || r.Cursor != last {
+		t.Fatalf("after a restart %+v %v", r, err)
+	}
+
+	// 2. A host reboot: b is back at its commit (x1, y1), but its page cache
+	// had not written z back (z is gone) and w is torn (empty), and the
+	// replica reopens at epoch 2 in another boot.
+	_ = os.WriteFile(filepath.Join(b.root, "x"), []byte("x1"), 0o644)
+	_ = os.Remove(filepath.Join(b.root, "z"))
+	_ = os.WriteFile(filepath.Join(b.root, "w"), nil, 0o644)
+	beforeW, _ := b.fs.Lstat("w")
+	b.ver = NewVersions()
+	b.app = mk("boot2", 2, b.ver)
+	if c := b.app.Cursor(); c != 0 {
+		t.Fatalf("a rebooted replica kept its cursor %d", c)
+	}
+	delete(c.pushed, b.id) // the replica's push chain starts over
+	// The writer goes on: x and w edited again (based on the versions b lost),
+	// a new file v.
+	a.write(t, "x", "x3")
+	a.write(t, "w", "w2")
+	a.write(t, "v", "v1")
+	a.settle()
+	c.hand(a, false)
+	got := tree(t, b.root)
+	if got["v"] == "" {
+		t.Fatal("a new file did not apply after the reboot")
+	}
+	afterW, _ := b.fs.Lstat("w")
+	if !beforeW.Same(afterW) {
+		t.Fatal("the torn file was written over: its version is not the entry's base")
+	}
+	if xb, _ := os.ReadFile(filepath.Join(b.root, "x")); string(xb) != "x1" {
+		t.Fatalf("x is %q: written over a version the entry was not based on", xb)
+	}
+	// Nothing on b is handed over as its own: no guest changed it.
+	b.settle()
+	if ops := b.prod.Pending(10, 1<<20); len(ops) != 0 {
+		t.Fatalf("b handed over %v", ops)
+	}
+	// Its cursor, in the new boot, is where the stream has reached.
+	if cur := b.app.Cursor(); cur != c.s.log[len(c.s.log)-1].Seq {
+		t.Fatalf("cursor %d", cur)
+	}
+	// Once its sync brings head (the merge's x3, w2, z1), the stream goes on
+	// over them as for any copy the host knows.
+	for p, body := range map[string]string{"x": "x3", "w": "w2", "z": "z1"} {
+		_ = os.WriteFile(filepath.Join(b.root, p), []byte(body), 0o644)
+		st, _ := b.fs.Lstat(p)
+		for i := len(c.s.log) - 1; i >= 0; i-- {
+			if e := c.s.log[i]; e.Path == p && e.Op == "put" {
+				b.ver.Set(p, Version{Vid: e.Vid, At: st})
+				break
+			}
+		}
+	}
+	a.write(t, "x", "x4")
+	a.settle()
+	c.hand(a, false)
+	if xb, _ := os.ReadFile(filepath.Join(b.root, "x")); string(xb) != "x4" {
+		t.Fatalf("after the sync x is %q", xb)
+	}
+}
