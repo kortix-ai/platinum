@@ -6292,10 +6292,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'moves are available with node share', code: 'not_enabled' }, 409);
     }
     const to: import('../vol/nodeShareMove').MoveTargetSpec = toRaw === 'replica' ? 'replica' : { hostId: toRaw };
+    // A refusal for room on the target is retryable: say when.
+    const refused = (e: InstanceType<typeof nsm.MoveRefused>) => {
+      if (e.status === 503) c.header('Retry-After', '10');
+      return c.json({ error: e.message, code: e.code, ...(e.status === 503 ? { retryable: true } : {}) }, e.status);
+    };
     try {
       await nsm.planMove(sbx, to); // refuse up front, before anything changes
     } catch (e: any) {
-      if (e instanceof nsm.MoveRefused) return c.json({ error: e.message, code: e.code }, e.status);
+      if (e instanceof nsm.MoveRefused) return refused(e);
       throw e;
     }
     await audit(auth, 'sandbox.move', id, c);
@@ -6307,7 +6312,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!out) return c.json({ id, state: 'moving' }, 202);
     if ('e' in out) {
       const e = out.e;
-      if (e instanceof nsm.MoveRefused) return c.json({ error: e.message, code: e.code }, e.status);
+      if (e instanceof nsm.MoveRefused) return refused(e);
       return c.json({ error: `move failed: ${e?.message ?? e}`, code: 'move_failed' }, 409);
     }
     const r = out.r;
