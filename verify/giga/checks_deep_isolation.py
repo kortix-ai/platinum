@@ -20,8 +20,8 @@ import urllib.parse
 
 import gutil as g
 from checks_deep_account import (TMP, WORKER, Undo, call, expect, hide, mint, mutating, new_secret, new_webhook,
-                                 other_key, show, upload_worker, whoami)
-from core import Fail, check
+                                 other_key, refusal, show, upload_worker, whoami)
+from core import Fail, Skip, check
 
 Z = "01GIGAGIGAGIGAGIGAGIGAGIGA"
 
@@ -476,3 +476,85 @@ def reverse(ctx):
             bad.append(f"B's secret changed after A's calls ({c})")
         if bad:
             raise Fail("SEVERITY-1 isolation (A -> B): " + "; ".join(bad)[:1200])
+
+
+def _sweep(ctx, key=None, who="A"):
+    """POST /v1/sandboxes/sweep-failed as `who`: the documented {ok, swept, ids, kept} or Fail."""
+    code, b, _ = call(ctx, "POST", "/v1/sandboxes/sweep-failed", key=key)
+    b = expect(code, b, 200, f"org {who}'s sweep-failed")
+    ids, kept = b.get("ids"), b.get("kept")
+    if b.get("ok") is not True or not isinstance(ids, list) or not isinstance(kept, list) or b.get("swept") != len(ids):
+        raise Fail(f"org {who}'s sweep-failed answer is not {{ok: true, swept: n, ids: [n], kept: [...]}}: {show(b)}")
+    return ids, kept
+
+
+@check("isolation.sweep_failed_own_org_only", "isolation", serial=True)
+def sweep_failed_own_org_only(ctx):
+    """POST /v1/sandboxes/sweep-failed (the dashboard's "Clear failed") tombstones the CALLER's
+    unrestorable failed-start sandboxes and nothing else (sweepFailed.ts: on 2026-08-01 one click
+    destroyed 10 sandboxes across 4 orgs). Org A's sandbox is put in failed-start the way any user
+    can: its guest powers itself off, the VMM exits and the host reports the death. Then:
+      - A asking for all_orgs=true with an org key -> 403 forbidden, and A's box is untouched;
+      - org B sweeps -> 200 {ok, swept, ids, kept}: A's box is not among B's ids and still reads
+        failed-start, and every row B's answer keeps is B's own;
+      - A sweeps -> 200 with A's box among the swept ids (no backup, no stop-snapshot: nothing could
+        restore it) or, if it were restorable, among the kept with A's org; every kept row is A's;
+        a swept box is gone (404).
+    Serial: a sweep tombstones every unrestorable failed-start row of its org, so it must not race
+    a parallel check reading its own failed box. Never on prod (it would sweep a real workspace).
+    On Dev the host-agent reports the guest's power-off as a VMM death (one ch-died event a run)."""
+    mutating(ctx)
+    kb = other_key(ctx)
+    a_org, b_org = whoami(ctx).get("orgId"), whoami(ctx, key=kb).get("orgId")
+    if not a_org or not b_org or a_org == b_org:
+        raise Skip(f"needs two different orgs (A {a_org}, B {b_org})")
+    sid, _ = ctx.create()
+    # sysrq 'o' powers the guest off at once. The exec dies with the VM, so its own answer (a
+    # gateway error, typically) is not the contract under test; the sandbox's state is.
+    code, _, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "sync; echo o > /proc/sysrq-trigger", "timeout_ms": 10000},
+                         timeout=40, retry_503=False)
+    ctx.metric("poweroff_exec_code", code)
+    end, st = time.time() + 90, None
+    while time.time() < end:
+        st = g.state_of(ctx, sid)
+        if st not in ("running", None):
+            break
+        time.sleep(1)
+    if st == "running":
+        raise Fail(f"{sid}: its guest powered off, yet 90 s later it still reads running (a dead VM shown, and billed, as live)")
+    if st != "failed-start":
+        raise Skip(f"a guest power-off left the sandbox {st!r}, not failed-start: no failed box to sweep on this target")
+    code, b, _ = call(ctx, "POST", "/v1/sandboxes/sweep-failed?all_orgs=true")
+    refusal(code, b, 403, "an org key asking sweep-failed for all_orgs=true", want_code="forbidden")
+    if g.state_of(ctx, sid) != "failed-start":
+        raise Fail(f"a REFUSED all_orgs sweep still changed A's failed box (now {g.state_of(ctx, sid)!r})")
+    ids_b, kept_b = _sweep(ctx, key=kb, who="B")
+    ctx.metric("b_swept", len(ids_b))
+    sev1 = []
+    if sid in ids_b:
+        sev1.append(f"org B's sweep tombstoned org A's sandbox {sid}")
+    foreign = [k for k in kept_b if not isinstance(k, dict) or k.get("org_id") != b_org]
+    if foreign:
+        sev1.append(f"org B's sweep answer names {len(foreign)} kept row(s) of another org: {show(foreign[:2], 160)}")
+    if g.state_of(ctx, sid) != "failed-start":
+        sev1.append(f"after org B's sweep, A's failed box reads {g.state_of(ctx, sid)!r}")
+    if sev1:
+        raise Fail("SEVERITY-1 isolation: " + "; ".join(sev1))
+    ids_a, kept_a = _sweep(ctx, who="A")
+    ctx.metric("a_swept", len(ids_a))
+    ctx.metric("a_kept", len(kept_a))
+    foreign = [k for k in kept_a if not isinstance(k, dict) or k.get("org_id") != a_org]
+    if foreign:
+        raise Fail(f"SEVERITY-1 isolation: org A's sweep answer names kept rows of another org: {show(foreign[:2], 160)}")
+    mine = next((k for k in kept_a if k.get("id") == sid), None)
+    if mine:
+        if not mine.get("reason"):
+            raise Fail(f"A's failed box was kept as restorable without a reason: {show(mine)}")
+        ctx.note(f"{sid} was kept: {str(mine['reason'])[:120]}")
+        return
+    if sid not in ids_a:
+        raise Fail(f"org A's own unrestorable failed-start sandbox {sid} was neither swept nor kept "
+                   f"({len(ids_a)} swept, {len(kept_a)} kept): Clear failed leaves it behind")
+    code, gb, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+    if code != 404 and (gb or {}).get("state") != "deleted":
+        raise Fail(f"a swept sandbox still answers GET -> {code} state={(gb or {}).get('state')!r}")

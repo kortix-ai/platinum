@@ -47,7 +47,7 @@ The table is ranked by user impact. The **bench** column comes from the twin on
 | 14 | **Isolation** | victim slowdown while neighbours spin every host core and rewrite their disks | `load.noisy_neighbour` | none | 2 × 4 vCPU neighbours at 99.7 to 99.8% host CPU: CPU loop 1.14 to 1.24×, fsync'd 256 MB write 1.28 to 1.51×, exec RTT within noise. A create during the saturation was refused **503 no capacity (`cpu_saturated`)** after 27.7 s of retries, in both runs | | CPU loop ≤ 1.5×; a create on a saturated host gets placed elsewhere or fails fast |
 | 15 | **Correctness pass rate** | passing checks / applicable checks per target | all `kind=correctness` | `giga-prod.timer` every 15 min | see `giga.py summary` | prod-light: 4 boxes per run | 100% on prod-light; a regression blocks promotion |
 | 16 | **Real-flow pass rate** | user journeys passing end to end | `flow.*` | | | dev: 7/7 pass on a healthy template; `flow.agent_quick_session` FAILS on dev's default `pt-base` (eth0 down) | 100% |
-| 17 | **API coverage** | public operations exercised by a passing check | `giga.py coverage` | `api.platinum.dev/openapi.json` (308 public ops) | | dev, all runs: 293/308 (95%) | must not fall |
+| 17 | **API coverage** | public operations exercised by a passing check | `giga.py coverage` | `api.platinum.dev/openapi.json` (311 public ops) | | dev, all runs: 311/311 (100%, 2026-10-18; the last 16 are the CP's own meta, OAuth, install-bundle, E2B v2 and sweep-failed routes in `checks_meta.py` and friends) | must not fall |
 
 ## Flow step timings (dev, 2026-10-16)
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from checks_deep_account import mutating
 from core import Fail, Skip, check, clock
 import gutil
 
@@ -100,14 +102,15 @@ def _reg(ctx, cid):
         ctx.created += 1
 
 
-def _e2b_create(ctx, body, timeout=180):
-    """POST /api/e2b/sandboxes. A failed create is checked for a sandbox it made anyway
-    (tagged with a nonce), which is registered for cleanup and named in the Fail."""
+def _e2b_create(ctx, body, timeout=180, path=f"{E}/sandboxes"):
+    """POST /api/e2b/sandboxes (or path=/api/e2b/v2/sandboxes, where Python e2b >= 2.x posts). A
+    failed create is checked for a sandbox it made anyway (tagged with a nonce), which is
+    registered for cleanup and named in the Fail."""
     nonce = uuid.uuid4().hex[:10]
     body = {**body, "metadata": {"giga_run": ctx.run_id, "giga_nonce": nonce, **(body.get("metadata") or {})}}
     if ctx.created >= ctx.t.budget_sandboxes:
         raise Skip(f"budget: {ctx.t.budget_sandboxes} sandboxes per run on {ctx.t.name}")
-    code, b, ms = ctx.req("POST", f"{E}/sandboxes", body, timeout=timeout)
+    code, b, ms = ctx.req("POST", path, body, timeout=timeout)
     if code == 404 and isinstance(b, dict) and b.get("code") == "not_found":
         raise Skip("E2B compat is off on this target (flags.compat_e2b_enabled)")
     if code == 201 and isinstance(b, dict) and b.get("sandboxID"):
@@ -118,7 +121,7 @@ def _e2b_create(ctx, body, timeout=180):
     orphans = [x.get("sandboxID") for x in ls if isinstance(x, dict)] if isinstance(ls, list) else []
     for o in orphans:
         _reg(ctx, o)
-    raise Fail(f"e2b create -> HTTP {code}: {str(b)[:200]}" + (f"; the failed create still made {len(orphans)} running "
+    raise Fail(f"e2b create ({path}) -> HTTP {code}: {str(b)[:200]}" + (f"; the failed create still made {len(orphans)} running "
                                                                f"sandbox(es) {orphans} (billed, invisible to the caller)" if orphans else ""))
 
 
@@ -887,6 +890,110 @@ def e2b_rest(ctx):
     if not connect_resumed:
         raise Fail("POST /sandboxes/{id}/connect on a PAUSED sandbox did not resume it (still paused after 120s): the "
                    "E2B SDK's Sandbox.connect(id) — its documented way back to a paused sandbox — leaves it paused")
+
+
+def _e2b_safe(b):
+    """An E2B answer with its envd/traffic credentials removed, for a Fail message."""
+    if not isinstance(b, dict):
+        return str(b)[:200]
+    return str({k: ("<redacted>" if "token" in k.lower() else v) for k, v in b.items()})[:200]
+
+
+@check("compat.e2b_v2_create_connect", "compat", cost="heavy")
+def e2b_v2_create_connect(ctx):
+    """The v2 paths the Python e2b SDK (>= 2.x) posts to. POST /api/e2b/v2/sandboxes makes a RUNNING
+    sandbox (201 with every field Sandbox.create() reads; envVars reach the guest) that runs a
+    command. POST /api/e2b/v2/sandboxes/{id}/connect on it answers 200 with the same id and fresh
+    envd credentials; on a PAUSED one it answers 201 and the box runs again with its files
+    (Sandbox.connect(id) is E2B's documented way back to a paused sandbox); for an unknown id it
+    is a typed 404 {code: 404, message}. The envd token is never printed. Never on prod."""
+    mutating(ctx)
+    t0 = clock()
+    b, ms = _e2b_create(ctx, {"templateID": ctx.t.template, "timeout": 600, "envVars": {"GIGA_E2": "v2"}},
+                        path=f"{E}/v2/sandboxes")
+    sid = b["sandboxID"]
+    ctx.time("e2b_v2_create_http", ms)
+    miss = [k for k in ("sandboxID", "templateID", "clientID", "envdVersion", "envdAccessToken", "domain") if k not in b]
+    if miss:
+        raise Fail(f"POST /v2/sandboxes response lacks {miss}: {_e2b_safe(b)}")
+    g = _ewait(ctx, sid, {"running"}, timeout=60)
+    ctx.time("e2b_v2_create_to_running", (clock() - t0) * 1000)
+    out, _, _ = ctx.exec(sid, "echo $GIGA_E2; echo kept > /root/giga-e2b-v2.txt && sync && cat /root/giga-e2b-v2.txt")
+    if out.split() != ["v2", "kept"]:
+        raise Fail(f"a v2-created sandbox does not run a command with its envVars: stdout {out[:80]!r} (wanted 'v2', 'kept')")
+    code, c, ms = ctx.req("POST", f"{E}/v2/sandboxes/{sid}/connect", {"timeout": 900}, timeout=120)
+    ctx.time("e2b_v2_connect_running", ms)
+    if code != 200 or not isinstance(c, dict) or c.get("sandboxID") != sid or not c.get("envdAccessToken"):
+        raise Fail(f"POST /v2/sandboxes/{{id}}/connect on a RUNNING sandbox -> HTTP {code}: {_e2b_safe(c)} "
+                   "(wanted 200, the same sandboxID and envd credentials)")
+    g2 = _ewait(ctx, sid, {"running"}, timeout=30)
+    if g2.get("endAt") == g.get("endAt"):
+        ctx.note(f"connect {{timeout: 900}} did not move endAt ({g.get('endAt')})")
+    code, r, _ = ctx.req("POST", f"{E}/sandboxes/{sid}/pause", timeout=240)
+    if code != 204:
+        raise Fail(f"pause -> HTTP {code}: {str(r)[:160]}")
+    _ewait(ctx, sid, {"paused"})
+    t0 = clock()
+    code, c, ms = ctx.req("POST", f"{E}/v2/sandboxes/{sid}/connect", {"timeout": 600}, timeout=240)
+    ctx.time("e2b_v2_connect_resume", ms)
+    if code != 201 or not isinstance(c, dict) or c.get("sandboxID") != sid:
+        raise Fail(f"POST /v2/sandboxes/{{id}}/connect on a PAUSED sandbox -> HTTP {code}: {_e2b_safe(c)} "
+                   "(wanted 201 and the sandbox resumed: the Python SDK's Sandbox.connect(id) cannot get back to it)")
+    _ewait(ctx, sid, {"running"}, timeout=60)
+    ctx.time("e2b_v2_connect_to_running", (clock() - t0) * 1000)
+    out, _, _ = ctx.exec(sid, "cat /root/giga-e2b-v2.txt")
+    if out.strip() != "kept":
+        raise Fail(f"after connect resumed it, the sandbox lost a file written before the pause: {out[:60]!r}")
+    code, nb, _ = ctx.req("POST", f"{E}/v2/sandboxes/01zzzzzzzzzzzzzzzzzzzzzzzz/connect", {}, retry_503=False)
+    if code != 404 or not (isinstance(nb, dict) and nb.get("code") == 404 and nb.get("message")):
+        raise Fail(f"POST /v2/sandboxes/<unknown>/connect -> HTTP {code}: {str(nb)[:120]} (wanted {{code: 404, message}})")
+    code, r, _ = ctx.req("DELETE", f"{E}/sandboxes/{sid}", timeout=120)
+    if code != 204:
+        raise Fail(f"kill a v2-created sandbox -> HTTP {code}: {str(r)[:160]}")
+
+
+@check("compat.daytona_config", "compat", cost="light")
+def daytona_config(ctx):
+    """GET /api/daytona/config, which both Daytona SDKs read before Sandbox.getMetrics(): served with
+    NO key (like Daytona's own) and the same with one (nothing tenant-specific in it), 200 with
+    every field the Python client's DaytonaConfiguration model requires, typed as it validates
+    them. proxyToolboxUrl is this API's own /api/daytona/toolbox as the caller reaches it (an
+    http:// URL behind Cloudflare breaks every SDK process/fs call); defaultSnapshot is a template
+    a create can name; maxAutoArchiveInterval is the native 365-day cap in minutes. A pure read."""
+    code, body, _ = _raw(ctx, "GET", f"{D}/config", auth=False)
+    cfg = gutil.jbody(body)
+    if code == 404 and isinstance(cfg, dict) and cfg.get("code") == "not_found":
+        raise Skip("Daytona compat is off on this target (flags.compat_daytona_enabled)")
+    if code != 200 or not isinstance(cfg, dict):
+        raise Fail(f"GET {D}/config without a key -> HTTP {code}: {body[:160]!r} (the SDKs' getMetrics() throws on it)")
+    types = {"version": str, "oidc": dict, "linkedAccountsEnabled": bool, "announcements": dict, "proxyTemplateUrl": str,
+             "proxyToolboxUrl": str, "defaultSnapshot": str, "dashboardUrl": str, "maxAutoArchiveInterval": int,
+             "maintananceMode": bool, "environment": str}
+    bad = [f"{k}: {type(cfg.get(k)).__name__}, wanted {t.__name__}" for k, t in types.items()
+           if not isinstance(cfg.get(k), t) or (t is int and isinstance(cfg.get(k), bool))]
+    bad += [f"oidc.{k} missing" for k in ("issuer", "clientId", "audience") if not isinstance((cfg.get("oidc") or {}).get(k), str)]
+    if bad:
+        raise Fail(f"GET {D}/config does not validate as DaytonaConfiguration: " + "; ".join(bad))
+    want_tb = ctx.t.api.rstrip("/") + f"{D}/toolbox"
+    if cfg["proxyToolboxUrl"] != want_tb:
+        raise Fail(f"proxyToolboxUrl {cfg['proxyToolboxUrl']!r}, wanted {want_tb!r}: the SDK sends every toolbox call there")
+    if cfg["maxAutoArchiveInterval"] != 365 * 1440:
+        raise Fail(f"maxAutoArchiveInterval {cfg['maxAutoArchiveInterval']} min, wanted {365 * 1440} (the native 365-day cap)")
+    if cfg["maintananceMode"]:
+        ctx.note("the config says maintananceMode=true: the SDKs refuse to work against it")
+    code2, body2, _ = _raw(ctx, "GET", f"{D}/config")
+    if code2 != 200 or gutil.jbody(body2) != cfg:
+        raise Fail(f"GET {D}/config with the org's key -> HTTP {code2}, differs from the keyless answer: "
+                   "the deployment config carries something tenant-specific")
+    if re.search(rb"pt_live_[A-Za-z0-9]|htok_[A-Za-z0-9]|sk_live_", body):
+        raise Fail(f"GET {D}/config (public, no key) carries a credential-shaped value")
+    tpl = cfg["defaultSnapshot"]
+    code, ts, _ = ctx.req("GET", "/v1/templates")
+    names = {t.get("name") for t in (ts if isinstance(ts, list) else (ts or {}).get("templates") or [])} if code == 200 else set()
+    if tpl != "pt-base" and tpl not in names:  # pt-base is the always-accepted default alias (defaultTemplate.ts)
+        raise Fail(f"defaultSnapshot {tpl!r} is neither the pt-base alias nor a template this org can list: "
+                   "an SDK create that names no snapshot gets a 404")
+    ctx.metric("environment", cfg["environment"])
 
 
 # ---------------------------------------------------------------- contracts across surfaces
