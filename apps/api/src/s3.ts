@@ -47,6 +47,30 @@ export function peerS3Cfg(): S3Cfg | null {
   };
 }
 
+/**
+ * A presigned URL for one object (SigV4 query signing, path-style, the payload
+ * unsigned so the holder may PUT any body).
+ *
+ * NOT Bun's S3Client.presign(): it puts the access key into X-Amz-Credential
+ * without percent-encoding it, and signs that raw form. S3 canonicalizes the
+ * query with every reserved byte encoded, so any key holding one gets
+ * 403 SignatureDoesNotMatch. Scaleway's documented `<access key>@<project id>`
+ * form, which the bench lane runs because its key's preferred project is a
+ * different one, holds an `@`: every presigned build-context upload there was
+ * a 403 (giga template.deep.from_build_context / from_patch, 2026-10-17), while
+ * header-signed calls with the same key worked. aws4fetch (already a
+ * dependency, casGC.ts) encodes per RFC 3986. Imported lazily like there.
+ */
+export async function presignObjectUrl(cfg: S3Cfg, key: string, opts: { method: 'GET' | 'PUT'; expiresIn: number }): Promise<string> {
+  const { AwsClient } = await import('aws4fetch');
+  const aws = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3' });
+  const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
+  const url = new URL(`${cfg.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(cfg.bucket)}/${enc(key)}`);
+  url.searchParams.set('X-Amz-Expires', String(Math.max(1, Math.floor(opts.expiresIn))));
+  const signed = await aws.sign(url.toString(), { method: opts.method, aws: { signQuery: true } });
+  return signed.url.toString();
+}
+
 export function makeClient(cfg: S3Cfg): any {
   return new (Bun as any).S3Client({
     bucket: cfg.bucket,

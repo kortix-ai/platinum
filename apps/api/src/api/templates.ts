@@ -30,6 +30,7 @@ import { requestTemplateMaterialization } from '../templatePrewarm';
 import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
+import { s3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
@@ -1073,18 +1074,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
     const regional = await regionalCreate(c, body.region, true);
     if (regional) return regional;
-    const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
-    const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
-    if (!bucket || !endpoint || !access || !secret) {
+    const s3 = s3Cfg();
+    if (!s3) {
       return c.json({ error: 'from-build requires object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
     }
     const contextS3Key = `build-contexts/${ulid()}.tar.gz`;
-    const s3 = new (Bun as any).S3Client({
-      bucket, endpoint: `https://${endpoint}`, region: process.env.PT_S3_REGION ?? 'us-east-1',
-      accessKeyId: access, secretAccessKey: secret,
-    });
     // 1h to upload — generous for a multi-100MB context over a slow link.
-    const uploadUrl = s3.presign(contextS3Key, { method: 'PUT', expiresIn: 3600 });
+    // presignObjectUrl, not Bun's presign(): that one 403s for an access key
+    // holding a reserved character (Scaleway's key@project form), see s3.ts.
+    const uploadUrl = await presignObjectUrl(s3, contextS3Key, { method: 'PUT', expiresIn: 3600 });
     await audit(c, 'template.upload_presigned', { resourceType: 'template',
       metadata: { context_s3_key: contextS3Key } });
     return c.json({ context_s3_key: contextS3Key, upload_url: uploadUrl });
