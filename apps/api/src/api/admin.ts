@@ -2316,6 +2316,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const logical = out.reduce((a, v) => a + Number(v.logical_bytes), 0);
     const unique = out.reduce((a, v) => a + Number(v.unique_bytes), 0);
+    // A sweep run here reclaims and bills like the daily one: audited as gc/run is.
+    await auditRaw({
+      orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.storage.read', resourceType: 'volume', resourceId: orgId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { volumes: out.length, sweep: body.data.sweep, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
     return c.json({ org_id: orgId, sweep, volumes: out, totals: { logical_bytes: logical, unique_bytes: unique, ratio: unique ? +(logical / unique).toFixed(2) : null } });
   })
 
