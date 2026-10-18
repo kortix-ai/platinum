@@ -19,8 +19,15 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 
 - **Targets:** `twin`, `lane` and `dev` (small scale) only. **Never `prod`**: the API rejects it, and the runner refuses it again.
 - **Locks:** every run takes its lane's lock (`twin-run` / `lane-run`) with a bounded wait. It never preempts a rating, the suite or another run. A queued run shows as `waiting for <lock holder>`. On the lane a waiting run registers in `/run/giga-lane.waiters`, so background plans yield to it between their items, as they do for any `lane-run` caller.
-- **Duration:** capped at 30 min per run. The runner enforces it with SIGINT, then SIGKILL after 2 min, and the cleanup always runs.
-- **Cleanup:** every sandbox is tagged `giga_run=<run id>` and swept at the end. Chaos faults (C15–C20) restore the environment in `finally`.
+- **Duration:** capped at 30 min per run. The runner enforces it with SIGINT, then SIGKILL after 10 min (`TimeoutStopSec=600`: cooldown, teardown and the sweep), and the cleanup always runs.
+- **Cleanup (leave nothing behind):**
+  - every create is tagged `metadata.giga_run=<run id>` and named `<run id>-<8 hex>` (`core.tag_create`, in `Ctx.req` itself, so no helper can skip it). A fork child cannot be tagged (the API sets its metadata to `{forkedFrom, snapshotId}`), so every box id the run is handed back goes to `born.jsonl`, and a box forked from a run box is the run's too;
+  - before its first create the run records every org it can reach in `status.json` (`org_keys`: the target's own key, `meta.org_key_files`, `meta.other_key_file`, as key *files*);
+  - on every end (done, stopped, failed, an exception) the runner lists each of those orgs, deletes the run's boxes, waits until no list shows them and records `leaked` (boxes still alive) and `cleanup` in the summary, while it still holds the lane lock;
+  - a runner that never got that far (a SIGKILL after `TimeoutStopSec`, OOM, a reboot, or the API down while it ran) is swept by the API once its unit is gone, at the API's startup too (`loadlab.py recover_once`, every 30 s): the result is `after_exit` in the status and the summary. Every finished run gets that post-exit sweep once, so a straggler a daemon thread made after the runner's own sweep is caught too;
+  - a delete the API refuses (429 while C6 holds the org at its write limit) keeps the box on the books and is retried. On 2026-10-18 two lane runs left 62 boxes up (C6 churn and C1 creates whose DELETE drew 429 six times); the old end-of-run sweep only asserted, so it named them in a string and deleted nothing.
+  - Chaos faults (C15–C20) restore the environment in `finally`.
+- **Guard:** the nightly lists every org of the target and fails on any box of a finished run still up 10 min after the run ended (`loadlab_nightly.py --leak-check` runs it alone).
 - **Intensity:** bounded per target (`scale`: small for Dev, normal for the twin, large for the lane). The API clamps it.
 - **Auth:** a bearer token from `/etc/giga/loadlab.token` (mode 600) on the bench CP. The panel backend holds it and proxies; the browser never sees it. Requests are rate-limited, and every start/stop is written to an audit log (`/var/lib/giga/loadlab/audit.jsonl`).
 
@@ -86,8 +93,13 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
  "checks": {"exec.rtt": {"pass": 41, "fail": 0}, "lifecycle.create_exec_delete": {"pass": 18, "fail": 2, "last_fail": "..."}},
  "load":   {"achieved_ops_s": 40.8, "p99_ms": {...}, "shed_pct": 2.7, "err_pct": 0.0},
  "peaks":  {"host_cpu": 0.99, "cp_loop_lag_ms": 38},
- "state_loss": 0, "leaked": 0}
+ "state_loss": 0, "leaked": 0,
+ "cleanup": {"by": "runner", "swept": 3, "leaked": 0, "left": [], "unverified": [],
+             "orgs": {"lane:lane-org-04.key": {"swept": 2, "left": 0}}, "created_by_org": {"lane:lane-org-04.key": 41}}}
 ```
+
+- `leaked`: boxes of this run still alive after its sweep (an integer; `null` if the sweep itself failed). `cleanup.swept` counts the boxes the sweep had to delete because a generator or workflow left them: not a leak, but a sign of a refused delete.
+- `after_exit`: the API's post-exit sweep (same shape, plus `attempts`, `done`); after a SIGKILL it is the only cleanup the run had.
 
 ## API response shapes (as built)
 
@@ -166,11 +178,13 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - A night is compared with the previous night of the same preset **on the same target**. On a preset's first night every ✗ counts as a regression.
 - `latest.json` gives each ✗ and each failed run a plain-language `why`, e.g. *"W5 interactive terminal ✗ in 3 of 3 reps: went silent for 2.1 s (budget 1.0 s) at 02:32:01 UTC: <the leg it was spent in>"*. A run on an unhealthy host says `SUSPECT` and names the host.
 - `--rebuild <date> [--suspect "…"]` re-derives a night's report from its runs without alerting.
+- **Leak guard:** after the battery (and at least 10 min after its last run ended), every org giga holds a key for on the target is listed; any box of a finished run (tagged with its id, named after it, in its `born.jsonl`, or forked from one of those) still up 10 min after the run ended is a regression, whatever that run's summary says. An `ll-` box of a run the API does not list counts once its id is 6 h old. `leaked > 0` in a summary is a regression for every run state, not only `done`.
 
 ## Storage
 
 Each run lives under `/var/lib/giga/loadlab/<id>/`:
-- `spec.json`, `status.json`;
+- `spec.json`, `status.json` (with `org_keys`, `cleanup`, `after_exit`);
+- `born.jsonl`: every box id the run was handed back (create, fork, clone, restore), with its org;
 - `series.jsonl`: one line per second, the shape above;
 - `events.jsonl`, `summary.json`;
 - `giga.jsonl`: raw result rows, so `giga.py report` works on a run.

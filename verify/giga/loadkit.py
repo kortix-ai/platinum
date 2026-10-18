@@ -717,7 +717,8 @@ class Orgs(list):
         for c in self[1:]:
             for sid in list(c.sandboxes):
                 try:
-                    c.delete(sid)
+                    if c.delete(sid) in GONE:
+                        c.sandboxes.remove(sid)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -730,6 +731,130 @@ class Orgs(list):
 
 
 # ----------------------------------------------------------------------------- leave nothing behind
+
+GONE = (200, 202, 204, 404)   # a DELETE answered with one of these: the box is gone or going
+# A run id: giga's 20261016T140222-6d378c, the Load Lab's ll-20261018T121207-f5c9. A box name
+# that starts with one (optionally after "giga-") belongs to that run: core.tag_create names every
+# Load Lab box <run id>-<8 hex>.
+_NAME_RUN = re.compile(r"^(?:giga-)?((?:ll-)?\d{8}t\d{6}-[0-9a-f]+)(?:-|$)")
+
+
+_RUN_TS = re.compile(r"^(?:giga-)?(?:ll-)?(\d{8}[Tt]\d{6})")
+
+
+def run_started(run_id):
+    """The UTC epoch in a run id (20261016T140222-6d378c, ll-20261018T121207-f5c9), or None."""
+    m = _RUN_TS.match(str(run_id or ""))
+    if not m:
+        return None
+    import calendar
+    return calendar.timegm(time.strptime(m.group(1).upper(), "%Y%m%dT%H%M%S"))
+
+
+def run_of(box):
+    """The giga run a sandbox row belongs to: metadata.giga_run, else the run id its name starts
+    with, else None."""
+    run = (box.get("metadata") or {}).get("giga_run")
+    if run:
+        return str(run)
+    m = _NAME_RUN.match(str(box.get("name") or "").lower())
+    return m.group(1) if m else None
+
+
+def _parent(box):
+    return (box.get("metadata") or {}).get("forkedFrom") or box.get("forked_from_id") or box.get("parent_id")
+
+
+def run_boxes(rows, run_id, born=()):
+    """The rows of one org's sandbox list that belong to run_id: tagged with it (metadata.giga_run
+    or the name), listed in born (every id the run's clients were handed back), or forked from one
+    of those. A fork child carries the API's {forkedFrom, snapshotId} metadata, never ours."""
+    born, low = set(born or ()), str(run_id).lower()
+    hit = {r.get("id") for r in rows if r.get("id") in born or str(run_of(r) or "").lower() == low}
+    grew = True
+    while grew:
+        grew = False
+        for r in rows:
+            p = _parent(r)
+            if r.get("id") not in hit and p and (p in hit or p in born):
+                hit.add(r.get("id"))
+                grew = True
+    return [r for r in rows if r.get("id") in hit]
+
+
+def key_files(cfg, name=""):
+    """[(label, key_file)] of every key giga holds for one target (its targets.json entry): its own
+    key, meta.org_key_files and meta.other_key_file. A run's boxes can only be in these orgs, so a
+    sweep that lists all of them sees everything a run made. Labels match aggressor_orgs()."""
+    meta = cfg.get("meta") or {}
+    out = []
+    if cfg.get("key_file"):
+        out.append((name or "main", cfg["key_file"]))
+    for path in list(meta.get("org_key_files") or []) + ([meta["other_key_file"]] if meta.get("other_key_file") else []):
+        out.append((f"{name}:{os.path.basename(path)}", path))
+    seen, uniq = set(), []
+    for label, path in out:
+        if path not in seen:
+            seen.add(path)
+            uniq.append((label, path))
+    return uniq
+
+
+def clients(api, keys, run_id):
+    """[(label, Ctx)] for [(label, key_file)]: a fresh, untapped client per org (a key read from
+    its file, never printed). An unreadable file is skipped; a key seen twice is listed once."""
+    out, seen = [], set()
+    for label, path in keys:
+        try:
+            key = open(os.path.expanduser(path)).read().strip()
+        except OSError:
+            continue
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append((label, core.Ctx(core.Target(name=label, api=api.rstrip("/"), key=key), run_id)))
+    return out
+
+
+def reap(orgs, run_id, settle_s=180, born=(), step_s=5.0):
+    """Delete everything run_id left in these orgs ([(label, Ctx)]) and wait until no list shows
+    it. sweep() only ASSERTS; this is the cleanup a run's end owes. A delete the API refuses (429
+    while a tenant flood has the org at its write limit, 409, 5xx) is retried on the next pass, so
+    a refused delete can no longer drop a box from the books, which is how 62 boxes outlived two
+    lane runs on 2026-10-18 (every one tagged; aggressors.rm gave up after six 429s).
+    Returns {"leaked": boxes still listed, "swept": deleted here, "left": [...], "unverified":
+    [orgs whose list failed], "orgs": {label: {"swept", "left"[, "error"]}}}."""
+    deadline = time.time() + settle_s
+    deleted, per = set(), {label: {"swept": 0, "left": 0} for label, _ in orgs}
+    while True:
+        left, unverified = [], []
+        for label, c in orgs:
+            o = per[label]
+            rows, code = _list_all(c, "/v1/sandboxes")
+            if code != 200:
+                unverified.append(label)
+                o["error"] = f"list HTTP {code}"
+                continue
+            o.pop("error", None)
+            mine = [r for r in run_boxes(rows, run_id, born) if r.get("state") != "deleted"]
+            o["left"] = len(mine)
+            limited = False
+            for r in mine:
+                left.append(f"{label}:{r.get('id')}:{r.get('state')}")
+                if r.get("state") == "deleting" or limited:
+                    continue
+                dc, _, _ = c.req("DELETE", f"/v1/sandboxes/{r.get('id')}", timeout=60, retry_429=False)
+                if dc in GONE:
+                    if r.get("id") not in deleted:
+                        deleted.add(r.get("id"))
+                        o["swept"] += 1
+                elif dc == 429:
+                    limited = True   # the org is at its write limit: the next pass retries
+        if (not left and not unverified) or time.time() >= deadline:
+            break
+        time.sleep(step_s)
+    return {"leaked": len(left), "swept": len(deleted), "left": left[:50], "unverified": unverified, "orgs": per}
+
 
 def _list_all(ctx, path):
     rows, offset = [], 0
@@ -762,9 +887,8 @@ def sweep(ctx, settle_s=60, clients=None):
         leaked = {"sandboxes": [], "templates": [], "keys": []}
         for c in clients:
             rows, _ = _list_all(c, "/v1/sandboxes")
-            leaked["sandboxes"] += [f"{r.get('id')}:{r.get('state')}" for r in rows
-                                    if (r.get("metadata") or {}).get("giga_run") == run
-                                    and r.get("state") not in ("deleted", "deleting")]
+            leaked["sandboxes"] += [f"{r.get('id')}:{r.get('state')}" for r in run_boxes(rows, run)
+                                    if r.get("state") not in ("deleted", "deleting")]
             trows, _ = _list_all(c, "/v1/templates")
             leaked["templates"] += [str(r.get("name")) for r in trows if low in str(r.get("name", "")).lower()
                                     and r.get("state") not in ("deprecated", "deleted", "failed")]
@@ -980,8 +1104,8 @@ class aggressor:
         for c in (self.orgs or []):
             for sid in list(c.sandboxes):
                 try:
-                    c.delete(sid)
-                    c.sandboxes.remove(sid)
+                    if c.delete(sid) in GONE:   # a refused delete keeps the box on the books for the run's sweep
+                        c.sandboxes.remove(sid)
                 except Exception:  # noqa: BLE001
                     pass
 

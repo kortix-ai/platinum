@@ -9,8 +9,16 @@ spec.json, status.json, series.jsonl, events.jsonl, summary.json, giga.jsonl, te
 
 Safety (LOADLAB.md, hard): targets twin | lane | dev only (prod is refused here too); every run
 takes its lane's lock with a bounded wait and never preempts; the load phase is capped at 30 min
-(SIGINT -> cleanup; systemd SIGKILLs 2 min later); every box is tagged giga_run=<id> and swept;
-chaos faults restore in finally (aggressors.py); intensity is clamped per target.
+(SIGINT -> cleanup; systemd SIGKILLs 10 min later); chaos faults restore in finally (aggressors.py);
+intensity is clamped per target.
+
+Leave nothing behind: every create is tagged metadata.giga_run=<id> and named <id>-<hex>
+(core.tag_create), every box the run is handed back is written to born.jsonl, and the orgs the
+run can reach are recorded in status.json (org_keys) before its first create. Whatever way the
+run ends (done, stopped, failed, an exception), reap_run() lists every one of those orgs, deletes
+the run's boxes, waits until no list shows them and records `leaked` (boxes still alive) in the
+summary. A runner that never got that far (SIGKILL, OOM, a reboot) is reaped by the API
+(loadlab.py recover_once) once its unit is gone, at the API's startup too.
 """
 from __future__ import annotations
 
@@ -28,7 +36,7 @@ import traceback
 
 import core
 import loadkit as lk
-from core import Fail, Skip
+from core import Skip
 
 ROOT = os.environ.get("GIGA_LOADLAB_DIR", "/var/lib/giga/loadlab")
 TARGETS = {  # Load Lab name -> (targets.json name, lock, owner file, base intensity, max mix rate_x)
@@ -259,6 +267,104 @@ class RunDir:
                 fh.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+# ============================================================================= leave nothing behind
+
+REAP_SETTLE_S = 180
+
+
+def _jread(path, default=None):
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        return default
+
+
+def _jwrite(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, default=str)
+    os.replace(tmp, path)
+
+
+def run_orgs(st, spec):
+    """(api, [(org, key_file)]) a run can reach: what it recorded in status.json before its first
+    create, else (a run from before that record) every key giga holds for its target."""
+    if st.get("org_keys") and st.get("api"):
+        return st["api"], [(o["org"], o["key_file"]) for o in st["org_keys"]]
+    target = (spec or {}).get("target") or st.get("target")
+    if target not in TARGETS:
+        return None, []
+    cfg = _target_cfg(target)
+    return cfg.get("api"), lk.key_files(cfg, TARGETS[target][0])
+
+
+def born_of(run_dir):
+    """{sid: org} of every box the run was handed back (born.jsonl)."""
+    out = {}
+    try:
+        for line in open(os.path.join(run_dir, "born.jsonl")):
+            try:
+                r = json.loads(line)
+                out[r["sid"]] = r.get("org")
+            except (ValueError, KeyError):
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def reap_run(run_dir, by="runner", settle_s=REAP_SETTLE_S, rd=None):
+    """Sweep every org a run could reach: delete each box tagged with its id (metadata or name),
+    each box it was handed back (born.jsonl) and their fork children; wait until no list shows
+    them; record the result as status.cleanup (by the runner) or status.after_exit (by the API
+    once the runner is gone), and `leaked` (boxes still alive) in the summary.
+    rd: the runner's own RunDir (its in-memory status is the one that gets written)."""
+    rid = os.path.basename(run_dir.rstrip("/"))
+    st = (rd.status if rd else _jread(os.path.join(run_dir, "status.json"), {})) or {}
+    spec = _jread(os.path.join(run_dir, "spec.json"), {}) or {}
+    api, keys = run_orgs(st, spec)
+    if not api or not keys:
+        res = {"leaked": None, "swept": 0, "error": "no target or keys recorded for this run"}
+    elif "api.platinum.dev" in api or (spec.get("target") or st.get("target")) not in TARGETS:
+        res = {"leaked": None, "swept": 0, "error": f"refused: {api} is not a Load Lab target"}   # prod: never
+    else:
+        born = born_of(run_dir)
+        res = lk.reap(lk.clients(api, keys, rid), rid, settle_s=settle_s, born=born)
+        made = {}
+        for org in born.values():
+            made[org] = made.get(org, 0) + 1
+        res["created_by_org"] = made
+    res.update(by=by, at=round(time.time(), 1))
+    kv = {}
+    if by == "runner":
+        kv["cleanup"] = res
+    else:
+        prev = st.get("after_exit") or {}
+        res["attempts"] = int(prev.get("attempts") or 0) + 1
+        clean = res.get("leaked") == 0 and not res.get("unverified")
+        res["done"] = clean or res["attempts"] >= 3 or bool(res.get("error"))   # else retried in 10 min
+        kv["after_exit"] = res
+        if not st.get("cleanup"):
+            kv["cleanup"] = res
+    leaked = res.get("leaked")
+    kv["summary"] = {**(st.get("summary") or {}), "leaked": leaked}
+    if rd:
+        rd.set(**kv)
+    else:
+        cur = _jread(os.path.join(run_dir, "status.json"), {}) or {}
+        cur.update(kv, updated=time.time())
+        _jwrite(os.path.join(run_dir, "status.json"), cur)
+    sp = os.path.join(run_dir, "summary.json")
+    sm = _jread(sp) or {"id": rid, "target": spec.get("target"), "label": spec.get("label"), "partial": True}
+    sm["leaked"] = leaked
+    if by == "runner" or not sm.get("cleanup"):
+        sm["cleanup"] = res
+    if by != "runner":
+        sm["after_exit"] = res
+    _jwrite(sp, sm)
+    return res
 
 
 # ============================================================================= request tap
@@ -746,6 +852,35 @@ class Run:
         self._fault_seen = {}
         self._err_seen = {}
         self.host_health, self.suspect = {}, []   # host_health() at setup; suspect: why grades may not be the platform's
+        self.idle = None            # W16's IdleBoxes, torn down on every exit path
+        self.cleanup = None         # reap_run()'s result once the run's orgs were swept
+        self._born_lock = threading.Lock()
+
+    # ---- every box the run was handed back (core.BORN_HOOK)
+    def _born(self, c, sid):
+        if c.run_id != self.id:
+            return
+        with self._born_lock, open(self.rd.path("born.jsonl"), "a") as fh:
+            fh.write(json.dumps({"t": round(time.time(), 3), "sid": sid, "org": c.t.name}) + "\n")
+
+    def _cleanup(self):
+        """Sweep every org the run could reach, once. Runs while the lane lock is still held, so
+        the next run starts on a clean target."""
+        if self.cleanup is None:
+            self.rd.event("phase", state=self.rd.status.get("state"), phase="cleanup")
+            try:
+                self.cleanup = reap_run(self.rd.dir, by="runner", rd=self.rd)
+            except Exception as e:  # noqa: BLE001 — the API's recovery reaps it again after exit
+                self.cleanup = {"leaked": None, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+                self.rd.event("error", message=f"cleanup: {self.cleanup['error']}")
+            c = self.cleanup
+            if c.get("swept"):
+                self.rd.event("note", message=f"cleanup deleted {c['swept']} box(es) the generators and workflows left",
+                              cleanup={k: c.get(k) for k in ("swept", "orgs")})
+            if c.get("leaked") or c.get("unverified"):
+                self.rd.event("error", message=f"leak: {c.get('leaked')} box(es) still listed after the sweep "
+                                               f"({', '.join(c.get('left') or [])[:300]}); unverified orgs: {c.get('unverified')}")
+        return self.cleanup
 
     # ---- signals
     def on_signal(self, signum, _frame):
@@ -872,6 +1007,12 @@ class Run:
         tm = None
         agg_orgs, ctx = [], None
         try:
+            # Before the first create: the orgs this run can reach (key FILES, never keys) and a
+            # record of every box it is handed back. reap_run() — here or in the API's recovery
+            # after a SIGKILL — sweeps exactly these.
+            cfg = _target_cfg(target)
+            rd.set(api=cfg.get("api"), org_keys=[{"org": lbl, "key_file": kf} for lbl, kf in lk.key_files(cfg, tname)])
+            core.BORN_HOOK = self._born
             _load_all()
             import checks_continuity as cc
             base_t = core.Target.load(tname)
@@ -921,13 +1062,13 @@ class Run:
                     v.teardown()
             idle = None
             if win_rows:
-                idle = cc.IdleBoxes(ctx, spec["reps"])
+                idle = self.idle = cc.IdleBoxes(ctx, spec["reps"])
                 try:
                     idle.setup()
                 except Exception as e:  # noqa: BLE001
                     self.ep_reps["W16"] = [{"status": "fail", "detail": f"setup: {str(e)[:200]}"}]
                     idle.teardown()
-                    idle = None
+                    idle = self.idle = None
             # baseline (C0): reuse <= 2 h, else measure now, before any load
             base = load_baseline(target, rows)
             missing = [r for r in rows if r not in base and r != "W16"]
@@ -1001,8 +1142,10 @@ class Run:
                 while time.time() < end and not self.stop.is_set():
                     self.stop.wait(min(5.0, max(0.0, end - time.time())))
                 self.t_run1 = time.time()
-                ep_thread.join(timeout=600)
-                chk_thread.join(timeout=600)
+                # After a stop the cleanup must finish inside the unit's TimeoutStopSec: a rep
+                # still running is cut off (the reap deletes what it made), not waited for.
+                for th in (ep_thread, chk_thread):
+                    th.join(timeout=60 if self.stop.is_set() else 600)
             # cooldown
             self.load_stop.set()
             rd.set(state="cooldown")
@@ -1037,15 +1180,11 @@ class Run:
             self.victims = {}
             if idle:
                 idle.teardown()
-            leaked = 0
-            try:
-                lk.sweep(ctx, settle_s=60, clients=[ctx] + [c for c in agg_orgs if c is not ctx])
-            except Fail as ex:
-                leaked = str(ex)[:300]
-                rd.event("error", message=f"leak: {leaked}")
-            except Exception as ex:  # noqa: BLE001
-                rd.event("error", message=f"sweep: {type(ex).__name__}: {str(ex)[:200]}")
-            summary = self._summary(cc, base, cont_reps, gstats, leaked, tm)
+                self.idle = None
+            # lk.sweep() only ASSERTED and listed two of the run's orgs' worth of clients; boxes a
+            # refused delete dropped stayed up (62 on 2026-10-18). reap_run deletes and waits.
+            cleanup = self._cleanup()
+            summary = self._summary(cc, base, cont_reps, gstats, cleanup, tm)
             rd.write("summary.json", summary)
             self._giga_rows(summary)
             final = "stopped" if self.stopped_by else "done"
@@ -1071,6 +1210,15 @@ class Run:
                     v.teardown()
                 except Exception:  # noqa: BLE001
                     pass
+            if self.idle:
+                try:
+                    self.idle.teardown()
+                except Exception:  # noqa: BLE001
+                    pass
+            # Every exit path sweeps (an exception, a stop mid-setup): the normal path already did.
+            if self.cleanup is None:
+                self._cleanup()
+            core.BORN_HOOK = None
             if tm:
                 try:
                     tm.__exit__(None, None, None)
@@ -1125,7 +1273,7 @@ class Run:
                     self.rd.event("state_loss", row=r, detail=rep.get("detail", "")[:200])
 
     # ---- summary
-    def _summary(self, cc, base, cont_reps, gstats, leaked, tm):
+    def _summary(self, cc, base, cont_reps, gstats, cleanup, tm):
         # A generator that did not run (setup or a round skipped) leaves the victims graded under a
         # lighter load than asked for: say so, or a ✓ reads as a pass under that load.
         for gid, st in (gstats or {}).items():
@@ -1203,7 +1351,8 @@ class Run:
             "host_note": self.rd.status.get("host_note"),
             "peaks": {"host_cpu": host_cpu, "cp_loop_lag_ms": lag, "hosts": hpk, "window": "whole run"},
             "state_loss": len(self.state_loss), "state_loss_detail": self.state_loss[:10],
-            "leaked": leaked or 0,
+            "leaked": (cleanup or {}).get("leaked"),
+            "cleanup": cleanup,
             "running_s": round(t1 - t0) if t0 else 0, "stopped_by": self.stopped_by,
             "telemetry": (tm.summarize() if tm else {}),
         }

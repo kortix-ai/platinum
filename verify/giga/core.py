@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import json
 import os
-import threading
+import re
+import secrets
 import threading
 import time
 import traceback
@@ -30,6 +31,55 @@ import urllib.request
 from dataclasses import dataclass, field
 
 REGISTRY: dict[str, "Check"] = {}
+
+# Every box a Ctx makes (create, fork, clone, restore) is reported to BORN_HOOK(ctx, sid) when it
+# is set. The Load Lab engine writes them to the run's born.jsonl, so its sweep also finds what no
+# tag can mark: a fork child carries the API's own metadata ({forkedFrom, snapshotId}), not ours.
+BORN_HOOK = None
+_SPAWN_RE = re.compile(r"^/v1/sandboxes(?:/([^/]+)/(?:fork|clone|restore|restore-from-backup))?$")
+
+
+def tag_create(body, run_id):
+    """A copy of a POST /v1/sandboxes body tagged metadata.giga_run=run_id (a caller's own value
+    wins). A Load Lab run (ll-…) also names the box <run id>-<8 hex> unless the caller named it:
+    a sweep finds it by either, and the name is what a person sees in a list. A copy, because
+    callers reuse one body for a burst of creates, and names are unique per org."""
+    if not isinstance(body, dict) or not run_id:
+        return body
+    meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+    out = {**body, "metadata": {"giga_run": run_id, **meta}}
+    if str(run_id).startswith("ll-") and not out.get("name"):
+        out["name"] = f"{run_id}-{secrets.token_hex(4)}"
+    return out
+
+
+def _spawned(path, b):
+    """The id of the box a 2xx answer to POST <path> made, or None."""
+    m = _SPAWN_RE.match(path.split("?")[0].rstrip("/"))
+    if not m or not isinstance(b, dict):
+        return None
+    sid = None
+    for k in ("id", "sandbox_id"):
+        if str(b.get(k, "")).startswith("sbx_"):
+            sid = b[k]
+            break
+    else:
+        for k in ("sandbox", "clone", "fork"):
+            if isinstance(b.get(k), dict) and str(b[k].get("id", "")).startswith("sbx_"):
+                sid = b[k]["id"]
+                break
+    return sid if sid and sid != m.group(1) else None
+
+
+def note_born(ctx, method, path, code, b):
+    """Report the box a request made to BORN_HOOK (every raw-HTTP helper calls this too)."""
+    if BORN_HOOK and method.upper() == "POST" and 200 <= int(code or 0) < 300:
+        sid = _spawned(path, b)
+        if sid:
+            try:
+                BORN_HOOK(ctx, sid)
+            except Exception:  # noqa: BLE001 — bookkeeping must never fail a request
+                pass
 
 # Time a check spent sleeping on 429 back-off, per thread (a check runs in one thread).
 # A 429 is the org's rate limit answering, not the platform being slow: on prod the
@@ -147,9 +197,13 @@ class Ctx:
         """retry_503=False shows a check the platform's real refusals; a 429 is still retried,
         because the org's rate limit is never the contract under test (a release gate FAILed
         train 3 on a 429 where a 404 was expected, 2026-10-16). Load and concurrency checks,
-        which measure refusals, pass retry_429=False."""
+        which measure refusals, pass retry_429=False.
+        Every create is tagged with this run (tag_create), whichever helper sent it."""
+        if method.upper() == "POST" and path.split("?")[0].rstrip("/") == "/v1/sandboxes":
+            body = tag_create(body, self.run_id)
         code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429)
         self.calls.append((method.upper(), path.split('?')[0], code))
+        note_born(self, method, path, code, b)
         return code, b, ms
 
     def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True):
@@ -244,7 +298,8 @@ class Ctx:
         return str(out.get("stdout") or ""), rc, ms
 
     def delete(self, sid):
-        self.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60, retry_503=True)
+        """DELETE the box; returns the status code (200/202/204/404: gone or going)."""
+        return self.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60, retry_503=True)[0]
 
     # ---- measurement ----
     def time(self, name, ms):

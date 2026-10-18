@@ -42,6 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import core
 import gutil as g
 import loadkit as lk
 from core import Fail, Skip, check, clock
@@ -89,6 +90,8 @@ class R:
 
 
 def hreq(c, method, path, body=None, timeout=60):
+    if method.upper() == "POST" and path.split("?")[0].rstrip("/") == "/v1/sandboxes":
+        body = core.tag_create(body, c.run_id)   # as Ctx.req does: every create carries the run
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(c.t.api + path, data=data, method=method,
                                  headers={"Authorization": f"Bearer {c.t.key}", "Content-Type": "application/json",
@@ -111,6 +114,7 @@ def hreq(c, method, path, body=None, timeout=60):
     except ValueError:
         r.body = {"raw": raw[:300].decode("utf-8", "replace")}
     c.calls.append((method.upper(), path.split("?")[0], r.code))
+    core.note_born(c, method, path, r.code, r.body)
     return r
 
 

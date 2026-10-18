@@ -60,12 +60,18 @@ def mk(c, template=None, shape=None, tag="aggressor", wait=True):
 
 
 def rm(c, sid):
+    """DELETE a box. Only a delete the API took (lk.GONE) drops it from c.sandboxes: under C6 the
+    org sits at its write limit, a DELETE can draw 429 through all six tries, and dropping it
+    anyway lost the box from every list giga keeps (2026-10-18: 62 boxes outlived their runs).
+    A box still listed is deleted again by the aggressor's teardown and the run's reap."""
+    code = 0
     try:
-        c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
-    except Exception:  # noqa: BLE001 — teardown sweeps what is left
+        code = c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)[0]
+    except Exception:  # noqa: BLE001 — teardown and the run's reap retry what is left
         pass
-    if sid in c.sandboxes:
+    if code in lk.GONE and sid in c.sandboxes:
         c.sandboxes.remove(sid)
+    return code
 
 
 def run(c, sid, cmd, timeout_ms=60000):

@@ -6,6 +6,11 @@
 Runs are started with systemd-run (unit giga-loadlab-<id>), so they outlive this process; the
 scheduler starts the oldest queued run of a target once no other run of that target is active.
 The panel backend holds the token and proxies; the browser never sees it.
+
+Recovery (recover_once, at startup and every 30 s): a finished run whose runner unit is gone is
+swept once more (engine.reap_run: every org it could reach, its tagged and recorded boxes),
+whatever ended it — a clean finish (stragglers), a SIGKILL after TimeoutStopSec, an OOM, a
+reboot, or this API dying while it ran. The result is the run's status.after_exit.
 """
 from __future__ import annotations
 
@@ -187,17 +192,22 @@ def catalog():
 
 # ============================================================================= scheduler
 
+STOP_TIMEOUT_S = 600   # SIGINT -> cooldown + teardown + reap; SIGKILL after this (recovery reaps then)
+
+
 def launch(rid, spec):
     d = os.path.join(ROOT, rid)
     rt = int(spec.get("wait_s", 1800)) + eng.MAX_BASELINE_S + int(spec.get("warmup_s", 30)) + int(spec["duration_s"]) + 900
+    here = os.path.dirname(GIGA)   # the runner runs THIS checkout's code (a second instance runs its own)
     cmd = ["systemd-run", f"--unit=giga-loadlab-{rid}", "--collect",
            "--property=EnvironmentFile=-/etc/bench-suite.env",
-           "--setenv=GIGA_TARGETS=/opt/giga/targets.json", "--setenv=GIGA_LOAD=1", "--setenv=PYTHONUNBUFFERED=1",
+           f"--setenv=GIGA_TARGETS={os.environ.get('GIGA_TARGETS', '/opt/giga/targets.json')}",
+           "--setenv=GIGA_LOAD=1", "--setenv=PYTHONUNBUFFERED=1",
            f"--setenv=GIGA_LOADLAB_DIR={ROOT}",
-           f"--property=RuntimeMaxSec={rt}", "--property=KillSignal=SIGINT", "--property=TimeoutStopSec=120",
-           "--property=WorkingDirectory=/opt/giga",
+           f"--property=RuntimeMaxSec={rt}", "--property=KillSignal=SIGINT", f"--property=TimeoutStopSec={STOP_TIMEOUT_S}",
+           f"--property=WorkingDirectory={here}",
            f"--property=StandardOutput=append:{d}/runner.log", f"--property=StandardError=append:{d}/runner.log",
-           "/usr/bin/python3", "-u", "/opt/giga/giga.py", "loadlab-run", "--spec", f"{d}/spec.json", "--id", rid]
+           "/usr/bin/python3", "-u", GIGA, "loadlab-run", "--spec", f"{d}/spec.json", "--id", rid]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     st = _read(os.path.join(d, "status.json"), {}) or {}
     if r.returncode != 0:
@@ -217,6 +227,84 @@ def schedule_once():
                 if spec:
                     launch(r["id"], spec)
                     active.add(r["target"])
+
+
+# ============================================================================= recovery
+
+RECOVER_EVERY_S, RECOVER_RETRY_S = 30, 600
+
+
+def _owner_stale(rid, owner):
+    """Drop the target's owner file if it still names this run's dead runner (a SIGKILLed runner
+    never ran release(); the kernel freed its flock, the file kept saying 'held by')."""
+    try:
+        txt = open(owner).read().strip()
+    except OSError:
+        return
+    if not txt.startswith(f"loadlab-{rid} "):
+        return
+    try:
+        os.kill(int(txt.split("pid=")[1].split()[0]), 0)
+        return   # the runner is still alive
+    except ProcessLookupError:
+        pass     # dead: the file lies
+    except (IndexError, ValueError, PermissionError):
+        return
+    try:
+        os.remove(owner)
+    except OSError:
+        pass
+
+
+def recover_once(now=None):
+    """Sweep, once more, every finished run whose runner has exited and that no post-exit sweep
+    has proven clean yet (status.after_exit.done). Covers each end path: a runner that finished
+    its own cleanup (stragglers its daemon threads made), a stop that outran TimeoutStopSec, a
+    SIGKILL / OOM / reboot (status_of turns such a run 'failed'), and runs that were in flight
+    while this API was down. A run that never created anything is marked clean without a call."""
+    now = now or time.time()
+    done = []
+    for r in list_runs(300):
+        rid, state = r["id"], r["state"]
+        if state not in FINAL:
+            continue
+        d = run_dir(rid)
+        st = _read(os.path.join(d, "status.json"), {}) or {}
+        ae = st.get("after_exit") or {}
+        if ae.get("done") or (ae and now - (ae.get("at") or 0) < RECOVER_RETRY_S):
+            continue
+        if _unit_active(rid):
+            continue   # the runner is still in its own cooldown/cleanup
+        spec = _read(os.path.join(d, "spec.json"), {}) or {}
+        tgt = eng.TARGETS.get(spec.get("target") or st.get("target") or "")
+        if tgt:
+            _owner_stale(rid, tgt[2])
+        if not st.get("org_keys") and not st.get("started"):
+            st["after_exit"] = {"by": "recovery", "at": round(now, 1), "leaked": 0, "swept": 0, "done": True,
+                                "note": "never started: nothing was created"}
+            _write(os.path.join(d, "status.json"), st)
+            continue
+        try:
+            res = eng.reap_run(d, by="recovery", settle_s=300)
+        except Exception as e:  # noqa: BLE001 — retried after RECOVER_RETRY_S
+            st["after_exit"] = {"by": "recovery", "at": round(now, 1), "error": f"{type(e).__name__}: {str(e)[:200]}",
+                                "attempts": int(ae.get("attempts") or 0) + 1}
+            st["after_exit"]["done"] = st["after_exit"]["attempts"] >= 3
+            _write(os.path.join(d, "status.json"), st)
+            continue
+        audit(action="recover", id=rid, state=state, leaked=res.get("leaked"), swept=res.get("swept"))
+        print(f"[loadlab] recovered {rid} ({state}): swept {res.get('swept')}, leaked {res.get('leaked')}", flush=True)
+        done.append((rid, res))
+    return done
+
+
+def recoverer():
+    while True:
+        try:
+            recover_once()
+        except Exception as e:  # noqa: BLE001 — never let recovery die
+            print(f"[loadlab] recovery: {type(e).__name__}: {e}", flush=True)
+        time.sleep(RECOVER_EVERY_S)
 
 
 def scheduler():
@@ -418,6 +506,7 @@ def main():
     a = ap.parse_args()
     os.makedirs(ROOT, exist_ok=True)
     Handler.token = ensure_token()
+    threading.Thread(target=recoverer, daemon=True).start()   # first pass at startup: runs that died with us
     threading.Thread(target=scheduler, daemon=True).start()
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.daemon_threads = True

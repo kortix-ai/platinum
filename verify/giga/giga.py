@@ -18,7 +18,6 @@ check failed, so CI and release gates can use it directly.
 from __future__ import annotations
 
 import argparse
-import calendar
 import concurrent.futures as cf
 import glob
 import importlib
@@ -473,42 +472,59 @@ def cmd_devwatch(a):
     return 0
 
 
+def _run_age_min(run):
+    """Minutes since the UTC timestamp in a run id (20261016T140222-6d378c, ll-20261018T121207-f5c9).
+    A run id without one counts as old (a tag giga wrote, of a run long gone). The old parser read
+    run[:15], which never parses an ll- id, so every in-flight Load Lab box counted as old."""
+    import loadkit as lk
+    t0 = lk.run_started(run)
+    return 1e9 if t0 is None else (time.time() - t0) / 60
+
+
 def cmd_sweep(a):
-    """Delete sandboxes a giga run left behind: ONLY ones tagged metadata.giga_run (every giga
-    create tags it), either from the named run or older than --older-min. Never anything else."""
+    """Delete sandboxes giga runs left behind, in EVERY org giga holds a key for on the target:
+    its own key, meta.org_key_files and meta.other_key_file (a Load Lab run spreads its boxes over
+    all of them), plus any --key-file. Only boxes that belong to a giga run are touched: tagged
+    metadata.giga_run, named after a run id (every Load Lab box is <ll id>-<hex>), or forked from
+    one of those (a fork child carries no tag of ours); from the named run, or older than
+    --older-min. Never anything else."""
+    import loadkit as lk
     target = core.Target.load(a.target)
-    ctx = core.Ctx(target, "sweep")
-    found, deleted, offset = [], 0, 0
-    while True:
-        code, b, _ = ctx.req("GET", f"/v1/sandboxes?paginated=true&limit=100&offset={offset}", timeout=60)
-        if code != 200 or not isinstance(b, (dict, list)):
-            print(f"list -> HTTP {code}: {str(b)[:200]}")
-            return 1
-        if isinstance(b, list):  # an API without pagination answers the whole list
-            b = {"rows": b, "has_more": False}
-        for sb in b.get("rows") or []:
-            run = (sb.get("metadata") or {}).get("giga_run")
-            if not run or sb.get("state") in ("deleted", "deleting"):
-                continue
-            try:  # run ids are UTC timestamps: 20261016T140222-6d378c
-                age_min = (time.time() - calendar.timegm(time.strptime(run[:15], "%Y%m%dT%H%M%S"))) / 60
-            except ValueError:
-                age_min = 1e9
-            if (a.run and run == a.run) or (not a.run and age_min >= a.older_min):
-                found.append((sb["id"], run, sb.get("state")))
-        if not b.get("has_more"):
-            break
-        offset += len(b.get("rows") or [])
-    for sid, run, st in found:
-        code, _, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
-        deleted += code in (200, 202, 204, 404)
-        print(f"swept {sid} (giga_run {run}, {st}) -> HTTP {code}")
-    print(f"{target.name}: {len(found)} giga sandboxes left behind, {deleted} deleted")
+    path = os.environ.get("GIGA_TARGETS", os.path.join(os.path.dirname(__file__), "targets.json"))
+    cfg = json.load(open(path))[a.target]
+    keys = [(a.target, cfg["key_file"])] if a.main_only and cfg.get("key_file") else lk.key_files(cfg, a.target)
+    keys += [(f"{a.target}:{os.path.basename(k)}", k) for k in (a.key_file or [])]
+    orgs = lk.clients(target.api, keys, "sweep")
+    if not any(c.t.key == target.key for _, c in orgs):   # a key_env target: its own key has no file
+        orgs.insert(0, (a.target, core.Ctx(target, "sweep")))
+    want = a.run.lower() if a.run else None
+    found, deleted, bad_lists = [], 0, 0
+    for label, c in orgs:
+        rows, code = lk._list_all(c, "/v1/sandboxes")
+        if code != 200:
+            print(f"{label}: list -> HTTP {code}")
+            bad_lists += 1
+            continue
+        live = [r for r in rows if r.get("state") not in ("deleted", "deleting")]
+        runs = {str(lk.run_of(r)).lower() for r in live if lk.run_of(r)}
+        pick = {want} if want else {r for r in runs if _run_age_min(r) >= a.older_min}
+        seen = set()
+        for run in sorted(pick):
+            for r in lk.run_boxes(live, run):
+                if r.get("id") not in seen:
+                    seen.add(r.get("id"))
+                    found.append((label, c, r.get("id"), run, r.get("state")))
+    for label, c, sid, run, st in found:
+        code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+        deleted += code in lk.GONE
+        print(f"swept {sid} (run {run}, {st}, org {label}) -> HTTP {code}")
     if not a.run:  # volumes carry no run tag: giga-* names older than any check (>= 2 h)
         import gutil
-        gone = gutil.sweep_stale_volumes(ctx, older_min=max(a.older_min, gutil.STALE_VOLUME_MIN), once=False)
+        gone = gutil.sweep_stale_volumes(core.Ctx(target, "sweep"), older_min=max(a.older_min, gutil.STALE_VOLUME_MIN), once=False)
         print(f"{target.name}: {len(gone)} stale giga volumes swept" + (f" ({', '.join(gone)})" if gone else ""))
-    return 1 if len(found) != deleted else 0
+    print(f"{target.name}: {len(found)} giga sandboxes left behind in {len(orgs)} org(s), {deleted} deleted"
+          + (f", {bad_lists} org list(s) failed" if bad_lists else ""))
+    return 1 if len(found) != deleted or bad_lists else 0
 
 
 def main():
@@ -558,6 +574,8 @@ def main():
     sw.add_argument("--target", required=True)
     sw.add_argument("--run", help="delete what this run left (default: every giga sandbox older than --older-min)")
     sw.add_argument("--older-min", type=float, default=90)
+    sw.add_argument("--key-file", action="append", help="also sweep this org (a key file, mode 600); repeatable")
+    sw.add_argument("--main-only", action="store_true", help="only the target's own key (not meta.org_key_files / other_key_file)")
     cv = sub.add_parser("coverage")
     cv.add_argument("--openapi", default="https://api.platinum.dev/openapi.json")
     cv.add_argument("--in", dest="inp", required=True)

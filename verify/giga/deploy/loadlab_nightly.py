@@ -7,8 +7,15 @@ each with the previous night's run of the same preset.
 
 A preset is a regression when, compared with its previous night:
   - any workflow grade got worse (✓ -> ~ or ✗, ~ -> ✗);
-  - state_loss > 0, or leaked > 0 (always, regardless of the previous night);
+  - state_loss > 0, or leaked > 0 (always, regardless of the previous night, whatever the run's state);
   - a check's fail rate went up by more than 5 percentage points.
+
+The leave-nothing-behind guard (leak_check, also `--leak-check` alone): after the battery, list
+EVERY org giga holds a key for on each target a finished run used, and count the boxes still
+tagged with a finished run's id (metadata.giga_run, the <run id>-<hex> name, or a fork of one)
+more than 10 min after that run ended. Any such box is a regression: it reads the platform, not
+the run's own summary, so a broken sweep cannot vouch for itself (2026-10-18: two finished runs
+held 62 of the lane's 80 vCPU while their summaries said "left behind" in a string nobody read).
 A regression raises a Better Stack event (same DSN as the prod synthetic, /etc/giga/alert.dsn);
 every night writes /var/lib/giga/loadlab/nightly/<date>.json (served next to the panel data).
 Runs queue on their target's lock in the engine; nothing here preempts anything.
@@ -34,9 +41,12 @@ import urllib.request
 
 API = os.environ.get("LOADLAB_API", "http://127.0.0.1:8090/v1")
 TOKEN_FILE = os.environ.get("LOADLAB_TOKEN_FILE", "/etc/giga/loadlab.token")
-OUT_DIR = "/var/lib/giga/loadlab/nightly"
+OUT_DIR = os.environ.get("LOADLAB_NIGHTLY_DIR", "/var/lib/giga/loadlab/nightly")
+GIGA_DIR = os.environ.get("GIGA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RANK = {"✓": 0, "~": 1, "✗": 2}
 TERMINAL = {"done", "failed", "stopped"}
+LEAK_GRACE_S = 600          # a finished run's boxes must be gone 10 min after it ended
+UNKNOWN_RUN_GRACE_S = 6 * 3600   # an ll- box of a run the API does not list: past any run's length
 
 
 def call(method, path, body=None, timeout=60):
@@ -159,13 +169,24 @@ def failed_why(r):
     return "the run itself failed: " + (err[:300] or "no error recorded (see runner.log)")
 
 
+def leaked_of(s):
+    """A summary's leaked count as a regression line, or None. Older runs wrote the sweep's Fail
+    message (a string) there, and `str > 0` raised TypeError: the leak crashed the report."""
+    v = (s or {}).get("leaked")
+    if isinstance(v, str) and v:
+        return f"leaked: {v[:200]}"
+    if isinstance(v, (int, float)) and v > 0:
+        return f"leaked {int(v)} sandbox(es) after the run's own sweep"
+    return None
+
+
 def regressions(now, prev):
     out = []
     s, p = now.get("summary") or {}, (prev or {}).get("summary") or {}
     if (s.get("state_loss") or 0) > 0:
         out.append(f"state_loss {s['state_loss']}")
-    if (s.get("leaked") or 0) > 0:
-        out.append(f"leaked {s['leaked']}")
+    if leaked_of(s):
+        out.append(leaked_of(s))
     for w, g in (s.get("grades") or {}).items():
         pg = (p.get("grades") or {}).get(w)
         if prev is None and g == "✗":   # the first night of a preset on a target: a ✗ is still a contract break
@@ -180,6 +201,75 @@ def regressions(now, prev):
         if pv and rate(v) - rate(pv) > 0.05:
             out.append(f"check {c} fail rate {rate(pv):.0%} -> {rate(v):.0%}")
     return out
+
+
+def leak_check(runs, now=None):
+    """[{target, org, run, state, ended, n, boxes}]: boxes still up of a finished run more than
+    LEAK_GRACE_S after it ended (or of an ll- run the API does not list, UNKNOWN_RUN_GRACE_S after
+    its id's timestamp). Lists every org giga holds a key for on each target (loadkit.key_files),
+    with each org's own key read inside this process, never printed."""
+    import sys
+    if GIGA_DIR not in sys.path:
+        sys.path.insert(0, GIGA_DIR)
+    import loadkit as lk
+    import loadlab_engine as eng
+    now = now or time.time()
+    known = {str(r.get("id", "")).lower(): r for r in runs}
+    targets = sorted({r.get("target") for r in runs if r.get("target") in eng.TARGETS} | {"lane"})
+    out = []
+    for target in targets:
+        cfg = eng._target_cfg(target)
+        if not cfg.get("api") or "api.platinum.dev" in cfg["api"]:
+            continue   # never prod
+        for label, c in lk.clients(cfg["api"], lk.key_files(cfg, eng.TARGETS[target][0]), "leak-check"):
+            rows, code = lk._list_all(c, "/v1/sandboxes")
+            if code != 200:
+                out.append({"target": target, "org": label, "error": f"list HTTP {code}: cannot prove this org is clean"})
+                continue
+            live = [x for x in rows if x.get("state") != "deleted"]
+            tagged = {str(lk.run_of(x)).lower() for x in live if str(lk.run_of(x) or "").lower().startswith("ll-")}
+            # every finished run this API lists (its born.jsonl finds an untagged fork child too),
+            # plus any ll- run seen on a box that the API does not list (a deleted run dir)
+            for run in sorted(tagged | {k for k, r in known.items() if r.get("target") == target}):
+                r = known.get(run)
+                if r is None:
+                    t0 = lk.run_started(run)
+                    if t0 is None or now - t0 < UNKNOWN_RUN_GRACE_S:
+                        continue
+                    r = {"id": run, "state": "unknown (not listed by the API)", "ended": None}
+                elif r.get("state") not in TERMINAL or now - float(r.get("ended") or now) < LEAK_GRACE_S:
+                    continue   # still running, or ended < 10 min ago: its own sweep may be on it
+                mine = lk.run_boxes(live, run, born=eng.born_of(os.path.join(eng.ROOT, r["id"])))
+                if mine:
+                    out.append({"target": target, "org": label, "run": r["id"], "state": r.get("state"),
+                                "ended": r.get("ended"), "n": len(mine),
+                                "boxes": [f"{x.get('id')}:{x.get('state')}" for x in mine[:10]]})
+    return out
+
+
+def leak_lines(leaks):
+    lines = []
+    for x in leaks:
+        if x.get("error"):
+            lines.append(f"leak guard: {x['target']} {x['org']}: {x['error']}")
+            continue
+        when = time.strftime("%H:%M UTC", time.gmtime(x["ended"])) if x.get("ended") else "?"
+        lines.append(f"leak: {x['n']} sandbox(es) of {x['run']} ({x['state']}, ended {when}) still up in "
+                     f"{x['org']} on {x['target']} — LOADLAB.md promises nothing is left behind ({', '.join(x['boxes'][:3])})")
+    return lines
+
+
+def guard(runs_hint=(), wait=True):
+    """Run leak_check over every run the API lists, first waiting (at most LEAK_GRACE_S) until the
+    newest of runs_hint has been over for LEAK_GRACE_S, so tonight's runs are covered too."""
+    if wait:
+        ends = [float(r.get("ended") or 0) for r in runs_hint]
+        pause = min(LEAK_GRACE_S, max(0.0, max(ends, default=0.0) + LEAK_GRACE_S + 5 - time.time()))
+        if pause:
+            print(f"[nightly] leak guard waits {int(pause)} s (10 min after the last run's end)", flush=True)
+            time.sleep(pause)
+    runs = unwrap(call("GET", "/runs?limit=200"), "runs") or []
+    return leak_check(runs)
 
 
 def alert(title, body):
@@ -201,9 +291,17 @@ def main():
                     help="run every preset here (default lane); 'preset' keeps each preset's own target")
     ap.add_argument("--rebuild", metavar="DATE", help="re-derive that night's report from its runs (no alert)")
     ap.add_argument("--suspect", action="append", default=[], help="with --rebuild: a confounder to attach to every finished run")
+    ap.add_argument("--leak-check", action="store_true", help="only the leave-nothing-behind guard: exit 1 on a leak")
+    ap.add_argument("--no-alert", action="store_true", help="report, do not raise a Better Stack event")
     a = ap.parse_args()
     if a.rebuild:
         return rebuild(a.rebuild, a.suspect)
+    if a.leak_check:
+        leaks = guard(wait=False)
+        print(json.dumps({"leaks": leaks}, indent=1, ensure_ascii=False))
+        if leaks and not a.no_alert:
+            alert(f"giga Load Lab: {len(leaks)} leak(s)", "\n".join(leak_lines(leaks)))
+        return 1 if leaks else 0
     cat = unwrap(call("GET", "/catalog"), "catalog")
     presets = cat.get("presets") or []
     names = {w["id"]: w.get("name", w["id"]) for w in cat.get("workflows") or []}
@@ -236,8 +334,15 @@ def main():
     if pending:
         report["unfinished"] = sorted(pending)
         bad.append(f"{len(pending)} run(s) did not finish within {a.wait_h} h")
+    try:
+        tonight = [unwrap(call("GET", f"/runs/{j['id']}"), "run") for j in jobs]
+        leaks = guard(tonight)
+    except Exception as e:  # noqa: BLE001 — a guard that cannot look is itself a finding
+        leaks = [{"target": a.target, "org": "?", "error": f"leak guard failed: {type(e).__name__}: {str(e)[:200]}"}]
+    report["leaks"] = leaks
+    bad += leak_lines(leaks)
     write_report(report, date)
-    if bad:
+    if bad and not a.no_alert:
         alert(f"giga Load Lab nightly: {len(bad)} regression(s) {date}", "\n".join(bad))
     return 1 if bad else 0
 
@@ -260,7 +365,7 @@ def build_report(date, jobs, names, extra_suspect=None):
             if suspect and not why:
                 why["run"] = "no ✗, but SUSPECT: " + "; ".join(suspect)[:400]
         else:
-            regs = [f"run ended {r.get('state')}"]
+            regs = [f"run ended {r.get('state')}"] + ([leaked_of(s)] if leaked_of(s) else [])
             why["run"] = failed_why(r)
         report["runs"].append({**{k: v for k, v in j.items() if k in ("preset", "id", "target", "note")},
                                "state": r.get("state"), "previous": prev_id,
