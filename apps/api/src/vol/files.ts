@@ -124,6 +124,42 @@ export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: 
 
 const entryOut = (e: any) => ({ path: e.path, type: e.type, size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0) });
 
+export type DiffSide = { type: string; size: number; mode: number; mtime: number };
+export type DiffChangeApi = {
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  path: string; old_path: string | null; type: string;
+  before: DiffSide | null; after: DiffSide | null;
+};
+
+const diffSide = (m: any): DiffSide | null => m
+  ? { type: String(m.type ?? 'other'), size: Number(m.size ?? 0), mode: Number(m.mode ?? 0), mtime: Number(m.mtime ?? 0) }
+  : null;
+
+/** The gateway's change row, as the public snake_case shape. */
+export const diffChangeOut = (c: any): DiffChangeApi => ({
+  status: c.status, path: c.path, old_path: c.oldPath ?? null, type: String(c.type ?? 'other'),
+  before: diffSide(c.before), after: diffSide(c.after),
+});
+
+/**
+ * The file-level changes from one commit to another, compared on the
+ * gateway from the two commits' indexes (no file data is read). One page,
+ * sorted by path; `cursor` is the last path of the previous page.
+ */
+export async function diffCommits(vol: VolumeRecord, from: CommitRecord, to: CommitRecord, q: { path: string; limit: number; cursor?: string }) {
+  const r = await gatewayCall(vol, 'GET', 'diff', {
+    query: {
+      ...refQuery(refOf(from), 'from'), ...refQuery(refOf(to), 'to'),
+      path: apiPath(q.path), limit: String(q.limit), cursor: q.cursor || undefined,
+    },
+  });
+  return {
+    from_commit_id: from.id, to_commit_id: to.id,
+    changes: ((r?.changes ?? []) as any[]).map(diffChangeOut),
+    next_cursor: (r?.nextCursor ?? null) as string | null,
+  };
+}
+
 export async function statFile(vol: VolumeRecord, at: CommitRecord, path: string) {
   const e = await gatewayCall(vol, 'GET', 'stat', { query: { ...refQuery(refOf(at)), path: apiPath(path) } });
   return {

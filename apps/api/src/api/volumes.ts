@@ -36,7 +36,7 @@ import { parseShare, requestedShare, type ShareMode } from '../vol/nodeShare';
 import { nodeShareColumns, releaseReplica, shareAttachPayload, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/nodeReplicas';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -46,7 +46,7 @@ import {
 } from '../vol/mounts';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
-import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, unpinCursor, usableRange } from '../vol/validate';
+import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 
 type Env = { Variables: { auth: AuthCtx } };
@@ -512,6 +512,33 @@ export const volumesRoute = new Hono<Env>()
       entries: res.entries.filter((e: { path: string }) => !isLostFound(e.path.slice(1))),
       next_cursor: pinCursor(at.id, res.next_cursor),
     });
+  }))
+
+  // ── diff: the file-level changes between two commits, from their indexes ──
+  .get('/:v/diff', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    // A cursor carries both commits its first page compared, so a moving head
+    // (or a retagged ref) never mixes two diffs into one listing.
+    const pin = unpinDiffCursor(c.req.query('cursor'));
+    const fromQ = c.req.query('from'), toQ = c.req.query('to');
+    if (pin && ((fromQ && COMMIT_ID_RE.test(fromQ) && fromQ !== pin.from) || (toQ && COMMIT_ID_RE.test(toQ) && toQ !== pin.to))) {
+      return err(c, 400, 'bad_request', `the cursor belongs to a diff of ${pin.from}..${pin.to}`);
+    }
+    const to = await refForRead(vol, pin?.to ?? toQ);
+    let from: CommitRecord;
+    if (pin?.from ?? fromQ) from = await refForRead(vol, pin?.from ?? fromQ);
+    else if (to.parentId) from = await refForRead(vol, to.parentId);
+    else return err(c, 400, 'bad_request', `commit ${to.id} has no parent: pass from=`);
+    if (from.subPath || to.subPath) {
+      return err(c, 400, 'bad_request', 'a sub_path mount\'s side commit holds only part of the volume and cannot be diffed; diff the volume commits it merged into');
+    }
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
+    hideLostFound(path);
+    const res = await diffCommits(vol, from, to, {
+      path, limit: clampInt(c.req.query('limit'), 1000, 1, 10_000), cursor: pin?.cursor,
+    });
+    c.header('X-Pt-Commit', to.id);
+    return c.json({ ...res, next_cursor: pinDiffCursor(from.id, to.id, res.next_cursor) });
   }))
 
   .get('/:v/files/stat', wrap(async (c) => {

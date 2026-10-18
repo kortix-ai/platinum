@@ -650,6 +650,41 @@ const log = defineCommand({
   }, { resourceIds: false }),
 });
 
+const DIFF_MARK: Record<string, string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R' };
+const diffSize = (c: { before: { size: number } | null; after: { size: number } | null }) =>
+  c.before && c.after ? (c.before.size === c.after.size ? String(c.after.size) : `${c.before.size} → ${c.after.size}`)
+    : String((c.after ?? c.before)?.size ?? 0);
+
+const diff = defineCommand({
+  meta: { name: 'diff', description: 'Show the files changed between two commits: `pt vol diff NAME [FROM] [TO]` (default: what head changed).' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    from: { type: 'positional', required: false, description: 'Commit id or tag (default: the parent of TO)' },
+    to: { type: 'positional', required: false, description: 'Commit id or tag (default head)' },
+    path: { type: 'string', description: 'Only changes under this directory' },
+  },
+  run: handler(async (ctx, args) => {
+    const v = await vol(ctx, volumeArg(args.name));
+    const opts = { from: args.from ? String(args.from) : undefined, to: args.to ? String(args.to) : undefined, path: args.path ? String(args.path) : undefined };
+    const first = await call(() => v.diffPage(opts));
+    const changes = [...first.changes];
+    for (let cursor = first.nextCursor; cursor;) {
+      const page = await call(() => v.diffPage({ ...opts, cursor: cursor! }));
+      changes.push(...page.changes);
+      cursor = page.nextCursor;
+    }
+    if (ctx.output !== 'table') return render({ from_commit_id: first.fromCommitId, to_commit_id: first.toCommitId, changes }, ctx.output);
+    note(ctx, paint.dim(`${first.fromCommitId} → ${first.toCommitId}`));
+    render(changes, ctx.output, [
+      { key: 'status', header: '', get: (c) => DIFF_MARK[c.status] ?? c.status },
+      { key: 'path', get: (c) => c.old_path ? `${c.old_path} → ${c.path}` : c.path },
+      { key: 'type' },
+      { key: 'size', get: diffSize },
+    ]);
+  }, { resourceIds: false }),
+});
+
 const tag = defineCommand({
   meta: { name: 'tag', description: 'Tag a commit (default head): `pt vol tag NAME TAG [REF]`. --delete removes the tag; no TAG lists them.' },
   args: {
@@ -850,7 +885,7 @@ export const volumeCommand = defineCommand({
     create, list, info, mounts, delete: del, rename, mode, limits,
     ls, cat, stat, cp, mv, rm,
     attach, detach, publish, wait,
-    log, tag, restore, fork,
+    log, diff, tag, restore, fork,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),
     pull: mountOp('pull', 'Commit, then switch a mount to the latest head (inside a sandbox).'),
     status: mountOp('status', "Show a mount's state and dirty bytes (inside a sandbox)."),

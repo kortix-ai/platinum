@@ -139,6 +139,7 @@ func (v *GrantVerifier) Verify(token string) (GrantClaims, error) {
 // grant for exactly the org and volume it names.
 //
 //	GET  ls|stat|read ?commit&image&index&size&path[&recursive&limit&cursor]
+//	GET  diff ?from&fromImage&fromIndex&fromSize&to&toImage&toIndex&toSize[&path&limit&cursor]
 //	PUT  write?base&baseImage&baseIndex&baseSize&commitId&path&overwrite&mode
 //	POST mutate                      MutateReq
 //	POST uploads                     PlanReq
@@ -280,6 +281,28 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				return
 			}
+		}
+	case r.Method == http.MethodGet && rest == "diff":
+		if org, vol, err = g.authorize(r, org, vol, "read"); err != nil {
+			break
+		}
+		var from, to volimg.CommitRef
+		if from, err = refFromQuery(q, "from"); err != nil {
+			break
+		}
+		if to, err = refFromQuery(q, "to"); err != nil {
+			break
+		}
+		var p string
+		if p, err = volimg.CleanPath(q.Get("path")); err != nil {
+			err = badRequest(err.Error())
+			break
+		}
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		var res *DiffResult
+		if res, err = g.Diff(ctx, org, vol, from, to, p, limit, q.Get("cursor")); err == nil {
+			writeJSON(w, 200, res)
+			return
 		}
 	case r.Method == http.MethodPut && rest == "write":
 		if org, vol, err = g.authorize(r, org, vol, "write"); err != nil {

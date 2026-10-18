@@ -266,6 +266,28 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'legacy', 'read_only', 'engine', 'size_limit_bytes', 'state', 'retired', 'created_at'],
   },
+  VolumeDiffSide: {
+    type: 'object',
+    properties: {
+      type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
+      size: { type: 'integer' },
+      mode: { type: 'integer', description: 'Permission bits (mode & 07777).' },
+      mtime: { type: 'integer', description: 'Unix milliseconds.' },
+    },
+    required: ['type', 'size', 'mode', 'mtime'],
+  },
+  VolumeDiffChange: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['added', 'modified', 'deleted', 'renamed'] },
+      path: { type: 'string', description: 'Path in `to` (in `from` for a delete).' },
+      old_path: { type: ['string', 'null'], description: 'Path in `from`, for a rename.' },
+      type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
+      before: { oneOf: [ref('VolumeDiffSide'), { type: 'null' }] },
+      after: { oneOf: [ref('VolumeDiffSide'), { type: 'null' }] },
+    },
+    required: ['status', 'path', 'old_path', 'type', 'before', 'after'],
+  },
   FileEntry: {
     type: 'object',
     properties: {
@@ -1183,6 +1205,19 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['entries', 'next_cursor', 'commit_id'],
     },
   },
+  'GET /v1/volumes/{v}/diff': {
+    '200': {
+      type: 'object',
+      description: 'The file-level changes between two commits, compared from their indexes (no file data is read). Sorted by path; page with next_cursor.',
+      properties: {
+        from_commit_id: { type: 'string' }, to_commit_id: { type: 'string' },
+        changes: { type: 'array', items: ref('VolumeDiffChange') },
+        next_cursor: { type: ['string', 'null'] },
+      },
+      required: ['from_commit_id', 'to_commit_id', 'changes', 'next_cursor'],
+    },
+    '400': ref('ApiError'), '404': ref('ApiError'),
+  },
   'GET /v1/volumes/{v}/files/stat': { '200': ref('VolumeStat'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/files/content': { '200': { type: 'string', format: 'binary' }, '206': { type: 'string', format: 'binary' } },
   'PUT /v1/volumes/{v}/files/content': {
@@ -1304,6 +1339,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/wait': [q('commit'), q('timeout', 'number')],
   'GET /v1/volumes/{v}/mounts/{mount}/wait': [q('commit'), q('timeout', 'number')],
   'GET /v1/volumes/{v}/files': [q('path'), q('recursive', 'boolean'), q('limit', 'integer'), q('cursor'), q('at')],
+  'GET /v1/volumes/{v}/diff': [q('from'), q('to'), q('path'), q('limit', 'integer'), q('cursor')],
   'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
   'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode')],
