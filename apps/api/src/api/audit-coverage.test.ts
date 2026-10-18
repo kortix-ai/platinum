@@ -116,6 +116,8 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
+  'sandboxes.ts:POST:/:id/processes/:handle/stdin': 'auditProcIo → audit(sandbox.proc_stdin), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
+  'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
 };
 
 /** The remaining gap. EMPTY as of 2026-07-30 — every mutating route in this
