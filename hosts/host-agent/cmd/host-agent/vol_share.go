@@ -45,6 +45,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
@@ -326,10 +327,13 @@ func volShareEnsureListener(sandboxID string) {
 }
 
 // volShareStopListener closes the sandbox's share socket (its VM is down).
-// Sessions stay: a memory resume on this host resumes them.
+// Sessions stay: a memory resume on this host resumes them. A sandbox with
+// an attachment is asked about even when this process never listened for
+// it: the daemon may serve a socket an earlier agent asked for, of a VM that
+// went while no agent ran.
 func volShareStopListener(sandboxID string) {
 	volSharesMu.Lock()
-	was := volShareListening[sandboxID]
+	was := volShareListening[sandboxID] || len(volShares[sandboxID]) > 0
 	delete(volShareListening, sandboxID)
 	volSharesMu.Unlock()
 	c := volClient()
@@ -680,14 +684,16 @@ func volShareResync() {
 
 // volShareInvalidate tells the guests served from a replica's root that the
 // host changed these volume-relative paths there itself (a sync or a
-// change-log apply into the replica, vol_replica_local.go). A no-op on a host
-// that serves no share.
+// change-log apply into the replica, vol_replica_local.go, or a stream
+// apply, vol_seq.go). A no-op on a host that serves no share. Until the
+// registry is read it is sent anyway: the daemon may still serve the guests
+// an earlier agent left.
 func volShareInvalidate(root string, rels []string) {
 	if len(rels) == 0 {
 		return
 	}
 	volSharesMu.Lock()
-	none := len(volShares) == 0
+	none := len(volShares) == 0 && volShareLoaded.Load()
 	volSharesMu.Unlock()
 	c := volClient()
 	if none || c == nil {
@@ -698,4 +704,37 @@ func volShareInvalidate(root string, rels []string) {
 	if err := c.ShareChanged(ctx, root, rels); err != nil {
 		log.Printf("[host-agent] node shares: host change notice for %s: %v", root, err)
 	}
+}
+
+// volShareObserveOnce: one loop hears the daemon's hub for this process.
+var volShareObserveOnce sync.Once
+
+// volShareObserve hands o what guests change through the daemon's hub, for
+// as long as this process runs: it follows the daemon the supervisor holds,
+// and listens again whenever the stream ends (a new daemon, or one that
+// restarted). What guests change while no stream is open is not heard; the
+// replica's next commit carries it.
+func volShareObserve(o nodefs.Observer) {
+	volShareObserveOnce.Do(func() {
+		go func() {
+			defer guard("volShareObserve")
+			var logged time.Time
+			for {
+				c := volClient()
+				if c == nil {
+					time.Sleep(250 * time.Millisecond)
+					continue
+				}
+				start := time.Now()
+				err := c.ShareObserve(context.Background(), nil, func(ev vold.ShareEvent) { o.Changed(ev.Root, ev.Path) })
+				if time.Since(logged) > time.Minute {
+					log.Printf("[host-agent] node shares: change stream from the volume daemon ended: %v", err)
+					logged = time.Now()
+				}
+				if time.Since(start) < time.Second {
+					time.Sleep(time.Second)
+				}
+			}
+		}()
+	})
 }

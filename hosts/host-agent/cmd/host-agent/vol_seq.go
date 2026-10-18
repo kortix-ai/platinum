@@ -18,13 +18,14 @@ package main
 //	    -> {cursor, applied, there, kept, gap}
 //	  The volume's ordered stream for one replica, applied before the answer.
 //
-// The producers hear the node's guests through nodefs (volShareHub's
-// observer). The appliers write into the replica's host filesystem with the
-// same rules as the replica's change-log runs (vol_logapply.go): under the
-// replica's file gate, its commits held, every copy recorded with vold
-// before its rename, the replica's guests told (volShareInvalidate), and
-// each copy noted where the replica's syncs and runs look (its synced files
-// and log records), so they see it as the host's copy, never the guest's.
+// The producers hear the node's guests through nodefs (the volume daemon's
+// hub, volShareObserve). The appliers write into the replica's host
+// filesystem with the same rules as the replica's change-log runs
+// (vol_logapply.go): under the replica's file gate, its commits held, every
+// copy recorded with vold before its rename, the replica's guests told
+// (volShareInvalidate), and each copy noted where the replica's syncs and
+// runs look (its synced files and log records), so they see it as the
+// host's copy, never the guest's.
 
 import (
 	"context"
@@ -137,13 +138,22 @@ func (h *volSeqHost) idleWatch() {
 	}
 }
 
-// volSeqObserve installs the stream's observer on the node's nodefs hub.
-func volSeqObserve(o nodefs.Observer) { volShareHub().SetObserver(o) }
+// volSeqObserve has the stream's observer hear the node's nodefs hub, in the
+// volume daemon (volShareObserve).
+func volSeqObserve(o nodefs.Observer) { volShareObserve(o) }
 
-// volSeqBusy: a guest of this node holds the file open for writing.
+// volSeqBusy: a guest of this node holds the file open for writing. A daemon
+// that does not answer counts as yes: the producer asks again, and past its
+// give-up the replica's commit carries the file.
 func volSeqBusy(st volseq.Stat) bool {
-	h := volShareHubV.Load()
-	return h != nil && h.Writing(st.Dev, st.Ino)
+	c := volClient()
+	if c == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	w, err := c.ShareWriting(ctx, st.Dev, st.Ino)
+	return w || err != nil
 }
 
 // fanOut turns the producers' signal into a wake of every waiting pull.

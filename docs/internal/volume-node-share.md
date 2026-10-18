@@ -635,6 +635,8 @@ database or one of its sidecars, `.git`, and a file that is still open after
 
 - nodefs reports each change and each writable handle's close
   (`nodefs.Observer`), and counts writable handles per inode (`Hub.Writing`).
+  The hub runs in the volume daemon, so the producer hears both over the
+  daemon's RPC (see *Serving from vold*).
 - The producer reads a path 1 ms after its last change, and at most 5 ms after
   its first.
 - Each op is a version of its own (a ULID made on the host). It names the
@@ -957,12 +959,15 @@ Host-agent stays the authority and drives the daemon over its RPC:
 | `POST shares/listen` | `{socket}` | Serves a socket that has a grant. If the socket is already served and its file is there, it is kept, with its connections. If the file is gone (the jail was recreated), the socket is served anew. |
 | `POST shares/unlisten` | `{socket}` | Stops serving the socket (the VM is down). The sessions stay. |
 | `POST shares/close` | `{peer, attachment?}` or `{root}`, `waitMs` | Ends sessions: a cold boot, a delete, a detach, a replica close. |
-| `POST shares/changed` | `{root, paths}` | P2 host-side change notifications (`Hub.Changed`). |
+| `POST shares/changed` | `{root, paths}` | Host-side change notifications (`Hub.Changed`): a P2 sync or change-log apply, and a P3 stream apply. |
+| `GET shares/observe` | | A stream of JSON lines `{events: [{root, path}]}`: what guests changed or closed after writing (`nodefs.Observer`), for the P3 producers. The first line is empty and means the listener is in place. A newer listener replaces the older one. |
+| `POST shares/writing` | `{dev, ino}` | `{writing}`: whether a guest holds that inode open for writing (`Hub.Writing`), the P3 producers' busy check. |
 | `GET shares` | | `{sessions, listening, peers}` |
 
 - Grants are pushed whole after every registry change and before every guest mount, and the supervisor pushes them again every minute. Nothing is pushed until the agent has read `vol-shares.json`. An empty registry would otherwise strip the grants that the daemon kept serving through the restart.
 - A grant is checked on every HELLO, a resume included, so a guest whose connection drops while no agent runs still resumes its session.
 - The daemon's replica unmount (`CloseReplica`, and the retirement of an epoch) ends the sessions on that root itself, before it unmounts.
+- The P3 producers stay in host-agent and hear the daemon's hub through `shares/observe` (`volShareObserve`), which follows the daemon the supervisor holds and listens again when the stream ends. A listener that falls behind keeps each path once, up to 65,536 paths; past that a change is dropped and the replica's next commit carries it, as it does for what guests change while no agent listens. A busy check the daemon does not answer counts as busy.
 - A daemon that the agent starts afresh (after a handoff to another build, a changed `host.env`, a crash or a wedge) holds no grant, socket or session. The agent runs `volShareResync`: it pushes the grants, listens for every running VM that has a share, and remounts each guest, as an agent restart did before.
 
 **Still open:** sessions do not survive the daemon itself. A deploy that
@@ -979,4 +984,4 @@ on the runner):
 
 - `TestVolShareWriterSurvivesAnAgentRestart`: a guest process keeps one file open on a share and appends numbered lines. The test drops all of the agent's in-memory share state and its daemon client, and cuts the guest's connection while no agent runs. Then it starts the agent again (`volShareStartup`). Result: no write error and every line on the host once, in order. The relay reconnected once and resumed, and the new agent's remount left it in place.
 - `TestVolShareNewDaemonGetsTheRegistryAndRemounts`: the daemon is replaced, the agent resyncs, and the guest is mounted again and writes.
-- `internal/vold/shares_test.go`: grant validation; a socket is served only while it has a grant; a second listen keeps the socket; a socket whose file went is served anew.
+- `internal/vold/shares_test.go`: grant validation; a socket is served only while it has a grant; a second listen keeps the socket; a socket whose file went is served anew. The observe stream delivers each change once a listener is in place, and a newer listener ends the older stream.

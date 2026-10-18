@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 )
@@ -98,5 +99,85 @@ func TestSharesGrantsAndSockets(t *testing.T) {
 	}
 	if _, err := c.ShareClose(ctx, ShareCloseReq{}); err == nil {
 		t.Fatal("a close naming nothing was accepted")
+	}
+}
+
+// What guests change reaches the agent through the observe stream, each path
+// once per batch, from the moment the stream is in place; a newer listener
+// (a restarted agent) takes over and the old stream ends.
+func TestSharesObserveStream(t *testing.T) {
+	dir, err := os.MkdirTemp("", "vsh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sh := NewShares(nodefs.Config{})
+	defer sh.Close()
+	rpc := filepath.Join(dir, "vold.sock")
+	ln, err := net.Listen("unix", rpc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: sh}
+	go srv.Serve(ln)
+	defer srv.Close()
+	c := NewClient(rpc)
+	ctx := context.Background()
+
+	if w, err := c.ShareWriting(ctx, 1, 2); err != nil || w {
+		t.Fatalf("writing %v %v", w, err)
+	}
+	// Nothing listens: nothing is kept.
+	shareObserver{sh}.Changed("/r", "early")
+
+	got := make(chan ShareEvent, 16)
+	ready := make(chan struct{})
+	ended := make(chan error, 1)
+	go func() {
+		ended <- c.ShareObserve(ctx, func() { close(ready) }, func(ev ShareEvent) { got <- ev })
+	}()
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream never opened")
+	}
+	shareObserver{sh}.Changed("/r", "a")
+	shareObserver{sh}.Closed("/r", "a")
+	want := ShareEvent{Root: "/r", Path: "a"}
+	select {
+	case ev := <-got:
+		if ev != want {
+			t.Fatalf("event %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event")
+	}
+	shareObserver{sh}.Closed("/r", "b")
+	for {
+		select {
+		case ev := <-got:
+			if ev == want {
+				continue // the close of a, if it came after the first batch went
+			}
+			if ev != (ShareEvent{Root: "/r", Path: "b"}) {
+				t.Fatalf("event %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no second event")
+		}
+		break
+	}
+
+	// A second listener replaces the first.
+	ready2 := make(chan struct{})
+	go c.ShareObserve(ctx, func() { close(ready2) }, func(ShareEvent) {})
+	<-ready2
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Fatal("ShareObserve returned nil")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced stream did not end")
 	}
 }

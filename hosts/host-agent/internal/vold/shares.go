@@ -18,9 +18,12 @@ package vold
 // whose sessions went with the old daemon.
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -72,6 +75,9 @@ type Shares struct {
 	mu        sync.Mutex
 	grants    map[string][]ShareGrant
 	listeners map[string]net.Listener
+	// feed is where what guests change goes (Observe), nil while nothing
+	// listens.
+	feed *shareFeed
 }
 
 // NewShares returns a Shares with nothing granted. cfg.Authorize is ignored.
@@ -79,6 +85,7 @@ func NewShares(cfg nodefs.Config) *Shares {
 	s := &Shares{grants: map[string][]ShareGrant{}, listeners: map[string]net.Listener{}}
 	cfg.Authorize = s.authorize
 	s.hub = nodefs.NewHub(cfg)
+	s.hub.SetObserver(shareObserver{s})
 	return s
 }
 
@@ -242,11 +249,154 @@ func (s *Shares) Close() {
 		paths = append(paths, p)
 	}
 	s.grants = map[string][]ShareGrant{}
+	if s.feed != nil {
+		close(s.feed.done)
+		s.feed = nil
+	}
 	s.mu.Unlock()
 	for _, p := range paths {
 		s.Unlisten(p)
 	}
 	s.hub.CloseAll(5 * time.Second)
+}
+
+// Writing reports whether a guest holds the file with this host device and
+// inode open for writing (nodefs.Hub.Writing): the sequencer stream's
+// producers, in host-agent, ask before they hand a version over.
+func (s *Shares) Writing(dev, ino uint64) bool { return s.hub.Writing(dev, ino) }
+
+// ShareEvent is one path a guest changed, or closed after writing, under
+// Root (nodefs.Observer). Both mean the same to the one listener there is,
+// the stream's producers: look at the path again.
+type ShareEvent struct {
+	Root string `json:"root"`
+	Path string `json:"path"`
+}
+
+// shareFeedMax bounds the distinct paths a feed holds for a listener that
+// is not reading. Past it a change is dropped: the producer never hears of
+// it, and the replica's next commit carries it instead.
+const shareFeedMax = 1 << 16
+
+// shareFeed holds the changes not yet sent to one listener, each path once.
+type shareFeed struct {
+	mu      sync.Mutex
+	pending map[ShareEvent]struct{}
+	order   []ShareEvent
+	dropped int64
+	wake    chan struct{}
+	done    chan struct{}
+}
+
+func (f *shareFeed) add(ev ShareEvent) {
+	f.mu.Lock()
+	if _, ok := f.pending[ev]; !ok {
+		if len(f.order) >= shareFeedMax {
+			f.dropped++
+			f.mu.Unlock()
+			return
+		}
+		f.pending[ev] = struct{}{}
+		f.order = append(f.order, ev)
+	}
+	f.mu.Unlock()
+	select {
+	case f.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (f *shareFeed) take() ([]ShareEvent, int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out, dropped := f.order, f.dropped
+	f.order, f.dropped = nil, 0
+	f.pending = map[ShareEvent]struct{}{}
+	return out, dropped
+}
+
+// shareObserver hands the hub's observations to the feed, if one listens.
+// It runs on the request that made the change, so it only notes the path.
+type shareObserver struct{ s *Shares }
+
+func (o shareObserver) note(root, p string) {
+	o.s.mu.Lock()
+	f := o.s.feed
+	o.s.mu.Unlock()
+	if f != nil {
+		f.add(ShareEvent{Root: root, Path: p})
+	}
+}
+
+func (o shareObserver) Changed(root, p string) { o.note(root, p) }
+func (o shareObserver) Closed(root, p string)  { o.note(root, p) }
+
+// subscribe makes a new feed the one listener; the one it replaces (an
+// agent that went away) stops.
+func (s *Shares) subscribe() *shareFeed {
+	f := &shareFeed{pending: map[ShareEvent]struct{}{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	s.mu.Lock()
+	old := s.feed
+	s.feed = f
+	s.mu.Unlock()
+	if old != nil {
+		close(old.done)
+	}
+	return f
+}
+
+func (s *Shares) unsubscribe(f *shareFeed) {
+	s.mu.Lock()
+	if s.feed == f {
+		s.feed = nil
+		close(f.done)
+	}
+	s.mu.Unlock()
+}
+
+// observe streams what guests change to w, one JSON line of events per
+// batch (the first one empty: the listener is in place), until the request
+// ends or a newer listener replaces this one.
+func (s *Shares) observe(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, 500, rpcError{Error: "vold shares: the connection cannot stream"})
+		return
+	}
+	f := s.subscribe()
+	defer s.unsubscribe(f)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(200)
+	enc := json.NewEncoder(w)
+	batch := shareEventBatch{Events: []ShareEvent{}}
+	for {
+		if err := enc.Encode(batch); err != nil {
+			return
+		}
+		fl.Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-f.done:
+			return
+		case <-f.wake:
+		}
+		evs, dropped := f.take()
+		if dropped > 0 {
+			log.Printf("[vold] share observer: %d changes dropped (the listener fell behind); the next commits carry them", dropped)
+		}
+		batch = shareEventBatch{Events: evs, Dropped: dropped}
+	}
+}
+
+type shareEventBatch struct {
+	Events  []ShareEvent `json:"events"`
+	Dropped int64        `json:"dropped,omitempty"`
+}
+
+type shareWritingReq struct {
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
 }
 
 type shareGrantsReq struct {
@@ -315,6 +465,15 @@ func (s *Shares) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"closed": n})
+	case p == "shares/observe" && r.Method == http.MethodGet:
+		s.observe(w, r)
+	case p == "shares/writing" && r.Method == http.MethodPost:
+		var req shareWritingReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"writing": s.Writing(req.Dev, req.Ino)})
 	case p == "shares/changed" && r.Method == http.MethodPost:
 		var req shareChangedReq
 		if err := decode(r, &req); err != nil {
@@ -358,6 +517,55 @@ func (c *Client) ShareClose(ctx context.Context, req ShareCloseReq) (int, error)
 // ShareChanged pushes host-side changes to the guests of root (Shares.Changed).
 func (c *Client) ShareChanged(ctx context.Context, root string, paths []string) error {
 	return c.do(ctx, http.MethodPost, "shares/changed", shareChangedReq{Root: root, Paths: paths}, nil)
+}
+
+// ShareWriting asks whether a guest holds the inode open for writing
+// (Shares.Writing).
+func (c *Client) ShareWriting(ctx context.Context, dev, ino uint64) (bool, error) {
+	var out struct {
+		Writing bool `json:"writing"`
+	}
+	err := c.do(ctx, http.MethodPost, "shares/writing", shareWritingReq{Dev: dev, Ino: ino}, &out)
+	return out.Writing, err
+}
+
+// ShareObserve hands fn every path guests change through the daemon's hub
+// (nodefs.Observer), from the moment ready is called (it may be nil) until
+// ctx ends or the stream does: the daemon went, or another listener took
+// over. It always returns an error.
+func (c *Client) ShareObserve(ctx context.Context, ready func(), fn func(ShareEvent)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://vold/v1/shares/observe", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("vold shares/observe: status %d", resp.StatusCode)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), 64<<20)
+	first := true
+	for sc.Scan() {
+		var b shareEventBatch
+		if err := json.Unmarshal(sc.Bytes(), &b); err != nil {
+			return fmt.Errorf("vold shares/observe: %w", err)
+		}
+		if first && ready != nil {
+			ready()
+		}
+		first = false
+		for _, ev := range b.Events {
+			fn(ev)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }
 
 // ShareStatus reports what the daemon serves.
