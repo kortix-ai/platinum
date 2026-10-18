@@ -154,6 +154,10 @@ type Mount struct {
 	baseWG   sync.WaitGroup
 	freezeMu sync.Mutex // one guest freeze sequence at a time
 	commitMu sync.Mutex // one commit in flight
+	// switchMu is held by the commit in flight from its start until its
+	// epoch switch is done (the guest thawed): what a stream step's hold
+	// waits for (StreamHolderPrefix), not the rest of the commit.
+	switchMu sync.Mutex
 
 	// adopt: files a drive-mode sync copied in from head, by path, until a
 	// commit indexes them (see AdoptEntry).
@@ -1181,8 +1185,19 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	if renew {
 		return
 	}
-	m.commitMu.Lock()
-	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+	if strings.HasPrefix(holder, StreamHolderPrefix) {
+		// A stream step only must not be frozen between its record and its
+		// rename: the commit in flight past its epoch switch can no longer
+		// freeze, and one that has not reached it waits for the step
+		// (awaitCopySteps) or, a cadence commit, starts under the hold and
+		// stops. Waiting for its upload too was most of a stream apply's
+		// time (docs/internal/volume-node-share.md, P3).
+		m.switchMu.Lock()
+		m.switchMu.Unlock() //nolint:staticcheck // waits out the switch in flight
+	} else {
+		m.commitMu.Lock()
+		m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+	}
 	m.holdMu.Lock()
 	if m.holdSeq[holder] == seq {
 		m.setHoldLocked(holder, d)
@@ -1222,6 +1237,13 @@ func (m *Mount) ReleaseHolds() {
 // the commit settles the path with both records, and the new copy, renamed
 // after the thaw, then matches none and commits as the mount's own write.
 const StepHolderPrefix = "log:"
+
+// StreamHolderPrefix names a sequencer-stream step's holds (a copy step,
+// so it starts with StepHolderPrefix). Its hold waits only for the commit in
+// flight to switch epochs, not for that commit to upload: its records and
+// renames are host-side and short, and a commit that has switched freezes
+// nothing any more.
+const StreamHolderPrefix = StepHolderPrefix + "seq:"
 
 // copyStepWaitMax bounds that wait; a step's hold lease ends it sooner.
 var copyStepWaitMax = 20 * time.Second

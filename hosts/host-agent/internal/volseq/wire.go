@@ -163,6 +163,8 @@ type PushResp struct {
 	Kept    int   `json:"kept"`
 	Gap     bool  `json:"gap,omitempty"`
 	LagMs   int64 `json:"lagMs,omitempty"`
+	// StagesMs: where the push's time went, by stage (Stages).
+	StagesMs map[string]float64 `json:"stagesMs,omitempty"`
 }
 
 // ---- ULIDs ----

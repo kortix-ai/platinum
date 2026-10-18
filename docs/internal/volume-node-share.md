@@ -778,6 +778,24 @@ guest touched it (`TestCrashReplayWithoutFsync`).
 The host's share of a cross-node change on the runner's ext4 disk went from
 12 / 54 ms (p50 / p99) to 1.6 / 6.2 ms (`TestStreamHostShareLatency`).
 
+**The commit hold.** The tail stayed after the fsync went (cross p99 212–352
+ms; single-entry pushes taking 105–456 ms, one 2.5 s). The cause was the
+commit hold each apply takes so that no commit freezes the replica between a
+copy's record and its rename. A new hold waited for the commit in flight to
+end (vold `HoldFor` locked `commitMu`), and a replica commits about once a
+second: index, block upload and submit, 100–500 ms. A push that landed during
+a commit waited for all of it.
+
+The step only needs a commit that can still freeze to be out of the way. A
+commit past its epoch switch freezes nothing any more. A commit that has not
+reached its switch either waits for the step (`awaitCopySteps`) or, a cadence
+commit, sees the hold and stops. So a stream holder (`StreamHolderPrefix`)
+waits on `switchMu`, which a commit holds only until its switch is done (guest
+thawed). Every other holder (a sync's, a change-log batch's) still waits for
+the whole commit. Each push's `[perf]` line now names its stages: admit,
+lock, gate, hold, stat, write, record, rename, placed, notify, unhold,
+cursor, read.
+
 Rollback: turn the flag off. The pump then holds no connection. A host's
 producers stop at its next poll, or after 90 s with no poll at all. The P2
 path is untouched throughout.

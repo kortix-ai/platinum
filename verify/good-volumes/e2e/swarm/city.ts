@@ -28,6 +28,9 @@ const TOKEN = process.env.PT_TOKEN!;
 const N = Number(process.env.N ?? 704);
 const TEMPLATE = process.env.TEMPLATE ?? 'swarm-city';
 const RAM_MB = Number(process.env.RAM_MB ?? 256);
+// A city agent writes one small file: a 2 GiB root disk (the template minimum) keeps a host's disk
+// commitment (scheduler disk_commitment_limit) from capping the swarm.
+const DISK_GB = Number(process.env.DISK_GB ?? 2);
 const CONC = Number(process.env.CONC ?? 96);
 const BUILD_TIMEOUT_S = Number(process.env.BUILD_TIMEOUT_S ?? 300);
 const OUT_DIR = process.env.OUT_DIR ?? `${import.meta.dir}/../../../bench/results`;
@@ -118,7 +121,7 @@ while time.time() - t0 < limit:
 json.dump(tl, open("/tmp/timeline.json", "w"))
 `;
 
-const out: any = { suite: 'swarm-city', run, at: new Date().toISOString(), api: API, N, side: SIDE, template: TEMPLATE, attach: ATTACH, ram_mb: RAM_MB, conc: CONC };
+const out: any = { suite: 'swarm-city', run, at: new Date().toISOString(), api: API, N, side: SIDE, template: TEMPLATE, attach: ATTACH, ram_mb: RAM_MB, disk_gb: DISK_GB, conc: CONC };
 const owned: string[] = [];
 let observer = '';
 try {
@@ -160,7 +163,7 @@ try {
       // The template's entrypoint is not started by pt-init, so each agent is
       // started as a managed process once its sandbox runs; its env (the agent
       // and its lot) comes from the create.
-      const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: RAM_MB, name: `${run}-${l.x}-${l.y}`,
+      const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: RAM_MB, disk_gb: DISK_GB, name: `${run}-${l.x}-${l.y}`,
         ...(ATTACH === 'create' ? { volumes: spec } : {}),
         env: { SWARM_AGENT: AGENT, X: String(l.x), Y: String(l.y), SIDE: String(SIDE) }, auto_delete_days: 1 }, 300_000);
       owned.push(b.id);
