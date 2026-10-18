@@ -34,6 +34,18 @@ export function procIoAuditRow(action: string, sbxId: string, handle: string, no
   return { callsSinceLastRow: prev?.folded ?? 0 };
 }
 
+/**
+ * procIoAuditRow for a request. The fold is this call's audit decision, so the
+ * request is marked audited even when no row is written. Without the mark,
+ * auditSafetyNet records every folded call as an unaudited_mutation: one row per
+ * call again, the flood this file exists to stop (prod, 2026-10-18 14:50Z, 124k
+ * rows from one org in 9 minutes).
+ */
+export function procIoAuditRowFor(c: { set(key: 'audited', value: true): void }, action: string, sbxId: string, handle: string): { callsSinceLastRow: number } | null {
+  c.set('audited', true);
+  return procIoAuditRow(action, sbxId, handle);
+}
+
 /** Test-only. */
 export function __resetProcIoAuditFoldForTests(): void { fold.clear(); }
 export function __procIoAuditFoldSizeForTests(): number { return fold.size; }

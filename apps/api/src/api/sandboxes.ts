@@ -1,7 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
-import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRow } from '../procIoAuditFold';
+import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
@@ -2350,7 +2350,7 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
 // stdin/resize audit is folded per process and window (procIoAuditFold.ts):
 // one row per call saturated the shared database on 2026-10-18.
 function auditProcIo(auth: AuthCtx, action: string, sbxId: string, handle: string, c: any): void {
-  const row = procIoAuditRow(action, sbxId, handle);
+  const row = procIoAuditRowFor(c, action, sbxId, handle);
   if (!row) return;
   fireForget('audit', audit(auth, action, sbxId, c, { handle, calls_since_last_row: row.callsSinceLastRow, window_ms: PROC_IO_AUDIT_WINDOW_MS }));
 }
