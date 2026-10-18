@@ -2,8 +2,8 @@
 // writer appends a numbered line every 50 ms to a log on a node share while
 // it is moved between two hosts with POST /v1/sandboxes/:id/move.
 //
-// Placement: sandboxes are made without the volume until two hosts hold one
-// each, plus the writer on the first. MODE=replica (the default) attaches an
+// Placement: the writer and an anchor on one host, an anchor on another (one
+// is migrated there when placement packs them together). MODE=replica (the default) attaches an
 // anchor on each host, so each host serves the volume from its own replica
 // (needs volNodeShareXnode for the org, hosts at vol_v >= 11), and every move
 // is `to: "replica"`: the writer goes next to the other host's replica.
@@ -33,7 +33,7 @@
 const API = process.env.PT_API_URL ?? 'https://api-dev.platinum.dev';
 const TOKEN = process.env.PT_TOKEN!;
 const TEMPLATE = process.env.TEMPLATE ?? 'ns-python';
-const CYCLES = Number(process.env.CYCLES ?? 10), POOL = Number(process.env.POOL ?? 6);
+const CYCLES = Number(process.env.CYCLES ?? 10);
 const MODE = process.env.MODE === 'host' ? 'host' : 'replica';
 const SETTLE_MS = Number(process.env.SETTLE_MS ?? 3000);
 const run = `nsm-${Date.now().toString(36)}`;
@@ -97,18 +97,32 @@ const out: any = { run, MODE, CYCLES, TEMPLATE, moves: [] as any[], failures: []
 const owned: string[] = [];
 try {
   await call('PUT', `/v1/volumes/${run}`, { sync_mode: 'drive' });
-  // Two hosts with one sandbox each (the writer and the first anchor share host 0).
+  // Two hosts: sandboxes are made without the volume; when placement packs
+  // them onto one host (Development packs onto its emptiest), one moves to
+  // another ready host at vol_v >= 11 with the admin /migrate.
   const byHost = new Map<string, string[]>();
-  for (let round = 0; [...byHost.values()].filter((v) => v.length).length < 2 && round < 4; round++) {
-    const made = await Promise.all(Array.from({ length: POOL }, async (_, i) => {
-      const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: 1024, name: `${run}-${round}-${i}` });
-      owned.push(b.id);
-      return { id: b.id, host: await hostOf(b.id) };
-    }));
-    for (const m of made) byHost.set(m.host, [...(byHost.get(m.host) ?? []), m.id]);
+  const need = MODE === 'replica' ? 3 : 1;
+  const made = await Promise.all(Array.from({ length: need }, async (_, i) => {
+    const b = await call('POST', '/v1/sandboxes?wait_for_state=running', { template: TEMPLATE, cpu: 1, ram_mb: 1024, name: `${run}-${i}` });
+    owned.push(b.id);
+    return { id: b.id, host: await hostOf(b.id) };
+  }));
+  for (const m of made) byHost.set(m.host, [...(byHost.get(m.host) ?? []), m.id]);
+  let two = [...byHost.entries()].sort((a, b) => b[1].length - a[1].length);
+  if (two.length < 2) {
+    const hl: any = await call('GET', '/v1/admin/hosts');
+    const rows: any[] = Array.isArray(hl) ? hl : (hl.hosts ?? hl.rows ?? []);
+    const other = rows.find((h) => h.state === 'ready' && h.id !== two[0]![0] && Number(h.vol_v ?? h.volV ?? 0) >= 11);
+    if (!other) throw new Error('no second ready host at vol_v >= 11');
+    if (MODE === 'replica') {
+      const mover = two[0]![1].pop()!;
+      await call('POST', `/v1/sandboxes/${mover}/migrate`, { target_host_id: other.id }, 300_000);
+      two = [two[0]!, [other.id, [mover]]];
+    } else {
+      two = [two[0]!, [other.id, []]];
+    }
   }
-  const two = [...byHost.entries()].sort((a, b) => b[1].length - a[1].length).slice(0, 2);
-  if (two.length < 2 || two[0]![1].length < (MODE === 'replica' ? 2 : 1)) throw new Error(`could not place on two hosts: ${JSON.stringify(Object.fromEntries([...byHost].map(([h, v]) => [h, v.length])))}`);
+  if (two[0]![1].length < (MODE === 'replica' ? 2 : 1)) throw new Error(`could not place: ${JSON.stringify(two)}`);
   const [h0, h1] = [two[0]![0], two[1]![0]];
   const writer = two[0]![1][0]!;
   const anchors = MODE === 'replica' ? [two[0]![1][1]!, two[1]![1][0]!] : [two[0]![1][1] ?? null].filter(Boolean) as string[];
