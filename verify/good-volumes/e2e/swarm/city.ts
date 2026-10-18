@@ -50,7 +50,7 @@ async function call(method: string, path: string, body?: unknown, timeoutMs = 12
     } catch (e) { if (attempt < 8) { await sleep(500 * (attempt + 1)); continue; } throw e; }
     const text = await r.text(); let j: any; try { j = JSON.parse(text); } catch { j = { raw: text }; }
     if ((r.status === 429 || r.status === 503) && attempt < 60) { await sleep(Math.min(5000, 250 * (attempt + 1))); continue; }
-    if (!r.ok) { const e: any = new Error(`${method} ${path.split('?')[0]} -> ${r.status} ${text.slice(0, 300)}`); e.status = r.status; throw e; }
+    if (!r.ok) { const e: any = new Error(`${method} ${path.split('?')[0]} -> ${r.status} ${text.slice(0, 2000)}`); e.status = r.status; throw e; }
     return j;
   }
 }
@@ -176,7 +176,7 @@ try {
       const attached = Date.now() - s;
       await call('POST', `/v1/sandboxes/${b.id}/processes`, { cmd: `bash -c 'exec python3 -c "$SWARM_AGENT"'` });
       return { i, id: b.id, ms: running, attached_ms: attached, started_ms: Date.now() - s, at: Date.now() - t0 };
-    } catch (e: any) { return { i, err: String(e.message).slice(0, 200), ms: Date.now() - s, at: Date.now() - t0 }; }
+    } catch (e: any) { return { i, err: String(e.message).slice(0, 1500), ms: Date.now() - s, at: Date.now() - t0 }; }
   });
   const launchMs = Date.now() - t0;
   const ok = created.filter((c: any) => c.id);
@@ -184,7 +184,7 @@ try {
     create_to_running_ms: { p50: pct(ok.map((c: any) => c.ms), 0.5), p99: pct(ok.map((c: any) => c.ms), 0.99) },
     create_to_attached_ms: { p50: pct(ok.map((c: any) => c.attached_ms), 0.5), p99: pct(ok.map((c: any) => c.attached_ms), 0.99) },
     create_to_agent_started_ms: { p50: pct(ok.map((c: any) => c.started_ms), 0.5), p99: pct(ok.map((c: any) => c.started_ms), 0.99) },
-    errors: [...new Set(created.filter((c: any) => c.err).map((c: any) => c.err))].slice(0, 5) };
+    errors: [...new Set(created.filter((c: any) => c.err).map((c: any) => c.err))].slice(0, 8) };
   console.log(`launched ${ok.length}/${N} in ${launchMs} ms`);
 
   // Wait for the observer: every building visible on the shared FS.

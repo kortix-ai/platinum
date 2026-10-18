@@ -103,7 +103,11 @@ type Policy struct {
 // as it happens and pushes the volume's ordered stream back, applied
 // natively into the replica; a change-log entry may name the stream version
 // it is again (streamVid), which a receiver relabels instead of rewriting.
-const VolCapability = 10
+// 11: node share moves (P7): a memory image records its mounted shares in
+// the S3 sidecar (vol-shares.json), and one whose share is served here from
+// another replica of the same volume resumes (its relay is mounted again at
+// once) instead of cold-booting.
+const VolCapability = 11
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).

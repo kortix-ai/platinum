@@ -2348,6 +2348,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(out);
   })
 
+  // POST /internal/admin/vol/node-share/rebalance {volume_id?, dry_run?, force?}:
+  // one pass of the node-share rebalancer now (vol/nodeShareMove.ts
+  // rebalanceNodeShares, P7). Without force it acts only while
+  // flags.vol_node_share_rebalance is on; dry_run plans and moves nothing.
+  .post('/vol/node-share/rebalance', async (c) => {
+    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), dry_run: z.boolean().default(false), force: z.boolean().default(false) })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { rebalanceNodeShares } = await import('../vol/nodeShareMove');
+    const out = await rebalanceNodeShares({ force: body.data.force, dryRun: body.data.dry_run, volumeId: body.data.volume_id });
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.rebalance', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { force: body.data.force, dry_run: body.data.dry_run, planned: out.planned.length, moved: out.moved.length, failed: out.failed.length, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json(out);
+  })
+
   // GET /internal/admin/vol/seq-stream: the sequencer stream's pump in this
   // process (vol/seqPump.ts): hosts polled, hand-overs and ops sequenced,
   // pushes and their failures, gaps receivers read from the log. null off
