@@ -149,7 +149,7 @@ try {
   const pid = await exec(writer, 'cat /root/writer.pid');
   if (!(await stats(writer)).acked) throw new Error('writer did not start');
 
-  const moveMs: number[] = [], gapMs: number[] = [], flowMs: number[] = [];
+  const moveMs: number[] = [], wallMs: number[] = [], gapMs: number[] = [], flowMs: number[] = [];
   let at = h0;
   for (let c = 0; c < CYCLES; c++) try {
     const target = at === h0 ? h1 : h0;
@@ -181,8 +181,10 @@ try {
     for (const s of [writer, ...anchors]) { const d = await dState(s); if (d) fail('d_state', { sandbox: s, d }); }
     const m = await shareOf(writer);
     if (m.share_effective !== 'node') fail('share', m.share_fallback_reason);
-    moveMs.push(ms); gapMs.push(after.max_gap_ms ?? 0);
-    out.moves.push({ cycle: c, to: target, move_ms: ms, phases: res.phases, rehome: res.rehome, errors: after.errors, held_errors: after.held_errors, first_err: after.first_err });
+    // The server's own time (pause to running on the target); the wall time
+    // also counts admission retries (a 503 while the swarm fills the hosts).
+    moveMs.push(typeof res.ms === 'number' ? res.ms : ms); wallMs.push(ms); gapMs.push(after.max_gap_ms ?? 0);
+    out.moves.push({ cycle: c, to: target, move_ms: res.ms ?? ms, wall_ms: ms, phases: res.phases, rehome: res.rehome, errors: after.errors, held_errors: after.held_errors, first_err: after.first_err });
     console.log(`move ${c + 1}/${CYCLES} -> ${target}: ${ms} ms ${JSON.stringify(res.phases ?? {})} errors=${after.errors} failures=${out.failures.length}`);
   } catch (e: any) {
     // A refused move (the target filled up) ends the moves; the log is still checked.
@@ -216,6 +218,7 @@ s=set(ls); print(' '.join(str(i) for i in range(max(ls)+1) if i not in s))"`);
   }
   const good = Object.values(out.log).every((l: any) => / 0 \[\]$/.test(l) && Number(l.split(' ')[0]) >= fin.acked);
   out.move_ms = { p50: pct(moveMs, 0.5), p99: pct(moveMs, 0.99), max: Math.max(...moveMs) };
+  out.wall_ms = { p50: pct(wallMs, 0.5), p99: pct(wallMs, 0.99), max: Math.max(...wallMs) };
   out.writer_gap_ms = { p50: pct(gapMs, 0.5), max: Math.max(...gapMs) };
   out.flowing_after_move_ms = { p50: pct(flowMs, 0.5), p99: pct(flowMs, 0.99) };
   out.held_fd_survived = (fin.held_errors ?? 0) === 0;

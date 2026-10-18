@@ -840,8 +840,14 @@ back to the source like any migration. The rehome runs in this order:
    a logapply of its own: stream pushes do not move the cursor. Its
    `mounted_commit_id` does not count, because a replica's own merged commit
    reports head as mounted while its files lack the other side's changes.
-   Resuming on a stale copy lost one acknowledged append in 10 moves on
-   Development (#1732 and its follow-up).
+   It must also be settled: at head (`mounted_commit_id` equal to head), with
+   no `volume.sync` or `volume.logapply` of the volume running into it, for
+   300 ms. A target behind head is sent a sync. A sync or logapply that runs
+   after the guest resumes plans against the replica's files before the
+   guest's first write and replaces the file after it. On Development that
+   lost exactly the first append after a move: the writer's events show the
+   write succeed, and the next line went to a copy without it. The barrier's
+   merge moves head, and that sends the target the sync.
 5. Without node share across nodes, the target may open a replica only once
    the source's has closed, so the move waits for that close (up to 30 s).
 

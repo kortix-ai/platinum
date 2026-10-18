@@ -215,7 +215,7 @@ const srcLogMax = async (volumeId: string, srcId: string): Promise<number> => {
  * (at most one waiting, then once a second).
  */
 async function targetCaughtUp(volumeId: string, srcId: string, targetId: string, b: Barrier,
-  st: { lastMax: number; since: number; pokedAt?: number }): Promise<boolean> {
+  st: { lastMax: number; since: number; pokedAt?: number; syncedAt?: number; settledSince?: number }): Promise<boolean> {
   const t = await replicaById(targetId);
   if (!t || t.closedAt) return false;
   const max = await srcLogMax(volumeId, srcId);
@@ -228,7 +228,32 @@ async function targetCaughtUp(volumeId: string, srcId: string, targetId: string,
   const [n] = await db.execute(sql`SELECT max(seq)::bigint AS s FROM volume_drive_log WHERE volume_id = ${volumeId}`) as Array<{ s: string | null }>;
   const newest = Number(n?.s ?? 0);
   const applied = Number(t.appliedSeq ?? 0);
-  if (applied >= newest) return true;
+  // Settled: at head, and nothing of the volume being applied into it. A
+  // sync or logapply that runs after the guest resumes plans against the
+  // replica's files before the guest's first write and replaces the file
+  // after it: the first append after a move was lost that way on Development
+  // (the gate's writer events: 'ok 40' after the move, then 41 written to a
+  // copy without 40). The barrier's merge moves head, which sends the target
+  // a sync; the move waits for it.
+  const [vh] = await db.select({ head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  const [busy] = await db.select({ id: hostCommands.id, op: hostCommands.op }).from(hostCommands)
+    .where(and(eq(hostCommands.hostId, t.hostId), inArray(hostCommands.op, ['volume.logapply', 'volume.sync']), inArray(hostCommands.status, ['pending', 'in_progress']),
+      sql`${hostCommands.payload}->>'mountId' = ${t.id}`)).limit(1);
+  const atHead = !!vh?.head && t.mountedCommitId === vh.head;
+  if (applied >= newest && atHead && !busy) {
+    st.settledSince ??= Date.now();
+    // Held for a moment: a sync scheduled by the same head move may not be enqueued yet.
+    return Date.now() - st.settledSince >= REHOME_SETTLE_MS;
+  }
+  st.settledSince = undefined;
+  if (busy) return false;
+  if (!atHead && applied >= newest && (!st.syncedAt || Date.now() - st.syncedAt >= 2_000)) {
+    st.syncedAt = Date.now();
+    const { scheduleMountSync } = await import('./driveSync');
+    await scheduleMountSync(t.id);
+    return false;
+  }
+  if (applied >= newest) return false;
   if (!st.pokedAt || Date.now() - st.pokedAt >= 1_000) {
     st.pokedAt = Date.now();
     const [waiting] = await db.select({ id: hostCommands.id }).from(hostCommands)
@@ -241,6 +266,9 @@ async function targetCaughtUp(volumeId: string, srcId: string, targetId: string,
   }
   return false;
 }
+
+/** How long the target must stay settled (at head, nothing applying) before the guest resumes. */
+export const REHOME_SETTLE_MS = 300;
 
 /** How long the source's change-log rows must stay still before a target counts as caught up. */
 export const REHOME_QUIET_MS = 1_500;
@@ -288,7 +316,7 @@ export async function rehomeNodeAttachments(sandboxId: string, targetHostId: str
     let waited: string | null = null;
     if (there) {
       // Quiet is counted from the barrier (it ran while the snapshot uploaded).
-      const st = { lastMax: b.srcMax ?? -1, since: b.doneAt ?? Date.now() };
+      const st: { lastMax: number; since: number } = { lastMax: b.srcMax ?? -1, since: b.doneAt ?? Date.now() };
       const ok = await until(() => targetCaughtUp(vol.id, src.id, there.id, b, st), REHOME_CATCHUP_MS);
       waited = ok ? 'caught_up' : 'catchup_timeout';
     } else if (!there) {
