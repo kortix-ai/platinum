@@ -56,7 +56,40 @@
     "/etc/giga/bench-org-09.key",
     "/etc/giga/bench-org-10.key"
    ],
-   "continuity_template": "pt-base"
+   "continuity_template": "pt-base",
+   "sdk_template": "pt-base",
+   "not_applicable": {
+    "exec.deep.home_is_users_home": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): HOME=/ is fixed by #1621 in pt-init/invm-agent, which only a template rebuild or the platform agent brings; passes on Dev"
+    },
+    "process.deep.ctrl_c_and_sigint_interrupt": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): SIGINT/SIGHUP ignored in every guest process is fixed by #1621 (guest side); passes on Dev"
+    },
+    "snapshot.deep.scrub_flags_keep_secrets_out_of_clones": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): scrub_env/clear_ssh_keys need the #1619 agent (snap.scrub2); passes on Dev"
+    },
+    "secrets.binding_injects_on_egress": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's guest side is the rating baseline (host-agent.orig md5 3a38a3d2ccce, kortix-twin built 2026-10-14, PT_PLATFORM_AGENT off, as prod hosts): the egress CA trust for /exec'd clients on images without /usr/lib/ssl/cert.pem is #1640 (invm-agent + host-agent); httpbin.org answered 3/3; passes on Dev"
+    },
+    "compat.daytona_preview_token": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the twin's edge proxy (/opt/platinum/apps/edge, 2026-10-14) predates #1635's x-daytona-preview-token alias; the CP half is on the bench and Dev passes"
+    },
+    "compat.e2b_envd_domain": {
+     "class": "bench-env",
+     "while_version": "git:62b3e0c7e288",
+     "reason": "the bench has no PT_E2B_DOMAIN (no wildcard host and certificate the SDKs trust); Development gets one in #1697"
+    }
+   }
   }
  },
  "prod": {

@@ -198,9 +198,16 @@ def _ewait(ctx, sid, states, timeout=300):
 
 
 def _sdk_env(ctx, **extra):
-    """Child env: the target key travels in the environment, never argv."""
+    """Child env: the target key travels in the environment, never argv.
+
+    PT_TEMPLATE is meta.sdk_template when the target names one. The SDK flows create with the
+    template's own shape, and the bench's kortix-twin is 4 vCPU / 8 GB a box on one 8-CPU host:
+    in the parallel pass compat.own_clients_core_flow's create answered 503 no capacity and the
+    Daytona TS fork 503 'host saturated' (2026-10-18). What these checks prove is the client
+    surface, not the image, so the bench runs them on pt-base as Dev does."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DAYTONA_", "E2B_", "PT_", "PLATINUM_"))}
-    env.update({"PT_TEMPLATE": ctx.t.template, "GIGA_RUN": ctx.run_id, "PLATINUM_NO_UPDATE_NOTIFIER": "1", **extra})
+    env.update({"PT_TEMPLATE": ctx.t.meta.get("sdk_template") or ctx.t.template, "GIGA_RUN": ctx.run_id,
+                "PLATINUM_NO_UPDATE_NOTIFIER": "1", **extra})
     return env
 
 
