@@ -105,3 +105,7 @@
 {"event": "verified", "pr": 1691, "sha": "61216285f", "devwatch_run": "20261018T192027-9fcf91", "range": "4b1d1c8db57a..ade803ff2675", "newly_passing": 143, "verdict": "PASS", "ts": 1792355016.9958668}
 {"event": "bench_main_caught_up", "sha": "efaa6a8d3", "ts": 1792355043.576446}
 {"event": "bench_main_caught_up", "sha": "92165736c", "ts": 1792356864.398679}
+{"event": "merged", "pr": 1723, "sha": "c135be9f6", "kind": "eval-sync", "noop": true, "ts": 1792356945.012682}
+{"event": "eval_sync_blocked", "why": "merging main into bench/main conflicts; run pae sync and resolve", "detail": "loop/next-24h.md\nCONFLICT (content): Merge conflict in research_notes/autoeng-loop/next-24h.md\nAuto-merging research_notes/autoeng-loop/ship_track.json\nCONFLICT (content): Merge conflict in research_notes/autoeng-loop/ship_track.json\nAutomatic merge failed; fix conflicts and then commit the result.\n", "ts": 1792356946.897714}
+{"event": "bench_main_caught_up", "sha": "0db1f18c8", "ts": 1792357014.6810062}
+{"event": "eval_sync_opened", "pr": 1750, "files": 12, "ts": 1792357024.2311292}
