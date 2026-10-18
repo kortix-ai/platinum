@@ -433,7 +433,7 @@ jobs:
   go:
     if: *pr_checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -463,7 +463,10 @@ jobs:
           # 5.6 GB: vold's block tests set it whatever the package count). Above
           # 4 is unmeasured, so it stays capped there.
           p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
-          GOMAXPROCS=$p go test -race -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # -timeout 18m (job limit 25): cmd/host-agent under -race passes in ~4-6 min alone but crossed go test's
+          # default 10 min per-package limit on the shared CI host three times on 2026-10-18 (#1695,
+          # #1713, #1720, none touching host code): a load-dependent timeout, not a hang.
+          GOMAXPROCS=$p go test -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
