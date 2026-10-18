@@ -71,4 +71,13 @@ if [ -f "$P6" ]; then
     || fail "0006" "patches/0006 only bridges until the host kernels carry the CVE-2026-99999 fix; mark it Platinum-Temporary"
 fi
 
+echo "── the built binary does not dirty the tree"
+# deploy-hosts.sh calls a tree with any `git status --porcelain` line dirty and
+# refuses to roll a host-agent built before the CH build wrote its binary.
+if git -C "$HERE/../.." check-ignore -q infra/ch/cloud-hypervisor; then
+  pass "infra/ch/cloud-hypervisor is gitignored"
+else
+  fail "gitignore" "build-patched-ch.sh writes infra/ch/cloud-hypervisor; ignore it or deploy-hosts.sh sees -dirty"
+fi
+
 exit $FAILED

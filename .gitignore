@@ -106,3 +106,7 @@ verify/giga/__pycache__/
 
 # Bench results (verify/bench/run.ts); the durable copy lives in the platinum-bench volume
 verify/bench/results/
+
+# The patched Cloud Hypervisor built by infra/ch/build-patched-ch.sh. Ignored so the
+# deploy-hosts roll does not see a dirty tree and refuse its own host-agent (2026-10-18).
+infra/ch/cloud-hypervisor
