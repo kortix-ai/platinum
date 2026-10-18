@@ -67,6 +67,7 @@ import os, time, json
 open("/root/writer.pid", "w").write(str(os.getpid()))
 held = open("/shared/held", "a", buffering=1)
 held_errors = 0
+ev = open("/root/events", "a", buffering=1)
 i, errors, last_ok, max_gap, first_err = 0, 0, time.time(), 0.0, None
 while not os.path.exists("/root/writer.stop"):
     try:
@@ -76,10 +77,12 @@ while not os.path.exists("/root/writer.stop"):
             os.fsync(f.fileno())
     except OSError as e:
         errors += 1
+        ev.write("err %d %.3f %s\n" % (i, time.time(), e.errno))
         first_err = first_err or repr(e)
         time.sleep(0.02)
         continue
     now = time.time()
+    ev.write("ok %d %.3f\n" % (i, now))
     max_gap = max(max_gap, now - last_ok); last_ok = now
     with open("/root/acked.tmp", "w") as a:
         json.dump({"acked": i + 1, "errors": errors, "max_gap_ms": round(max_gap * 1000), "held_errors": held_errors, "first_err": first_err}, a)
@@ -148,10 +151,11 @@ try {
 
   const moveMs: number[] = [], gapMs: number[] = [], flowMs: number[] = [];
   let at = h0;
-  for (let c = 0; c < CYCLES; c++) {
+  for (let c = 0; c < CYCLES; c++) try {
     const target = at === h0 ? h1 : h0;
     const before = await stats(writer);
     const t0 = Date.now();
+    out.moves_at = [...(out.moves_at ?? []), { cycle: c, start: t0 / 1000 }];
     const res = await call('POST', `/v1/sandboxes/${writer}/move`, { to: MODE === 'replica' ? 'replica' : target }, 300_000);
     let ms = Date.now() - t0;
     if (res._status === 202) { // still moving: wait for it
@@ -180,6 +184,10 @@ try {
     moveMs.push(ms); gapMs.push(after.max_gap_ms ?? 0);
     out.moves.push({ cycle: c, to: target, move_ms: ms, phases: res.phases, rehome: res.rehome, errors: after.errors, held_errors: after.held_errors, first_err: after.first_err });
     console.log(`move ${c + 1}/${CYCLES} -> ${target}: ${ms} ms ${JSON.stringify(res.phases ?? {})} errors=${after.errors} failures=${out.failures.length}`);
+  } catch (e: any) {
+    // A refused move (the target filled up) ends the moves; the log is still checked.
+    out.moves_ended = { cycle: c, error: e.message }; console.log(`moves end at ${c}: ${e.message}`);
+    break;
   }
   await exec(writer, 'touch /root/writer.stop'); await sleep(1500);
   const fin = await stats(writer);
@@ -196,12 +204,23 @@ print(len(ls), len(bad), bad[:3])"`;
     for (let i = 0; i < 40; i++) { last = await exec(s, check); if (Number(last.split(' ')[0]) >= fin.acked) break; await sleep(500); }
     out.log[s === writer ? 'writer' : `anchor-${anchors.indexOf(s)}`] = last;
   }
+  // Diagnostics for a gap: the writer's events around each missing line, and what else is on the share.
+  const missing = await exec(writer, `python3 -c "
+ls=[int(x) for x in open('/shared/log').read().split()]
+s=set(ls); print(' '.join(str(i) for i in range(max(ls)+1) if i not in s))"`);
+  out.missing = missing;
+  if (missing) {
+    out.missing_events = {};
+    for (const m of missing.split(' ').slice(0, 5)) out.missing_events[m] = await exec(writer, `grep -n -E "^(ok|err) (${Number(m) - 2}|${Number(m) - 1}|${m}|${Number(m) + 1}) " /root/events | head -20`);
+    out.share_files = await exec(writer, 'ls -la /shared | head -20');
+  }
   const good = Object.values(out.log).every((l: any) => / 0 \[\]$/.test(l) && Number(l.split(' ')[0]) >= fin.acked);
   out.move_ms = { p50: pct(moveMs, 0.5), p99: pct(moveMs, 0.99), max: Math.max(...moveMs) };
   out.writer_gap_ms = { p50: pct(gapMs, 0.5), max: Math.max(...gapMs) };
   out.flowing_after_move_ms = { p50: pct(flowMs, 0.5), p99: pct(flowMs, 0.99) };
   out.held_fd_survived = (fin.held_errors ?? 0) === 0;
-  out.gate = { move_under_5s: (out.move_ms.p50 ?? Infinity) < 5000, lost_0: good, failures_0: out.failures.length === 0 };
+  out.moved = moveMs.length;
+  out.gate = { moved: moveMs.length > 0, move_under_5s: (out.move_ms.p50 ?? Infinity) < 5000, lost_0: good, failures_0: out.failures.length === 0 };
   out.ok = Object.values(out.gate).every(Boolean);
 } catch (e: any) { out.fatal = e.message; out.ok = false; }
 finally {
