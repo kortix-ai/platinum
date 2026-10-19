@@ -76,7 +76,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
+import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -3055,18 +3055,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         keys: rejectedEnv,
       }, 400);
     }
-    // Names the cell's celld refuses to START with. Without this the cell boots,
-    // celld exits on every restart, and nothing answers on :8080 — see
-    // CELLD_REMOVED_ENV_KEYS.
-    const celldRefused = celldRefusedEnvKeys(runtime, raw.envVars);
-    if (celldRefused.length) {
-      return c.json({
-        error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
-        code: 'runtime_env_removed',
-        keys: celldRefused.map((r) => r.key),
-        instead: Object.fromEntries(celldRefused.map((r) => [r.key, r.instead])),
-      }, 400);
-    }
     // Refused here, in milliseconds, rather than by the guest after ~4 minutes
     // of boots that cannot succeed on any host.
     const oversizedEnv = oversizedGuestEnv(raw.envVars);
@@ -3161,6 +3149,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
     if (tplRefusal) {
       return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
+    }
+    // Names this template's celld refuses to START with. Without this the cell
+    // boots, celld exits on every restart, and nothing answers on :8080 — see
+    // CELLD_REMOVED_ENV_KEYS. Only for a template whose celld refuses them: a
+    // v0.3.0 cell still reads CELLD_VAR_X as env.X.
+    const celldRefused = templateRefusesRemovedCelldEnv(tpl.buildSpec) ? celldRefusedEnvKeys(runtime, raw.envVars) : [];
+    if (celldRefused.length) {
+      return c.json({
+        error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
+        code: 'runtime_env_removed',
+        keys: celldRefused.map((r) => r.key),
+        instead: Object.fromEntries(celldRefused.map((r) => [r.key, r.instead])),
+      }, 400);
     }
     // Parent resolution. The parent must be a live sandbox the CALLER can see,
     // which is what keeps a subtree inside one tenant: we match on org_id here
@@ -4717,11 +4718,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         keys: rejectedEnv,
       }, 409);
     }
-    // Only what this patch ADDS: a cell created on a v0.3.0 template may carry
-    // CELLD_VAR_* that its own celld still reads, and patching an unrelated key
-    // must not start failing on them.
+    // Only what this patch ADDS, and only on a template whose celld refuses it:
+    // a cell on a v0.3.0 template still reads CELLD_VAR_X as env.X.
     const added = Object.fromEntries(Object.entries(body.env ?? {}).filter(([, v]) => v !== null));
-    const celldRefused = celldRefusedEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, added as Record<string, string>);
+    let celldRefused: ReturnType<typeof celldRefusedEnvKeys> = [];
+    if (storageIsHostManaged(sbx.runtime ?? DEFAULT_RUNTIME) && sbx.templateId) {
+      const [t] = await db.select({ buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+      if (templateRefusesRemovedCelldEnv(t?.buildSpec)) celldRefused = celldRefusedEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, added as Record<string, string>);
+    }
     if (celldRefused.length) {
       return c.json({
         error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,

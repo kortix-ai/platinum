@@ -64,9 +64,11 @@ new version within 30 s, without a restart.
 **A Worker's values are `vars` in its wrangler config.** celld 0.5+ refuses to
 start with any `CELLD_VAR_*` in its environment (the v0.3.0 per-node override),
 so the API refuses them at create (`runtime_env_removed`) rather than letting a
-cell crash-loop. There is no per-cell value any more: a fleet runs one
-deployment. A value that differs per cell belongs in a separate Worker, or in
-the request.
+cell crash-loop — for a template whose pinned celld is 0.5+ (read from its
+build spec), so a cell still on a v0.3.0 template keeps reading them. There is
+no per-cell value any more: a fleet runs one deployment. A value that differs
+per cell belongs in a separate Worker — a folder per session, deployed with its
+`vars` — or in the request.
 
 ## OFF BY DEFAULT
 

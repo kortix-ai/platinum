@@ -113,6 +113,22 @@ export const CELLD_REMOVED_ENV_KEYS: Readonly<Record<string, string>> = {
   CELLD_TEST_OTEL_SWEEP_MS: 'remove it',
 };
 
+// WHICH celld a template runs decides whether those names are fatal: a cell on
+// a v0.3.0 template reads CELLD_VAR_X as env.X and must keep doing so until it
+// is moved (dev: kortix-pi-cell passes ~33 per cell), while the same name on a
+// 0.5+ template stops the node. The version is the pin in the template's own
+// build spec — the `V=vX.Y.Z` of infra/celld/pt-celld.spec.json's install step
+// — so the API refuses exactly where the binary would, with no flag day.
+export function templateCelldVersion(buildSpec: unknown): [number, number, number] | null {
+  const m = /\bV=v(\d+)\.(\d+)\.(\d+)\b/.exec(JSON.stringify(buildSpec ?? null));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+/** celld 0.5 removed the per-node CELLD_VAR_* override and started refusing the removed names at startup. */
+export function templateRefusesRemovedCelldEnv(buildSpec: unknown): boolean {
+  const v = templateCelldVersion(buildSpec);
+  return v !== null && (v[0] > 0 || v[1] >= 5);
+}
+
 // The names in `envVars` celld would refuse to start with, each paired with
 // what to do instead. Exact-case, as celld compares them.
 export function celldRefusedEnvKeys(
