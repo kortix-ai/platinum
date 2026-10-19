@@ -1,72 +1,127 @@
 {
  "1563": {
-  "first_live_ts": 1792119299.028555,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119299.028555
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1565": {
-  "first_live_ts": 1792119299.237891,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119299.237891
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1566": {
-  "first_live_ts": 1792119299.416847,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119299.416847
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1571": {
-  "first_live_ts": 1792119299.6294022,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119299.6294022
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1588": {
-  "first_live_ts": 1792119300.066231,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119300.066231
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1593": {
-  "first_live_ts": 1792119300.513601,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119300.513601
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1595": {
-  "first_live_ts": 1792119300.942228,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119300.942228
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1599": {
-  "first_live_ts": 1792119301.205429,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119301.205429
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1562": {
-  "first_live_ts": 1792119298.838367,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119298.838367
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1589": {
-  "first_live_ts": 1792119300.257817,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119300.257817
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1594": {
-  "first_live_ts": 1792119300.7188501,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792119300.7188501
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1575": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -74,10 +129,15 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188588.582457,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1603": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -85,10 +145,15 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188590.086108,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1602": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -96,10 +161,15 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188589.899355,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1606": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -107,10 +177,15 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188590.284723,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1607": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -118,10 +193,15 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188590.459319,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1608": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -129,10 +209,15 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188590.626394,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1609": {
-  "first_live_ts": 1792196237,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
   ],
@@ -140,37 +225,67 @@
    "45.81.254.124"
   ],
   "first_live_ts_raw": 1792188590.788707,
-  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
+  "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded",
+  "first_live_raw": {
+   "ts": 1792196237
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1643": {
-  "first_live_ts": 1792304078.342488,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304078.342488
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1649": {
-  "first_live_ts": 1792304078.538669,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304078.538669
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1651": {
-  "first_live_ts": 1792304078.731389,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304078.731389
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1654": {
-  "first_live_ts": 1792304078.940904,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304078.940904
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1662": {
-  "first_live_ts": 1792304079.1481721,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304079.1481721
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "_hosts": {
   "51.158.248.126": {
@@ -179,8 +294,8 @@
    "src": "agent binary installed"
   },
   "51.158.248.122": {
-   "sha": "62b3e0c7e288",
-   "since": 1792303926.0,
+   "sha": "c48504921870",
+   "since": 1792343266.0,
    "src": "agent binary installed"
   },
   "51.158.248.124": {
@@ -205,16 +320,37 @@
   }
  },
  "1605": {
-  "first_live_ts": 1792304077.235393,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304077.235393
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
  "1664": {
-  "first_live_ts": 1792304079.5444522,
+  "first_live_ts": 1792343272,
   "first_live_ips": [
    "51.158.248.122"
-  ]
+  ],
+  "first_live_raw": {
+   "ts": 1792304079.5444522
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
  },
- "1663": {}
+ "1663": {
+  "first_live_ts": 1792343272,
+  "first_live_ips": [
+   "51.158.248.122"
+  ],
+  "first_live_raw": {
+   "ts": 1792343356.4567292
+  },
+  "base_ts": 1792119240,
+  "canary_build": "c48504921870"
+ },
+ "1691": {}
 }

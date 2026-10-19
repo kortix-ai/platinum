@@ -634,6 +634,11 @@ func (h *Hub) CloseRoot(root string, wait time.Duration) int {
 	return h.closeWhere(func(s *Session) bool { return s.groupKey == key }, wait)
 }
 
+// CloseAll ends every session the hub holds.
+func (h *Hub) CloseAll(wait time.Duration) int {
+	return h.closeWhere(func(*Session) bool { return true }, wait)
+}
+
 func (h *Hub) closeWhere(match func(*Session) bool, wait time.Duration) int {
 	h.mu.Lock()
 	var hit []*Session

@@ -43,7 +43,9 @@ BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "Batc
 DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
           "ubuntu@151.115.144.133"]
 MAX_MERGES = 3
-STALE_H = 4  # a merge whose Dev build has not landed after this long is reported
+FREEZE = os.path.join(HERE, "automerge_freeze.json")  # {"until": epoch, "why": "..."}: verify only, push nothing to main
+STALE_H = 4
+CAPACITY = re.compile(r"no capacity|host saturated|cannot place|'code': 'capacity'|ram_allocation_limit|cpu_saturated|memory_saturated")  # a merge whose Dev build has not landed after this long is reported
 
 
 def run(argv, cwd=REPO, inp=None, timeout=300, check=False):
@@ -155,6 +157,16 @@ def verify(state, dry):
             continue  # Dev runs it, devwatch has not compared that build yet
         frm = dw.get("sha_from", "").replace("git:", "")
         fails = [x for x in dw.get("newly_failing") or [] if x.get("retry") in ("fail", "error", None)]
+        cap = [x for x in fails if CAPACITY.search(x.get("detail") or "")]
+        if fails and len(cap) >= max(3, len(fails) // 2):
+            # Dev was full (another org's load test: 2026-10-18 18:20, 268 boxes and 4,297 refusals/h made
+            # 148 checks "newly fail"). Capacity refusals say nothing about our code; re-running them would
+            # only hammer a saturated Dev. Wait for the next devwatch run instead.
+            if not p.get("saturated_reported"):
+                log(event="dev_saturated", pr=p["pr"], devwatch_run=dw.get("run"), capacity_fails=len(cap), fails=len(fails),
+                    why="most newly failing checks are capacity refusals; the verdict waits for a run on an unsaturated Dev")
+                p["saturated_reported"] = dw.get("run")
+            continue
         if not fails:
             log(event="verified", pr=p["pr"], sha=sha[:9], devwatch_run=dw.get("run"), range=f"{frm}..{to}",
                 newly_passing=len(dw.get("newly_passing") or []), verdict="PASS")
@@ -245,6 +257,16 @@ def merge_ready(state, dry):
              and str(r.get("next", "")).startswith("merge to main") and "BLOCKED" not in str(r.get("next", ""))]
     busy = any(not p.get("noop") for p in state["pending"])
     merged = 0
+    # Our own eval-sync PRs are eval-only by construction: merge them on green without needing a
+    # ship_track row (a row written only to the local copy was lost to a later sync, 2026-10-18 #1723).
+    syncs = json.loads(run(["gh", "pr", "list", "--state", "open", "--search", "head:eval/sync-", "--json", "number,headRefName"]) or "[]")
+    for sp in syncs:
+        if sp["headRefName"].startswith("eval/sync-") and ci_green(sp["number"]) and merged < MAX_MERGES:
+            sha = squash(sp["number"], dry)
+            log(event="merged" if not dry else "would_merge", pr=sp["number"], sha=(sha or "")[:9], kind="eval-sync", noop=True)
+            if not dry:
+                state["pending"].append({"pr": sp["number"], "sha": sha, "ts": time.time(), "noop": True, "host_code": False})
+            merged += 1
     for r in ready:
         if merged >= MAX_MERGES:
             break
@@ -266,13 +288,99 @@ def merge_ready(state, dry):
         merged += 1
 
 
+EVAL_PATHS = ["research_notes/autoeng-loop", "verify"]
+
+
+def eval_sync(dry):
+    """Main holds the eval toolchain (#1711) but its fixes land on bench/main first: keep one open
+    PR that brings research_notes/autoeng-loop and verify/ from bench/main to main (eval-only, noop,
+    gitleaks-clean), merged by a later pass once CI is green."""
+    git("fetch", "-q", "gh", "main", "bench/main")
+    if not is_ancestor("gh/main", "gh/bench/main"):
+        # bench/main must contain main first, or copying its verify/ would revert newer files on main
+        if dry:
+            log(event="would_merge_main_into_bench")
+            return
+        wt = tempfile.mkdtemp(prefix="automerge-benchmerge-")
+        git("worktree", "add", "-q", "--detach", wt, "gh/bench/main", check=True)
+        try:
+            r = subprocess.run(["git", "merge", "--no-edit", "-q", "gh/main"], cwd=wt, capture_output=True, text=True)
+            if r.returncode:
+                # Each sync squash-merges bench/main's eval files onto main, so the next catch-up sees the
+                # same edits twice. research_notes/ is authored on bench/main: keep ours. verify/ fixes land
+                # on main by PR: keep theirs. Anything else is a real conflict for a human.
+                bad = []
+                for f in git("diff", "--name-only", "--diff-filter=U", cwd=wt).split():
+                    if f.startswith("research_notes/"):
+                        git("checkout", "--ours", "--", f, cwd=wt)
+                    elif f.startswith("verify/"):
+                        git("checkout", "--theirs", "--", f, cwd=wt)
+                    else:
+                        bad.append(f)
+                        continue
+                    git("add", "--", f, cwd=wt)
+                if bad:
+                    git("merge", "--abort", cwd=wt)
+                    log(event="eval_sync_blocked", why="merging main into bench/main conflicts outside the eval paths", detail=" ".join(bad)[:300])
+                    return
+                git("commit", "-q", "--no-edit", cwd=wt, check=True)
+            git("push", "-q", "gh", "HEAD:bench/main", cwd=wt, check=True)
+            log(event="bench_main_caught_up", sha=git("rev-parse", "--short=9", "HEAD", cwd=wt).strip())
+        finally:
+            git("worktree", "remove", "--force", wt)
+        git("fetch", "-q", "gh", "bench/main")
+    if not git("diff", "--name-only", "gh/main", "gh/bench/main", "--", *EVAL_PATHS).strip():
+        return
+    openprs = json.loads(run(["gh", "pr", "list", "--state", "open", "--search", "head:eval/sync-", "--json", "number,headRefName"]) or "[]")
+    if any(p["headRefName"].startswith("eval/sync-") for p in openprs):
+        return  # one at a time; the next sync starts after it merges
+    if dry:
+        log(event="would_open_eval_sync")
+        return
+    br = "eval/sync-" + time.strftime("%Y%m%d-%H%M", time.gmtime())
+    wt = tempfile.mkdtemp(prefix="automerge-evalsync-")
+    git("worktree", "add", "-q", "-B", br, wt, "gh/main", check=True)
+    try:
+        git("checkout", "gh/bench/main", "--", *EVAL_PATHS, cwd=wt, check=True)
+        if not git("diff", "--cached", "--name-only", cwd=wt).strip():
+            return
+        leaks = subprocess.run(["gitleaks", "protect", "--staged", "--redact", "--no-banner"], cwd=wt, capture_output=True, text=True)
+        if leaks.returncode != 0:
+            log(event="eval_sync_blocked", why="gitleaks found something in the staged eval tree", detail=leaks.stdout[-400:])
+            return
+        n_files = len(git("diff", "--cached", "--name-only", cwd=wt).splitlines())
+        git("commit", "-q", "-m", "eval: sync the benchmark and eval toolchain from bench/main", cwd=wt, check=True)
+        git("push", "-q", "gh", f"HEAD:{br}", cwd=wt, check=True)
+    finally:
+        git("worktree", "remove", "--force", wt)
+    url = run(["gh", "pr", "create", "--base", "main", "--head", br, "--title", "eval: sync the benchmark and eval toolchain from bench/main",
+               "--body", f"Routine sync of eval and test tooling only ({n_files} files under research_notes/autoeng-loop and verify/) from bench/main, "
+                         "where the rater, panel, Load Lab and giga fixes land first. No product code. gitleaks: clean."], check=True).strip()
+    n = url.rstrip("/").rsplit("/", 1)[-1]
+    run(["gh", "pr", "edit", n, "--add-label", "ready-for-test"])
+    track = json.load(open(TRACK))
+    track[n] = {"gate": "release", "noop": True, "note": "eval toolchain sync from bench/main (eval-only)"}
+    json.dump(track, open(TRACK, "w"), indent=1)
+    log(event="eval_sync_opened", pr=int(n), files=n_files)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     state = load_state()
     verify(state, a.dry_run)
-    merge_ready(state, a.dry_run)
+    try:
+        fz = json.load(open(FREEZE))
+    except (OSError, ValueError):
+        fz = {}
+    if fz.get("until", 0) > time.time():
+        # Any push to main supersedes main's queued pipeline (CI controller): an urgent fix on its way
+        # to prod waits a whole extra pipeline for each merge made now.
+        log(event="frozen", why=fz.get("why"), until=time.strftime("%H:%M UTC", time.gmtime(fz["until"])))
+    else:
+        merge_ready(state, a.dry_run)
+        eval_sync(a.dry_run)
     if not a.dry_run:
         save_state(state)
     pend = ", ".join(f"#{p['pr']}" for p in state["pending"]) or "none"

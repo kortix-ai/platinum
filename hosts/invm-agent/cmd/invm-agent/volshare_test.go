@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/invm-agent/internal/nodefsrelay"
 )
 
 func TestGuestCapsAdvertiseNodefsOnlyWithFuse(t *testing.T) {
@@ -77,5 +80,64 @@ func TestVolShareMountFailsCleanlyWhenTheHostDoesNotAnswer(t *testing.T) {
 	}
 	if out := doVolShareUnmount(req{MountPath: "/"}); out.OK {
 		t.Fatal("unmount of / accepted")
+	}
+}
+
+// The mount point is sealed before the relay mounts and unsealed when the
+// mount fails or the share is unmounted: while a share is ours, a write to
+// the bare directory (between a dead relay and its replacement) must fail,
+// never land on the root disk (the P7 move gate's lost first append).
+func TestVolShareSealsTheMountPointForTheShareLifetime(t *testing.T) {
+	oldFuse, oldDial, oldSeal, oldMount := volShareFusePath, volShareDial, volShareSeal, volShareMountRelay
+	t.Cleanup(func() {
+		volShareFusePath, volShareDial, volShareSeal, volShareMountRelay = oldFuse, oldDial, oldSeal, oldMount
+	})
+	volShareFusePath = filepath.Join(t.TempDir(), "fuse")
+	os.WriteFile(volShareFusePath, nil, 0o600)
+	var calls []string
+	volShareSeal = func(dir string, on bool) error {
+		if on {
+			calls = append(calls, "seal")
+		} else {
+			calls = append(calls, "unseal")
+		}
+		return nil
+	}
+	volShareMountRelay = func(nodefsrelay.Options) (*nodefsrelay.Relay, error) {
+		calls = append(calls, "mount")
+		return nil, errors.New("connection refused")
+	}
+	target := filepath.Join(t.TempDir(), "shared")
+	if out := doVolShareMount(req{AttachmentID: "vm_1", MountPath: target}); out.OK {
+		t.Fatalf("%+v", out)
+	}
+	if strings.Join(calls, ",") != "seal,mount,unseal" {
+		t.Fatalf("calls %v", calls)
+	}
+}
+
+// volShareSetImmutable on a real directory: sealed, nothing can be created
+// in it (root included); unsealed, it is a plain directory again.
+func TestVolShareSetImmutableBlocksWritesIntoTheBareDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "m")
+	os.Mkdir(dir, 0o755)
+	if err := volShareSetImmutable(dir, true); err != nil {
+		if errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EINVAL) {
+			t.Skipf("the test file system cannot seal (%v): run with TMPDIR on ext4 as root", err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { volShareSetImmutable(dir, false) })
+	if err := os.WriteFile(filepath.Join(dir, "log"), []byte("1\n"), 0o644); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("write into a sealed directory: %v", err)
+	}
+	if err := volShareSetImmutable(dir, true); err != nil { // idempotent
+		t.Fatal(err)
+	}
+	if err := volShareSetImmutable(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "log"), []byte("1\n"), 0o644); err != nil {
+		t.Fatalf("write after unseal: %v", err)
 	}
 }

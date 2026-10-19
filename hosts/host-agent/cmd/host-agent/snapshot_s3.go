@@ -48,6 +48,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
@@ -195,12 +196,12 @@ var optionalSidecarFileNames = []string{volMetaFile, volShareSnapFile}
 // fallback. Idempotent: re-running on a sandbox whose stop-snap matches
 // what's already in S3 is essentially free (HEAD-hit on every chunk).
 //
-// Concurrency: the rootfs + memory uploads run sequentially here, not
-// in parallel. Reason: ChunkAndUpload already saturates the configured
-// parallelism (default 16) within its own dispatch, and the two files
-// share the same S3 endpoint. Parallelizing across files would dilute
-// per-file parallelism without raising aggregate throughput, and would
-// make error attribution harder.
+// Concurrency: the rootfs and memory uploads run at once. Each is latency
+// bound, not bandwidth bound: a stop's upload is mostly existence checks of
+// chunks S3 already holds (a 1 GiB guest's rootfs: 2048 chunks, about 1,900 of
+// them already there, 1.5 s, then its memory 0.8 s, measured on Development).
+// Run one after the other, they were most of a node-share move's 3–6 s
+// (docs/internal/volume-node-share.md, P7). Each keeps its own error.
 func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, error) {
 	refs := SnapRefs{}
 	if s3Client == nil {
@@ -224,41 +225,63 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	// Skipped silently if the file doesn't exist (some lifecycle paths
 	// strip rootfs eagerly, e.g. archive). Skipped quietly if the file
 	// is zero-size — CAS rejects empty inputs.
-	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
-	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
-		mkey := generationPrefix + "/rootfs.manifest"
-		m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
-			ManifestKey:               mkey,
-			ProducerEncodedChunkCache: regionalProducerCache(),
-			Class:                     chunkclass.SnapRootfs,
-		})
-		if uerr != nil {
-			return refs, fmt.Errorf("rootfs cas upload: %w", uerr)
-		}
-		refs.RootfsManifestKey = mkey
-		refs.RootfsSizeBytes = m.TotalSize
-		rootManifest = m
-	}
-
 	// 2. Per-sandbox stop-snap/memory-ranges → CAS at vms/<sbxID>/memory.manifest.
 	// Only present after pauseAndSave. The dump is exactly RAM-size bytes
 	// (sparse on disk doesn't carry over — ch-remote snapshot writes a
 	// dense file). Zero-page chunks collapse to one S3 object thanks to
-	// content-addressing.
+	// content-addressing. Both run at once (see above).
+	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
 	memPath := filepath.Join(jailDir, "stop-snap", "memory-ranges")
+	var rootErr, memErr error
+	var wg sync.WaitGroup
+	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
+		mkey := generationPrefix + "/rootfs.manifest"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
+				ManifestKey:               mkey,
+				ProducerEncodedChunkCache: regionalProducerCache(),
+				Class:                     chunkclass.SnapRootfs,
+			})
+			if uerr != nil {
+				rootErr = fmt.Errorf("rootfs cas upload: %w", uerr)
+				return
+			}
+			rootManifest = m
+		}()
+	}
 	if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
 		mkey := generationPrefix + "/memory.manifest"
-		m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
-			ManifestKey:               mkey,
-			ProducerEncodedChunkCache: regionalProducerCache(),
-			Class:                     chunkclass.SnapMem,
-		})
-		if uerr != nil {
-			return refs, fmt.Errorf("memory cas upload: %w", uerr)
-		}
-		refs.MemManifestKey = mkey
-		refs.MemSizeBytes = m.TotalSize
-		memManifest = m
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
+				ManifestKey:               mkey,
+				ProducerEncodedChunkCache: regionalProducerCache(),
+				Class:                     chunkclass.SnapMem,
+			})
+			if uerr != nil {
+				memErr = fmt.Errorf("memory cas upload: %w", uerr)
+				return
+			}
+			memManifest = m
+		}()
+	}
+	wg.Wait()
+	if rootErr != nil {
+		return refs, rootErr
+	}
+	if rootManifest != nil {
+		refs.RootfsManifestKey = generationPrefix + "/rootfs.manifest"
+		refs.RootfsSizeBytes = rootManifest.TotalSize
+	}
+	if memErr != nil {
+		return refs, memErr
+	}
+	if memManifest != nil {
+		refs.MemManifestKey = generationPrefix + "/memory.manifest"
+		refs.MemSizeBytes = memManifest.TotalSize
 	}
 
 	// 3. Sidecar files → one in-memory tar, single S3 PUT.

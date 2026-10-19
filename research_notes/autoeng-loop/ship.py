@@ -298,6 +298,8 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
         due = st.get("first_live_ts", time.time()) + CANARY_HOURS * 3600
         cmd = f"prod_effect.py --metric {track.get('metric', 'fetch')} --treated {','.join(st.get('first_live_ips', [CANARY]))} --at '{at}' --hours {CANARY_HOURS}"
         t0 = st.get("first_live_ts", time.time())
+        if st.get("base_ts"):  # a canary re-rolled over an earlier canary build: compare with the fleet's last day
+            cmd += f" --base '{time.strftime('%Y-%m-%d %H:%M', time.gmtime(st['base_ts']))}'"
         for lo, hi in FLEET_EXCLUDES:
             lo_t, hi_t = (calendar.timegm(time.strptime(x, "%Y-%m-%d %H:%M")) for x in (lo, hi))
             if lo_t < t0 + CANARY_HOURS * 3600 and hi_t > t0 - CANARY_HOURS * 3600:

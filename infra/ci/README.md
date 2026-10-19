@@ -273,6 +273,20 @@ the CI org identity, repository tag, and CI-generated name before deleting.
 Ordinary runs still delete immediately on completion; the age cap is a
 controller-loss fallback.
 
+## A job its `if` leaves out
+
+Some jobs never run on some events: `api-coverage` (quality.yml) runs nightly, on
+ready pull requests and on demand, never on a push. The controller still posts
+the job's context, and a run that passed with no error but has no result for it
+reports `success`, "skipped: not run for this event" (`contextStatus` in
+`run.ts`). A context with no result because its run broke stays `error`, "Did not
+run: <reason>".
+
+A restart drops a push that the old controller queued while it drained, and the
+new one treats that head as handled. After a redeploy, check that the branch
+head has its statuses. If it has none, the next push to the branch runs every
+workflow changed since the last pipeline that ran.
+
 ## Low-overhead backups and rollout order
 
 CI sends `backup_interval_min: 0` to disable periodic recovery backups. Other

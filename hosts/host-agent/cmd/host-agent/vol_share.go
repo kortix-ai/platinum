@@ -6,10 +6,18 @@ package main
 // device of their own. Nothing is added to the VM: the guest's invm-agent
 // dials vsock CID 2 port 18050, which Cloud Hypervisor forwards to this
 // sandbox's unix socket <jail>/vsock.sock_18050, and relays its FUSE mount
-// over that stream to one process-wide nodefs.Hub. The listener a
-// connection arrives on is the guest's identity: the Hub's authorizer gives
-// that sandbox exactly its own attachments (id, replica root, subdir,
-// read-only), never another's.
+// over that stream to the volume daemon's nodefs Hub (vold/shares.go). The
+// listener a connection arrives on is the guest's identity: the daemon gives
+// that socket exactly the grants this agent pushed for its sandbox (id,
+// replica root, subdir, read-only), never another's.
+//
+// The hub, the sockets and the grants live in the daemon, which outlives
+// this agent's restarts: a guest's relay, its session and a process writing
+// through it never notice an agent restart. This agent drives them: it
+// pushes every socket's grants whenever the registry changes, asks a socket
+// to listen or stop, and ends sessions. A daemon that starts afresh (a build
+// handoff, a crash) is given all of it again (volShareResync), and the guests,
+// whose sessions went with the old daemon, are remounted.
 //
 // What this host serves is the share registry: every node attachment of
 // every sandbox here, written to <dataRoot>/vol-shares.json on each change
@@ -29,7 +37,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -72,19 +79,18 @@ var (
 	volSharesMu sync.Mutex
 	// volShares: sandbox id -> attachment id -> attachment.
 	volShares = map[string]map[string]volShareAtt{}
-	// volShareListeners: sandbox id -> its nodefs listener.
-	volShareListeners = map[string]*volShareListener{}
+	// volShareListening: the sandboxes whose share socket this agent asked
+	// the daemon to serve (a daemon that starts afresh is asked again).
+	volShareListening = map[string]bool{}
 
-	volShareHubOnce sync.Once
-	// volShareHubV is set once by volShareHub; read without the Once by the
-	// paths that only act on a hub that already exists.
-	volShareHubV atomic.Pointer[nodefs.Hub]
+	// volSharePushMu orders grant pushes: each sends the registry as it is
+	// when it takes the lock, so the last one sent is the newest.
+	volSharePushMu sync.Mutex
+	// volShareLoaded: this process read the registry an earlier agent wrote.
+	// Until then nothing is pushed: an empty registry would take away every
+	// grant the daemon kept serving through the restart, and stop its sockets.
+	volShareLoaded atomic.Bool
 )
-
-type volShareListener struct {
-	ln   net.Listener
-	path string
-}
 
 func volShareStatePath() string { return filepath.Join(dataRoot, "vol-shares.json") }
 
@@ -95,28 +101,65 @@ func volShareSocket(sandboxID string) string {
 // volShareRoot is the host directory an attachment's replica is mounted at.
 func volShareRoot(volumeID string) string { return filepath.Join(volReplicaMntRoot(), volumeID, "mnt") }
 
-// volShareHub is the one Hub every sandbox's share connections are served by.
-func volShareHub() *nodefs.Hub {
-	volShareHubOnce.Do(func() {
-		volShareHubV.Store(nodefs.NewHub(nodefs.Config{Authorize: volShareAuthorize}))
-	})
-	return volShareHubV.Load()
+// volShareGrants is what the daemon may serve, from the registry: each
+// sandbox's socket gets exactly that sandbox's attachments.
+func volShareGrants() map[string][]vold.ShareGrant {
+	volSharesMu.Lock()
+	defer volSharesMu.Unlock()
+	out := make(map[string][]vold.ShareGrant, len(volShares))
+	for sid, atts := range volShares {
+		gs := make([]vold.ShareGrant, 0, len(atts))
+		for _, a := range atts {
+			gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareRoot(a.VolumeID), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
+		}
+		sort.Slice(gs, func(i, j int) bool { return gs[i].ID < gs[j].ID })
+		out[volShareSocket(sid)] = gs
+	}
+	return out
 }
 
-// volShareAuthorize answers for the peer label of a listener: the sandbox's
-// socket path. A label that is not one of this host's share sockets gets
-// nothing.
-func volShareAuthorize(peer string) ([]nodefs.Attachment, error) {
-	sandboxID := filepath.Base(filepath.Dir(peer))
-	if sandboxID == "" || volShareSocket(sandboxID) != peer {
-		return nil, nil
+// volShareDaemonWait bounds one share call to the daemon.
+const volShareDaemonWait = 10 * time.Second
+
+// volSharePush sends the daemon every socket's grants. A guest's HELLO (a
+// new mount or a resume) is checked against them, so an attachment is pushed
+// before its guest mounts it and a detached one stops resuming once pushed.
+func volSharePush(ctx context.Context) error {
+	volSharePushMu.Lock()
+	defer volSharePushMu.Unlock()
+	c := volClient()
+	if c == nil || !volShareLoaded.Load() {
+		return errVolUnavailable
 	}
-	var out []nodefs.Attachment
-	for _, a := range volSharesOf(sandboxID) {
-		out = append(out, nodefs.Attachment{ID: a.AttachmentID, Options: nodefs.Options{
-			Root: volShareRoot(a.VolumeID), Subdir: a.SubPath, ReadOnly: a.ReadOnly}})
+	ctx, cancel := context.WithTimeout(ctx, volShareDaemonWait)
+	defer cancel()
+	return c.ShareGrants(ctx, volShareGrants())
+}
+
+// volSharePushNoted pushes after a registry change, logging a failure: the
+// next push (every guest mount pushes first, and the supervisor every
+// minute) carries it.
+func volSharePushNoted() {
+	if err := volSharePush(context.Background()); err != nil && !errors.Is(err, errVolUnavailable) {
+		log.Printf("[host-agent] node shares: push grants to the volume daemon: %v", err)
 	}
-	return out, nil
+}
+
+// volShareEnd ends sessions in the daemon (best effort: a daemon that is
+// gone holds none).
+func volShareEnd(req vold.ShareCloseReq) int {
+	c := volClient()
+	if c == nil {
+		return 0
+	}
+	req.WaitMs = volShareSessionWait.Milliseconds()
+	ctx, cancel := context.WithTimeout(context.Background(), volShareSessionWait+volShareDaemonWait)
+	defer cancel()
+	n, err := c.ShareClose(ctx, req)
+	if err != nil {
+		log.Printf("[host-agent] node shares: end sessions %+v: %v", req, err)
+	}
+	return n
 }
 
 // volSharesOf is a sandbox's attachments, by mount path.
@@ -171,17 +214,17 @@ func volShareLoad() {
 
 func volShareRegister(sandboxID string, a volShareAtt) {
 	volSharesMu.Lock()
-	defer volSharesMu.Unlock()
 	if volShares[sandboxID] == nil {
 		volShares[sandboxID] = map[string]volShareAtt{}
 	}
 	volShares[sandboxID][a.AttachmentID] = a
 	volShareSaveLocked()
+	volSharesMu.Unlock()
+	volSharePushNoted()
 }
 
 func volShareDeregister(sandboxID, attachmentID string) {
 	volSharesMu.Lock()
-	defer volSharesMu.Unlock()
 	if atts := volShares[sandboxID]; atts != nil {
 		delete(atts, attachmentID)
 		if len(atts) == 0 {
@@ -189,14 +232,16 @@ func volShareDeregister(sandboxID, attachmentID string) {
 		}
 	}
 	volShareSaveLocked()
+	volSharesMu.Unlock()
+	volSharePushNoted()
 }
 
 // volShareSet replaces a sandbox's attachments with a boot's.
 func volShareSet(sandboxID string, atts []volShareAtt) {
 	volSharesMu.Lock()
-	defer volSharesMu.Unlock()
 	if len(atts) == 0 {
 		if _, had := volShares[sandboxID]; !had {
+			volSharesMu.Unlock()
 			return
 		}
 		delete(volShares, sandboxID)
@@ -208,6 +253,8 @@ func volShareSet(sandboxID string, atts []volShareAtt) {
 		volShares[sandboxID] = m
 	}
 	volShareSaveLocked()
+	volSharesMu.Unlock()
+	volSharePushNoted()
 }
 
 // volParseShares picks a boot's node attachments out of its volMounts
@@ -252,53 +299,51 @@ func volShareFromBoot(sandboxID string, raw json.RawMessage) {
 	volShareSet(sandboxID, volParseShares(raw))
 }
 
-// volShareEnsureListener starts the sandbox's share socket if it has an
-// attachment and the socket is not there (the jail can be recreated under it).
+// volShareEnsureListener has the daemon serve the sandbox's share socket if
+// the sandbox has an attachment: the grants first, then the socket, which the
+// daemon keeps as it is when it already serves it (its connections are never
+// touched) and serves anew when its file went (the jail can be recreated
+// under it).
 func volShareEnsureListener(sandboxID string) {
 	if len(volSharesOf(sandboxID)) == 0 {
 		return
 	}
-	path := volShareSocket(sandboxID)
 	volSharesMu.Lock()
-	defer volSharesMu.Unlock()
-	if l := volShareListeners[sandboxID]; l != nil {
-		if _, err := os.Stat(path); err == nil {
-			return
-		}
-		l.ln.Close()
-		delete(volShareListeners, sandboxID)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		log.Printf("[host-agent] %s: node share socket dir: %v", sandboxID, err)
+	volShareListening[sandboxID] = true
+	volSharesMu.Unlock()
+	if err := volSharePush(context.Background()); err != nil {
+		log.Printf("[host-agent] %s: node share grants: %v", sandboxID, err)
 		return
 	}
-	_ = os.Remove(path)
-	ln, err := net.Listen("unix", path)
-	if err != nil {
+	c := volClient()
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), volShareDaemonWait)
+	defer cancel()
+	if err := c.ShareListen(ctx, volShareSocket(sandboxID)); err != nil {
 		log.Printf("[host-agent] %s: node share socket: %v", sandboxID, err)
-		return
 	}
-	// CH connects as root; nothing else on the host needs it.
-	_ = os.Chmod(path, 0o600)
-	volShareListeners[sandboxID] = &volShareListener{ln: ln, path: path}
-	go func() {
-		defer guard("volShare")
-		if err := volShareHub().Serve(ln, path); err != nil && !errors.Is(err, net.ErrClosed) {
-			log.Printf("[host-agent] %s: node share socket: %v", sandboxID, err)
-		}
-	}()
 }
 
 // volShareStopListener closes the sandbox's share socket (its VM is down).
-// Sessions stay: a memory resume on this host resumes them.
+// Sessions stay: a memory resume on this host resumes them. A sandbox with
+// an attachment is asked about even when this process never listened for
+// it: the daemon may serve a socket an earlier agent asked for, of a VM that
+// went while no agent ran.
 func volShareStopListener(sandboxID string) {
 	volSharesMu.Lock()
-	l := volShareListeners[sandboxID]
-	delete(volShareListeners, sandboxID)
+	was := volShareListening[sandboxID] || len(volShares[sandboxID]) > 0
+	delete(volShareListening, sandboxID)
 	volSharesMu.Unlock()
-	if l != nil {
-		l.ln.Close()
-		_ = os.Remove(l.path)
+	c := volClient()
+	if !was || c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), volShareDaemonWait)
+	defer cancel()
+	if err := c.ShareUnlisten(ctx, volShareSocket(sandboxID)); err != nil {
+		log.Printf("[host-agent] %s: stop node share socket: %v", sandboxID, err)
 	}
 }
 
@@ -307,9 +352,7 @@ const volShareSessionWait = 5 * time.Second
 
 // volShareColdBoot: a new VM for the sandbox, which no session can resume.
 func volShareColdBoot(sandboxID string) {
-	if volShareHubV.Load() != nil {
-		volShareHub().ClosePeer(volShareSocket(sandboxID), volShareSessionWait)
-	}
+	volShareEnd(vold.ShareCloseReq{Peer: volShareSocket(sandboxID)})
 	volShareEnsureListener(sandboxID)
 }
 
@@ -317,9 +360,7 @@ func volShareColdBoot(sandboxID string) {
 // attachments leave the registry.
 func volShareDropSandbox(sandboxID string) {
 	volShareStopListener(sandboxID)
-	if volShareHubV.Load() != nil {
-		volShareHub().ClosePeer(volShareSocket(sandboxID), volShareSessionWait)
-	}
+	volShareEnd(vold.ShareCloseReq{Peer: volShareSocket(sandboxID)})
 	volShareSet(sandboxID, nil)
 }
 
@@ -465,9 +506,7 @@ func volCmdShareAttach(ctx context.Context, payload json.RawMessage) (any, error
 	if err := volShareGuestMount(ctx, p.SandboxID, p.volShareAtt); err != nil {
 		// Nothing reads as attached: the control plane ends the row.
 		volShareDeregister(p.SandboxID, p.AttachmentID)
-		if volShareHubV.Load() != nil {
-			volShareHub().CloseAttachment(volShareSocket(p.SandboxID), p.AttachmentID, volShareSessionWait)
-		}
+		volShareEnd(vold.ShareCloseReq{Peer: volShareSocket(p.SandboxID), Attachment: p.AttachmentID})
 		return nil, err
 	}
 	return map[string]any{"attachmentId": p.AttachmentID}, nil
@@ -503,9 +542,7 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 		}
 	}
 	volShareDeregister(p.SandboxID, p.AttachmentID)
-	if volShareHubV.Load() != nil {
-		volShareHub().CloseAttachment(volShareSocket(p.SandboxID), p.AttachmentID, volShareSessionWait)
-	}
+	volShareEnd(vold.ShareCloseReq{Peer: volShareSocket(p.SandboxID), Attachment: p.AttachmentID})
 	if len(volSharesOf(p.SandboxID)) == 0 {
 		volShareStopListener(p.SandboxID)
 	}
@@ -515,10 +552,11 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 // volShareReleaseRoot ends every session still served from a replica's
 // mount before the replica closes: the control plane closes a replica only
 // once none of its attachments is live, and a dormant session would keep
-// the file system busy for a day.
+// the file system busy for a day. (The daemon's replica close does the same
+// itself; this covers a daemon that answers the close before it unmounts.)
 func volShareReleaseRoot(volumeID string) {
-	if volShareHubV.Load() != nil && volumeID != "" {
-		volShareHub().CloseRoot(volShareRoot(volumeID), volShareSessionWait)
+	if volumeID != "" {
+		volShareEnd(vold.ShareCloseReq{Root: volShareRoot(volumeID)})
 	}
 }
 
@@ -605,16 +643,33 @@ func volShareMovedInImage(sandboxID, snapDir string) bool {
 }
 
 // volShareStartup brings the shares of running VMs back after an agent
-// restart: the registry, the sockets, and (off the startup path) each guest
-// mount, since a relay whose session died with the old agent has aborted.
+// restart: the registry, then the daemon's grants and sockets
+// (volShareResync). The daemon kept serving through the restart, so each
+// guest's relay is still alive and its remount does nothing; it still runs
+// (off the startup path), for a daemon that did not survive and to report
+// each attachment mounted.
 func volShareStartup() {
 	volShareLoad()
+	volShareLoaded.Store(true)
+	volShareResync()
+}
+
+// volShareResync gives the daemon the whole registry: every socket's grants,
+// the socket of every running VM with an attachment, and then, off this
+// path, each guest's mount. Run at agent startup and whenever the agent
+// starts a new daemon, whose sessions all went with the old one: a relay
+// that redials it is refused and aborts, and its remount replaces it.
+func volShareResync() {
 	volSharesMu.Lock()
 	ids := make([]string, 0, len(volShares))
 	for sid := range volShares {
 		ids = append(ids, sid)
 	}
 	volSharesMu.Unlock()
+	if err := volSharePush(context.Background()); err != nil && len(ids) > 0 {
+		log.Printf("[host-agent] node shares: push grants to the volume daemon: %v", err)
+	}
+	sort.Strings(ids)
 	for _, sid := range ids {
 		vmsMu.Lock()
 		_, running := vms[sid]
@@ -629,10 +684,57 @@ func volShareStartup() {
 
 // volShareInvalidate tells the guests served from a replica's root that the
 // host changed these volume-relative paths there itself (a sync or a
-// change-log apply into the replica, vol_replica_local.go). A no-op before
-// any share was served.
+// change-log apply into the replica, vol_replica_local.go, or a stream
+// apply, vol_seq.go). A no-op on a host that serves no share. Until the
+// registry is read it is sent anyway: the daemon may still serve the guests
+// an earlier agent left.
 func volShareInvalidate(root string, rels []string) {
-	if h := volShareHubV.Load(); h != nil && len(rels) > 0 {
-		h.Changed(root, rels)
+	if len(rels) == 0 {
+		return
 	}
+	volSharesMu.Lock()
+	none := len(volShares) == 0 && volShareLoaded.Load()
+	volSharesMu.Unlock()
+	c := volClient()
+	if none || c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.ShareChanged(ctx, root, rels); err != nil {
+		log.Printf("[host-agent] node shares: host change notice for %s: %v", root, err)
+	}
+}
+
+// volShareObserveOnce: one loop hears the daemon's hub for this process.
+var volShareObserveOnce sync.Once
+
+// volShareObserve hands o what guests change through the daemon's hub, for
+// as long as this process runs: it follows the daemon the supervisor holds,
+// and listens again whenever the stream ends (a new daemon, or one that
+// restarted). What guests change while no stream is open is not heard; the
+// replica's next commit carries it.
+func volShareObserve(o nodefs.Observer) {
+	volShareObserveOnce.Do(func() {
+		go func() {
+			defer guard("volShareObserve")
+			var logged time.Time
+			for {
+				c := volClient()
+				if c == nil {
+					time.Sleep(250 * time.Millisecond)
+					continue
+				}
+				start := time.Now()
+				err := c.ShareObserve(context.Background(), nil, func(ev vold.ShareEvent) { o.Changed(ev.Root, ev.Path) })
+				if time.Since(logged) > time.Minute {
+					log.Printf("[host-agent] node shares: change stream from the volume daemon ended: %v", err)
+					logged = time.Now()
+				}
+				if time.Since(start) < time.Second {
+					time.Sleep(time.Second)
+				}
+			}
+		}()
+	})
 }

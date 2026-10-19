@@ -5,11 +5,18 @@ and no VM dies of a seccomp kill ("bad system call", SIGSYS) afterwards.
 
   python3 ch_round.py                 # 3 Dev hosts, 8 local + 6 remote cycles each, 60 s alive
   python3 ch_round.py --local 2 --remote 1 --alive 10   # smoke
+  python3 ch_round.py --lane --local 3 --remote 2 --alive 30   # the giga load lane; ON the bench CP, under its lock
 
 Pass per host: local N/N, remote M/M (each one the same machine: RAM sha + process + exec),
 0 'bad system call'/SIGSYS lines on the host since the round started, the box alive >= --alive s
 after its last resume. Reads the Dev API key from the bench CP into memory (never printed);
 Dev host keys are pinned from the Development environment's HOSTS_KNOWN_HOSTS.
+
+--lane runs the same round against the giga load lane (load-lane.md). It runs on the bench CP, where
+the lane's keys live: API http://78.232.61.154:3000 with /etc/giga/lane-user.key (operator migrate:
+/etc/giga/lane-admin.token), the lane CP's DB over /root/.ssh/lane_cp_ed25519 (its /root/lane-roll-q.sh,
+which lane-roll.sh installs), the hosts over
+/root/.ssh/lane_hosts_ed25519 with the bench CP's known_hosts. Hold the lane lock (lane-run) around it.
 """
 from __future__ import annotations
 
@@ -26,6 +33,23 @@ API = "https://api-dev.platinum.dev"
 BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "BatchMode=yes", "root@78.232.61.137"]
 DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "ubuntu@151.115.144.133"]
 HOST_KEY = os.path.expanduser("~/.ssh/daytonah_ed25519")
+DB_CMD = "sudo sh -c '. /etc/platinum.env; psql \"$DATABASE_URL\" -At -F\"|\"'"
+KEY_FILE, ADMIN_FILE = "/etc/giga/dev.key", "/etc/giga/dev-admin.key"
+LOCAL_KEYS = False  # True: the key files are on this machine (the lane profile runs on the bench CP)
+
+
+def use_lane():
+    """Point every endpoint at the giga load lane. Called before anything connects."""
+    global API, DEV_CP, HOST_KEY, DB_CMD, KEY_FILE, ADMIN_FILE, LOCAL_KEYS
+    API = "http://78.232.61.154:3000"
+    DEV_CP = ["ssh", "-i", "/root/.ssh/lane_cp_ed25519", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+              "root@78.232.61.154"]
+    HOST_KEY = "/root/.ssh/lane_hosts_ed25519"
+    DB_CMD = "/root/lane-roll-q.sh"  # installed by lane-roll.sh: SQL on stdin, the DB URL never in argv
+    KEY_FILE, ADMIN_FILE = "/etc/giga/lane-user.key", "/etc/giga/lane-admin.token"
+    LOCAL_KEYS = True
+
+
 VMS = "/var/platinum/data/vms"
 SIGSYS = r"bad system call|SIGSYS|sig=31"
 
@@ -48,7 +72,7 @@ def sh(argv, inp=None, timeout=120):
 
 def db(sql):
     """Read-only query on the Dev CP's database; rows as lists of strings."""
-    out = sh(DEV_CP + ["sudo sh -c '. /etc/platinum.env; psql \"$DATABASE_URL\" -At -F\"|\"'"],
+    out = sh(DEV_CP + [DB_CMD],
              inp=f"BEGIN READ ONLY;\n{sql};\nROLLBACK;\n")
     return [r.split("|") for r in out.splitlines() if r not in ("BEGIN", "ROLLBACK") and r]
 
@@ -56,8 +80,8 @@ def db(sql):
 class Host:
     def __init__(self, hid, ip, kh):
         self.id, self.ip = hid, ip
-        self.ssh = ["ssh", "-i", HOST_KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                    "-o", f"UserKnownHostsFile={kh}", f"ubuntu@{ip}"]
+        self.ssh = (["ssh", "-i", HOST_KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+                    + (["-o", f"UserKnownHostsFile={kh}"] if kh else []) + [f"ubuntu@{ip}"])
 
     def run(self, cmd, timeout=120):
         return sh(self.ssh + [cmd], timeout=timeout)
@@ -194,7 +218,7 @@ def round_on(api, h, hosts, a, log):
     # The scheduler prefers the emptiest host, so a busy host may never be picked: then an operator
     # migrate (admin key) moves the last box there, the way an admin drain would.
     for _ in range(3):
-        code, b = api.req("POST", "/v1/sandboxes", {"template": a.template, "cpu": 1, "ram_mb": 1024, "disk_gb": 10,
+        code, b = api.req("POST", "/v1/sandboxes", {"template": a.template, "cpu": a.cpu, "ram_mb": a.ram_mb, "disk_gb": a.disk_gb,
                                                      "wait": True, "metadata": {"giga_run": "ch-round"}})
         if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
             res["errors"].append(f"create -> HTTP {code}: {str(b)[:160]}")
@@ -273,18 +297,28 @@ def main():
     ap.add_argument("--remote", type=int, default=6)
     ap.add_argument("--alive", type=int, default=60)
     ap.add_argument("--template", default="pt-base")
-    ap.add_argument("--hosts", help="comma-separated Dev host IPs (default: every ready host)")
+    ap.add_argument("--cpu", type=int, default=1)
+    ap.add_argument("--ram-mb", type=int, default=1024)
+    ap.add_argument("--disk-gb", type=int, default=10)
+    ap.add_argument("--lane", action="store_true", help="the giga load lane instead of Dev (run on the bench CP)")
+    ap.add_argument("--hosts", help="comma-separated host IPs (default: every ready host)")
     ap.add_argument("--out", default="ch_round.json")
     a = ap.parse_args()
     a.strays, a.mine = [], []
-    kh = known_hosts()
+    if a.lane:
+        use_lane()
+    kh = None if a.lane else known_hosts()
     rows = db("SELECT id, public_ip FROM hosts WHERE state = 'ready' ORDER BY public_ip")
     hosts = [Host(r[0], r[1], kh) for r in rows if not a.hosts or r[1] in a.hosts.split(",")]
-    key = sh(BENCH + ["cat /etc/giga/dev.key"]).strip()
+    read = (lambda f: open(f).read()) if LOCAL_KEYS else (lambda f: sh(BENCH + [f"cat {f}"]))
+    key = read(KEY_FILE).strip()
     if not key:
-        raise SystemExit("could not read the Dev API key from the bench CP")
+        raise SystemExit(f"could not read the API key {KEY_FILE}")
     api = Api(key)
-    admin = sh(BENCH + ["cat /etc/giga/dev-admin.key"]).strip()
+    try:
+        admin = read(ADMIN_FILE).strip()
+    except OSError:
+        admin = ""
     a.admin = Api(admin) if admin else None
     log =lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
     try:

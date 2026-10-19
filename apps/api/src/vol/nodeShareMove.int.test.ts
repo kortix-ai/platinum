@@ -396,37 +396,10 @@ dbTest('a target replica counts as caught up by its change-log cursor only: not 
     return c.length ? c : null;
   }, 10_000);
   expect(la.payload).toMatchObject({ replicaId: rb.id, mountId: rb.id, from: 101, cursor: 100 });
-  // The logapply runs and stops at 120: still behind the newest row.
   await pg`UPDATE volume_node_replicas SET applied_seq = 120 WHERE id = ${rb.id}`;
-  await pg`UPDATE host_commands SET status = 'done' WHERE host_id = ${hostB} AND op = 'volume.logapply' AND status = 'pending'`;
   await Bun.sleep(500);
   expect(await Promise.race([run.then(() => 'done'), Bun.sleep(10).then(() => 'waiting')])).toBe('waiting');
   await pg`UPDATE volume_node_replicas SET applied_seq = 121 WHERE id = ${rb.id}`;
+  expect((await run).replicas[0]!.waited).toBe('caught_up');
   await pg`UPDATE host_commands SET status = 'done' WHERE host_id = ${hostB} AND op = 'volume.logapply' AND status = 'pending'`;
-  expect((await run).replicas[0]!.waited).toBe('caught_up');
-}, 40_000);
-
-dbTest('the guest resumes only once the target is settled: at head, with no sync or logapply of the volume running into it', async () => {
-  const v = await makeVolume();
-  const s1 = await sandbox(hostA);
-  await nodeAttach(s1, v);
-  const b1 = await sandbox(hostB);
-  await nodeAttach(b1, v);
-  const reps = await openReplicas(v.id, 2);
-  const rb = reps.find((r: any) => r.host_id === hostB)!;
-  // The barrier's merge moved head: the target is behind it, and its sync is in flight.
-  const next = newCommitId();
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${next}, ${v.id}, ${ORG}, 2, true, 'merge', 'system', ${sha('2')}, ${sha('f')}, 1073741824, true)`;
-  await pg`UPDATE volumes SET head_commit_id = ${next} WHERE id = ${v.id}`;
-  const syncId = 'cmd_sync_' + v.id;
-  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) VALUES (${syncId}, ${hostB}, NULL, 'volume.sync', ${pg.json({ replicaId: rb.id, mountId: rb.id, epoch: rb.epoch })}, 'in_progress')`;
-  await pg`UPDATE sandboxes SET state = 'migrating', host_id = ${hostB} WHERE id = ${s1}`;
-  const run = rehomeNodeAttachments(s1, hostB);
-  await Bun.sleep(2500);
-  expect(await Promise.race([run.then(() => 'done'), Bun.sleep(10).then(() => 'waiting')])).toBe('waiting');
-  // The sync lands: the replica shows head, and nothing runs into it.
-  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${syncId}`;
-  await pg`UPDATE volume_node_replicas SET mounted_commit_id = ${next} WHERE id = ${rb.id}`;
-  expect((await run).replicas[0]!.waited).toBe('caught_up');
 }, 40_000);

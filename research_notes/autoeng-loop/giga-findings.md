@@ -1292,6 +1292,16 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
 - **Effect on the first Load Lab nightly (02:30–03:32 UTC):** both lane hosts lost 1 of their 8 CPUs (12.5%) for the whole battery.
   - That lowers the CP's 85% `cpu_saturated` refusal threshold to an effective ~72% for real work.
   - Every lane grade from that night is suspect. The engine now records `host_health` and `suspect` per run (feat/giga-eval 54823aa58).
+- **Lane drift, not a platform break (2026-10-18):** the lane CP runs `e4ebc8cd8386`, and prod ran `62b3e0c7e288` at 12:45 UTC, 39 commits later. #1657 is among them: it moved process I/O out of the org's 20/s write budget.
+  - On the lane, W5's typed lines share that budget with the victim org's `exec.rtt` loop and get `POST …/stdin 429`. The client backs off 1.5–4.5 s each time.
+  - Every W5 ✗ so far is that 429:
+    - nightly prod-mix: 8 of 8 gaps began 2 s after a stdin 429 in the lane CP journal;
+    - healthy-lane rerun `…3e1c`: 2 gaps, 2 429s;
+    - noisy-neighbour rerun `…19a0`: 3 of 3 reps, 13 429s.
+  - The engine now marks a lane run `suspect` when the lane CP's `sourceVersion` differs from prod's. Roll the lane CP to prod's ref once the A/Bs running on it are done.
+- **Lane uplink at a CP-deploy cut:** in the fixed cp-deploy rerun (`…ff9b`, 4 real blue-green swaps, 8 cuts), 7 cuts reconnected every WebSocket within 0.66 s. The cut at 14:59:23 took 1.66 s.
+  - At that cut both hosts' uplinks sat at the ~1.04 Gb/s policer: 5–8k retransmits and 22–57 RTOs per 2 s, plus SYN retransmits on the lane CP and on .233.
+  - The lane routes previews CP → host over that public uplink, which prod does not (see the uplink entry above).
 
 ## network (lane + prod, root cause): S3 over IPv4 is not faster; the 4–6% "IPv6 loss" is the ~1 Gb/s public egress policer, which drops both families (2026-10-18)
 
@@ -1396,6 +1406,11 @@ The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% o
     - without the niced backup `tar`+`zstd` share it would have been **35 s / 55 s**;
     - victims W8 (`start → 503 host saturated`) and `lifecycle.create_exec_delete` (11 of 390 `503 no capacity: cpu_saturated`) failed in other orgs.
     - W12 (autostop and wake): the preview-URL wake took **93.7 s** against 0.6 s in C0. Between 12:26:24 and 12:27:57 the hosts were ≥ 85% for 64–69% of the samples, backup `tar|zstd` was ~50% of the host and VMs 3–4%. Reps 2 and 3, with no backup running, woke in 0.57 s and 0.60 s.
+  - **Second run**, the release subset (`ll-20261018T144108-ae50`: C1+C2+C3+C6 at knee, 1 GB `pt-base` boxes, healthy lane):
+    - the hosts were ≥ 85% for 300 s / 540 s of ~1,600 s;
+    - without the niced backup share it would have been 55 s / 140 s;
+    - VMs used 14–15% of the host in those samples;
+    - W1 and W8 were ✗ on `start → 503 host saturated` and `create → 503 no capacity: cpu_saturated`.
   - **Prod (48 CPUs/host)**, read-only `/proc/stat` over 20 s, 2026-10-18 12:45 UTC. Guests are counted twice, so every host over-reports, and nice was 0–5% at that hour.
 
     | host | real busy | guest | published |
@@ -1418,3 +1433,125 @@ The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% o
 - **Fix:** PR #1700 (`ready-for-test`, not merged).
   - `parseCPUStatLine` makes total = user…steal and idle = idle + iowait + (nice − guest_nice). A niced vCPU still counts as busy. 5 unit tests, one of them the node-2 sample.
   - **Behaviour change:** the effective refuse point on guest-heavy hosts moves from ~77% to 85% real CPU. To keep the old line, set `overcommit.host_cpu_refuse_pct` ≈ 78 (live app_config).
+
+## compat: a pt-base create served by a guest-contract build echoes `inline-<hash>-g1`, not `pt-base` (2026-10-18, dev)
+
+- **FIX: PR #1695** (open, `ready-for-test`).
+- **Checks:**
+  - `compat.daytona_rest_sandbox`: "create echoed cpu/memory/snapshot 1/1/inline-193026da22036ea5-g1, asked 1/1/pt-base";
+  - `compat.native_parity`: Daytona `snapshot` and E2B `templateID` disagree with native;
+  - the get_info row of `compat.e2b_py_sdk`: `template_id='inline-193026da22036ea5-g1'`.
+  - All three fail on Dev in every run since #1633 went live with `flags.inline_guest_contract=true`.
+- **Repro:** on Dev, `POST /api/daytona/sandbox {"snapshot":"pt-base"}`. The answer, a get, a list and `GET /api/e2b/sandboxes/:id` all return `snapshot`/`templateID` = `inline-193026da22036ea5-g1`.
+- **Cause:** two fixes landed in sequence, and the second regressed the first.
+  - #1631 made a default create echo `pt-base`: `displayTemplateName` recognised `inline-<hash>` and `inline-<hash>-<region>`.
+  - #1633 then added the guest contract to the name: `inline-<hash>-g<N>[-<region>]`.
+- **Fix:** `displayTemplateName` accepts every name `templates.ts` composes for the default image:
+  - a contract suffix, a region suffix, or both;
+  - the older-contract names a create is served while the current build runs.
+  - Any other name is shown unchanged.
+  - The new test fails with `Received: "inline-193026da22036ea5-g1"`, the exact Dev name.
+
+## templates: a presigned build-context upload is 403 SignatureDoesNotMatch with a Scaleway key@project access key (2026-10-18, bench)
+
+- **FIX: PR #1696** (open, `ready-for-test`).
+- **Checks:** `template.deep.from_build_context` and `template.deep.from_patch_new_template_source_untouched`. Every bench run fails with "PUT to the presigned URL -> 403 … SignatureDoesNotMatch". This still holds after the bench moved to prod code (run `20261018T134916-4f55f4`).
+- **Repro (bench CP):** `POST /v1/templates/from-build/presign`, then PUT 5 bytes to `upload_url`. The answer is 403, with or without a Content-Type.
+  - botocore's presign of the same key@project credential gets 200.
+  - Header-signed PutObject with that key also works.
+- **Cause:** Bun's `S3Client.presign()` writes the access key into `X-Amz-Credential` without encoding the `@`, and signs that raw form (`X-Amz-Credential=AK@proj%2F20261018%2F…`). S3 re-encodes the query per RFC 3986 before verifying, so the signatures never match.
+  - The bench needs `<AK>@<project>` because its key's preferred project is the shared one.
+  - Prod's key, and the planned `platinum-prod-hosts-s3` key, default to platinum-prod, so prod is not affected today.
+- **Fix:** `presignObjectUrl` (s3.ts) signs with aws4fetch, which is already a dependency.
+  - **Test:** an independent SigV4 verifier. It accepts Bun's URL for a plain key and rejects it for key@project, the same verdicts Scaleway gives.
+  - **Live, with the bench's real credential:** presigned PUT → 200, GET → 200.
+- **Still open (same root):** `casGC.readManifestText` presigns its manifest GETs with Bun. On a key@project lane, the out-of-process nightly sweep would fail closed. It was left out of #1696 so that the prod GC read path does not change.
+
+## archive: an unarchived box stalls ~50 s on its first flush on a big-RAM host — the tarball carries its holes as zeros (2026-10-18, dev)
+
+- **FIX: PR #1705** (open, `ready-for-test`).
+- **Check:** `startkind.unarchive`. It became newly failing on Dev in run `20261018T123028-516611` and failed its retry. The message said "guest clock off by 23 s"; the check's text was harness-fixed afterwards to name the stalled exec.
+- **Repro (Dev host 51.159.110.159, 251 GB RAM):**
+  1. Create, stop, archive, start.
+  2. The first `date` exec takes **57.18 s** and prints the correct time at its end, so the guest clock is right.
+  3. Meanwhile host Dirty climbs to **11,264 MiB** during the 13 s extraction of a 146 MB tarball, then drains through Writeback over ~55 s.
+  4. Host journal: `fs_thaw after resume failed (… i/o timeout); the guest's own 60000ms watchdog thaws it`.
+- **Scope:**
+  - on that host, 6 of 24 unarchive resumes since 10-16 failed the thaw, against 0 of 1,227 other resumes;
+  - the two 31 GB hosts had 0 of 107.
+- **Cause:** `archiveTarArgs` and `stageBackupTarball` run tar without `--sparse`.
+  - Every hole of the 10 GiB rootfs and the 1 GiB memory image is archived as zeros, and `tar -x` writes all of them back.
+  - On a 251 GB host, background writeback starts only past ~25 GB of dirty data, so nothing is written.
+  - The resumed guest's first flush pays for all of it: the thaw's journal commit becomes a virtio FLUSH, then an `fdatasync` of `rootfs.ext4`.
+  - The thaw RPC gives up at 5 s, and the guest stays frozen until its 60 s watchdog. Its writes and most execs block for that whole time.
+  - The CAS unarchive path writes holes, so it is not affected.
+- **Fix:**
+  - write archives and backups with `--sparse`;
+  - after any tarball unarchive or backup restore, punch zero runs back to holes with the existing `punchZeroBlocks`. This covers the dense archives that already exist.
+  - **Tests:** before the fix, 512/512 MiB stay allocated after a round trip and 256 MiB after a dense restore; after it, both are sparse and byte-identical. The whole `cmd/host-agent` suite passes on Linux.
+- **Prod:** worth a look. Prod hosts are large too, and any unarchive that falls back to the tarball path, plus any backup restore, takes the same dense path.
+
+## triage: every failing check on Dev and bench, classified and acted on (2026-10-18)
+
+Before:
+- Dev: run `20261018T072006-42ffd4`, 204 pass / 8 fail;
+- bench: run `20261017T130503-635a7b`, 184 pass / 30 fail.
+
+Platform bugs are the three sections above: #1695, #1696 and #1705.
+
+### Dev
+| check | class | action |
+|---|---|---|
+| compat.daytona_rest_sandbox, compat.native_parity, compat.e2b_py_sdk | PLATFORM | #1695 |
+| startkind.unarchive (newly failing) | PLATFORM | #1705. The harness message now names the stalled exec instead of a clock skew. |
+| compat.daytona_ts_sdk | HARNESS | The typed "node is not installed in this sandbox's template" counts as a missing runtime (WARN). giga-sync ships `verify/compat`; before, `/opt/giga-sdk` ran a hand copy from 10-16. PASS `20261018T121445-1e5e39`. |
+| volume.deep.crud_contract_quota_errors, volume.deep.history_tags_restore_fork | HARNESS | 403 quota_exceeded in a 3-volume org. A killed manual run had leaked `giga-merge-c01b6855`, and `isolation.account_resources_cross_org` held a volume outside the lock. Fixed with one `gutil.VOLUME_LOCK` and a sweep of giga-* volumes older than 2 h. PASS `20261018T120937-b05514`. |
+| guest.target_template_runs_current_agent | DEV-ENV | The new host 51.159.110.159 had no `PT_PLATFORM_AGENT=1`; it is now set. PASS `20261018T120330-fac866`. The setting is hand-made on every Dev host, so the next new host will miss it again. |
+| compat.e2b_envd_domain | DEV-ENV | #1697: `PT_E2B_DOMAIN=e2b.sbx-dev.platinum.dev`, served by the existing DNS wildcard. Its certificate is already issued (LE `*.e2b.sbx-dev.platinum.dev`). |
+| snapshot.deep.parallel_forks_diverge, continuity.matrix | FLAKY (already in the flaky baseline) | The fork 503 was reserveCapacity on a full parent host during the parallel pass; it PASSES alone (`20261018T134848-ec478b`). The matrix cell W5×C6 had one 1.4 s stdin write. |
+
+### bench
+- **BENCH-ENV, stale CP (18 checks):** the CP moved to gh/prod; see bench-env.md. The 18 FIXED are:
+  - errors.account_routes_machine_codes;
+  - files.deep.misuse_is_4xx_not_500, files.deep.replace_never_silently_noops, files.deep.stat_empty_file_has_size, files.deep.upload_cap_and_throughput;
+  - network.port_param_validation, toolbox.process.execute_requires_command;
+  - pty.terminal_refusals_are_http, pty.terminal_websocket;
+  - env.patch_merges_and_reaches_new_exec, lifecycle.expired_wait_is_202, volume.deep.single_write_cap_413;
+  - compat.daytona_py_sdk, compat.metadata_roundtrip, compat.e2b_rest, compat.e2b_py_sdk;
+  - flow.fork_fanout_5, compat.daytona_rest_sandbox.
+- **compat.daytona_rest_sandbox** also needed a HARNESS fix: toolbox-proxy-url is judged against `ctx.t.api`, not a literal https.
+- **snapshot.deep.parallel_forks_diverge, snapshot.deep.fork_is_a_cold_boot:** fixed with the CP move (#1680).
+- **startkind.resume.local_under_host_load:** HARNESS. The box is now made before the load, and the load ends before the start. It passes for the first time: 1,536 MiB dirty, RAM kept.
+- **compat.own_clients_core_flow, compat.daytona_ts_sdk:** BENCH-ENV capacity. kortix-twin is 4c/8 GB a box on one 8-CPU host. `meta.sdk_template=pt-base` (#1713).
+- **BENCH-ENV n/a while `git:62b3e0c7e288` (#1713):**
+  - exec.deep.home_is_users_home, process.deep.ctrl_c_and_sigint_interrupt, snapshot.deep.scrub_flags_keep_secrets_out_of_clones and secrets.binding_injects_on_egress: the twin's guest side is the rating baseline, fixed by #1621/#1619/#1640, and all pass on Dev. httpbin.org answered 3/3, so the egress check is not EXTERNAL.
+  - compat.daytona_preview_token: the twin's edge proxy dates from 10-14, before #1635.
+  - compat.e2b_envd_domain: there is no E2B domain on the bench.
+- **template.deep.from_build_context, template.deep.from_patch_new_template_source_untouched:** PLATFORM, #1696. They stay failing until the fix is on the bench CP.
+
+### Results after the triage (2026-10-18 17:00 UTC)
+- **Dev: 204 pass / 8 fail → 211 / 1.**
+  - Run `20261018T142033-b74a10` (git:55d3bf317351) has #1695 and #1697 deployed.
+  - The 1 failure left, `compat.e2b_envd_domain`, was a probe bug: no access token on envd `/health`. Fixed in #1714 (harness). It passes in `20261018T150837-62547c`, and a forged token gets 401.
+  - The real e2b SDK now passes 10/10 rows with envd over `e2b.sbx-dev.platinum.dev`.
+  - A forced run at 15:25, `20261018T152513-75d6e8`, failed 6 start-kind checks with capacity 503s. Two hosts were full on paper and the big host was excluded (cpu_saturated / disk_commitment_limit) under another org's load. All 6 pass alone in `20261018T164239-b1139d`.
+  - `startkind.unarchive` passed that time with `unarchive_ttfc` = 78 s. That is #1705's stall again, now inside the start.
+- **bench: 184 / 30 → 207 / 10 after the CP move (`20261018T134916-4f55f4`) → 209 / 2 with #1713 (`20261018T165634-448aec`).**
+  - The two SDK checks pass on pt-base.
+  - Six checks skip as n/a.
+  - The 2 still failing are `template.deep.from_build_context` and `template.deep.from_patch_new_template_source_untouched`. They are #1696, which is merged to main but not yet in prod, so the bench CP does not have it.
+
+## Load Lab: finished runs left 62 sandboxes behind on the lane (2026-10-18)
+
+- **What:** runs `ll-20261018T121207-f5c9` and `ll-20261018T144108-ae50` ended, but 62 of their boxes stayed running across 5 lane orgs, holding 62 of the lane's 80 vCPU. Every later lane number was skewed by them.
+- **Why giga's sweep missed them:** the boxes carry the run id in their *name*, not in `metadata.giga_run`. They are also spread over several orgs, while `giga.py sweep` lists with a single target key.
+- **Cleanup:** 62 deleted per org with each lane org's own key under the lane lock (`/root/ll-sweep.py` on the bench CP).
+- **Fix wanted:**
+  - the Load Lab engine's own end-of-run sweep must cover every org it created boxes in;
+  - Load Lab creates should carry `metadata.giga_run=<ll id>`;
+  - `giga.py sweep` should take a multi-org key list for the lane;
+  - LOADLAB.md's 'leave nothing behind' rule needs a nightly assertion: 0 `ll-*` boxes older than their run's end.
+- **Correction (root cause, PR #1738):** the boxes *were* tagged with `metadata.giga_run`, and their names were empty.
+  - **Cause:** under C6's flood their DELETEs drew 429 six times in a row. `aggressors.py:62-68` then dropped them from the books, and the end-of-run sweep (`loadlab_engine.py:1040-1047`) only checked.
+  - **Other exit paths:** an exception mid-run, a stop that outlasted the grace period (SIGKILL), crash or reboot with no startup recovery, and a single-key `giga.py sweep`.
+  - **Proof on the lane:** 0 boxes left in all 12 orgs across a normal run, a SIGKILL plus restart, and a stop with 6 refused deletes.

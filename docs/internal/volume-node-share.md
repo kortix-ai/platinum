@@ -423,8 +423,9 @@ replica) cold-boots, so a guest never comes back with a FUSE mount that
 nothing serves at a path that a private disk now needs.
 
 **Host** (`hosts/host-agent/cmd/host-agent/vol_share.go`). There is one
-`nodefs.Hub` per process and one listener per sandbox at
-`<jail>/vsock.sock_18050`. The listener path is the peer label, and the
+`nodefs.Hub` per host and one listener per sandbox at
+`<jail>/vsock.sock_18050`, both in the volume daemon since the hub moved
+there (see *Serving from vold* below). The listener path is the peer label, and the
 authorizer gives that sandbox only its own attachments, rooted at
 `<replica mnt root>/<volumeId>/mnt` and its subdir. The share registry is
 written to `<dataRoot>/vol-shares.json` on every change. Each boot's
@@ -434,8 +435,9 @@ entry. The host handles each stage this way:
 - Cold boot: it closes the old VM's sessions and mounts every share after the guest is up. A share that cannot be mounted refuses the boot, like a disk.
 - Pause: the shares stay registered and their sessions linger, then go dormant.
 - Memory resume on the same host: the relay resumes its session. Three seconds later the host re-issues `vol_share_mount`, which does nothing when the relay is alive and replaces it when it was aborted.
-- Agent restart: the host reloads the registry, rebinds the sockets and remounts the same way. The old sessions are gone, so the relays' resumes are refused and their mounts abort. Processes that held files there get `ENOTCONN`.
-- Replica close: the host first ends every session still rooted on the replica, dormant ones included, so the unmount is not busy.
+- Agent restart: the daemon keeps serving, so relays, sessions and the processes writing through them carry on (see *Serving from vold*). The new agent reloads the registry, pushes it to the daemon and re-issues each guest mount, which finds the relay alive and does nothing.
+- Daemon restart (a build handoff or a crash): the sessions go with the daemon. The agent gives the new daemon the registry and sockets and remounts every guest; relays' resumes are refused, their mounts abort, and processes that held files there get `ENOTCONN`.
+- Replica close: the daemon first ends every session still rooted on the replica, dormant ones included, so the unmount is not busy.
 - Delete: the host ends the sandbox's sessions and drops it from the registry.
 
 **Guest** (`hosts/invm-agent/cmd/invm-agent/volshare.go`). The guest dials
@@ -633,6 +635,8 @@ database or one of its sidecars, `.git`, and a file that is still open after
 
 - nodefs reports each change and each writable handle's close
   (`nodefs.Observer`), and counts writable handles per inode (`Hub.Writing`).
+  The hub runs in the volume daemon, so the producer hears both over the
+  daemon's RPC (see *Serving from vold*).
 - The producer reads a path 1 ms after its last change, and at most 5 ms after
   its first.
 - Each op is a version of its own (a ULID made on the host). It names the
@@ -831,7 +835,7 @@ back to the source like any migration. The rehome runs in this order:
    holds the barrier.
 3. A source replica left with no attachment is released and closes with a
    final commit.
-4. A live target replica is given up to 20 s to catch up, so the guest reads
+4. A live target replica is given up to 5 s to catch up, so the guest reads
    its own writes when it resumes. It counts as caught up when the source's
    rows have stopped arriving for 1.5 s, the barrier commit's own rows are in
    (a drive-log append trails its commit), and its change-log cursor
@@ -839,16 +843,24 @@ back to the source like any migration. The rehome runs in this order:
    a logapply of its own: stream pushes do not move the cursor. Its
    `mounted_commit_id` does not count, because a replica's own merged commit
    reports head as mounted while its files lack the other side's changes.
-   It must also be settled: at head (`mounted_commit_id` equal to head), with
-   no `volume.sync` or `volume.logapply` of the volume running into it, for
-   300 ms. A target behind head is sent a sync. A sync or logapply that runs
-   after the guest resumes plans against the replica's files before the
-   guest's first write and replaces the file after it. On Development that
-   lost exactly the first append after a move: the writer's events show the
-   write succeed, and the next line went to a copy without it. The barrier's
-   merge moves head, and that sends the target the sync.
+   Resuming on a stale copy lost one acknowledged append in 10 moves on
+   Development (#1732 and its follow-up).
 5. Without node share across nodes, the target may open a replica only once
    the source's has closed, so the move waits for that close (up to 30 s).
+
+**The lost first append (guest).** The P7 gate lost one acknowledged
+append every few moves, always the writer's first successful one after the
+move. Each lost line went to another inode: the root disk's own `/shared/log`.
+The relay that was refused on the new host was taken off before its
+replacement mounted, and for that moment `/shared` was a plain directory on the
+root disk. An `open(O_CREAT|O_APPEND)` there succeeded, so the next append went
+back to the share without the line. The in-VM agent now seals the mount point
+directory (`FS_IMMUTABLE_FL`) before the share mounts and unseals it when the
+share is unmounted for good. A write in the gap fails with `EPERM`, and a
+writer that retries reaches the share once it is back. The same gap existed
+on a same-host resume and after a host-agent restart. The control-plane
+catch-up conditions (#1732, #1740) stay. The settle wait of #1745, which
+assumed a sync landing after the resume, is reverted.
 
 **Host (`vol_v` 11).**
 
@@ -933,3 +945,51 @@ record lock on every record, placement and settled commit. Under the write
 load of a commit's upload, that write is what a `record=7572` push waited
 behind. The record before the rename stays on the path: it is what keeps the
 copy out of the replica's next commit.
+
+## Serving from vold (October 2026)
+
+On Development, a host-agent restart on the replica's host killed the guest
+process that was writing through a node share. The data was intact and the
+share was mounted again 5 s later, but the hub lived in host-agent, so the
+restart aborted every relay and their callers got `ENOTCONN`.
+
+The hub, the per-sandbox sockets and the grants now live in the volume
+daemon (`internal/vold/shares.go`). The daemon already outlives agent
+restarts: the unit uses `KillMode=process` and the daemon runs in its own
+session. So a guest's connection is never cut by an agent restart, and the
+writer does not notice it.
+
+Host-agent stays the authority and drives the daemon over its RPC:
+
+| Route | Body | What it does |
+|---|---|---|
+| `POST shares/grants` | `{grants: {<socket>: [{id, root, subdir, readOnly}]}}` | Replaces every socket's grants. A socket left with no grant stops listening. |
+| `POST shares/listen` | `{socket}` | Serves a socket that has a grant. If the socket is already served and its file is there, it is kept, with its connections. If the file is gone (the jail was recreated), the socket is served anew. |
+| `POST shares/unlisten` | `{socket}` | Stops serving the socket (the VM is down). The sessions stay. |
+| `POST shares/close` | `{peer, attachment?}` or `{root}`, `waitMs` | Ends sessions: a cold boot, a delete, a detach, a replica close. |
+| `POST shares/changed` | `{root, paths}` | Host-side change notifications (`Hub.Changed`): a P2 sync or change-log apply, and a P3 stream apply. |
+| `GET shares/observe` | | A stream of JSON lines `{events: [{root, path}]}`: what guests changed or closed after writing (`nodefs.Observer`), for the P3 producers. The first line is empty and means the listener is in place. A newer listener replaces the older one. |
+| `POST shares/writing` | `{dev, ino}` | `{writing}`: whether a guest holds that inode open for writing (`Hub.Writing`), the P3 producers' busy check. |
+| `GET shares` | | `{sessions, listening, peers}` |
+
+- Grants are pushed whole after every registry change and before every guest mount, and the supervisor pushes them again every minute. Nothing is pushed until the agent has read `vol-shares.json`. An empty registry would otherwise strip the grants that the daemon kept serving through the restart.
+- A grant is checked on every HELLO, a resume included, so a guest whose connection drops while no agent runs still resumes its session.
+- The daemon's replica unmount (`CloseReplica`, and the retirement of an epoch) ends the sessions on that root itself, before it unmounts.
+- The P3 producers stay in host-agent and hear the daemon's hub through `shares/observe` (`volShareObserve`), which follows the daemon the supervisor holds and listens again when the stream ends. A listener that falls behind keeps each path once, up to 65,536 paths; past that a change is dropped and the replica's next commit carries it, as it does for what guests change while no agent listens. A busy check the daemon does not answer counts as busy.
+- A daemon that the agent starts afresh (after a handoff to another build, a changed `host.env`, a crash or a wedge) holds no grant, socket or session. The agent runs `volShareResync`: it pushes the grants, listens for every running VM that has a share, and remounts each guest, as an agent restart did before.
+
+**Still open:** sessions do not survive the daemon itself. A deploy that
+changes the agent build hands the daemon off, so a host roll to a new build
+still ends live relays, and a process writing through a share gets
+`ENOTCONN`. The data is still not lost, and the share is mounted again
+within seconds. To close that gap, session state (go-fuse's node and handle
+tables, the reply cache, in-flight requests) must be handed to the new
+process, or nodefs must run in a process that is versioned apart from the
+agent build.
+
+**Tests** (`cmd/host-agent/vol_share_test.go`, real FUSE and the real relay,
+on the runner):
+
+- `TestVolShareWriterSurvivesAnAgentRestart`: a guest process keeps one file open on a share and appends numbered lines. The test drops all of the agent's in-memory share state and its daemon client, and cuts the guest's connection while no agent runs. Then it starts the agent again (`volShareStartup`). Result: no write error and every line on the host once, in order. The relay reconnected once and resumed, and the new agent's remount left it in place.
+- `TestVolShareNewDaemonGetsTheRegistryAndRemounts`: the daemon is replaced, the agent resyncs, and the guest is mounted again and writes.
+- `internal/vold/shares_test.go`: grant validation; a socket is served only while it has a grant; a second listen keeps the socket; a socket whose file went is served anew. The observe stream delivers each change once a listener is in place, and a newer listener ends the older stream.

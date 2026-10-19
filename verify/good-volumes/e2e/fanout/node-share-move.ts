@@ -75,6 +75,7 @@ while not os.path.exists("/root/writer.stop"):
             f.write("%d\n" % i)
             f.flush()
             os.fsync(f.fileno())
+            fst = os.fstat(f.fileno())
     except OSError as e:
         errors += 1
         ev.write("err %d %.3f %s\n" % (i, time.time(), e.errno))
@@ -82,7 +83,7 @@ while not os.path.exists("/root/writer.stop"):
         time.sleep(0.02)
         continue
     now = time.time()
-    ev.write("ok %d %.3f\n" % (i, now))
+    ev.write("ok %d %.3f ino=%d size=%d\n" % (i, now, fst.st_ino, fst.st_size))
     max_gap = max(max_gap, now - last_ok); last_ok = now
     with open("/root/acked.tmp", "w") as a:
         json.dump({"acked": i + 1, "errors": errors, "max_gap_ms": round(max_gap * 1000), "held_errors": held_errors, "first_err": first_err}, a)
@@ -112,6 +113,15 @@ try {
   }));
   for (const m of made) byHost.set(m.host, [...(byHost.get(m.host) ?? []), m.id]);
   let two = [...byHost.entries()].sort((a, b) => b[1].length - a[1].length);
+  // Placement spread them one per host: bring a second one next to the writer.
+  if (MODE === 'replica' && two.length >= 2 && two[0]![1].length < 2) {
+    const extra = two[2] ?? two[1]!;
+    const mover = extra[1][0]!;
+    await call('POST', `/v1/sandboxes/${mover}/migrate`, { target_host_id: two[0]![0] }, 300_000);
+    byHost.set(two[0]![0], [...two[0]![1], mover]);
+    byHost.set(extra[0], extra[1].slice(1));
+    two = [...byHost.entries()].filter(([, v]) => v.length).sort((a, b) => b[1].length - a[1].length);
+  }
   if (two.length < 2) {
     const hl: any = await call('GET', '/v1/admin/hosts');
     const rows: any[] = Array.isArray(hl) ? hl : (hl.hosts ?? hl.rows ?? []);
