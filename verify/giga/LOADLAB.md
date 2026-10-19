@@ -562,6 +562,8 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   Replay sensitivity does not establish live A/A calibration or statistical power.
 - **Operations:** existing health, findings, changes, test-machine views and
   operational detail deep links remain accessible outside the primary evidence story.
+  Its menu closes when returning to a primary evidence view; Escape dismisses it
+  and returns keyboard focus to the menu summary.
 - **Campaign coverage:** `catalog.campaign` reads the latest recorded manifest and
   its exact run receipts, not a truncated history page. It separates planned/accepted
   runs, distinct selected/excluded checks, and proven/failed/unproven check IDs.

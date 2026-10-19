@@ -726,7 +726,7 @@ const TABS=['overview','tests','eval','operations','findings','wins','twin'];
 const OPS=['operations','findings','wins','twin'];
 function show(t){const changed=TAB!==(t||'overview');TAB=t||'overview';TABS.forEach(x=>{const s=$('tab-'+x);if(s)s.classList.toggle('on',x===TAB);});
  document.querySelectorAll('#nav a[data-t]').forEach(a=>{const active=a.getAttribute('data-t')===TAB;a.classList.toggle('on',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
- const menu=$('operations-nav');if(menu&&changed&&OPS.includes(TAB))menu.open=true;}
+ const menu=$('operations-nav');if(menu&&changed)menu.open=OPS.includes(TAB);}
 // Preserve legacy #overview:<card> links after moving telemetry to Operations.
 function hashState(){let h='';try{h=String(location.hash||'').replace('#','');}catch(e){}const [t,o]=h.split(':');return {tab:t==='overview'&&o?'operations':TABS.includes(t)?t:'overview',open:o||null};}
 function detailState(){const state=new Map();document.querySelectorAll('main details[id]').forEach(el=>state.set(el.id,el.open));const active=document.activeElement;if(active&&active.matches&&active.matches('summary')){const details=active.parentNode;if(details&&details.id){state.focusId=details.id;state.focusNode=active;}}return state;}
