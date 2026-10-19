@@ -599,8 +599,15 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   Replay sensitivity does not establish live A/A calibration or statistical power.
 - **Operations:** existing health, findings, changes, test-machine views and
   operational detail deep links remain accessible outside the primary evidence story.
-  Its menu closes when returning to a primary evidence view; Escape dismisses it
-  and returns keyboard focus to the menu summary.
+  Its menu opens only on request, not on route changes; Escape dismisses it and
+  returns keyboard focus to the menu summary.
+  Health indicators require valid observation time, non-empty counts and the
+  source's own freshness bound: 180 minutes for the hourly start snapshot,
+  45 minutes for quick production smoke and 150 minutes for journey smoke.
+  Both required smoke sources must be fresh and complete; skipped probes are
+  not passes. Empty samples, missing/invalid timestamps, future clocks and
+  unsupported counters never become healthy zeros. Stale snapshot values remain
+  available as historical observations, not current fleet-health claims.
 - **Campaign coverage:** `catalog.campaign` reads the latest recorded manifest and
   its exact run receipts, not a truncated history page. It separates planned/accepted
   runs, distinct selected/excluded checks, and proven/failed/unproven check IDs.

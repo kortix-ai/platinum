@@ -187,7 +187,7 @@ header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.9);border-bottom:
 nav{max-width:1200px;margin:0 auto;padding:0 16px;display:flex;gap:4px;align-items:stretch;flex-wrap:wrap}
 nav a,nav>details>summary{color:var(--mut);font-size:14px;padding:10px 8px;border-bottom:2px solid transparent;white-space:nowrap}
 nav a:hover{color:var(--fg);text-decoration:none}
-nav a.on{color:var(--fg);border-bottom-color:var(--fg)}
+nav a.on,nav>details>summary.on{color:var(--fg);border-bottom-color:var(--fg)}
 main{max-width:1200px;margin:0 auto;padding:28px 24px 64px}
 section.tab{display:none}section.tab.on{display:block}
 h2{font-size:14px;font-weight:600;margin:0}
@@ -276,8 +276,8 @@ a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-vi
  <div class=page-intro><div class=eyebrow>Operations / separate evidence</div><h1>Production health.</h1><p>Production smoke, rollout and machine telemetry are operational context. They do not certify the native benchmark bank or its correctness gate.</p></div>
  <div class=h><h2>Live health and rollout</h2><span class=s>Each source keeps its own measurement time</span></div>
  <div class=kpis>
-  <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts, last 24 h</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
-   <div class=x>Share of new sandboxes on production that failed to start. Healthy: under 0.5%. Over 1% raises an alert.</div></button>
+  <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
+   <div class=x>Recorded failure rate in the snapshot's own window. Current evidence below 0.5% is within the observed target; stale, missing or empty samples are not a health pass.</div></button>
   <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Production smoke subset</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div>
    <div class=x>A small safety subset on production every 15 min. These smoke probes are NOT the total benchmark catalog or the deep-load campaign.</div></button>
   <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span><span id=kl_can>New host version on trial</span><span class=kb id=kb_can></span></div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div>
@@ -340,7 +340,46 @@ const sec=ms=>ms==null||isNaN(ms)?'—':ms<1000?Math.round(ms)+' ms':(ms/1000).t
 const sha=s=>String(s||'').replace('git:','').slice(0,9);
 const ago=ts=>{if(!ts)return null;const m=Math.round((Date.now()/1000-ts)/60);return m<1?'just now':m<60?m+' min ago':Math.round(m/60)+' h ago';};
 const mins=ts=>ts?(Date.now()/1000-ts)/60:1e9;
-const runAge=r=>{const m=/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(r||'');if(!m)return null;return (Date.now()-Date.UTC(+m[1],m[2]-1,+m[3],+m[4],+m[5],+m[6]))/60000;};
+const OP_MAX_AGE_MIN={snapshot:180,prod:45,'prod-journey':150};
+function evidenceAge(ts,limit,now=Date.now()/1000){
+ if(typeof ts!=='number'||!Number.isFinite(ts)||ts<=0)return {state:'unavailable',minutes:null};
+ if(ts>now)return {state:'clock',minutes:null};
+ const minutes=(now-ts)/60;
+ return {state:minutes>limit?'stale':'fresh',minutes};
+}
+function runTimestamp(run){
+ const m=/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)(?:-|$)/.exec(typeof run==='string'?run:'');
+ if(!m)return null;
+ const parts=m.slice(1).map(Number),date=new Date(Date.UTC(parts[0],parts[1]-1,...parts.slice(2)));
+ const actual=[date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),date.getUTCHours(),date.getUTCMinutes(),date.getUTCSeconds()];
+ return actual.every((value,i)=>value===parts[i])?date.getTime()/1000:null;
+}
+const runAge=r=>{const ts=runTimestamp(r);return ts===null?null:(Date.now()/1000-ts)/60;};
+function productionHealth(pw,now=Date.now()/1000){
+ const fl=pw?.failures||{},age=evidenceAge(pw?.ts,OP_MAX_AGE_MIN.snapshot,now);
+ const validCounts=Number.isSafeInteger(fl.failed)&&Number.isSafeInteger(fl.total)&&fl.failed>=0&&fl.total>=fl.failed;
+ const validWindow=typeof pw?.hours==='number'&&Number.isFinite(pw.hours)&&pw.hours>0;
+ const ratePct=validCounts&&fl.total>0?100*fl.failed/fl.total:null;
+ const state=!validCounts||!validWindow?'invalid':age.state!=='fresh'?age.state:fl.total===0?'empty':'fresh';
+ return {state,snapshotState:age.state,minutes:age.minutes,ratePct,validCounts,validWindow,healthy:state==='fresh'&&ratePct<.5,
+  severity:state!=='fresh'?'warn':ratePct>1?'bad':ratePct>=.5?'warn':'ok'};
+}
+function smokeTargetHealth(id,value,now=Date.now()/1000){
+ const age=evidenceAge(runTimestamp(value?.run),OP_MAX_AGE_MIN[id],now);
+ const countFields=!!value&&['pass','fail','error','skip'].every(k=>Number.isSafeInteger(value[k])&&value[k]>=0);
+ const total=countFields?value.pass+value.fail+value.error+value.skip:null,validCounts=countFields&&Number.isSafeInteger(total);
+ const state=!value?'unavailable':!validCounts?'invalid':age.state!=='fresh'?age.state:total===0?'empty':value.fail+value.error?'failed':value.skip?'unproven':'fresh';
+ return {id,value,state,minutes:age.minutes,validCounts,total,healthy:state==='fresh'};
+}
+function smokeHealth(targets,now=Date.now()/1000){
+ const rows=['prod','prod-journey'].map(id=>smokeTargetHealth(id,targets?.[id],now));
+ const known=rows.filter(row=>row.validCounts),passed=known.reduce((n,row)=>n+row.value.pass,0),total=known.reduce((n,row)=>n+row.total,0);
+ const safeTotals=Number.isSafeInteger(passed)&&Number.isSafeInteger(total),healthy=safeTotals&&rows.every(row=>row.healthy);
+ const state=!safeTotals?'unavailable':healthy?'fresh':rows.some(row=>row.state==='failed')?'failed':rows.some(row=>row.state==='stale')?'stale':rows.some(row=>row.state==='clock')?'clock':rows.some(row=>row.state==='unproven')?'unproven':'unavailable';
+ return {rows,state,healthy,severity:state==='failed'?'bad':healthy?'ok':'warn',
+  passed:safeTotals?passed:null,total:safeTotals?total:null,
+  complete:safeTotals&&known.length===rows.length,oldestMinutes:rows.every(row=>row.minutes!==null)?Math.max(...rows.map(row=>row.minutes)):null};
+}
 const agoMin=a=>a==null?'—':a<60?Math.round(a)+' min ago':Math.round(a/60)+' h ago';
 const hm=ts=>ts?new Date(ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'—';
 const utc=t=>t?new Date(t*1000).toISOString().slice(5,16).replace('T',' ')+' UTC':'—';
@@ -430,19 +469,21 @@ function kneeChart(rows,knee,w,h){if(!rows||!rows.length)return `<text x=8 y=20 
  return out+`<text x=2 y=16 fill="#71717a" font-size=11>${Math.round(ymax)} ms</text>`;}
 
 // ---------------- overview ----------------
-function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},dr=D.devreg||{};
+function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},dr=D.devreg||{},ph=productionHealth(pw);
  const A=(sev,text,go,more)=>out.push({sev,text,go,more:more||[]});
- if(fl.total){const p=100*fl.failed/fl.total;if(p>1)A('bad',`${p.toFixed(2)}% of new sandboxes on production failed to start (${fl.failed} of ${fl.total}, last 24 h)`,'pw');}
- (fl.dead||[]).forEach(x=>A('bad',`Every create fails on host ${x.host} with template ${x.tpl} (${x.failed} failed)`,'pw',[[`template kernel ${x.tk||'?'}`,`host kernel ${x.hk||'?'}`]]));
- (pw.hosts||[]).forEach(h=>{if((h.disk_pct||0)>=88)A('bad',`Host ${h.ip} disk is ${h.disk_pct}% full`,'pw');else if((h.disk_pct||0)>=80)A('warn',`Host ${h.ip} disk is ${h.disk_pct}% full`,'pw');
-  if(h.cordon)A('warn',`Host ${h.ip} takes no new sandboxes: ${h.cordon}`,'pw');if(h.state&&h.state!=='ready')A('warn',`Host ${h.ip} is ${h.state}`,'pw');});
- ['prod','prod-journey'].forEach(t=>{const x=gt[t];if(!x)return;if(x.fail||x.error)A('bad',`${cap1(tgtPhrase(t))} has ${x.fail+x.error} failing check${x.fail+x.error>1?'s':''}`,'d_syn',(x.failed||[]).map(f=>[f.check,f.detail]));
-  const a=runAge(x.run);if(a!=null&&a>(t==='prod'?45:150))A('warn',`${cap1(tgtPhrase(t))} has not reported for ${agoMin(a).replace(' ago','')}`,'d_syn');});
+ if(ph.ratePct>1)A(ph.state==='fresh'?'bad':'warn',`${ph.state==='fresh'?'Observed':'Recorded snapshot:'} ${ph.ratePct.toFixed(2)}% of new sandboxes failed to start (${fl.failed} of ${fl.total}); ${ph.state==='fresh'?'within the recorded window':'current health unproven'}`,'pw');
+ (fl.dead||[]).forEach(x=>A(ph.snapshotState==='fresh'?'bad':'warn',`Recorded snapshot: every create failed on host ${x.host} with template ${x.tpl} (${x.failed} failed)`,'pw',[[`template kernel ${x.tk||'?'}`,`host kernel ${x.hk||'?'}`]]));
+ (pw.hosts||[]).forEach(h=>{const severity=ph.snapshotState==='fresh'?'bad':'warn';
+  if((h.disk_pct||0)>=88)A(severity,`Recorded host ${h.ip} disk: ${h.disk_pct}% full`,'pw');else if((h.disk_pct||0)>=80)A('warn',`Recorded host ${h.ip} disk: ${h.disk_pct}% full`,'pw');
+  if(h.cordon)A('warn',`Recorded host ${h.ip} cordon: ${h.cordon}`,'pw');if(h.state&&h.state!=='ready')A('warn',`Recorded host ${h.ip} state: ${h.state}`,'pw');});
+ smokeHealth(gt).rows.forEach(row=>{const x=row.value;
+  if(x&&(x.fail||x.error))A(row.state==='failed'?'bad':'warn',`${cap1(tgtPhrase(row.id))} recorded ${x.fail+x.error} failing checks`,'d_syn',(x.failed||[]).map(f=>[f.check,f.detail]));
+  if(!row.healthy&&row.state!=='failed')A('warn',`${cap1(tgtPhrase(row.id))}: ${row.state}${row.minutes!==null?` · recorded ${agoMin(row.minutes)}`:''}; no current passing verdict`,'d_syn');});
  if(L(dr.newly_failing))A('bad',`The latest development deploy ${sha(dr.sha_to)} broke ${L(dr.newly_failing)} check${L(dr.newly_failing)>1?'s':''}`,'d_dev#dev-newfail',dr.newly_failing.map(x=>[x.check,x.detail]));
  if(L(dr.continuity_worse))A('warn',`After development deploy ${sha(dr.sha_to)}, ${L(dr.continuity_worse)} user task${L(dr.continuity_worse)>1?'s':''} got worse`,'d_dev#dev-cont',dr.continuity_worse.map(x=>[x.cell,`${gradeName(x.prev)} → ${gradeName(x.now)}: ${(x.reasons||[]).map(reasonWords).join('; ')}`]));
  const su=(D.suite||{}).latest;if(su){Object.entries(su.regressions||{}).forEach(([n,r])=>{if(r&&r.flag&&!r.suppressed)A('bad',`Production's own code got ${(100*r.delta).toFixed(1)}% slower on the test machine: ${suiteName(n)}`,'#twin');});
   if((su.invalid||[]).length)A('warn',`The test machine itself changed, so its latest timings are not trusted: ${su.invalid.join('; ')}`,'#twin');}
- if(pw.ts&&mins(pw.ts)>180)A('warn',`Production numbers are stale (measured ${ago(pw.ts)})`,'pw');
+ if(ph.state!=='fresh'&&Object.keys(pw).length)A('warn',`Production start-rate evidence: ${ph.state}${ph.minutes!==null?` · measured ${agoMin(ph.minutes)}`:''}; no current health verdict`,'pw');
  const wn=D.wins||{};if(wn.ts&&mins(wn.ts)>120)A('warn',`The changes table is stale (updated ${ago(wn.ts)})`,'#wins');
  const c=canary();if(c&&c.verdict==='BLOCKED'&&c.gate_ts&&Date.now()/1000>=c.gate_ts)A('warn',`The trial of host version ${sha(c.build)} has ended without passing the release check`,'d_can',(c.why||[]).map(w=>[gateReason(w),'']));
  return out;}
@@ -460,15 +501,14 @@ function canary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{});
 const left=t=>{const m=Math.round((t-Date.now()/1000)/60);return m<=0?'due':m<60?m+' min':Math.floor(m/60)+' h '+String(m%60).padStart(2,'0')+' m';};
 function canaryNow(c){if(!c)return null;let st=c.state;if(st==='soaking'&&c.gate_ts&&Date.now()/1000>=c.gate_ts)st=c.verdict==='BLOCKED'?'blocked':c.verdict==='PASS'?'pass':'measure';return st;}
 function setK(k,v,c,s){$('k_'+k).textContent=v;$('kc_'+k).textContent=c||'\u00a0';const d=$('kd_'+k);if(d)d.className='dot '+(s||'');}
-function renderOperations(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},wn=D.wins||{},lb=D.leaderboard||{},dr=D.devreg||{};
- if(fl.total!=null){const p=100*fl.failed/Math.max(1,fl.total);setK('fail',p.toFixed(2)+'%',`${fl.failed} of ${(+fl.total).toLocaleString()} new sandboxes · measured ${ago(pw.ts)}`,p>1?'bad':p>=0.5?'warn':'ok');}
- else setK('fail','—','Waiting for the first production snapshot (refreshed hourly).','');
- const syn=['prod','prod-journey'].filter(t=>gt[t]);
- if(syn.length){const ok=syn.reduce((a,t)=>a+gt[t].pass,0),n=syn.reduce((a,t)=>a+gt[t].pass+gt[t].fail+gt[t].error,0);
-  const a=Math.min(...syn.map(t=>runAge(gt[t].run)).filter(x=>x!=null));
-  if(n>0)setK('syn',`${ok}/${n} smoke probes`,syn.map(t=>`${lc(tgtName(t).replace('Production, ',''))} ${gt[t].pass}/${gt[t].pass+gt[t].fail+gt[t].error}`).join(' · ')+` · last run ${agoMin(a)}`,n-ok?'bad':'ok');
-  else setK('syn','No results','Small production safety subset; not the complete benchmark catalog.','warn');}
- else setK('syn','—','No smoke result yet; this is not the complete benchmark inventory.','');
+function renderOperations(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},wn=D.wins||{},lb=D.leaderboard||{},dr=D.devreg||{},ph=productionHealth(pw),syn=smokeHealth(gt);
+ const recorded=ph.validCounts?`${fl.failed} of ${fl.total.toLocaleString()} recorded starts${ph.ratePct!==null?` (${ph.ratePct.toFixed(2)}%)`:''}`:'Failure counts unavailable';
+ const windowText=ph.validWindow?`${pw.hours} h observation window`:'Observation window unavailable';
+ setK('fail',ph.state==='fresh'?ph.ratePct.toFixed(2)+'%':ph.state==='stale'?'Stale':ph.state==='empty'?'No samples':ph.state==='clock'?'Clock mismatch':'Unavailable',
+  `${ph.minutes!==null?'Measured '+agoMin(ph.minutes):'Measurement time unproven'} · ${recorded} · ${windowText}`,ph.severity);
+ const scope=syn.rows.map(row=>`${lc(tgtName(row.id).replace('Production, ',''))}: ${row.validCounts?`${row.value.pass}/${row.total}`:'unavailable'} (${row.state})`).join(' · ');
+ setK('syn',syn.healthy||syn.state==='failed'?`${syn.passed}/${syn.total} smoke probes`:syn.state==='stale'?'Stale':syn.state==='clock'?'Clock mismatch':syn.state==='unproven'?'Incomplete':'Unavailable',
+  (syn.oldestMinutes!==null?`Oldest required report ${agoMin(syn.oldestMinutes)} · `:'')+scope,syn.severity);
  const hosts=Object.values(wn.hosts||{});
  if(hosts.length){const c=canary();
   const st=canaryNow(c),hs=(c.hosts||[]).join(', ');
@@ -494,17 +534,17 @@ function renderOperations(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.gi
  document.querySelectorAll('.kpi').forEach(b=>{const active=b.getAttribute('data-d')===OPEN;b.classList.toggle('on',active);b.setAttribute('aria-expanded',String(active));b.setAttribute('aria-controls',b.getAttribute('data-d'));});
  ['pw','d_syn','d_can','d_twin','d_dev','d_alerts'].forEach(id=>$(id).classList.toggle('on',id===OPEN));
  $('hint').style.display=OPEN?'none':'';}
-function renderProd(){const pw=D.prodwatch||{};if(!pw.ts){$('pw').innerHTML=empty('No production snapshot yet. It is taken every hour, read-only.');return;}
- const fl=pw.failures||{},dead=fl.dead||[];
- $('pw').innerHTML=`<div class=card><div class=stats>`+
-  stat('Sandboxes created',f0(pw.creates_db),`on production in the last ${pw.hours} h`)+
+function renderProd(){const pw=D.prodwatch||{};if(!Object.keys(pw).length){$('pw').innerHTML=empty('No production snapshot yet. It is taken every hour, read-only.');return;}
+ const fl=pw.failures||{},dead=fl.dead||[],health=productionHealth(pw);
+ $('pw').innerHTML=`<div class=card><p class="${health.state==='fresh'?'meta':'t-warn'}">Recorded snapshot · ${esc(health.state)} · ${health.minutes!==null?'measured '+esc(agoMin(health.minutes)):'measurement time unproven'}. ${health.state==='fresh'?'Observed window only; not benchmark correctness.':'Historical values below do not establish current health.'}</p><div class=stats>`+
+  stat('Sandboxes created',f0(pw.creates_db),health.validWindow?`in the recorded ${pw.hours} h window`:'window unavailable')+
   stat('Typical start',sec(pw.p50),'half of all starts were faster')+
   stat('Slow starts, 1 in 10',sec(pw.p90),'1 in 10 starts took longer than this')+
   stat('1 in 100',sec(pw.p99),'the slowest 1%')+
   stat('1 in 1,000',sec(pw.p999),'the slowest 0.1%')+
-  stat(`Slower than ${(pw.slow_ms||5000)/1000} s`,`${pw.slow} · ${pw.slow_pct}%`,'starts a user would notice')+
-  stat('Failed',`${fl.failed??'—'} of ${fl.total??'—'}`,'healthy: under 0.5%',fl.total&&100*fl.failed/fl.total>1?'t-bad':'')+
-  `</div><div class=note>Measured ${ago(pw.ts)}, read-only. ${dead.length?`<span class=t-bad>Every create fails on ${dead.map(x=>esc(x.host+' with template '+x.tpl)).join(', ')}.</span>`:'No host fails every create of a template.'} Start time here is from the create request to the sandbox running; many of these sandboxes boot a full operating system.</div></div>`+
+  stat(`Slower than ${(pw.slow_ms||5000)/1000} s`,`${f0(pw.slow)} · ${typeof pw.slow_pct==='number'&&Number.isFinite(pw.slow_pct)?pw.slow_pct+'%':'unavailable'}`,'starts a user would notice')+
+  stat('Failed',health.validCounts?`${fl.failed} of ${fl.total}`:'unavailable',health.state==='fresh'?'recorded rate; threshold 0.5%':'no current health verdict',health.state==='fresh'&&health.ratePct>1?'t-bad':'')+
+  `</div><div class=note>Read-only snapshot. ${dead.length?`<span class=t-warn>Recorded all-create failures on ${dead.map(x=>esc(x.host+' with template '+x.tpl)).join(', ')}.</span>`:'No all-create failure group recorded; this is not a current fleet-health proof.'} Start time here is from the create request to the sandbox running; many of these sandboxes boot a full operating system.</div></div>`+
   `<div class=h><h2>Production hosts</h2></div>`+tbl(['Host','State',{t:'Disk used',d:'Over 80% is a warning, over 88% an alert: a full disk stops new sandboxes.'},{t:'Sandbox OS version',d:'The Linux kernel the host gives to new sandboxes. Must match the templates.'},{t:'Host software',d:'Version of the program that runs sandboxes on this host.'},{t:'Last check-in',d:'Seconds since this host last reported to the control plane. Over 60 s means trouble.',n:1}],(pw.hosts||[]).map(h=>
    `<tr><td class=mono>${esc(h.ip)}</td><td>${h.state==='ready'?'ready':badge(h.state,'warn')}${h.cordon?' '+badge('takes no new sandboxes','warn'):''}</td><td class="${h.disk_pct>=88?'t-bad':h.disk_pct>=80?'t-warn':''}">${h.disk_pct??'—'}%</td><td class="mono dim">${esc(h.guest_kernel||'not reported')}</td><td class=mono>${esc(sha(h.agent))}</td><td class=n>${h.hb_age_s} s ago</td></tr>`))+
   ((pw.causes||[]).length?`<div class=h><h2>Why slow starts were slow</h2><span class=s>starts over ${(pw.slow_ms||5000)/1000} s, by the step that took longest</span></div>`+tbl(['Step that took longest',{t:'Starts',n:1},{t:'Typical',d:'Median time of that step in those starts.',n:1},{t:'Worst',n:1},{t:'Share of all slow time',n:1}],(pw.causes||[]).map(c=>`<tr><td>${esc(causeName(c.cause))}${cid(c.cause)}</td><td class=n>${c.n}</td><td class=n>${sec(c.p50)}</td><td class=n>${sec(c.max)}</td><td class=n>${c.share_pct}%</td></tr>`)):'');}
@@ -512,12 +552,16 @@ function renderSyn(){const g=D.giga||{},gt=g.targets||{};const ts=Object.keys(gt
  if(!ts.length){$('d_syn').innerHTML=empty('No production smoke result yet. This small safety subset runs every 15 min.');return;}
  const ps=(g.prod_series||{}).timings||{};const pst=Object.keys(ps).filter(k=>k.endsWith('_ttfc')).sort();
  const fails=ts.filter(t=>t.startsWith('prod')).flatMap(t=>(gt[t].failed||[]).map(f=>[t,f]));
- $('d_syn').innerHTML=giTargets(ts,gt)+
+ const freshness=smokeHealth(gt);
+ $('d_syn').innerHTML=`<p class="${freshness.healthy?'meta':'t-warn'}">Required smoke evidence: ${esc(freshness.state)}. Each target keeps its own age limit; skipped or missing probes are not passing evidence.</p>`+giTargets(ts,gt)+
   (pst.length?`<div class=h><h2>Production start times, last 24 h</h2></div><p class=lead>${term('Time until the first command runs','time until the first command runs')}, from the self-test's own sandboxes. Red when the slow end is more than twice its usual value over the last 7 days.</p>`+tbl(['What was started',{t:'Typical',d:'Half were faster.',n:1},{t:'Slow end, 1 in 10',d:'1 in 10 took longer than this.',n:1},{t:'Samples',n:1},{t:'Usual (7-day typical)',n:1}],pst.map(k=>{const v=ps[k],slow=v.base_runs>=12&&v.p90>2*v.base_median;
    return `<tr><td>${esc(skName(k))}${cid(k)}</td><td class=n>${sec(v.p50)}</td><td class="n ${slow?'t-bad':''}">${sec(v.p90)}</td><td class="n dim">${v.n}</td><td class="n dim">${sec(v.base_median)}</td></tr>`;})):'')+
-  (fails.length?`<div class=h><h2>Failing on production now</h2></div>`+tbl(['Where','What the check proves','What went wrong'],fails.map(([t,f])=>`<tr><td>${esc(tgtName(t))}</td><td>${ckH(f.check)}</td><td class="dim trunc" title="${esc(f.detail)}">${codesH(f.detail)}</td></tr>`)):'');}
-function giTargets(ts,gt){return tbl(['Where it runs',{t:'Passed',n:1},{t:'Failed',d:'The platform did not do what it promises.',n:1},{t:'Errors',d:'The check itself could not finish (often a busy host).',n:1},{t:'Skipped',d:'Not applicable to this place, or needs a feature that is off.',n:1},{t:'Last run',n:1}],ts.map(t=>{const x=gt[t],a=runAge(x.run);
-  return `<tr><td>${dotc(x.fail||x.error?'bad':'ok')} ${esc(tgtName(t))} <span class="dim sm">${esc(((LBL.giga_targets||{})[t]||{}).does||'')}</span></td><td class=n>${x.pass}</td><td class="n ${x.fail?'t-bad':''}">${x.fail}</td><td class="n ${x.error?'t-bad':''}">${x.error}</td><td class="n dim">${x.skip}</td><td class="n dim">${agoMin(a)}</td></tr>`;}));}
+  (fails.length?`<div class=h><h2>Recorded production smoke failures</h2></div>`+tbl(['Where','What the check proves','What went wrong'],fails.map(([t,f])=>`<tr><td>${esc(tgtName(t))}</td><td>${ckH(f.check)}</td><td class="dim trunc" title="${esc(f.detail)}">${codesH(f.detail)}</td></tr>`)):'');}
+function giTargets(ts,gt){return tbl(['Where it runs',{t:'Passed',n:1},{t:'Failed',d:'The platform did not do what it promises.',n:1},{t:'Errors',d:'The check itself could not finish (often a busy host).',n:1},{t:'Skipped',d:'Not applicable to this place, or needs a feature that is off.',n:1},{t:'Last run',n:1}],ts.map(t=>{
+ const x=gt[t],health=t==='prod'||t==='prod-journey'?smokeTargetHealth(t,x):null,a=health?health.minutes:runAge(x.run);
+ const tone=health?(health.state==='failed'?'bad':health.healthy?'ok':'warn'):x.fail||x.error?'bad':'ok';
+ const value=k=>health&&!health.validCounts?'unavailable':f0(x[k]);
+ return `<tr><td>${dotc(tone)} ${esc(tgtName(t))} <span class="dim sm">${esc(((LBL.giga_targets||{})[t]||{}).does||'')}${health?' · '+esc(health.state):''}</span></td><td class=n>${value('pass')}</td><td class="n ${x.fail?'t-bad':''}">${value('fail')}</td><td class="n ${x.error?'t-bad':''}">${value('error')}</td><td class="n dim">${value('skip')}</td><td class="n dim">${agoMin(a)}</td></tr>`;}));}
 function renderCanary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{}),c=canary();
  if(!hosts.length||!c){$('d_can').innerHTML=empty('No rollout data yet. It refreshes every hour.');return;}
  const st=canaryNow(c),on=new Set(c.hosts||[]);
@@ -726,7 +770,7 @@ const TABS=['overview','tests','eval','operations','findings','wins','twin'];
 const OPS=['operations','findings','wins','twin'];
 function show(t){const changed=TAB!==(t||'overview');TAB=t||'overview';TABS.forEach(x=>{const s=$('tab-'+x);if(s)s.classList.toggle('on',x===TAB);});
  document.querySelectorAll('#nav a[data-t]').forEach(a=>{const active=a.getAttribute('data-t')===TAB;a.classList.toggle('on',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
- const menu=$('operations-nav');if(menu&&changed)menu.open=OPS.includes(TAB);}
+ const menu=$('operations-nav');if(menu){const summary=menu.querySelector('summary'),active=OPS.includes(TAB);summary.classList.toggle('on',active);if(active)summary.setAttribute('aria-current','page');else summary.removeAttribute('aria-current');if(changed)menu.open=false;}}
 // Preserve legacy #overview:<card> links after moving telemetry to Operations.
 function hashState(){let h='';try{h=String(location.hash||'').replace('#','');}catch(e){}const [t,o]=h.split(':');return {tab:t==='overview'&&o?'operations':TABS.includes(t)?t:'overview',open:o||null};}
 function detailState(){const state=new Map();document.querySelectorAll('main details[id]').forEach(el=>state.set(el.id,el.open));const active=document.activeElement;if(active&&active.matches&&active.matches('summary')){const details=active.parentNode;if(details&&details.id){state.focusId=details.id;state.focusNode=active;}}return state;}
@@ -746,6 +790,7 @@ document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,
   const x=el.getAttribute('data-x');if(x&&!(ev.target.closest&&ev.target.closest('a,button,summary,input,select,textarea'))){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));el.setAttribute('aria-expanded',String(EXP.has(x)));return;}}});
 document.addEventListener('keydown',ev=>{if((ev.key==='Enter'||ev.key===' ')&&ev.target.matches&&ev.target.matches('tr[data-x]')){ev.preventDefault();ev.target.click();}});
 document.addEventListener('keydown',ev=>{if(ev.key==='Escape'&&$('operations-nav').open){$('operations-nav').open=false;$('operations-nav').querySelector('summary')?.focus();}});
+$('nav').addEventListener('click',event=>{if(event.target.closest('a'))$('operations-nav').open=false;});
 window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOperations();enhanceRows();};
 OPEN=hashState().open;
 async function loadInventory(){
