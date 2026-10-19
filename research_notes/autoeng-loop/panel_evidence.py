@@ -41,7 +41,7 @@ const BenchEvidence=(()=>{
   const q=new URLSearchParams();
   if(typeof options.sourceId==='string'&&options.sourceId)q.set('source',options.sourceId);
   q.set('run',id);
-  return '<a href="/loadlab?'+esc(q.toString())+'">'+esc(label||id)+'</a>';
+  return '<a href="/loadlab?'+esc(q.toString())+'#selected-run">'+esc(label||id)+'</a>';
  };
  const tone=x=>x==='PASS'?'pass':x==='FAIL'?'fail':'unknown';
  const outcome=x=>'<span class="benchmark-verdict benchmark-'+tone(x)+'">'+esc(typeof x==='string'&&x?x:'UNPROVEN')+'</span>';
@@ -82,13 +82,54 @@ const BenchEvidence=(()=>{
    const id=typeof l.id==='string'?l.id:String(index);
    const localCounts='<dl class=benchmark-inline-counts><div><dt>Executed</dt><dd>'+count(l.executed_cases)+'</dd></div><div><dt>Local pass</dt><dd>'+count(l.passed_cases)+'</dd></div><div><dt>Failed</dt><dd>'+count(l.failed_cases)+'</dd></div><div><dt>Unproven</dt><dd>'+count(l.unproven_cases)+'</dd></div></dl>'+(l.provisional===true?'<p>Provisional live progress; final per-case ledger is pending.</p>':'');
    const sourceRows=recordedFields({source:l.source,cleanup:l.cleanup});
-   const detail=loadMetrics(l)+disclosure('load-source-'+id,'Recorded source, identity and cleanup',table(['Recorded field','Value'],sourceRows));
+   const detail='<h3>Execution and cleanup blockers</h3>'+caseBlockers(l.case_blockers)+loadMetrics(l)+disclosure('load-source-'+id,'Recorded source, identity and cleanup',table(['Recorded field','Value'],sourceRows));
    return ['<strong>'+esc(typeof l.name==='string'?l.name:statusLabel(l.id))+'</strong>'+(typeof l.description==='string'?'<p>'+esc(l.description)+'</p>':''),
     esc(statusLabel(l.state))+'<p>Saved run verdict: '+esc(typeof l.verdict==='string'?l.verdict:'unavailable')+'</p>',localCounts,
     outcome(loadVerdict(l))+'<p>'+esc(typeof l.reason==='string'?l.reason:'Qualification reason unavailable.')+'</p><small>'+(l.qualified===true?'Backend-qualified':l.qualified===false?'Not qualified':'Qualification unavailable')+'</small>',
     runLink(l.run_id,options,'Open run')+loadMetricPreview(l)+disclosure('load-'+id,'Metric definitions, windows and scope',detail)];
   }));
  }
+function caseBlockers(value){
+ const b=object(value),available=['available','partial'].includes(b.availability);
+ const observed=(key,prior=false)=>{
+  const availability=prior?b.prior_oracle_availability:b.availability;
+  return available&&['available','partial'].includes(availability)?(availability==='partial'&&Number.isInteger(b[key])?'≥ ':'')+count(b[key]):'unavailable';
+ };
+ return '<div class="benchmark-card-table benchmark-blocker-table">'+table(['Recorded blocker','Unique cases','Meaning'],[
+   ['Error observations',observed('error_cases'),'Cases with a recorded error, not necessarily a failed content comparison.'],
+   ['Skipped observations',observed('skipped_cases'),'A skipped case receives no correctness credit.'],
+   ['Unexecuted',observed('unexecuted_cases'),'No executed record in the authoritative scope; unavailable while its execution ledger is incomplete.'],
+   ['Cleanup blocked',observed('cleanup_blocked_cases'),'Explicit owned-resource cleanup failure or quarantine; not inferred from an unrelated family.'],
+   ['Oracle passed, cleanup blocked',observed('oracle_passed_cleanup_blocked_cases',true),'Only an explicitly recorded pre-cleanup oracle pass. Historical missing outcomes remain unavailable.']
+  ])+'</div><p class=benchmark-note>These sets overlap; do not sum them into unproven cases. A prior oracle pass is not a qualified case pass. Partial counts are observed lower bounds, not complete totals.</p>'+
+  '<p class=benchmark-note>Ledger availability: '+esc(b.availability||'unavailable')+' · prior oracle outcomes: '+esc(b.prior_oracle_availability||'unavailable')+'.</p>';
+}
+function caseBlockerDetails(b,withFamilies=false){
+ let body=caseBlockers(b.case_blockers);
+ if(withFamilies&&list(b.case_families).length){
+  body+='<h3>Blockers by oracle family</h3><div class=benchmark-card-table>'+table(['Family','Errors','Skipped','Unexecuted','Cleanup blocked','Availability'],list(b.case_families).map(object).map(f=>{
+   const x=object(f.case_blockers),available=['available','partial'].includes(x.availability);
+   return [esc(typeof f.name==='string'?f.name:statusLabel(f.id)),...['error_cases','skipped_cases','unexecuted_cases','cleanup_blocked_cases'].map(k=>available?(x.availability==='partial'&&Number.isInteger(x[k])?'≥ ':'')+count(x[k]):'unavailable'),esc(x.availability||'unavailable')];
+  }))+'</div>';
+ }
+ return disclosure('case-blockers','Execution and cleanup blockers',body);
+}
+function otherRequestScopes(e){
+ const scopes=e.request_scopes;
+ if(!scopes||typeof scopes!=='object'||Array.isArray(scopes))
+  return '<p>Case and victim request observations are unavailable for this producer. Zero load-generator refusals do not establish zero refusals in tests.</p>';
+ const recorded=['case','victim'].filter(id=>Object.hasOwn(scopes,id));
+ if(!recorded.length)return '<p>No case or victim request source was recorded by this instrument. This is not a zero for all platform traffic.</p>';
+ return table(['Traffic scope','Logical completions','Attempt observations','HTTP429 attempts','HTTP503 attempts','Retry decisions','Wait overlap','Observer coverage'],recorded.map(id=>{
+  const r=object(scopes[id]),a=object(r.attempts),o=object(a.outcomes),retries=object(r.retries),waits=object(retries.waits),coverage=object(a.coverage);
+  const observed=x=>['observed','no_observations','partial'].includes(a.availability)?(a.availability==='partial'&&Number.isInteger(x)?'≥ ':'')+count(x):'unavailable';
+  return [id==='case'?'Native case requests':'Continuous victim requests',['observed','no_observations'].includes(r.availability)?count(r.n):'unavailable',observed(a.n),observed(o['429']),observed(o['503']),
+   ['observed','no_observations','partial'].includes(retries.availability)?(retries.availability==='partial'&&Number.isInteger(retries.decisions_n)?'≥ ':'')+count(retries.decisions_n):'unavailable',
+   ['observed','no_observations','partial'].includes(waits.availability)?(waits.availability==='partial'&&numeric(waits.overlap_actual_ms)?'≥ ':'')+ms(waits.overlap_actual_ms):'unavailable',
+   esc(coverage.availability||a.availability||'unavailable')+'<p>'+count(coverage.contexts_with_observer_n)+' supported / '+count(coverage.contexts_without_observer_n)+' unsupported contexts</p>'];
+ }))+'<p>Logical completions, transport invocations and retry decisions are different cohorts, not a retry-rate fraction or failed-case count. Partial observations are lower bounds. Raw file/stream transfers, standalone checks and episodic workflow requests are not covered by these taps.</p>'+
+ recorded.map(id=>{const r=object(scopes[id]),w=object(r.window);return '<p><strong>'+esc(id)+'</strong> · '+stamp(w.start)+' → '+stamp(w.end)+' · '+esc(typeof r.scope==='string'?r.scope:'Scope unavailable.')+'</p>';}).join('');
+}
  function failures(b,options){
   const rows=list(b.failures).map(object),c=object(b.coverage),families=new Map(list(b.case_families).map(object).map(f=>[f.id,f]));
   if(!rows.length)return '<p class=benchmark-empty>'+(c.available!==true?'Failure diagnostics unavailable; the benchmark is not proven.':numeric(c.failed_cases)&&c.failed_cases>0?'Failed cases are recorded, but detailed diagnostics are unavailable for this instrument.':'No individual failure diagnostics recorded. Unproven cases still block the score.')+'</p>';
@@ -181,10 +222,10 @@ function eligibleObjective(b){
    html+='<header class=benchmark-intro><p class=benchmark-eyebrow>Latest recorded benchmark cohort</p><h2>'+title+'</h2><p>First prove the same cases under every required load. Only then compare candidate and reference speed.</p></header>'+
     '<dl class=benchmark-outcomes><div class=benchmark-fail><dt>Failed cases</dt><dd>'+observed('failed_cases')+'</dd></div><div><dt>Passed · all 8 loads</dt><dd>'+observed('passed_cases')+'</dd></div><div><dt>Still unproven</dt><dd>'+observed('unproven_cases')+'</dd></div></dl>'+
     '<p class=benchmark-note>'+observed('executed_cases')+' unique cases executed'+(numeric(c.defined_cases)?' of '+count(c.defined_cases)+' defined':'')+'. A local pass in one load is not a case pass; unexecuted, skipped and incomplete evidence stays unproven.</p>'+
-    '<section class=benchmark-block><h3>What is blocking confidence</h3>'+failures(b,options)+'</section>'+
+    caseBlockerDetails(b)+'<section class=benchmark-block><h3>What is blocking confidence</h3>'+failures(b,options)+'</section>'+
     '<section class=benchmark-block><div class=benchmark-section-heading><h3>Required load coverage</h3><a href="/loadlab'+(typeof options.sourceId==='string'?'?source='+esc(encodeURIComponent(options.sourceId)):'')+'">Explore loads →</a></div>'+loadTable(b,options,true)+'<p class=benchmark-note>Attempt state is not a correctness verdict. All eight conditions are required; a stopped or failed attempt never silently falls back to a previous green run.</p></section>'+objective(b);
   }else if(view==='tests'){
-   html+='<h2 class=benchmark-section-title>Oracle families</h2>'+oracleFamilies(b)+
+   html+='<h2 class=benchmark-section-title>Oracle families</h2>'+oracleFamilies(b)+caseBlockerDetails(b,true)+
     '<section class=benchmark-block><h3>Observed failures</h3>'+failures(b,options)+'</section>'+featureCatalog(b)+objective(b);
   }else{
    html+='<h2 class=benchmark-section-title>Eight required conditions</h2><p class=benchmark-note>Configuration library: <strong>'+count(object(b.load_space).planned_payloads)+'</strong> definitions, not executed runs.</p>'+loadTable(b,options)+
@@ -241,6 +282,7 @@ function eligibleObjective(b){
   const latency=r.latency||{};
   html+=table(['User wall latency','Samples','p50','p95','p99','Maximum'],['all','success','failed'].map(k=>distRow(({all:'All outcomes',success:'HTTP 2xx only',failed:'Non-2xx outcomes'})[k],latency[k]?.wall_ms)));
   html+='<p class=meta>Tail estimates marked sparse have fewer than 20 samples for p95 or 100 for p99. This is order-statistic resolution, not a confidence interval or an SLA proof. Failed responses remain in the all-outcome distribution.</p>';
+  html+='<details data-disclosure="evidence-other-request-scopes"><summary>Case and victim request observations</summary><div class=evidence-detail>'+otherRequestScopes(e)+'</div></details>';
   html+='</div></details><details data-disclosure="evidence-files"><summary>Independent file oracles and preservation journeys</summary><div class=evidence-detail>';
   if(f.availability==='observed'){
    const totals=f.totals||{};
@@ -329,20 +371,25 @@ def inject(html):
 @media(max-width:640px){.benchmark-summary .benchmark-outcomes{gap:12px;padding:16px 0}.benchmark-summary .benchmark-outcomes dt{font-size:11px}.benchmark-summary .benchmark-outcomes dd{font-size:22px}.benchmark-summary .benchmark-load-preview{grid-template-columns:1fr}.benchmark-summary .benchmark-failures>li{grid-template-columns:minmax(0,1fr);gap:8px}.benchmark-summary .benchmark-failures details{margin-top:0}.benchmark-summary .benchmark-detail,.evidence-metrics .evidence-detail{padding:12px}.benchmark-summary th,.evidence-metrics th,.benchmark-summary td,.evidence-metrics td{padding-left:10px;padding-right:10px}.benchmark-summary h2{font-size:23px}.benchmark-summary summary,.evidence-metrics summary{padding:12px}.benchmark-summary .benchmark-section-heading{align-items:flex-start}.benchmark-summary .benchmark-objective{margin:24px 0}}
 .benchmark-summary .benchmark-diagnostic{white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.6 var(--mono,monospace);color:var(--mut)}
 @media(max-width:640px){
-.benchmark-view-loads>.scroll>table,.benchmark-view-tests>.scroll>table{display:block;min-width:0}
-.benchmark-view-loads>.scroll>table>thead,.benchmark-view-tests>.scroll>table>thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-.benchmark-view-loads>.scroll>table>tbody,.benchmark-view-tests>.scroll>table>tbody{display:block}
-.benchmark-view-loads>.scroll>table>tbody>tr,.benchmark-view-tests>.scroll>table>tbody>tr{display:grid;gap:16px;padding:20px 0;border-bottom:1px solid var(--line);grid-template-columns:repeat(2,minmax(0,1fr))}
-.benchmark-view-tests>.scroll>table>tbody>tr{grid-template-columns:repeat(3,minmax(0,1fr))}
-.benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(n),.benchmark-view-tests>.scroll>table>tbody>tr>td:nth-child(n){display:block;min-width:0;max-width:none;padding:0;border:0}
-.benchmark-view-loads>.scroll>table>tbody>tr>td::before,.benchmark-view-tests>.scroll>table>tbody>tr>td::before{content:attr(data-label);display:block;font-size:11px;color:var(--mut);margin-bottom:5px}
-.benchmark-view-loads>.scroll>table>tbody>tr>td:first-child,.benchmark-view-tests>.scroll>table>tbody>tr>td:first-child{grid-column:1/-1}
-.benchmark-view-loads>.scroll>table>tbody>tr>td:first-child::before,.benchmark-view-tests>.scroll>table>tbody>tr>td:first-child::before{display:none}
+.benchmark-view-loads>.scroll>table,.benchmark-view-tests>.scroll>table,.benchmark-card-table>.scroll>table{display:block;min-width:0}
+.benchmark-view-loads>.scroll>table>thead,.benchmark-view-tests>.scroll>table>thead,.benchmark-card-table>.scroll>table>thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.benchmark-view-loads>.scroll>table>tbody,.benchmark-view-tests>.scroll>table>tbody,.benchmark-card-table>.scroll>table>tbody{display:block}
+.benchmark-view-loads>.scroll>table>tbody>tr,.benchmark-view-tests>.scroll>table>tbody>tr,.benchmark-card-table>.scroll>table>tbody>tr{display:grid;gap:16px;padding:20px 0;border-bottom:1px solid var(--line);grid-template-columns:repeat(2,minmax(0,1fr))}
+.benchmark-view-tests>.scroll>table>tbody>tr,.benchmark-card-table>.scroll>table>tbody>tr{grid-template-columns:repeat(3,minmax(0,1fr))}
+.benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(n),.benchmark-view-tests>.scroll>table>tbody>tr>td:nth-child(n),.benchmark-card-table>.scroll>table>tbody>tr>td:nth-child(n){display:block;min-width:0;max-width:none;padding:0;border:0}
+.benchmark-view-loads>.scroll>table>tbody>tr>td::before,.benchmark-view-tests>.scroll>table>tbody>tr>td::before,.benchmark-card-table>.scroll>table>tbody>tr>td::before{content:attr(data-label);display:block;font-size:11px;color:var(--mut);margin-bottom:5px}
+.benchmark-view-loads>.scroll>table>tbody>tr>td:first-child,.benchmark-view-tests>.scroll>table>tbody>tr>td:first-child,.benchmark-card-table>.scroll>table>tbody>tr>td:first-child{grid-column:1/-1}
+.benchmark-view-loads>.scroll>table>tbody>tr>td:first-child::before,.benchmark-view-tests>.scroll>table>tbody>tr>td:first-child::before,.benchmark-card-table>.scroll>table>tbody>tr>td:first-child::before{display:none}
 .benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(3){grid-column:1/-1;grid-row:2}
 .benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(2){grid-column:1;grid-row:3}
 .benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(4){grid-column:2;grid-row:3}
 .benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(5){grid-column:1/-1;grid-row:4}
 .benchmark-view-loads>.scroll>table>tbody>tr>td:nth-child(3) .benchmark-inline-counts{grid-template-columns:repeat(4,minmax(0,1fr))}
+.benchmark-blocker-table>.scroll>table>tbody>tr{grid-template-columns:minmax(0,1fr) auto}
+.benchmark-blocker-table>.scroll>table>tbody>tr>td:first-child{grid-column:1;grid-row:1}
+.benchmark-blocker-table>.scroll>table>tbody>tr>td:nth-child(2){grid-column:2;grid-row:1;white-space:nowrap}
+.benchmark-blocker-table>.scroll>table>tbody>tr>td:nth-child(3){grid-column:1/-1;grid-row:2;color:var(--mut)}
+.benchmark-blocker-table>.scroll>table>tbody>tr>td::before{display:none}
 }
 </style>"""
     return html.replace("</head>", style + "<script>" + SCRIPT + "</script></head>", 1)

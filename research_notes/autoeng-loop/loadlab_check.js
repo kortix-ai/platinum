@@ -6,7 +6,7 @@ const fx = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const els = {};
 const mkEl = (id) => ({ id, innerHTML: '', textContent: '', value: '', selectedOptions: [], disabled: false, clientWidth: 640, offsetWidth: 120,
   style: {}, classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, getAttribute() { return null; },
-  appendChild() {}, addEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 150 }),
+  appendChild() {}, addEventListener() {}, scrollIntoView() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 150 }),
   contains: () => false, querySelector: () => mkEl(id + '>q'), querySelectorAll: () => [] });
 const byId = (id) => els[id] || (els[id] = mkEl(id));
 global.document = { getElementById: byId, querySelector: (s) => mkEl(s), querySelectorAll: () => [], createElement: (t) => mkEl('new-' + t), body: mkEl('body') };

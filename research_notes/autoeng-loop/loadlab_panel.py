@@ -521,7 +521,7 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 <main>
  <section class=page-intro><div class=eyebrow>Benchmark / Loads</div><h1>Correctness under every load.</h1><p>Start with the eight required conditions. Then inspect a recorded run: what was exercised, what failed, and what its measurements actually mean. A finished run is not, by itself, a passing benchmark.</p></section>
  <section id=benchmark class=card aria-label="Eight-load benchmark coverage">Loading benchmark evidence…</section>
- <section class=run-section aria-labelledby=selected-heading>
+ <section id=selected-run class=run-section aria-labelledby=selected-heading>
   <div class=h><h2 id=selected-heading>Selected run</h2><span class=end><button class=stop id=stop style="display:none">Stop test</button></span></div>
   <div id=live><div class="card empty">Loading recorded run…</div></div>
  </section>
@@ -893,7 +893,12 @@ function ingestSeries(r){const pts=(r&&(r.points||r.series))||(Array.isArray(r)?
   if(SER.length>MAXPTS)SER=SER.slice(-MAXPTS);}
 function ingestEvents(r){const ev=(r&&r.events)||(Array.isArray(r)?r:[]); for(const e of ev){if(e&&e.t>=lastE){EVT.push(normEvent(e));}} if(ev.length)lastE=Math.max(lastE,...ev.map(e=>e.t||0))+0.001;
   if(EVT.length>5000)EVT=EVT.slice(-5000);}
-async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem(selectionKey(),id)}catch(e){} await refreshRun(); renderHist();}
+function revealSelectedRun(){
+ const section=$('selected-run'),header=document.querySelector('header');
+ section.style.scrollMarginTop=(header.getBoundingClientRect().height+16)+'px';
+ section.scrollIntoView({block:'start'});
+}
+async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem(selectionKey(),id)}catch(e){} await refreshRun(); renderHist();revealSelectedRun();}
 async function refreshRun(){if(!SEL){renderLive();return;}
   try{RUN=await api('runs/'+encodeURIComponent(SEL));
     const [s,e]=await Promise.all([api(`runs/${encodeURIComponent(SEL)}/series?since=${lastT}`).catch(()=>null),api(`runs/${encodeURIComponent(SEL)}/events?since=${Math.floor(lastE)}`).catch(()=>null)]);
@@ -971,7 +976,7 @@ async function loadSources(){
 async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null,{view:'loads'});return;}
   await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem(selectionKey())}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
-  if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}
+  if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();if(q)revealSelectedRun();}
 try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').replace(/[?&]$/,''); document.querySelectorAll('#nav a[data-h]').forEach(a=>a.setAttribute('href','/'+qs+a.getAttribute('data-h')));}catch(e){}
 $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare; $('ckq').oninput=renderChecks;
 ['label','dur','reps','warm','recovery'].forEach(id=>$(id).oninput=renderStart);

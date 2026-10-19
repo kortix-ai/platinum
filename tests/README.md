@@ -97,6 +97,10 @@ domain has 10,752 executable payload configurations. Neither number is a pass
 count. Fixed-cohort execution, immutable reference/candidate commitments,
 cleanup and the null-gated p95 objective are documented in
 [`verify/giga/LOADLAB.md`](../verify/giga/LOADLAB.md#shared-baseline-additive-features-and-correctness-first-objective).
+Diagnostic error, skip and cleanup-blocked sets can overlap and are not an
+alternative pass count. Missing historical prior-oracle results stay unknown.
+Recorded load, case and continuous-victim request cohorts are kept separate;
+load-only refusal counters do not measure all test traffic.
 
 
 The offline aggregate expects package dependencies to be installed. The CI

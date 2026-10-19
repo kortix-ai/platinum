@@ -533,6 +533,41 @@ rate is not correctness goodput; intermediate refused attempts are not the final
 logical-call failure count; retry wait sums are not wall utilization. Only the
 separately eligible pinned objective can be used as an optimization score.
 
+### Traffic scope and cleanup blockers
+
+New run evidence records `request_scopes` separately for actually wrapped
+`load`, `case` and `victim` clients. `requests` remains the load-only population
+used by existing load measurements; a zero there says nothing about case
+refusals. Raw file/stream traffic, standalone checks, episodic workflows and
+requests before wrapping are not covered. Missing historical scope maps are
+unavailable, never reconstructed from bounded case diagnostics.
+
+Each scope keeps logical completions, transport invocations, retry decisions
+and measured completed-wait overlap separate. Context-support counts describe
+run-wide wrapper registrations, not continuous window coverage. Mixed observer
+support yields partial lower bounds; no attempt/request retry-rate fraction or
+all-traffic correctness goodput is inferred.
+
+`benchmark.case_blockers`, load rows and oracle-family rows expose unique-ID
+error, skip, unexecuted and explicit cleanup-blocked sets. These sets overlap:
+they must not be summed to reconstruct unproven cases. Unexecuted counts require
+authoritative terminal ledgers for every source; partial ledgers leave them
+unavailable. Malformed status/verification flags, duplicate or mismatched IDs
+cannot publish authoritative zero blockers.
+
+New cases bind an explicit `oracle_outcome` into their observation digest before
+cleanup can invalidate the final result. Final `status` and `oracle_verified`
+remain strict: a prior oracle pass plus failed cleanup is not correctness
+credit. Identity contradictions remain failures. Older records without that
+prior outcome remain unknown, even when their cleanup failure is explicit.
+
+The real loopback transport smoke observed one terminal case HTTP429 separately
+from zero load refusals, and a victim HTTP503 followed by HTTP200 as two attempts
+but one logical success, including its measured retry wait. This proves the
+recorder path, not a native product pass. Native read-only replay exposed at
+least 91 error cases and 96 cleanup-blocked cases while retaining unknown
+historical prior-oracle results and a blocked optimization score.
+
 
 ## Storage
 
@@ -557,6 +592,8 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   window and scope in details. Throughput is not correctness goodput. Detailed
   run evidence remains accessible; custom construction is advanced and unavailable
   on read-only sources.
+  Explicit run links and history selections land at the selected evidence below
+  the current sticky header; background refresh does not move the reader.
 - **Evaluations (`/#eval`):** historical evaluator replay and actual paired
   candidate ratings are separate from native correctness and its objective.
   Replay sensitivity does not establish live A/A calibration or statistical power.
