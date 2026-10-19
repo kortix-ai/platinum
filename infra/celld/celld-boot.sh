@@ -57,9 +57,12 @@ done
 # engine shares this microVM's kernel, which is the tenant's own boundary — the
 # same trust as Docker in any Platinum sandbox. Started before celld so the
 # socket exists when a cell first calls ctx.container.start(); never fatal.
+# CELLD_DOCKERD and CELLD_DOCKER_SOCK exist so test/boot_test.sh can run this
+# on a machine that has a real dockerd of its own; nothing in the image sets them.
+DOCKERD="${CELLD_DOCKERD:-dockerd}"
 DOCKER_SOCK="${CELLD_DOCKER_SOCK:-/var/run/docker.sock}"
-if command -v dockerd >/dev/null 2>&1 && [ "${CELLD_CONTAINERS:-1}" = "1" ]; then
-  dockerd --host="unix://$DOCKER_SOCK" >>"$LOG_DIR/dockerd.log" 2>&1 </dev/null &
+if command -v "$DOCKERD" >/dev/null 2>&1 && [ "${CELLD_CONTAINERS:-1}" = "1" ]; then
+  "$DOCKERD" --host="unix://$DOCKER_SOCK" >>"$LOG_DIR/dockerd.log" 2>&1 </dev/null &
   DOCKERD_PID=$!
   i=0; while [ "$i" -lt 40 ] && [ ! -S "$DOCKER_SOCK" ]; do sleep 0.5; i=$((i + 1)); done
   if [ -S "$DOCKER_SOCK" ]; then echo "[boot] container engine ready (dockerd pid $DOCKERD_PID)"

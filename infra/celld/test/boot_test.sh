@@ -59,7 +59,10 @@ TAILEOF
 exec "$@"
 SETSIDEOF
   # A container engine only when the case asks for one: a stub dockerd that
-  # creates the socket path it was given, the way the real one does.
+  # creates the socket path it was given, the way the real one does. The
+  # script is pointed at THIS path (CELLD_DOCKERD) either way — a CI runner
+  # has a real dockerd on PATH, and finding it made every boot here wait 20 s
+  # for a socket and miss its 15 s window (2026-10-19, CI run 7d587d18).
   if [ -n "${STUB_DOCKERD:-}" ]; then
     cat > "$dir/bin/dockerd" <<'DOCKERDEOF'
 #!/bin/sh
@@ -73,6 +76,9 @@ DOCKERDEOF
 
   ( cd "$dir"
     export PATH="$dir/bin:$PATH"
+    # The runner's own engine settings are not the guest's (a dind image
+    # exports DOCKER_HOST=tcp://docker:2375); the script decides from scratch.
+    unset DOCKER_HOST
     for kv in "$@"; do export "${kv?}"; done
     # The script logs under CELLD_LOG_DIR, which exists for exactly this.
     # The script SUPERVISES now (a node that exits is restarted with a backoff),
@@ -81,7 +87,8 @@ DOCKERDEOF
     # decisions under test are all made before the first node starts.
     [ -n "${PRE_STOP_MARKER:-}" ] && : >"$dir/stop-marker"
     CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" CELLD_WATCH_ROOT="$dir/watch" \
-      CELLD_STOP_MARKER="$dir/stop-marker" CELLD_DOCKER_SOCK="$dir/docker.sock" sh "$SCRIPT" >/dev/null 2>&1 &
+      CELLD_STOP_MARKER="$dir/stop-marker" CELLD_DOCKER_SOCK="$dir/docker.sock" \
+      CELLD_DOCKERD="$dir/bin/dockerd" sh "$SCRIPT" >/dev/null 2>&1 &
     # Wait for every node of the boot to have been started ("node(s) started"),
     # or — when a case sets RUN_BOOT_WAIT_PIDS=N — for N node-start lines, which
     # is how a case observes a RESTART. A script that refused to start (no
