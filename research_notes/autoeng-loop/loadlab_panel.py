@@ -799,7 +799,7 @@ function renderLive(){
       stat('Left behind',sum.leaked==null?'unknown':esc(nLoss(sum.leaked)),'sandboxes not cleaned up; unknown is not a clean result',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
       stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'observed whole-run peak; CPU alone does not identify a bottleneck')+`</div>`;}
   h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
-  if(sum)h+=`<div class="card pad" style="margin-top:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName})}</div>`;
+  if(sum)h+=`<div class="card pad" style="margin-top:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div>`;
   h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
     const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';

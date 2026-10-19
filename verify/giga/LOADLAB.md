@@ -331,6 +331,8 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   retains its verdict, target, timestamp, instrument identity and explicit sampling
   windows. The overview and detailed run page share one evidence renderer.
   Legacy/unavailable measurements never become healthy zeros.
+  File-journey pass/fail/skip/error observations are shown separately from successful
+  checkpoint counters: a refused fork/clone can fail a journey without a byte mismatch.
 - **Production smoke:** the small production probe subset has its own label below
   the benchmark inventory. Its pass ratio is not the total test catalog or campaign coverage.
 
