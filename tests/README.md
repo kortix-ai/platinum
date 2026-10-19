@@ -95,6 +95,8 @@ Fleet-chaos suites additionally require `PT_ALLOW_FLEET_CHAOS=1`.
 not the live platform: wrong bytes/output, generator saturation, incomplete
 sampling, missing baselines/repetitions, and skipped or failed measurements must
 not become a green verdict.
+The blocking `test-guards` CI job discovers and runs the same `test_*.py`
+detector regressions and rejects an empty discovery.
 
 `giga-durability-live` runs the client-oracled file workflows through real
 stop/start, fork isolation, and named snapshot clone/restore. In addition to the

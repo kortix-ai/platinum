@@ -79,6 +79,17 @@ jobs:
         run: bun test infra/ci
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
+      - name: Giga benchmark evidence guards
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("verify/giga", pattern="test_*.py")
+          if suite.countTestCases() == 0:
+              raise SystemExit("Giga detector discovery found no tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
       - name: host deployment guards
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
