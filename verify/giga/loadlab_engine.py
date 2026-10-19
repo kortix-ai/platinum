@@ -426,30 +426,34 @@ def op_of(method, path):
 
 
 class Tap:
-    """Every request a generator (or a continuous victim) makes, bucketed per second."""
+    """Recorded tapped logical calls and attempt/wait observations, separated by caller source."""
 
     SLOW_MS = 5000.0
+    SOURCES = frozenset(("load", "victim", "case"))
 
     def __init__(self):
         self.lock = threading.Lock()
         self.events = []          # (end_t, source, op, code, ms): trimmed to the last 30 s
-        self.load_all = []        # (end_t, op, code, wall_ms, last_attempt_ms, observed) per logical call
-        self.load_attempts = []   # at most six records per tapped Ctx.req, retained for this run only
-        self.load_waits = []      # at most five completed waits per call; no per-call attempt buffers
-        self.attempt_observation_enabled = False
+        self.scopes = {}          # bounded source keys; one run-retained copy of each observation
         self.generator_counts = {}
         self.call_sequence = 0
         self.n = 0
         self.on_slow = None
 
     def wrap(self, ctx, source, generator_id=None):
+        if source not in self.SOURCES:
+            raise ValueError(f"unsupported Tap source: {source!r}")
         if getattr(ctx, "_ll_tapped", False):
             return ctx
         orig = ctx.req
         supports_observer = getattr(orig, "__func__", None) is core.Ctx.req
-        if supports_observer and source == "load":
-            with self.lock:
-                self.attempt_observation_enabled = True
+        with self.lock:
+            records = self.scopes.get(source)
+            if records is None:
+                records = self.scopes[source] = {
+                    "logical": [], "attempts": [], "waits": [],
+                    "observer_contexts": 0, "unobserved_contexts": 0}
+            records["observer_contexts" if supports_observer else "unobserved_contexts"] += 1
 
         def req(method, path, *a, **kw):
             t0 = time.time()
@@ -466,10 +470,9 @@ class Tap:
                     if record["kind"] == "wait":
                         waits[0] += record["elapsed_ms"]
                         waits[1] += record["requested_ms"]
-                    if source == "load":
-                        with self.lock:
-                            collection = self.load_attempts if record["kind"] == "attempt" else self.load_waits
-                            collection.append({**record, "call_id": call_id, "op": op})
+                    with self.lock:
+                        collection = records["attempts" if record["kind"] == "attempt" else "waits"]
+                        collection.append({**record, "call_id": call_id, "op": op})
                     if downstream is not None:
                         downstream(record)
 
@@ -481,15 +484,14 @@ class Tap:
             attempt = out[2] if isinstance(out, tuple) and len(out) > 2 and lm_metrics.number(out[2]) else None
             with self.lock:
                 self.events.append((t1, source, op, code, ms))
-                if source == "load":
-                    self.load_all.append((t1, op, code, ms, attempt, supports_observer))
-                    if generator_id is not None:
-                        counts = self.generator_counts.get(generator_id)
-                        if counts is None:
-                            counts = self.generator_counts[generator_id] = {"completed": 0, "response_2xx": 0}
-                        counts["completed"] += 1
-                        if 200 <= code < 300:
-                            counts["response_2xx"] += 1
+                records["logical"].append((t1, op, code, ms, attempt, supports_observer))
+                if source == "load" and generator_id is not None:
+                    counts = self.generator_counts.get(generator_id)
+                    if counts is None:
+                        counts = self.generator_counts[generator_id] = {"completed": 0, "response_2xx": 0}
+                    counts["completed"] += 1
+                    if 200 <= code < 300:
+                        counts["response_2xx"] += 1
                 self.n += 1
             if ms >= self.SLOW_MS and self.on_slow:
                 self.on_slow(source=source, op=op, code=code, ms=round(ms),
@@ -2008,12 +2010,11 @@ class Run:
     # ---- summary
     def _evidence(self, repetitions, rep_grades, kinds, generators=None):
         with self.tap.lock:
-            rows = list(self.tap.load_all)
-            attempts = list(self.tap.load_attempts) if self.tap.attempt_observation_enabled else None
-            waits = list(self.tap.load_waits) if self.tap.attempt_observation_enabled else None
-        result = lm_metrics.build_evidence(self.spec, rows, repetitions, rep_grades, kinds,
-                                          self.checks, self.t_run0, self.t_run1, generators,
-                                          attempts=attempts, waits=waits)
+            scopes = {source: {key: list(value) if isinstance(value, list) else value
+                               for key, value in records.items()}
+                      for source, records in self.tap.scopes.items()}
+        result = lm_metrics.build_evidence(self.spec, scopes, repetitions, rep_grades, kinds,
+                                          self.checks, self.t_run0, self.t_run1, generators)
         result["source"]["baseline_identity"] = self.baseline_identity
         result["source"]["instrument_sha256"] = instrument_fingerprint()
         result["source"].update(scenarios.scenario_identity(self.spec))
@@ -2071,7 +2072,8 @@ class Run:
         # Latency over every successful request of the running window, not the max of 10 s p99s:
         # one 26 s request among ~60 in a window interpolated to an 11.5 s "p99" (Dev, 2026-10-17).
         with self.tap.lock:
-            reqs = [r for r in self.tap.load_all if self.t_run0 is not None and t0 <= r[0] < t1]
+            reqs = [r for r in self.tap.scopes.get("load", {}).get("logical", [])
+                    if self.t_run0 is not None and t0 <= r[0] < t1]
         n = len(reqs)
         shed = sum(_shed(r[2]) for r in reqs)
         err = sum(_err(r[2]) for r in reqs)
@@ -2110,7 +2112,7 @@ class Run:
                        for cid in self.spec["checks"]},
             "load": {"achieved_ops_s": round(n / dur, 2),
                      "measured_requests": n,
-                     "request_scope": "Ctx.req API calls; raw file/edge transfers are accounted by generator evidence",
+                     "request_scope": "load-source tapped Ctx.req logical calls completing in running [start,end); excludes case/victim and untapped traffic; raw file/edge transfers are accounted by generator evidence",
                      "p50_ms": {op: lk.pct(v, 50) for op, v in sorted(lat.items())},
                      "p99_ms": {op: lk.pct(v, 99) for op, v in sorted(lat.items())},
                      "max_ms": {op: round(max(v), 1) for op, v in sorted(lat.items())},

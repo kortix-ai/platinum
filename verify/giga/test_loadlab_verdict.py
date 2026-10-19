@@ -169,7 +169,9 @@ class RunnerEvidenceTests(unittest.TestCase):
         base = {"W1": {"_reps": 3, "create": 10}}
         self.run.ep_reps = {"W1": [copy.deepcopy(passing) for _ in range(3)]}
         self.run.checks = evidence()["checks"]
-        self.run.tap.load_all.append((110.0, "get", 200, 10.0, 10.0, False))
+        self.run.tap.scopes["load"] = {"logical": [(110.0, "get", 200, 10.0, 10.0, False)],
+                                       "attempts": [], "waits": [],
+                                       "observer_contexts": 0, "unobserved_contexts": 1}
 
         def summary(baselines):
             result = self.run._summary(cc, baselines, {}, evidence()["load"]["generators"],

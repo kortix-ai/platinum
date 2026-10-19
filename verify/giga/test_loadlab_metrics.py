@@ -32,7 +32,7 @@ class RequestEvidenceTests(unittest.TestCase):
              patch.object(eng.time, "perf_counter", side_effect=[1.0, 2.0, 3.0, 5.0, 6.0, 8.0]):
             for _ in range(3):
                 client.req("POST", "/v1/sandboxes/sbx/exec")
-        evidence = metrics.request_evidence(tap.load_all, 100.0, 110.0)
+        evidence = metrics.request_evidence(tap.scopes["load"]["logical"], 100.0, 110.0)
         self.assertEqual(evidence["n"], 1)
         self.assertEqual(evidence["response_2xx_per_s"], .1)
         self.assertEqual(evidence["latency"]["all"]["wall_ms"]["max_ms"], 1000)
@@ -95,7 +95,7 @@ class RequestEvidenceTests(unittest.TestCase):
         client = tap.wrap(SimpleNamespace(req=Mock(return_value=(200, {}))), "load")
         with patch.object(eng.time, "time", side_effect=[104.0, 105.0]):
             client.req("GET", "/v1/sandboxes")
-        lat = metrics.request_evidence(tap.load_all, 100, 110)["latency"]["all"]
+        lat = metrics.request_evidence(tap.scopes["load"]["logical"], 100, 110)["latency"]["all"]
         self.assertEqual(lat["wall_ms"]["n"], 1)
         self.assertIsNone(lat["last_attempt_ms"]["p50_ms"])
         self.assertEqual(lat["client_wait_ms"]["n"], 0)
@@ -121,7 +121,7 @@ class RequestEvidenceTests(unittest.TestCase):
             client = tap.wrap(core.Ctx(core.Target("loopback", f"http://127.0.0.1:{server.server_port}", "fixture-only"), "fixture"), "load")
             for path in ("/ok", "/refused", "/unavailable", "/bad"):
                 client.req("GET", path, retry_429=False, retry_503=False)
-            evidence = metrics.request_evidence(tap.load_all, 1, 10**12)
+            evidence = metrics.request_evidence(tap.scopes["load"]["logical"], 1, 10**12)
             self.assertEqual(evidence["n"], 4)
             self.assertEqual([evidence["outcomes"][key] for key in ("2xx", "429", "503", "other5xx")], [1, 1, 1, 1])
             self.assertEqual(evidence["latency"]["all"]["last_attempt_ms"]["n"], 4)
@@ -215,12 +215,13 @@ class RunnerIntegrationTests(unittest.TestCase):
 
     def test_run_evidence_passes_live_attempts_separately_from_logical_completions(self):
         self.run.t_run0, self.run.t_run1 = 100, 110
-        self.run.tap.attempt_observation_enabled = True
-        self.run.tap.load_all.append((111, "read", 200, 2000, 1, True))
-        self.run.tap.load_attempts.append(
+        self.run.tap.wrap(core.Ctx(core.Target("fixture", "http://unused.invalid", "unused"), "fixture"), "load")
+        records = self.run.tap.scopes["load"]
+        records["logical"].append((111, "read", 200, 2000, 1, True))
+        records["attempts"].append(
             {"kind": "attempt", "attempt": 1, "start": 104, "end": 105,
              "code": 503, "elapsed_ms": 1000, "retry": True, "op": "read", "call_id": 1})
-        self.run.tap.load_waits.append(
+        records["waits"].append(
             {"kind": "wait", "attempt": 1, "start": 105, "end": 111,
              "code": 503, "elapsed_ms": 6000, "requested_ms": 1500, "op": "read", "call_id": 1})
         ev = self.run._evidence({}, {}, {})["requests"]
@@ -237,6 +238,46 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(ev["attempts"]["availability"], "unavailable")
         self.assertIsNone(ev["attempts"]["n"])
         self.assertIsNone(ev["retries"]["waits"]["completed_n"])
+        self.assertEqual(self.run._evidence({}, {}, {})["request_scopes"], {})
+
+    def test_scope_observer_availability_cannot_leak_from_load_to_unsupported_case(self):
+        self.run.t_run0, self.run.t_run1 = 1, 10**12
+        self.run.tap.wrap(core.Ctx(core.Target("fixture", "http://unused.invalid", "unused"), "fixture"), "load")
+        case = self.run.tap.wrap(SimpleNamespace(req=Mock(return_value=(503, {}, 1))), "case")
+        case.req("GET", "/case-refused")
+        evidence = self.run._evidence({}, {}, {})
+        self.assertEqual(set(evidence["request_scopes"]), {"load", "case"})
+        load, case = evidence["requests"], evidence["request_scopes"]["case"]
+        self.assertEqual(load["n"], 0)
+        self.assertEqual(load["attempts"]["availability"], "no_observations")
+        self.assertEqual(load["attempts"]["n"], 0)
+        self.assertEqual(load["retries"]["decisions_n"], 0)
+        self.assertEqual(case["n"], 1)
+        self.assertEqual(case["outcomes"]["503"], 1)
+        self.assertEqual(case["attempts"]["availability"], "unavailable")
+        self.assertIsNone(case["attempts"]["n"])
+        self.assertIsNone(case["retries"]["decisions_n"])
+        self.assertIsNone(case["retries"]["waits"]["completed_n"])
+        self.assertEqual(case["attempts"]["coverage"]["contexts_without_observer_n"], 1)
+        self.assertEqual(case["attempts"]["coverage"]["availability"], "unavailable")
+
+    def test_mixed_context_support_is_partial_even_without_unsupported_completions(self):
+        self.run.t_run0, self.run.t_run1 = 100, 110
+        self.run.tap.wrap(core.Ctx(core.Target("fixture", "http://unused.invalid", "unused"), "fixture"), "case")
+        self.run.tap.wrap(SimpleNamespace(req=Mock()), "case")
+        scoped = self.run._evidence({}, {}, {})["request_scopes"]["case"]
+        self.assertEqual(scoped["n"], 0)
+        self.assertEqual(scoped["attempts"]["availability"], "partial")
+        self.assertEqual(scoped["attempts"]["coverage"]["contexts_with_observer_n"], 1)
+        self.assertEqual(scoped["attempts"]["coverage"]["contexts_without_observer_n"], 1)
+        self.assertEqual(scoped["attempts"]["coverage"]["logical_calls_without_observer_n"], 0)
+        self.assertEqual(scoped["retries"]["decisions_n"], 0)
+        self.assertIn("untapped traffic", scoped["retries"]["scope"])
+
+    def test_missing_scope_registry_is_unavailable_not_a_historical_backfill(self):
+        evidence = metrics.build_evidence(spec(workflows=[]), None, {}, {}, {}, {}, 100, 110)
+        self.assertIsNone(evidence["request_scopes"])
+
 
     def test_instrument_fingerprint_includes_metrics_module_not_regressions(self):
         folder = Path(self.tmp.name)

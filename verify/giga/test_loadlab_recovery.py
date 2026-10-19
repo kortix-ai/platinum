@@ -135,7 +135,10 @@ class RecoveryRunnerTests(unittest.TestCase):
                                      for i in range(3)]}
         self.run.checks = {"files.probe": {"pass": 1, "fail": 0, "skip": 0, "error": 0,
             "observations": [observation(start=110, end=111, verified_checkpoints=2, verified_logical_bytes=64)]}}
-        self.run.tap.load_all.extend([(110, "get", 200, 10, 10, False), (131, "get", 200, 9000, 9000, False)])
+        self.run.tap.scopes["load"] = {"logical": [(110, "get", 200, 10, 10, False),
+                                                  (131, "get", 200, 9000, 9000, False)],
+                                       "attempts": [], "waits": [],
+                                       "observer_contexts": 0, "unobserved_contexts": 1}
 
     def tearDown(self):
         self.run.rd.close()
