@@ -19,7 +19,7 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 
 - **Targets:** `twin`, `lane` and `dev` (small scale) only. **Never `prod`**: the API rejects it, and the runner refuses it again.
 - **Locks:** every run takes its lane's lock (`twin-run` / `lane-run`) with a bounded wait. It never preempts a rating, the suite or another run. A queued run shows as `waiting for <lock holder>`. On the lane a waiting run registers in `/run/giga-lane.waiters`, so background plans yield to it between their items, as they do for any `lane-run` caller.
-- **Duration:** capped at 30 min per run. The runner enforces it with SIGINT, then SIGKILL after 10 min (`TimeoutStopSec=600`: cooldown, teardown and the sweep), and the cleanup always runs.
+- **Duration:** load is capped at 30 min; optional recovery adds at most 5 min. The systemd runtime allowance includes lock wait, baseline, warmup, load, recovery and cleanup. Its stop signal is SIGINT, then SIGKILL after `TimeoutStopSec=600`; every ordinary exit attempts teardown and the sweep.
 - **Cleanup (leave nothing behind):**
   - every create is tagged `metadata.giga_run=<run id>` and named `<run id>-<8 hex>` (`core.tag_create`, in `Ctx.req` itself, so no helper can skip it). A fork child cannot be tagged (the API sets its metadata to `{forkedFrom, snapshotId}`), so every box id the run is handed back goes to `born.jsonl`, and a box forked from a run box is the run's too;
   - before its first create the run records every org it can reach in `status.json` (`org_keys`: the target's own key, `meta.org_key_files`, `meta.other_key_file`, as key *files*);
@@ -60,6 +60,33 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 - **Baseline cache:** reused for at most 2 h only with the same effective API, template ready-row identity, shape, target metadata/config, deployed `sourceVersion` and Python harness-source fingerprint. Changed measurement code invalidates the cache even when the product build is unchanged. Unknown build/fixture/instrument identity disables reuse. C0 itself needs at least three healthy repetitions; W16 measures its own no-load resume fixture. A fresh measurement remains usable in its own run even if cache identity cannot be established.
 - **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Every requested id appears in the result even if never reached. Zero passing observations, skip-only execution or runner exceptions cannot produce PASS.
 - **`template`** (optional): the victims' and aggressors' template, e.g. `"pt-base"` (1 vCPU / 1 GB boxes; `meta.continuity_template` in targets.json is the target's default). Without it the lane's boxes are kortix-twin at 4 vCPU / 8 GB, and a `large` C2 storm (40 boxes) alone outgrows the lane's 2 × 40 allocatable vCPU, so victims are refused for capacity the aggressor took.
+- **`recovery_s`** (optional): integer 0–300, default 0. After requested generators have stopped and stress workers have joined, continuous victims remain alive for a distinct `recovering` window. Fresh checks and workflow repetitions have independent counters/grades; they cannot backfill stress evidence or erase an earlier FAIL. Missing/late probes, incomplete workers, zero continuous samples, unverified shutdown or unavailable C0 make recovery INVALID; demonstrated mismatches remain FAIL.
+- **`scenario_id`** (optional): a known reviewed scenario starting point. Actual normalized configuration, not its label, is SHA256-fingerprinted. Edited settings are explicitly `customized`; legacy/incomplete configurations have unavailable identity, not invented defaults.
+
+### Distinct bounded stress and recovery conditions
+
+`loadlab_scenarios.py` supplies eight lane-only `pt-base` starting points in
+`catalog.scenario_matrix`: API reads, file I/O, stop/snapshot churn, ten-second
+create bursts, state-checked resume bursts, coupled CPU/I/O contention,
+cross-tenant write contention and mixed open arrivals/read/file pressure.
+Each declares its resource hypothesis, measured quantities, positive evidence
+needed, safety bounds and unproven coverage. These are executable definitions,
+not eight passing observations. Configured intensity does not certify achieved
+pressure; completed operations, refusals, generator/driver failures, victim
+samples and cleanup remain independent evidence.
+
+The short-recovery defaults use bounded victims. Long idle/autowake and long-lived
+agent journeys remain separate experiments rather than being forced into a
+recovery window too short for their required repetitions. These presets perform
+no Production load, host restarts, network fault injection or disk-full tests.
+
+`summary.recovery` and `evidence.recovery` retain the actual post-shutdown window,
+shutdown evidence, fresh check outcomes, workflow repetitions/grades, file-oracle
+counters and worker errors. `first_observed_full_check_success_delay_s` is the first
+observed time by which every selected check had an individually passing result;
+it is not a simultaneous transaction, interpolated recovery time or proof that
+the whole system recovered. Unavailable remains unavailable, never zero.
+
 
 ## API (bench CP, `loadlab.py`, HTTP on :8090, bearer token)
 
@@ -82,12 +109,12 @@ behavior are unchanged.
 |---|---|---|
 | GET | `/v1/catalog` | targets with their scale and lock; generators (id, name, what it does, intensity range); workflows (id, name, kind, gap budget); checks (id, category, cost) |
 | POST | `/v1/runs` | body: run spec → `{id, state: "queued"}`. 400 if the spec is invalid or targets prod |
-| GET | `/v1/runs?limit=50` | runs: id, label, target, state (`queued`/`waiting`/`warmup`/`running`/`cooldown`/`done`/`failed`/`stopped`), started, ended, summary |
+| GET | `/v1/runs?limit=50` | runs: id, label, target, state (`queued`/`waiting`/`warmup`/`running`/`cooldown`/`recovering`/`done`/`failed`/`stopped`), started, ended, summary |
 | GET | `/v1/runs/{id}` | spec, state, lock holder if waiting, timestamps, summary (see Results) |
 | GET | `/v1/runs/{id}/series?since=<ts>` | live time series since `ts`, 1 point per second (see Series), for polling every 2 s |
 | GET | `/v1/runs/{id}/events?since=<ts>` | discrete events: workflow step done/failed, check pass/fail, shed bursts, fault injected/restored, phase changes |
 | POST | `/v1/runs/{id}/stop` | graceful stop: SIGINT → cleanup |
-| GET | `/v1/compare?a=<id>&b=<id>` | side-by-side summaries plus a per-metric delta |
+| GET | `/v1/compare?a=<id>&b=<id>` | side-by-side summaries, observed deltas and explicit identity/evidence comparison eligibility |
 
 ### Series (one point per second)
 
@@ -156,6 +183,31 @@ fsynced atomic replacement, nested-directory rename, deletion and same-path
 recreation across stop/start, fork isolation and named snapshot rollback. They do
 not certify physical sparse allocation, power-loss/crash consistency or throughput.
 
+`wf.files.atomic_visibility` adds one real API writer and two readers sharing a
+guest. Every body must be one complete client-generated 128-KiB+17-byte A/B
+pattern, never empty, partial, mixed or unexpected. Passing requires at least
+eight valid reads overlapping at least four successful write request intervals
+and at least two observations of each pattern. Workers must join before a distinct
+final C payload is written, file/directory-fsynced, independently verified and
+verified again after stop/start. Transport errors, HTTP refusals, missing overlap
+and byte violations have separate counters; a timed-out write may have committed
+and is not silently replayed. This proves finite client request-interval overlap,
+not server syscall simultaneity, universal atomicity or crash consistency.
+
+C11 additionally records only complete upload/guest-SHA/client-download-length/SHA
+verified roundtrips and their upload/download logical payload bytes. Those counters
+span the generator lifetime, including warmup/drain; partial transfers are excluded.
+They are neither unique persisted bytes nor wire bytes, and are not divided by the
+different engine running window to invent a throughput rate.
+
+Regression comparison requires compatible actual configuration, target,
+instrument, baseline and observed product identity plus complete passing
+stress/recovery evidence. Missing legacy identity or any failed/incomplete
+observation disables regression interpretation, not side-by-side inspection.
+Current failures remain failures even when no comparable previous receipt exists.
+No API/panel comparison pools percentiles or claims a causal/statistical win.
+
+
 
 
 ## API response shapes (as built)
@@ -171,7 +223,8 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
   - `workflows`: `[{id, name, kind, gap_budget_ms, latency_budget_x, what}]`.
   - `checks`: `[{id, category, kind, cost, serial, what}]`; `serial` marks disruptive/standalone checks excluded by the optional correctness battery.
   - `presets`: `[{id, name, spec}]`.
-  - `limits`: the caps.
+  - `scenario_matrix`: reviewed hypotheses, measurable requirements and explicit unproven coverage.
+  - `limits`: the caps, including `max_recovery_s` (absence means this producer cannot measure recovery).
 - `POST /v1/runs` → 201 `{id, state: "queued", warnings: [...], spec: <the clean, clamped spec>}`.
 - `GET /v1/runs?limit=50` → `{runs: [{id, label, target, state, created, started, ended, summary, error}]}`, newest first.
   Here `summary` is the short form: `{verdict, verdict_reasons, grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}, evidence}`. List, detail and compare responses recompute the verdict against current execution/cleanup status; a vanished runner or missing summary is not implicitly green. `evidence` is absent/unavailable for legacy runs.
@@ -191,9 +244,9 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
   - `type` is one of: `phase`, `generator`, `baseline`, `workflow`, `check`, `shed_burst`, `fault`, `state_loss`, `brake`, `note`, `error`, `slow_request`.
   - `slow_request`: one request of ≥ 5 s, `{source (load|victim), op, code, ms, attempt_ms, backoff_ms, started}`.
 - `POST /v1/runs/{id}/stop` → 202 `{id, state: "stopping"}` for a running run; 200 `{id, state: "stopped"}` for a queued one.
-- `GET /v1/compare?a=&b=` → `{a: <summary>, b: <summary>, delta: {achieved_ops_s, shed_pct, err_pct, host_cpu_peak, cp_loop_lag_ms_peak, state_loss, p99_ms{op}, grades{row: [a, b]}}}`.
+- `GET /v1/compare?a=&b=` → `{a: <summary>, b: <summary>, delta: {...}, comparison: {eligible, reasons, identities, side_by_side, pooled_percentiles: false, statistical_performance_win: false, causal_performance_win: false}}`. Deltas are observed differences, not evidence of an improvement.
 
-**States:** `queued` → `launching` (the API handed the run to systemd; a few seconds) → `waiting` (for the lock; `holder` says why) → `warmup` → `running` → `cooldown` → `done` | `failed` | `stopped`.
+**States:** `queued` → `launching` (the API handed the run to systemd; a few seconds) → `waiting` (for the lock; `holder` says why) → `warmup` → `running` → `cooldown` (stop pressure) → optional `recovering` → `done` | `failed` | `stopped`.
 - `phase` during `warmup` is one of:
   - `setup`: continuous victims start;
   - `baseline`: C0 is measured;

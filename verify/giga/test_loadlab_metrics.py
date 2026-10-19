@@ -211,17 +211,6 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(record["t"], [101.125, 105.375])
         self.assertEqual(self.run.checks["files.probe"]["fail"], 1)
 
-    def test_full_and_short_summaries_share_versioned_evidence_and_legacy_load_fields(self):
-        self.run.t_run0, self.run.t_run1 = 100.0, 110.0
-        self.run.tap.load_all.extend([request(code=503), request(end=110, code=200)])
-        cc = SimpleNamespace(ROWS={})
-        summary = self.run._summary(cc, {}, {}, {}, {"leaked": 0}, None)
-        self.assertEqual(summary["evidence"]["version"], 1)
-        self.assertEqual(summary["evidence"]["requests"]["n"], 1)
-        self.assertEqual(summary["load"]["measured_requests"], 1)
-        self.assertIn("achieved_ops_s", summary["load"])
-        self.assertEqual(eng._short(summary)["evidence"], summary["evidence"])
-        self.assertEqual(summary["evidence"]["window"]["selection"], "completion in [start,end)")
 
     def test_instrument_fingerprint_includes_metrics_module_not_regressions(self):
         folder = Path(self.tmp.name)

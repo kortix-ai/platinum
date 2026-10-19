@@ -5,6 +5,9 @@ and unlink/recreation. Only transport is replaced; corruption must fail even
 when all aliases agree. Local tree copies falsify rollback/isolation oracles,
 not Platinum lifecycle behavior or physical sparse allocation.
 """
+import hashlib
+import http.server
+import json
 import copy
 import os
 import shlex
@@ -12,9 +15,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import checks_wf_files as files
 from core import Ctx, Fail, Skip, Target
@@ -341,6 +347,365 @@ class FileOracleTests(unittest.TestCase):
         self.assertEqual(self.ctx.metrics["verification_failures"], 1)
         self.assertEqual(self.ctx.metrics["inventory_failures"], 1)
         self.assertEqual(self.ctx.metrics["verified_checkpoints"], baseline)
+
+class AtomicHTTPFixture:
+    """Real loopback HTTP and local atomic replacement; no Platinum lifecycle claim."""
+
+    def __init__(self, fault=None, coordinate=False):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.root.chmod(0o750)
+        self.path = self.root / "atomic.bin"
+        self.patterns = files._atomic_patterns("offline-atomic")
+        self.path.write_bytes(self.patterns[0])
+        self.path.chmod(0o640)
+        self.fault = fault
+        self.coordinate = coordinate
+        self.condition = threading.Condition()
+        self.active_write = False
+        self.write_reads = 0
+        self.read_calls = 0
+        self.write_calls = 0
+        self.closed = threading.Event()
+        fixture = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, data, content_type="application/octet-stream"):
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # A fault-injected client timeout deliberately closes the socket.
+
+            def do_PUT(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                if urlsplit(self.path).path != "/v1/sandboxes/source/files/atomic":
+                    self.reply(400, b"not an atomic endpoint")
+                    return
+                with fixture.condition:
+                    fixture.write_calls += 1
+                if fixture.fault == "write_http":
+                    self.reply(503, b'{"code":"busy"}', "application/json")
+                    return
+                fd, tmp = tempfile.mkstemp(prefix=".atomic-", dir=fixture.root)
+                try:
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(data)
+                        output.flush()
+                        os.fchmod(output.fileno(), 0o640)
+                        os.fsync(output.fileno())
+                    os.replace(tmp, fixture.path)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                if fixture.fault == "write_after_commit_http":
+                    self.reply(503, b'{"code":"ack_lost"}', "application/json")
+                    return
+                if fixture.fault == "write_timeout":
+                    fixture.closed.wait(0.2)
+                with fixture.condition:
+                    fixture.active_write = True
+                    fixture.write_reads = 0
+                    fixture.condition.notify_all()
+                    if fixture.coordinate:
+                        fixture.condition.wait_for(lambda: fixture.write_reads >= 2 or fixture.closed.is_set(),
+                                                   timeout=0.5)
+                    fixture.active_write = False
+                body = {"ok": True, "atomic": fixture.fault != "false_ack", "size": len(data), "mode": "640"}
+                self.reply(200, json.dumps(body).encode(), "application/json")
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                if query.get("path") != [str(fixture.path)]:
+                    self.reply(400, b"outside fixture")
+                    return
+                with fixture.condition:
+                    fixture.read_calls += 1
+                    if fixture.coordinate:
+                        fixture.condition.wait_for(lambda: fixture.active_write or fixture.write_calls >= 8
+                                                   or fixture.closed.is_set(), timeout=0.5)
+                    fixture.write_reads += 1
+                    fixture.condition.notify_all()
+                fault = fixture.fault
+                if fault == "read_http":
+                    self.reply(503, b'{"code":"busy"}', "application/json")
+                    return
+                if fault == "disconnect":
+                    self.close_connection = True
+                    return
+                if fault == "timeout":
+                    fixture.closed.wait(0.2)
+                data = fixture.path.read_bytes()
+                a, b = fixture.patterns
+                if fault == "mixed":
+                    data = a[:len(a) // 2] + b[len(a) // 2:]
+                elif fault == "partial":
+                    data = data[:len(data) // 2]
+                elif fault == "empty":
+                    data = b""
+                elif fault == "unexpected":
+                    value = next(value for value in range(256) if value not in (a[0], b[0]))
+                    data = bytes([value]) + a[1:]
+                elif fault == "stale":
+                    data = a
+                self.reply(200, data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = False
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        self.ctx = LocalGuest()
+        self.ctx.t.api = f"http://127.0.0.1:{self.server.server_port}"
+        self.ctx.metric("state_loss", 0)
+        for name in files.ATOMIC_COUNTERS:
+            self.ctx.metric(name, 0)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self.closed.set()
+        with self.condition:
+            self.condition.notify_all()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.tmp.cleanup()
+
+    def workers(self, **kwargs):
+        return files._atomic_workers(self.ctx, "source", str(self.path), self.patterns,
+                                     write_limit=8, reads_per_reader=24, duration=2,
+                                     request_timeout=kwargs.pop("request_timeout", 0.8), **kwargs)
+
+    def manifest(self):
+        return {"": {"kind": "dir", "mode": 0o750},
+                "atomic.bin": {"kind": "file", "mode": 0o640, "data": self.patterns[0]}}
+
+
+class AtomicVisibilityTests(unittest.TestCase):
+    def test_real_loopback_replacements_require_positive_overlap_and_both_patterns(self):
+        with AtomicHTTPFixture(coordinate=True) as fixture:
+            files._atomic_evaluate(fixture.ctx, "source", *fixture.workers())
+            metrics = fixture.ctx.metrics
+            self.assertEqual(metrics["atomic_write_successes"], 8)
+            self.assertGreaterEqual(metrics["atomic_overlap_writes"], 4)
+            self.assertGreaterEqual(metrics["atomic_overlap_reads"], 8)
+            self.assertGreater(metrics["atomic_overlap_ms"], 0)
+            self.assertGreaterEqual(metrics["atomic_pattern_a_reads"], 2)
+            self.assertGreaterEqual(metrics["atomic_pattern_b_reads"], 2)
+            self.assertEqual(metrics["atomic_violations"], 0)
+            self.assertEqual(metrics["atomic_workers_joined"], 3)
+            self.assertEqual(fixture.path.read_bytes(), fixture.patterns[0])
+
+    def test_every_torn_partial_empty_or_unexpected_http_body_fails_the_client_oracle(self):
+        for fault in ("mixed", "partial", "empty", "unexpected"):
+            with self.subTest(fault=fault), AtomicHTTPFixture(fault, coordinate=True) as fixture:
+                with self.assertRaisesRegex(Fail, "SEVERITY-1 state loss:.*" + fault):
+                    files._atomic_evaluate(fixture.ctx, "source", *fixture.workers())
+                self.assertGreaterEqual(fixture.ctx.metrics["atomic_" + fault + "_reads"], 1)
+                self.assertGreaterEqual(fixture.ctx.metrics["atomic_violations"], 1)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], 1)
+                self.assertEqual(fixture.ctx.metrics["atomic_http_failures"], 0)
+                self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+
+    def test_stale_complete_pattern_after_acknowledgement_is_not_a_legal_old_inode(self):
+        with AtomicHTTPFixture("stale") as fixture:
+            start = time.monotonic()
+            files._atomic_put(fixture.ctx, "source", str(fixture.path), fixture.patterns[1])
+            end = time.monotonic()
+            read_start = time.monotonic()
+            _, data, _, _ = files._get(fixture.ctx, "source", str(fixture.path), attempts=1, raise_transport=True)
+            kind, pattern = files._atomic_read_kind(data, fixture.patterns)
+            reads = [{"start": read_start, "end": time.monotonic(), "kind": kind, "pattern": pattern, "status": 200}]
+            writes = [{"start": start, "end": end, "kind": "valid", "pattern": 1, "status": 200}]
+            self.assertEqual(fixture.path.read_bytes(), fixture.patterns[1])
+            with self.assertRaisesRegex(Fail, "stale complete pattern A"):
+                files._atomic_evaluate(fixture.ctx, "source", writes, reads)
+            self.assertEqual(fixture.ctx.metrics["atomic_stale_reads"], 1)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 1)
+
+    def test_legal_old_body_during_replace_is_not_misclassified_as_stale(self):
+        with AtomicHTTPFixture() as fixture:
+            writes = [{"start": 1, "end": 3, "kind": "valid", "pattern": 1, "status": 200}]
+            reads = [{"start": 2, "end": 4, "kind": "valid", "pattern": 0, "status": 200}]
+            with self.assertRaisesRegex(Fail, "insufficient real overlap"):
+                files._atomic_evaluate(fixture.ctx, "source", writes, reads)
+            self.assertEqual(fixture.ctx.metrics["atomic_valid_reads"], 1)
+            self.assertEqual(fixture.ctx.metrics["atomic_stale_reads"], 0)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_thread_start_or_sequential_positive_reads_cannot_substitute_for_real_overlap(self):
+        for read_count in (0, 1, 12):
+            with self.subTest(read_count=read_count), AtomicHTTPFixture() as fixture:
+                writes = [{"start": 1, "end": 2, "kind": "valid", "pattern": 1, "status": 200},
+                          {"start": 20, "end": 21, "kind": "valid", "pattern": 0, "status": 200}]
+                reads = [{"start": 3 + i, "end": 3.5 + i, "kind": "valid", "pattern": 1, "status": 200}
+                         for i in range(read_count)]
+                with self.assertRaisesRegex(Fail, "insufficient real overlap"):
+                    files._atomic_evaluate(fixture.ctx, "source", writes, reads)
+                self.assertEqual(fixture.ctx.metrics["atomic_overlap_reads"], 0)
+                self.assertEqual(fixture.ctx.metrics["atomic_concurrency_failures"], 1)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_many_overlapping_reads_of_only_one_complete_pattern_are_insufficient(self):
+        with AtomicHTTPFixture() as fixture:
+            writes, reads = [], []
+            for index in range(4):
+                begin = index * 3
+                writes.append({"start": begin, "end": begin + 2, "kind": "valid",
+                               "pattern": (index + 1) % 2, "status": 200})
+                reads += [{"start": begin + 0.2, "end": begin + 1, "kind": "valid", "pattern": 0, "status": 200},
+                          {"start": begin + 0.3, "end": begin + 1.1, "kind": "valid", "pattern": 0, "status": 200}]
+            with self.assertRaisesRegex(Fail, "A/B=8/0"):
+                files._atomic_evaluate(fixture.ctx, "source", writes, reads)
+            self.assertEqual(fixture.ctx.metrics["atomic_overlap_reads"], 8)
+            self.assertEqual(fixture.ctx.metrics["atomic_overlap_writes"], 4)
+            self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_http_request_failures_are_not_corruption_and_are_not_retried_away(self):
+        for fault, operation in (("read_http", "read"), ("write_http", "write")):
+            with self.subTest(fault=fault), AtomicHTTPFixture(fault) as fixture:
+                with self.assertRaisesRegex(Fail, operation + " http HTTPError"):
+                    files._atomic_evaluate(fixture.ctx, "source", *fixture.workers())
+                self.assertGreaterEqual(fixture.ctx.metrics["atomic_" + operation + "_failures"], 1)
+                self.assertGreaterEqual(fixture.ctx.metrics["atomic_http_failures"], 1)
+                self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+                self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+                # One attempt per worker operation, rather than five hidden 503 requests.
+                self.assertLessEqual(fixture.write_calls if operation == "write" else fixture.read_calls,
+                                     1 if operation == "write" else 2)
+                self.assertEqual(len(fixture.ctx.timings["atomic_" + operation]),
+                                 fixture.ctx.metrics["atomic_" + operation + "_attempts"])
+                self.assertEqual(len(fixture.ctx.timings["atomic_" + operation + "_http"]),
+                                 fixture.ctx.metrics["atomic_" + operation + "_failures"])
+
+    def test_real_connection_loss_is_transport_failure_not_corruption(self):
+        with AtomicHTTPFixture("disconnect") as fixture:
+            with self.assertRaisesRegex(Fail, "read transport RemoteDisconnected"):
+                files._atomic_evaluate(fixture.ctx, "source", *fixture.workers())
+            self.assertGreaterEqual(fixture.ctx.metrics["atomic_transport_failures"], 1)
+            self.assertEqual(fixture.ctx.metrics["atomic_http_failures"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+
+    def test_real_socket_deadline_is_typed_unavailability_not_data_loss(self):
+        with AtomicHTTPFixture("timeout") as fixture:
+            with self.assertRaisesRegex(Fail, "read timeout"):
+                files._atomic_evaluate(fixture.ctx, "source", *fixture.workers(request_timeout=0.03))
+            self.assertGreaterEqual(fixture.ctx.metrics["atomic_timeouts"], 1)
+            self.assertTrue(all(ms > 0 for ms in fixture.ctx.timings["atomic_read_timeout"]))
+            self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+
+    def test_lost_write_acknowledgement_cannot_turn_a_complete_new_body_into_data_loss(self):
+        for fault in ("write_after_commit_http", "write_timeout"):
+            with self.subTest(fault=fault), AtomicHTTPFixture(fault) as fixture:
+                start = time.monotonic()
+                try:
+                    files._atomic_put(fixture.ctx, "source", str(fixture.path), fixture.patterns[1], timeout=0.03)
+                except files.FileRequestFailure as error:
+                    write = {"start": start, "end": time.monotonic(), "kind": "request_failure", "pattern": 1,
+                             "status": error.http_status, "error_kind": error.request_error_kind,
+                             "error_type": error.request_error_type, "detail": str(error)}
+                else:
+                    self.fail("the real committed write must have an unavailable acknowledgement")
+                read_start = time.monotonic()
+                _, data, _, _ = files._get(fixture.ctx, "source", str(fixture.path), attempts=1, raise_transport=True)
+                kind, pattern = files._atomic_read_kind(data, fixture.patterns)
+                read = {"start": read_start, "end": time.monotonic(), "kind": kind, "pattern": pattern, "status": 200}
+                self.assertEqual(data, fixture.patterns[1])
+                with self.assertRaisesRegex(Fail, "atomic visibility not proved: write (http|timeout)"):
+                    files._atomic_evaluate(fixture.ctx, "source", [write], [read])
+                self.assertEqual(fixture.ctx.metrics["atomic_valid_reads"], 1)
+                self.assertEqual(fixture.ctx.metrics["atomic_stale_reads"], 0)
+                self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_success_http_with_false_atomic_acknowledgement_cannot_pass(self):
+        with AtomicHTTPFixture("false_ack") as fixture:
+            with self.assertRaisesRegex(Fail, "write response AtomicAcknowledgement"):
+                files._atomic_evaluate(fixture.ctx, "source", *fixture.workers())
+            self.assertEqual(fixture.ctx.metrics["atomic_response_failures"], 1)
+            self.assertEqual(fixture.ctx.metrics["atomic_write_successes"], 0)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_started_worker_is_joined_when_a_later_thread_cannot_start(self):
+        ctx = LocalGuest()
+        start = threading.Thread.start
+        attempts = 0
+
+        def fail_second(thread):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise RuntimeError("thread start fault")
+            start(thread)
+
+        with patch.object(files.threading.Thread, "start", new=fail_second):
+            with self.assertRaisesRegex(RuntimeError, "thread start fault"):
+                files._atomic_workers(ctx, "source", "/unused", files._atomic_patterns("join"))
+        self.assertEqual(ctx.metrics["atomic_workers_joined"], 1)
+        self.assertFalse(any(thread.name.startswith("giga-atomic-") for thread in threading.enumerate()))
+
+    def test_exact_final_body_and_metadata_survive_independent_local_retention_checkpoint(self):
+        with AtomicHTTPFixture() as fixture:
+            final = hashlib.shake_256(b"exact-final").digest(files.ATOMIC_SIZE)
+
+            def reconstruct_from_local_storage(*args):
+                # Reopen/copy/replace actual local bytes. This is an oracle
+                # checkpoint, not a mocked assertion of Platinum stop/start.
+                saved = fixture.root / "retained.tmp"
+                shutil.copy2(fixture.path, saved)
+                with saved.open("rb") as retained:
+                    os.fsync(retained.fileno())
+                os.replace(saved, fixture.path)
+
+            with patch.object(files, "_cycle", side_effect=reconstruct_from_local_storage):
+                files._atomic_finish(fixture.ctx, "source", str(fixture.root), fixture.manifest(), final)
+            self.assertEqual(fixture.path.read_bytes(), final)
+            self.assertEqual(fixture.ctx.metrics["atomic_final_checkpoints"], 2)
+            self.assertEqual(fixture.ctx.metrics["verified_file_reads"], 2)
+            self.assertEqual(fixture.ctx.metrics["verified_logical_bytes"], len(final) * 2)
+
+    def test_final_retention_rejects_stale_bytes_wrong_mode_or_missing_path(self):
+        for fault in ("stale", "mode", "missing"):
+            with self.subTest(fault=fault), AtomicHTTPFixture() as fixture:
+                final = hashlib.shake_256(b"exact-final").digest(files.ATOMIC_SIZE)
+
+                def corrupt_after_stop_start(*args):
+                    if fault == "stale":
+                        fixture.path.write_bytes(fixture.patterns[0])
+                    elif fault == "mode":
+                        fixture.path.chmod(0o600)
+                    else:
+                        fixture.path.unlink()
+
+                with patch.object(files, "_cycle", side_effect=corrupt_after_stop_start):
+                    with self.assertRaisesRegex(Fail, "SEVERITY-1 state loss:.*atomic_final_after_restart"):
+                        files._atomic_finish(fixture.ctx, "source", str(fixture.root), fixture.manifest(), final)
+                self.assertEqual(fixture.ctx.metrics["atomic_final_checkpoints"], 1)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], 1)
+
+    def test_final_verification_http_failure_does_not_claim_data_loss_or_retention(self):
+        with AtomicHTTPFixture("read_http") as fixture:
+            final = hashlib.shake_256(b"exact-final").digest(files.ATOMIC_SIZE)
+            with self.assertRaisesRegex(Fail, "atomic_final_before_restart: GET.*HTTP 503"):
+                files._atomic_finish(fixture.ctx, "source", str(fixture.root), fixture.manifest(), final)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_final_checkpoints"], 0)
+            self.assertEqual(fixture.ctx.metrics["read_failures"], 1)
+            self.assertEqual(fixture.path.read_bytes(), final)
+
 
 
 

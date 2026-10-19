@@ -9,8 +9,10 @@ binary and a 256-KiB logical sparse file with zero holes, middle/tail extents an
 exact EOF; no physical-allocation assertion is made. Durable file replacement,
 nested rename, unlink retention/recreation, modes and link relationships are
 checked against complete path inventories and client bytes at mutation/isolation,
-stop/start, fork and named snapshot clone/rollback boundaries. This is not a
-throughput, remote-eviction, volume, concurrent-writer or crash-consistency test.
+stop/start, fork and named snapshot clone/rollback boundaries. A separate bounded
+single-file atomic API check compares every concurrent read to complete client A/B
+patterns, then verifies an exact fsynced final state across stop/start. Neither
+journey claims throughput, multi-file transactions or crash consistency.
 """
 from __future__ import annotations
 
@@ -22,17 +24,32 @@ import os
 import secrets
 import shlex
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import gutil as g
-from checks_deep_files import _get, _put
+from checks_deep_files import FileRequestFailure, _get, _put
 from checks_deep_snapshot import restore
 from core import Fail, Skip, check, clock
 
 BINARY_SIZE = 128 * 1024 + 17
 SPARSE_SIZE = 256 * 1024 + 37
 SHAPE = (1, 1024, 10)
+ATOMIC_SIZE = 128 * 1024 + 17
+ATOMIC_COUNTERS = (
+    "atomic_read_attempts", "atomic_read_successes", "atomic_valid_reads",
+    "atomic_write_attempts", "atomic_write_successes",
+    "atomic_pattern_a_reads", "atomic_pattern_b_reads",
+    "atomic_overlap_reads", "atomic_overlap_writes", "atomic_overlap_ms",
+    "atomic_violations", "atomic_empty_reads", "atomic_partial_reads",
+    "atomic_mixed_reads", "atomic_unexpected_reads", "atomic_stale_reads",
+    "atomic_read_failures", "atomic_write_failures", "atomic_http_failures",
+    "atomic_timeouts", "atomic_transport_failures", "atomic_response_failures",
+    "atomic_concurrency_failures", "atomic_worker_failures",
+    "atomic_workers_joined", "atomic_final_checkpoints",
+)
 
 
 def _preflight(ctx):
@@ -224,7 +241,7 @@ def _lost(ctx, sid, stage, detail, evidence):
     raise Fail(f"SEVERITY-1 state loss: {sid} {stage}: {detail}")
 
 
-def _verify(ctx, sid, root, manifest, stage, absent=()):
+def _verify(ctx, sid, root, manifest, stage, absent=(), request_options=None):
     """Credit comparisons only once the entire checkpoint has passed."""
     t0 = clock()
     absent = set(manifest[""].get("absent", ())) | set(absent)
@@ -252,7 +269,7 @@ def _verify(ctx, sid, root, manifest, stage, absent=()):
             reads[rel] = manifest[target]["data"]
     for rel, expected in reads.items():
         try:
-            code, data, _, _ = _get(ctx, sid, root + "/" + rel, expect=None)
+            code, data, _, _ = _get(ctx, sid, root + "/" + rel, expect=None, **(request_options or {}))
             if code not in (200, 404):
                 raise Fail(f"{sid} {stage}: GET {root}/{rel} -> HTTP {code}: {data[:120]!r}")
         except Exception:
@@ -486,12 +503,238 @@ def _resources(ctx, boxes):
             raise Fail((f"{primary}; " if primary else "") + "cleanup failed: " + "; ".join(errors)) from primary
 
 
-def _box(ctx):
-    sid, _ = ctx.create(template=ctx.t.meta.get("proc_template") or None, shape=SHAPE)
+def _box(ctx, template=None):
+    sid, _ = ctx.create(template=template or ctx.t.meta.get("proc_template") or None, shape=SHAPE)
     ctx.wait_state(sid, {"running"}, timeout=180)
     if not g.has(ctx, sid, "python3"):
         raise Fail("file preservation fixture needs a Python 3 guest template; no journey was proved")
     return sid
+
+
+def _atomic_patterns(nonce):
+    a = hashlib.shake_256(f"{nonce}:atomic-A".encode()).digest(ATOMIC_SIZE)
+    return a, bytes(value ^ 0xff for value in a)
+
+
+def _atomic_read_kind(data, patterns):
+    """Never derive an expected body or checksum from the guest."""
+    for index, expected in enumerate(patterns):
+        if data == expected:
+            return "valid", index
+    if not data:
+        return "empty", None
+    if len(data) != len(patterns[0]):
+        return "partial", None
+    if all(value in (a, b) for value, a, b in zip(data, *patterns)):
+        return "mixed", None
+    return "unexpected", None
+
+
+def _atomic_put(ctx, sid, path, data, timeout=8):
+    body, _ = _put(ctx, sid, path, data, mode="0640", atomic=True, timeout=timeout,
+                   attempts=1, raise_transport=True)
+    if (not isinstance(body, dict) or body.get("ok") is not True or body.get("atomic") is not True
+            or type(body.get("size")) is not int or body["size"] != len(data) or body.get("mode") != "640"):
+        raise FileRequestFailure(f"atomic PUT acknowledgement is not exact: {str(body)[:160]}",
+                                 status=200, kind="response", error_type="AtomicAcknowledgement")
+
+
+def _atomic_workers(ctx, sid, path, patterns, *, write_limit=24, reads_per_reader=96,
+                    duration=30, request_timeout=8):
+    """One writer and two readers; only bounded request traces cross back to the owner.
+
+    Socket timeouts bound idle I/O waits; the shared deadline stops scheduling.
+    Every started worker is joined before returning or propagating an exception.
+    Bodies are compared immediately and discarded, not retained as an oracle.
+    """
+    if not (1 <= write_limit <= 24 and 1 <= reads_per_reader <= 96
+            and 0 < duration <= 30 and 0 < request_timeout <= 8):
+        raise ValueError("atomic worker limits exceed the bounded fixture")
+    gate, stop = threading.Event(), threading.Event()
+    deadline = time.monotonic() + duration
+    writes, reads, errors = [], [[], []], []
+
+    def request(trace, operation, pattern=None):
+        row = {"start": time.monotonic(), "pattern": pattern, "kind": "worker_failure"}
+        try:
+            if operation == "write":
+                _atomic_put(ctx, sid, path, patterns[pattern], request_timeout)
+                row.update(kind="valid", status=200)
+            else:
+                code, data, _, _ = _get(ctx, sid, path, expect=None, timeout=request_timeout,
+                                        attempts=1, raise_transport=True)
+                row["status"] = code
+                if code != 200:
+                    raise FileRequestFailure(f"atomic reader -> HTTP {code}: {data[:120]!r}",
+                                             status=code, kind="http" if code else "transport",
+                                             error_type="HTTPError" if code else "")
+                kind, observed = _atomic_read_kind(data, patterns)
+                row.update(kind=kind, pattern=observed, size=len(data))
+                if kind != "valid":
+                    row["detail"] = f"{kind} body: {len(data)} B, sha256 {hashlib.sha256(data).hexdigest()}"
+                    stop.set()
+        except FileRequestFailure as e:
+            row.update(kind="request_failure", status=e.http_status,
+                       error_kind=e.request_error_kind, error_type=e.request_error_type, detail=str(e))
+            stop.set()
+        finally:
+            row["end"] = time.monotonic()
+            trace.append(row)
+
+    def worker(trace, operation, limit):
+        try:
+            gate.wait()
+            for index in range(limit):
+                if stop.is_set() or time.monotonic() >= deadline:
+                    break
+                # Seed is A, so the first replacement must be B.
+                request(trace, operation, (index + 1) % 2 if operation == "write" else None)
+        except Exception as e:  # noqa: BLE001 — surface worker faults, never lose them in a thread
+            errors.append(f"{operation} worker: {type(e).__name__}: {e}")
+            stop.set()
+
+    nonce = secrets.token_hex(4)
+    workers = [threading.Thread(target=worker, args=(writes, "write", write_limit),
+                                name=f"giga-atomic-{nonce}-writer")]
+    workers += [threading.Thread(target=worker, args=(trace, "read", reads_per_reader),
+                                 name=f"giga-atomic-{nonce}-reader-{index}")
+                for index, trace in enumerate(reads)]
+    started = []
+    try:
+        for thread in workers:
+            thread.start()
+            started.append(thread)
+        gate.set()
+        for thread in started:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+    finally:
+        stop.set()
+        gate.set()
+        for thread in started:
+            thread.join()
+        ctx.metric("atomic_workers_joined", len(started))
+    return writes, sorted(reads[0] + reads[1], key=lambda row: row["start"]), errors
+
+
+def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
+    """Check complete bodies, causal freshness and actual successful-request overlap.
+
+    An old inode opened during replacement is legal. A body is stale only when
+    its pattern is impossible throughout that read's request interval.
+    """
+    ctx.metric("atomic_write_attempts", len(writes))
+    ctx.metric("atomic_read_attempts", len(reads))
+    ctx.metric("atomic_worker_failures", len(worker_errors))
+    successful_writes = [row for row in writes if row["kind"] == "valid"]
+    ctx.metric("atomic_write_successes", len(successful_writes))
+    ctx.metric("atomic_read_successes", sum(row.get("status") == 200 for row in reads))
+    details = list(worker_errors)
+    for operation, rows in (("write", writes), ("read", reads)):
+        for row in rows:
+            elapsed = (row["end"] - row["start"]) * 1000
+            ctx.time("atomic_" + operation, elapsed)
+            if row["kind"] == "request_failure":
+                _increment(ctx, f"atomic_{operation}_failures")
+                name = {"http": "http_failures", "timeout": "timeouts",
+                        "transport": "transport_failures", "response": "response_failures"}[row["error_kind"]]
+                _increment(ctx, "atomic_" + name)
+                ctx.time(f"atomic_{operation}_{row['error_kind']}", elapsed)
+                details.append(f"{operation} {row['error_kind']} {row['error_type']}: {row['detail']}")
+    valid, violations = [], []
+    for row in reads:
+        kind = row["kind"]
+        if kind in ("request_failure", "worker_failure"):
+            continue
+        if kind == "valid":
+            prior = [w for w in successful_writes if w["end"] <= row["start"]]
+            latest = max(prior, key=lambda w: w["end"])["pattern"] if prior else 0
+            # An unacknowledged write may still have published its complete body.
+            # Its timeout/refusal is already a failure, not evidence of corruption.
+            possible = ({latest}
+                        | {w["pattern"] for w in successful_writes
+                           if w["start"] < row["end"] and w["end"] > row["start"]}
+                        | {w["pattern"] for w in writes
+                           if w["kind"] != "valid" and w["start"] < row["end"]})
+            if row["pattern"] not in possible:
+                kind = "stale"
+            else:
+                valid.append(row)
+                _increment(ctx, "atomic_pattern_a_reads" if row["pattern"] == 0 else "atomic_pattern_b_reads")
+        if kind != "valid":
+            _increment(ctx, "atomic_" + kind + "_reads")
+            violations.append(row["detail"] if "detail" in row else f"stale complete pattern {'AB'[row['pattern']]}")
+    ctx.metric("atomic_valid_reads", len(valid))
+    ctx.metric("atomic_violations", len(violations))
+    overlapping_reads, overlapping_writes, intervals = set(), set(), []
+    for ri, read in enumerate(valid):
+        for wi, write in enumerate(successful_writes):
+            begin, end = max(read["start"], write["start"]), min(read["end"], write["end"])
+            if begin < end:
+                overlapping_reads.add(ri)
+                overlapping_writes.add(wi)
+                intervals.append((begin, end))
+    # Union the intervals: two readers observing the same write do not double its duration.
+    overlap, through = 0.0, float("-inf")
+    for begin, end in sorted(intervals):
+        overlap += max(0, end - max(begin, through))
+        through = max(through, end)
+    ctx.metric("atomic_overlap_reads", len(overlapping_reads))
+    ctx.metric("atomic_overlap_writes", len(overlapping_writes))
+    ctx.metric("atomic_overlap_ms", overlap * 1000)
+    enough = (len(valid) >= 8 and len(overlapping_reads) >= 8 and len(overlapping_writes) >= 4
+              and ctx.metrics["atomic_pattern_a_reads"] >= 2 and ctx.metrics["atomic_pattern_b_reads"] >= 2)
+    if not enough:
+        ctx.metric("atomic_concurrency_failures", 1)
+        details.append(f"insufficient real overlap: {len(valid)} valid reads, "
+                       f"{len(overlapping_reads)} overlapping reads/{len(overlapping_writes)} writes, "
+                       f"A/B={ctx.metrics['atomic_pattern_a_reads']}/{ctx.metrics['atomic_pattern_b_reads']}; "
+                       "need >=8 valid and overlapping reads, >=4 overlapping writes and >=2 reads of each pattern")
+    if violations:
+        _lost(ctx, sid, "atomic_visibility", "; ".join((violations + details)[:6]), "byte_mismatches")
+    if details:
+        _increment(ctx, "verification_failures")
+        _increment(ctx, "read_failures", ctx.metrics["atomic_read_failures"])
+        raise Fail("atomic visibility not proved: " + "; ".join(details[:6]))
+
+
+def _atomic_finish(ctx, sid, root, manifest, final):
+    """A distinct exact final body prevents a stale legal A/B read from passing retention."""
+    _atomic_put(ctx, sid, root + "/atomic.bin", final)
+    manifest["atomic.bin"]["data"] = final
+    _fsync(ctx, sid, root, ["atomic.bin", ""])
+    _verify(ctx, sid, root, manifest, "atomic_final_before_restart",
+            request_options={"attempts": 1, "raise_transport": True, "timeout": 8})
+    _increment(ctx, "atomic_final_checkpoints")
+    _cycle(ctx, sid, "atomic_final")
+    _verify(ctx, sid, root, manifest, "atomic_final_after_restart",
+            request_options={"attempts": 1, "raise_transport": True, "timeout": 8})
+    _increment(ctx, "atomic_final_checkpoints")
+
+
+@check("wf.files.atomic_visibility", "files")
+def atomic_visibility(ctx):
+    """Single-file atomic API replacement exposes only complete client A/B bodies to
+    concurrent API readers; sufficient measured request overlap is mandatory.
+    An exact final write/fsync and independent byte/metadata checks straddle stop/start.
+    This is neither a multi-file transaction nor a crash-consistency claim."""
+    with _resources(ctx, 1):
+        for name in ATOMIC_COUNTERS:
+            ctx.metric(name, 0)
+        sid = _box(ctx, template=ctx.t.meta.get("atomic_template"))
+        nonce = secrets.token_hex(12)
+        root = f"/root/giga-wf-files-atomic-{nonce}"
+        patterns = _atomic_patterns(nonce)
+        manifest = {"": {"kind": "dir", "mode": 0o750},
+                    "atomic.bin": {"kind": "file", "mode": 0o640, "data": patterns[0]}}
+        _guest(ctx, sid, f"import json,os\nos.mkdir({root!r},0o750)\nos.chmod({root!r},0o750)\n"
+               "print(json.dumps({'created':True}))")
+        _atomic_put(ctx, sid, root + "/atomic.bin", patterns[0])
+        ctx.metric("fixture_bytes", ATOMIC_SIZE)
+        _verify(ctx, sid, root, manifest, "atomic_seed",
+                request_options={"attempts": 1, "raise_transport": True, "timeout": 8})
+        _atomic_evaluate(ctx, sid, *_atomic_workers(ctx, sid, root + "/atomic.bin", patterns))
+        final = hashlib.shake_256(f"{nonce}:atomic-final".encode()).digest(ATOMIC_SIZE)
+        _atomic_finish(ctx, sid, root, manifest, final)
 
 
 @check("wf.files.stop_start", "files")

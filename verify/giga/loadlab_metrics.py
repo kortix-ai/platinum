@@ -9,6 +9,13 @@ FILE_COUNTERS = (
     "verified_path_comparisons", "verified_absence_comparisons", "verification_failures",
     "metadata_mismatches", "byte_mismatches", "missing_path_failures", "read_failures", "inventory_failures",
     "state_loss", "fixture_bytes",
+    "atomic_read_attempts", "atomic_read_successes", "atomic_valid_reads",
+    "atomic_write_attempts", "atomic_write_successes", "atomic_pattern_a_reads", "atomic_pattern_b_reads",
+    "atomic_overlap_reads", "atomic_overlap_writes", "atomic_overlap_ms", "atomic_violations",
+    "atomic_empty_reads", "atomic_partial_reads", "atomic_mixed_reads", "atomic_unexpected_reads",
+    "atomic_stale_reads", "atomic_read_failures", "atomic_write_failures", "atomic_http_failures",
+    "atomic_timeouts", "atomic_transport_failures", "atomic_response_failures",
+    "atomic_concurrency_failures", "atomic_worker_failures", "atomic_workers_joined", "atomic_final_checkpoints",
 )
 
 
@@ -190,6 +197,13 @@ def generator_evidence(spec, generators):
                       "including warmup, while harness_n is the scored cohort"
                       if mix else "generator's own completed rounds/operations including setup, warmup and drain; "
                       "closed-loop/scenario generators have no independently scheduled offered RPS")}
+        transfer_fields = ("verified_file_roundtrips", "verified_upload_payload_bytes", "verified_download_payload_bytes")
+        if any(number(source.get(key)) for key in transfer_fields):
+            recorded[gid]["file_transfers"] = {
+                **{key: source.get(key) if number(source.get(key)) else None for key in transfer_fields},
+                "scope": "Only completed upload + guest SHA + independent client download/length/SHA verified roundtrips; "
+                         "cumulative generator lifetime includes warmup and drain; logical payload bytes, not unique data or wire bytes; "
+                         "failed/partial transfers are excluded and no running-window byte rate is inferred"}
     return {"configured": spec.get("load", []), "recorded": recorded}
 
 
@@ -204,3 +218,112 @@ def build_evidence(spec, rows, repetitions, rep_grades, kinds, checks, start, en
             "workflows": workflow_evidence(spec, repetitions, rep_grades, kinds, start, end),
             "generators": generator_evidence(spec, generators or {}),
             "file_verification": file_evidence(checks)}
+
+
+def recovery_evidence(spec, recorded, baselines):
+    """Grade the separate post-shutdown observations with the continuity oracle, never a health guess."""
+    import checks_continuity as cc
+    import core
+
+    raw = recorded or {}
+    requested = spec.get("recovery_s", 0)
+    start, end = raw.get("window") or [None, None]
+    deadline = raw.get("deadline")
+    valid_window = number(start) and number(end) and end > start and number(deadline) and deadline > start
+    reasons = []
+
+    def add(outcome, code, scope, detail):
+        reasons.append({"outcome": outcome, "code": code, "scope": scope, "detail": detail})
+
+    def inside(observation):
+        window = observation.get("t")
+        return (valid_window and isinstance(window, (tuple, list)) and len(window) == 2
+                and all(number(v) for v in window) and start <= window[0] <= window[1] <= end
+                and window[1] <= deadline)
+
+    if not raw.get("shutdown_verified"):
+        add("INVALID", "recovery_shutdown_unverified", "recovery", "not every requested generator has verified shutdown")
+    if not valid_window or end < deadline or deadline - start != requested:
+        add("INVALID", "recovery_window_incomplete", "recovery", "requested recovery observation window was not completed")
+    for detail in raw.get("worker_errors") or []:
+        add("INVALID", "recovery_worker_incomplete", "recovery", detail)
+    checks = raw.get("checks") or {}
+    first_successes = []
+    for cid in spec.get("checks", []):
+        check = checks.get(cid) or {}
+        observations = check.get("observations") or []
+        failed = [o for o in observations if o.get("status") == "fail"]
+        proven_failures = [o for o in failed if o.get("failure_category") != core.StateProbeIncomplete.category
+                           or core.is_state_loss(o)]
+        if proven_failures or check.get("fail", 0) > len(failed):
+            add("FAIL", "recovery_check_failure", cid,
+                next((o.get("detail") or "correctness check failed" for o in proven_failures),
+                     check.get("last_fail") or "correctness check failed"))
+        if any(core.is_state_loss(observation) for observation in observations):
+            add("FAIL", "recovery_state_loss", cid, "recovery check recorded state loss")
+        if any(o.get("failure_category") == core.StateProbeIncomplete.category for o in observations):
+            add("INVALID", "recovery_check_incomplete", cid, "check could not establish state")
+        if not observations:
+            add("INVALID", "recovery_check_unproven", cid, "no recovery check observations")
+        if any(not inside(observation) for observation in observations):
+            add("INVALID", "recovery_check_late", cid, "check observation is missing timing or completed outside recovery deadline")
+        if check.get("error") or check.get("skip") or any(o.get("status") not in ("pass", "fail") for o in observations):
+            add("INVALID", "recovery_check_incomplete", cid, "check was skipped or its probe did not complete")
+        successes = [o["t"][1] for o in observations if o.get("status") == "pass" and inside(o)]
+        if not successes:
+            add("INVALID", "recovery_check_unproven", cid, "no passing check completed within recovery window")
+        else:
+            first_successes.append(min(successes))
+    repetitions = raw.get("repetitions") or {}
+    rep_grades, grades, why = {}, {}, {}
+    required = max(3, spec.get("reps", 3))
+    for row in spec.get("workflows", []):
+        reps = repetitions.get(row) or []
+        graded, notes = [], []
+        for rep in reps:
+            grade_input = ({**rep, "status": "error"}
+                           if rep.get("failure_category") == core.StateProbeIncomplete.category and not core.is_state_loss(rep)
+                           else rep)
+            grade, details, _severity = cc.grade_rep(row, grade_input, baselines.get(row) or {})
+            if core.is_state_loss(rep):
+                grade, details = "✗", [*details, "recovery workflow recorded state loss"]
+            if not inside(rep):
+                details = [*details, "repetition is missing timing or completed outside recovery deadline"]
+                if grade != "✗":
+                    grade = "?"
+                add("INVALID", "recovery_workflow_late", row, "repetition did not complete inside recovery window")
+            graded.append({"grade": grade})
+            notes.extend(details)
+        grade = cc.grade_cell(graded, required_reps=required)
+        grades[row], rep_grades[row] = grade, [g["grade"] for g in graded]
+        if notes:
+            why[row] = sorted(set(notes))
+        if grade == "✗":
+            add("FAIL", "recovery_workflow_failure", row, "; ".join(why.get(row) or ["workflow correctness/interruption failure"]))
+        elif grade not in ("✓", "~"):
+            add("INVALID", "recovery_workflow_unproven", row, "; ".join(why.get(row) or ["missing workflow repetitions"]))
+        if len(reps) < required:
+            add("INVALID", "recovery_missing_repetitions", row, f"need {required} recovery repetitions")
+        if (baselines.get(row) or {}).get("_reps", 0) < required:
+            add("INVALID", "recovery_missing_baseline", row, "no healthy matching C0 with enough repetitions")
+    if not spec.get("checks") and not spec.get("workflows"):
+        add("INVALID", "recovery_no_probes", "recovery", "recovery requested without any correctness check or workflow")
+    workflows = workflow_evidence(spec, repetitions, rep_grades,
+                                  {row: cc.ROWS[row][0] for row in spec.get("workflows", [])}, start, end)
+    for row, workflow in workflows.items():
+        workflow["observations"] = repetitions.get(row) or []
+        workflow["step_scope"] = "recovery-only measured workflow results and continuous slices; no stress observations"
+    observed = valid_window and bool(any(check.get("observations") for check in checks.values()) or
+                                     any(repetitions.values()))
+    return {"requested_s": requested, "availability": "observed" if observed else "unavailable",
+            "verdict": "FAIL" if any(r["outcome"] == "FAIL" for r in reasons) else "INVALID" if reasons else "PASS",
+            "verdict_reasons": reasons, "window": [start, end], "deadline": deadline,
+            "shutdown_verified": bool(raw.get("shutdown_verified")), "generators": raw.get("generators") or {},
+            "checks": checks, "workflows": workflows, "grades": grades, "rep_grades": rep_grades, "why": why,
+            "file_verification": file_evidence(checks), "worker_errors": raw.get("worker_errors") or [],
+            "first_observed_full_check_success_delay_s":
+                round(max(first_successes) - start, 6)
+                if raw.get("shutdown_verified") and spec.get("checks") and len(first_successes) == len(spec["checks"]) else None,
+            "full_check_success_scope": "first time every selected correctness check had an individually passing "
+                                        "in-window observation after verified shutdown; not simultaneous health, "
+                                        "workflow recovery, or full-system recovery time"}

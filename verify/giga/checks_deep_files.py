@@ -32,28 +32,48 @@ DOWNLOAD_CAP = 256 * MIB         # GET /files is 256 MiB per request
 
 
 # ---------------------------------------------------------------- plumbing
+class FileRequestFailure(Fail):
+    """Typed request evidence, not a claim that the file's bytes were lost."""
 
-def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=None):
-    """(status, body bytes, lower-cased headers, ms) for any request, recorded for coverage.
-    Retries 429/503 like a user's client would; everything else is returned as is."""
+    def __init__(self, message, status=0, kind="transport", error_type=""):
+        super().__init__(message)
+        self.http_status = status
+        self.request_error_kind = kind
+        self.request_error_type = error_type
+
+
+
+def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=None,
+          attempts=5, raise_transport=False):
+    """(status, body bytes, lower-cased headers, ms), recorded for coverage.
+    Default retries preserve existing clients; single-attempt correctness oracles
+    can opt into typed transport failures without fabricating response headers."""
     if js is not None:
         data = json.dumps(js).encode()
         headers = {"Content-Type": "application/json", **(headers or {})}
     h = {"User-Agent": "giga-eval/1", **(headers or {})}
     if auth:
         h["Authorization"] = f"Bearer {ctx.t.key}"
-    for attempt in range(5):
+    for attempt in range(attempts):
         req = urllib.request.Request(ctx.t.api + path, data=data, method=method, headers=h)
         t0 = clock()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            try:
+                response = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                response = e
+            with response as r:
                 code, body, hd = r.status, r.read(), {k.lower(): v for k, v in r.headers.items()}
-        except urllib.error.HTTPError as e:
-            code, body, hd = e.code, e.read(), {k.lower(): v for k, v in e.headers.items()}
         except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
+            if raise_transport:
+                ctx.calls.append((method.upper(), path.split("?")[0], 0))
+                reason = getattr(e, "reason", e)
+                kind = "timeout" if isinstance(reason, TimeoutError) else "transport"
+                raise FileRequestFailure(f"{method} {path.split('?')[0]}: {type(e).__name__}: {e}",
+                                         kind=kind, error_type=type(reason).__name__) from e
             code, body, hd = 0, str(e).encode()[:300], {}
         ms = (clock() - t0) * 1000.0
-        if code in (429, 503) and attempt < 4:
+        if code in (429, 503) and attempt + 1 < attempts:
             time.sleep(1.5 * (attempt + 1))
             continue
         break
@@ -94,19 +114,24 @@ def _mbps(nbytes, ms):
     return round(nbytes / MIB / max(ms / 1000.0, 1e-6), 1)
 
 
-def _put(ctx, sid, path, data, mode=None, atomic=False, timeout=120):
+def _put(ctx, sid, path, data, mode=None, atomic=False, timeout=120, attempts=5, raise_transport=False):
     qs = f"?path={g.q(path)}" + (f"&mode={mode}" if mode else "")
     code, b, _, ms = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files{'/atomic' if atomic else ''}{qs}", data=data,
-                           headers=OCTET, timeout=timeout)
+                           headers=OCTET, timeout=timeout, attempts=attempts, raise_transport=raise_transport)
     if code != 200:
-        raise Fail(f"PUT {path} ({len(data)} B) -> HTTP {code}: {b[:200]!r}")
+        raise FileRequestFailure(f"PUT {path} ({len(data)} B) -> HTTP {code}: {b[:200]!r}",
+                                 status=code, kind="http" if code else "transport",
+                                 error_type="HTTPError" if code else "")
     return _j(b), ms
 
 
-def _get(ctx, sid, path, timeout=120, expect=200, extra=""):
-    code, b, hd, ms = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files?path={g.q(path)}{extra}", timeout=timeout)
+def _get(ctx, sid, path, timeout=120, expect=200, extra="", attempts=5, raise_transport=False):
+    code, b, hd, ms = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files?path={g.q(path)}{extra}",
+                           timeout=timeout, attempts=attempts, raise_transport=raise_transport)
     if expect is not None and code != expect:
-        raise Fail(f"GET {path}{extra} -> HTTP {code}, wanted {expect}: {b[:200]!r}")
+        raise FileRequestFailure(f"GET {path}{extra} -> HTTP {code}, wanted {expect}: {b[:200]!r}",
+                                 status=code, kind="http" if code else "transport",
+                                 error_type="HTTPError" if code else "")
     return code, b, hd, ms
 
 

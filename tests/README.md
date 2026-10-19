@@ -107,11 +107,23 @@ completion-window boundaries, configured/achieved load and client waiting versus
 last-attempt time. HTTP success is not correctness goodput. Fully verified file
 checkpoint/byte counters have their own explicit observation denominator; absent
 legacy evidence stays unavailable. See `verify/giga/LOADLAB.md` for the contract.
+The safe scenario matrix separates eight resource conditions from observed
+pressure. Post-load recovery has fresh probes, independent repetitions/counters
+and verified generator shutdown; it cannot turn a stress FAIL into PASS. Actual
+configuration and product/instrument/baseline identity gate regression
+interpretation. Legacy or incompatible receipts remain inspectable side by side,
+without pooled percentiles or causal/statistical win claims.
+
 
 `giga-durability-live` runs the client-oracled file workflows through real
 stop/start, fork isolation, and named snapshot clone/restore, including logical
 sparse holes/EOF, fsynced atomic replacement, directory rename, deletion/recreation
-and rollback absence checks. In addition to the
+and rollback absence checks. `wf.files.atomic_visibility` adds one writer/two
+readers, complete client-owned A/B payload checks during real request overlap,
+typed transport/refusal counters and a distinct final payload checked before and
+after stop/start. Offline regressions inject mixed/partial/stale bytes, ambiguous
+write acknowledgements, socket failures, missing overlap and retention failure.
+In addition to the
 Development requirements above, set `GIGA_TARGETS` to a private JSON fixture whose
 `dev` entry uses `api: "https://api-dev.platinum.dev"` and
 `key_env: "PT_QA_API_KEY"`, not a personal key file. Use a Python 3 guest template.

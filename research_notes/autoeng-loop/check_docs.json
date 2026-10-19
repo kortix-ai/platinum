@@ -262,6 +262,7 @@
 "webhooks.create_validation": "Create/PATCH refuse a non-URL, private/loopback/link-local targets, a short secret, an unknown or wildcard event and an empty PATCH: 4xx, never 5xx, nothing created.",
 "webhooks.failed_delivery_retried": "A hook whose endpoint answers 500 records the delivery failed (response_code 500); once the endpoint is fixed (PATCH url), a manual retry re-delivers it, signed, and the row turns success; unknown delivery ids are 404.",
 "webhooks.signed_complete_and_filtered": "A receiver (on the runner, or in a sandbox behind the edge) gets the ping and sandbox.created / state_updated(stopped) / deleted for a sandbox, each signed (HMAC over the raw body), in the documented envelope; the secret",
+"wf.files.atomic_visibility": "Single-file atomic API replacement exposes only complete client A/B bodies to concurrent API readers; sufficient measured request overlap is mandatory.",
 "wf.files.fork_isolation": "Parent/child preserve sparse and ordinary bytes, links and exact path sets; each durable mutation leaves its peer unchanged, including after both restarts.",
 "wf.files.snapshot_clone": "Named snapshot A clones A despite later source B; clone C and source B diverge; restoring A recovers deleted/renamed paths and removes B-only paths and bytes.",
 "wf.files.stop_start": "Sparse/ordinary bytes, links and metadata survive two restarts around durable overwrite/append/truncate, atomic replacement, nested rename and unlink/recreation.",

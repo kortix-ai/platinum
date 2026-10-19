@@ -61,6 +61,17 @@ def outcome(run):
     return eng.apply_verdict(summary, spec, run.get("state"), run.get("error"))
 
 
+def comparison(now, prev):
+    if GIGA_DIR not in sys.path:
+        sys.path.insert(0, GIGA_DIR)
+    from loadlab_scenarios import comparison_eligibility
+    records = [{**run, "summary": outcome(run)} for run in (prev, now) if run]
+    return comparison_eligibility(records) if prev else {
+        "eligible": False, "side_by_side": True, "pooled_percentiles": False,
+        "statistical_performance_win": False, "causal_performance_win": False,
+        "reasons": [{"code": "no_previous_receipt", "detail": "No earlier receipt; regression comparison unavailable."}]}
+
+
 def report_verdict(report):
     outcomes = [r.get("verdict", "INVALID") for r in report.get("runs") or []]
     reasons = [f"{r.get('preset')}: {r.get('verdict', 'INVALID')}" for r in report.get("runs") or []
@@ -298,18 +309,19 @@ def regressions(now, prev):
         out.append(f"state_loss {s['state_loss']}")
     if leaked_of(s):
         out.append(leaked_of(s))
+    eligible = comparison(now, prev)["eligible"]
     for w, g in (s.get("grades") or {}).items():
         pg = (p.get("grades") or {}).get(w)
         if prev is None and g == "✗":   # the first night of a preset on a target: a ✗ is still a contract break
             out.append(f"{w} ✗ (no earlier night to compare)")
-        if pg in RANK and g in RANK and RANK[g] > RANK[pg]:
+        if eligible and pg in RANK and g in RANK and RANK[g] > RANK[pg]:
             out.append(f"{w} {pg} -> {g}: {'; '.join((s.get('why') or {}).get(w) or [])[:160]}")
     for c, v in (s.get("checks") or {}).items():
         pv = (p.get("checks") or {}).get(c) or {}
         def rate(x):
             n = (x.get("pass") or 0) + (x.get("fail") or 0)
             return (x.get("fail") or 0) / n if n else 0.0
-        if pv and rate(v) - rate(pv) > 0.05:
+        if eligible and pv and rate(v) - rate(pv) > 0.05:
             out.append(f"check {c} fail rate {rate(pv):.0%} -> {rate(v):.0%}")
     return out
 
@@ -528,6 +540,7 @@ def build_report(date, jobs, names, extra_suspect=None):
                                "state": r.get("state"), "previous": prev_id,
                                "verdict": s["verdict"], "verdict_reasons": s["verdict_reasons"],
                                "grades": s.get("grades"), "checks": s.get("checks"),
+                               "comparison": comparison(r, prev),
                                "why": why, "suspect": suspect, "regressions": regs})
         if regs:
             bad.append(f"{j['preset']} ({j['id']} vs {prev_id}): " + "; ".join(regs)

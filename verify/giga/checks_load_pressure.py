@@ -587,7 +587,8 @@ def _client(ctx, sid, idx, size, stats, lock):
         with lock:
             stats.setdefault("bad", []).append(f"client {idx}: download {code} {n_down} bytes, sha {'ok' if sha_down == want else 'MISMATCH'}")
         return None
-    return {"up_MBps": size / 1048576 / up, "down_MBps": size / 1048576 / max(down, 1e-3), "part_ms": part_ms}
+    return {"up_MBps": size / 1048576 / up, "down_MBps": size / 1048576 / max(down, 1e-3), "part_ms": part_ms,
+            "verified_upload_payload_bytes": size, "verified_download_payload_bytes": n_down}
 
 
 @check("load.file_io", "load", kind="perf", cost="destructive")

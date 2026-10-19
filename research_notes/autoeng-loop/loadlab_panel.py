@@ -519,7 +519,10 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
    <label class=field>Name this test<input type=text id=label placeholder="What is this test for?"></label>
    <label class=field style="margin-top:12px"><span style="display:flex;justify-content:space-between">How long the load runs <b id=durv style="color:var(--fg);font-weight:500"></b></span><input type=range id=dur min=60 max=1800 step=30 value=300></label>
    <div class=f2><label class=field>Repeats of each task<input type=number id=reps min=1 max=5 value=3></label><label class=field>Quiet warm-up, seconds<input type=number id=warm min=0 max=120 value=30></label></div>
+   <label class=field style="margin-top:12px">Observe after pressure stops, seconds<input type=number id=recovery min=0 max=300 value=0></label>
+   <div class=sub id=recoveryhint>Recovery is measured separately; it cannot erase stress failures.</div>
    <div class=sub style="margin:16px 0 8px">Ready-made tests</div><div class=chips id=presets></div></div>
+   <div id=scenarioDetails class=sub style="margin-top:12px"></div>
   <div class=sec><button class=primary id=start>Start test</button>
    <div class=sub id=why style="margin-top:8px"></div>
    <div class=err id=starterr></div></div>
@@ -541,7 +544,7 @@ const ST={good:'#22c55e',warn:'#f59e0b',serious:'#f59e0b',crit:'#ef4444',idle:'#
 const MAXPTS=2400;
 var OPENS={};
 let CAT=null, RUNS=[], SEL=null, RUN=null, SER=[], EVT=[], lastT=0, lastE=0, CMP=new Set();
-const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30};
+const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30,recovery_s:0};
 let SOURCE=null;
 const selectionKey=()=>'ll_sel_'+SOURCE;
 
@@ -557,7 +560,7 @@ const sec=ms=>ms==null||isNaN(ms)?'—':ms<1000?Math.round(ms)+' ms':(ms/1000).t
 const rng=o=>{if(!o)return{min:0.1,max:1,default:1}; if(Array.isArray(o))return{min:+o[0],max:+o[1],default:+(o[2]??1)}; return{min:+(o.min??0.1),max:(typeof o.max==='object'?o.max:+(o.max??1)),default:+(o.default??1)}};
 const genKey=g=>(g&&g.rate_x!=null&&g.intensity==null)?'rate_x':'intensity';
 const gradeCls=g=>g==='✓'?'ok':g==='~'||g==='?'?'mid':g==='✗'?'bad':'na';
-const ACTIVE=['queued','launching','waiting','warmup','running','cooldown'];
+const ACTIVE=['queued','launching','waiting','warmup','running','cooldown','recovering'];
 const holderOf=t=>t&&(t.lock_holder||t.holder)||null; const busyOf=t=>!!(t&&(t.busy||holderOf(t)));
 const LIM=k=>CAT&&((CAT.limits&&CAT.limits[k]!=null)?CAT.limits[k]:CAT[k]);
 const nLoss=x=>Array.isArray(x)?x.length:(x|0);
@@ -589,7 +592,7 @@ const ckH=id=>`${esc(ckText(id))}${cid(id)}`;
 const gradeName=g=>((LBL.grades||{})[g]||{}).name||(g==='?'?'Unproven':'Not graded yet');
 const gradeH=g=>`<span class="g ${gradeCls(g)}">${esc(gradeName(g))}</span>`;
 const opName=o=>(LBL.ops||{})[o]||String(o||'').replace(/_/g,' ');
-const stateLabel=(st,sum)=>{const c=stateColor(st,sum);if(st==='done')return sum&&sum.verdict==='INVALID'?'Finished, evidence invalid':c===ST.crit?'Finished, with problems':c===ST.warn?'Finished, unproven':'Finished';return {running:'Running',warmup:'Warming up',cooldown:'Cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the place to be free',failed:'Could not run',stopped:'Stopped'}[st]||humanize(st||'unknown');};
+const stateLabel=(st,sum)=>{const c=stateColor(st,sum);if(st==='done')return sum&&sum.verdict==='INVALID'?'Finished, evidence invalid':c===ST.crit?'Finished, with problems':c===ST.warn?'Finished, unproven':'Finished';return {running:'Running',recovering:'Observing recovery',warmup:'Warming up',cooldown:'Stopping pressure / cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the place to be free',failed:'Could not run',stopped:'Stopped'}[st]||humanize(st||'unknown');};
 // "gap 2098 ms > 1000 ms budget", "start 5025 ms vs C0 917 ms (> 1.5×)" -> words
 function whyParts(list,wf){const by={},bud=wf?catWf(wf).gap_budget_ms:null;for(const w of list||[]){let m;
   if((m=/^gap (\d+) ms(?: > (\d+) ms budget)?(?: at ([\d:]+))?(?: \(host cpu ([\d.]+)\))?/.exec(w))){const k='gap',v=+m[1],lim=m[2]?+m[2]:bud;
@@ -665,13 +668,18 @@ function renderPresets(){const cp=((CAT&&CAT.presets)||[]).map(p=>({id:p.id,name
     const known=new Set(((CAT&&CAT.generators)||[]).map(g=>g.id));
     spec.load=(p.load||[]).filter(g=>!known.size||known.has(g.gen)).map(g=>Object.assign({},g));
     spec.workflows=(p.workflows||[]).slice(); spec.checks=(p.checks||[]).slice(); if(p.target)spec.target=p.target;
+    spec.scenario_id=p.scenario_id||null;spec.template=p.template||'';
+    $('dur').value=p.duration_s??300;$('warm').value=p.warmup_s??30;$('reps').value=p.reps??3;$('recovery').value=p.recovery_s??0;
     if(!$('label').value)$('label').value=presetName(ps[+el.getAttribute('data-p')]);
-    renderGens(); renderWfs(); renderChecks(); renderStart();});}
+    renderTargets();renderGenPicker();renderGens();renderWfs();renderChecks();renderScenario();renderStart();});}
+function renderScenario(){const p=(CAT?.scenario_matrix?.scenarios||[]).find(p=>p.id===spec.scenario_id);
+ $('scenarioDetails').innerHTML=p?`<strong>${esc(p.resource_hypothesis)}</strong><p>Starting point only: edited settings are fingerprinted as customized, not silently treated as the nominal scenario.</p><details><summary>What this condition measures and does not prove</summary><ul>${(p.measured_quantities||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul><b>Positive evidence needed</b><ul>${(p.positive_evidence_needed||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul><b>Still unproven</b><ul>${(p.unproven_coverage||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul></details>`:'';}
 function readForm(){spec.label=$('label').value.trim(); spec.duration_s=+$('dur').value; spec.reps=Math.max(1,Math.min(5,+$('reps').value||1));
-  spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0)); $('durv').textContent=durWords(spec.duration_s);}
+  spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0));spec.recovery_s=Math.max(0,Math.min(LIM('max_recovery_s')??300,+$('recovery').value||0)); $('durv').textContent=durWords(spec.duration_s);}
 function blockers(){readForm(); const b=[]; const t=((CAT&&CAT.targets)||[]).find(x=>x.id===spec.target);
   if(!CAT)b.push('the Load Lab engine is not answering'); if(!spec.target)b.push('pick where to run'); else if(/^prod/i.test(spec.target))b.push('production is never used for load');
   if(CAT&&CAT.read_only)b.push('this campaign is read-only; canonical history retains the test controls');
+  if(spec.recovery_s>0&&LIM('max_recovery_s')==null)b.push('this producer does not support recovery evidence');
   if(busyOf(t))b.push(tgtName(spec.target)+' is in use by another test');
   if(!spec.load.length&&!spec.workflows.length&&!spec.checks.length)b.push('add a load, a user task to watch, or a check');
   const bad=spec.load.filter(g=>!genOK(genDef(g.gen))).map(g=>genName(g.gen)); if(bad.length)b.push(bad.join(', ')+' cannot run on '+tgtName(spec.target));
@@ -772,7 +780,7 @@ function seriesOf(f){return SER.map(p=>{let v; try{v=f(p)}catch(e){v=null} retur
 function keysOf(f){const s=new Set(); for(const p of SER){try{Object.keys(f(p)||{}).forEach(k=>s.add(k))}catch(e){}} return [...s].sort();}
 function sumOf(keys,f){return seriesOf(p=>{let a=null; for(const k of keys){const v=+((f(p)||{})[k]); if(!isNaN(v)&&(f(p)||{})[k]!=null)a=(a||0)+v;} return a;});}
 function runWindow(){const sp=(RUN&&RUN.spec)||{}; const t0=(RUN&&RUN.started)||(SER[0]&&SER[0].t)||Date.now()/1000;
-  const plan=t0+(+sp.warmup_s||0)+(+sp.duration_s||300); const last=SER.length?SER[SER.length-1].t:t0;
+  const plan=t0+(+sp.warmup_s||0)+(+sp.duration_s||300)+(+sp.recovery_s||0); const last=SER.length?SER[SER.length-1].t:t0;
   if(RUN&&RUN.ended) return [t0, Math.max(RUN.ended, last)];
   // live: the axis grows with the run (at least 2 min, never past the planned end) so early data is readable
   return [t0, Math.min(plan, Math.max(t0+120, last+20))];}
@@ -780,14 +788,14 @@ function emptyLive(){const nxt=(LBL.schedule||{}).loadlab;return `<div class="ca
 function renderLive(){
   if(!RUN){$('live').innerHTML=emptyLive(); $('stop').style.display='none'; return;}
   const st=RUN.state, sum=RUN.summary, sp=RUN.spec||{}; const [t0,t1]=runWindow(); const now=Date.now()/1000;
-  const planned=(+sp.warmup_s||0)+(+sp.duration_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
+  const planned=(+sp.warmup_s||0)+(+sp.duration_s||0)+(+sp.recovery_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
   const col=stateColor(st,sum); LEGEND=ACTIVE.includes(st)?'now':'peak';
   $('stop').style.display=ACTIVE.includes(st)&&!(CAT&&CAT.read_only)?'':'none';
   try{if(history&&history.replaceState){const q=new URLSearchParams(location.search);q.set('source',SOURCE);q.set('run',RUN.id);history.replaceState(null,'','/loadlab?'+q.toString());}}catch(e){}
   let h=`<div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} of ${dur(planned)}</span></div>`+
     `<div class=prog><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></div>`+
     `<p class=summary id=llsum>${runSummary()}</p>`+
-    `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div>`;
+    `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load · ${sp.recovery_s||0} s separately measured post-load recovery${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div>`;
   if(RUN.error)h+=`<div class=err style="display:block">${esc(codeWords(RUN.error))}</div>`;
   if(sum&&(sum.verdict_reasons||[]).length)h+=`<details class=card style="margin:12px 0" ${OPENS.raw?'open':''} ontoggle="OPENS.raw=this.open"><summary style="padding:12px">Saved gate reasons and probe diagnostics (${sum.verdict_reasons.length})</summary><pre style="padding:12px;max-height:400px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({verdict_reasons:sum.verdict_reasons,state_loss:sum.state_loss,state_loss_detail:sum.state_loss_detail,why:sum.why,checks:sum.checks},null,2))}</pre></details>`;
   if(sum){const Ls=sum.load||{}, sl=nLoss(sum.state_loss);
@@ -815,6 +823,7 @@ function renderLive(){
   $('live').innerHTML=h;
   const marks=[]; const lon=RUN.running_since||RUN.warmup_until; if(lon)marks.push({t:lon,label:'load starts'});
   EVT.filter(e=>e.kind==='fault'||e.kind==='inject').forEach(e=>marks.push({t:e.t,label:genName(e.name)||'fault'}));
+  EVT.filter(e=>e.kind==='phase'&&e.state==='recovering').forEach(e=>marks.push({t:e.t,label:'pressure stopped · recovery'}));
   const vol={}; for(const p of SER)for(const [o,v] of Object.entries((p.load&&p.load.by_op)||{}))vol[o]=(vol[o]||0)+(+v||0);
   const byVol=Object.keys(vol).sort((a,b)=>vol[b]-vol[a]); const top=byVol.slice(0,2), rest=byVol.slice(2);
   // at most 4 series per chart: the total, the two busiest kinds of request, everything else
@@ -901,20 +910,23 @@ async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class
    const la=(RUNS||[]).find(x=>x.id===a)||{}, lb=(RUNS||[]).find(x=>x.id===b)||{};
    const wf=[...new Set(Object.keys(sa.grades||{}).concat(Object.keys(sb.grades||{})))].sort();
    const d=r.delta||{}; const num=v=>typeof v==='number'?(v>0?'+':'')+(+v).toFixed(2):'—';
-   const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_loop_lag_ms_peak')return P.cp_loop_lag_ms; if(k==='state_loss')return nLoss(s.state_loss); return null;};
+   const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_loop_lag_ms_peak')return P.cp_loop_lag_ms; if(k==='state_loss')return s.state_loss==null?null:nLoss(s.state_loss); return null;};
    const rows=[];
    wf.forEach(w=>{const ga=(sa.grades||{})[w], gb=(sb.grades||{})[w]; rows.push(`<tr><td>${esc(wfName(w))}${cid(w)}</td><td>${ga?gradeH(ga):'—'}</td><td>${gb?gradeH(gb):'—'}</td><td class=n>${ga===gb?'<span class=sub>same</span>':'<span style="color:var(--warn)">changed</span>'}</td></tr>`);});
    for(const [k,v] of Object.entries(d)){ if(k==='grades')continue;
      if(v&&typeof v==='object'&&!Array.isArray(v)){ for(const [op,dv] of Object.entries(v)) rows.push(`<tr><td>${esc(METRIC[k]||humanize(k))}, ${esc(opName(op))}</td><td>${esc(((sa.load||{})[k]||{})[op]??'—')}</td><td>${esc(((sb.load||{})[k]||{})[op]??'—')}</td><td class=n>${num(dv&&typeof dv==='object'?dv.delta:dv)}</td></tr>`);}
      else rows.push(`<tr><td>${esc(METRIC[k]||humanize(k))}</td><td>${esc(v&&v.a!=null?v.a:(val(sa,k)??'—'))}</td><td>${esc(v&&v.b!=null?v.b:(val(sb,k)??'—'))}</td><td class=n>${num(v&&typeof v==='object'?v.delta:v)}</td></tr>`);}
-   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><table><thead><tr><th></th><th>${esc(labelOf(la))}${cid(a)}</th><th>${esc(labelOf(lb))}${cid(b)}</th><th class=n>Difference (second − first)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
+   const eligibility=r.comparison;
+   const note=eligibility?.eligible?'Compatible recorded conditions; these are observed differences, not a causal or statistical performance win.':'Regression interpretation unavailable: '+(eligibility?.reasons||[]).map(x=>x.detail||x.code).join('; ');
+   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><p class=meta>${esc(note||'Comparison identity is unavailable; inspect side by side only.')}</p><table><thead><tr><th></th><th>${esc(labelOf(la))}${cid(a)}</th><th>${esc(labelOf(lb))}${cid(b)}</th><th class=n>Observed difference (second − first)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
   catch(x){$('cmpout').innerHTML=`<div class=err style="display:block">Could not compare: ${esc(x.message)}</div>`;}}
 
 // ---------------- boot ----------------
 async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`${dot(CAT.mock?ST.warn:ST.good)}Load Lab · ${CAT.mock?'practice data, not a real engine':'engine ready'}`;
-   if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}}
+   if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}
+   $('recovery').disabled=LIM('max_recovery_s')==null;$('recoveryhint').textContent=LIM('max_recovery_s')==null?'This producer has no recovery instrument; missing evidence is not a pass.':'Recovery is measured separately; it cannot erase stress failures.';}
   catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Load Lab · engine not answering (${esc(x.message)})`;}
-  renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderStart();}
+  renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderScenario(); renderStart();}
 async function loadSources(){
   const config=await api('sources');
   const sources=config.sources||[];
@@ -933,7 +945,7 @@ async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').text
   if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}
 try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').replace(/[?&]$/,''); document.querySelectorAll('#nav a[data-h]').forEach(a=>a.setAttribute('href','/'+qs+a.getAttribute('data-h')));}catch(e){}
 $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare; $('ckq').oninput=renderChecks;
-['label','dur','reps','warm'].forEach(id=>$(id).oninput=renderStart);
+['label','dur','reps','warm','recovery'].forEach(id=>$(id).oninput=renderStart);
 let n=0; setInterval(async()=>{n++; if(RUN&&ACTIVE.includes(RUN.state))await refreshRun(); if(n%3===0)await loadRuns(); if(n%8===0)await loadCatalog();},2000);
 tick();
 </script></body></html>"""))

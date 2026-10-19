@@ -31,12 +31,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loadlab_engine as eng  # noqa: E402
+import loadlab_scenarios as scenarios  # noqa: E402
 
 ROOT = eng.ROOT
 TOKEN_FILE = os.environ.get("GIGA_LOADLAB_TOKEN_FILE", "/etc/giga/loadlab.token")
 AUDIT = os.path.join(ROOT, "audit.jsonl")
 GIGA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "giga.py")
-ACTIVE = ("launching", "waiting", "warmup", "running", "cooldown")
+ACTIVE = ("launching", "waiting", "warmup", "running", "cooldown", "recovering")
 FINAL = ("done", "failed", "stopped")
 SCHED_LOCK = threading.Lock()
 READ_ONLY = False
@@ -277,9 +278,11 @@ def catalog():
         by_kind = {}
         for c in all_checks:
             by_kind[c["kind"]] = by_kind.get(c["kind"], 0) + 1
-        cat = {"generators": gens, "workflows": wfs, "checks": chks, "presets": PRESETS,
+        cat = {"generators": gens, "workflows": wfs, "checks": chks,
+               "presets": PRESETS + scenarios.scenario_presets(), "scenario_matrix": scenarios.scenario_catalog(),
                "inventory": {"registered_checks": len(all_checks), "by_kind": by_kind, "checks": all_checks},
                "limits": {"max_duration_s": eng.MAX_DURATION_S, "max_warmup_s": eng.MAX_WARMUP_S, "max_wait_s": eng.MAX_WAIT_S,
+                          "max_recovery_s": eng.MAX_RECOVERY_S,
                           "max_generators": 6, "max_workflows": 8, "max_checks": 10, "reps": [1, 5],
                           "intensity": "0.1–1.0: ≥0.75 the target's own level, 0.4–0.75 one level below, <0.4 small"}}
         _CATALOG.update(t=time.time(), v=cat)
@@ -319,7 +322,8 @@ def launch(rid, spec):
     if READ_ONLY:
         raise PermissionError("read-only API cannot launch runs")
     d = os.path.join(ROOT, rid)
-    rt = int(spec.get("wait_s", 1800)) + eng.MAX_BASELINE_S + int(spec.get("warmup_s", 30)) + int(spec["duration_s"]) + 900
+    rt = (int(spec.get("wait_s", 1800)) + eng.MAX_BASELINE_S + int(spec.get("warmup_s", 30))
+          + int(spec["duration_s"]) + int(spec.get("recovery_s", 0)) + 900)
     here = os.path.dirname(GIGA)   # the runner runs THIS checkout's code (a second instance runs its own)
     cmd = ["systemd-run", f"--unit=giga-loadlab-{rid}", "--collect",
            "--property=EnvironmentFile=-/etc/bench-suite.env",
@@ -457,8 +461,9 @@ def new_id():
 # ============================================================================= compare
 
 def compare(a, b):
-    sa = summary_of(a)
-    sb = summary_of(b)
+    states = [status_of(rid) or {} for rid in (a, b)]
+    sa = summary_of(a, states[0])
+    sb = summary_of(b, states[1])
     if not sa or not sb:
         return None
     la, lb = sa.get("load") or {}, sb.get("load") or {}
@@ -471,7 +476,11 @@ def compare(a, b):
     delta["p99_ms"] = {op: _d((la.get("p99_ms") or {}).get(op), (lb.get("p99_ms") or {}).get(op)) for op in sorted(ops)}
     wf = set(sa.get("grades") or {}) | set(sb.get("grades") or {})
     delta["grades"] = {r: [(sa.get("grades") or {}).get(r), (sb.get("grades") or {}).get(r)] for r in sorted(wf)}
-    return {"a": sa, "b": sb, "delta": delta}
+    records = [{"id": rid, "state": state.get("state"),
+                "spec": _read(os.path.join(run_dir(rid), "spec.json"), {}) if run_dir(rid) else {},
+                "summary": summary} for rid, state, summary in zip((a, b), states, (sa, sb))]
+    return {"a": sa, "b": sb, "delta": delta,
+            "comparison": scenarios.comparison_eligibility(records)}
 
 
 def _d(x, y):

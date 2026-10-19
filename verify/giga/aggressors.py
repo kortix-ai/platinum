@@ -520,6 +520,10 @@ class FileIO(_Boxes):
         size = self.size(64, 200, 200) << 20
         stats, lock = {}, threading.Lock()
         res = pmap(lambda ib: pr._client(ib[1][0], ib[1][1], ib[0], size, stats, lock), list(enumerate(self.boxes)))
+        verified = [r for r in res if r is not None]
+        self.stats["verified_file_roundtrips"] = self.stats.get("verified_file_roundtrips", 0) + len(verified)
+        for key in ("verified_upload_payload_bytes", "verified_download_payload_bytes"):
+            self.stats[key] = self.stats.get(key, 0) + sum(r[key] for r in verified)
         out = tally([{"ok": r is not None, "error": None if r else "client failed"} for r in res])
         out["shed"] += sum((stats.get("refusals") or {}).values())
         for b in stats.get("bad", [])[:3]:

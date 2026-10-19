@@ -38,6 +38,7 @@ import traceback
 import core
 import loadkit as lk
 import loadlab_metrics as lm_metrics
+import loadlab_scenarios as scenarios
 from core import Skip
 
 ROOT = os.environ.get("GIGA_LOADLAB_DIR", "/var/lib/giga/loadlab")
@@ -47,7 +48,7 @@ TARGETS = {  # Load Lab name -> (targets.json name, lock, owner file, base inten
     "dev": ("dev", "/run/giga-dev-loadlab.lock", "/run/giga-dev-loadlab.owner", "small", 0.5),
 }
 LEVELS = ["small", "knee", "large"]
-MAX_DURATION_S, MAX_WARMUP_S, MAX_WAIT_S, MAX_BASELINE_S = 1800, 300, 3600, 600
+MAX_DURATION_S, MAX_WARMUP_S, MAX_WAIT_S, MAX_BASELINE_S, MAX_RECOVERY_S = 1800, 300, 3600, 600, 300
 BASELINE_TTL_S = 2 * 3600
 FAULTS = {"C15", "C16", "C17", "C18", "C19", "C20"}
 LANE_ONLY = {"C16", "C18"}          # need the target's own CP box (the lane's); never the bench CP
@@ -143,6 +144,12 @@ def validate(spec):
     wait_s = max(0, min(int(spec.get("wait_s", 1800) or 0), MAX_WAIT_S))
     reps = max(1, min(int(spec.get("reps", 3) or 3), 5))
     label = str(spec.get("label") or "")[:120]
+    recovery = spec.get("recovery_s", 0)
+    if isinstance(recovery, bool) or not isinstance(recovery, int) or not 0 <= recovery <= MAX_RECOVERY_S:
+        raise SpecError(f"recovery_s must be an integer in [0, {MAX_RECOVERY_S}]")
+    scenario_id = spec.get("scenario_id")
+    if scenario_id is not None and (not isinstance(scenario_id, str) or scenarios.get_scenario(scenario_id) is None):
+        raise SpecError(f"unknown scenario_id {scenario_id}")
     # The victims' and aggressors' template (checks_continuity.continuity_ctx): on the lane every
     # box is otherwise the target's kortix-twin at its 4 vCPU / 8 GB minimum, and a 'large' storm
     # (C2: 40 boxes = 160 vCPU) alone outgrows the lane's 2 × 40 allocatable vCPU, so the victims
@@ -206,6 +213,7 @@ def validate(spec):
         raise SpecError("nothing to run: add a generator, a workflow or a check")
     clean = {"target": target, "duration_s": duration, "warmup_s": warmup, "wait_s": wait_s, "reps": reps,
              "label": label, "load": load, "workflows": wfs, "checks": chks, "dangerous": dangerous_ok,
+             "recovery_s": recovery, **({"scenario_id": scenario_id} if scenario_id is not None else {}),
              **({"template": template} if template else {})}
     return clean, warn
 
@@ -683,6 +691,7 @@ class MixGen:
         self.thread, self.summary, self.error, self.pool = None, None, None, None
         self.correctness_failures, self.state_lost = [], []
         self.finished_at = None
+        self.stop_error = None
 
     def start(self):
         import loadmix as lm
@@ -728,17 +737,30 @@ class MixGen:
         if self.thread:
             self.thread.join(timeout=max(30, self.seconds + 120))
             if self.thread.is_alive():
-                self.error = self.error or "mix thread did not stop"
+                self.stop_error = "mix thread did not stop"
+                self.error = self.error or self.stop_error
         if self.pool:
             try:
                 self.pool.close()
             except Exception as e:  # noqa: BLE001
-                self.error = self.error or f"pool close: {e}"[:200]
+                self.stop_error = f"pool close: {e}"[:200]
+                self.error = self.error or self.stop_error
+
+    def shutdown_verified(self):
+        if self.thread is None or self.thread.is_alive() or self.stop_error:
+            return False
+        if self.pool:
+            with self.pool.lock:
+                if any(self.pool.reserve.values()) or self.pool.boxes:
+                    return False
+            if self.pool._stopper and self.pool._stopper.is_alive():
+                return False
+        return True
 
     def stats(self):
         return {"summary": self.summary, "error": self.error, "rate_x": self.rate_x,
                 "correctness_failures": self.correctness_failures, "state_lost": self.state_lost,
-                "finished_at": self.finished_at}
+                "finished_at": self.finished_at, "stop_error": self.stop_error}
 
 
 class AggGen:
@@ -792,6 +814,9 @@ class AggGen:
         return {**stats, "round_errors": self.round_errors,
                 "correctness_failures": self.correctness_failures}
 
+    def shutdown_verified(self):
+        return not self.cm.summary().get("still_running_after_join", True)
+
 
 class ScenarioGen:
     """A load.* check run as a generator, repeated while the run lasts."""
@@ -829,6 +854,9 @@ class ScenarioGen:
 
     def stats(self):
         return {"runs": self.results}
+
+    def shutdown_verified(self):
+        return self.thread is not None and not self.thread.is_alive()
 
 
 # ============================================================================= victims (live)
@@ -894,6 +922,7 @@ def baseline_identity(ctx):
         build = body.get("sourceVersion") if code == 200 and isinstance(body, dict) else None
     except Exception:  # noqa: BLE001 — an unknown build forbids cache reuse
         build = None
+    ctx._loadlab_product_identity = build
     if not build:
         return None
     try:
@@ -1020,6 +1049,38 @@ def apply_verdict(summary, spec, state, error=None):
                 add("FAIL", "scenario_failure", gid, "scenario correctness/load contract failed")
             if not runs or any(r.get("status") != "pass" for r in runs):
                 add("INVALID", "scenario_incomplete", gid, "scenario has missing, skipped or failed rounds")
+    if spec.get("recovery_s", 0):
+        recovery = summary.get("recovery") or {}
+        window = recovery.get("window") or [None, None]
+        if (recovery.get("availability") != "observed" or not recovery.get("shutdown_verified")
+                or recovery.get("requested_s") != spec["recovery_s"] or len(window) != 2
+                or not all(lm_metrics.number(value) for value in window)
+                or window[1] - window[0] < spec["recovery_s"]):
+            add("INVALID", "recovery_unproven", "recovery", "requested post-shutdown recovery evidence is incomplete")
+        for row in spec.get("workflows", []):
+            grade = (recovery.get("grades") or {}).get(row)
+            if grade == "✗":
+                add("FAIL", "recovery_workflow_failure", row, "recovery workflow failed")
+            elif grade not in ("✓", "~") or len((recovery.get("rep_grades") or {}).get(row) or []) < required:
+                add("INVALID", "recovery_workflow_unproven", row, "requested recovery repetitions are not proven")
+        for cid in spec.get("checks", []):
+            check = (recovery.get("checks") or {}).get(cid) or {}
+            observations = check.get("observations") or []
+            if (any(o.get("status") == "fail" and
+                    (o.get("failure_category") != core.StateProbeIncomplete.category or core.is_state_loss(o))
+                    for o in observations)
+                    or check.get("fail", 0) > sum(o.get("status") == "fail" for o in observations)):
+                add("FAIL", "recovery_check_failure", cid, check.get("last_fail") or "recovery check failed")
+            if not check.get("pass") or not check.get("observations") or check.get("skip") or check.get("error"):
+                add("INVALID", "recovery_check_unproven", cid, "requested recovery check is not proven")
+        if recovery.get("verdict") not in ("PASS", "FAIL", "INVALID"):
+            add("INVALID", "recovery_unproven", "recovery", "requested recovery observations are unavailable")
+        for reason in recovery.get("verdict_reasons") or []:
+            add(reason["outcome"], reason["code"], reason["scope"], reason["detail"])
+        if recovery.get("verdict") == "INVALID" and not recovery.get("verdict_reasons"):
+            add("INVALID", "recovery_unproven", "recovery", "requested recovery observations are incomplete")
+        if recovery.get("verdict") == "FAIL":
+            add("FAIL", "recovery_failure", "recovery", "a recovery correctness/interruption observation failed")
     if summary.get("state_loss", 0):
         add("FAIL", "state_loss", "run", summary.get("state_loss_detail") or summary["state_loss"])
     cleanup = summary.get("after_exit") or summary.get("cleanup") or {}
@@ -1069,6 +1130,11 @@ class Run:
         self.baseline_identity = None
         self._gen_lock = threading.Lock()
         self._generators_stopped = False
+        self.product_identity = None
+        self.recovery = None
+        self._recovery_lock = threading.Lock()
+        self._stress_workers = []
+        self._startup_workers = []
 
     # ---- every box the run was handed back (core.BORN_HOOK)
     def _born(self, c, sid):
@@ -1238,6 +1304,8 @@ class Run:
                     record["stop_error"] = str(exc)[:200]
                 try:
                     record.update(gen.stats())
+                    record["shutdown_verified"] = not any(record.get(key) for key in
+                        ("stop_error", "teardown_error", "still_running_after_join")) and gen.shutdown_verified()
                 except Exception as exc:  # noqa: BLE001
                     record["error"] = f"stats: {exc}"[:200]
         return self.generator_results
@@ -1261,7 +1329,7 @@ class Run:
             os.environ.pop("TWIN_HOST", None)
             os.environ.pop("TWIN_KEY", None)
         rd.set(state="waiting", target=target, started=None, pid=os.getpid())
-        need_min = int((spec["duration_s"] + spec["warmup_s"] + MAX_BASELINE_S + 600) / 60)
+        need_min = int((spec["duration_s"] + spec["warmup_s"] + spec.get("recovery_s", 0) + MAX_BASELINE_S + 600) / 60)
         lockfh = acquire(rd, target, spec.get("label"), spec["wait_s"], need_min, self.stop)
         if not lockfh:
             if self.stop.is_set():
@@ -1340,6 +1408,7 @@ class Run:
                     idle = self.idle = None
             # C0 is reusable only for the same effective fixture/config and deployed build.
             identity = baseline_identity(ctx)
+            self.product_identity = getattr(ctx, "_loadlab_product_identity", None)
             self.baseline_identity = identity
             required = max(3, spec["reps"])
             base = self.base = load_baseline(target, rows, identity, required_reps=required)
@@ -1385,6 +1454,7 @@ class Run:
                 ths = [threading.Thread(target=self._start_generator,
                                         args=(e, ctx, agg_orgs, total, target), daemon=True)
                        for e in spec["load"]]
+                self._startup_workers = ths
                 for th in ths:
                     th.start()
                 for th in ths:
@@ -1403,6 +1473,7 @@ class Run:
                 chk_thread.start()
                 ep_thread = threading.Thread(target=self._episodic_loop, args=(ctx, ep_rows, end), daemon=True)
                 ep_thread.start()
+                self._stress_workers = [ep_thread, chk_thread]
                 while time.time() < end and not self.stop.is_set():
                     self.stop.wait(min(5.0, max(0.0, end - time.time())))
                 self.t_run1 = time.time()
@@ -1432,6 +1503,10 @@ class Run:
                     self.ep_reps["W16"] = idle.finish()
                 except Exception as ex:  # noqa: BLE001
                     self.ep_reps["W16"] = [{"status": "fail" if isinstance(ex, core.Fail) else "error", "detail": str(ex)[:200]}]
+            if spec.get("recovery_s", 0):
+                self._recover(ctx, cc, base, gstats)
+                rd.set(state="cooldown")
+                rd.event("phase", state="cooldown")
             for r, v in list(self.victims.items()):
                 v.teardown()
                 self.live_ep[r] = {"ok": None, "done": True}
@@ -1493,6 +1568,131 @@ class Run:
                     pass
             release(lockfh, target)
             rd.close()
+
+    def _recovery_evidence(self):
+        import copy
+        with self._recovery_lock:
+            raw = copy.deepcopy(self.recovery)
+        return lm_metrics.recovery_evidence(self.spec, raw, self.base)
+
+    def _recover(self, ctx, cc, base, generators):
+        """Observe only after verified load shutdown, retaining the existing continuous victims."""
+        self.base = base
+        shutdown = {entry["gen"]: {"verified": bool((generators.get(entry["gen"]) or {}).get("shutdown_verified")),
+                                  "stop_error": (generators.get(entry["gen"]) or {}).get("stop_error"),
+                                  "teardown_error": (generators.get(entry["gen"]) or {}).get("teardown_error")}
+                    for entry in self.spec["load"]}
+        raw = self.recovery = {"window": [None, None], "deadline": None, "generators": shutdown,
+                               "shutdown_verified": all(g["verified"] for g in shutdown.values()),
+                               "checks": {}, "repetitions": {}, "worker_errors": []}
+        if any(th.is_alive() for th in self._startup_workers + self._stress_workers) or self.worker_errors:
+            raw["worker_errors"].append("stress/startup workers did not complete cleanly")
+        if not raw["shutdown_verified"] or raw["worker_errors"] or self.stop.is_set() or self.t_run0 is None:
+            return
+        start = time.time()
+        deadline = start + self.spec["recovery_s"]
+        raw["window"][0], raw["deadline"] = start, deadline
+        self.rd.set(state="recovering", recovery_since=start, recovery_deadline=deadline)
+        self.rd.event("phase", state="recovering", until=deadline)
+        threads = []
+        if self.spec["checks"]:
+            threads.append(threading.Thread(target=self._recovery_checks, args=(ctx, deadline), daemon=True,
+                                            name="recovery-checks"))
+        for row in self.spec["workflows"]:
+            if cc.ROWS[row][0] != "continuous":
+                threads.append(threading.Thread(target=self._recovery_workflow, args=(ctx, cc, row, deadline),
+                                                daemon=True, name=f"recovery-{row}"))
+        for thread in threads:
+            thread.start()
+        self.stop.wait(max(0, deadline - time.time()))
+        end = min(time.time(), deadline)
+        with self._recovery_lock:
+            raw["window"][1] = end
+        for thread in threads:
+            thread.join(timeout=max(0, deadline - time.time()))
+            if thread.is_alive():
+                with self._recovery_lock:
+                    raw["worker_errors"].append(f"{thread.name}: incomplete at recovery deadline")
+        required = max(3, self.spec["reps"])
+        for row, victim in self.victims.items():
+            span = (end - start) / required
+            reps = []
+            for i in range(required):
+                a, b = start + i * span, start + (i + 1) * span
+                try:
+                    reps.append({"status": "pass", "steps": {}, "cont": victim.slice(a, b), "t": [a, b]})
+                except Exception as exc:  # noqa: BLE001 — a probe error is missing evidence, not success
+                    reps.append({"status": "fail" if isinstance(exc, core.Fail) else "error",
+                                 "detail": f"{type(exc).__name__}: {exc}", "t": [a, b],
+                                 "failure_category": getattr(exc, "category", None)})
+            with self._recovery_lock:
+                raw["repetitions"][row] = reps
+
+    def _recovery_checks(self, ctx, deadline):
+        for cid in self.spec["checks"]:
+            if time.time() >= deadline or self.stop.is_set():
+                return
+            started = time.time()
+            try:
+                result = core.run_check(core.REGISTRY[cid], ctx.t, self.id)
+            except Exception as exc:  # noqa: BLE001
+                result = {"status": "fail" if isinstance(exc, core.Fail) else "error",
+                          "detail": f"{type(exc).__name__}: {exc}", "metrics": {},
+                          "failure_category": getattr(exc, "category", None)}
+            ended = time.time()
+            status = result.get("status") if result.get("status") in ("pass", "fail", "skip") else "error"
+            if result.get("failure_category") == core.StateProbeIncomplete.category and not core.is_state_loss(result):
+                status = "error"
+            with self._recovery_lock:
+                check = self.recovery["checks"].setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0,
+                                                                "observations": []})
+                check[status] += 1
+                check["observations"].append({"status": status, "t": [started, ended],
+                                              "wall_ms": result.get("wall_ms"), "metrics": result.get("metrics") or {},
+                                              "detail": result.get("detail", ""),
+                                              "reported_status": result.get("status"),
+                                              "failure_category": result.get("failure_category")})
+            self.rd.event("check", phase="recovery", check=cid, status=status, completed=ended)
+            if status == "error" or ended >= deadline:
+                return
+
+    def _recovery_workflow(self, ctx, cc, row, deadline):
+        idle = None
+        try:
+            if cc.ROWS[row][0] == "window":
+                started = time.time()
+                idle = cc.IdleBoxes(ctx, max(3, self.spec["reps"]))
+                idle.setup()
+                if time.time() >= deadline or self.stop.is_set():
+                    return
+                reps = idle.finish()
+                ended = time.time()
+                for rep in reps:
+                    rep["t"] = [started, ended]
+                with self._recovery_lock:
+                    self.recovery["repetitions"][row] = reps
+                return
+            for _ in range(max(3, self.spec["reps"])):
+                if time.time() >= deadline or self.stop.is_set():
+                    return
+                started = time.time()
+                rep = cc.run_episodic(ctx, row) if cc.ROWS[row][0] == "episodic" else cc.long_lived_agent(ctx)
+                rep["t"] = [started, time.time()]
+                with self._recovery_lock:
+                    self.recovery["repetitions"].setdefault(row, []).append(rep)
+        except Exception as exc:  # noqa: BLE001
+            with self._recovery_lock:
+                self.recovery["repetitions"].setdefault(row, []).append(
+                    {"status": "fail" if isinstance(exc, core.Fail) else "error",
+                     "detail": f"{type(exc).__name__}: {exc}", "t": [started, time.time()],
+                     "failure_category": getattr(exc, "category", None)})
+        finally:
+            if idle:
+                try:
+                    idle.teardown()
+                except Exception as exc:  # noqa: BLE001
+                    with self._recovery_lock:
+                        self.recovery["worker_errors"].append(f"{row} teardown: {type(exc).__name__}: {exc}")
 
     def _checks_loop(self, ctx, end):
         ids = self.spec["checks"]
@@ -1570,6 +1770,10 @@ class Run:
                                           self.checks, self.t_run0, self.t_run1, generators)
         result["source"]["baseline_identity"] = self.baseline_identity
         result["source"]["instrument_sha256"] = instrument_fingerprint()
+        result["source"].update(scenarios.scenario_identity(self.spec))
+        result["source"]["product_identity"] = self.product_identity
+        if self.spec.get("recovery_s", 0):
+            result["recovery"] = self._recovery_evidence()
         return result
 
     def _summary(self, cc, base, cont_reps, gstats, cleanup, tm):
@@ -1638,13 +1842,16 @@ class Run:
         lags = [p["cp"].get("loop_lag_ms") for p in allpts if isinstance((p.get("cp") or {}).get("loop_lag_ms"), (int, float))]
         lag = max(lags) if lags else None
         dur = max(1.0, t1 - t0) if t0 else 1.0
+        evidence = self._evidence({r: cont_reps.get(r) or self.ep_reps.get(r) or []
+                                   for r in self.spec["workflows"]},
+                                  rep_grades, {r: cc.ROWS[r][0] for r in self.spec["workflows"]}, gstats)
         return {
             "id": self.id, "target": self.spec["target"], "label": self.spec.get("label"),
+            **scenarios.scenario_identity(self.spec),
+            **({"recovery": evidence["recovery"]} if "recovery" in evidence else {}),
             "grades": grades, "why": why, "rep_grades": rep_grades,
             "baselines": base,
-            "evidence": self._evidence({r: cont_reps.get(r) or self.ep_reps.get(r) or []
-                                        for r in self.spec["workflows"]},
-                                       rep_grades, {r: cc.ROWS[r][0] for r in self.spec["workflows"]}, gstats),
+            "evidence": evidence,
             "host_health": self.host_health, "suspect": self.suspect,
             "checks": {cid: self.checks.get(cid) or {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None}
                        for cid in self.spec["checks"]},
@@ -1705,6 +1912,8 @@ def _short(s):
             "state_loss": s.get("state_loss"), "leaked": s.get("leaked"), "suspect": s.get("suspect") or [],
             "verdict": s.get("verdict"), "verdict_reasons": s.get("verdict_reasons") or [],
             "evidence": s.get("evidence"),
+            **{key: s.get(key) for key in ("scenario_id", "configuration_signature", "nominal_configuration_signature", "customized")},
+            **({"recovery": s["recovery"]} if "recovery" in s else {}),
             "checks": {k: {"pass": v["pass"], "fail": v["fail"]} for k, v in (s.get("checks") or {}).items()}}
 
 

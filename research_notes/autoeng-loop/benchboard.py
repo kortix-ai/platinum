@@ -682,20 +682,24 @@ async function loadInventory(){
   if(!response.ok)throw new Error('Benchmark inventory unavailable');
   const catalog=await response.json(),inv=catalog.inventory;
   if(!inv||!Array.isArray(inv.checks)||!Number.isInteger(inv.registered_checks))throw new Error('Full registry inventory missing');
-  const open=!!document.getElementById('registered-checks')?.open;
+  const open=!!document.getElementById('registered-checks')?.open,scenarioOpen=!!document.getElementById('scenario-matrix')?.open;
   inventory.innerHTML=`<div class=h style="margin-top:0"><h2>Complete benchmark inventory</h2><a class=s href="#eval">Open measured check results →</a></div><div class=stats>`+
    stat('Registered benchmark checks',inv.registered_checks,'Unique definitions in the full Giga registry; not a passing-test count')+
    stat('User workflows',(catalog.workflows||[]).length,'Available journey definitions; not all workload combinations have run')+
    stat('Load generators',(catalog.generators||[]).length,'Available load conditions, including mixed traffic')+`</div>`+
    `<div class="sm dim">${inv.by_kind?.correctness||0} correctness checks · ${inv.by_kind?.perf||0} timing/load checks · ${(catalog.checks||[]).length} feature/API checks are a subset of the registry. Production smoke below is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
    `<details id=registered-checks ${open?'open':''} style="margin-top:12px"><summary>Browse all ${inv.registered_checks} registered benchmark checks</summary>`+
-   tbl(['Check definition','Area','Kind','Cost'],inv.checks.map(c=>`<tr><td>${ckH(c.id)}</td><td>${esc(humanize(c.category))}</td><td>${esc(c.kind==='perf'?'Timing / benchmark':'Correctness')}</td><td>${esc(c.cost)}</td></tr>`))+`</details>`;
+   tbl(['Check definition','Area','Kind','Cost'],inv.checks.map(c=>`<tr><td>${ckH(c.id)}</td><td>${esc(humanize(c.category))}</td><td>${esc(c.kind==='perf'?'Timing / benchmark':'Correctness')}</td><td>${esc(c.cost)}</td></tr>`))+`</details>`+
+   `<details id=scenario-matrix ${scenarioOpen?'open':''} style="margin-top:12px"><summary>Browse ${(catalog.scenario_matrix?.scenarios||[]).length} bounded stress/recovery scenario definitions · not passing-test counts</summary>`+
+   `<p class="sm dim">${esc(catalog.scenario_matrix?.scope||'Scenario catalog unavailable on this producer')}. Requested pressure is not achieved pressure; each receipt must prove generator progress, victim correctness, recovery and cleanup independently.</p>`+
+   tbl(['Scenario starting point','Resource hypothesis','Requested pressure'],(catalog.scenario_matrix?.scenarios||[]).map(p=>`<tr><td>${esc(p.name)}<div class="sm dim">${esc(p.id)}</div></td><td>${esc(p.resource_hypothesis)}</td><td>${esc((p.spec?.load||[]).map(g=>g.gen+' '+(g.rate_x!=null?g.rate_x+'× arrivals':g.level||g.intensity)).join(' + '))} · ${esc(p.spec?.duration_s)} s stress / ${esc(p.spec?.recovery_s)} s recovery</td></tr>`))+`</details>`;
   const m=catalog.measurements,latest=m?.runs?.[0];
   if(latest){
    const query=new URLSearchParams(location.search);query.set('source',source.id);query.set('run',latest.id);
    measurements.innerHTML=`<div class=h style="margin-top:0"><h2>Latest instrumented measurement receipt</h2><a class=s href="/loadlab?${esc(query.toString())}">Open all measurement detail →</a></div>`+
     `<div class=sm>${esc(latest.label||latest.id)} · ${esc(latest.target)} · <strong>${esc(latest.summary?.verdict||'UNPROVEN')}</strong> · recorded ${esc(latest.ended?new Date(latest.ended*1000).toLocaleString():'time unavailable')}</div>`+
     ((latest.summary?.verdict_reasons||[]).length?'<ul class=sm>'+latest.summary.verdict_reasons.slice(0,3).map(r=>`<li><strong>${esc(r.outcome)}</strong>: ${esc(r.detail)}</li>`).join('')+'</ul>':'')+
+    tbl(['Latest independent receipt','Scenario / actual configuration','Overall','Post-load recovery'],(m.runs||[]).map(run=>{const e=run.summary?.evidence||{},q=new URLSearchParams(location.search);q.set('source',source.id);q.set('run',run.id);return `<tr><td><a href="/loadlab?${esc(q.toString())}">${esc(run.label||run.id)}</a></td><td>${esc(e.source?.scenario_id||'custom / legacy')} · ${e.source?.customized===true?'customized':'see identity evidence'}</td><td>${esc(run.summary?.verdict||'UNPROVEN')}</td><td>${esc(e.recovery?.verdict||'not measured')}</td></tr>`;}))+
     BenchEvidence.render(latest.summary?.evidence,{workflowName:id=>(catalog.workflows||[]).find(w=>w.id===id)?.name||humanize(id),generatorName:id=>(catalog.generators||[]).find(g=>g.id===id)?.name||humanize(id),checkName:ckText});
   }else measurements.innerHTML='<h2>Detailed measurement receipts</h2>'+BenchEvidence.render(null);
   const p=catalog.campaign,q=new URLSearchParams(location.search);q.set('source',source.id);q.delete('run');
