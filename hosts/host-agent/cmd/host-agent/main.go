@@ -5343,6 +5343,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// failed: loadAndResume's disk-only branch remembered, restore_from_backup
 	// did not, and nothing made the next cold-boot path remember either.
 	_ = os.Remove(ondemandMarkerPath(jailDir))
+	clearUFFDSessionMarker(jailDir)
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
 	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place
@@ -5714,7 +5715,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestSysctlArgs()+guestCmdlineExtra(),
+		// no-kvmapf (guestAsyncPFArg): see guestKernelCmdline.
+		"--cmdline", guestKernelCmdline(netCmdline),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -6342,6 +6344,9 @@ func reserveIPsFromLiveCH() {
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
+		}
+		if !procMayBeCH("/proc", e.Name()) {
+			continue // comm rules it out without touching its memory (procread.go)
 		}
 		b, err := procCmdline(e.Name())
 		if err != nil {
@@ -7411,6 +7416,56 @@ func guestCmdlineExtra() string {
 		return ""
 	}
 	return " " + v
+}
+
+// guestKernelCmdline is the kernel command line every cold boot gets.
+// netCmdline is the pt_ip/pt_gw/pt_mask triple. See the --cmdline comment in
+// startVM for why each token is there.
+func guestKernelCmdline(netCmdline string) string {
+	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
+		" clocksource=kvm-clock" + guestAsyncPFArg() + " init=/sbin/pt-init " + netCmdline +
+		guestSysctlArgs() + guestCmdlineExtra()
+}
+
+// guestAsyncPFArg turns off KVM asynchronous page faults inside the guest
+// (" no-kvmapf"). PT_GUEST_KVMAPF=1 leaves them on.
+//
+// WHY. A VM restored with memory_restore_mode=ondemand has its guest RAM
+// registered with userfaultfd; CH's uffd-handler thread fills pages as they are
+// touched. With async PF on, a vCPU fault on a missing page is handed to a KVM
+// kernel worker (async_pf_execute -> get_user_pages_remote -> handle_userfault)
+// and the guest schedules something else. That worker sleeps uninterruptibly
+// until the handler serves the page. If the VM is killed in that window the
+// handler is gone, the worker never returns, and the hypervisor's own exit
+// waits on it: every CH thread in exit_mm, uffd-handler in
+// userfaultfd_release, unkillable until a reboot. Every reader of that
+// process's /proc/<pid>/cmdline (ps, pgrep, needrestart, host-agent) then
+// blocks too. Prod 2026-10-19: one such process on each of 51.158.248.121,
+// .124, .125 and .126, with kworkers parked in handle_userfault via
+// async_pf_execute, and the host roll gate failing on all four.
+//
+// With no-kvmapf the guest never enables MSR_KVM_ASYNC_PF_EN, so KVM resolves
+// a fault on the vCPU thread itself, which a SIGKILL can interrupt. The cost is
+// that a vCPU waits for its own page instead of running another guest task
+// meanwhile. On a host-local, mostly page-cache-warm image that wait is short.
+//
+// The fleet guest kernel honours it: the staged vmlinux is Ubuntu
+// 6.8.0-88-generic (byte-identical to the host's /boot/vmlinuz), built with
+// CONFIG_KVM_GUEST=y, and arch/x86/kernel/kvm.c registers
+// early_param("no-kvmapf", parse_no_kvmapf), which clears kvmapf before
+// kvm_guest_cpu_init() writes the MSR.
+//
+// ONLY COLD BOOTS. A VM restored from a snapshot never re-reads its command
+// line: the MSR_KVM_ASYNC_PF_EN value comes back from the snapshot. Every
+// stop-snapshot or template taken from a guest booted before this change keeps
+// async PF on through any number of stop/resume cycles, until that sandbox
+// next cold-boots. killCHAndWait's prefault wait (chkill_prefault.go) is what
+// covers those VMs.
+func guestAsyncPFArg() string {
+	if strings.TrimSpace(os.Getenv("PT_GUEST_KVMAPF")) == "1" {
+		return ""
+	}
+	return " no-kvmapf"
 }
 
 func guestQuietArg() string {

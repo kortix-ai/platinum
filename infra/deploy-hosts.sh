@@ -334,7 +334,15 @@ for H in "${HOSTS[@]}"; do
     proc_rc=0
     timeout 20 pgrep -f pt-roll-proc-probe >/dev/null 2>&1 || proc_rc=\$?
     if [ \"\$proc_rc\" = 124 ]; then
-      echo \"    GATE FAIL: reading /proc did not finish in 20s - a task here is stuck in uninterruptible I/O; recover the host, then roll it\"; exit 32
+      # Name the stuck task(s) from stat, comm and wchan only, which the kernel
+      # serves without the target's mmap_lock (never cmdline, never ps/pgrep),
+      # so the operator reads e.g. \"cloud-hypervisor pid N stuck: uffd-handler
+      # in userfaultfd_release; 17 threads in exit_mm\" instead of a guess.
+      proc_stuck=\$(sudo timeout 20 bash /opt/platinum/infra/scripts/proc-stuck-tasks.sh 2>/dev/null | head -20 || true)
+      proc_first=\$(printf '%s\\n' \"\$proc_stuck\" | head -1)
+      echo \"    GATE FAIL: reading /proc did not finish in 20s - \${proc_first:-a task here is stuck in uninterruptible sleep}; recover the host (a task wedged in its own exit clears only at reboot), then roll it\"
+      [ -n \"\$proc_stuck\" ] && printf '%s\\n' \"\$proc_stuck\" | sed 's/^/      stuck: /'
+      exit 32
     fi
     # -- drain long ops BEFORE the restart --------------------------------
     # Restarting the agent kills its child processes, and archive / backup /

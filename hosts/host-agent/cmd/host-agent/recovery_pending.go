@@ -175,12 +175,18 @@ func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (ma
 		if err != nil {
 			continue
 		}
+		// comm first: it never takes the target's mmap_lock, and it rules out
+		// every process that cannot be a hypervisor before its cmdline is
+		// touched (procread.go).
+		if !procMayBeCH(procRoot, e.Name()) {
+			continue
+		}
 		b, err := readFile(filepath.Join(procRoot, e.Name(), "cmdline"))
 		if err != nil {
 			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 				continue // exited during the scan
 			}
-			if errors.Is(err, errProcWedged) {
+			if errors.Is(err, errProcWedged) || errors.Is(err, errProcExiting) {
 				continue // inside its own exit: no vCPU runs, nothing to adopt (procread.go)
 			}
 			return nil, false // unreadable is not evidence of death

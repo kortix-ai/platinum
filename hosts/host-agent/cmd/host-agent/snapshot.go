@@ -1070,7 +1070,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// clone is ever live at the snapshot's baked IP at a time. The post-restore
 	// virtio-net RX stall that originally forced prefault=on is covered by
 	// startGuestNetKeepalive() + the cgroup's ram*2 page-cache slack (launchCH).
+	// -v: the "UFFD handler: prefault done" line is info!(); without it a
+	// clone's kill could never confirm its prefault and every kill gate
+	// (chkill_prefault.go) would wait out its whole budget. The jail is fresh,
+	// so the extra log stays this session's.
 	args := []string{
+		"-v",
 		"--api-socket", apiSock,
 		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand",
 		"--seccomp", "true",
@@ -1079,7 +1084,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	chLog := openLogShared(jailDir, "ch.log")
 	cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Provenance for the kill gate, written before the guest can fault.
+	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
+		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
+	}
 	if err := cmd.Start(); err != nil {
+		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
 		releaseIP(ipOct)
 		return "", fmt.Errorf("ch restore start: %w", err)

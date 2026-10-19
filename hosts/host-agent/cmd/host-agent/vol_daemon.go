@@ -607,11 +607,25 @@ func voldBinaryReplaced(pid int) bool {
 
 // voldPids lists the running daemon processes (any build), zombies aside.
 func voldPids() []int {
+	selfComms := map[string]bool{}
+	if c, ok := procCommAt("/proc", "self"); ok && c != "" {
+		selfComms[c] = true
+	}
+	if exe, err := os.Executable(); err == nil {
+		selfComms[truncComm(filepath.Base(exe))] = true
+	}
 	ents, _ := os.ReadDir("/proc")
 	var out []int
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		// The daemon is this binary re-executed by path (volEnsureDaemon execs
+		// os.Executable()), so its comm is that path's basename, which is also
+		// ours unless the agent was started through a differently named link.
+		// Anything else is skipped without reading its cmdline.
+		if comm, ok := procCommAt("/proc", e.Name()); ok && len(selfComms) > 0 && !selfComms[comm] {
 			continue
 		}
 		cmdline, err := procCmdline(strconv.Itoa(pid)) // bounded: a wedged task must not hang the scan (procread.go)

@@ -1183,6 +1183,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			waited = time.Since(t0)
 		}
 		if !confirmed {
+			if capable {
+				notePrefaultWaitSpent(v.jailDir) // the kill below must not wait it out again
+			}
 			reportPrefaultRAMLoss(sandboxID, ramMb, budget, waited, capable)
 			if !capable {
 				return stopDiskOnly(sandboxID, v, fmt.Sprintf(
