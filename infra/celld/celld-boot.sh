@@ -51,6 +51,23 @@ for v in ENDPOINT ACCESS_KEY_ID SECRET_ACCESS_KEY REGION BUCKET PREFIX; do
   fi
 done
 
+# CONTAINERS NEED AN ENGINE IN THIS GUEST. celld drives Docker's Engine API over
+# a unix socket and fences its bridges with nftables before any container
+# starts; a node without one serves every class except a container class. The
+# engine shares this microVM's kernel, which is the tenant's own boundary — the
+# same trust as Docker in any Platinum sandbox. Started before celld so the
+# socket exists when a cell first calls ctx.container.start(); never fatal.
+DOCKER_SOCK="${CELLD_DOCKER_SOCK:-/var/run/docker.sock}"
+if command -v dockerd >/dev/null 2>&1 && [ "${CELLD_CONTAINERS:-1}" = "1" ]; then
+  dockerd --host="unix://$DOCKER_SOCK" >>"$LOG_DIR/dockerd.log" 2>&1 </dev/null &
+  DOCKERD_PID=$!
+  i=0; while [ "$i" -lt 40 ] && [ ! -S "$DOCKER_SOCK" ]; do sleep 0.5; i=$((i + 1)); done
+  if [ -S "$DOCKER_SOCK" ]; then echo "[boot] container engine ready (dockerd pid $DOCKERD_PID)"
+  else echo "[boot] WARN dockerd did not come up in 20 s — container classes will fail to start; see $LOG_DIR/dockerd.log"; fi
+  # celld finds the engine by DOCKER_HOST before its default socket paths.
+  export DOCKER_HOST="unix://$DOCKER_SOCK"
+fi
+
 # ONE WORKING DIRECTORY PER NODE, THE SAME ONE ACROSS RESTARTS. celld's default
 # is $TMPDIR/celld-<pid>, a new directory per process: every supervisor restart
 # below orphaned the last one's SQLite cache and follower fragments, and the

@@ -17,6 +17,26 @@ gateway, and the two that did not were both R2 deletes, which need the gateway's
 DeleteObjects support in this same change. Against the new gateway path
 (locally, MinIO): **104 of 104**.
 
+## Containers and the Sandbox SDK run in the cell
+
+`pt-celld` ships a container engine (Debian's `docker.io`, plus the guest kernel
+modules nested containers need) and `celld-boot.sh` starts it before celld, so a
+Durable Object's `ctx.container`, `@cloudflare/containers` and the Cloudflare
+Sandbox SDK work as upstream documents. Measured on a dev cell, 2026-10-19:
+
+| | |
+|---|---|
+| Containers example, first request (image load + fence + start) | 6.4 s |
+| …the same container, warm | 168 ms |
+| Sandbox SDK: `exec`, `writeFile`/`readFile`, `startProcess` + `listProcesses`, a second sandbox | all pass; 25 s cold (225 MB image), 0.2–0.6 s warm |
+| a container connecting to the host's S3 gateway, the node's `:8090`, the host | **refused** (celld's nftables fence) |
+| a container connecting to the Internet | connects |
+
+The engine shares the microVM's kernel, which is the tenant's own boundary —
+the same trust as Docker in any Platinum sandbox — and celld's fence keeps
+containers off 10/8 (the gateway, peers, the host). `CELLD_CONTAINERS=0` keeps
+the engine off.
+
 ## Workers are Cloudflare Workers, deployed with stock celld
 
 Since 0.4 celld serves KV, R2, Queues, Workflows, D1, the Cache API and
@@ -430,9 +450,10 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
 - **No per-cell values.** A fleet runs one deployment, so `vars` are per Worker. A
   value that differs per cell — a session id, a token — needs its own Worker, or the
   request.
-- **Containers need an engine in the guest.** celld drives the Docker Engine API over
-  a socket and fences its bridges with nftables; `pt-celld` ships no engine, so a
-  container class fails at `start()` (everything else runs).
+- **Container images ride the deploy, whole.** `celld deploy` uploads each image as one
+  `deploy/images/<key>.tar` PUT, and the control plane's endpoint sits behind a CDN with a
+  100 MB request cap — so `pt worker deploy` of an image larger than that fails at the
+  upload. Under it (the Containers example's python:3.12-alpine) it works end to end.
 
 ## The application-side trap
 

@@ -42,6 +42,7 @@ echo "CELLD_ARGV: $*"
 echo "CELLD_NODE_ENV: ${CELLD_NODE:-<unset>}"
 echo "CELLD_IDLE_EVICT_S: ${CELLD_IDLE_EVICT_S:-<unset>}"
 echo "CELLD_WATCH: ${CELLD_WATCH:-<unset>}"
+echo "CELLD_DOCKER_HOST: ${DOCKER_HOST:-<unset>}"
 echo "CELLD_VARS: $(env | grep '^CELLD_VAR_' | cut -d= -f1 | sort | tr '\n' ' ')"
 # A host stop in progress: celld-stop drops the marker, THEN the node exits.
 [ -n "${STUB_STOPS_HOST:-}" ] && : >"$CELLD_STOP_MARKER"
@@ -57,6 +58,17 @@ TAILEOF
 #!/bin/sh
 exec "$@"
 SETSIDEOF
+  # A container engine only when the case asks for one: a stub dockerd that
+  # creates the socket path it was given, the way the real one does.
+  if [ -n "${STUB_DOCKERD:-}" ]; then
+    cat > "$dir/bin/dockerd" <<'DOCKERDEOF'
+#!/bin/sh
+echo "DOCKERD_ARGV: $*"
+sock=$(echo "$*" | sed -n 's|.*--host=unix://\([^ ]*\).*|\1|p')
+exec python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); time.sleep(30)' "$sock"
+DOCKERDEOF
+    chmod +x "$dir/bin/dockerd"
+  fi
   chmod +x "$dir/bin/ip" "$dir/bin/celld" "$dir/bin/tail" "$dir/bin/setsid"
 
   ( cd "$dir"
@@ -69,7 +81,7 @@ SETSIDEOF
     # decisions under test are all made before the first node starts.
     [ -n "${PRE_STOP_MARKER:-}" ] && : >"$dir/stop-marker"
     CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" CELLD_WATCH_ROOT="$dir/watch" \
-      CELLD_STOP_MARKER="$dir/stop-marker" sh "$SCRIPT" >/dev/null 2>&1 &
+      CELLD_STOP_MARKER="$dir/stop-marker" CELLD_DOCKER_SOCK="$dir/docker.sock" sh "$SCRIPT" >/dev/null 2>&1 &
     # Wait for every node of the boot to have been started ("node(s) started"),
     # or — when a case sets RUN_BOOT_WAIT_PIDS=N — for N node-start lines, which
     # is how a case observes a RESTART. A script that refused to start (no
@@ -88,7 +100,8 @@ SETSIDEOF
     done
     sleep 0.3   # let the last-started stub node write its argv before the supervisor is stopped
     kill "$boot" 2>/dev/null; wait "$boot" 2>/dev/null || true
-    cat "$dir/var/log/celld-boot.log" "$dir"/var/log/celld-*.log 2>/dev/null
+    pkill -f "$dir/docker.sock" 2>/dev/null || true
+    cat "$dir/var/log/celld-boot.log" "$dir"/var/log/celld-*.log "$dir"/var/log/dockerd.log 2>/dev/null
   )
   rm -rf "$dir"
 }
@@ -334,5 +347,30 @@ esac
 out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_NODES=2)
 w0=$(echo "$out" | grep -o 'CELLD_WATCH: [^ ]*node-0' | head -1); w1=$(echo "$out" | grep -o 'CELLD_WATCH: [^ ]*node-1' | head -1)
 [ -n "$w0" ] && [ -n "$w1" ] && pass "each node gets its own stable CELLD_WATCH (node-0, node-1)" || fail "per-node CELLD_WATCH" "$(echo "$out" | grep CELLD_WATCH | tr '\n' ' ')"
+
+# CONTAINERS: an engine in the guest when the template ships one, up BEFORE
+# celld so a cell's first ctx.container.start() finds the socket, and handed to
+# celld by DOCKER_HOST. Without one, nothing about the boot changes.
+out=$(STUB_DOCKERD=1 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+case "$out" in
+  *"container engine ready"*) pass "a template with dockerd starts it and waits for its socket" ;;
+  *) fail "container engine" "$(echo "$out" | grep -i -E 'docker|container' | head -2 | tr '\n' ' ')" ;;
+esac
+case "$out" in
+  *"CELLD_DOCKER_HOST: unix://"*"/docker.sock"*) pass "…and celld is handed the engine by DOCKER_HOST" ;;
+  *) fail "DOCKER_HOST reaches celld" "$(echo "$out" | grep CELLD_DOCKER_HOST | head -1)" ;;
+esac
+eng=$(echo "$out" | grep -n "container engine ready" | head -1 | cut -d: -f1); node=$(echo "$out" | grep -n "\[boot\] node " | head -1 | cut -d: -f1)
+[ -n "$eng" ] && [ -n "$node" ] && [ "$eng" -lt "$node" ] && pass "…and the engine is up before the first node starts" || fail "engine before celld" "engine line $eng, node line $node"
+out=$(STUB_DOCKERD=1 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_CONTAINERS=0)
+case "$out" in
+  *"DOCKERD_ARGV"*|*"container engine"*) fail "CELLD_CONTAINERS=0" "dockerd was started anyway" ;;
+  *) pass "CELLD_CONTAINERS=0 keeps the engine off" ;;
+esac
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+case "$out" in
+  *"CELLD_DOCKER_HOST: <unset>"*) pass "a template without dockerd boots exactly as before (no engine, no DOCKER_HOST)" ;;
+  *) fail "no engine, no change" "$(echo "$out" | grep -E 'CELLD_DOCKER_HOST|container' | head -2 | tr '\n' ' ')" ;;
+esac
 
 exit $FAILED
