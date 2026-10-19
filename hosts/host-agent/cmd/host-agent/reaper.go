@@ -255,7 +255,11 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 		pid := cmd.Process.Pid
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		done := make(chan struct{})
-		go func() { chProcessWait(cmd.Process); close(done) }()
+		// Captured here: the reap goroutine can outlive this call (a wedged
+		// exit is abandoned below), and must not load the package var after a
+		// test restores it.
+		wait := chProcessWait
+		go func() { wait(cmd.Process); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(chTermGrace):
