@@ -8,6 +8,10 @@ LOG_DIR="${CELLD_LOG_DIR:-/var/log}"
 NET_SYSFS="${CELLD_NET_SYSFS:-/sys/class/net}"
 LOG="$LOG_DIR/celld-boot.log"; exec >>"$LOG" 2>&1
 echo "[boot] $(date -Is) starting"
+# Written by celld-stop for the duration of a host stop. The rootfs survives a
+# stop, so a marker left by the last one must not suppress this boot's restarts.
+STOP_MARKER="${CELLD_STOP_MARKER:-/run/celld-stopping}"
+rm -f "$STOP_MARKER"
 
 # (1) pt-base guests come up with eth0 DOWN and unconfigured. The MAC encodes the
 #     CP-assigned 10.42.x.y, so derive the address from it rather than guessing.
@@ -33,6 +37,26 @@ echo "[boot] nofile=$(ulimit -n)"
 
 : "${CELLD_BUCKET:?CELLD_BUCKET is required}"
 : "${AWS_ACCESS_KEY_ID:?bucket credentials are required}"
+
+# celld 0.5+ REFUSES TO START while any CELLD_VAR_* is set — even `--version`
+# exits 1 (crates/celld/env_vars.rs). Hosts that predate 0.6.2 inject exactly
+# these six for the old R2 shim, so they go here, by name and nothing wider:
+# a CELLD_VAR_* a USER set must keep failing loudly, because upstream's reason
+# for the refusal is that dropping it silently "reads inside a Worker as a
+# missing secret with nothing in the log". The control plane refuses those at
+# create; this only keeps an old host from bricking a new template.
+for v in ENDPOINT ACCESS_KEY_ID SECRET_ACCESS_KEY REGION BUCKET PREFIX; do
+  if [ -n "$(eval "echo \${CELLD_VAR_PT_S3_$v+x}")" ]; then
+    unset "CELLD_VAR_PT_S3_$v"; echo "[boot] dropped host-injected CELLD_VAR_PT_S3_$v (celld 0.6 refuses CELLD_VAR_*)"
+  fi
+done
+
+# ONE WORKING DIRECTORY PER NODE, THE SAME ONE ACROSS RESTARTS. celld's default
+# is $TMPDIR/celld-<pid>, a new directory per process: every supervisor restart
+# below orphaned the last one's SQLite cache and follower fragments, and the
+# upstream contract is to keep them ("a restarting node serves follower
+# fragments while it recovers its own predecessor").
+WATCH_ROOT="${CELLD_WATCH_ROOT:-/var/lib/celld}"
 
 # ONE NODE PER MICROVM IS THE DEFAULT, and that is a durability decision.
 #
@@ -102,7 +126,8 @@ PREFIX="${CELLD_NODE_PREFIX:-$(echo "${GUEST_IP:-local}" | tr '.' '-')}"
 start_node() {  # $1 = node index; sets NODE_PID
   LP=$((BASE_PORT + $1)); IP=$((INT_PORT + $1))
   NODE_ID="$PREFIX-$1"
-  CELLD_NODE="$NODE_ID" \
+  mkdir -p "$WATCH_ROOT/node-$1"
+  CELLD_NODE="$NODE_ID" CELLD_WATCH="$WATCH_ROOT/node-$1" \
   setsid celld --bucket "$CELLD_BUCKET" \
     ${CELLD_ENDPOINT:+--endpoint "$CELLD_ENDPOINT"} \
     ${CELLD_REGION:+--region "$CELLD_REGION"} \
@@ -130,25 +155,40 @@ echo "[boot] $NODES node(s) started; peers discovered through $CELLD_BUCKET"
 # `running` for 95 minutes with nothing listening on :8080 (edge: 502).
 #
 # A cell's state is in the bucket and a fenced node re-acquires its lease once
-# the TTL lapses, so the right answer is to start it again — with a backoff
-# that doubles to a 30 s cap and resets after a node has lived a minute, so a
-# crash loop is loud in celld-boot.log, never hot.
-BACKOFF=1; RESTARTS=0; STARTED_AT=$(date +%s)
+# the TTL lapses, so the right answer is to start it again — but NOT SOONER
+# THAN ONE LEASE LIFETIME. That is upstream's supervisor contract ("restart
+# without an attempt limit and wait at least one lease lifetime between
+# attempts"): a node restarted inside its predecessor's lease races the
+# predecessor's still-valid authority. So the first wait is the lease (the
+# CELLD_TTL_MS celld itself reads, default 10 s) plus a second, it doubles to
+# four times that, and it resets after a node has lived a minute — a crash loop
+# is loud in celld-boot.log, never hot.
+#
+# A node the HOST is stopping is not restarted: celld-stop drops STOP_MARKER
+# before it sends SIGTERM, so the handoff's clean exit is not mistaken for a
+# crash and undone while the VM is being taken down.
+LEASE_S=$(( (${CELLD_TTL_MS:-10000} + 999) / 1000 ))
+MIN_BACKOFF=$((LEASE_S + 1)); MAX_BACKOFF=$((MIN_BACKOFF * 4))
+BACKOFF=$MIN_BACKOFF; RESTARTS=0; STARTED_AT=$(date +%s)
 while :; do
   NEW=""; j=0
   for p in $PIDS; do
     if ! kill -0 "$p" 2>/dev/null; then
       rc=0; wait "$p" 2>/dev/null || rc=$?
+      if [ -e "$STOP_MARKER" ]; then
+        echo "[boot] $(date -Is) node $j (pid $p) exited rc=$rc during a host stop — not restarting"
+        j=$((j + 1)); continue
+      fi
       RESTARTS=$((RESTARTS + 1))
       echo "[boot] $(date -Is) node $j (pid $p) EXITED rc=$rc — restarting in ${BACKOFF}s (restart #$RESTARTS; state is in the bucket, a fenced node re-acquires its lease after the TTL)"
       sleep "$BACKOFF"
-      BACKOFF=$((BACKOFF * 2)); [ "$BACKOFF" -gt 30 ] && BACKOFF=30
+      BACKOFF=$((BACKOFF * 2)); [ "$BACKOFF" -gt "$MAX_BACKOFF" ] && BACKOFF=$MAX_BACKOFF
       start_node "$j"; p=$NODE_PID; STARTED_AT=$(date +%s)
     fi
     NEW="$NEW $p"; j=$((j + 1))
   done
   PIDS="$NEW"
   # A node that has lived a minute earns the short backoff back.
-  if [ "$BACKOFF" -gt 1 ] && [ $(( $(date +%s) - STARTED_AT )) -ge 60 ]; then BACKOFF=1; fi
+  if [ "$BACKOFF" -gt "$MIN_BACKOFF" ] && [ $(( $(date +%s) - STARTED_AT )) -ge 60 ]; then BACKOFF=$MIN_BACKOFF; fi
   sleep 5
 done

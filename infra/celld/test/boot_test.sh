@@ -41,6 +41,11 @@ IPEOF
 echo "CELLD_ARGV: $*"
 echo "CELLD_NODE_ENV: ${CELLD_NODE:-<unset>}"
 echo "CELLD_IDLE_EVICT_S: ${CELLD_IDLE_EVICT_S:-<unset>}"
+echo "CELLD_WATCH: ${CELLD_WATCH:-<unset>}"
+echo "CELLD_VARS: $(env | grep '^CELLD_VAR_' | cut -d= -f1 | sort | tr '\n' ' ')"
+# A host stop in progress: celld-stop drops the marker, THEN the node exits.
+[ -n "${STUB_STOPS_HOST:-}" ] && : >"$CELLD_STOP_MARKER"
+exit 0
 CELLDEOF
   cat > "$dir/bin/tail" <<'TAILEOF'
 #!/bin/sh
@@ -62,15 +67,20 @@ SETSIDEOF
     # so it never returns on its own: run it in the background, wait for the
     # stub node's argv to land in celld-0.log, then stop the supervisor. The
     # decisions under test are all made before the first node starts.
-    CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" sh "$SCRIPT" >/dev/null 2>&1 &
+    [ -n "${PRE_STOP_MARKER:-}" ] && : >"$dir/stop-marker"
+    CELLD_LOG_DIR="$dir/var/log" CELLD_NET_SYSFS="$dir/sys" CELLD_WATCH_ROOT="$dir/watch" \
+      CELLD_STOP_MARKER="$dir/stop-marker" sh "$SCRIPT" >/dev/null 2>&1 &
     # Wait for every node of the boot to have been started ("node(s) started"),
     # or — when a case sets RUN_BOOT_WAIT_PIDS=N — for N node-start lines, which
     # is how a case observes a RESTART. A script that refused to start (no
     # bucket) is gone at once; do not sit out the timeout for it.
     local boot=$! i=0
     while [ "$i" -lt 150 ] && kill -0 "$boot" 2>/dev/null; do
-      if [ -n "${RUN_BOOT_WAIT_PIDS:-}" ]; then
-        [ "$(grep -c 'pid=' "$dir/var/log/celld-boot.log" 2>/dev/null)" -ge "$RUN_BOOT_WAIT_PIDS" ] && break
+      if [ -n "${RUN_BOOT_WAIT_FOR:-}" ]; then
+        grep -q "$RUN_BOOT_WAIT_FOR" "$dir/var/log/celld-boot.log" 2>/dev/null && break
+      elif [ -n "${RUN_BOOT_WAIT_PIDS:-}" ]; then
+        started=$(grep -c 'pid=' "$dir/var/log/celld-boot.log" 2>/dev/null)
+        [ "${started:-0}" -ge "$RUN_BOOT_WAIT_PIDS" ] && break
       else
         grep -q "node(s) started" "$dir/var/log/celld-boot.log" 2>/dev/null && break
       fi
@@ -203,10 +213,11 @@ fi
 
 # THE TEMPLATE MUST PIN celld, and this is not a style preference.
 #
-# Every measurement in infra/celld/*.md is against celld 0.3.0: the payload
-# signature style the gateway assumes, the exact degrade strings the live tests
-# grep for, the --advertise/--internal-listen flags celld-boot.sh passes, the
-# write-all ack tier. celld is PRE-1.0 — none of that is API.
+# What the platform claims about cells is measured against ONE celld: 0.6.2,
+# on dev hosts, by verify/workers-parity (the payload signature style the
+# gateway assumes, the S3 verbs it forwards, the env names celld refuses at
+# startup, the --advertise/--internal-listen flags celld-boot.sh passes).
+# celld is PRE-1.0 — none of that is API, and 0.3 -> 0.6 broke three of them.
 #
 # The install step used to fetch releases/latest. v0.4.0 is already published,
 # so the first template build would have shipped a version nobody verified,
@@ -218,7 +229,7 @@ print(next((s.get('cmd','') for s in d['steps'] if s.get('op') == 'run'), ''))
 ")
 case "$install_cmd" in
   *releases/latest*) fail "celld version pin" "the install step still fetches releases/latest" ;;
-  *"V=v0.3.0"*)      pass "the template pins the celld version it was measured against" ;;
+  *"V=v0.6.2"*)      pass "the template pins the celld version it was measured against" ;;
   *)                 fail "celld version pin" "no pinned version found in the install step" ;;
 esac
 
@@ -228,7 +239,7 @@ case "$install_cmd" in
 esac
 
 case "$install_cmd" in
-  *'--version | grep -qx "celld 0.3.0"'*) pass "the build fails if the binary is not the pinned version" ;;
+  *'--version | grep -qx "celld 0.6.2"'*) pass "the build fails if the binary is not the pinned version" ;;
   *)                                      fail "celld version assertion" "--version is not asserted" ;;
 esac
 
@@ -250,9 +261,18 @@ esac
 # The stub node exits at once. The old contract took the entrypoint down "so
 # the platform sees a dead cell" — and on dev (2026-09-05) the platform saw a
 # `running` sandbox answering 502 for 95 minutes. The node is RESTARTED now.
-out=$(RUN_BOOT_WAIT_PIDS=2 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+# NOT SOONER THAN ONE LEASE LIFETIME: upstream's supervisor contract. The
+# default lease is celld's CELLD_TTL_MS=10000, so the first wait is 11 s.
+out=$(RUN_BOOT_WAIT_FOR="restarting in" run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
 case "$out" in
-  *"EXITED rc=0 — restarting in 1s"*) pass "a node that exits is logged with its exit code and restarted after the first backoff" ;;
+  *"EXITED rc=0 — restarting in 11s"*) pass "a node that exits waits out a whole lease (11 s at celld's default TTL) before it is restarted" ;;
+  *) fail "restart waits a lease" "$(echo "$out" | grep -E 'EXITED|restart' | tail -2 | tr '\n' ' ')" ;;
+esac
+# The wait follows the lease celld is actually configured with — and a short
+# one is how the rest of this suite observes a restart without waiting 11 s.
+out=$(RUN_BOOT_WAIT_PIDS=2 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_TTL_MS=900)
+case "$out" in
+  *"EXITED rc=0 — restarting in 2s"*) pass "a node that exits is logged with its exit code and restarted after its lease (CELLD_TTL_MS=900 -> 2 s)" ;;
   *) fail "dead node restart" "$(echo "$out" | grep -E 'EXITED|restart' | tail -2 | tr '\n' ' ')" ;;
 esac
 n=$(echo "$out" | grep -c "CELLD_ARGV:")
@@ -277,5 +297,42 @@ case "$out" in
   *"CELLD_IDLE_EVICT_S: <unset>"*) pass "and without one the entrypoint sets none of its own (celld's default: never evict idle)" ;;
   *) fail "no invented idle policy" "$(echo "$out" | grep IDLE_EVICT | head -1)" ;;
 esac
+
+# A HOST STOP IS NOT A CRASH. celld-stop drops the marker and SIGTERMs the
+# node; the clean exit that follows must not be "restarted" while the host is
+# taking the VM down — a restarted node would re-acquire the leases the
+# handoff just released.
+out=$(RUN_BOOT_WAIT_FOR="during a host stop" run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_TTL_MS=900 STUB_STOPS_HOST=1)
+case "$out" in
+  *"during a host stop — not restarting"*) pass "a node that exits during a host stop is not restarted" ;;
+  *) fail "host stop is not a crash" "$(echo "$out" | grep -E 'EXITED|exited|restart' | tail -2 | tr '\n' ' ')" ;;
+esac
+[ "$(echo "$out" | grep -c "CELLD_ARGV:")" -eq 1 ] && pass "…and it was started exactly once" || fail "not restarted" "starts: $(echo "$out" | grep -c "CELLD_ARGV:")"
+# The rootfs outlives a stop, so the LAST stop's marker is still there at the
+# next boot; it must not suppress this boot's crash restarts.
+out=$(PRE_STOP_MARKER=1 RUN_BOOT_WAIT_PIDS=2 run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_TTL_MS=900)
+[ "$(echo "$out" | grep -c "CELLD_ARGV:")" -ge 2 ] && pass "a stop marker left by the previous stop does not disable restarts after the next boot" || fail "stale stop marker cleared" "$(echo "$out" | grep -E 'EXITED|exited' | tail -2 | tr '\n' ' ')"
+
+# celld 0.5+ refuses to START with any CELLD_VAR_* set. Hosts older than this
+# template inject six for the retired R2 shim; the entrypoint drops exactly
+# those, and leaves a user's own to fail loudly (upstream: a silently dropped
+# var "reads inside a Worker as a missing secret with nothing in the log").
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k \
+  CELLD_VAR_PT_S3_ENDPOINT=e CELLD_VAR_PT_S3_ACCESS_KEY_ID=a CELLD_VAR_PT_S3_SECRET_ACCESS_KEY=s \
+  CELLD_VAR_PT_S3_REGION=r CELLD_VAR_PT_S3_BUCKET=b CELLD_VAR_PT_S3_PREFIX=p CELLD_VAR_MINE=x)
+case "$out" in
+  *"CELLD_VARS: CELLD_VAR_MINE "*) pass "the host-injected CELLD_VAR_PT_S3_* are dropped and a user's CELLD_VAR_* is not" ;;
+  *) fail "CELLD_VAR_* handling" "$(echo "$out" | grep CELLD_VARS | head -1)" ;;
+esac
+case "$out" in
+  *"dropped host-injected CELLD_VAR_PT_S3_SECRET_ACCESS_KEY"*) pass "…and the drop is logged by name" ;;
+  *) fail "drop is logged" "$(echo "$out" | grep dropped | head -1)" ;;
+esac
+
+# One working directory per node, the same one on every restart (celld's own
+# default is a fresh $TMPDIR/celld-<pid> each time).
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_NODES=2)
+w0=$(echo "$out" | grep -o 'CELLD_WATCH: [^ ]*node-0' | head -1); w1=$(echo "$out" | grep -o 'CELLD_WATCH: [^ ]*node-1' | head -1)
+[ -n "$w0" ] && [ -n "$w1" ] && pass "each node gets its own stable CELLD_WATCH (node-0, node-1)" || fail "per-node CELLD_WATCH" "$(echo "$out" | grep CELLD_WATCH | tr '\n' ' ')"
 
 exit $FAILED
