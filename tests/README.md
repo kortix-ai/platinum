@@ -76,6 +76,29 @@ bun run test:flows:offline
 bun tests/test.ts recorder sandbox-lifecycle > /tmp/flow.mjs
 ```
 
+### Shared baseline and additive features
+
+`verify/giga/benchmark_catalog.json` references the existing flow map and suite
+commands rather than copying them. Feature selections inherit the baseline;
+do not mix the explicit `baseline` selector with feature IDs.
+
+```bash
+bun tests/test.ts plan baseline
+bun tests/test.ts plan files snapshots
+bun tests/test.ts run feature:files feature:snapshots
+python3 verify/giga/giga.py benchmark plan files snapshots
+```
+
+Planning is credential-free. The resolved plan lists excluded integration,
+Development and manual tiers instead of silently treating them as executed.
+Live mutations still require the dedicated QA fixtures and tier opt-in.
+The shared native bank has 528 cases across five oracle families; the discovery
+domain has 10,752 executable payload configurations. Neither number is a pass
+count. Fixed-cohort execution, immutable reference/candidate commitments,
+cleanup and the null-gated p95 objective are documented in
+[`verify/giga/LOADLAB.md`](../verify/giga/LOADLAB.md#shared-baseline-additive-features-and-correctness-first-objective).
+
+
 The offline aggregate expects package dependencies to be installed. The CI
 workflow runs each package in a clean, isolated job instead.
 

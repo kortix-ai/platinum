@@ -4,7 +4,7 @@
 const fs = require('fs');
 const fx = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const els = {};
-const mkEl = (id) => ({ id, innerHTML: '', textContent: '', value: '', disabled: false, clientWidth: 640, offsetWidth: 120,
+const mkEl = (id) => ({ id, innerHTML: '', textContent: '', value: '', selectedOptions: [], disabled: false, clientWidth: 640, offsetWidth: 120,
   style: {}, classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, getAttribute() { return null; },
   appendChild() {}, addEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 150 }),
   querySelector: () => mkEl(id + '>q'), querySelectorAll: () => [] });

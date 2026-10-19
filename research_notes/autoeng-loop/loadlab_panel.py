@@ -87,6 +87,8 @@ def proxy(method: str, rest: str, query: str, body: bytes | None):
     rest = parts[2]
     if source["read_only"] and method != "GET":
         return _err(403, "campaign evidence is read-only; use canonical controls to schedule a new test")
+    if source["read_only"] and rest.rstrip("/") == "benchmark/runtime":
+        return _err(403, "read-only evidence sources do not allow live runtime probes")
     if method == "POST":
         if body is not None and len(body) > MAX_BODY:
             return _err(413, "spec too large")
@@ -412,6 +414,7 @@ nav a:hover{color:var(--fg);text-decoration:none}nav a.on{color:var(--fg);border
 main{max-width:1440px;margin:0 auto;padding:24px;display:grid;grid-template-columns:340px minmax(0,1fr);gap:24px;align-items:start}
 @media(max-width:1060px){main{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}.upd{display:none}}
+.source-bar{height:auto;min-height:52px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px}.source-bar label{flex:none}.source-bar select{max-width:100%}.source-bar #sourcehint{flex:1 1 180px;min-width:0;overflow-wrap:anywhere}.env{min-width:0;overflow-wrap:anywhere}
 h2{font-size:14px;font-weight:600;margin:0}
 .h{display:flex;align-items:center;gap:12px;margin:0 0 12px;min-height:28px}.h .s{color:var(--dim);font-size:12px}.h .end{margin-left:auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0}
@@ -464,7 +467,7 @@ input[type=checkbox]{accent-color:#fafafa;margin:0}
 .grades{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px}
 .g{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:20px;padding:0 8px;border:1px solid var(--line);border-radius:6px;color:var(--mut);white-space:nowrap}
 .g.ok{color:var(--ok)}.g.mid{color:var(--warn)}.g.bad{color:var(--bad)}.g.na{color:var(--dim)}
-.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;margin-top:24px}
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;margin-top:24px}
 #c_hosts{display:contents}
 .ch{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 12px 8px;min-width:0}
 .ch .t{font-size:13px;font-weight:500;display:flex;justify-content:space-between;gap:8px;align-items:baseline}.ch .t .sub{font-weight:400}
@@ -502,9 +505,10 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .board td.det{white-space:normal;max-width:none}.board td.det div{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 </style></head><body>
 <header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>Load Lab …</span><span class=upd id=tagline>Put the system under stress and watch whether users' work keeps going. Production is never used.</span></div>
-<div class=bar><label for=source>Evidence source</label><select id=source aria-label="Evidence source"></select><span class=sub id=sourcehint></span></div>
+<div class="bar source-bar"><label for=source>Evidence source</label><select id=source aria-label="Evidence source"></select><span class=sub id=sourcehint></span></div>
 <nav id=nav><a data-h="#overview" href="/#overview">Overview</a><a data-h="#findings" href="/#findings">Findings</a><a data-h="#wins" href="/#wins">Changes</a><a data-h="#eval" href="/#eval">Checks</a><a class=on href="/loadlab">Load Lab</a><a data-h="#twin" href="/#twin">Test machine</a></nav></header>
 <main>
+ <div class="card sec" id=benchmark style="grid-column:1/-1">Loading shared benchmark baseline…</div>
  <aside class="card form">
   <div class=sec><h3>Where to run</h3><div class=tgts id=targets></div><div class=sub style="margin-top:8px">Production is never used for load. Only one test runs on a place at a time.</div></div>
   <div class=sec><h3>Load to apply <span class=sub>add several to mix them</span></h3><select id=addgen style="width:100%"></select>
@@ -807,7 +811,7 @@ function renderLive(){
       stat('Left behind',sum.leaked==null?'unknown':esc(nLoss(sum.leaked)),'sandboxes not cleaned up; unknown is not a clean result',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
       stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'observed whole-run peak; CPU alone does not identify a bottleneck')+`</div>`;}
   h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
-  if(sum)h+=`<div class="card pad" style="margin-top:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div>`;
+  if(sum)h+=`<details ${keep('measurement-evidence')}><summary>Recorded measurement evidence · requests, retries, load, workflows and recovery</summary><div style="padding:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div></details>`;
   h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
     const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';
@@ -928,6 +932,7 @@ async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`$
    if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}
    $('recovery').disabled=LIM('max_recovery_s')==null;$('recoveryhint').textContent=LIM('max_recovery_s')==null?'This producer has no recovery instrument; missing evidence is not a pass.':'Recovery is measured separately; it cannot erase stress failures.';}
   catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Load Lab · engine not answering (${esc(x.message)})`;}
+  BenchEvidence.mountBenchmark($('benchmark'),CAT?.benchmark,{sourceId:SOURCE,sourceLabel:$('source').selectedOptions[0]?.textContent||SOURCE});
   renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderScenario(); renderStart();}
 async function loadSources(){
   const config=await api('sources');
@@ -941,7 +946,7 @@ async function loadSources(){
   $('sourcehint').textContent=selected.read_only?'Live campaign evidence · read-only · historical results keep their original instrument':'Existing results and test controls';
   $('source').onchange=()=>{const q=new URLSearchParams(location.search);q.set('source',$('source').value);q.delete('run');location.assign('/loadlab?'+q.toString());};
 }
-async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;return;}
+async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null);return;}
   await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem(selectionKey())}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
   if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}

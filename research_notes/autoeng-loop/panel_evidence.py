@@ -12,6 +12,52 @@ const BenchEvidence=(()=>{
  const distRow=(label,d)=>[esc(label),num(d?.n),ms(d?.p50_ms),tail(d,95),tail(d,99),ms(d?.max_ms)];
  const grades=v=>Object.entries(v?.grade_counts||{}).map(([g,n])=>esc(({'✓':'within budget','~':'timing warning','✗':'failed','?':'unproven'})[g]||g)+': '+num(n)).join(' · ')||'unavailable';
  const counterNames={verified_checkpoints:'Fully verified checkpoints',verified_logical_bytes:'Logical bytes compared',verified_file_reads:'Byte-exact reads',verified_path_comparisons:'Metadata/path comparisons',verified_absence_comparisons:'Expected-absence comparisons',verification_failures:'Failed verification checkpoints',metadata_mismatches:'Metadata mismatches',byte_mismatches:'Byte mismatches',missing_path_failures:'Missing paths',read_failures:'Read failures (not proof of data loss)',inventory_failures:'Inventory failures',fixture_bytes:'Logical fixture size (not verified coverage)',state_loss:'Data-loss signals'};
+ const object=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{};
+ const list=x=>Array.isArray(x)?x:[];
+ const text=x=>typeof x==='string'?x:'unavailable';
+ const count=x=>Number.isInteger(x)&&x>=0?num(x):'unavailable';
+ const notes=x=>list(x).length?'<ul>'+list(x).map(v=>'<li>'+esc(typeof v==='string'?v:'Unrecognized limitation')+'</li>').join('')+'</ul>':'';
+ function refs(entry){
+  const groups=[['Flow references','flow_refs'],['Suite tiers','suite_tiers'],['Suite references','suite_refs'],['Suite references','suites'],['Evaluation suites','eval_suite_refs'],['Evaluation suites','eval_suites'],['Evaluation profiles','eval_profiles'],['Giga check IDs','check_ids'],['Giga check selectors','check_prefixes'],['Scenario references','scenario_ids']];
+  return groups.filter(([,key])=>list(entry[key]).length).map(([label,key])=>'<p><strong>'+label+':</strong> '+list(entry[key]).map(v=>'<code>'+esc(text(v))+'</code>').join(', ')+'</p>').join('')||'<p>Executable references unavailable.</p>';
+ }
+ function renderBenchmark(value,options={}){
+  const b=object(value),baseline=object(b.baseline),c=object(b.coverage),o=object(b.optimization),cases=object(b.case_set),space=object(b.load_space);
+  const source=typeof options.sourceLabel==='string'?'<p class=meta>Evidence source: '+esc(options.sourceLabel)+'</p>':'';
+  if(b.schema_version!==1||!Object.keys(baseline).length)return '<section class=benchmark-summary aria-label="Shared benchmark baseline"><h2>Shared benchmark baseline</h2>'+source+'<p>Benchmark coverage unavailable. Missing data is not zero or a pass; historical receipts and Production smoke do not certify this case bank.</p><p class=meta>Worst-load journey p95 ratio: <strong>null</strong> · blocked: benchmark evidence unavailable.</p></section>';
+  const available=c.available===true,features=list(b.features),families=Object.entries(object(cases.families));
+  const observed=key=>available?count(c[key]):'unavailable';
+  const eligible=o.eligible===true&&o.verdict==='PASS'&&numeric(o.metric)&&o.metric>0;
+  const metric=eligible?esc(String(o.metric))+'×':'null';
+  const reason=typeof o.reason==='string'&&o.reason?o.reason:'No eligible PASS decision with a finite positive metric is recorded.';
+  const cell=(label,value)=>'<div><dt>'+esc(label)+'</dt><dd>'+value+'</dd></div>';
+  let html='<section class=benchmark-summary aria-label="Shared benchmark baseline"><h2>'+esc(typeof baseline.name==='string'?baseline.name:'Shared benchmark baseline')+'</h2>'+source+
+   '<p>'+esc(typeof baseline.description==='string'?baseline.description:'One common baseline; feature entries add references without duplicating the native case bank.')+'</p>'+
+   '<dl class=benchmark-counts>'+cell('Configuration definitions',count(space.planned_payloads))+cell('Native case definitions',count(c.defined_cases??cases.required_cases))+cell('Executed cases',observed('executed_cases'))+cell('Passed cases · all required loads',observed('passed_cases'))+cell('Failed cases',observed('failed_cases'))+cell('Unproven cases',observed('unproven_cases'))+'</dl>'+
+   '<p class=meta>'+count(c.required_loads)+' fixed loads · '+count(c.required_observations)+' required case/load observations · executed '+observed('executed_observations')+', passed '+observed('passed_observations')+'. Definitions are not recorded runs.</p>'+
+   '<p class=benchmark-objective><strong>Worst-load journey p95 ratio: '+metric+'</strong> · '+esc(text(o.verdict))+(eligible?' · eligible descriptive objective; lower is better. Not a statistically certified WIN.':' · blocked: '+esc(reason))+'</p>'+
+   '<p class=meta>100% required correctness on both pinned arms. Failed or unproven evidence blocks optimization; latest attempt, never latest green.</p>';
+  html+='<details data-benchmark-key=baseline-refs><summary>Baseline references and cohort evidence</summary><div class=benchmark-detail>'+refs(baseline)+
+   '<p>Catalog SHA256: <code>'+esc(text(b.catalog_sha256))+'</code></p><p>Case bank: <code>'+esc(text(cases.id))+'</code> · <code>'+esc(text(cases.case_set_sha256))+'</code></p>'+
+   '<p>Oracle families: '+(families.length?families.map(([id,n])=>esc(id)+': '+count(n)).join(' · '):'unavailable')+'</p>'+
+   '<p>Cohort: <code>'+esc(text(c.cohort_id))+'</code> · decision: <code>'+esc(text(o.decision_id))+'</code></p>'+
+   '<p>'+esc(typeof c.scope==='string'?c.scope:'Coverage scope unavailable.')+' '+esc(typeof o.scope==='string'?o.scope:'')+' Historical receipts never credit this bank; native-bank evidence is not full feature certification or Production smoke.</p>'+
+   '<p>Exact recorded run IDs: '+(list(c.run_ids).length?list(c.run_ids).map(id=>{if(typeof id!=='string')return 'unavailable';if(!options.sourceId)return '<code>'+esc(id)+'</code>';const q=new URLSearchParams(location.search);q.set('source',options.sourceId);q.set('run',id);return '<a href="/loadlab?'+esc(q.toString())+'"><code>'+esc(id)+'</code></a>';}).join(', '):'unavailable')+'</p>'+
+   notes(baseline.limitations)+notes(b.limitations)+'</div></details>';
+  html+='<details data-benchmark-key=features><summary>Additive features · '+count(features.length)+' catalog entries · full certification unproven</summary><div class=benchmark-detail><p>Baseline applies once. Feature references are additive, not separate passing suites; native definitions below are slices of the shared bank, never counts to add to baseline.</p>'+
+   features.map((raw,index)=>{const f=object(raw),fc=object(f.coverage),defined=f.case_definition_count??fc.defined;
+    return '<details data-benchmark-key="feature-'+index+'"><summary>'+esc(typeof f.name==='string'?f.name:text(f.id))+' · '+count(defined)+' native case definitions</summary><div class=benchmark-detail><p>'+esc(typeof f.description==='string'?f.description:'Feature description unavailable.')+'</p>'+
+     table(['Native definitions','Executed','Passed','Failed','Unproven'],[[count(defined),...['executed','passed','failed','unproven'].map(key=>available?count(fc[key]):'unavailable')]])+
+     '<p>'+(defined===0?'Not covered by this native case bank; feature correctness remains unproven.':'Native-bank scope only. Other feature journeys, suites and surfaces remain unproven without their own actual receipts.')+'</p>'+refs(f)+notes(f.limitations)+'</div></details>';
+   }).join('')+'</div></details></section>';
+  return html;
+ }
+ function mountBenchmark(host,value,options={}){
+  if(!host)return;
+  const opened=new Set([...host.querySelectorAll('details[open][data-benchmark-key]')].map(x=>x.dataset.benchmarkKey));
+  host.innerHTML=renderBenchmark(value,options);
+  host.querySelectorAll('details[data-benchmark-key]').forEach(x=>{x.open=opened.has(x.dataset.benchmarkKey);});
+ }
  function render(e,options={}){
   if(e?.version!==1)return '<div class=meta>Detailed measurement evidence unavailable for this instrument. Historical outcomes remain unchanged; missing measurements are not zero or passing results.</div>';
   const r=e.requests||{},f=e.file_verification||{},w=e.window||{},outcomes=r.outcomes||{};
@@ -81,10 +127,13 @@ const BenchEvidence=(()=>{
   }
   return html+'</div>';
  }
- return {render};
+ return {render,renderBenchmark,mountBenchmark};
 })();
 """
 
 
 def inject(html):
-    return html.replace("</head>", "<script>" + SCRIPT + "</script></head>", 1)
+    style = """<style>
+.benchmark-summary{min-width:0;overflow-wrap:anywhere}.benchmark-summary h2{font-size:15px;margin:0}.benchmark-summary p{font-size:12px;line-height:1.55;margin:8px 0;color:var(--mut)}.benchmark-summary .meta{color:var(--dim)}.benchmark-counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px 20px;margin:16px 0}.benchmark-counts div{min-width:0}.benchmark-counts dt{font-size:12px;color:var(--mut)}.benchmark-counts dd{font-size:20px;font-weight:600;margin:2px 0 0}.benchmark-summary .benchmark-objective{color:var(--fg)}.benchmark-detail{padding:4px 16px 12px;min-width:0}.benchmark-summary code{white-space:normal;overflow-wrap:anywhere}.benchmark-summary .scroll{max-width:100%;overflow-x:auto}.benchmark-summary summary{overflow-wrap:anywhere}.benchmark-summary details{min-width:0}.benchmark-summary li{font-size:12px;color:var(--mut)}.evidence-metrics{min-width:0;overflow-wrap:anywhere}.evidence-metrics .scroll{max-width:100%;overflow-x:auto}
+</style>"""
+    return html.replace("</head>", style + "<script>" + SCRIPT + "</script></head>", 1)

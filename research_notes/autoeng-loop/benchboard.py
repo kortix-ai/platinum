@@ -228,7 +228,7 @@ table.fixed{table-layout:fixed;min-width:1000px}table.fixed .trunc{max-width:non
 .muted{color:var(--mut)}.dim{color:var(--dim)}.sm{font-size:12px}
 .stats{display:flex;gap:28px;flex-wrap:wrap;padding:16px}
 .stat{max-width:190px}.stat .l{font-size:12px;color:var(--mut)}.stat .v{font-size:20px;font-weight:600}.stat .cap{font-size:12px;color:var(--dim);line-height:1.4;margin-top:2px}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:12px}
 .list{padding:4px 0}.list div{padding:8px 16px;display:flex;gap:10px;align-items:baseline;font-size:13px;border-bottom:1px solid var(--line)}.list div:last-child{border-bottom:0}
 details{border:1px solid var(--line);border-radius:var(--r);background:var(--card);margin-top:12px}
 details>summary{cursor:pointer;padding:12px 16px;font-size:13px;color:var(--mut);list-style:none}
@@ -255,9 +255,10 @@ svg{display:block;width:100%}
 <nav id=nav><a href="#overview" data-t=overview>Overview</a><a href="#findings" data-t=findings>Findings</a><a href="#wins" data-t=wins>Changes</a><a href="#eval" data-t=eval>Checks</a><a href="/loadlab" id=ll>Load Lab</a><a href="#twin" data-t=twin>Test machine</a></nav></header>
 <main>
 <section class=tab id=tab-overview>
- <div class="card pad" id=inventory style="margin-bottom:16px">Loading the complete benchmark inventory…</div>
- <div class="card pad" id=campaign style="display:none;margin-bottom:16px"></div>
- <div class="card pad" id=measurements style="margin-bottom:16px">Loading detailed measurement receipts…</div>
+ <div class="card pad" id=benchmark-overview style="margin-bottom:16px">Loading shared benchmark baseline…</div>
+ <details style="margin-bottom:16px"><summary>Technical benchmark inventory · definitions, not run results</summary><div class=pad id=inventory>Loading the complete benchmark inventory…</div></details>
+ <details style="margin-bottom:16px"><summary>Historical correctness campaign · separate from the new native bank</summary><div class=pad id=campaign>Loading campaign receipts…</div></details>
+ <details style="margin-bottom:16px"><summary>Independent measurement receipts · actual recorded metrics</summary><div class=pad id=measurements>Loading detailed measurement receipts…</div></details>
  <div class=h><h2>Production smoke subset and live health</h2><span class=s>Separate from the full benchmark inventory above</span></div>
  <div class=kpis>
   <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts, last 24 h</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
@@ -280,8 +281,9 @@ svg{display:block;width:100%}
 <section class=tab id=tab-wins><div class=h><h2>Changes on their way to users</h2><span class=s id=wins_s></span></div>
  <p class=lead>Every change that made Platinum faster or fixed a problem, from its speed test to production. A change ships in steps: merged, then <span class=term title="A copy of production used to try a release before customers get it.">staging</span>, then production; host changes then go through a 24-hour <span class=term id=t_canary>trial on one host</span>.</p><div id=winlist></div></section>
 <section class=tab id=tab-eval>
+ <div class="card pad" id=benchmark-checks style="margin-bottom:16px">Loading shared benchmark baseline…</div>
  <div class=h><h2>Does Platinum do what it promises?</h2><span class=s id=giga_s></span></div>
- <p class=lead>Correctness checks. The test machine runs every check every 6 h; production runs a light set every 15 min. A new release that breaks a check the current one passes is blocked.</p><div id=giga></div>
+ <p class=lead>Historical scheduled correctness checks below are separate from the native bank above. Production runs only a small smoke subset every 15 min, not the full catalog. A legacy or smoke pass cannot certify newly added definitions.</p><div id=giga></div>
  <details><summary>Failing now <span class=dim id=gf_n></span></summary><div class=scroll id=giga_fail></div></details>
  <details><summary>Results by area <span class=dim id=gc_n></span></summary><div class=scroll id=giga_cat></div></details>
  <details><summary>Start times <span class=dim id=gs_n></span></summary><div class=scroll id=giga_sk></div></details>
@@ -714,25 +716,32 @@ window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverv
 OPEN=hashState().open;
 async function loadInventory(){
  const inventory=$('inventory'),campaign=$('campaign'),measurements=$('measurements');
+ const benchmark=(data,options={})=>['benchmark-overview','benchmark-checks'].forEach(id=>BenchEvidence.mountBenchmark($(id),data,options));
+ let benchmarkLoaded=false;
  try{
   const sources=await(await fetch('/loadlab/api/sources',{cache:'no-store'})).json();
-  const source=(sources.sources||[]).find(s=>s.id==='campaign')||(sources.sources||[]).find(s=>s.id===sources.default);
+  const requested=new URLSearchParams(location.search).get('source')||sources.default;
+  const source=(sources.sources||[]).find(s=>s.id===requested);
   if(!source)throw new Error('No evidence source');
   const response=await fetch('/loadlab/api/source/'+encodeURIComponent(source.id)+'/catalog',{cache:'no-store'});
   if(!response.ok)throw new Error('Benchmark inventory unavailable');
   const catalog=await response.json(),inv=catalog.inventory;
-  if(!inv||!Array.isArray(inv.checks)||!Number.isInteger(inv.registered_checks))throw new Error('Full registry inventory missing');
+  benchmark(catalog.benchmark,{sourceId:source.id,sourceLabel:source.label||source.id});
+  benchmarkLoaded=true;
+  if(!inv||!Array.isArray(inv.checks)||!Number.isInteger(inv.registered_checks))inventory.textContent='Full technical registry inventory unavailable; missing definitions are not zero.';
+  else{
   const open=!!document.getElementById('registered-checks')?.open,scenarioOpen=!!document.getElementById('scenario-matrix')?.open;
   inventory.innerHTML=`<div class=h style="margin-top:0"><h2>Complete benchmark inventory</h2><a class=s href="#eval">Open measured check results →</a></div><div class=stats>`+
    stat('Registered benchmark checks',inv.registered_checks,'Unique definitions in the full Giga registry; not a passing-test count')+
    stat('User workflows',(catalog.workflows||[]).length,'Available journey definitions; not all workload combinations have run')+
    stat('Load generators',(catalog.generators||[]).length,'Available load conditions, including mixed traffic')+`</div>`+
-   `<div class="sm dim">${inv.by_kind?.correctness||0} correctness checks · ${inv.by_kind?.perf||0} timing/load checks · ${(catalog.checks||[]).length} feature/API checks are a subset of the registry. Production smoke below is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
+   `<div class="sm dim">${Number.isInteger(inv.by_kind?.correctness)?inv.by_kind.correctness:'unavailable'} correctness checks · ${Number.isInteger(inv.by_kind?.perf)?inv.by_kind.perf:'unavailable'} timing/load checks · ${Array.isArray(catalog.checks)?catalog.checks.length:'unavailable'} feature/API check definitions are a subset of the registry. Production smoke below is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
    `<details id=registered-checks ${open?'open':''} style="margin-top:12px"><summary>Browse all ${inv.registered_checks} registered benchmark checks</summary>`+
    tbl(['Check definition','Area','Kind','Cost'],inv.checks.map(c=>`<tr><td>${ckH(c.id)}</td><td>${esc(humanize(c.category))}</td><td>${esc(c.kind==='perf'?'Timing / benchmark':'Correctness')}</td><td>${esc(c.cost)}</td></tr>`))+`</details>`+
    `<details id=scenario-matrix ${scenarioOpen?'open':''} style="margin-top:12px"><summary>Browse ${(catalog.scenario_matrix?.scenarios||[]).length} bounded stress/recovery scenario definitions · not passing-test counts</summary>`+
    `<p class="sm dim">${esc(catalog.scenario_matrix?.scope||'Scenario catalog unavailable on this producer')}. Requested pressure is not achieved pressure; each receipt must prove generator progress, victim correctness, recovery and cleanup independently.</p>`+
    tbl(['Scenario starting point','Resource hypothesis','Requested pressure'],(catalog.scenario_matrix?.scenarios||[]).map(p=>`<tr><td>${esc(p.name)}<div class="sm dim">${esc(p.id)}</div></td><td>${esc(p.resource_hypothesis)}</td><td>${esc((p.spec?.load||[]).map(g=>g.gen+' '+(g.rate_x!=null?g.rate_x+'× arrivals':g.level||g.intensity)).join(' + '))} · ${esc(p.spec?.duration_s)} s stress / ${esc(p.spec?.recovery_s)} s recovery</td></tr>`))+`</details>`;
+  }
   const m=catalog.measurements,latest=m?.runs?.[0];
   if(latest){
    const query=new URLSearchParams(location.search);query.set('source',source.id);query.set('run',latest.id);
@@ -753,7 +762,7 @@ async function loadInventory(){
    stat('Unproven checks',p.unproven_checks.length,'Queued, skipped, missing, or measured without valid load','t-warn')+`</div>`+
    `<div class=sm>${p.planned_runs} planned campaign runs · ${p.accepted_runs} accepted · ${verdicts.PASS||0} PASS · ${verdicts.FAIL||0} FAIL · ${verdicts.INVALID||0} INVALID · ${verdicts.UNPROVEN||0} unproven · ${active} active · ${states.queued||0} queued · ${p.unconfirmed_runs} unconfirmed</div>`+
    `<div class="sm dim" style="margin-top:6px">Run counts, distinct checks and repeated attempts are different units; they are not added together. Historical passes apply to their saved product/instrument, not automatically to newly changed check definitions. Source: ${esc(p.manifest)}.</div>`;
- }catch(e){inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
+ }catch(e){if(!benchmarkLoaded)benchmark(null);inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
 }
 async function tick(){
  let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
