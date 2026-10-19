@@ -1,5 +1,6 @@
 """Offline consumer regressions over real localhost HTTP attempts and transport failures."""
 import json
+import tempfile
 import threading
 import time
 import unittest
@@ -72,12 +73,24 @@ class AttemptEvidenceTests(unittest.TestCase):
                 self.tap = eng.Tap()
                 self.ctx = self.tap.wrap(core.Ctx(self.ctx.t, "ll-attempts"), "load")
                 path = f"/transient-{refusal}?token=fixture-query-secret"
+                started = time.time()
                 with patch.object(core.time, "sleep", side_effect=self.short_sleep) as sleeper:
                     result = self.ctx.req("GET", path)
+                ended = time.time()
                 self.assertEqual(len(result), 3)
                 self.assertEqual(result[0], 200)
                 sleeper.assert_called_once_with(1.5)
-                ev = self.evidence()
+                import checks_continuity as cc
+                with tempfile.TemporaryDirectory() as root, patch.object(eng, "ROOT", root):
+                    run = eng.Run({"target": "lane", "duration_s": 30, "warmup_s": 0, "recovery_s": 0,
+                                   "reps": 3, "workflows": [], "checks": [],
+                                   "load": [{"gen": "C8", "intensity": .6, "level": "knee"}]}, "ll-http-summary")
+                    try:
+                        run.tap = self.tap
+                        run.t_run0, run.t_run1 = started, ended
+                        ev = run._summary(cc, {}, {}, {}, {"leaked": 0, "unverified": []}, None)["evidence"]["requests"]
+                    finally:
+                        run.rd.close()
                 self.assertEqual(ev["n"], 1)
                 self.assertEqual(ev["outcomes"]["2xx"], 1)
                 self.assertEqual(ev["outcomes"][str(refusal)], 0)

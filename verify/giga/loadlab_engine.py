@@ -1868,7 +1868,8 @@ class Run:
         shed = sum(_shed(r[2]) for r in reqs)
         err = sum(_err(r[2]) for r in reqs)
         lat = {}
-        for _, op, code, ms, _ in reqs:
+        for record in reqs:
+            op, code, ms = record[1], record[2], record[3]
             if 200 <= code < 300:
                 lat.setdefault(op, []).append(ms)
         slow = sorted((r for r in reqs if r[3] >= Tap.SLOW_MS), key=lambda r: -r[3])
