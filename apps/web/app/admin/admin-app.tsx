@@ -1315,7 +1315,9 @@ const DatacenterHeading = ({ group }) => html`
     </div>
   </div>`;
 
-const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
+// regionHosts: the unfiltered fleet. The roll bar rolls a whole region on the
+// server whatever pool tab is showing, so its count must cover every pool.
+const HostsView = ({ hosts, regionHosts = hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
   // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
   // the fleet's most common version.
@@ -1342,7 +1344,7 @@ const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }
   return html`<div class="divide-y divide-zinc-800">
     ${groups.map((group, i) => html`<${React.Fragment} key=${group.key}>
       ${(i === 0 || groups[i - 1].region !== group.region) && html`<${RegionRollBar}
-        region=${group.region} hosts=${groups.filter((g) => g.region === group.region).flatMap((g) => g.hosts)}
+        region=${group.region} hosts=${regionHosts.filter((h) => (h.publicRegion || h.region || 'unassigned') === group.region)}
         newest=${newest} currentSet=${currentSet} onAction=${onAction} />`}
       <section aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
         <${DatacenterHeading} group=${group} />
@@ -1719,6 +1721,15 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSourceVersions }) => {
   const [toast, setToast] = useState(null);
   const [rebalancing, setRebalancing] = useState(false);
+  // Dedicated pools (e.g. fast) get their own tab so they are never read as
+  // part of the shared fleet. 'general' first, then the rest by name.
+  const poolOf = (h) => h.pool || 'general';
+  const counts = {};
+  (hosts || []).forEach((h) => { counts[poolOf(h)] = (counts[poolOf(h)] || 0) + 1; });
+  const pools = Object.entries(counts).sort(([a], [b]) => (a === 'general' ? -1 : b === 'general' ? 1 : a.localeCompare(b)));
+  const [poolPick, setPool] = useState('general');
+  const pool = counts[poolPick] ? poolPick : (pools[0]?.[0] || 'general');
+  const shown = pools.length > 1 ? (hosts || []).filter((h) => poolOf(h) === pool) : hosts;
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3500);
@@ -1783,7 +1794,19 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSour
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} token=${token} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
+      ${pools.length > 1 && html`
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-1 px-3 pt-2.5 border-b border-zinc-800 text-xs" role="tablist" aria-label="Host pool">
+          ${pools.map(([p, n]) => html`
+            <button key=${p} role="tab" aria-selected=${pool === p} onClick=${() => setPool(p)}
+              title=${p === 'general' ? 'the shared fleet: every ordinary sandbox lands here' : `dedicated pool: only sandboxes created with pool '${p}' land here`}
+              class=${'pb-2 border-b transition-colors ' + (pool === p ? (p === 'general' ? 'border-emerald-400 text-zinc-100' : 'border-violet-400 text-violet-200') : 'border-transparent text-zinc-500 hover:text-zinc-200')}>
+              ${p === 'general' ? 'general' : html`pool ${p}`} <span class="tabular-nums text-zinc-500">${n}</span>
+            </button>`)}
+          <div class="ml-auto pb-2 text-[10px] text-zinc-500">
+            ${pool === 'general' ? 'shared fleet' : html`<span class="text-violet-300">dedicated</span>: only sandboxes created with pool ${pool} land here`}
+          </div>
+        </div>`}
+      <${HostsView} hosts=${shown} regionHosts=${hosts} token=${token} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
     </div>`;
 };
 
