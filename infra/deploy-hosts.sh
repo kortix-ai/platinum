@@ -254,6 +254,11 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    # NVMe scheduler = mq-deadline (udev rule + live switch; idempotent). Hosts built by
+    # the generated installer before 01-bootstrap.sh carried it ran none, which made
+    # every ionice on the host a no-op (2026-10-17: .122 .124 .125 .126). A live switch
+    # quiesces the queue for milliseconds.
+    sudo bash /opt/platinum/infra/scripts/io-scheduler.sh || echo \"    WARN: io-scheduler.sh failed (scheduler left as is)\"
     # Re-install the host-agent and edge-proxy systemd unit files too.
     # host-install.sh drops these
     # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit

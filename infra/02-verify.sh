@@ -134,6 +134,13 @@ if [ "$ROLE" != "cp" ]; then
   systemctl show pt-builds.slice --property=LoadState 2>/dev/null | grep -q 'LoadState=loaded' \
     && ok "pt-builds.slice loaded" \
     || warn "pt-builds.slice not loaded: builds keep nice/ionice only"
+  for _q in /sys/block/nvme*n*/queue/scheduler; do
+    [ -e "$_q" ] || continue
+    _d=$(basename "$(dirname "$(dirname "$_q")")")
+    grep -q '\[mq-deadline\]' "$_q" \
+      && ok "$_d scheduler mq-deadline" \
+      || warn "$_d scheduler is $(cat "$_q"): ionice is a no-op and reads queue behind writeback (run infra/scripts/io-scheduler.sh)"
+  done
 else
   ok "cgroup slice checks skipped (PT_VERIFY_ROLE=cp)"
 fi

@@ -140,6 +140,15 @@ else
   fi
 fi
 
+# NVMe I/O scheduler on VM hosts. This installer is the one the control plane
+# generates for new hosts, so it must carry what host-install.sh step 3b did:
+# without it a host runs `none`, which ignores ionice and queues a neighbour's
+# reads behind stop-storm writeback (scripts/io-scheduler.sh has the numbers).
+if [ "$HOST_ROLE" != "cp" ]; then
+  log "3b/10 NVMe I/O scheduler = mq-deadline"
+  bash "$(dirname "$0")/scripts/io-scheduler.sh" && ok "NVMe scheduler pinned" || warn "io-scheduler.sh failed"
+fi
+
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"
 mkdir -p /etc/default/grub.d
 cat > /etc/default/grub.d/platinum.cfg << 'EOF'
