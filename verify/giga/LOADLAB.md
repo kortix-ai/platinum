@@ -464,6 +464,37 @@ catalog only reads disk. An API/CLI plan smoke observed all definitions, zero
 recorded new-bank cases, 528 unproven cases, and a null objective. Those zeros
 are not a claim that the native bank has passed.
 
+### Native C7 diagnostic evidence (2026-10-19)
+
+The first full-bank attempt under API-read pressure, `ll-20261019T213153-2ce8`,
+recorded 102 executed cases: 32 local passes and 70 failures; 426 cases remained
+raw per-run unproven. Final case-fixture cleanup proved zero owned sandboxes and
+snapshots. This does not certify the full load window or any of the other loads.
+The immutable producer was backend commit `682d8eb22`, source archive
+`5c2bbc2ae33fbb9d8b757134a901c6cff8ba67b9ec9d0f4cbf2ce8c6450407fd`.
+
+Inspection established two harness contract defects: empty exec streams may be
+omitted by the guest agent, and streamed HTTP responses need not send
+Content-Length. Their corrections retain mandatory exit-code, independent
+byte/size/mode/range/EOF oracles and validate Content-Length when present.
+Historical headers/statuses were not retained, so not every old failure can be
+assigned a cause. A separate saved workflow observation explicitly recorded
+HTTP429 `org_mutation`, 20/s sustained; this alone is not a product bug or proof
+that every refused operation had that status. No retry, throttling or load/count
+reduction was introduced. Failed C7 evidence remains retained; its own cohort
+was interrupted to replace the faulty oracle protocol, not to claim a green retry.
+New failure records retain bounded safe request status/code/framing comparisons,
+not guest output or arbitrary response dumps.
+
+The live baseline source reads persisted partial banks before terminal summary
+creation. Known failures appear immediately; passing credit still requires all
+eight qualified loads. For this partial bank, cohort counts are executed102,
+passed0, failed70 and unproven458: the32 local passes remain unproven across the
+other required loads. Missing or malformed source data is unavailable, not zero.
+Historical journey identity is reconstructed from the recorded producer
+instrument; upgrading a viewer does not silently bind old samples to its code.
+
+
 ## Storage
 
 Each run lives under `/var/lib/giga/loadlab/<id>/`:
@@ -500,9 +531,13 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 - **Evidence sources:** `GET /loadlab/api/sources` advertises configured datasets without
   exposing engine URLs or credentials. Requests use `/loadlab/api/source/<id>/<path>`.
   `canonical` retains its original history and controls. Setting `LOADLAB_CAMPAIGN_URL`
-  adds a separate default `campaign` view; its dedicated
+  adds a separate `campaign` view, default when no native baseline is configured; its dedicated
   `LOADLAB_CAMPAIGN_TOKEN_FILE` defaults to `/root/.loadlab-campaign-token`.
   Campaign writes are refused by both the panel proxy and the independent read-only API.
+  `LOADLAB_BASELINE_URL` adds the read-only `baseline` source and selects it by default;
+  `LOADLAB_BASELINE_TOKEN_FILE` defaults to `/root/.loadlab-baseline-token`.
+  Supply `.loadlab-baseline-token` in the private deployment scratch directory.
+  Baseline mutations and live runtime probes are refused by both proxy and viewer.
   The source selector reloads the page and preserves source-specific run selections.
   Existing historical receipts are never rewritten or erased during a panel update.
   Newly produced independent native receipts may be published unchanged alongside

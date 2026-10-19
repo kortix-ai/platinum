@@ -17,7 +17,7 @@ class PanelSourceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.keys = {"canonical": "fixture-control-A", "campaign": "fixture-viewer--B"}
+        self.keys = {"canonical": "fixture-control-A", "campaign": "fixture-viewer--B", "baseline": "fixture-baseline-D"}
         self.resources = set()
         self.requests = []
         self.catalog = {"targets": [], "read_only": False}
@@ -63,20 +63,23 @@ class PanelSourceTests(unittest.TestCase):
             os.utime(path, ns=(1000000000, 1000000000))
             self.paths[name] = path
             sources[name] = {"url": f"http://127.0.0.1:{self.server.server_port}/{name}/v1",
-                             "label": name, "read_only": name == "campaign", "token_file": str(path)}
+                             "label": name, "read_only": name != "canonical", "token_file": str(path)}
         self.sources = sources
-        patched = patch.multiple(panel, SOURCES=sources, CAMPAIGN_URL=sources["campaign"]["url"], _tok={})
+        patched = patch.multiple(panel, SOURCES=sources, CAMPAIGN_URL=sources["campaign"]["url"],
+                                 BASELINE_URL=sources["baseline"]["url"], _tok={})
         patched.start()
         self.addCleanup(patched.stop)
 
     def call(self, method, path, body=None):
         return panel.proxy(method, path, "", json.dumps(body).encode() if body is not None else None)
 
-    def test_campaign_cannot_create_or_stop_but_canonical_controls_still_work(self):
+    def test_read_only_sources_cannot_mutate_or_probe_but_canonical_controls_work(self):
         self.assertEqual(self.call("POST", "source/canonical/runs", {"target": "lane"})[0], 201)
-        for path in ("source/campaign/runs", "source/campaign/runs/ll-owned/stop"):
-            with self.subTest(path=path):
-                self.assertEqual(self.call("POST", path, {"target": "lane"})[0], 403)
+        for source in ("campaign", "baseline"):
+            for route in ("runs", "runs/ll-owned/stop", "benchmark/pins", "benchmark/decisions"):
+                with self.subTest(source=source, route=route):
+                    self.assertEqual(self.call("POST", f"source/{source}/{route}", {"target": "lane"})[0], 403)
+            self.assertEqual(self.call("GET", f"source/{source}/benchmark/runtime")[0], 403)
         self.assertEqual(self.resources, {"canonical"})
         self.assertEqual(self.requests, [("canonical", "POST")])
         code, body = self.call("GET", "source/campaign/catalog")
@@ -96,7 +99,7 @@ class PanelSourceTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_source_credentials_are_distinct_even_with_identical_file_timestamps(self):
-        for name in ("canonical", "campaign", "canonical"):
+        for name in ("canonical", "campaign", "baseline", "canonical"):
             with self.subTest(source=name):
                 self.assertEqual(self.call("GET", f"source/{name}/catalog")[0], 200)
 
@@ -123,7 +126,6 @@ class PanelSourceTests(unittest.TestCase):
     def test_browser_source_discovery_never_discloses_private_urls_or_credentials(self):
         code, body = self.call("GET", "sources")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["default"], "campaign")
         for value in [*self.keys.values(), *(s["url"] for s in self.sources.values()),
                       *(str(p) for p in self.paths.values())]:
             self.assertNotIn(value.encode(), body)

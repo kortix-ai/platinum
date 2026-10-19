@@ -1157,9 +1157,12 @@ def apply_verdict(summary, spec, state, error=None):
         window = summary.get("running_window") or [None, None]
         import benchmark_plan
         import loadlab_decision
-        if not lm_metrics.qualified_journeys(spec, summary.get("evidence") or {}, window,
-                                             benchmark_plan.journey_definition(), loadlab_decision.JOURNEY_SCOPE):
-            add("INVALID", "journey_evidence_unproven", "benchmark", "every required homogeneous journey needs unique, passing, retry-inclusive verified timing fully inside the load window")
+        recorded_instrument = source.get("instrument_sha256")
+        instrument_proven = isinstance(recorded_instrument, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", recorded_instrument)
+        if not instrument_proven or not lm_metrics.qualified_journeys(
+                spec, summary.get("evidence") or {}, window,
+                benchmark_plan.journey_definition(instrument=recorded_instrument), loadlab_decision.JOURNEY_SCOPE):
+            add("INVALID", "journey_evidence_unproven", "benchmark", "every required homogeneous journey needs its recorded producer identity, unique passing retry-inclusive verified timing fully inside the load window")
         measured_end = window[1]
         recovery_window = (summary.get("recovery") or {}).get("window")
         if isinstance(recovery_window, (list, tuple)) and len(recovery_window) == 2 and lm_metrics.number(recovery_window[1]):

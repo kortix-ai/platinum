@@ -44,6 +44,8 @@ class LocalPlatform:
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *args):
                 pass
 
@@ -67,12 +69,19 @@ class LocalPlatform:
                     code, value, headers = 500, {"code": type(e).__name__}, {}
                 payload = value if isinstance(value, bytes) else json.dumps(value).encode()
                 self.send_response(code)
-                self.send_header("Content-Length", str(len(payload)))
+                chunked = headers.get("transfer-encoding") == "chunked"
+                if not chunked:
+                    self.send_header("Content-Length", str(len(payload)))
                 for key, value in headers.items():
                     self.send_header(key, value)
                 self.end_headers()
                 try:
-                    self.wfile.write(payload)
+                    if chunked:
+                        if payload:
+                            self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                    else:
+                        self.wfile.write(payload)
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # The deadline regression intentionally disconnects.
 
@@ -137,6 +146,8 @@ class LocalPlatform:
             return 200, {"id": sid, "state": self.states[sid]}, {}
         operation = parts[3]
         if operation == "exec":
+            if self.fault == "exec_refusal" and "os.mkdir(root" in body["cmd"]:
+                return 429, {"code": "rate_limited", "error": "private-server-detail"}, {}
             command = body["cmd"].replace(self.root, str(self.disks[sid]))
             if self.fault == "python" and "{'python':3}" in shlex.split(command)[2]:
                 return 200, {"result": {"stdout": "", "stderr": "", "exit_code": 127}}, {}
@@ -151,7 +162,21 @@ class LocalPlatform:
                 stdout = json.dumps(value)
             if self.fault == "streams" and "GIGA_DYNAMIC_VALUE=" in command:
                 stderr, stdout = stdout, stderr
-            return 200, {"result": {"stdout": stdout, "stderr": stderr, "exit_code": result.returncode}}, {}
+            # Match invm-agent's actual JSON omitempty contract after executing
+            # the command, rather than inventing empty stream fields for it.
+            output = {"exit_code": result.returncode}
+            if stdout:
+                output["stdout"] = stdout
+            if stderr:
+                output["stderr"] = stderr
+            if "GIGA_DYNAMIC_VALUE=" in command:
+                if self.fault == "missing_stdout":
+                    output.pop("stdout", None)
+                elif self.fault == "null_stdout":
+                    output["stdout"] = None
+                elif self.fault == "missing_exit":
+                    output.pop("exit_code")
+            return 200, {"result": output}, {}
         if operation in ("stop", "start"):
             self.states[sid] = "stopped" if operation == "stop" else "running"
             return 200, {"state": self.states[sid]}, {}
@@ -195,6 +220,8 @@ class LocalPlatform:
         if operation == "files":
             path = self.path(sid, query["path"][0])
             if method == "PUT":
+                if self.fault == "write_refusal":
+                    return 429, {"code": "rate_limited", "error": "private-server-detail"}, {}
                 path.write_bytes(data)
                 path.chmod(int(query["mode"][0], 8))
                 return 200, {"ok": True}, {}
@@ -203,6 +230,10 @@ class LocalPlatform:
             value = path.read_bytes()
             mode = os.stat(path).st_mode & 0o777
             headers = {"x-pt-mode": f"{mode:o}"}
+            if self.fault in ("chunked", "chunked_bytes", "chunked_mode", "chunked_eof"):
+                headers["transfer-encoding"] = "chunked"
+            if self.fault in ("missing_mode", "chunked_mode"):
+                headers.pop("x-pt-mode")
             if self.cancel_on_read is not None:
                 self.cancel_on_read.set()
             if self.read_delay_s:
@@ -214,10 +245,10 @@ class LocalPlatform:
                 total = len(value)
                 value = value[offset:offset + limit]
                 headers.update({"x-total-bytes": str(total), "x-pt-eof": str(offset + len(value) >= total).lower()})
-                if self.fault == "eof":
+                if self.fault in ("eof", "chunked_eof"):
                     headers["x-pt-eof"] = "false" if headers["x-pt-eof"] == "true" else "true"
                 return 206, value, headers
-            if self.fault == "bytes" and value:
+            if self.fault in ("bytes", "chunked_bytes") and value:
                 value = bytes([value[0] ^ 255]) + value[1:]
             return 200, value, headers
         return 404, {"code": "unknown"}, {}
@@ -305,6 +336,102 @@ class DynamicCasesTests(unittest.TestCase):
         result = self.run_one(self.case("execution", io="unicode", env="shell_literal"))
         self.assertEqual(result["status"], "fail")
         self.assertEqual(result["failure_category"], "exec_streams_or_env")
+
+    def test_omitted_empty_exec_streams_preserve_exit_and_nonempty_stream_oracles(self):
+        for exit_code in (0, 1, 42, 255):
+            with self.subTest(exit_code=exit_code):
+                self.assert_pass(self.run_one(self.case("execution", io="empty", env="empty", exit_code=exit_code)))
+        for fault, io, category in (("missing_stdout", "unicode", "exec_streams_or_env"),
+                                    ("null_stdout", "empty", "exec_streams_or_env"),
+                                    ("missing_exit", "empty", "exec_exit")):
+            with self.subTest(fault=fault):
+                self.platform.fault = fault
+                result = self.run_one(self.case("execution", io=io, env="empty"))
+                self.assertEqual(result["status"], "fail", result)
+                self.assertEqual(result["failure_category"], category)
+                self.assertFalse(result["oracle_verified"])
+                self.assertEqual(result["failure_evidence"]["operation"], "exec")
+                self.assertNotIn("verified_checkpoints", result["metrics"])
+
+    def test_http_refusals_remain_failed_single_attempt_with_safe_operation_proof(self):
+        for fault, family, operation, category in (("write_refusal", "ranges", "write", "file_write_contract"),
+                                                   ("exec_refusal", "execution", "exec", "exec_contract")):
+            with self.subTest(fault=fault):
+                self.platform.fault = fault
+                before = len(self.platform.traces)
+                result = self.run_one(self.case(family))
+                self.assertEqual(result["status"], "fail", result)
+                self.assertEqual(result["failure_category"], category)
+                self.assertFalse(result["oracle_verified"])
+                proof = result["failure_evidence"]
+                self.assertEqual(proof["operation"], operation)
+                self.assertEqual(proof["expected"]["http"], 200)
+                self.assertEqual(proof["observed"]["http"], 429)
+                self.assertEqual(proof["observed"]["code"], "rate_limited")
+                requests = self.platform.traces[before:]
+                if operation == "write":
+                    self.assertEqual(sum(method == "PUT" for method, *_ in requests), 1)
+                else:
+                    # Slot readiness, python prerequisite, one refused reset,
+                    # and cleanup; a retried refused reset adds another exec.
+                    self.assertEqual(sum(method == "POST" and path.endswith("/exec")
+                                         for method, path, *_ in requests), 3)
+                serialized = json.dumps(result)
+                self.assertNotIn("private-server-detail", serialized)
+                self.assertNotIn(self.ctx.t.key, serialized)
+                self.assertLess(len(result["detail"]), 1500)
+
+    def test_header_and_stream_failures_expose_comparisons_without_payloads(self):
+        self.platform.fault = "missing_mode"
+        result = self.run_one(self.case("ranges", size=4097))
+        self.assertEqual(result["status"], "fail", result)
+        self.assertEqual(result["failure_category"], "file_headers")
+        proof = result["failure_evidence"]
+        self.assertEqual(proof["expected"]["content-length_if_present"], "4097")
+        self.assertEqual(proof["expected"]["x-pt-mode"], "640")
+        self.assertIsNone(proof["observed"]["headers"]["x-pt-mode"])
+        self.assertFalse(result["oracle_verified"])
+        self.platform.fault = "streams"
+        descriptor = self.case("execution", io="unicode", env="shell_literal")
+        result = self.run_one(descriptor)
+        stdout, stderr, env = dynamic._io_values(descriptor["params"])
+        proof = result["failure_evidence"]
+        self.assertEqual(proof["expected"]["stdout"]["sha256"], hashlib.sha256((stdout + env).encode()).hexdigest())
+        self.assertEqual(proof["observed"]["stdout"]["bytes"], len(stderr.encode()))
+        self.assertEqual(proof["observed"]["stderr"]["bytes"], len((stdout + env).encode()))
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn(stdout, serialized)
+        self.assertNotIn(env, serialized)
+        self.assertNotIn(self.ctx.t.key, serialized)
+
+    def test_chunked_files_keep_exact_bytes_modes_inventory_and_range_boundaries(self):
+        self.platform.fault = "chunked"
+        for size in (4095, 4097):
+            for window in ("first", "eof", "past_eof", "whole_plus"):
+                with self.subTest(size=size, window=window):
+                    result = self.run_one(self.case("ranges", encoding="binary", size=size, window=window))
+                    self.assert_pass(result)
+                    self.assertLessEqual(len(result["request_evidence"]), 8)
+                    reads = [event for event in result["request_evidence"]
+                             if event["kind"] == "files" and event["method"] == "GET"]
+                    self.assertEqual([event["status"] for event in reads], [200, 206])
+                    for event in reads:
+                        self.assertIsNone(event["headers"]["content-length"])
+                        self.assertEqual(event["headers"]["transfer-encoding"], "chunked")
+                        self.assertEqual(event["headers"]["x-pt-mode"], "640")
+        for family in ("mutations", "metadata", "snapshots"):
+            with self.subTest(family=family):
+                self.assert_pass(self.run_one(self.case(family)))
+        for fault, category in (("chunked_bytes", "file_bytes"), ("chunked_mode", "file_headers"),
+                                 ("chunked_eof", "range_bytes_or_eof")):
+            with self.subTest(fault=fault):
+                self.platform.fault = fault
+                result = self.run_one(self.case("ranges", size=4097))
+                self.assertEqual(result["status"], "fail", result)
+                self.assertEqual(result["failure_category"], category)
+                self.assertFalse(result["oracle_verified"])
+                self.assertIsNone(result["failure_evidence"]["observed"]["headers"]["content-length"])
+                self.assertEqual(result["failure_evidence"]["observed"]["headers"]["transfer-encoding"], "chunked")
 
     def test_lifecycle_local_copy_detectors_and_family_sandboxes_are_isolated(self):
         for journey in dynamic.JOURNEYS:

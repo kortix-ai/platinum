@@ -1,4 +1,8 @@
-"""Disk-only benchmark definitions and exact-cohort observations; never a run trigger."""
+"""Disk-only benchmark definitions and exact-cohort observations; never a run trigger.
+
+Persisted running case banks expose execution and failures before a terminal
+summary exists. Missing summaries confer no window, authority or passing credit.
+"""
 from __future__ import annotations
 
 from collections import Counter
@@ -119,10 +123,14 @@ def _coverage(root, catalog, definitions):
                 coverage["run_ids"].append(rid)
                 folder = root / rid
                 try:
-                    spec, status, summary, bank = (_read(folder / name) for name in
-                                                   ("spec.json", "status.json", "summary.json", "dynamic-cases.json"))
+                    spec, status, bank = (_read(folder / name) for name in
+                                          ("spec.json", "status.json", "dynamic-cases.json"))
                 except FileNotFoundError:
                     continue  # accepted but unexecuted/incomplete is explicitly unproven
+                try:
+                    summary = _read(folder / "summary.json")
+                except FileNotFoundError:
+                    summary = {}  # a running bank is observable, not terminally qualified
                 observed = _sets(spec, bank, summary)
                 canonical = (spec.get("scenario_id") == lid and run_counts[rid] == 1
                              and loadlab_variations.payload_sha256(spec) == loadlab_variations.payload_sha256(fixed[lid]))
@@ -141,10 +149,12 @@ def _coverage(root, catalog, definitions):
                 authority = (authority and isinstance(archive, str) and isinstance(declared_archive, str)
                              and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", archive) is not None
                              and archive.removeprefix("sha256:") == declared_archive.removeprefix("sha256:"))
-                checked = benchmark_receipts.engine.apply_verdict(copy.deepcopy(summary), spec, status.get("state"), status.get("error"))
-                qualified = (canonical and accepted and status.get("state") == "done"
-                             and isinstance(pin, str) and spec.get("expected_runtime_identity") == pin
-                             and authority and checked.get("verdict") == "PASS")
+                qualified = False
+                if (summary and canonical and accepted and status.get("state") == "done"
+                        and isinstance(pin, str) and spec.get("expected_runtime_identity") == pin and authority):
+                    checked = benchmark_receipts.engine.apply_verdict(
+                        copy.deepcopy(summary), spec, status.get("state"), status.get("error"))
+                    qualified = checked.get("verdict") == "PASS"
                 sets[lid] = (observed[0], observed[1] if qualified else set(), observed[2])
         executed = set().union(*(row[0] for row in sets.values()))
         failed = set().union(*(row[2] for row in sets.values()))

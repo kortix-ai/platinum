@@ -9,6 +9,8 @@ holds the page, a server-side proxy to that API, and a mock of the same contract
   LOADLAB_TOKEN_FILE  the bearer token file (default /root/.loadlab-token, mode 600). The token is
                       added server-side on every proxied call; it never reaches the browser or a log.
   LOADLAB_CAMPAIGN_URL optional read-only campaign API; canonical history stays on LOADLAB_URL.
+  LOADLAB_BASELINE_URL optional read-only native baseline API; when configured it is the default.
+  LOADLAB_BASELINE_TOKEN_FILE its server-side bearer file (default /root/.loadlab-baseline-token).
 
 Safety: the proxy refuses any spec whose target is prod before it is forwarded (the engine refuses
 it again); only /loadlab/api/<path> with a conservative character set is forwarded.
@@ -31,11 +33,15 @@ import panel_evidence
 LOADLAB_URL = os.environ.get("LOADLAB_URL", "http://78.232.61.137:8090/v1").rstrip("/")
 TOKEN_FILE = os.environ.get("LOADLAB_TOKEN_FILE", "/root/.loadlab-token")
 CAMPAIGN_URL = os.environ.get("LOADLAB_CAMPAIGN_URL", "").rstrip("/")
+BASELINE_URL = os.environ.get("LOADLAB_BASELINE_URL", "").rstrip("/")
 SOURCES = {"canonical": {"label": "Canonical history", "url": LOADLAB_URL, "read_only": False,
                           "token_file": TOKEN_FILE}}
 if CAMPAIGN_URL:
     SOURCES["campaign"] = {"label": "Deep correctness campaign", "url": CAMPAIGN_URL, "read_only": True,
                            "token_file": os.environ.get("LOADLAB_CAMPAIGN_TOKEN_FILE", "/root/.loadlab-campaign-token")}
+if BASELINE_URL:
+    SOURCES["baseline"] = {"label": "Native baseline", "url": BASELINE_URL, "read_only": True,
+                           "token_file": os.environ.get("LOADLAB_BASELINE_TOKEN_FILE", "/root/.loadlab-baseline-token")}
 MAX_BODY = 64 * 1024
 
 _PATH = re.compile(r"^[A-Za-z0-9_\-./]{1,200}$")
@@ -76,7 +82,7 @@ def proxy(method: str, rest: str, query: str, body: bytes | None):
         return _err(400, "bad path")
     if rest == "sources" and method == "GET":
         return 200, json.dumps({
-            "default": "campaign" if CAMPAIGN_URL else "canonical",
+            "default": "baseline" if BASELINE_URL else ("campaign" if CAMPAIGN_URL else "canonical"),
             "sources": [{"id": name, "label": s["label"], "read_only": s["read_only"]}
                         for name, s in SOURCES.items()],
         }).encode()
@@ -86,7 +92,7 @@ def proxy(method: str, rest: str, query: str, body: bytes | None):
     source = SOURCES[parts[1]]
     rest = parts[2]
     if source["read_only"] and method != "GET":
-        return _err(403, "campaign evidence is read-only; use canonical controls to schedule a new test")
+        return _err(403, "evidence source is read-only; use canonical controls to schedule a new test")
     if source["read_only"] and rest.rstrip("/") == "benchmark/runtime":
         return _err(403, "read-only evidence sources do not allow live runtime probes")
     if method == "POST":
@@ -106,7 +112,7 @@ def proxy(method: str, rest: str, query: str, body: bytes | None):
     else:
         tok = _token(source["token_file"])
         if not tok:
-            return _err(503, "Load Lab token missing on the panel (LOADLAB_TOKEN_FILE)")
+            return _err(503, "Load Lab token missing on the panel for the selected evidence source")
         url = f"{source['url']}/{rest}" + (f"?{query}" if query else "")
         req = urllib.request.Request(url, data=(body or b"{}") if method == "POST" else None, method=method,
                                      headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
@@ -682,7 +688,7 @@ function readForm(){spec.label=$('label').value.trim(); spec.duration_s=+$('dur'
   spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0));spec.recovery_s=Math.max(0,Math.min(LIM('max_recovery_s')??300,+$('recovery').value||0)); $('durv').textContent=durWords(spec.duration_s);}
 function blockers(){readForm(); const b=[]; const t=((CAT&&CAT.targets)||[]).find(x=>x.id===spec.target);
   if(!CAT)b.push('the Load Lab engine is not answering'); if(!spec.target)b.push('pick where to run'); else if(/^prod/i.test(spec.target))b.push('production is never used for load');
-  if(CAT&&CAT.read_only)b.push('this campaign is read-only; canonical history retains the test controls');
+  if(CAT&&CAT.read_only)b.push('this evidence source is read-only; canonical history retains the test controls');
   if(spec.recovery_s>0&&LIM('max_recovery_s')==null)b.push('this producer does not support recovery evidence');
   if(busyOf(t))b.push(tgtName(spec.target)+' is in use by another test');
   if(!spec.load.length&&!spec.workflows.length&&!spec.checks.length)b.push('add a load, a user task to watch, or a check');
@@ -943,7 +949,7 @@ async function loadSources(){
   SOURCE=selected.id;
   $('source').innerHTML=sources.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
   $('source').value=SOURCE;
-  $('sourcehint').textContent=selected.read_only?'Live campaign evidence · read-only · historical results keep their original instrument':'Existing results and test controls';
+  $('sourcehint').textContent=selected.read_only?'Live evidence · read-only · historical results keep their original instrument':'Existing results and test controls';
   $('source').onchange=()=>{const q=new URLSearchParams(location.search);q.set('source',$('source').value);q.delete('run');location.assign('/loadlab?'+q.toString());};
 }
 async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null);return;}

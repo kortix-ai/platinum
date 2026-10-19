@@ -8,6 +8,12 @@ request may take request_timeout seconds. Cleanup has a separate bounded deadlin
 Ordinary calls have a 30-second ceiling; lifecycle response windows are explicit
 and separately capped by request_timeout (300 seconds by default). Each operation
 must fit its response window plus cleanup reserve before it can be dispatched.
+Failure receipts retain bounded operation/status/expected-versus-observed proof,
+never guest output or server error text. Empty exec streams may be omitted by
+the guest's stable JSON contract; missing nonempty streams still fail exactly.
+File size is proved from independent inventory and exact response bytes.
+Content-Length is checked when present, but valid streamed HTTP framing need
+not carry it; X-PT-Mode remains mandatory and is checked independently.
 """
 from __future__ import annotations
 
@@ -16,6 +22,7 @@ import hashlib
 import json
 import secrets
 import shlex
+import re
 import time
 from collections import Counter
 from functools import lru_cache
@@ -38,6 +45,40 @@ RESPONSE_WINDOWS = {"create": 180, "snapshot": 240, "fork": 240, "clone": 240,
 def _hash(value):
     return "sha256:" + hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                                 ensure_ascii=True).encode()).hexdigest()
+
+
+def _content_summary(value):
+    if isinstance(value, str):
+        value = value.encode()
+    if isinstance(value, bytes):
+        return {"bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
+    return {"type": type(value).__name__}
+
+
+def _header_summary(headers):
+    result = {}
+    for key, pattern in (("content-length", r"[0-9]{1,20}"), ("x-pt-mode", r"[0-7]{1,8}"),
+                         ("x-total-bytes", r"[0-9]{1,20}"), ("x-pt-eof", r"true|false"),
+                         ("transfer-encoding", r"chunked"), ("content-encoding", r"identity|gzip|br|deflate")):
+        value = headers.get(key)
+        result[key] = value if value is None or (isinstance(value, str) and re.fullmatch(pattern, value)) else _content_summary(value)
+    return result
+
+
+def _exit_summary(value):
+    return value if type(value) is int else {"type": type(value).__name__}
+
+
+def _error_code(value):
+    if isinstance(value, bytes):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            return None
+    code = value.get("code") if isinstance(value, dict) else None
+    if code is None:
+        return None
+    return code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else _content_summary(code)
 
 
 def _descriptor(family, params):
@@ -184,8 +225,10 @@ class Incomplete(Exception):
 
 
 class Mismatch(Fail):
-    def __init__(self, category):
+    def __init__(self, category, *, operation=None, expected=None, observed=None):
+        super().__init__(category)
         self.category = category
+        self.evidence = {"operation": operation or category, "expected": expected, "observed": observed}
 
 
 class Guard:
@@ -253,8 +296,10 @@ class _BoundCtx:
         finally:
             elapsed = (time.monotonic() - started) * 1000
             self.fixture.metrics["request_elapsed_ms"] = self.fixture.metrics.get("request_elapsed_ms", 0) + elapsed
-        self.fixture.observe({"kind": "json", "method": method, "status": code, "elapsed_ms": elapsed,
-                              "response_window_s": bounded_timeout, "response_sha256": _hash(value)})
+        self.fixture.observe({"kind": "json", "operation": operation or path.split("?")[0].rsplit("/", 1)[-1],
+                              "method": method, "status": code, "elapsed_ms": elapsed,
+                              "response_window_s": bounded_timeout, "response_sha256": _hash(value),
+                              "api_code": _error_code(value) if code >= 400 else None})
         self.fixture.finish_operation(pending, code, value)
         if pending is not None and pending in self.fixture.pending and 200 <= code < 300:
             self.fixture.validate_response(pending)
@@ -277,12 +322,19 @@ class _BoundCtx:
                 "metadata": {"giga_run": ctx.run_id, **(metadata or {})}}
         code, value, ms = self.req("POST", "/v1/sandboxes", body)
         if code not in (200, 201, 202) or not isinstance(value, dict) or value.get("id") not in self.fixture.owned:
-            raise Mismatch("create_contract")
+            raise Mismatch("create_contract", operation="create", expected={"http": [200, 201, 202], "owned_id": True},
+                           observed={"http": code, "owned_id": isinstance(value, dict) and value.get("id") in self.fixture.owned})
         return value["id"], ms
 
     def exec(self, sid, cmd, timeout_ms=30000, check_rc=True):
         timeout_ms = max(1, int(min(timeout_ms, self.guard.timeout() * 1000)))
-        return Ctx.exec(self, sid, cmd, timeout_ms=timeout_ms, check_rc=check_rc)
+        try:
+            return Ctx.exec(self, sid, cmd, timeout_ms=timeout_ms, check_rc=check_rc)
+        except Fail:
+            last = self.fixture.events[-1] if self.fixture.events else {}
+            raise Mismatch("exec_contract", operation="exec", expected={"http": 200, "zero_exit_required": check_rc},
+                           observed={"http": last.get("status"), "code": last.get("api_code"),
+                                     "response_sha256": last.get("response_sha256")}) from None
 
     def wait_state(self, sid, states, timeout=180, **kwargs):
         end = min(self.guard.deadline, time.monotonic() + timeout)
@@ -566,17 +618,18 @@ class OwnedFixture:
             raise
         if method != "GET" and (code == 0 or code >= 500):
             self.uncertain_mutation(f"/v1/sandboxes/{sid}/files", "file_write")
-        self.observe({"kind": "files", "method": method, "status": code,
+        self.observe({"kind": "files", "operation": "write" if method == "PUT" else
+                      "range" if "&offset=" in suffix else "read_all", "method": method, "status": code,
                       "body_sha256": hashlib.sha256(body).hexdigest(),
-                      "headers": {k: headers.get(k) for k in
-                                  ("content-length", "x-pt-mode", "x-total-bytes", "x-pt-eof")}})
+                      "headers": _header_summary(headers), "api_code": _error_code(body) if code >= 400 else None})
         self.guard.check()
         return code, body, headers
 
     def put(self, sid, path, data, mode=0o640):
-        code, _, _ = self.raw(sid, "PUT", "?path=" + g.q(path) + f"&mode={mode:04o}", data)
+        code, body, _ = self.raw(sid, "PUT", "?path=" + g.q(path) + f"&mode={mode:04o}", data)
         if code != 200:
-            raise Mismatch("file_write_contract")
+            raise Mismatch("file_write_contract", operation="write", expected={"http": 200, "bytes": len(data), "mode": mode},
+                           observed={"http": code, "code": _error_code(body), "response": _content_summary(body)})
 
     def reset(self, sid):
         return self.guest(sid, "import json,os,shutil\n" + f"root={self.root!r}\n"
@@ -596,35 +649,60 @@ class OwnedFixture:
             "print(json.dumps(entries))")
         self.observe({"kind": "inventory", "sha256": _hash(actual)})
         if _metadata_differences(manifest, actual):
-            raise Mismatch("metadata_or_inventory")
+            expected = {rel: {k: entry[k] for k in ("kind", "mode")} |
+                        ({"size": len(entry["data"])} if entry["kind"] == "file" else {})
+                        for rel, entry in manifest.items()}
+            observed = {"inventory_sha256": _hash(actual),
+                        "entries": len(actual) if isinstance(actual, dict) else None, "expected_paths": {}}
+            for rel, entry in expected.items():
+                metadata = actual.get(rel) if isinstance(actual, dict) else None
+                summary = None
+                if isinstance(metadata, dict):
+                    summary = {}
+                    for key in entry:
+                        value = metadata.get(key)
+                        if key == "kind":
+                            summary[key] = value if value in ("dir", "file", "other") else _content_summary(value)
+                        else:
+                            summary[key] = _exit_summary(value)
+                observed["expected_paths"][rel] = summary
+            raise Mismatch("metadata_or_inventory", operation="inventory", expected=expected, observed=observed)
         verified = 0
         for rel, entry in manifest.items():
             if entry["kind"] != "file":
                 continue
             code, body, headers = self.raw(sid, "GET", "?path=" + g.q(self.root + "/" + rel))
             if code != 200 or body != entry["data"]:
-                raise Mismatch("file_bytes")
-            if headers.get("content-length") != str(len(entry["data"])) or headers.get("x-pt-mode") != f"{entry['mode']:o}":
-                raise Mismatch("file_headers")
+                raise Mismatch("file_bytes", operation="read_all", expected={"http": 200, "body": _content_summary(entry["data"])},
+                               observed={"http": code, "code": _error_code(body) if code >= 400 else None,
+                                         "body": _content_summary(body), "headers": _header_summary(headers)})
+            if (headers.get("content-length") not in (None, str(len(entry["data"])))
+                    or headers.get("x-pt-mode") != f"{entry['mode']:o}"):
+                raise Mismatch("file_headers", operation="read_all",
+                               expected={"content-length_if_present": str(len(entry["data"])), "x-pt-mode": f"{entry['mode']:o}"},
+                               observed={"http": code, "headers": _header_summary(headers)})
             verified += len(body)
         self.metrics["verified_bytes"] = self.metrics.get("verified_bytes", 0) + verified
         self.metrics["verified_checkpoints"] = self.metrics.get("verified_checkpoints", 0) + 1
 
     def cycle(self, sid):
-        code, _, _ = self.bound.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {})
+        code, body, _ = self.bound.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {})
         if code not in (200, 202):
-            raise Mismatch("stop_contract")
+            raise Mismatch("stop_contract", operation="stop", expected={"http": [200, 202]},
+                           observed={"http": code, "code": _error_code(body)})
         self.bound.wait_state(sid, {"stopped"})
-        code, _, _ = self.bound.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {})
+        code, body, _ = self.bound.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {})
         if code not in (200, 202):
-            raise Mismatch("start_contract")
+            raise Mismatch("start_contract", operation="start", expected={"http": [200, 202]},
+                           observed={"http": code, "code": _error_code(body)})
         self.bound.wait_state(sid, {"running"})
 
     def snapshot(self, sid):
         code, body, _ = self.bound.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
         snap = body.get("id") if isinstance(body, dict) else None
         if code not in (200, 202) or (sid, snap) not in self.snapshots:
-            raise Mismatch("snapshot_contract")
+            raise Mismatch("snapshot_contract", operation="snapshot", expected={"http": [200, 202], "owned_snapshot": True},
+                           observed={"http": code, "code": _error_code(body), "owned_snapshot": (sid, snap) in self.snapshots})
         return snap  # Bound response validation already proved this new source-scoped row is listed.
 
     def branch(self, sid, operation, snap=None):
@@ -635,9 +713,11 @@ class OwnedFixture:
                                      {"snapshot_id": snap} if snap else {})
         child = body.get("id") if isinstance(body, dict) else None
         if code not in (200, 201, 202) or child not in self.owned or child == sid:
-            raise Mismatch("branch_contract")
+            raise Mismatch("branch_contract", operation=operation, expected={"http": [200, 201, 202], "distinct_owned_child": True},
+                           observed={"http": code, "code": _error_code(body), "distinct_owned_child": child in self.owned and child != sid})
         if snap and body.get("snapshot_id") != snap:
-            raise Mismatch("named_snapshot_identity")
+            raise Mismatch("named_snapshot_identity", operation=operation, expected={"requested_snapshot": True},
+                           observed={"requested_snapshot": False})
         self.bound.wait_state(child, {"running"})
         return child
 
@@ -646,9 +726,12 @@ class OwnedFixture:
         if code in (200, 202) and isinstance(body, dict) and body.get("id") != sid:
             self.uncertain_mutation(f"/v1/sandboxes/{sid}/restore", "restore")
             self.identity_failure = "ownership_response_identity"
-            raise Mismatch(self.identity_failure)
+            raise Mismatch(self.identity_failure, operation="restore", expected={"source_identity": True},
+                           observed={"http": code, "source_identity": False})
         if code not in (200, 202) or not isinstance(body, dict) or body.get("snapshot_id") != snap:
-            raise Mismatch("restore_contract")
+            raise Mismatch("restore_contract", operation="restore", expected={"http": [200, 202], "requested_snapshot": True},
+                           observed={"http": code, "code": _error_code(body),
+                                     "requested_snapshot": isinstance(body, dict) and body.get("snapshot_id") == snap})
         self.bound.wait_state(sid, {"running"})
 
     def cleanup(self, *, boxes=(), snapshots=(), roots=()):
@@ -784,11 +867,16 @@ def _ranges(fixture, sid, params):
         try:
             refusal = json.loads(body)
         except ValueError:
-            raise Mismatch("range_refusal") from None
+            raise Mismatch("range_refusal", operation="range", expected={"http": 416, "machine_code": True},
+                           observed={"http": code, "body": _content_summary(body)}) from None
         if not isinstance(refusal, dict) or not isinstance(refusal.get("code"), str):
-            raise Mismatch("range_refusal")
+            raise Mismatch("range_refusal", operation="range", expected={"http": 416, "machine_code": True},
+                           observed={"http": code, "body": _content_summary(body)})
     elif code != 206 or body != expected or headers.get("x-total-bytes") != str(n) or headers.get("x-pt-eof") != str(offset + len(expected) >= n).lower():
-        raise Mismatch("range_bytes_or_eof")
+        raise Mismatch("range_bytes_or_eof", operation="range",
+                       expected={"http": 206, "offset": offset, "limit": limit, "body": _content_summary(expected),
+                                 "x-total-bytes": str(n), "x-pt-eof": str(offset + len(expected) >= n).lower()},
+                       observed={"http": code, "body": _content_summary(body), "headers": _header_summary(headers)})
     fixture.metrics["verified_checkpoints"] += 1
     fixture.metrics["verified_bytes"] += len(expected)
 
@@ -818,11 +906,20 @@ def _execution(fixture, sid, params):
     code, body, _ = fixture.bound.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": command, "timeout_ms": 10000})
     value = (body.get("result") or body) if isinstance(body, dict) else {}
     if code != 200 or value.get("exit_code", value.get("exitCode")) != params["exit_code"]:
-        raise Mismatch("exec_exit")
-    if value.get("stdout") != stdout + env or value.get("stderr") != stderr:
-        raise Mismatch("exec_streams_or_env")
+        raise Mismatch("exec_exit", operation="exec", expected={"http": 200, "exit_code": params["exit_code"]},
+                       observed={"http": code, "code": _error_code(body) if code >= 400 else None,
+                                 "exit_code": _exit_summary(value.get("exit_code", value.get("exitCode")))})
+    # invm-agent's resp uses omitempty for stdout/stderr, not for exit_code.
+    # Default only absent fields: null, wrong types and any lost nonempty bytes fail.
+    actual_stdout, actual_stderr = value.get("stdout", ""), value.get("stderr", "")
+    if actual_stdout != stdout + env or actual_stderr != stderr:
+        raise Mismatch("exec_streams_or_env", operation="exec",
+                       expected={"stdout": _content_summary(stdout + env), "stderr": _content_summary(stderr)},
+                       observed={"stdout": _content_summary(actual_stdout), "stderr": _content_summary(actual_stderr)})
     if value.get("truncated") or value.get("stdout_truncated") or value.get("stderr_truncated") or value.get("timed_out"):
-        raise Mismatch("exec_incomplete")
+        raise Mismatch("exec_incomplete", operation="exec", expected={"complete": True},
+                       observed={key: bool(value.get(key)) for key in
+                                 ("truncated", "stdout_truncated", "stderr_truncated", "timed_out")})
     fixture.metrics["verified_bytes"] = len((stdout + env + stderr).encode())
     fixture.metrics["verified_checkpoints"] = 1
 
@@ -882,6 +979,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
                           cancel, request_timeout)
     started = time.time()
     status, category, detail = "pass", None, "client oracle verified"
+    failure_evidence = None
     before_boxes, before_snaps = set(fixture.owned), set(fixture.snapshots)
     sid = None
     try:
@@ -909,10 +1007,20 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
     except FileRequestFailure as e:
         status, category, detail = "error", e.request_error_kind, "file transport incomplete; no correctness credit"
     except Fail as e:
-        status, category, detail = "fail", getattr(e, "category", "contract"), "independent oracle or platform contract rejected evidence"
+        failure_evidence = getattr(e, "evidence", None)
+        if failure_evidence is None or failure_evidence["expected"] is None:
+            last = fixture.events[-1] if fixture.events else {}
+            failure_evidence = {"operation": last.get("operation", getattr(e, "category", "contract")),
+                                "expected": {"contract": getattr(e, "category", "contract")},
+                                "observed": {key: last[key] for key in
+                                             ("method", "status", "api_code", "response_sha256") if key in last}}
+        status, category = "fail", getattr(e, "category", "contract")
+        detail = json.dumps(failure_evidence, sort_keys=True, separators=(",", ":"))
     except Exception:
         status, category, detail = "error", "execution", "case execution failed; no correctness credit"
     finally:
+        # Capture before cleanup requests obscure the actual case observation.
+        request_evidence = [event for event in fixture.events if event["kind"] in ("json", "files")][-8:]
         if fixture.pending:
             fixture.quarantined = True
         slots = set(fixture.slots.values())
@@ -927,7 +1035,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
     if cleanup["status"] != "pass":
         if status != "fail":
             status, category = "error", "cleanup"
-        detail = "cleanup unproven; no passing credit"
+        detail += "; cleanup unproven; no passing credit"
     if fixture.identity_failure:
         status, category, detail = "fail", fixture.identity_failure, "response identity contradicts independently owned resource inventory"
     finished = time.time()
@@ -936,6 +1044,8 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
             "oracle_id": descriptor["oracle_id"], "definition_sha256": descriptor["definition_sha256"],
             "rep": rep, "status": status, "t": [started, finished], "metrics": metrics,
             "detail": detail, "failure_category": category, "executed": fixture.executed,
+            "failure_evidence": failure_evidence,
+            "request_evidence": request_evidence,
             "oracle_verified": status == "pass", "cleanup": cleanup,
             "evidence_sha256": _hash({"observations": fixture.events, "status": status,
                                       "definition_sha256": descriptor["definition_sha256"]})}

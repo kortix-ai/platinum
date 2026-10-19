@@ -1,6 +1,9 @@
 #!/bin/sh
 # Ship the board alone, or the full loop kit, to the existing observability sandbox.
 # Usage: deploy-panel.sh [board|sim|live] [extra loop env as K=V ...]
+# Optional LOADLAB_BASELINE_URL selects the read-only native viewer by default.
+# Its private $PANEL_SCRATCH/.loadlab-baseline-token is installed mode 600 at
+# /root/.loadlab-baseline-token; only that file path enters the board environment.
 set -e
 MODE="${1:-sim}"; shift 2>/dev/null || true
 S=${PANEL_SCRATCH:?set PANEL_SCRATCH to a private dir holding prod-panel-pass.txt}
@@ -61,6 +64,12 @@ if [ -s "$S/.loadlab-token" ]; then
 else
   echo "loadlab token not on the bench CP yet: the Load Lab page will say the engine token is missing" >&2
 fi
+# The live native baseline uses a distinct disk-only viewer, even without canonical credentials.
+if [ -n "${LOADLAB_BASELINE_URL:-}" ]; then
+  [ -s "$S/.loadlab-baseline-token" ] || { echo "missing private baseline viewer token" >&2; exit 1; }
+  retry pt --profile prod sandbox cp "$S/.loadlab-baseline-token" "$SB:/root/.loadlab-baseline-token" >/dev/null
+  retry pt --profile prod sandbox exec "$SB" 'chmod 600 /root/.loadlab-baseline-token'
+fi
 python3 - "$S" "$MODE" "$@" <<'EOF'
 import json, os, shlex, sys
 S, mode, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -83,6 +92,8 @@ board = {**base, "BENCH_USER": "admin", "BENCH_PASS": pw, "PORT": "8080",
          "LOADLAB_URL": "http://78.232.61.137:8090/v1", "LOADLAB_TOKEN_FILE": "/root/.loadlab-token",
          "LOADLAB_CAMPAIGN_URL": os.environ.get("LOADLAB_CAMPAIGN_URL", ""),
          "LOADLAB_CAMPAIGN_TOKEN_FILE": "/root/.loadlab-campaign-token",
+         "LOADLAB_BASELINE_URL": os.environ.get("LOADLAB_BASELINE_URL", ""),
+         "LOADLAB_BASELINE_TOKEN_FILE": "/root/.loadlab-baseline-token",
          "BENCH_FIDELITY_NOTE": "The test machine is an AMD EPYC 8024P (the same family as production's 8434P) with 8 cores, 64 GB of memory and fast NVMe disks, "
                                 "running production's kernel and code. Create times were the same from 8 to 32 cores, and a 32-core version matched production on all 7 compared steps. "
                                 "Its host is empty while production hosts carry hundreds of sandboxes, so its times run about 15-20% below production's and do not show production's rare multi-second delays. "

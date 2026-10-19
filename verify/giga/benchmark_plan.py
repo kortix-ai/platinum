@@ -119,10 +119,13 @@ def instrument_sha256():
     return value
 
 
-def journey_definition():
-    """One homogeneous full client journey, bound to its actual runner/helper code."""
+def journey_definition(*, instrument=None):
+    """Bind the homogeneous journey to its recorded producer, not a later viewer."""
     policy = benchmark_catalog.describe()["decision"]
-    instrument = instrument_sha256()
+    instrument = instrument_sha256() if instrument is None else instrument
+    if not isinstance(instrument, str) or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", instrument):
+        raise ValueError("journey definition requires an actual producer instrument SHA256")
+    instrument = instrument.removeprefix("sha256:")
     definition = {"journey_id": policy["journey_id"], "oracle_id": ORACLE_ID,
                   "instrument_sha256": instrument}
     digest = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
