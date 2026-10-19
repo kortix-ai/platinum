@@ -629,6 +629,16 @@ func voldPids() []int {
 			continue
 		}
 		cmdline, err := procCmdline(strconv.Itoa(pid)) // bounded: a wedged task must not hang the scan (procread.go)
+		if errors.Is(err, errProcExiting) {
+			// Mid-exit, so its cmdline is not read. comm already says it is this
+			// binary, and the agent's only other copy of itself is this
+			// process: it is a daemon that has not let go of its devices yet.
+			// Keep waiting for it (volKillStrayDaemons) until it is a zombie.
+			if state, _, ok := procStatusOf(strconv.Itoa(pid)); ok && state != 'Z' && state != 'X' && state != 'x' {
+				out = append(out, pid)
+			}
+			continue
+		}
 		if err != nil {
 			continue
 		}
