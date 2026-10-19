@@ -19,7 +19,9 @@ export function orderVersions(versions: any[]): any[] {
 /** What an activation means for the cells that are running right now. */
 export function activationHint(name: string, r: any): string {
   const n = Array.isArray(r?.cells) ? r.cells.length : 0;
+  // restart_required is true only from a control plane older than celld 0.6.
   if (r?.restart_required && n) return `${name} → ${r.version} — restart ${n} cell${n === 1 ? '' : 's'} to load it (celld reads the version at boot)`;
+  if (n) return `${name} → ${r?.version} — ${n} running cell${n === 1 ? '' : 's'} adopt${n === 1 ? 's' : ''} it within 30 s`;
   return `${name} → ${r?.version}`;
 }
 
@@ -350,7 +352,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
       : null,
 
     detail?.version && running > 0
-      ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'celld 0.3.0 reads the active version when a cell boots: after activating a new version, stop and start the cells above to load it.')
+      ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'Running cells adopt the active version within 30 s, without a restart. A cell created on a template older than celld 0.6 loads it only when it boots.')
       : null,
   );
   return h(Drawer, { title: 'Worker details', subtitle: name, onClose, width: 'min(980px, 92vw)' }, body);

@@ -85,11 +85,15 @@ test('versions list newest first; on equal timestamps the active version comes f
   assert.deepEqual(out.map((v) => v.version), ['cccccccccccccccc', 'bbbbbbbbbbbbbbbb', 'aaaaaaaaaaaaaaaa', 'dddddddddddddddd']);
 });
 
-test('an activation with running cells says how many to restart; without any, just the version', () => {
+test('an activation says what running cells will do; without any, just the version', () => {
+  // celld 0.6: cells adopt the pointer in place.
+  assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [{ id: 'a' }, { id: 'b' }] }),
+    'shop → 5e515fcb2b5f8958 — 2 running cells adopt it within 30 s');
+  assert.match(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [{ id: 'a' }] }), /1 running cell adopts it/);
+  assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [] }), 'shop → 5e515fcb2b5f8958');
+  // An older control plane still says restart, and the page still passes that on.
   assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: true, cells: [{ id: 'a' }, { id: 'b' }] }),
     'shop → 5e515fcb2b5f8958 — restart 2 cells to load it (celld reads the version at boot)');
-  assert.match(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: true, cells: [{ id: 'a' }] }), /restart 1 cell to/);
-  assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [] }), 'shop → 5e515fcb2b5f8958');
 });
 
 const rows = [

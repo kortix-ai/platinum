@@ -34,24 +34,24 @@ Each entry carries `key`, `label`, `status`, `description`, and `capabilities`. 
 Set `runtime` when you create a sandbox. Omit it for a `microvm`.
 
 ```ts
-const sbx = await client.sandboxes.create({ template: "pt-base", runtime: "cell" });
+const sbx = await client.sandboxes.create({ template: "pt-celld", runtime: "cell", worker: "my-worker" });
 ```
 
 ```python
-sbx = client.sandboxes.create(template="pt-base", runtime="cell")
+sbx = client.sandboxes.create(template="pt-celld", runtime="cell", worker="my-worker")
 ```
 
 ```bash
-pt sandbox create -t pt-base --runtime cell
+pt sandbox create -t pt-celld --runtime cell --worker my-worker
 ```
 
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"template":"pt-base","runtime":"cell"}'
+  -d '{"template":"pt-celld","runtime":"cell","worker":"my-worker"}'
 ```
 
-The response carries `runtime`. An unknown runtime is a `400`. A runtime that is registered but disabled in this environment is a `501` with `code: runtime_not_enabled`.
+The response carries `runtime`. An unknown runtime is a `400`. A runtime that is registered but disabled in this environment is a `501` with `code: runtime_not_enabled`. A cell runs the `pt-celld` template and needs a `worker` (`400 worker_required`).
 
 ## Filter by runtime
 
@@ -87,14 +87,38 @@ A cell reads one deployment from the root of its storage prefix, so the org pref
 
 ## Deploying a Worker
 
-No storage credentials. Build the module (esbuild, as wrangler does), then:
+A Worker is a Cloudflare Workers project — its own `wrangler.jsonc`, unmodified — deployed with **stock `celld deploy`** (celld 0.6.2): Durable Objects, KV, R2, D1, Queues, Workflows, static assets, cron triggers, service bindings, Worker Loaders, Python and Wasm modules, `vars`.
+
+```bash
+pt worker deploy ./my-worker                    # runs celld deploy for you (celld + esbuild on PATH, or PT_CELLD)
+```
+
+`pt worker deploy` asks for a short-lived S3 credential for that one Worker's folder and hands it to celld in the environment:
+
+```
+POST /v1/workers/<name>/storage-credentials   { ttl_seconds? }
+  → { access_key_id, secret_access_key, region, endpoint, bucket: "s3://<name>", expires_at }
+```
+
+so any celld tooling works against it — `celld deploy`, `celld r2 get|put|list|delete`, `celld cell list`, `celld cell gc --dry-run`:
+
+```bash
+eval "$(pt worker credentials my-worker --env)"
+celld deploy ./my-worker --bucket s3://my-worker --endpoint "$ENDPOINT" --region platinum
+```
+
+The endpoint (`/v1/worker-storage`) speaks S3 for `orgs/<org>/workers/<name>/` only: the folder a cell created with `worker: <name>` boots from. A deploy moves the Worker's pointer, and running cells adopt the new version **in place within 30 s** — requests in flight finish on the old one.
+
+A Worker's values are `vars` in its wrangler config. A cell refuses `CELLD_VAR_*` in `envVars` (`400 runtime_env_removed`): celld 0.5+ will not start with one, and a fleet runs one deployment, so there is no per-cell value. A value that differs per cell belongs in its own Worker, or in the request.
+
+### Without celld: the one-module upload
 
 ```
 POST /v1/workers/<name>/versions      multipart: bundle=<index.js>, manifest=<json>
   → { version, script_name, prefix }  version = first 16 hex of sha256(bundle)
 POST /v1/workers/<name>/activate      { "version": "…" }
-  → { cells: [...], restart_required: true }
-GET  /v1/workers · GET /v1/workers/<name>
+  → { cells: [...], restart_required: false }
+GET  /v1/workers · GET /v1/workers/<name> · GET /v1/workers/<name>/versions
 ```
 
-The manifest is celld's: `script_name` (the wrangler `name`), `main_module`, `do_classes`, `sqlite_classes`, and `raw_metadata` (the wrangler `bindings`, `compatibility_date`, `migrations`). The control plane writes `deploy/<script>/<version>/{index.js,manifest.json}` and, on activate, the two `current.json` pointers under `orgs/<org>/workers/<name>/` — the folder a cell created with `worker: <name>` boots from. On celld 0.3.0 a cell loads a deployment at startup, so activate names the cells to stop/start; 0.4.0 adopts the pointer in place.
+It carries one built module and the bindings the manifest can express — Durable Objects, services and string `vars` (`manifestFromWrangler`, pinned against manifests celld 0.6.2 wrote). A config that declares anything else (`kv_namespaces`, `r2_buckets`, `queues`, `workflows`, `d1_databases`, `assets`, `triggers`, `worker_loaders`, `containers`, `define`, `rules`) is refused by name rather than deployed without it; use celld.
