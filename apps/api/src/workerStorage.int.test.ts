@@ -34,8 +34,9 @@ async function call(c: { accessKeyId: string; secretAccessKey: string }, method:
   const aws = new AwsClient({ ...c, region: WORKER_STORAGE_REGION, service: 's3' });
   // A server-side Request carries Content-Length; a constructed one does not,
   // and S3 (so the endpoint) needs it on a PUT. celld always sends it.
-  const len = init.body === undefined ? {} : { 'content-length': String(typeof init.body === 'string' ? Buffer.byteLength(init.body) : init.body.byteLength) };
-  const req = await aws.sign(BASE + path, { method, body: init.body, headers: { ...init.headers, ...len } });
+  const headers: Record<string, string> = { ...init.headers };
+  if (init.body !== undefined) headers['content-length'] = String(typeof init.body === 'string' ? Buffer.byteLength(init.body) : init.body.byteLength);
+  const req = await aws.sign(BASE + path, { method, body: init.body, headers });
   return handleWorkerStorage(req);
 }
 const raw = (k: string) => `orgs/${orgId}/workers/shop/${k}`;

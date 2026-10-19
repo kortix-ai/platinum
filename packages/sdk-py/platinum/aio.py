@@ -1230,6 +1230,12 @@ class _AsyncWorkers:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
 
+    async def storage_credentials(self, name: str, *, ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A short-lived S3 credential for this worker's folder, for stock celld tooling."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/storage-credentials",
+            json={"ttl_seconds": ttl_seconds} if ttl_seconds else {}))
+
     async def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
         from . import manifest_from_wrangler
         v = await self.deploy_version(name, bundle=bundle, manifest=manifest_from_wrangler(wrangler))
