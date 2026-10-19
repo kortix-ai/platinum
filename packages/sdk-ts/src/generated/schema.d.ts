@@ -3436,7 +3436,12 @@ export interface operations {
                         commits_per_minute?: number;
                         /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
                         max_stored_bytes?: number | null;
+                        /** @description Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count. */
                         max_mounts_per_sandbox?: number;
+                        /** @description Mounts per sandbox of any share. */
+                        max_total_mounts_per_sandbox?: number;
+                        /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
+                        node_share?: boolean;
                         subdir_max_bytes?: number;
                         used_volumes: number;
                     };
