@@ -97,8 +97,8 @@ const flows: Flow[] = [
     id: "eval-honesty",
     journey: "Compare candidate and control without accepting incomplete, gamed or correctness-untested performance wins",
     surfaces: ["rest", "host"], suites: ["eval-honesty"],
-    edgeCases: ["missing weighted workload cannot be renormalized away", "absent client samples cannot confirm host-only speedups", "duplicate or invalid observations do not become clean evidence", "A/A calibration must use complete same-build same-kernel cohorts", "a nonwinning scorecard cannot stop early as a win", "missing/error/mismatched correctness controls remain unproven", "candidate-only retry cannot overwrite the first correctness failure", "historical exam receipts keep their original semantics"],
-    gap: "Offline synthetic falsification proves evaluator refusal logic, not fresh live noise calibration; a new exam still needs independent same-build A/A receipts on an isolated target.",
+    edgeCases: ["missing weighted workload cannot be renormalized away", "absent client samples cannot confirm host-only speedups", "duplicate or invalid observations do not become clean evidence", "A/A calibration must use complete same-build same-kernel cohorts", "a nonwinning scorecard cannot stop early as a win", "missing/error/mismatched correctness controls remain unproven", "candidate-only retry cannot overwrite the first correctness failure", "historical exam receipts keep their original semantics", "historical replay pairs sharing observations are not independent trials", "missing/malformed dashboard receipts remain unavailable instead of passing"],
+    gap: "Offline falsification and historical replay are not fresh live noise calibration; independent same-build A/A receipts remain required. The external operator panel is not a Development dashboard recorder flow; it was manually checked for malformed/missing records and escaped labels, but has no permanent browser suite.",
   },
   {
     id: "ci-ephemeral-jobs",

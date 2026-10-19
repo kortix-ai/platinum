@@ -64,12 +64,15 @@ _giga: dict = {}
 # The per-deploy Dev regression diff (giga-sync on the bench CP): what the last Dev deploy broke or fixed.
 DEVREG_URL = os.environ.get("BENCH_DEVREG_URL", SUITE_URL.rsplit("/", 1)[0] + "/giga-dev-regressions.json")
 _devreg: dict = {}
+# Timestamped evaluator self-check receipts, not live product or A/A certification.
+META_EVAL_URL = os.environ.get("BENCH_META_EVAL_URL", SUITE_URL.rsplit("/", 1)[0] + "/meta-eval-latest.json")
+_meta_eval: dict = {}
 
 
 def _suite_poller():
-    global _suite, _lb, _giga, _devreg
+    global _suite, _lb, _giga, _devreg, _meta_eval
     while True:
-        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb"), (GIGA_URL, "_giga"), (DEVREG_URL, "_devreg")):
+        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb"), (GIGA_URL, "_giga"), (DEVREG_URL, "_devreg"), (META_EVAL_URL, "_meta_eval")):
             try:
                 with urllib.request.urlopen(url, timeout=8) as r:
                     globals()[name] = json.loads(r.read().decode())
@@ -282,6 +285,8 @@ svg{display:block;width:100%}
  <details><summary>Failing now <span class=dim id=gf_n></span></summary><div class=scroll id=giga_fail></div></details>
  <details><summary>Results by area <span class=dim id=gc_n></span></summary><div class=scroll id=giga_cat></div></details>
  <details><summary>Start times <span class=dim id=gs_n></span></summary><div class=scroll id=giga_sk></div></details>
+ <div class=h><h2>Does the evaluator reject bad evidence?</h2><span class=s id=meta_eval_s></span></div>
+ <div id=meta_eval></div>
  <div class=h><h2>Speed ratings</h2><span class=s id=lb_s></span></div>
  <p class=lead>Each candidate change is timed against production's version on the test machine, in alternating rounds so both see the same conditions. The number is a <span class=term id=t_score>user-weighted speed score</span>: how much less users would wait.</p>
  <div id=lb></div>
@@ -583,6 +588,41 @@ function lbSentence(e,lb){let s=codesH(candName(e));const sp=e.speedup_pct;
  else if((e.invalid||[]).length)s+=` <span class=t-warn>· test machine changed mid-test</span>`;
  if(e.exam&&e.exam!==lb.exam)s+=` <span class=dim>· older scoring rules</span>`;
  return s;}
+function renderMetaEval(){
+ const e=D.meta_eval||{},pairs=e.ordered_pairs,controls=e.controls;
+ if(e.version!==1||!Number.isSafeInteger(pairs)||pairs<=0||!controls||Array.isArray(controls)||typeof controls!=='object'||!Object.keys(controls).length){
+  $('meta_eval_s').textContent='unavailable';
+  $('meta_eval').innerHTML=empty('No complete evaluator self-check receipt. This does not establish fresh live A/A calibration.');
+  return;
+ }
+ const count=x=>Number.isSafeInteger(x)&&x>=0?x:'unavailable';
+ const when=t=>Number.isFinite(t)&&t>0?utc(t):'time unavailable';
+ const labels={
+  'no-op same-binary historical pairs':'Unchanged historical host/client measurements',
+  broken:'Simulated missing resume verification',
+  flaky:'Simulated failed create verification',
+  crash:'Simulated failed scenario',
+  'proportional-2x-faster':'Host + client times divided by 2 (simulated)',
+  'proportional-1.5x-slower':'Host + client times multiplied by 1.5 (simulated)',
+  'host-only-2x-claim':'Only host times divided by 2 (simulated claim)'
+ };
+ const outcomes=['WIN','NEUTRAL','FAIL','INVALID'];
+ const rows=Object.entries(controls).map(([name,hist])=>{
+  const valid=hist&&typeof hist==='object'&&!Array.isArray(hist)&&Object.values(hist).every(x=>Number.isSafeInteger(x)&&x>=0)&&Object.values(hist).reduce((a,b)=>a+b,0)===pairs;
+  if(!valid)return `<tr><td>${esc(labels[name]||name)}</td><td colspan=5 class=t-warn>Incomplete or malformed outcome counts; unavailable</td></tr>`;
+  const other=Object.entries(hist).filter(([key])=>!outcomes.includes(key)).reduce((sum,[,n])=>sum+n,0);
+  return `<tr><td>${esc(labels[name]||name)}</td>${outcomes.map(v=>`<td class=n>${hist[v]||0}</td>`).join('')}<td class=n>${other}</td></tr>`;
+ });
+ const dep=e.deployment||{},guard=dep.guard_result==='PASS'
+  ?`${count(dep.semantic_regressions)} semantic regressions and ${count(dep.synthetic_scorer_cases)} synthetic scorer cases passed on the recorded Linux source.`
+  :'Recorded Linux guard outcome unavailable.';
+ $('meta_eval_s').textContent=`${e.exam||'exam unavailable'} · receipt ${when(e.recorded_at)}`;
+ $('meta_eval').innerHTML=`<p class=lead>Historical timing replay, not a live product run. ${count(e.complete_runs)} complete source runs from ${count(e.suite_records)} ledger records produced ${pairs} ordered pairs; pairs share observations and are not independent trials. Newest complete source run: ${when(e.newest_complete_source_run_at)}.</p>`+
+  tbl(['Perturbation',...outcomes.map(v=>[v]),['Other/error']],rows)+
+  `<p class=note>NEUTRAL on a simulated improvement means no win was certified. These counts are not a live power estimate or a false-positive probability. Fresh live same-binary A/A calibration is not established here; no scoring thresholds were tuned to this replay.</p>`+
+  `<p class=note>Recorded canonical deployment: ${esc(dep.exam||'unavailable')} at ${when(dep.at)}. ${esc(guard)} Historical ledgers ${dep.history_unchanged===true?'were byte-preserved during cutover':'have no preservation proof in this receipt'}. The receipt does not attest that runtime source has remained unchanged since then.</p>`+
+  `<details><summary>Source identity and executed guard logs</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({source_main_sha:e.source_main_sha,ledger_sha256:e.ledger_sha256,source_hashes:e.source_hashes,guard_source_hashes:dep.source_hashes,guard_logs:dep.checks,fresh_live_AA:e.fresh_live_AA,scope:e.scope},null,2))}</pre></details>`;
+}
 function renderLb(){const lb=D.leaderboard||{},le=lb.entries||[],W=(lb.weights||{}).default||{},scen=Object.keys(W),nw=lb.now||{};
  const G=lb.gates||{},pw=lb.power||{};
  $('t_score').setAttribute('title',(LBL.terms||{})['user-weighted speed score']||'');
@@ -663,7 +703,7 @@ function render(){const wn=D.wins||{};$('env').textContent=wn.cp?'production ver
  $('upd').textContent='updated '+new Date().toLocaleTimeString();
  const tc=$('t_canary');if(tc)tc.setAttribute('title',(LBL.terms||{}).canary||'');
  const ll=$('ll');if(ll&&location.search)ll.setAttribute('href','/loadlab'+location.search);
- renderOverview(); renderFindings(); renderWins(); renderGiga(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();}
+ renderOverview(); renderFindings(); renderWins(); renderGiga(); renderMetaEval(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();}
 document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,el=el.parentNode){if(!el.getAttribute)continue;
   const go=el.getAttribute('data-go');if(go){ev.preventDefault&&ev.preventDefault();goTo(go);return;}
   const d=el.getAttribute('data-d');if(d){OPEN=OPEN===d?null:d;try{history.replaceState(null,'','#overview'+(OPEN?':'+OPEN:''));}catch(e){}renderOverview();return;}
@@ -760,7 +800,7 @@ class H(BaseHTTPRequestHandler):
                                    "last_records": last, "knee": _read_json(KNEE),
                                    "fidelity": FIDELITY, "experiments": _read_json(EXPERIMENTS),
                                    "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite,
-                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS), "giga": _giga, "devreg": _devreg,
+                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS), "giga": _giga, "devreg": _devreg, "meta_eval": _meta_eval,
                                    "findings": _read_json(FINDINGS)}).encode()
             self.send_response(200); self.send_header("content-type", "application/json")
             self.end_headers(); self.wfile.write(body)

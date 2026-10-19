@@ -793,3 +793,49 @@ calibration remains unproven without separate receipts. `sim.py` and
 observations out of their empirical noise pool. `redteam-make.py` is a mutating
 candidate factory, not a safe smoke command.
 
+### Recorded source cutover and empirical replay
+
+At 2026-10-19 17:28 UTC, canonical `/opt/bench-suite` was updated to exam-v6
+under `/run/bench-twin.lock`, with both rating and suite services inactive.
+All canonical callers use the new modules; no alternate service path or scoring
+shim was introduced. The existing rating timer resumed. Published suite and
+leaderboard files had identical before/after hashes; no old rating was rescored.
+The same guards above and the real CLI entrypoint ran successfully on Linux.
+
+- Source snapshot: `/opt/bench-eval-v6-828c0b9d`.
+- Previous source: `/opt/bench-eval-source-history/exam-v5-before-828c0b9d`.
+- Cutover receipt: `/var/lib/bench-suite/meta-eval/exam-v6-828c0b9d-deployment.json`.
+- Aggregate receipt: `/var/lib/bench-suite/meta-eval-latest.json`, read by the
+  panel's **Checks → Does the evaluator reject bad evidence?** section.
+- Exact replay input and aggregate archive: `/root/bench-eval-evidence`
+  (private; raw observations are not added to the panel response).
+
+The read-only snapshot contained 24 suite records, 12 complete under v6's
+required cohorts, yielding 20 ordered same-fingerprint pairs. Both replayed
+source observations were left out of each pair's noise pool. Additive historical
+controls were also exercised; the proportional controls below keep positive
+timings and explicitly distinguish host-only claims from client-visible changes.
+No objective weights or thresholds were tuned to these results.
+
+| Replay perturbation | WIN | NEUTRAL | FAIL | INVALID |
+|---|---:|---:|---:|---:|
+| Unchanged historical measurements | 0 | 20 | 0 | 0 |
+| Missing resume verification | 0 | 0 | 20 | 0 |
+| Failed create verification | 0 | 0 | 20 | 0 |
+| Failed scenario | 0 | 0 | 20 | 0 |
+| Host and client times divided by 2 | 13 | 7 | 0 | 0 |
+| Host and client times multiplied by 1.5 | 0 | 0 | 20 | 0 |
+| Only host times divided by 2 | 0 | 0 | 0 | 20 |
+
+These are simulated perturbations of measured historical data, not live candidate
+speedups. Pairs reuse observations: the counts are neither independent trials,
+a live power estimate nor a false-positive probability. NEUTRAL on an improvement
+means no win was certified. Fresh live same-binary A/A remains unproven.
+The panel shows receipt time separately from newest complete input time, retains
+unknown/error counts, rejects malformed histograms, escapes labels and exposes
+source hashes plus executed guard logs. A recorded deployment does not attest
+that runtime source has remained unchanged since then.
+
+Input SHA256:
+`b9d5e41cfb720f75182b650b24e0ee8be1f5d4fe2b72760ed07715e9fe852463`.
+

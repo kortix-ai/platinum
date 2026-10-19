@@ -100,7 +100,7 @@ produce WIN. This is **deterministic synthetic scorer falsification**, not fresh
 live A/A calibration or live candidate E2E proof. Fresh live calibration remains
 unproven until separate same-binary receipts are supplied.
 
-Executed source identity (SHA256; offline evidence only):
+Executed source identity (SHA256; synthetic and historical-replay evidence, not fresh live A/A):
 
 | Source | SHA256 |
 |---|---|
@@ -108,4 +108,13 @@ Executed source identity (SHA256; offline evidence only):
 | `rate.py` | `5e5d81e083a862fe381b1cb17b4b9bf64377b11c8178ac8985d520fdc706e3e5` |
 | `redteam-sim/sim.py` | `5bdf45b18ef7a32f0fa2476f9225cac8f4ca7a046d88fcde831dd2335f37e755` |
 
+
+The same source subsequently passed the guards on the bench's Linux runtime and
+became canonical exam-v6 without changing historical ledger bytes or timer
+scheduling. Read-only replay of the saved historical corpus and physically
+positive proportional controls is recorded in
+[BENCH.md](BENCH.md#recorded-source-cutover-and-empirical-replay). That section
+contains the actual outcome counts, source/archive locations and dependence
+limits. The live panel reads the aggregate receipt, not invented pass counts;
+missing or malformed evidence is explicitly unavailable.
 
