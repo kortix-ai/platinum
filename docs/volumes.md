@@ -405,7 +405,7 @@ They are not a live shared folder:
 | Stored data per volume, counting history and tags | 4 times its size |
 | Uploads in progress per organization | 4 |
 
-A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`.
+A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`. `node_share` in that answer says whether a mount with share `node` runs node-shared for your organization now; when it is false such a mount runs private and counts toward the private limit. A sandbox create never fails because a `node` mount fell back to private: one past the private limit is created parked (state `parked`, `error` says why) and mounts at a later start that has room.
 
 ## Errors
 

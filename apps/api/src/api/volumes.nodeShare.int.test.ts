@@ -12,7 +12,7 @@ import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { GUEST_NODEFS_CAP, GUEST_VOL_CAP } from '../vol/mounts';
 import { VOL_V_NODE_REPLICA } from '../vol/meta';
-import { sandboxVolumesRoute } from './volumes';
+import { sandboxVolumesRoute, volumesRoute } from './volumes';
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -29,6 +29,7 @@ app.use('*', async (c, next) => {
   await next();
 });
 app.route('/v1/sandboxes', sandboxVolumesRoute);
+app.route('/v1/volumes', volumesRoute);
 
 const attach = (sbx: string, body: Record<string, unknown>) => app.request(`/v1/sandboxes/${sbx}/volumes/_`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -488,3 +489,14 @@ dbTest('node attachments do not count toward the private mount cap; private ones
     expect(r.error).toContain('no room');
   }
 }, 30_000);
+
+dbTest('GET /v1/volumes/limits says whether node share is on for the org, and both caps', async () => {
+  const on = await (await app.request('/v1/volumes/limits')).json() as any;
+  expect(on).toMatchObject({ max_mounts_per_sandbox: 8, max_total_mounts_per_sandbox: 64, node_share: true });
+  await setConfig(K.VOL_NODE_SHARE_DRAIN, true, 'volumes.nodeShare.int');
+  try {
+    expect((await (await app.request('/v1/volumes/limits')).json() as any).node_share).toBe(false);
+  } finally {
+    await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.nodeShare.int');
+  }
+});

@@ -535,11 +535,21 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
     });
   }
   // A node request this host cannot serve runs private: count it here, where
-  // the share is decided. Throwing rolls the create back, replicas included.
+  // the share is decided. Mounts that asked to be private past the cap are
+  // the caller's error (403, the create rolls back). A node request that fell
+  // back never fails the create: past the cap it is inserted parked, still
+  // asking for node, and a later start mounts it where there is room.
   const max = volLimits(orgId).volMaxMountsPerSandbox;
-  const fellBack = values.filter((v) => v.shareFallbackReason);
-  if (values.filter(runsPrivate).length > max) {
-    throw privateMountRefusal(max, fellBack.length ? `${fellBack.length} share "node" mount(s) run private here: ${[...new Set(fellBack.map((v) => v.shareFallbackReason))].join(', ')}` : undefined);
+  const askedPrivate = values.filter((v) => runsPrivate(v) && v.shareRequested !== 'node').length;
+  if (askedPrivate > max) throw privateMountRefusal(max);
+  let room = max - askedPrivate;
+  for (const v of values) {
+    if (!runsPrivate(v) || v.shareRequested !== 'node') continue;
+    if (room > 0) { room--; continue; }
+    Object.assign(v, {
+      state: 'parked', shareEffective: 'node', replicaId: null,
+      error: `no room: the sandbox already has ${max} private mounts (share "node" runs private here: ${v.shareFallbackReason})`,
+    });
   }
   return tx.insert(volumeMounts).values(values).returning();
 }
@@ -762,7 +772,8 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // node request goes back to asking for a node share then.
     if (privateDisks >= maxPrivate && row.state !== 'unflushed' && row.mountPath !== '/') {
       await ex.update(volumeMounts).set({
-        state: 'parked', error: `no room: the sandbox already has ${maxPrivate} private mounts`, updatedAt: new Date(),
+        state: 'parked', updatedAt: new Date(),
+        error: `no room: the sandbox already has ${maxPrivate} private mounts${row.shareFallbackReason ? ` (share "node" runs private here: ${row.shareFallbackReason})` : ''}`,
         ...(row.shareRequested === 'node' ? { shareEffective: 'node', replicaId: null } : {}),
       }).where(eq(volumeMounts.id, row.id));
       continue;
