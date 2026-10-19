@@ -92,6 +92,87 @@ def _sets(spec, bank, summary):
     return executed, passed, failed, local_passed
 
 
+def _blocker_sets(spec, bank, *, canonical, terminal):
+    """Retain diagnostic sets only from an unambiguous identity-matched ledger."""
+    policy = spec.get("dynamic_cases") or {}
+    if (not canonical or bank.get("case_set_id") != dynamic_cases.CASE_SET_ID
+            or bank.get("case_set_sha256") != policy.get("case_set_sha256")
+            or bank.get("case_set_sha256") != dynamic_cases.bank_sha256()):
+        return None
+    rows = bank.get("results")
+    if not isinstance(rows, list):
+        return None
+    definitions = {row["case_id"]: row for row in dynamic_cases.catalog()}
+    coverage = bank.get("coverage")
+    if coverage is not None and (not isinstance(coverage, dict)
+                                 or type(coverage.get("completed")) is not int
+                                 or coverage["completed"] != len(rows)):
+        return None
+    result = {key: set() for key in ("executed", "error", "skipped", "cleanup", "prior_pass_cleanup",
+                                    "prior_known", "prior_missing")}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        cid = row.get("case_id")
+        if not isinstance(cid, str) or cid not in definitions or cid in seen:
+            return None
+        seen.add(cid)
+        if (any(row.get(key) != definitions[cid][key] for key in ("oracle_id", "definition_sha256"))
+                or row.get("status") not in ("pass", "fail", "error", "skip")
+                or type(row.get("executed")) is not bool
+                or type(row.get("rep")) is not int or row["rep"] != 0):
+            return None
+        cleanup = row.get("cleanup")
+        if not isinstance(cleanup, dict) or cleanup.get("status") not in ("pass", "error"):
+            return None
+        blocked = (row.get("failure_category") == "cleanup" or cleanup["status"] != "pass"
+                   or bool(cleanup.get("pending_operations")) or bool(cleanup.get("quarantined"))
+                   or bool(cleanup.get("failure_categories")))
+        prior = row.get("oracle_outcome")
+        if ("oracle_outcome" in row and prior not in ("pass", "fail", "error", "skip")
+                or prior is not None and row["status"] != "error" and prior != row["status"]
+                or prior is not None and row["status"] == "error" and prior != "error"
+                   and (not blocked or prior == "fail")
+                or prior == "pass" and not row["executed"]
+                or row.get("oracle_verified") is True and row["status"] != "pass"):
+            return None
+        if row["executed"]:
+            result["executed"].add(cid)
+        if row["status"] == "error":
+            result["error"].add(cid)
+        if row["status"] == "skip":
+            result["skipped"].add(cid)
+        if blocked:
+            result["cleanup"].add(cid)
+        result["prior_known" if prior is not None else "prior_missing"].add(cid)
+        if prior == "pass" and blocked:
+            result["prior_pass_cleanup"].add(cid)
+    result["authoritative"] = (terminal and isinstance(coverage, dict)
+                               and coverage.get("selected", coverage.get("required")) == len(definitions))
+    return result
+
+
+def _case_blockers(sources, ids):
+    """Non-exclusive unique-ID diagnostics, never a partition of unproven."""
+    valid = [source for source in sources if source is not None]
+    complete = bool(sources) and len(valid) == len(sources) and all(source["authoritative"] for source in valid)
+    availability = "available" if complete else "partial" if valid else "unavailable"
+    def union(key):
+        return set().union(*(source[key] for source in valid)) & ids
+    known, missing = union("prior_known"), union("prior_missing")
+    prior_available = ("available" if complete and known and not missing else
+                       "partial" if known else "unavailable")
+    return {"availability": availability,
+            "error_cases": len(union("error")) if valid else None,
+            "skipped_cases": len(union("skipped")) if valid else None,
+            "unexecuted_cases": len(ids - union("executed")) if complete else None,
+            "cleanup_blocked_cases": len(union("cleanup")) if valid else None,
+            "oracle_passed_cleanup_blocked_cases": len(union("prior_pass_cleanup")) if known else None,
+            "prior_oracle_availability": prior_available,
+            "scope": "Unique identity-matched case IDs in the exact cohort; error, skip and explicit per-record cleanup sets overlap across loads and are not a partition of unproven. Partial counts are lower bounds; unexecuted requires authoritative terminal ledgers for every source. Prior oracle passes require explicit oracle_outcome; missing historical outcomes are unknown, never reconstructed from cleanup text."}
+
+
 _FAMILIES = {
     "ranges": ("File ranges", "Exact bytes at empty, edge and end-of-file boundaries."),
     "mutations": ("File mutations", "Overwrite, append, truncate, rename and deletion against client-owned bytes."),
@@ -145,8 +226,10 @@ def _coverage(root, catalog, definitions):
                        "description": scenario_rows[lid]["resource_hypothesis"], "state": "not_run", "run_id": None,
                        "executed_cases": 0, "passed_cases": 0, "failed_cases": 0, "unproven_cases": len(ids),
                        "qualified": False, "verdict": "UNPROVEN", "reason": "No recorded run for this required load.",
-                       "metrics": [], "source": {}} for lid in required}
+                       "metrics": [], "source": {}, "case_blockers": _case_blockers([None], ids)} for lid in required}
     details = {"loads": list(load_rows.values()), "failures": []}
+    blocker_sources = dict.fromkeys(required)
+    ambiguous = False
     coverage = {"available": True, "defined_cases": len(ids), "required_loads": len(required),
                 "required_observations": len(ids) * len(required), "cohort_id": None, "run_ids": [], "updated_at": None,
                 "scope": "Exact latest correctness-first-tail-v1 nightly manifest; unique cases require all eight canonical loads; standalone suite refs are not live execution."}
@@ -197,6 +280,9 @@ def _coverage(root, catalog, definitions):
                 observed = _sets(spec, bank, summary)
                 canonical = (spec.get("scenario_id") == lid and counts[lid] == 1 and run_counts[rid] == 1
                              and loadlab_variations.payload_sha256(spec) == loadlab_variations.payload_sha256(fixed[lid]))
+                blocker_sources[lid] = _blocker_sets(
+                    spec, bank, canonical=canonical,
+                    terminal=status.get("state") in ("done", "error", "failed", "cancelled", "aborted"))
                 source = (summary.get("evidence") or {}).get("source") or {}
                 declared = manifest.get("benchmark_source") or {}
                 authority = all(isinstance(source.get(key), str) and isinstance(declared.get(key), str)
@@ -257,9 +343,18 @@ def _coverage(root, catalog, definitions):
         return coverage, (executed, passed, failed), details
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         coverage.update(available=False, **dict.fromkeys(_MEASUREMENTS), unavailable_reason=type(exc).__name__ + ": " + str(exc))
+        blocker_sources = dict.fromkeys(required)
         for row in details["loads"]:
             row.update(state="unavailable", qualified=False, executed_cases=None, passed_cases=None, failed_cases=None, unproven_cases=None)
         return coverage, None, details
+    finally:
+        sources = [None] if ambiguous else list(blocker_sources.values())
+        details["case_blockers"] = _case_blockers(sources, ids)
+        details["family_case_blockers"] = {
+            family: _case_blockers(sources, {row["case_id"] for row in definitions if row["family"] == family})
+            for family in _FAMILIES}
+        for lid, row in load_rows.items():
+            row["case_blockers"] = _case_blockers([blocker_sources[lid]], ids)
 
 
 def inventory(root, registry):
@@ -279,7 +374,8 @@ def inventory(root, registry):
     for family, (name, description) in _FAMILIES.items():
         ids = {row["case_id"] for row in definitions if row["family"] == family}
         row = {"id": family, "name": name, "description": description, "defined": len(ids),
-               "executed": None, "passed": None, "failed": None, "unproven": None}
+               "executed": None, "passed": None, "failed": None, "unproven": None,
+               "case_blockers": details["family_case_blockers"][family]}
         if measured is not None:
             executed, passed, failed = measured
             row.update(executed=len(ids & executed), passed=len(ids & passed), failed=len(ids & failed), unproven=len(ids - passed - failed))
@@ -348,6 +444,7 @@ def inventory(root, registry):
             "features": features, "case_families": families, "loads": details["loads"], "failures": details["failures"],
             "load_space": loadlab_variations.catalog(), "case_set": dynamic_cases.metadata(),
             "decision": catalog["decision"], "coverage": coverage, "optimization": optimization,
+            "case_blockers": details["case_blockers"],
             "limitations": ["10,752 executable load definitions are not 10,752 recorded runs.",
                             "528 consumed-input case definitions use five oracle families, not 528 independently authored implementations.",
                             "The shared native bank belongs to the baseline; additive features do not multiply its observations.",

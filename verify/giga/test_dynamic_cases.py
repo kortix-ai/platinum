@@ -279,6 +279,7 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertEqual(row["status"], "pass", row)
         self.assertTrue(row["executed"])
         self.assertTrue(row["oracle_verified"])
+        self.assertEqual(row["oracle_outcome"], "pass")
         self.assertGreater(row["metrics"]["verified_checkpoints"], 0)
         self.assertRegex(row["evidence_sha256"], r"^sha256:[a-f0-9]{64}$")
 
@@ -559,12 +560,67 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["status"], "error", result)
         self.assertEqual(result["results"][0]["failure_category"], "cleanup")
         self.assertFalse(result["results"][0]["oracle_verified"])
+        self.assertEqual(result["results"][0]["oracle_outcome"], "pass")
+        self.assertEqual(result["coverage"]["passing"], 0)
+        self.assertGreater(result["results"][0]["metrics"]["verified_checkpoints"], 0)
+        # The per-case oracle and root cleanup succeeded before final owned
+        # guest deletion failed; neither is final passing qualification.
+        self.assertEqual(result["results"][0]["cleanup"]["status"], "pass")
         self.assertNotIn(unrelated, self.platform.deleted)
         self.assertIn(unrelated, self.ctx.sandboxes)
         self.platform.fault = None
         cleanup = self.fixture.close()
         self.assertEqual(cleanup["status"], "pass")
         self.assertEqual(self.ctx.sandboxes, [unrelated])
+        self.assertEqual(result["results"][0]["status"], "error")
+        self.assertFalse(result["results"][0]["oracle_verified"])
+        self.assertEqual(result["results"][0]["oracle_outcome"], "pass")
+
+    def test_per_case_cleanup_failure_retains_oracle_outcome_in_evidence_digest(self):
+        original = self.ctx._req
+
+        def reject_root_cleanup(method, path, *args, **kwargs):
+            if method == "POST" and path.endswith("/exec"):
+                body = args[0] if args else {}
+                if "print(json.dumps(not os.path.lexists(root)))" in str(body):
+                    self.platform.fault = "cleanup"
+                    return 503, {"code": "offline-cleanup-rejected"}, {}
+            return original(method, path, *args, **kwargs)
+
+        with patch.object(self.ctx, "_req", side_effect=reject_root_cleanup):
+            result = self.run_one(self.case("ranges"))
+        self.assertEqual(result["status"], "error", result)
+        self.assertEqual(result["failure_category"], "cleanup")
+        self.assertEqual(result["oracle_outcome"], "pass")
+        self.assertFalse(result["oracle_verified"])
+        self.assertEqual(result["cleanup"]["status"], "error")
+        self.assertEqual(result["evidence_sha256"], dynamic._hash({
+            "observations": self.fixture.events, "status": "error", "oracle_outcome": "pass",
+            "definition_sha256": result["definition_sha256"]}))
+        self.platform.fault = None
+        self.fixture.close()
+        self.assertEqual(result["status"], "error")
+
+    def test_oracle_failure_is_not_reclassified_as_prior_pass_by_failed_final_cleanup(self):
+        original = self.platform.dispatch
+
+        def corrupt_then_reject_cleanup(method, url, data):
+            if method == "DELETE":
+                self.platform.fault = "cleanup"
+            return original(method, url, data)
+
+        self.platform.fault = "bytes"
+        with patch.object(self.platform, "dispatch", side_effect=corrupt_then_reject_cleanup):
+            result = dynamic.run_cases(self.ctx, [self.case("ranges")["case_id"]],
+                                       fixture=self.fixture, cleanup_s=1, per_case_s=15)
+        row = result["results"][0]
+        self.assertEqual(row["status"], "fail", result)
+        self.assertEqual(row["oracle_outcome"], "fail")
+        self.assertFalse(row["oracle_verified"])
+        self.assertEqual(result["cleanup"]["status"], "error")
+        self.assertEqual(result["coverage"]["passing"], 0)
+        self.platform.fault = None
+        self.assertEqual(self.fixture.close()["status"], "pass")
 
     def test_native_operation_response_windows_exceed_server_wait_without_blanket_timeouts(self):
         self.window_patch.stop()
@@ -669,6 +725,7 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertEqual(result["results"][0]["status"], "fail", result)
                 self.assertEqual(result["results"][0]["failure_category"], "ownership_response_identity")
                 self.assertFalse(result["results"][0]["oracle_verified"])
+                self.assertEqual(result["results"][0]["oracle_outcome"], "fail")
                 self.assertEqual(result["coverage"]["missing_case_ids"], [second])
                 self.assertEqual(result["coverage"]["stop_reason"], "fixture_quarantined")
                 self.assertEqual(result["cleanup"]["status"], "pass", result)
@@ -701,6 +758,7 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertIn(result["results"][0]["failure_category"],
                               ("ownership_response_identity", "snapshot_response_identity"))
                 self.assertEqual(result["cleanup"]["status"], "pass", result)
+                self.assertEqual(result["results"][0]["oracle_outcome"], "fail")
                 self.assertIn((protected, foreign), self.platform.snaps)
                 self.assertNotIn(foreign, [snap for _, snap in self.platform.restored_snapshots])
                 self.assertNotIn(foreign, [snap for _, snap in self.platform.deleted_snapshots])

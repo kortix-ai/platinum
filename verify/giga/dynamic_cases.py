@@ -1019,6 +1019,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
     except Exception:
         status, category, detail = "error", "execution", "case execution failed; no correctness credit"
     finally:
+        oracle_outcome = status
         # Capture before cleanup requests obscure the actual case observation.
         request_evidence = [event for event in fixture.events if event["kind"] in ("json", "files")][-8:]
         if fixture.pending:
@@ -1038,6 +1039,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
         detail += "; cleanup unproven; no passing credit"
     if fixture.identity_failure:
         status, category, detail = "fail", fixture.identity_failure, "response identity contradicts independently owned resource inventory"
+        oracle_outcome = "fail"
     finished = time.time()
     metrics = dict(fixture.metrics)
     return {"case_id": descriptor["case_id"], "feature_id": descriptor["feature_id"],
@@ -1046,8 +1048,10 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
             "detail": detail, "failure_category": category, "executed": fixture.executed,
             "failure_evidence": failure_evidence,
             "request_evidence": request_evidence,
+            "oracle_outcome": oracle_outcome,
             "oracle_verified": status == "pass", "cleanup": cleanup,
             "evidence_sha256": _hash({"observations": fixture.events, "status": status,
+                                      "oracle_outcome": oracle_outcome,
                                       "definition_sha256": descriptor["definition_sha256"]})}
 
 
@@ -1100,7 +1104,8 @@ def run_cases(ctx, case_ids, *, fixture=None, deadline_s=1800, per_case_s=600, c
             if result["status"] == "pass":
                 result.update(status="error", failure_category="cleanup", oracle_verified=False,
                               detail="final owned-resource cleanup unproven")
-                result["evidence_sha256"] = _hash({"prior": result["evidence_sha256"], "cleanup": cleanup})
+                result["evidence_sha256"] = _hash({"prior": result["evidence_sha256"], "cleanup": cleanup,
+                                                  "oracle_outcome": result["oracle_outcome"]})
     completed = {r["case_id"] for r in results}
     return {"case_set_id": CASE_SET_ID, "case_set_sha256": bank_sha256(), "results": results,
             "cleanup": cleanup, "coverage": {"required": len(ids), "completed": len(results),
