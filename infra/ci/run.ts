@@ -102,7 +102,7 @@ export function contextStatus(res: Pick<RunOutput, 'ok' | 'error' | 'cancelled' 
     : mine.some(j => j.result === 'success') ? 'success'
     : mine.length ? mine[0].result : null;
   if (result === null && res.ok && !res.error) return { state: 'success', desc: `skipped: not run for this event (${secs}s on Platinum${note})` };
-  if (result === null) return { state: 'error', desc: `Did not run: ${res.error ?? 'no result'}` };
+  if (result === null) return { state: 'error', desc: `No completed job result: ${res.error ?? 'no result'}` };
   return { state: result === 'success' || result === 'skipped' ? 'success' : 'failure', desc: `${result} in ${secs}s on Platinum${note}` };
 }
 

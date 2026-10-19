@@ -10,6 +10,7 @@ const BenchEvidence=(()=>{
  const table=(heads,rows)=>'<div class=scroll><table><thead><tr>'+heads.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
  const tail=(d,p)=>ms(d?.['p'+p+'_ms'])+(d?.tail_qualification?.['p'+p]==='sparse'?' <small>(sparse)</small>':'');
  const distRow=(label,d)=>[esc(label),num(d?.n),ms(d?.p50_ms),tail(d,95),tail(d,99),ms(d?.max_ms)];
+ const grades=v=>Object.entries(v?.grade_counts||{}).map(([g,n])=>esc(({'✓':'within budget','~':'timing warning','✗':'failed','?':'unproven'})[g]||g)+': '+num(n)).join(' · ')||'unavailable';
  const counterNames={verified_checkpoints:'Fully verified checkpoints',verified_logical_bytes:'Logical bytes compared',verified_file_reads:'Byte-exact reads',verified_path_comparisons:'Metadata/path comparisons',verified_absence_comparisons:'Expected-absence comparisons',verification_failures:'Failed verification checkpoints',metadata_mismatches:'Metadata mismatches',byte_mismatches:'Byte mismatches',missing_path_failures:'Missing paths',read_failures:'Read failures (not proof of data loss)',inventory_failures:'Inventory failures',fixture_bytes:'Logical fixture size (not verified coverage)',state_loss:'Data-loss signals'};
  function render(e,options={}){
   if(e?.version!==1)return '<div class=meta>Detailed measurement evidence unavailable for this instrument. Historical outcomes remain unchanged; missing measurements are not zero or passing results.</div>';
@@ -28,6 +29,7 @@ const BenchEvidence=(()=>{
    const totals=f.totals||{};
    html+='<h3>Independent file-oracle evidence</h3>'+table(['Recorded comparison counter','Count'],Object.entries(totals).map(([k,v])=>[esc(counterNames[k]||name(k)),num(v)]));
    html+='<p class=meta>'+esc(f.scope||'')+' · Checkpoints per observation second: '+num(f.verified_checkpoints_per_s)+' · logical comparison bytes/s: '+num(f.verified_logical_bytes_per_s)+' · denominator '+num(f.denominator_s)+' s. Repeated reads are logical comparison bytes, not unique persisted bytes or a completed-lifecycle count.</p>';
+   if('atomic_valid_reads' in totals)html+='<p class=meta>Checkpoint byte/read counters exclude the separately counted concurrent atomic A/B observations. Neither counter is total wire throughput.</p>';
    const checks=Object.entries(f.by_check||{});
    if(checks.length)html+='<h3>File-journey outcomes</h3>'+table(['Preservation journey','Observations','Pass','Fail','Skip','Error'],checks.map(([id,v])=>[esc(options.checkName?.(id)||name(id)),num(v.observations),...['pass','fail','skip','error'].map(k=>v.outcomes&&typeof v.outcomes==='object'?num(v.outcomes[k]??0):'unavailable')]))+'<p class=meta>A journey can fail before a later checkpoint, for example when a fork or clone is refused. Zero byte mismatches do not mean that every lifecycle completed successfully.</p>';
   }else html+='<p class=meta>File verification counters unavailable: no recorded independent file-oracle observations. No file durability is inferred from HTTP success.</p>';
@@ -41,7 +43,7 @@ const BenchEvidence=(()=>{
   if(fileLoads.length)html+='<h3>Verified file-pressure payload · generator lifetime</h3>'+table(['Load condition','Verified roundtrips','Upload payload bytes','Download payload bytes'],fileLoads.map(([id,v])=>[esc(options.generatorName?.(id)||name(id)),num(v.file_transfers.verified_file_roundtrips),num(v.file_transfers.verified_upload_payload_bytes),num(v.file_transfers.verified_download_payload_bytes)]))+'<p class=meta>'+esc(fileLoads[0][1].file_transfers.scope)+'</p>';
   const wfs=Object.entries(e.workflows||{});
   if(wfs.length){
-   html+='<h3>User workflow repetitions</h3>'+table(['Workflow','Observed / required','Missing','Pass','Fail','Skip','Error','Unknown'],wfs.map(([id,v])=>[esc(options.workflowName?.(id)||name(id))+' <span class=cid>'+esc(id)+'</span>',num(v.observed_repetitions)+' / '+num(v.required_repetitions),num(v.missing_repetitions),...['pass','fail','skip','error','unknown'].map(k=>num(v.outcomes?.[k]))]));
+   html+='<h3>User workflow repetitions</h3>'+table(['Workflow','Observed / required','Recorded grades','Missing','Pass','Fail','Skip','Error','Unknown'],wfs.map(([id,v])=>[esc(options.workflowName?.(id)||name(id))+' <span class=cid>'+esc(id)+'</span>',num(v.observed_repetitions)+' / '+num(v.required_repetitions),grades(v),num(v.missing_repetitions),...['pass','fail','skip','error','unknown'].map(k=>num(v.outcomes?.[k]))]));
    html+='<p class=meta>Observed repetitions are not automatically successful journeys. Missing, skipped and failed repetitions remain visible. No whole-workflow correctness goodput is inferred without a recorded whole-workflow oracle.</p>';
   }
   if(options.detailed){
@@ -61,7 +63,7 @@ const BenchEvidence=(()=>{
    const checks=Object.entries(recovery.checks||{});
    if(checks.length)html+=table(['Fresh post-load check','Pass','Fail','Skip','Error'],checks.map(([id,v])=>[esc(options.checkName?.(id)||name(id)),...['pass','fail','skip','error'].map(k=>num(v[k]))]));
    const workflows=Object.entries(recovery.workflows||{});
-   if(workflows.length)html+=table(['Post-load workflow','Observed / required','Missing','Pass','Fail','Skip','Error','Unknown'],workflows.map(([id,v])=>[esc(options.workflowName?.(id)||name(id)),num(v.observed_repetitions)+' / '+num(v.required_repetitions),num(v.missing_repetitions),...['pass','fail','skip','error','unknown'].map(k=>num(v.outcomes?.[k]))]));
+   if(workflows.length)html+=table(['Post-load workflow','Observed / required','Recorded grades','Missing','Pass','Fail','Skip','Error','Unknown'],workflows.map(([id,v])=>[esc(options.workflowName?.(id)||name(id)),num(v.observed_repetitions)+' / '+num(v.required_repetitions),grades(v),num(v.missing_repetitions),...['pass','fail','skip','error','unknown'].map(k=>num(v.outcomes?.[k]))]));
    const files=recovery.file_verification;
    if(files?.availability==='observed')html+=table(['Post-load file-oracle counter','Count'],Object.entries(files.totals||{}).map(([k,v])=>[esc(counterNames[k]||name(k)),num(v)]));
    html+='<p class=meta>First observed success of every selected correctness check: '+num(recovery.first_observed_full_check_success_delay_s)+' s after verified pressure shutdown. '+esc(recovery.full_check_success_scope||'Unavailable is not zero and not proof of system-wide recovery.')+'</p>';

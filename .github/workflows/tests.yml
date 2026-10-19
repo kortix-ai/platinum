@@ -21,7 +21,7 @@ name: Tests
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
 #   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
 #          Caddy sandbox edge. 48 suites, of which CI ran one.
-#   test-guards — fast repo grep: fails on committed focused tests
+#   test-guards — focused-test ban, CI lifecycle and benchmark/evaluator evidence guards.
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
 # failure (14-day retention) so red runs are debuggable without a re-run.
@@ -90,6 +90,18 @@ jobs:
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           sys.exit(not result.wasSuccessful())
           PY
+      - name: Paired evaluator honesty guards
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("research_notes/autoeng-loop", pattern="test_eval*.py")
+          if suite.countTestCases() == 0:
+              raise SystemExit("Evaluator honesty discovery found no tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
+          python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke
       - name: host deployment guards
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
@@ -474,9 +486,8 @@ jobs:
           # 5.6 GB: vold's block tests set it whatever the package count). Above
           # 4 is unmeasured, so it stays capped there.
           p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
-          # -timeout 18m (job limit 25): cmd/host-agent under -race passes in ~4-6 min alone but crossed go test's
-          # default 10 min per-package limit on the shared CI host three times on 2026-10-18 (#1695,
-          # #1713, #1720, none touching host code): a load-dependent timeout, not a hang.
+          # Bound each package below the 25-minute job limit. Timeouts are failures;
+          # a stalled guest /proc inventory must be fixed, not given more time.
           GOMAXPROCS=$p go test -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.

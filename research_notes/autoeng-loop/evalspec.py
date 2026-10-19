@@ -88,7 +88,10 @@ EXAMS = {
         "win_score": 0.995,
     },
 }
-EXAM_VERSION = "exam-v5"
+# Same objective, stricter evidence contract. Keep v1-v5 available for historical
+# ledgers; never silently re-label a published score under changed gates.
+EXAMS["exam-v6"] = {**EXAMS["exam-v5"], "strict_evidence": True}
+EXAM_VERSION = "exam-v6"
 PROFILES = EXAMS[EXAM_VERSION]["profiles"]
 WEIGHTS = EXAMS[EXAM_VERSION]["weights"]
 
@@ -234,13 +237,74 @@ def t_quantile(p, nu):
             + (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z) / (384 * nu ** 3))
 
 
-def aa_pool(suite_rows, weights):
+def positive_values(values):
+    """Timing observations must be real, finite, positive milliseconds."""
+    return isinstance(values, (list, tuple)) and all(
+        isinstance(x, (int, float)) and not isinstance(x, bool)
+        and math.isfinite(x) and x > 0 for x in values)
+
+
+def cohort_errors(rows, required):
+    """Reject partial/ambiguous blocks instead of changing the exam's weights."""
+    errors, seen, arms = [], set(), {}
+    timed = [r for r in rows if r.get("scenario") in required]
+    for r in timed:
+        b, s, a = r.get("block"), r["scenario"], r.get("arm")
+        if type(b) is not int or b < 0:
+            errors.append(f"{s}: missing or invalid block identity")
+            continue
+        key = (b, s)
+        if key in seen:
+            errors.append(f"duplicate metric row: block {b} {s}")
+        seen.add(key)
+        if a not in ("A", "B") or (b in arms and arms[b] != a):
+            errors.append(f"inconsistent arm in block {b}")
+        arms[b] = a
+        n, v = r.get("n"), r.get("verified")
+        if not (type(n) is int and type(v) is int and n > 0 and 0 <= v <= n):
+            errors.append(f"{s} block {b}: missing or invalid verification counts")
+        for field in ("units", "samples", "client_samples"):
+            if r.get(field) is not None and not positive_values(r[field]):
+                errors.append(f"{s} block {b}: invalid {field}")
+        if not r.get("units") and not r.get("samples") and r.get("stat") is not None:
+            if not positive_values([r["stat"]]):
+                errors.append(f"{s} block {b}: invalid stat")
+        # An observed candidate failure is charged below, not converted to missing data.
+        if v == n and n and not units_of(r):
+            errors.append(f"{s} block {b}: no timing observations")
+        if v == n and type(n) is int and n > 0:
+            for field in ("samples", "client_samples"):
+                values = r.get(field)
+                if (field == "samples" or values) and (
+                    not isinstance(values, (list, tuple)) or len(values) != n
+                ):
+                    errors.append(f"{s} block {b}: {field} do not cover all verified trials")
+    for b in arms:
+        missing = sorted(s for s in required if (b, s) not in seen)
+        if missing:
+            errors.append(f"block {b}: missing weighted scenarios {', '.join(missing)}")
+    blocks = sorted(arms)
+    if not blocks or len(blocks) % 2 or any(
+        {arms[a], arms[b]} != {"A", "B"} for a, b in zip(blocks[::2], blocks[1::2])
+    ):
+        errors.append("incomplete A/B block cohort")
+    for a in ("A", "B"):
+        fingerprints = {(r.get("md5"), r.get("kernel")) for r in timed if r.get("arm") == a}
+        if len(fingerprints) != 1 or any(not md5 or not kernel for md5, kernel in fingerprints):
+            errors.append(f"{a}: missing or mismatched metric fingerprint")
+    return errors
+
+
+def aa_pool(suite_rows, weights, strict=False):
     """The suite's own A/A history as a noise reference: consecutive valid runs of
     prod code with one fingerprint, scored against each other the way a rating
     scores a block pair. Returns sigma0/nu0 for the weighted log score, the same per
     scenario, and the weighted scenarios with no history (whose variance must come
     from the rating itself)."""
     runs = [r for r in suite_rows if not r.get("invalid")]
+    if strict:
+        runs = [r for r in runs if all((r.get("fingerprint") or {}).get(k)
+                                      for k in ("agent_md5", "kernel"))]
     if runs:
         fp = lambda r: ((r.get("fingerprint") or {}).get("agent_md5"), (r.get("fingerprint") or {}).get("kernel"))
         last = fp(runs[-1])
@@ -252,6 +316,16 @@ def aa_pool(suite_rows, weights):
         for s, w in weights.items():
             ra, rb = (a.get("scenarios") or {}).get(s), (b.get("scenarios") or {}).get(s)
             if not ra or not rb or ra.get("invalid") or rb.get("invalid"):
+                continue
+            if strict and any(
+                sc.get("error") or type(sc.get("n")) is not int
+                or sc.get("n", 0) <= 0 or sc.get("verified") != sc.get("n")
+                or any(sc.get(k) is not None and not positive_values(sc[k])
+                       for k in ("units", "samples", "client_samples"))
+                or (sc.get("stat") is not None and not positive_values([
+                    sc["stat"].get("value") if isinstance(sc["stat"], dict) else sc["stat"]]))
+                for sc in (ra, rb)
+            ):
                 continue
             h = hl_log(units_of({**ra, "scenario": s, "stat": (ra.get("stat") or {}).get("value")}),
                        units_of({**rb, "scenario": s, "stat": (rb.get("stat") or {}).get("value")}))
@@ -268,6 +342,9 @@ def aa_pool(suite_rows, weights):
         if weights and n_s == len(weights):
             pooled.append(tot / W)
     missing = [s for s, v in per.items() if len(v) < 3]
+    if strict and len(pooled) < 3:
+        # Disjoint per-metric histories are not observations of composite noise.
+        missing = list(weights)
     return {"sigma0": qn_scale(pooled), "nu0": max(0, len(pooled) - 1), "n_pairs": len(pooled),
             "per_scenario": {s: {"sigma0": qn_scale(v), "nu0": max(0, len(v) - 1)} for s, v in per.items() if len(v) >= 3},
             "missing": missing}
@@ -284,15 +361,26 @@ def _boot_median_diff(a, b, draws=2000, seed=7):
 
 def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     w_all = EXAMS[exam]["weights"][profile]
+    strict = EXAMS[exam].get("strict_evidence", False)
     present = {r["scenario"] for r in rows}
-    screening = sorted(s for s, v in w_all.items() if not v and s in present)  # weight 0: reported, not scored
-    w = {s: v for s, v in w_all.items() if s in present and v}  # an older ledger is scored over what it measured
-    dropped = sorted(set(w_all) - set(w))
+    screening = sorted(s for s, v in w_all.items() if not v and s in present)
+    w = {s: v for s, v in w_all.items() if v and (strict or s in present)}
+    dropped = (sorted(s for s, v in w_all.items() if v and s not in present)
+               if strict else sorted(set(w_all) - set(w)))
     W = sum(w.values())
-    # The A/A reference is normalized by the SAME weights as this rating's score.
-    aa = aa_pool(suite_rows or [], w)
+    pool = suite_rows or []
+    if strict:
+        # A different binary/kernel is not this baseline's A/A calibration.
+        bases = {(r.get("md5"), r.get("kernel")) for r in rows
+                 if r.get("arm") == "A" and r.get("scenario") in w}
+        pool = [r for r in pool if ((r.get("fingerprint") or {}).get("agent_md5"),
+                                   (r.get("fingerprint") or {}).get("kernel")) in bases
+                and all((r.get("fingerprint") or {}).get(k) for k in ("agent_md5", "kernel"))]
+    aa = aa_pool(pool, w, strict=strict)
     gates = []
     invalid = sorted({r["invalid"] for r in rows if r.get("invalid")})
+    if strict:
+        invalid.extend(cohort_errors(rows, w))
     for r in rows:
         if r.get("scenario") == "giga":
             # Release gate (verify/giga): checks that pass on the baseline arm and fail on the
@@ -300,6 +388,8 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             if r.get("giga_failed"):
                 gates.append("giga correctness: the candidate breaks " + "; ".join(
                     f"{f['check']} ({f['detail'][:120]})" for f in r["giga_failed"]))
+            elif strict and r.get("giga_error"):
+                invalid.append("giga correctness: " + r["giga_error"])
             continue
         if r.get("scenario") == "giga_continuity":
             # Continuity gate (verify/giga/CONTINUITY.md): a workflow the baseline keeps uninterrupted
@@ -310,6 +400,8 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             if r.get("continuity_severity1"):
                 gates.append("giga continuity SEVERITY-1 state loss: " + "; ".join(r["continuity_severity1"])[:300])
             continue
+        if strict and (type(r.get("n")) is not int or type(r.get("verified")) is not int):
+            continue  # cohort_errors already records malformed/missing counts
         if r.get("n") is not None and r.get("verified") is not None and r["verified"] < r["n"]:
             msg = f"{r['scenario']} block {r['block']} arm {r['arm']}: {r['verified']}/{r['n']} verified"
             (invalid if r["arm"] == "A" else gates).append(msg)
@@ -432,7 +524,7 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     # rule above covers big claims; this covers the many small ones a hill-climb can
     # stack below it (host-only claims are what moving work past a log line buys).
     L_conf = L
-    legacy = not any(r.get("client_samples") for r in rows)  # a ledger from before client samples: judged as it was
+    legacy = not strict and not any(r.get("client_samples") for r in rows)
     for s_, x in ((s_, statistics.mean(h[s_])) for s_ in w if h[s_] and not legacy):
         tm = timing.get(s_)
         if x < 0 and not (tm and tm["client_impr_ci_ms"][0] > 0):
@@ -485,7 +577,8 @@ def interim(card, k, K):
     bound = OBF_C.get(K, 1.75) * math.sqrt(K / k)
     if card.get("gates"):
         return {"decision": "CONTINUE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
-    if z >= bound:
+    if z >= bound and (not EXAMS.get(card.get("exam"), {}).get("strict_evidence")
+                       or card.get("verdict") == "WIN"):
         return {"decision": "STOP_WIN", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
     if z <= 0:
         return {"decision": "STOP_FUTILE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}

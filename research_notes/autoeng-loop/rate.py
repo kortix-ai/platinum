@@ -229,10 +229,10 @@ GIGA_MIN = 10.0  # minutes per giga correctness pass (light + heavy), counted on
 
 def giga_correctness(label, checks=None):
     """giga eval correctness (verify/giga) against the twin AS IT IS NOW, i.e. the arm
-    just installed. Returns {check: {status, detail}}, {} when giga is not installed,
-    or {"_error": ...}. Runs inside the rating, which already holds the twin lock."""
+    just installed. Returns {check: {status, detail}} or {"_error": ...}.
+    Runs inside the rating, which already holds the twin lock."""
     if not os.path.exists(GIGA):
-        return {}
+        return {"_error": "giga correctness runner is not installed"}
     out = f"{STATE}/giga-{label}.jsonl"
     try:
         sel = ["--check", ",".join(checks)] if checks else []
@@ -399,10 +399,9 @@ GIGA_QUARANTINE: dict = {
 }
 
 
-# A check that failed only because the platform REFUSED (a shed: 503 capacity, 429, or a 409
-# that says retry) on one arm did not show a broken contract; the candidate is charged only if
-# the retry on the candidate fails again (release-gate FAILs of #1649 on a 409 "another policy
-# apply is in progress — retry in a moment" and a 503 "host saturated", 2026-10-17).
+# A refused request does not prove a broken contract, but it also does not prove
+# correctness. Keep it unproven/INVALID rather than charging a product failure or
+# overwriting the first observation with a candidate-only retry.
 import re as _re
 TRANSIENT = _re.compile(r"-> (503|429)\b|HTTP (503|429)\b|retry in a moment|apply is in progress|host saturated|'code': 'capacity'|rate_limited")
 
@@ -411,11 +410,10 @@ def transient(detail):
     return bool(TRANSIENT.search(detail or ""))
 
 
-def giga_row(i, a, b, flaky=None):
-    """The release gate row: checks that PASS on the baseline arm and FAIL on the
-    candidate are the candidate's; a check failing on both is pre-existing (noted,
-    not charged); a quarantined-flaky check failing only on the candidate is noted
-    as giga_flaky, not charged."""
+def giga_row(i, a, b, flaky=None, strict=True):
+    """Paired correctness evidence. Proven new failures FAIL; missing, flaky,
+    transient or mismatched controls are unproven, never a cleared gate.
+    strict=False preserves the historical exam-v1..v5 row contract."""
     bad = ("fail", "error")
     flaky = (giga_flaky() if flaky is None else set(flaky)) | set(GIGA_QUARANTINE)
     broke = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
@@ -427,12 +425,22 @@ def giga_row(i, a, b, flaky=None):
     fl = [c for c in broke if c in flaky]
     pre = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") in bad)
     n = len([c for c in b if not c.startswith("_")])
+    checks = sorted((set(a) | set(b)) - GIGA_NOT_GATED.keys())
+    unproven = [c for c in checks if not c.startswith("_")
+                and (a.get(c, {}).get("status") != "pass" or b.get(c, {}).get("status") != "pass")]
+    errors = [f"{arm}: {res['_error']}" for arm, res in (("A", a), ("B", b)) if res.get("_error")]
+    if not [c for c in checks if not c.startswith("_")]:
+        errors.append("no correctness checks measured")
+    if unproven:
+        errors.append("unproven paired correctness checks: " + ", ".join(unproven))
     return {"block": i, "arm": "B", "scenario": "giga", "n": n, "verified": n - len(new),
             "giga_failed": [{"check": c, "detail": b[c]["detail"]} for c in new], "giga_preexisting": pre,
             "giga_flaky": [{"check": c, "detail": b[c]["detail"]} for c in fl],
             "giga_not_gated": [{"check": c, "detail": b[c]["detail"], "why": GIGA_NOT_GATED[c]} for c in ng],
             "giga_transient": [{"check": c, "detail": b[c]["detail"]} for c in tr],
-            "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+            "giga_error": ("; ".join(errors) or None) if strict else (b.get("_error") or a.get("_error")),
+            "units": [], "samples": [], "stat": None,
+            "invalid": ("giga correctness: " + "; ".join(errors)) if strict and errors and not new else None}
 
 
 def regate(row):
@@ -523,6 +531,11 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
     K = blocks // 2  # planned looks: one per ABBA block pair
     try:
         with open(ledger, "a") as led:
+            if spec.get("no_giga"):
+                row = giga_row(0, {}, {"_error": "correctness disabled by no_giga"}, flaky=set())
+                rows.append(row)
+                led.write(json.dumps(row) + "\n")
+                led.flush()
             for i, arm in enumerate(order):
                 md5s[arm] = arm_on(t, arm, spec, saved_cfg)
                 overlay = spec.get("template_overlay") if arm == "B" else spec.get("base_template_overlay")
@@ -544,6 +557,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                             res["invalid"] = f"baseline arm: {name} raised {e!r}"[:200]
                     inv = res.get("invalid") or ("; ".join(pf["invalid"]) if pf.get("invalid") else None)
                     row = {"block": i, "arm": arm, "md5": md5s[arm], "scenario": name, "warm": warm,
+                           "kernel": pf["probe"].get("kernel"),
                            "n": res.get("n"), "verified": res.get("verified"), "samples": res.get("samples") or [],
                            "units": res.get("units"), "client_samples": res.get("client_samples"),
                            "stat": (res.get("stat") or {}).get("value") or res["phases"]["total"]["p50"],
@@ -571,16 +585,8 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                             giga_baseline_store(gkey, f"{spec['id']}-A", giga["A"])
                     else:
                         giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
-                    if "A" in giga and "B" in giga and giga["A"] != {} and giga["B"] != {}:
+                    if "A" in giga and "B" in giga:
                         row = giga_row(i, giga["A"], giga["B"])
-                        if row["giga_failed"] and arm == "B":
-                            # One retry of just those checks, candidate still installed: a real
-                            # break reproduces; a one-off flake or shed does not.
-                            again = giga_correctness(f"{spec['id']}-B-retry", [f["check"] for f in row["giga_failed"]])
-                            for c, v in again.items():
-                                if not c.startswith("_") and v["status"] == "pass" and c in giga["B"]:
-                                    giga["B"][c] = {**v, "detail": "passed on retry; first run: " + giga["B"][c]["detail"][:200]}
-                            row = giga_row(i, giga["A"], giga["B"], flaky=giga_flaky() | {c for c, v in again.items() if v.get("status") == "pass"})
                         rows.append(row)
                         led.write(json.dumps(row) + "\n")
                         led.flush()
@@ -840,7 +846,8 @@ def main():
         rows = [r for k, r in enumerate(rows) if r.get("scenario") != "giga" or k == (gi[-1] if gi else -1)]
         ga, gb = giga_arm_file(f"{a.id}-A"), giga_arm_file(f"{a.id}-B")
         if ga and gb:  # rebuild the gate from the full stored arm results (details head+tail)
-            rows = [giga_row(r["block"], ga, gb) if r.get("scenario") == "giga" else r for r in rows]
+            strict = evalspec.EXAMS[prev.get("exam") or evalspec.EXAM_VERSION].get("strict_evidence", False)
+            rows = [giga_row(r["block"], ga, gb, strict=strict) if r.get("scenario") == "giga" else r for r in rows]
         card = evalspec.score(rows, prev.get("profile") or "default", prev.get("exam") or evalspec.EXAM_VERSION, suite_rows())
         card["rescored"] = {"why": a.why, "ts": time.time(), "previous_verdict": prev.get("verdict"), "previous_gates": prev.get("gates")}
         spec = {k: prev.get(k) for k in ("id", "producer", "ref", "confirm_of", "sha", "pr", "env", "app_config", "note")}

@@ -771,7 +771,7 @@ function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=
   const Ls=sum.load||{};
   if(Ls.shed_pct!=null)out.push(+Ls.shed_pct>0?`${Ls.shed_pct}% of tracked API requests were ${term('refused and retried','refused (try again)')}`+(+Ls.err_pct>0?`, and ${Ls.err_pct}% had transport/server errors.`:'; none had transport/server errors.'):(+Ls.err_pct>0?`No tracked API request was refused, but ${Ls.err_pct}% had transport/server errors.`:'No tracked API request was refused or had a transport/server error.'));
   if(sum.host_access===false)out.push('Host load was not measured here.');
-  else if(sum.peaks&&sum.peaks.host_cpu!=null)out.push(sum.peaks.host_cpu>=0.9?`The busiest host reached ${Math.round(100*sum.peaks.host_cpu)}% CPU, so the host itself was the limit.`:`The busiest host peaked at ${Math.round(100*sum.peaks.host_cpu)}% CPU.`);
+  else if(sum.peaks&&sum.peaks.host_cpu!=null)out.push(`The busiest host's whole-run CPU peak was ${Math.round(100*sum.peaks.host_cpu)}%; this alone does not identify a bottleneck.`);
   if(nLoss(sum.leaked))out.push(`<span class=warn>${nLoss(sum.leaked)} sandbox(es) were left behind after the test.</span>`);
   return out.join(' ');}
 

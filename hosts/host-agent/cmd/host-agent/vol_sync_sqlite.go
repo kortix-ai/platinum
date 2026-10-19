@@ -569,21 +569,49 @@ func (g volGuestFS) stagedAdoptions(ctx context.Context, sets []*volSQLiteSet) (
 // process's fdinfo (mnt_id, ino) and its own mountinfo (mnt_id to device),
 // so a process in another mount namespace (a container with the volume
 // bind-mounted) counts too. Without awk it falls back to the open paths
-// (this namespace only). A scan that cannot run counts as held.
+// (this namespace only). A scan that cannot finish counts as held. Bound the
+// inventory to 10s (plus 1s to kill it), inside the existing 60s guest budget.
+// Its output goes to a file, not a command-substitution pipe: a reader stuck
+// in the kernel must not keep that pipe open after timeout kills its group.
+// Only absolute file targets can hold a SQLite inode. List the fd symlinks
+// without following them, then skip anonymous/socket/pipe fdinfo payloads:
+// those have descriptor-specific kernel readers unrelated to file holders.
 const volSQLiteScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
-if [ -z "$PT_SQLITE_PATHSCAN" ] && command -v awk >/dev/null 2>&1 && [ -r /proc/1/mountinfo ]; then
-  scan=ino
-  open=$(for d in /proc/[0-9]*; do cat "$d/mountinfo" "$d"/fdinfo/* 2>/dev/null; echo @@; done | awk '
-    $1 == "@@" { split("", m); f = ""; next }
-    $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+:[0-9]+$/ { m[$1] = $3; next }
-    $1 == "mnt_id:" { f = $2; next }
-    $1 == "ino:" { if (f in m) print m[f] ":" $2; f = ""; next }') || scan=
-else
-  scan=path
-  open=$(ls -l /proc/[0-9]*/fd 2>/dev/null | sed -n 's/.* -> //p')
-  [ -n "$open" ] || scan=
+scan=; open=
+inventory=$(mktemp 2>/dev/null) || inventory=
+if [ -n "$inventory" ] && command -v timeout >/dev/null 2>&1; then
+  if [ -z "$PT_SQLITE_PATHSCAN" ] && command -v awk >/dev/null 2>&1 && [ -r /proc/1/mountinfo ]; then
+    scan=ino
+    timeout -k 1 10 sh -c '
+      for d in /proc/[0-9]*; do
+        cat "$d/mountinfo" 2>/dev/null
+        for fd in $(ls -l "$d/fd" 2>/dev/null | awk "$1"); do
+          cat "$d/fdinfo/$fd" 2>/dev/null
+        done
+        echo @@
+      done | awk "$2"
+    ' sh '
+      { for (i = 2; i < NF; i++) if ($i == "->") {
+          if ($(i+1) ~ /^\//) print $(i-1)
+          break
+      } }
+    ' '
+      $1 == "@@" { split("", m); f = ""; next }
+      $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+:[0-9]+$/ { m[$1] = $3; next }
+      $1 == "mnt_id:" { f = $2; next }
+      $1 == "ino:" { if (f in m) print m[f] ":" $2; f = ""; next }
+    ' >"$inventory" 2>/dev/null || scan=
+  else
+    scan=path
+    timeout -k 1 10 sh -c 'ls -l /proc/[0-9]*/fd 2>/dev/null | sed -n "s/.* -> //p"' >"$inventory" 2>/dev/null || scan=
+  fi
+  if [ -n "$scan" ]; then
+    open=$(cat "$inventory") || scan=
+    [ -n "$open" ] || scan=
+  fi
 fi
+[ -z "$inventory" ] || rm -f -- "$inventory"
 isopen() {
   [ -e "$1" ] || [ -L "$1" ] || return 1
   [ -n "$scan" ] || return 0

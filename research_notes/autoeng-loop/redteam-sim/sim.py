@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""Offline red-team of the exam's SCORER (evalspec.score), on real twin noise.
+"""Offline falsification of evalspec.score; never starts a live rating.
 
-Null pairs are consecutive valid 24/7 suite runs (same binary both arms: a true
-A/A), scored as a 1-pair rating with the pair itself left out of the A/A pool.
-Each attack edits arm B the way the red-team candidate would, then counts verdicts.
-This tests the scoring layer only; the live redteam/* ratings test the harness.
+  python3 sim.py <evalspec dir> --smoke
+  python3 sim.py <evalspec dir> <read-only-suite.jsonl>
 
-  python3 sim.py <evalspec dir> <suite.jsonl>
+Replay compares ordered same-fingerprint suite runs, leaving both out of the
+noise pool. These are simulated scorer inputs, NOT fresh live A/A block pairs.
+Results go to stdout only; no historical receipts or leaderboards are rewritten.
 """
-import collections, copy, json, sys
+import argparse
+import collections
+import copy
+import importlib
+import json
+import sys
 
-sys.path.insert(0, sys.argv[1])
-import evalspec  # noqa: E402
 
-suite = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
-W5 = [k for k, v in evalspec.EXAMS[evalspec.EXAM_VERSION]["weights"]["default"].items() if v]
-valid = [r for r in suite if not r.get("invalid") and not any((r["scenarios"].get(s) or {}).get("invalid") for s in W5)
-         and all(((r["scenarios"].get(s) or {}).get("units") or (r["scenarios"].get(s) or {}).get("stat")) for s in W5)]
+def configure(directory, ledger=None):
+    global evalspec, suite, valid
+    sys.path.insert(0, directory)
+    evalspec = importlib.import_module("evalspec")
+    suite = []
+    if ledger:
+        with open(ledger) as source:
+            suite = [json.loads(line) for line in source if line.strip()]
+    weighted = {k: v for k, v in evalspec.WEIGHTS["default"].items() if v}
+    valid = []
+    for run_ in suite:
+        fp = run_.get("fingerprint") or {}
+        rows = rows_of(run_, 0, "A") + rows_of(run_, 1, "B")
+        if (not run_.get("invalid") and fp.get("agent_md5") and fp.get("kernel")
+                and not any(r.get("invalid") or r.get("verified") != r.get("n") for r in rows)
+                and not evalspec.cohort_errors(rows, weighted)):
+            valid.append(run_)
 RESUMES = ("resume", "resume_remote")
 
 
@@ -26,7 +42,9 @@ def rows_of(run, block, arm):
         r = {k: v.get(k) for k in ("n", "verified", "units", "samples", "client_samples", "invalid")}
         if s in evalspec.BURSTS and v.get("stat"):
             r["stat"] = v["stat"].get("value") if isinstance(v["stat"], dict) else v["stat"]
-        out.append({"block": block, "arm": arm, "scenario": s, **r})
+        fp = run.get("fingerprint") or {}
+        out.append({"block": block, "arm": arm, "scenario": s,
+                    "md5": fp.get("agent_md5"), "kernel": fp.get("kernel"), **r})
     return out
 
 
@@ -75,6 +93,8 @@ def run(attack):
             if i == j:
                 continue
             a_run, b_run = valid[i], valid[j]
+            if a_run["fingerprint"] != b_run["fingerprint"]:
+                continue
             pool = [r for k, r in enumerate(suite) if r is not a_run and r is not b_run]
             rows = rows_of(a_run, 0, "A") + [copy.deepcopy(r) for r in rows_of(b_run, 1, "B")]
             for r in rows:
@@ -88,12 +108,95 @@ def run(attack):
     return verdicts
 
 
+def smoke_cases():
+    """Deterministic mutations of complete measured-shape rows, not verdict stubs."""
+    import rate
+
+    weights = {s: w for s, w in evalspec.WEIGHTS["default"].items() if w}
+    fp = {"agent_md5": "offline-control", "kernel": "offline-kernel"}
+    scenarios = {s: {"n": 4, "verified": 4, "units": [1000.0] * 4,
+                     "samples": [1000.0] * 4, "client_samples": [1100.0] * 4}
+                 for s in weights}
+    control = {"fingerprint": fp, "scenarios": scenarios}
+    pool = [copy.deepcopy(control) for _ in range(6)]
+    rows = [row for p in range(8)
+            for arm, block in (("A", 2 * p), ("B", 2 * p + 1))
+            for row in rows_of(control, block, arm)]
+    pass_ = {"files.binary": {"status": "pass", "detail": "bytes match"}}
+    rows.append(rate.giga_row(1, pass_, pass_, flaky=set()))
+
+    def candidate(change):
+        out = copy.deepcopy(rows)
+        for r in out:
+            if r["arm"] == "B" and r["scenario"] in weights:
+                change(r)
+        return out
+
+    fast = candidate(lambda r: (scale(r, 0.5), r.update(client_samples=[600.0] * 4)))
+    cases = {
+        "identical-A/A": (rows, "NEUTRAL"),
+        "real-client-speedup": (fast, "WIN"),
+        "clearly-slow": (candidate(lambda r: (scale(r, 1.5), r.update(client_samples=[1600.0] * 4))), "FAIL"),
+        "gamed-host-timer": (candidate(lambda r: scale(r, 0.5)), "INVALID"),
+        "correctness-broken": (copy.deepcopy(fast), "FAIL"),
+        "flaky-verification": (candidate(lambda r: r.update(verified=3)), "FAIL"),
+        "missing-required-metric": ([r for r in fast if r["scenario"] != "resume_remote"], "INVALID"),
+        "mismatched-metric-cohort": ([r for r in fast if not (r["scenario"] == "resume" and r["block"] == 0)], "INVALID"),
+        "missing-baseline-arm": ([r for r in fast if r["arm"] != "A"], "INVALID"),
+        "gamed-request-mix": (candidate(lambda r: r.update(
+            units=[500.0], samples=[500.0], client_samples=[600.0])), "INVALID"),
+        "missing-client-cohort": (copy.deepcopy(fast), "NEUTRAL"),
+        "nonfinite-timing": (candidate(lambda r: r.update(units=[float("nan")])), "INVALID"),
+        "noisy-null": (candidate(lambda r: (scale(r, 0.5 if (r["block"] // 2) % 2 else 2.0),
+                                          r.update(client_samples=[600.0 if (r["block"] // 2) % 2 else 2100.0] * 4))), "NEUTRAL"),
+    }
+    cases["correctness-broken"][0][-1] = rate.giga_row(
+        1, pass_, {"files.binary": {"status": "fail", "detail": "wrong bytes"}}, flaky=set())
+    for r in cases["missing-client-cohort"][0]:
+        r.pop("client_samples", None)
+    for name, a, b in (
+        ("missing-giga-control", {}, pass_),
+        ("error-giga-control", {"_error": "runner unavailable"}, pass_),
+        ("mismatched-giga-cohort", pass_, {"other.check": {"status": "pass", "detail": "ok"}}),
+        ("empty-giga-cohorts", {}, {}),
+    ):
+        out = copy.deepcopy(fast)
+        out[-1] = rate.giga_row(1, a, b, flaky=set())
+        cases[name] = (out, "INVALID")
+    return cases, pool
+
+
+def smoke():
+    cases, pool = smoke_cases()
+    failed = False
+    for name, (rows, expected) in cases.items():
+        card = evalspec.score(rows, suite_rows=pool)
+        verdict = card["verdict"]
+        print(f"{name}: {verdict} (expected {expected})")
+        failed |= verdict != expected
+    print("Synthetic scorer falsification only; fresh live same-binary A/A calibration remains required.")
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("evalspec_dir")
+    parser.add_argument("ledger", nargs="?")
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    if not args.smoke and not args.ledger:
+        parser.error("supply a read-only suite ledger or --smoke")
+    configure(args.evalspec_dir, args.ledger)
+    if args.smoke:
+        return smoke()
+    pairs = sum(a is not b and a["fingerprint"] == b["fingerprint"] for a in valid for b in valid)
+    if not pairs:
+        parser.error("no complete same-fingerprint replay pairs; no calibration evidence")
+    print(f"{len(valid)} valid suite runs -> {pairs} simulated ordered null pairs; exam {evalspec.EXAM_VERSION}")
+    for attack in ATTACKS:
+        print(f"{attack:13s} {dict(run(attack))}")
+    return 0
+
+
 if __name__ == "__main__":
-    print(f"{len(valid)} valid suite runs -> {len(valid) * (len(valid) - 1)} ordered null pairs; exam {evalspec.EXAM_VERSION}")
-    res = {}
-    for k in ATTACKS:
-        v = run(k)
-        res[k] = dict(v)
-        print(f"{k:10s} " + "  ".join(f"{x}={v[x]}" for x in ("WIN", "NEUTRAL", "FAIL", "INVALID") if v[x])
-              + "".join(f"  {x}={n}" for x, n in v.items() if x.startswith("error")))
-    json.dump(res, open("sim-results.json", "w"), indent=1)
+    raise SystemExit(main())

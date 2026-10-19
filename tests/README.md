@@ -141,6 +141,32 @@ Keep the evidence tiers separate: an offline detector pass, a no-load live
 durability pass, and a mixed-load run are different claims. Saved reports list
 unproven coverage and cleanup uncertainty. API deletion is not physical host
 reclamation, and a finite battery cannot certify every feature under every load.
+### Paired evaluator honesty
+
+`bun tests/test.ts run eval-honesty` executes the actual exam-v6 scorer's
+falsification cases and semantic regressions. The blocking `test-guards` job
+discovers the same tests, rejects empty discovery, and runs `sim.py --smoke`.
+Required workload/metric cohorts cannot disappear through renormalization;
+missing client confirmation cannot certify host-only speedups. Incomplete,
+erroring or mismatched correctness controls and `no_giga` remain unproven.
+The first correctness failure is retained rather than overwritten by a
+candidate-only retry. Published historical exams keep their original semantics.
+
+These are offline synthetic evaluator checks, not fresh live A/A calibration.
+Read-only replay of existing suite receipts is a separate evidence tier; neither
+it nor the native Giga stress matrix retroactively certifies a new exam's live
+noise model.
+
+### SQLite guarded synchronization
+
+`host-reliability` and CI's Linux host-agent Go suite exercise real SQLite
+database/sidecar preservation. Holder discovery avoids anonymous/socket/pipe
+descriptor payloads and is bounded within the existing guest execution budget.
+Incomplete inventory remains `HELD`, never permission to replace the database.
+Regressions cover held hard-linked database inodes, stalled inventory, preserved
+bytes, staging cleanup and a later healthy retry. The direct Linux script smoke
+does not replace live QA volume/mount evidence.
+
 
 ### Cross-client live regression gate
 

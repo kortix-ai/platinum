@@ -75,3 +75,37 @@ All of these were deployed to /opt/bench-suite at 13:58 UTC. md5: evalspec 0e8d1
 - **Destructive giga checks are excluded from the rating gate**, for example `integrity.resume_remote_after_eviction` (`--cost light,heavy`).
 - **No held-out scenarios yet.** An optimizer that sees suite.py can target exactly the six scenarios.
 - **FLAKY may be masked by the warm pool.** A warm-claimed create does not run `sandbox.create`; the live result will show whether it is.
+
+## Exam-v6 falsification follow-up (2026-10-19)
+
+This follow-up does not overwrite or recertify the historical results above.
+The current exam keeps v5's weights and rejects incomplete weighted cohorts,
+missing client confirmation, invalid A/A references and incomplete correctness
+controls. Candidate-only retry overwrite is removed; a first failure remains
+evidence. A nonwinning scorecard cannot cross a sequential WIN boundary.
+
+Commands exercised:
+
+```sh
+python3 -m unittest discover -s research_notes/autoeng-loop -p 'test_eval*.py'
+python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke
+```
+
+Both exited 0: 13 semantic regressions and 17 actual scorer decisions matched
+expectation. Identical A/A and noisy-null synthetic cases were NEUTRAL; a real
+synthetic client-confirmed improvement remained WIN; slow/correctness-broken
+cases failed. Missing metrics, arms, matching cohorts, finite timing or complete
+correctness controls could not be scored around. Missing client data did not
+produce WIN. This is **deterministic synthetic scorer falsification**, not fresh
+live A/A calibration or live candidate E2E proof. Fresh live calibration remains
+unproven until separate same-binary receipts are supplied.
+
+Executed source identity (SHA256; offline evidence only):
+
+| Source | SHA256 |
+|---|---|
+| `evalspec.py` | `c719ed1b8ebf6a3c20c47f28a2eb18ca251016af8c8d0d8ec40d311b904cdaae` |
+| `rate.py` | `5e5d81e083a862fe381b1cb17b4b9bf64377b11c8178ac8985d520fdc706e3e5` |
+| `redteam-sim/sim.py` | `5bdf45b18ef7a32f0fa2476f9225cac8f4ca7a046d88fcde831dd2335f37e755` |
+
+

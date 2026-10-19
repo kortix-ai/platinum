@@ -49,6 +49,7 @@ const suites: Suite[] = [
   { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
   { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
   { id: "giga-harness", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "verify/giga", "-p", "test_*.py"], description: "Load measurement, independent durability oracles, evidence validity and non-green failure/skip verdicts" },
+  { id: "eval-honesty", tier: "offline", command: ["bash", "-lc", "python3 -m unittest discover -s research_notes/autoeng-loop -p 'test_eval*.py' && python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke"], description: "Actual paired-evaluator falsification: missing cohorts/clients, invalid A/A references, retained correctness failures and protected sequential decisions; synthetic evidence, not live calibration" },
   { id: "giga-durability-live", tier: "development", command: ["python3", "verify/giga/giga.py", "run", "--target", "dev", "--parallel", "1", "--check", "wf.files.stop_start,wf.files.fork_isolation,wf.files.snapshot_clone", "--cost", "light"], description: "QA-only byte-exact file/mode/link preservation through resume, fork isolation and snapshot clone/restore; requires QA GIGA_TARGETS" },
   { id: "giga-load-nightly", tier: "manual", command: ["python3", "verify/giga/deploy/loadlab_nightly.py", "--target", "lane", "--no-alert"], description: "Isolated lane mixed-load battery with concurrent workflow/check probes and independent post-run cleanup guard; run on the bench CP" },
   { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
@@ -91,6 +92,13 @@ const flows: Flow[] = [
     surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "giga-load-nightly"],
     edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "catalog definitions, unique check coverage, attempts and production smoke are not added together", "duplicate receipts and stale queued passes cannot inflate coverage", "failed-response latency is not hidden by successful-only tails", "sparse percentile estimates and unavailable legacy measurements", "completion-window boundaries and client waiting versus last-attempt latency", "oracle-verified checkpoint bytes are not HTTP success goodput", "successful recovery cannot backfill failed stress observations", "generator shutdown and fresh post-load probes must be proved", "late/in-flight recovery checks and zero continuous samples remain unproven", "edited scenarios and incompatible product/instrument/baseline identities cannot imply a regression win", "verified load-transfer bytes include only complete hashed roundtrips, not partial traffic or running-window rates", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
     gap: "A passing harness suite proves detection logic, not fleet reliability; each load/feature combination needs its own saved isolated-lane run, and unsupported fixtures remain unproven.",
+  },
+  {
+    id: "eval-honesty",
+    journey: "Compare candidate and control without accepting incomplete, gamed or correctness-untested performance wins",
+    surfaces: ["rest", "host"], suites: ["eval-honesty"],
+    edgeCases: ["missing weighted workload cannot be renormalized away", "absent client samples cannot confirm host-only speedups", "duplicate or invalid observations do not become clean evidence", "A/A calibration must use complete same-build same-kernel cohorts", "a nonwinning scorecard cannot stop early as a win", "missing/error/mismatched correctness controls remain unproven", "candidate-only retry cannot overwrite the first correctness failure", "historical exam receipts keep their original semantics"],
+    gap: "Offline synthetic falsification proves evaluator refusal logic, not fresh live noise calibration; a new exam still needs independent same-build A/A receipts on an isolated target.",
   },
   {
     id: "ci-ephemeral-jobs",
@@ -239,8 +247,8 @@ const flows: Flow[] = [
   {
     id: "volumes",
     journey: "Create, attach, persist, detach, and delete a volume",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live", "client-surface-live"],
-    edgeCases: ["feature disabled", "cross-organization access", "double attach", "delete while attached", "host mismatch", "CP/host storage namespace mismatch", "empty image belongs to previous namespace", "sandbox teardown"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "rest-live", "client-surface-live"],
+    edgeCases: ["feature disabled", "cross-organization access", "double attach", "delete while attached", "host mismatch", "CP/host storage namespace mismatch", "empty image belongs to previous namespace", "sandbox teardown", "held hard-linked SQLite inode cannot be replaced", "incomplete holder inventory preserves database and sidecars without acknowledging changes", "stalled irrelevant descriptor payloads cannot hang synchronization", "healthy retry applies after held inventory and leaves no staging residue"],
     recorder: dashboard("Volumes"), gap: "The dashboard surface is feature-gated; live gateway and guest-mount proof requires the QA volume entitlement.",
   },
   {

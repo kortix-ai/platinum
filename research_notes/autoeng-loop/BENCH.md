@@ -763,3 +763,33 @@ When #1566 or #1571 reaches prod and the bench is upgraded to it, the burst4 and
    resolves to `python:3.12-slim` 1c/512MB/2GB, so the bench builds the same.
 7. **Broken IPv6 egress silently adds ~300 ms to every create.** On `pt-bench-epyc8`, Scaleway registered the MAC of the onboard NIC (`eno8303`, down), so SLAAC on the real uplink (`eno12399np0`) produced an address that Scaleway source-filters. v6 connects time out, and every new S3 connection waits Go's happy-eyeballs fallback (~300 ms) before using v4. That puts `materialize` at 316 ms instead of 12 ms and host total at 1.72–1.83 s instead of 1.41–1.45 s. First fix: `bench-ipv6-assigned.service` added the assigned address with ip(8). It survived reboots and RAs, **but not a networkd restart**: networkd drops addresses and routes it doesn't own, so the 2026-10-15 systemd upgrade brought the trap back. Durable fix (2026-10-15 11:08): a networkd drop-in, `/etc/systemd/network/10-netplan-eth0.network.d/60-bench-v6-token.conf`, with `[IPv6AcceptRA] Token=static:::6e3c:8cff:fe8b:699e`. SLAAC itself now derives the assigned address, networkd owns it, and it was verified across a `systemctl restart systemd-networkd`; the old service is disabled. Check any new host with `curl -6 https://s3.fr-par.scw.cloud/`. All 5 prod hosts were checked and are fine (v6 connect 10–24 ms).
 8. **Every hot-template create HEADs S3 before trusting its cached copy.** The create path is unpinned (`MaterializeFrom`, `main.go:2707`), so `materialize.go` does a manifest HEAD per create, and a failed HEAD forces a re-materialize. On the twin a HEAD tail cost 650–1,250 ms on one burst in each of two runs. On prod it is a measured non-prize, so it is parked rather than fixed: materialize p50 is 3 ms on every host (24 h, 2,800 creates), the ≥100 ms bucket is ~150 creates/day and mostly gate waits and real fetches already attributed (P9, cold fetch), and `freshness unresolved` fired 0 times. Upper bound: ~40 s/day of create latency.
+
+## Evaluator honesty: exam-v6 (2026-10-19)
+
+Exam-v6 retains v5's objective and weights, with a stricter evidence contract.
+Required workload/metric cohorts cannot be renormalized away. Missing client
+confirmation cannot certify a speedup; missing/error/mismatched correctness
+controls, quarantined/transient evidence and `no_giga` cannot clear correctness.
+Candidate-only retries no longer overwrite the first failing observation.
+Sequential stopping cannot publish a WIN when the complete scorecard is not WIN.
+Historical exam definitions and published results above retain their original
+semantics; they are not silently recertified as exam-v6.
+
+Observed offline verification:
+
+- `python3 -m unittest discover -s research_notes/autoeng-loop -p 'test_eval*.py'`:
+  13 semantic regressions passed.
+- `python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke`:
+  all 17 actual scorer decisions matched their falsification expectations.
+  Complete synthetic client-confirmed improvement remained WIN; identical/noisy
+  nulls and absent client confirmation did not become winners. Missing metrics,
+  mismatched cohorts, nonfinite observations and missing/error/empty correctness
+  controls were rejected; demonstrated correctness failure remained FAIL.
+
+Evidence tier: **deterministic synthetic scorer falsification**, not fresh live
+A/A blocks or an end-to-end candidate rating. Fresh live same-binary A/A
+calibration remains unproven without separate receipts. `sim.py` and
+`multipair.py` replay existing ledgers read-only/stdout-only and leave replayed
+observations out of their empirical noise pool. `redteam-make.py` is a mutating
+candidate factory, not a safe smoke command.
+
