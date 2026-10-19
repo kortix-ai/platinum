@@ -494,6 +494,13 @@ other required loads. Missing or malformed source data is unavailable, not zero.
 Historical journey identity is reconstructed from the recorded producer
 instrument; upgrading a viewer does not silently bind old samples to its code.
 
+Status-only progress is provisional: local reported outcomes may be shown, but
+unique cohort totals remain unavailable until their per-case IDs are persisted.
+Missing or duplicate required-load intent makes the cohort unavailable while
+retaining known failure diagnostics. Malformed evidence clears affected
+measurement fields; it never becomes a healthy zero. A stored older eligible
+score cannot clear a different, failed or unproven latest native cohort.
+
 C7 declared eight load jobs but only six were admitted: the control API refused
 the last two submissions with HTTP429. These are control-queue submission errors,
 separate from the target's `org_mutation` quota. The benchmark runner now reads
@@ -501,6 +508,13 @@ the producer's `admission.minimum_interval_s` and spaces each one-time queue POS
 accordingly. It does not replay an ambiguous submission. This setup admission
 spacing changes neither the declared scenario pressure, case concurrency,
 running duration nor measured journey timing.
+
+The corrected producer (`f4f700765`, archive
+`c0c95466ed16ad753e97ab614a804d031e50ae70dfce9e94a886860026b24644`)
+actually admitted all eight declared jobs without submission errors; the
+minimum observed admission gap was 10.104 seconds. Its wrong-context negative
+control again recorded zero births and zero cleanup residue. Admission is not
+execution, a full-bank pass, or an optimization verdict.
 
 Catalog evidence also exposes the five case families, all eight load rows,
 bounded actual failure examples and typed diagnostic metric rows. Every metric

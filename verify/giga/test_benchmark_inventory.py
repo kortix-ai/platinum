@@ -61,7 +61,8 @@ class PartialBankInventoryTests(unittest.TestCase):
             observed_load = next(row for row in details["loads"] if row["run_id"] == "ll-partial-0")
             self.assertFalse(observed_load["qualified"])
             self.assertEqual(observed_load["failed_cases"], 70)
-            self.assertEqual(observed_load["passed_cases"], 0)
+            self.assertEqual(observed_load["passed_cases"], 32)
+            self.assertEqual(observed_load["unproven_cases"], 426)
             self.assertTrue(details["failures"])
             self.assertFalse(any(root.glob("*/summary.json")))
 

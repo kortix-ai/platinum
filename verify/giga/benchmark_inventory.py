@@ -52,7 +52,7 @@ def _sets(spec, bank, summary):
     rows = bank.get("results", [])
     if not isinstance(rows, list):
         raise ValueError("dynamic results are not an array")
-    executed, passed, failed = set(), set(), set()
+    executed, passed, failed, local_passed = set(), set(), set(), set()
     duplicates = set(evidence["duplicate_case_ids"])
     for row in rows:
         if not isinstance(row, dict):
@@ -67,6 +67,9 @@ def _sets(spec, bank, summary):
             continue
         if row.get("executed") is True:
             executed.add(cid)
+        if (row.get("status") == "pass" and row.get("executed") is True and row.get("oracle_verified") is True
+                and type(row.get("rep")) is int and row["rep"] == 0):
+            local_passed.add(cid)
         interval = row.get("t")
         inside = (loadlab_metrics.number(start) and loadlab_metrics.number(end) and start < end
                   and isinstance(interval, (list, tuple)) and len(interval) == 2
@@ -81,11 +84,12 @@ def _sets(spec, bank, summary):
                 and not cleanup.get("quarantined")):
             passed.add(cid)
     passed -= failed | duplicates
+    local_passed -= failed | duplicates
     # The authoritative whole-bank helper owns qualifications. Never credit a
     # locally projected set if its accounting diverges as that helper evolves.
     if len(passed) != evidence["passed"] or not evidence["identity_matches"] or not evidence["cleanup_verified"]:
         passed.clear()
-    return executed, passed, failed
+    return executed, passed, failed, local_passed
 
 
 _FAMILIES = {
@@ -148,6 +152,7 @@ def _coverage(root, catalog, definitions):
                 "scope": "Exact latest correctness-first-tail-v1 nightly manifest; unique cases require all eight canonical loads; standalone suite refs are not live execution."}
     sets = {lid: (set(), set(), set()) for lid in required}
     try:
+        unique_counts_pending = False
         store_entries = {path.name for path in root.iterdir()}
         manifests = []
         if "nightly" in store_entries:
@@ -166,6 +171,7 @@ def _coverage(root, catalog, definitions):
             run_counts = Counter(job.get("id") for job in jobs if isinstance(job.get("id"), str))
             fixed = benchmark_plan.fixed_load_payloads((manifest.get("benchmark_profile") or {}).get("feature_ids", []))
             current_instrument = benchmark_plan.instrument_sha256().removeprefix("sha256:")
+            ambiguous = set(counts) != set(required) or any(counts[lid] != 1 for lid in required)
             for job in jobs:
                 lid, rid = job.get("preset"), job.get("id")
                 if lid not in sets:
@@ -173,7 +179,8 @@ def _coverage(root, catalog, definitions):
                 row = load_rows[lid]
                 row.update(state=job.get("state", "unknown"), reason=str(job.get("error") or "Awaiting persisted case evidence.")[:240])
                 if counts[lid] != 1:
-                    row.update(state="invalid", reason="Duplicate attempts cannot replace a failed load.", run_id=None)
+                    row.update(state="invalid", reason="Duplicate attempts cannot replace a failed load.", run_id=None,
+                               executed_cases=None, passed_cases=None, failed_cases=None, unproven_cases=None)
                 if not isinstance(rid, str) or not _RUN.fullmatch(rid):
                     continue
                 coverage["run_ids"].append(rid)
@@ -202,7 +209,7 @@ def _coverage(root, catalog, definitions):
                              and archive.removeprefix("sha256:") == declared_archive.removeprefix("sha256:"))
                 pin = manifest.get("expected_runtime_identity")
                 qualified = False
-                if (summary and canonical and job.get("state") in ("submitted", "done", "finished") and status.get("state") == "done"
+                if (not ambiguous and summary and canonical and job.get("state") in ("submitted", "done", "finished") and status.get("state") == "done"
                         and isinstance(pin, str) and spec.get("expected_runtime_identity") == pin and authority):
                     checked = benchmark_receipts.engine.apply_verdict(copy.deepcopy(summary), spec, status.get("state"), status.get("error"))
                     qualified = checked.get("verdict") == "PASS"
@@ -220,9 +227,11 @@ def _coverage(root, catalog, definitions):
                 if counts[lid] == 1:
                     progress = status.get("dynamic_progress") or {}
                     provisional = not bank and isinstance(progress, dict) and type(progress.get("executed")) is int
+                    unique_counts_pending |= provisional and progress["executed"] > 0
                     row.update(executed_cases=progress["executed"] if provisional else len(observed[0]),
-                               failed_cases=progress.get("failed") if provisional else len(observed[2]), passed_cases=len(observed[1]) if qualified else 0,
-                               unproven_cases=None if provisional else len(ids - (observed[1] if qualified else set()) - observed[2]),
+                               failed_cases=progress.get("failed") if provisional else len(observed[2]),
+                               passed_cases=progress.get("oracle_pass", progress.get("passed")) if provisional else len(observed[3]),
+                               unproven_cases=progress.get("unproven") if provisional else len(ids - observed[3] - observed[2]),
                                qualified=qualified, provisional=provisional, metrics=_metrics(spec, summary) if summary else [],
                                cleanup=bank.get("cleanup"), source={key: source.get(key) for key in ("product_identity", "catalog_sha256", "instrument_sha256", "source_sha256")})
                     if provisional and type(progress.get("failed")) is int and progress["failed"] > 0 and len(details["failures"]) < 8:
@@ -236,6 +245,10 @@ def _coverage(root, catalog, definitions):
                     file = folder / name
                     if file.exists():
                         coverage["updated_at"] = max(coverage["updated_at"] or 0, file.stat().st_mtime)
+        if (manifests and ambiguous) or unique_counts_pending:
+            coverage.update(available=False, **dict.fromkeys(_MEASUREMENTS),
+                            unavailable_reason="Unique cohort counts await an unambiguous eight-load manifest and persisted case IDs; reported local outcomes remain visible.")
+            return coverage, None, details
         executed = set().union(*(row[0] for row in sets.values()))
         failed = set().union(*(row[2] for row in sets.values()))
         passed = set.intersection(*(row[1] for row in sets.values())) - failed
@@ -245,8 +258,7 @@ def _coverage(root, catalog, definitions):
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         coverage.update(available=False, **dict.fromkeys(_MEASUREMENTS), unavailable_reason=type(exc).__name__ + ": " + str(exc))
         for row in details["loads"]:
-            if not row.get("run_id"):
-                row.update(state="unavailable", executed_cases=None, passed_cases=None, failed_cases=None, unproven_cases=None)
+            row.update(state="unavailable", qualified=False, executed_cases=None, passed_cases=None, failed_cases=None, unproven_cases=None)
         return coverage, None, details
 
 
@@ -304,6 +316,16 @@ def inventory(root, registry):
             eligible = (result.get("status") == "PASS" and result.get("eligible") is True
                         and type(metric) in (float, int) and math.isfinite(metric) and metric > 0)
             policy_mismatch = False
+            cohort_mismatch = False
+            if eligible:
+                candidate_ids = record.get("candidate_run_ids")
+                same_cohort = (isinstance(candidate_ids, list) and len(candidate_ids) == len(catalog["decision"]["required_load_ids"])
+                               and all(isinstance(rid, str) for rid in candidate_ids)
+                               and len(set(candidate_ids)) == len(candidate_ids) and set(candidate_ids) == set(coverage["run_ids"]))
+                cohort_mismatch = (not same_cohort or coverage.get("available") is not True
+                                   or coverage.get("passed_cases") != len(definitions) or coverage.get("failed_cases") != 0)
+                if cohort_mismatch:
+                    eligible = False
             if eligible:
                 pin = benchmark_receipts.load_pin(root, record.get("pin_id"))
                 source = pin["manifest"]["source"]
@@ -314,10 +336,11 @@ def inventory(root, registry):
                 if not eligible:
                     policy_mismatch = True
                     optimization["scope"] += " Stored decision policy differs from this executable catalog/instrument; historical PASS is not re-certified."
-            optimization.update(eligible=eligible, verdict="INVALID" if policy_mismatch else result.get("status", "INVALID"),
+            optimization.update(eligible=eligible, verdict="BLOCKED" if cohort_mismatch else "INVALID" if policy_mismatch else result.get("status", "INVALID"),
                                 metric=metric if eligible else None, decision_id=record.get("id"),
                                 reason="Descriptive fixed-cohort p95 objective, not a statistically certified win." if eligible else
-                                ("Stored decision uses a different executable policy; historical PASS is not re-certified." if policy_mismatch else
+                                ("The latest native cohort is not the same fully qualified eight-load candidate; an older stored score cannot clear its failures or missing evidence." if cohort_mismatch else
+                                 "Stored decision uses a different executable policy; historical PASS is not re-certified." if policy_mismatch else
                                  json.dumps(result.get("reasons") or ["Latest decision is not eligible."], ensure_ascii=True)))
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         optimization.update(verdict="INVALID", reason="Latest decision unavailable: " + str(exc))
