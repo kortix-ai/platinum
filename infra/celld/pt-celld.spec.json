@@ -40,6 +40,11 @@
       "op": "env",
       "key": "CELLD_IDLE_EVICT_S",
       "value": "300"
+    },
+    {
+      "op": "env",
+      "key": "CELLD_TRUST_FORWARDED_HEADERS",
+      "value": "1"
     }
   ],
   "entrypoint": "/usr/local/bin/celld-boot",

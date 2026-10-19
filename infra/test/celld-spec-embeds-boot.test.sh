@@ -40,6 +40,15 @@ idle = env.get('CELLD_IDLE_EVICT_S')
 if not (idle and idle.isdigit() and 30 <= int(idle) <= 3600):
     print(f"  FAIL CELLD_IDLE_EVICT_S must be set to 30..3600 seconds in the template, got {idle!r} — cells never scale to zero without it"); sys.exit(1)
 print(f"  PASS the template enables idle eviction: CELLD_IDLE_EVICT_S={idle}")
+# request.url IS THE PUBLIC URL, as on Cloudflare. A cell sits behind the edge,
+# which rewrites Host to <port>-<id>.aec.local; celld builds request.url from the
+# forwarded headers only when told to trust them. They are trustworthy here: the
+# edge SETS both (apps/edge/src/forwardHeaders.ts) — measured 2026-10-19 on a
+# dev cell, a client's own `X-Forwarded-Host: evil.example` and
+# `X-Forwarded-Proto: gopher` arrived as the public host and `https`.
+if env.get('CELLD_TRUST_FORWARDED_HEADERS') != '1':
+    print("  FAIL CELLD_TRUST_FORWARDED_HEADERS=1 is not set — a Worker's request.url would be http://<port>-<id>.aec.local, not the URL the client used"); sys.exit(1)
+print("  PASS the template trusts the edge's forwarded headers: request.url is the public URL")
 # NO RSS CAP — celld already has one: 80% of the guest's memory, by default.
 #
 # On celld 0.3.0 a shed WEDGED the node (2026-09-05: CELLD_MAX_RSS_MB=110, 40

@@ -62,6 +62,11 @@ if (want("health")) {
   claim("assets", "a static asset is served without the Worker", asset.status === 200 && (await asset.text()).trim() === "hello from a static asset", asset.status);
   const url = await getJSON("/t/url");
   console.log(`         request.url inside the Worker: ${url.body?.url}  host: ${url.body?.host}`);
+  // Behind a proxy that rewrites Host (the Platinum edge), request.url must
+  // still be the URL the client used — Cloudflare's semantics.
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(base)) {
+    claim("url", "request.url is the public URL the client used", String(url.body?.url ?? "").startsWith(base + "/t/url"), url.body?.url);
+  }
 }
 
 for (const [area, p] of [["kv", "/t/kv"], ["r2", "/t/r2"], ["d1", "/t/d1"], ["do", "/t/do"], ["loader", "/t/loader"], ["web", "/t/web"], ["net", "/t/net"]]) {
