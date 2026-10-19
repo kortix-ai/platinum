@@ -15,6 +15,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/md5"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -65,9 +67,14 @@ var cellS3KeyValuedParams = []string{"prefix", "start-after", "marker", "key-mar
 
 // Operations this gateway forwards. Anything else is refused rather than passed
 // through blind — a request shape nobody has reasoned about is a request shape
-// whose keys nobody has scoped. DeleteObjects (POST ?delete) is the notable
-// omission: its keys are in the request BODY, so it needs body rewriting that
-// celld does not currently need.
+// whose keys nobody has scoped.
+//
+// DeleteObjects (POST ?delete) carries its keys in the request BODY, so it is
+// forwarded only through scopeCellS3DeleteBody, which rewrites every key the
+// same way the path fence does. celld 0.6 cannot do without it: R2 delete() —
+// one key or many — KV blob sweeps, facet deletes and LTX/node-log GC all send
+// it, and refusing it made every native R2 delete throw "removed 0 of N keys"
+// (measured on dev, 2026-10-19) while the GC paths left garbage behind.
 func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 	q := r.URL.Query()
 	switch r.Method {
@@ -85,7 +92,10 @@ func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 		return true, ""
 	case http.MethodPost:
 		if q.Has("delete") {
-			return false, "batch DeleteObjects carries keys in its body and is not forwarded"
+			if key != "" {
+				return false, "DeleteObjects is a bucket-level request"
+			}
+			return true, ""
 		}
 		if q.Has("uploads") || q.Has("uploadId") {
 			return true, ""
@@ -359,6 +369,34 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 	}
 	out.ContentLength = r.ContentLength
 	copyCellS3RequestHeaders(r.Header, out.Header)
+	if r.Method == http.MethodPost && q.Has("delete") {
+		raw, rerr := io.ReadAll(io.LimitReader(r.Body, cellS3DeleteBodyMax+1))
+		if rerr != nil {
+			return nil, rerr
+		}
+		if len(raw) > cellS3DeleteBodyMax {
+			return nil, fmt.Errorf("DeleteObjects body is over %d bytes", cellS3DeleteBodyMax)
+		}
+		scoped, serr := scopeCellS3DeleteBody(raw, id.OrgID)
+		if serr != nil {
+			return nil, serr
+		}
+		out.Body = io.NopCloser(bytes.NewReader(scoped))
+		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(scoped)), nil }
+		out.ContentLength = int64(len(scoped))
+		// The guest's integrity headers describe the body it SENT, and every key
+		// in it just changed. Forwarding them would make the provider reject a
+		// correct request (BadDigest) — so they go, and the one S3 requires for
+		// this operation is recomputed over what is actually sent.
+		for name := range out.Header {
+			l := strings.ToLower(name)
+			if l == "content-md5" || strings.HasPrefix(l, "x-amz-checksum-") || l == "x-amz-sdk-checksum-algorithm" {
+				out.Header.Del(name)
+			}
+		}
+		sum := md5.Sum(scoped)
+		out.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
+	}
 	// UNSIGNED-PAYLOAD rather than the guest's declared hash: the body streams
 	// through, so recomputing it would mean buffering an LTX segment in host
 	// memory for every write. The transport to the provider is TLS, which is
@@ -688,6 +726,115 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 }
 
 // ---------------------------------------------------------------------------
+// Request translation: DeleteObjects
+// ---------------------------------------------------------------------------
+
+// S3 caps a DeleteObjects request at 1000 keys of at most 1024 bytes each, so a
+// legitimate body is about 1 MiB of keys plus markup. Anything past this is not
+// a delete this gateway has a reason to read into host memory.
+const cellS3DeleteBodyMax = 2 << 20
+
+// The whole DeleteObjects request vocabulary. An element outside it aborts the
+// request instead of being forwarded: the response rewriter learned that an
+// element nobody listed is where a key escapes, and on the REQUEST side an
+// unlisted key-bearing element would name an object outside the org's prefix
+// with the host's credential.
+var cellS3DeleteElements = map[string]bool{
+	"Delete": true, "Quiet": true, "Object": true,
+	"Key": true, "VersionId": true, "ETag": true, "LastModifiedTime": true, "Size": true,
+}
+
+// scopeCellS3DeleteBody puts every <Delete><Object><Key> under the org's
+// prefix with the same cellS3ScopeKey the path fence uses, so a key that a
+// DELETE in the path would refuse (`..`, NUL, an empty result) is refused here
+// too. Character data is collected per element before it is scoped: the
+// decoder may hand one key back in pieces, and scoping a fragment would build a
+// different key.
+func scopeCellS3DeleteBody(raw []byte, orgID string) ([]byte, error) {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	var out bytes.Buffer
+	enc := xml.NewEncoder(&out)
+	var stack []string
+	var key strings.Builder
+	keys, roots := 0, 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if !cellS3DeleteElements[t.Name.Local] {
+				return nil, fmt.Errorf("DeleteObjects element <%s> is not one this gateway scopes", t.Name.Local)
+			}
+			if len(stack) == 0 {
+				roots++
+			}
+			// Exactly one root, and it is <Delete>. A provider that reads a
+			// second root is reading keys this loop scoped as an afterthought.
+			if (len(stack) == 0) != (t.Name.Local == "Delete") || roots > 1 {
+				return nil, fmt.Errorf("DeleteObjects body must be one <Delete> document")
+			}
+			if t.Name.Local == "Key" {
+				if len(stack) != 2 || stack[1] != "Object" {
+					return nil, fmt.Errorf("a <Key> outside <Delete><Object>")
+				}
+				key.Reset()
+			}
+			stack = append(stack, t.Name.Local)
+			// Same namespace handling as rewriteCellS3XMLKeys: keep the xmlns
+			// attribute as it arrived, never write it twice.
+			t.Name.Space = ""
+			for i := range t.Attr {
+				if t.Attr[i].Name.Space != "xmlns" {
+					t.Attr[i].Name.Space = ""
+				}
+			}
+			tok = t
+		case xml.CharData:
+			if len(stack) > 0 && stack[len(stack)-1] == "Key" {
+				key.Write(t)
+				continue // emitted, scoped, at the end tag
+			}
+		case xml.EndElement:
+			if len(stack) == 0 {
+				return nil, fmt.Errorf("unbalanced DeleteObjects body")
+			}
+			if stack[len(stack)-1] == "Key" {
+				scoped, serr := cellS3ScopeKey(orgID, key.String())
+				if serr != nil {
+					return nil, serr
+				}
+				if err := enc.EncodeToken(xml.CharData(scoped)); err != nil {
+					return nil, err
+				}
+				keys++
+			}
+			stack = stack[:len(stack)-1]
+			t.Name.Space = ""
+			tok = t
+		case xml.ProcInst, xml.Comment:
+			// The XML declaration and comments carry no key and change nothing.
+		default:
+			return nil, fmt.Errorf("unexpected DeleteObjects token %T", t)
+		}
+		if err := enc.EncodeToken(tok); err != nil {
+			return nil, err
+		}
+	}
+	if err := enc.Flush(); err != nil {
+		return nil, err
+	}
+	if keys == 0 {
+		return nil, fmt.Errorf("DeleteObjects names no key")
+	}
+	return out.Bytes(), nil
+}
+
+// ---------------------------------------------------------------------------
 // Listener
 // ---------------------------------------------------------------------------
 
@@ -926,38 +1073,14 @@ func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[
 		// Fleet-unique node id. Without this celld-boot.sh falls back to the
 		// guest address, which repeats on every host — see cellNodePrefix.
 		"CELLD_NODE_PREFIX": cellNodePrefix(id.SandboxID),
-		// R2 FOR THE WORKER. celld hands every CELLD_VAR_X to the Worker as
-		// env.X, and the Platinum bindings build env.<R2 binding> from
-		// PT_S3_*: the same gateway identity celld itself uses, so a bucket
-		// name in a wrangler config becomes a folder under this worker
-		// (workers/<name>/r2/<bucket>/) and can reach nothing else. Without
-		// these a deployed Worker's R2 binding had no endpoint at all
-		// ("Invalid URL: relative URL without a base", measured on dev
-		// 2026-09-05).
 	}
-	// The Worker-facing spellings, added with a helper rather than as literal
-	// keys: the secret-scanning pre-commit hook reads `..._SECRET_ACCESS_KEY":
-	// <value>` on one line as a leaked credential.
-	for k, v := range map[string]string{
-		"ENDPOINT": endpoint, "ACCESS_KEY_ID": id.AccessKey, "SECRET_ACCESS_KEY": id.SecretKey,
-		"REGION": cfg.Region, "BUCKET": cfg.Bucket, "PREFIX": cellR2Prefix(worker),
-	} {
-		env[cellR2EnvKey(k)] = v
-	}
+	// NO CELLD_VAR_* — not one. celld 0.5+ refuses to START while any is set
+	// (`celld --version` included), and these used to carry this identity to
+	// the retired R2 shim as env.PT_S3_*. celld 0.6 serves R2 natively through
+	// its own bucket client — this same identity, the same gateway, under
+	// r2/<bucket>/ in the worker folder — so the Worker needs no credential at
+	// all, and a Worker deployed without the shim no longer gets handed one.
 	return env
-}
-
-// cellR2EnvKey spells the CELLD_VAR_PT_S3_* variable for one PT_S3 field.
-func cellR2EnvKey(field string) string { return "CELLD_VAR_PT_S3_" + field }
-
-// cellR2Prefix is where a Worker's R2 objects live inside the guest's view of
-// the bucket: beside celld's own state, under the worker folder when the cell
-// serves a named worker.
-func cellR2Prefix(worker string) string {
-	if worker == "" {
-		return "r2/"
-	}
-	return "workers/" + worker + "/r2/"
 }
 
 // ---------------------------------------------------------------------------

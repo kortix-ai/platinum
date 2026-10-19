@@ -316,8 +316,9 @@ func TestGatewayForwardsTheRequestBody(t *testing.T) {
 	}
 }
 
-// Batch delete carries its keys in the body, which nothing here scopes. It must
-// be refused rather than forwarded blind.
+// Request shapes nobody has reasoned about are refused rather than forwarded
+// blind. Batch delete is NOT among them any more — it is scoped, see the
+// DeleteObjects tests below — but an object-level ?delete is.
 func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
@@ -326,7 +327,7 @@ func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 	now := time.Now().UTC()
 
 	for _, tc := range []struct{ method, target string }{
-		{"POST", "/bkt/?delete"},
+		{"POST", "/bkt/k?delete"},
 		{"POST", "/bkt/k"},
 		{"PATCH", "/bkt/k"},
 		{"DELETE", "/bkt/"},
