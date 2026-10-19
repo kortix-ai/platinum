@@ -79,6 +79,10 @@ bun tests/test.ts recorder sandbox-lifecycle > /tmp/flow.mjs
 The offline aggregate expects package dependencies to be installed. The CI
 workflow runs each package in a clean, isolated job instead.
 
+When the bindings skip guard fails in `infra-sh`, it prints the complete runner
+summary and the failed Node suite's log before CI deletes its guest. An allowed
+skip still cannot turn a genuine suite failure into a passing result.
+
 Development suites require both:
 
 ```text

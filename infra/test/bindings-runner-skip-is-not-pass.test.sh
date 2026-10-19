@@ -17,8 +17,20 @@ printf '#!/bin/sh\nexit 1\n' > "$TMP/docker"; chmod +x "$TMP/docker"
 export S3_ENDPOINT="http://127.0.0.1:1" CELLD_IMAGE="pt-celld:guard-does-not-exist"
 
 fail=0
-run_runner() {  # $1 = label; env from the caller; prints the tail, returns the exit code
+run_runner() {  # $1 = label; retain the runner output and its exit code
   PATH="$TMP:$PATH" bash test/all.sh > "$TMP/$1.out" 2>&1; echo $? > "$TMP/$1.rc"
+}
+
+# CI deletes its guest after the job. A three-line tail loses the failed suite
+# and its assertion, so print this invocation's summary and failed suite logs.
+show_failure() {
+  cat "$TMP/$1.out"
+  for suite in wrangler kv queue cache html runtime; do
+    if grep -qE "^  ${suite}  (FAILED|INCOMPLETE|TIMED OUT)" "$TMP/$1.out"; then
+      printf '\n=== %s failure details ===\n' "$suite"
+      cat "/tmp/binding-${suite}.log"
+    fi
+  done
 }
 
 run_runner default
@@ -26,12 +38,12 @@ rc=$(cat "$TMP/default.rc")
 if grep -q "SKIPPED" "$TMP/default.out"; then
   echo "  PASS the runner skipped suites with docker down ($(grep -c SKIPPED "$TMP/default.out") skipped)"
 else
-  echo "  FAIL the runner skipped nothing with docker down — this guard's premise is gone"; sed -n '1,20p' "$TMP/default.out"; fail=1
+  echo "  FAIL the runner skipped nothing with docker down — this guard's premise is gone"; show_failure default; fail=1
 fi
 if [ "$rc" = "2" ]; then
   echo "  PASS a run with skipped suites exits 2, not 0"
 else
-  echo "  FAIL a run with skipped suites exited $rc — a heartbeat reading the code sees a clean run"; tail -4 "$TMP/default.out"; fail=1
+  echo "  FAIL a run with skipped suites exited $rc — a heartbeat reading the code sees a clean run"; show_failure default; fail=1
 fi
 if grep -q "a skip is not a pass" "$TMP/default.out"; then
   echo "  PASS …and says why, naming the opt-in"
@@ -44,7 +56,7 @@ rc2=$(cat "$TMP/allowed.rc")
 if [ "$rc2" = "0" ]; then
   echo "  PASS BINDINGS_ALLOW_SKIPS=1 makes the same run exit 0 — the laptop without docker keeps working"
 else
-  echo "  FAIL BINDINGS_ALLOW_SKIPS=1 exited $rc2, want 0"; tail -3 "$TMP/allowed.out"; fail=1
+  echo "  FAIL BINDINGS_ALLOW_SKIPS=1 exited $rc2, want 0"; show_failure allowed; fail=1
 fi
 if grep -qE "^\s+(wrangler|kv|queue)\s+[0-9]+ ok" "$TMP/allowed.out"; then
   echo "  PASS the node suites still ran and passed in both modes"
