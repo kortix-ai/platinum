@@ -435,5 +435,6 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 
 - **[Sandboxes](sandboxes.md)**: create options and lifecycle
 - **[Snapshots](snapshots.md)**: point-in-time copies of a sandbox's own disk
+- **[Example: a versioned drive](volumes-kdrive.md)**: how KDRIVE builds a drive with full history on volumes
 - **[CLI](cli.md#manage-volumes)**: every `pt vol` command
 - **[API reference](/docs/api)**: full request and response shapes

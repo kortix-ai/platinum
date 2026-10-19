@@ -12,6 +12,7 @@
     "declarative-builder",
     "snapshots",
     "volumes",
+    "volumes-kdrive",
     "---Work inside---",
     "exec",
     "processes",
