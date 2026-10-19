@@ -1,6 +1,9 @@
 """Versioned evidence from recorded observations, never reconstructed legacy summaries."""
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import math
 
 
@@ -21,6 +24,35 @@ FILE_COUNTERS = (
 
 def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def qualified_journeys(spec, evidence, window, definition, scope):
+    """Every declared homogeneous journey must be timed and enclosed, not merely graded."""
+    wid = definition["journey_id"]
+    rows = ((evidence.get("workflows") or {}).get(wid) or {}).get("repetitions")
+    required = workflow_repetitions(spec, wid)
+    if (not isinstance(rows, list) or len(rows) != required or not isinstance(window, (list, tuple))
+            or len(window) != 2 or not all(number(t) for t in window) or window[0] >= window[1]):
+        return False
+    ids, intervals = set(), set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        sid, interval, wall = row.get("sample_id"), row.get("t"), row.get("wall_ms")
+        if (not isinstance(sid, str) or not sid or sid in ids or row.get("status") != "pass"
+                or row.get("grade") not in ("✓", "~") or row.get("executed") is not True
+                or row.get("oracle_verified") is not True or row.get("timing_verified") is not True
+                or row.get("scope") != scope or row.get("includes_retries_and_waits") is not True
+                or any(row.get(key) != definition[key] for key in ("journey_id", "oracle_id", "definition_sha256"))
+                or not number(wall) or wall <= 0 or not isinstance(interval, (list, tuple))
+                or len(interval) != 2 or not all(number(t) for t in interval)
+                or not window[0] <= interval[0] < interval[1] <= window[1]
+                or tuple(interval) in intervals
+                or not math.isclose((interval[1] - interval[0]) * 1000, wall, rel_tol=1e-6, abs_tol=.001)):
+            return False
+        ids.add(sid)
+        intervals.add(tuple(interval))
+    return True
 
 
 def distribution(values):
@@ -145,6 +177,133 @@ def request_evidence(rows, start, end, *, attempts=None, waits=None):
                              for op, samples in sorted(by_op.items())}}
 
 
+def load_window_evidence(spec, points, start, end, generators):
+    """Require independently observed progress, not lifetime setup/drain counters."""
+    reasons, observed = [], {}
+    valid = number(start) and number(end) and start < end
+    snapshots = [p.get("generator_progress") for p in points
+                 if isinstance(p, dict) and isinstance(p.get("generator_progress"), dict)
+                 and valid and number(p["generator_progress"].get("observed_at"))
+                 and start <= p["generator_progress"]["observed_at"] < end]
+    snapshots.sort(key=lambda p: p["observed_at"])
+    ids = [entry["gen"] for entry in spec.get("load", [])]
+    if not valid or not ids:
+        reasons.append("missing running window or configured independent load")
+    if len(snapshots) < 2:
+        reasons.append("at least two actual in-window progress observations are required")
+    elif (snapshots[0]["observed_at"] - start > 2.5 or end - snapshots[-1]["observed_at"] > 2.5
+          or any(b["observed_at"] - a["observed_at"] > 2.5 for a, b in zip(snapshots, snapshots[1:]))):
+        reasons.append("generator observation coverage has an unproven boundary or gap")
+    for gid in ids:
+        record = generators.get(gid) or {}
+        ready = record.get("ready_at")
+        rows = [(s["observed_at"], s["generators"].get(gid) if isinstance(s.get("generators"), dict) else None) for s in snapshots]
+        complete = rows and all(isinstance(row, dict) for _, row in rows)
+        if not number(ready) or not valid or ready > start or record.get("status") != "started":
+            reasons.append(gid + ": setup was not proven complete before the running window")
+        if not complete:
+            reasons.append(gid + ": missing generator-specific progress")
+            observed[gid] = {"availability": "unavailable", "counter_delta": None}
+            continue
+        primary = rows[0][1].get("primary_counter")
+        expected_primary = ("verified_file_roundtrips" if gid == "C11" else "response_2xx" if gid == "mix"
+                            else "completed" if gid.startswith("scenario:") else "ops" if gid.startswith("C") else None)
+        values = [row["counters"].get(primary) if isinstance(row.get("counters"), dict) and isinstance(primary, str) else None for _, row in rows]
+        counters_valid = (expected_primary is not None and primary == expected_primary
+                          and all(row.get("primary_counter") == primary for _, row in rows)
+                          and all(number(value) and value >= 0 for value in values))
+        delta = values[-1] - values[0] if counters_valid else None
+        if not all(row.get("active") is True for _, row in rows):
+            reasons.append(gid + ": load worker was not active throughout observed running checkpoints")
+        if (not counters_valid or any(b < a for a, b in zip(values, values[1:]))
+                or delta is None or delta <= 0):
+            reasons.append(gid + ": no monotonic verified work increment between in-window checkpoints")
+        observed[gid] = {"availability": "observed", "observations": len(rows), "primary_counter": primary,
+                         "first": rows[0][0], "last": rows[-1][0], "counter_delta": delta}
+    try:
+        raw = json.dumps({"running_window": [start, end], "snapshots": snapshots,
+                          "ready_at": {gid: (generators.get(gid) or {}).get("ready_at") for gid in ids}},
+                         sort_keys=True, separators=(",", ":"), allow_nan=False)
+        digest = "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+    except (TypeError, ValueError):
+        reasons.append("progress evidence is not finite canonical JSON")
+        digest = None
+    return {"executed": bool(snapshots), "verified": not reasons, "running_window": [start, end],
+            "generators": observed, "reasons": reasons,
+            "evidence_sha256": digest,
+            "scope": "configured independent workers: ready before measurement, active at bounded <=2.5s checkpoints, positive primary-counter delta between actual in-window checkpoints; not setup/drain throughput or continuous physical attestation"}
+
+
+def dynamic_case_evidence(spec, recorded, start, end):
+    """Whole-bank accounting; an explicit smoke never shrinks required coverage."""
+    import dynamic_cases
+    definitions = {row["case_id"]: row for row in dynamic_cases.catalog()}
+    raw = recorded if isinstance(recorded, dict) else {}
+    rows = raw.get("results")
+    rows = rows if isinstance(rows, list) else []
+    counts = dict.fromkeys(("pass", "fail", "skip", "error", "unknown"), 0)
+    seen, duplicate, executed, passed, failed = set(), set(), set(), set(), set()
+    invalid = 0
+    valid_window = number(start) and number(end) and start < end
+    observed_failures = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            invalid += 1
+            continue
+        status = row.get("status")
+        counts[status if isinstance(status, str) and status in counts else "unknown"] += 1
+        observed_failures += status == "fail"
+        cid = row.get("case_id")
+        if not isinstance(cid, str):
+            invalid += 1
+            continue
+        definition = definitions.get(cid)
+        if status == "fail" and definition:
+            failed.add(cid)
+        if cid in seen:
+            duplicate.add(cid)
+        seen.add(cid)
+        if not definition or any(row.get(key) != definition[key] for key in ("oracle_id", "definition_sha256")):
+            invalid += 1
+            continue
+        if row.get("executed") is True:
+            executed.add(cid)
+        interval = row.get("t")
+        inside = (valid_window and isinstance(interval, (list, tuple)) and len(interval) == 2
+                  and all(number(value) for value in interval) and start <= interval[0] < interval[1] <= end)
+        cleanup = row.get("cleanup")
+        cleanup = cleanup if isinstance(cleanup, dict) else {}
+        if (status == "pass" and row.get("executed") is True and row.get("oracle_verified") is True
+                and type(row.get("rep")) is int and row["rep"] == 0 and inside
+                and isinstance(row.get("evidence_sha256"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["evidence_sha256"])
+                and cleanup.get("status") == "pass" and not cleanup.get("pending_operations")
+                and not cleanup.get("quarantined")):
+            passed.add(cid)
+    passed.difference_update(failed | duplicate)
+    cleanup = raw.get("cleanup")
+    cleanup = cleanup if isinstance(cleanup, dict) else {}
+    cleanup_verified = (cleanup.get("status") == "pass" and cleanup.get("remaining_sandboxes") == 0
+                        and cleanup.get("remaining_snapshots") == 0 and not cleanup.get("failure_categories")
+                        and not cleanup.get("pending_operations") and not cleanup.get("quarantined"))
+    policy = spec.get("dynamic_cases") or {}
+    identity_matches = (raw.get("case_set_id") == dynamic_cases.CASE_SET_ID
+                        and raw.get("case_set_sha256") == policy.get("case_set_sha256") == dynamic_cases.bank_sha256())
+    complete = identity_matches and cleanup_verified and not invalid and not duplicate and len(passed) == len(definitions)
+    return {"case_set_id": dynamic_cases.CASE_SET_ID, "case_set_sha256": dynamic_cases.bank_sha256(),
+            "defined": len(definitions), "observed": len(seen & definitions.keys()), "executed": len(executed),
+            "passed": len(passed), "failed": len(failed), "unproven": len(definitions) - len(passed | failed),
+            "outcomes": counts, "observed_failures": observed_failures, "invalid_records": invalid,
+            "duplicate_case_ids": sorted(duplicate), "identity_matches": identity_matches,
+            "complete": complete, "cleanup_verified": cleanup_verified, "cleanup": cleanup,
+            "recorded": bool(rows), "results_file": "dynamic-cases.json",
+            "scope": "one rep of every pinned bank case, exact oracle definitions and fully enclosed execution; retained reusable family guests are not per-case leaks; final owned cleanup must be verified; no feature-wide certification inferred"}
+
+
+def workflow_repetitions(spec, row):
+    overrides = spec.get("journey_reps") or {}
+    return overrides.get(row, spec.get("reps", 3)) if isinstance(overrides, dict) else spec.get("reps", 3)
+
+
 def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
     result = {}
     for row in spec.get("workflows", []):
@@ -163,12 +322,16 @@ def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
         for grade in grades:
             grade_counts[grade] = grade_counts.get(grade, 0) + 1
         result[row] = {
-            "kind": kinds.get(row, "unknown"), "requested_repetitions": spec.get("reps", 3),
-            "required_repetitions": max(3, spec.get("reps", 3)), "observed_repetitions": len(reps),
-            "missing_repetitions": max(0, max(3, spec.get("reps", 3)) - len(reps)),
+            "kind": kinds.get(row, "unknown"), "requested_repetitions": workflow_repetitions(spec, row),
+            "required_repetitions": max(3, workflow_repetitions(spec, row)), "observed_repetitions": len(reps),
+            "missing_repetitions": max(0, max(3, workflow_repetitions(spec, row)) - len(reps)),
             "outcomes": statuses, "grade_counts": grade_counts, "window": [start, end],
             "repetitions": [{"status": rep.get("status", "unknown"),
-                             "grade": grades[i] if i < len(grades) else None, "t": rep.get("t")}
+                             "grade": grades[i] if i < len(grades) else None, "t": rep.get("t"),
+                             **{key: rep[key] for key in ("wall_ms", "scheduled_at", "dispatch_lag_ms", "sample_id",
+                                                         "oracle_id", "definition_sha256", "oracle_verified",
+                                                         "includes_retries_and_waits", "executed", "journey_id", "scope",
+                                                         "timing_verified", "actual_completed_at") if key in rep}}
                             for i, rep in enumerate(reps)],
             "steps": {step: {cohort: distribution(values) for cohort, values in samples.items()}
                       for step, samples in sorted(steps.items())},
@@ -360,7 +523,7 @@ def recovery_evidence(spec, recorded, baselines):
             add("INVALID", "recovery_missing_baseline", row, "no healthy matching C0 with enough repetitions")
     if not spec.get("checks") and not spec.get("workflows"):
         add("INVALID", "recovery_no_probes", "recovery", "recovery requested without any correctness check or workflow")
-    workflows = workflow_evidence(spec, repetitions, rep_grades,
+    workflows = workflow_evidence({**spec, "journey_reps": {}}, repetitions, rep_grades,
                                   {row: cc.ROWS[row][0] for row in spec.get("workflows", [])}, start, end)
     for row, workflow in workflows.items():
         workflow["observations"] = repetitions.get(row) or []

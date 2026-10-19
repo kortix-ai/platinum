@@ -122,7 +122,7 @@ def call(method, path, body=None, timeout=60):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read() or b"null")
         except urllib.error.HTTPError as e:
-            if e.code != 429 or attempt == 5:   # the API's write bucket is 6 then 1 per 10 s
+            if method != "GET" or e.code != 429 or attempt == 5:  # never replay an ambiguous write
                 raise
             time.sleep(float(e.headers.get("Retry-After") or 10))
 
@@ -416,11 +416,25 @@ def main():
     ap.add_argument("--suspect", action="append", default=[], help="with --rebuild: a confounder to attach to every finished run")
     ap.add_argument("--leak-check", action="store_true", help="only the leave-nothing-behind guard: exit 1 on a leak")
     ap.add_argument("--no-alert", action="store_true", help="report, do not raise a Better Stack event")
-    ap.add_argument("--correctness-battery", action="store_true",
+    profile = ap.add_mutually_exclusive_group()
+    profile.add_argument("--benchmark-profile", choices=["baseline"],
+                         help="exact fixed eight-load correctness-first cohort (lane only)")
+    ap.add_argument("--feature", action="append", default=[], help="additive benchmark feature ID; repeatable")
+    ap.add_argument("--pin-id", help="existing immutable candidate pin (64 lowercase hex; benchmark profile only)")
+    profile.add_argument("--correctness-battery", action="store_true",
                     help="add conservative stable-feature correctness batches under load (lane only)")
     a = ap.parse_args()
     if a.correctness_battery and a.target != "lane":
         ap.error("--correctness-battery requires --target lane")
+    if a.feature and not a.benchmark_profile:
+        ap.error("--feature requires --benchmark-profile baseline")
+    if a.pin_id is not None:
+        if not a.benchmark_profile:
+            ap.error("--pin-id requires --benchmark-profile baseline")
+        if not re.fullmatch(r"[0-9a-f]{64}", a.pin_id):
+            ap.error("--pin-id must be a complete 64-character lowercase hexadecimal stored pin ID")
+    if a.benchmark_profile and (a.target != "lane" or a.rebuild or a.leak_check):
+        ap.error("--benchmark-profile requires --target lane and cannot rebuild or run only leak checks")
     if a.rebuild:
         return rebuild(a.rebuild, a.suspect)
     if a.leak_check:
@@ -430,8 +444,47 @@ def main():
         if leaks and not a.no_alert:
             alert(f"giga Load Lab: {len(leaks)} leak(s)", "\n".join(leak_lines(leaks)))
         return 1 if leaks else 0
-    cat = unwrap(call("GET", "/catalog"), "catalog")
-    presets = cat.get("presets") or []
+    compiled = None
+    runtime = None
+    if a.benchmark_profile:
+        if GIGA_DIR not in sys.path:
+            sys.path.insert(0, GIGA_DIR)
+        import benchmark_plan
+        try:
+            compiled = benchmark_plan.plan(a.feature)
+        except ValueError as exc:
+            ap.error(str(exc))
+        payloads = compiled["native"]["payloads"]
+        if len(payloads) != 8:
+            ap.error("benchmark compiler did not produce the complete eight-load cohort")
+        presets = [{"id": load_id, "spec": spec} for load_id, spec in payloads.items()]
+        cat = {}
+        if not a.dry_run:
+            runtime = call("GET", "/benchmark/runtime?target=lane")
+            identity = runtime.get("runtime_identity")
+            source = runtime.get("source")
+            if not isinstance(identity, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity):
+                ap.error("benchmark runtime has no complete actual runtime identity")
+            if not isinstance(source, dict) or any(
+                not isinstance(source.get(key), str) or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", source[key])
+                for key in ("catalog_sha256", "instrument_sha256", "source_sha256")
+            ):
+                ap.error("benchmark runtime lacks producer/source authority")
+            if source["catalog_sha256"].removeprefix("sha256:") != compiled["selection"]["catalog_sha256"].removeprefix("sha256:"):
+                ap.error("local compiler and producer catalog authority differ")
+            if a.pin_id is not None:
+                pin = call("GET", f"/benchmark/pins/{a.pin_id}")
+                pinned = pin.get("manifest") if isinstance(pin, dict) else None
+                if not isinstance(pinned, dict) or pin.get("pin_id") != a.pin_id:
+                    ap.error("stored benchmark pin is unavailable or malformed")
+                if pinned.get("feature_ids") != compiled["selection"]["feature_ids"]:
+                    ap.error("stored benchmark pin features differ from the resolved profile")
+                candidate = (pinned.get("arms") or {}).get("candidate") or {}
+                if candidate.get("product_identity") != identity:
+                    ap.error("stored benchmark pin candidate identity differs from the actual runtime")
+    else:
+        cat = unwrap(call("GET", "/catalog"), "catalog")
+        presets = cat.get("presets") or []
     selection = {"selected": [], "excluded": []}
     if a.correctness_battery:
         extra, selection = correctness_plan(cat, a.target)
@@ -442,8 +495,25 @@ def main():
     manifest_path = os.path.join(OUT_DIR, time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}-manifest.json")
     manifest = {"date": date, "target": a.target, "correctness_battery": a.correctness_battery,
                 "selection": selection, "jobs": [], "state": "submitting"}
+    if compiled is not None:
+        manifest.update(cohort_kind="correctness-first-tail-v1",
+                        benchmark_profile=next(iter(payloads.values()))["benchmark_profile"])
+        if runtime is not None:
+            manifest.update(expected_runtime_identity=runtime["runtime_identity"],
+                            benchmark_source=runtime["source"])
+            if a.pin_id is not None:
+                manifest["benchmark_pin_id"] = a.pin_id
+        elif a.pin_id is not None:
+            manifest["prerequisites"] = [
+                f"Before submission, stored pin {a.pin_id} must exist and match resolved features and actual candidate runtime."
+            ]
     for p in presets:
-        spec = for_target(p["spec"], p["spec"]["target"] if a.target == "preset" else a.target)
+        spec = dict(p["spec"]) if compiled is not None else for_target(
+            p["spec"], p["spec"]["target"] if a.target == "preset" else a.target)
+        if runtime is not None:
+            spec["expected_runtime_identity"] = runtime["runtime_identity"]
+            if a.pin_id is not None:
+                spec["benchmark_pin_id"] = a.pin_id
         spec["label"] = f"[nightly {p['id']}] " + spec.get("label", p["id"])
         spec["preset"] = p["id"]
         spec["wait_s"] = max(int(spec.get("wait_s") or 0), 3600)   # the engine's cap: outwait a lane plan item
@@ -488,6 +558,9 @@ def main():
     report["selection"] = selection
     report["correctness_battery"] = a.correctness_battery
     report["manifest"] = manifest_path
+    for key in ("cohort_kind", "benchmark_profile", "expected_runtime_identity", "benchmark_source", "benchmark_pin_id"):
+        if key in manifest:
+            report[key] = manifest[key]
     report["submission_errors"] = [entry for entry in manifest["jobs"] if entry["state"] != "submitted"]
     if pending:
         report["unfinished"] = sorted(pending)
@@ -565,7 +638,8 @@ def rebuild(date, extra_suspect):
     report["ts"] = old.get("ts", report["ts"])
     report["rebuilt"] = time.time()
     report["leaks"] = old.get("leaks") or []
-    for key in ("selection", "manifest", "submission_errors", "correctness_battery"):
+    for key in ("selection", "manifest", "submission_errors", "correctness_battery",
+                "cohort_kind", "benchmark_profile", "expected_runtime_identity", "benchmark_source", "benchmark_pin_id"):
         if key in old:
             report[key] = old[key]
     report_verdict(report)

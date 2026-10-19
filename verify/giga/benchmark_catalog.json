@@ -1,0 +1,504 @@
+{
+  "schema_version": 1,
+  "baseline": {
+    "id": "baseline",
+    "name": "Shared correctness baseline",
+    "description": "Shared correctness baseline: additive refs to executable registries, never copied commands or run results.",
+    "flow_refs": [
+      "load-correctness",
+      "eval-honesty"
+    ],
+    "suites": [],
+    "eval_suites": [
+      "eval-honesty"
+    ],
+    "eval_profiles": [
+      "default"
+    ],
+    "check_ids": [
+      "exec.rtt"
+    ],
+    "check_prefixes": [],
+    "scenario_ids": [
+      "api-read-pressure"
+    ],
+    "limitations": [
+      "Definitions and selected probes are not live platform certification; offline detectors, integration, Development and manual evidence remain separate.",
+      "The current offline tier is inherited dynamically by tests/test.ts; Python deliberately does not fabricate resolved suite counts.",
+      "Shared exec.rtt and API-read pressure are limited common probes, not missing feature-specific oracles or a statistical WIN."
+    ],
+    "suite_tiers": [
+      "offline"
+    ]
+  },
+  "features": [
+    {
+      "id": "ci",
+      "name": "Ephemeral CI jobs",
+      "description": "Ephemeral CI jobs: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "ci-ephemeral-jobs"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [
+        "flow.ci_job"
+      ],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": [
+        "The Giga CI workflow is not proof of allocator cancellation, expiration or controller restart recovery; use the referenced CI suites."
+      ]
+    },
+    {
+      "id": "identity",
+      "name": "Identity and organizations",
+      "description": "Identity and organizations: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "auth-session",
+        "cli-auth",
+        "organizations",
+        "members-invites",
+        "api-keys"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "auth.",
+        "oauth."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Giga account probes do not cover browser signup/recovery or CLI loopback authorization; referenced flow suites retain those gaps and fixtures."
+      ]
+    },
+    {
+      "id": "sandbox-lifecycle",
+      "name": "Sandbox creation and lifecycle",
+      "description": "Sandbox creation and lifecycle: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "sandbox-create",
+        "sandbox-lifecycle"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "lifecycle.",
+        "concurrency."
+      ],
+      "scenario_ids": [
+        "create-burst",
+        "resume-burst"
+      ],
+      "limitations": [
+        "Destructive capacity accounting requires an isolated allowed target; excluded checks do not certify this selection."
+      ]
+    },
+    {
+      "id": "environment",
+      "name": "Persisted sandbox environment",
+      "description": "Persisted sandbox environment: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "sandbox-env-update"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "env."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "No dedicated environment-update under-load scenario or dynamic oracle is registered."
+      ]
+    },
+    {
+      "id": "execution",
+      "name": "Execution, code and terminal",
+      "description": "Execution, code and terminal: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "exec-code-terminal"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "exec.",
+        "process.",
+        "pty.",
+        "toolbox.process."
+      ],
+      "scenario_ids": [
+        "cpu-contention",
+        "tenant-contention"
+      ],
+      "limitations": [
+        "Terminal/client surfaces require their real fixtures; shared exec RTT is a limited probe, not proof of every execution journey under load."
+      ]
+    },
+    {
+      "id": "files",
+      "name": "Client-verified files",
+      "description": "Client-verified files: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "files"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [
+        "files.atomic_replace",
+        "wf.files.atomic_visibility"
+      ],
+      "check_prefixes": [
+        "files.",
+        "wf.files.",
+        "toolbox.files.",
+        "parity.files."
+      ],
+      "scenario_ids": [
+        "file-io-pressure",
+        "stop-snapshot-churn",
+        "resume-burst",
+        "mixed-arrivals-read-file"
+      ],
+      "limitations": [
+        "Client-owned byte/mode/link, sparse EOF, rename, deletion and atomic visibility oracles cover finite selected payloads; they do not certify every size, client or achieved load.",
+        "File transfer throughput, verified checkpoint bytes and API request latency have distinct measurement denominators; never sum them into correctness goodput."
+      ]
+    },
+    {
+      "id": "snapshots",
+      "name": "Snapshots, restores and fork isolation",
+      "description": "Snapshots, restores and fork isolation: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "snapshots-forks"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [
+        "integrity.fork_inherits_then_diverges",
+        "flow.fork_fanout_5",
+        "wf.files.fork_isolation",
+        "wf.files.snapshot_clone"
+      ],
+      "check_prefixes": [
+        "snapshot."
+      ],
+      "scenario_ids": [
+        "stop-snapshot-churn",
+        "resume-burst",
+        "mixed-arrivals-read-file"
+      ],
+      "limitations": [
+        "Named generation rollback and independent parent/clone bytes are disk oracles, not proof of RAM/process continuation or every secret-scrubbing boundary.",
+        "Snapshot/fork probes require resource budget and fixtures; missing prerequisites remain unproven, not a substitute baseline pass."
+      ]
+    },
+    {
+      "id": "archive",
+      "name": "Backup, archive and migration",
+      "description": "Backup, archive and migration: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "backup-archive-migrate"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "archive."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "No dedicated migration/fleet-failure dynamic oracle; live archive-generation, host storage and destructive fleet suites remain separate."
+      ]
+    },
+    {
+      "id": "templates",
+      "name": "Images and templates",
+      "description": "Images and templates: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "sandbox-inline-image",
+        "templates"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "template."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Build, regional preparation and size-cap fixtures are separate; there is no dedicated template under-load scenario."
+      ]
+    },
+    {
+      "id": "volumes",
+      "name": "Persistent volumes",
+      "description": "Persistent volumes: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "volumes"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "volume."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Ordinary feature coverage only: no dedicated native load scenario or dynamic volume oracle. File/snapshot worked examples do not certify volumes."
+      ]
+    },
+    {
+      "id": "network-egress",
+      "name": "Network and egress policy",
+      "description": "Network and egress policy: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "network-egress"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "network.policy_",
+        "network.lockdown_",
+        "network.egress_",
+        "network.neighbor_",
+        "network.cross_org_"
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Real external services and organization-isolation fixtures are required; no dedicated egress under-load oracle."
+      ]
+    },
+    {
+      "id": "previews",
+      "name": "Preview exposure and revocation",
+      "description": "Preview exposure and revocation: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "previews"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "network.expose_",
+        "network.port_",
+        "network.preview_",
+        "network.token_",
+        "network.edge_",
+        "network.tcp_"
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Edge protocol and token correctness require live fixtures; CPU/API-read scenario definitions are not a preview correctness certificate."
+      ]
+    },
+    {
+      "id": "secrets",
+      "name": "Secret lifecycle and projection",
+      "description": "Secret lifecycle and projection: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "secrets"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "secrets."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Projection requires the allowed echo/origin fixture; no dedicated secret under-load dynamic oracle."
+      ]
+    },
+    {
+      "id": "webhooks-audit",
+      "name": "Webhooks and audit",
+      "description": "Webhooks and audit: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "webhooks-audit"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "webhooks."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "A reachable signed receiver is required; audit coverage remains in the referenced suites, not inferred from webhook success."
+      ]
+    },
+    {
+      "id": "billing",
+      "name": "Usage and billing",
+      "description": "Usage and billing: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "billing"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "billing."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "No real payment or refund is attempted; refusal/read probes do not certify money-moving flows or load correctness."
+      ]
+    },
+    {
+      "id": "apps-git",
+      "name": "Apps and Git integrations",
+      "description": "Apps and Git integrations: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "apps-git"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": [
+        "No native Giga app/Git journey or under-load oracle exists; only baseline probes and the actual referenced flow suites are selected."
+      ]
+    },
+    {
+      "id": "mcp",
+      "name": "MCP agent journeys",
+      "description": "MCP agent journeys: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "mcp-agent"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": [
+        "No native Giga MCP protocol oracle exists; referenced MCP/SDK/live-client suites are authoritative, not shared exec probes."
+      ]
+    },
+    {
+      "id": "compatibility",
+      "name": "Compatibility clients",
+      "description": "Compatibility clients: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "compatibility"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "compat."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Pinned external clients and target compatibility enablement are required; no dedicated compatibility load oracle."
+      ]
+    },
+    {
+      "id": "regions",
+      "name": "Regional serving and outage isolation",
+      "description": "Regional serving and outage isolation: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "region-serves-itself",
+        "region-survives-home-outage"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": [
+        "No native Giga multi-region outage oracle exists. Integration, Development replication and manual outage suites remain separately gated."
+      ]
+    },
+    {
+      "id": "admin-fleet",
+      "name": "Administration and fleet",
+      "description": "Administration and fleet: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "admin-fleet"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": [
+        "No native Giga operator/fleet journey is claimed; manual restarts/drain/chaos require explicit existing fleet safety gates."
+      ]
+    },
+    {
+      "id": "discovery",
+      "name": "Documentation and public discovery",
+      "description": "Documentation and public discovery: additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "docs-status-landing"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [
+        "meta."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Manifest/status probes do not prove browser layout, themes or docs navigation; web flow suites remain authoritative."
+      ]
+    }
+  ],
+  "load_space": {
+    "id": "load-variations-v1",
+    "minimum_payloads": 10001
+  },
+  "dynamic_case_sets": [
+    {
+      "id": "underload-500-v1",
+      "minimum_cases": 500
+    }
+  ],
+  "decision": {
+    "id": "correctness-first-tail-v1",
+    "required_case_set": "underload-500-v1",
+    "required_load_ids": [
+      "api-read-pressure",
+      "file-io-pressure",
+      "stop-snapshot-churn",
+      "create-burst",
+      "resume-burst",
+      "cpu-contention",
+      "tenant-contention",
+      "mixed-arrivals-read-file"
+    ],
+    "metric": "worst_verified_journey_p95_ratio",
+    "minimum_samples_per_load": 20,
+    "journey_id": "W1",
+    "fixed_duration_s": 1800
+  }
+}

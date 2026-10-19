@@ -160,6 +160,9 @@ def configuration(spec):
         raise ValueError("normalized configuration is incomplete")
     result = {key: copy.deepcopy(spec[key]) for key in keys}
     result.update(template=spec.get("template", ""), dangerous=bool(spec.get("dangerous", False)))
+    for key in ("benchmark_profile", "journey_reps", "dynamic_cases", "case_sandbox_budget"):
+        if key in spec:
+            result[key] = copy.deepcopy(spec[key])
     if not isinstance(result["target"], str) or not result["target"]:
         raise ValueError("normalized target is missing")
     for key in ("duration_s", "warmup_s", "recovery_s", "reps"):
@@ -245,8 +248,10 @@ def _complete_reasons(run):
     required = max(3, spec.get("reps", 3))
     for wid in spec.get("workflows", []):
         wf = (evidence.get("workflows") or {}).get(wid) or {}
+        import loadlab_metrics
+        stress_required = loadlab_metrics.workflow_repetitions(spec, wid)
         grades = (summary.get("rep_grades") or {}).get(wid) or []
-        if (not _workflow_proven(wf, grades, required)
+        if (not _workflow_proven(wf, grades, stress_required)
                 or (summary.get("grades") or {}).get(wid) not in ("✓", "~")
                 or ((summary.get("baselines") or {}).get(wid) or {}).get("_reps", 0) < required):
             problems.append(f"workflow {wid} lacks complete passing repetitions/baseline")

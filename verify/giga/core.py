@@ -219,14 +219,16 @@ class Ctx:
         self.reserved = 0            # counted against the run budget by reserve()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
-    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None):
+    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None, _defer_born=False):
         """retry_503=False shows a check the platform's real refusals; a 429 is still retried,
         because the org's rate limit is never the contract under test (a release gate FAILed
         train 3 on a 429 where a 404 was expected, 2026-10-16). Load and concurrency checks,
         which measure refusals, pass retry_429=False.
         Every create is tagged with this run (tag_create), whichever helper sent it.
         _observe is an internal per-call sink for payload-free attempt/wait records;
-        records are delivered when each attempt or wait finishes, not at logical completion."""
+        records are delivered when each attempt or wait finishes, not at logical completion.
+        Allocating fixtures may defer birth notification until independent ownership
+        inventory verifies the returned ID; they must then register verified IDs."""
         if method.upper() == "POST" and path.split("?")[0].rstrip("/") == "/v1/sandboxes":
             body = tag_create(body, self.run_id)
         if _observe is None:
@@ -234,7 +236,8 @@ class Ctx:
         else:
             code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, _observe=_observe)
         self.calls.append((method.upper(), path.split('?')[0], code))
-        note_born(self, method, path, code, b)
+        if not _defer_born:
+            note_born(self, method, path, code, b)
         return code, b, ms
 
     def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None):

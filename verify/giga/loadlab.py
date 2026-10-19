@@ -21,6 +21,7 @@ import glob
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -32,6 +33,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loadlab_engine as eng  # noqa: E402
 import loadlab_scenarios as scenarios  # noqa: E402
+import benchmark_plan  # noqa: E402
+import benchmark_receipts  # noqa: E402
+import dynamic_cases  # noqa: E402
+import loadlab_variations as variations  # noqa: E402
 
 ROOT = eng.ROOT
 TOKEN_FILE = os.environ.get("GIGA_LOADLAB_TOKEN_FILE", "/etc/giga/loadlab.token")
@@ -41,6 +46,7 @@ ACTIVE = ("launching", "waiting", "warmup", "running", "cooldown", "recovering")
 FINAL = ("done", "failed", "stopped")
 SCHED_LOCK = threading.Lock()
 READ_ONLY = False
+BENCHMARK_PROBE_LOCK = threading.Lock()
 
 PRESETS = [
     {"id": "prod-mix-2x-interactive", "name": "prod mix 2× + terminal/preview/log victims",
@@ -261,6 +267,29 @@ def audit(**kv):
 _CATALOG = {"t": 0, "v": None}
 
 
+def benchmark_runtime(target="lane"):
+    if target != "lane":
+        raise ValueError("native benchmark runtime is restricted to the isolated lane")
+    if not BENCHMARK_PROBE_LOCK.acquire(blocking=False):
+        raise ValueError("a bounded runtime observation is already in progress")
+    try:
+        try:
+            ctx = eng.core.Ctx(eng.core.Target.load(eng.TARGETS[target][0]), "benchmark-runtime-observation")
+        except SystemExit as exc:
+            raise ValueError("configured lane runtime access is unavailable") from exc
+        runtime = eng.product_observer.observe(ctx)
+        import benchmark_catalog
+        bank = dynamic_cases.metadata()
+        return {"runtime_identity": eng.product_observer.signature(runtime), "runtime": runtime,
+                "source": {"catalog_sha256": benchmark_catalog.describe()["catalog_sha256"],
+                           "instrument_sha256": benchmark_plan.instrument_sha256(),
+                           "source_sha256": os.environ.get("GIGA_SOURCE_SHA256"),
+                           "case_set_id": bank["id"], "case_set_sha256": bank["case_set_sha256"]},
+                "scope": "bounded read-only configured endpoint/host observation; not continuous or fleet-wide attestation"}
+    finally:
+        BENCHMARK_PROBE_LOCK.release()
+
+
 def catalog():
     if _CATALOG["v"] and time.time() - _CATALOG["t"] < 300:
         cat = dict(_CATALOG["v"])
@@ -310,6 +339,8 @@ def catalog():
     cat["read_only"] = READ_ONLY
     cat["campaign"] = _campaign_inventory()
     cat["measurements"] = _measurement_inventory()
+    import benchmark_inventory
+    cat["benchmark"] = benchmark_inventory.inventory(ROOT, eng._load_all())
     return cat
 
 
@@ -330,6 +361,7 @@ def launch(rid, spec):
            f"--setenv=GIGA_TARGETS={os.environ.get('GIGA_TARGETS', '/opt/giga/targets.json')}",
            "--setenv=GIGA_LOAD=1", "--setenv=PYTHONUNBUFFERED=1",
            f"--setenv=GIGA_LOADLAB_DIR={ROOT}",
+           *([f"--setenv=GIGA_SOURCE_SHA256={os.environ['GIGA_SOURCE_SHA256']}"] if os.environ.get("GIGA_SOURCE_SHA256") else []),
            f"--property=RuntimeMaxSec={rt}", "--property=KillSignal=SIGINT", f"--property=TimeoutStopSec={STOP_TIMEOUT_S}",
            f"--property=WorkingDirectory={here}",
            f"--property=StandardOutput=append:{d}/runner.log", f"--property=StandardError=append:{d}/runner.log",
@@ -554,6 +586,33 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/v1/catalog":
                 return self._send(200, catalog())
+            if path == "/v1/benchmark/plan":
+                return self._send(200, benchmark_plan.plan([f for f in q.get("feature", "").split(",") if f]))
+            if path == "/v1/benchmark/runtime":
+                if READ_ONLY:
+                    return self._send(403, {"error": "read-only viewer never probes the SUT", "code": "read_only"})
+                return self._send(200, benchmark_runtime(q.get("target", "lane")))
+            if path in ("/v1/benchmark/variations", "/v1/benchmark/cases"):
+                offset, limit = max(0, int(q.get("offset", 0))), min(100, max(1, int(q.get("limit", 32))))
+                if path.endswith("/variations"):
+                    return self._send(200, {"catalog": variations.catalog(), "variations": list(variations.iter_variations(start=offset, stop=min(variations.PAYLOAD_COUNT, offset + limit))),
+                                            "offset": offset, "limit": limit, "total": variations.PAYLOAD_COUNT})
+                rows = dynamic_cases.catalog()
+                features = set(filter(None, q.get("feature", "").split(",")))
+                if features:
+                    rows = [row for row in rows if row["feature_id"] in features]
+                return self._send(200, {"case_set": dynamic_cases.metadata(), "cases": rows[offset:offset + limit],
+                                        "offset": offset, "limit": limit, "total": len(rows)})
+            if path.startswith("/v1/benchmark/pins/"):
+                pin = benchmark_receipts.load_pin(ROOT, path.rsplit("/", 1)[1])
+                return self._send(200, {**{key: value for key, value in pin.items() if key != "reference"},
+                                        "submissions": benchmark_receipts.submissions(ROOT, pin)})
+            if path.startswith("/v1/benchmark/decisions/"):
+                identifier = path.rsplit("/", 1)[1]
+                if not re.fullmatch(r"bd-[0-9]{20}-[0-9a-f]{8}", identifier):
+                    raise ValueError("invalid recorded decision ID")
+                record = _read(os.path.join(ROOT, "benchmarks", "decisions", identifier + ".json"))
+                return self._send(200, record) if record else self._send(404, {"error": "decision unavailable", "code": "not_found"})
             if path == "/v1/runs":
                 return self._send(200, {"runs": list_runs(min(200, int(q.get("limit", 50))))})
             if path == "/v1/compare":
@@ -570,6 +629,9 @@ class Handler(BaseHTTPRequestHandler):
                     st = status_of(rid) or {}
                     return self._send(200, {**st, "spec": _read(os.path.join(d, "spec.json")),
                                             "summary": summary_of(rid, st)})
+                if len(parts) == 5 and parts[4] == "cases":
+                    bank = _read(os.path.join(d, "dynamic-cases.json"))
+                    return self._send(200, bank) if bank else self._send(404, {"error": "native case evidence unavailable", "code": "not_found"})
                 if parts[4] == "series":
                     return self._send(200, {"id": rid, "points": tail_jsonl(os.path.join(d, "series.jsonl"), since),
                                             "state": (status_of(rid) or {}).get("state"), "now": time.time()})
@@ -577,6 +639,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"id": rid, "events": tail_jsonl(os.path.join(d, "events.jsonl"), since),
                                             "now": time.time()})
             return self._send(404, {"error": "no such route", "code": "not_found"})
+        except ValueError as e:
+            return self._send(400, {"error": str(e), "code": "invalid_request"})
         except Exception as e:  # noqa: BLE001
             return self._send(500, {"error": f"{type(e).__name__}: {str(e)[:200]}", "code": "internal"})
 
@@ -595,7 +659,17 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except ValueError:
             return self._send(400, {"error": "body must be JSON", "code": "bad_request"})
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "body must be a JSON object", "code": "bad_request"})
         try:
+            if path == "/v1/benchmark/pins":
+                runtime = benchmark_runtime()
+                if not runtime["runtime_identity"] or runtime["runtime_identity"] != body.get("candidate_runtime_identity"):
+                    raise ValueError("candidate pin must match the currently observed configured runtime")
+                pin = benchmark_receipts.create_pin(ROOT, body.get("reference_run_ids"), body.get("candidate_runtime_identity"), body.get("feature_ids", []))
+                return self._send(201, {key: value for key, value in pin.items() if key != "reference"})
+            if path == "/v1/benchmark/decisions":
+                return self._send(201, benchmark_receipts.decide(ROOT, body.get("pin_id"), body.get("manifest_sha256"), body.get("candidate_run_ids")))
             if path == "/v1/runs":
                 try:
                     clean, warn = eng.validate(body)
@@ -603,6 +677,10 @@ class Handler(BaseHTTPRequestHandler):
                     audit(ip=self._ip(), action="start", ok=False, error=str(e), target=(body or {}).get("target"))
                     return self._send(400, {"error": str(e), "code": "invalid_spec"})
                 rid = new_id()
+                try:
+                    benchmark_receipts.claim_submission(ROOT, clean, rid)
+                except FileExistsError:
+                    return self._send(409, {"error": "this pinned load already has its immutable candidate attempt; inspect stored submissions", "code": "cohort_already_submitted"})
                 d = os.path.join(ROOT, rid)
                 os.makedirs(d, exist_ok=True)
                 _write(os.path.join(d, "spec.json"), clean)
@@ -630,6 +708,8 @@ class Handler(BaseHTTPRequestHandler):
                                capture_output=True, text=True, timeout=30)
                 return self._send(202, {"id": rid, "state": "stopping"})
             return self._send(404, {"error": "no such route", "code": "not_found"})
+        except ValueError as e:
+            return self._send(400, {"error": str(e), "code": "invalid_request"})
         except Exception as e:  # noqa: BLE001
             return self._send(500, {"error": f"{type(e).__name__}: {str(e)[:200]}", "code": "internal"})
 

@@ -37,9 +37,10 @@ def load_checks():
     return core.REGISTRY
 
 
-def select(reg, a, target):
+def select(reg, a, target, required_ids=None):
     out = []
-    for c in reg.values():
+    candidates = (reg[cid] for cid in required_ids) if required_ids is not None else reg.values()
+    for c in candidates:
         if a.only and c.kind != a.only:
             continue
         if a.category and c.category not in a.category.split(","):
@@ -53,24 +54,141 @@ def select(reg, a, target):
     return out
 
 
+def _feature_ids(values):
+    if not values:
+        return []
+    result = []
+    for value in values:
+        parts = value.split(",")
+        if any(not part.strip() for part in parts):
+            raise ValueError("feature IDs must not be empty")
+        result.extend(part.strip() for part in parts)
+    return result
+
+
+def catalog_selection(feature_ids):
+    import benchmark_catalog
+    from loadlab_scenarios import scenario_presets
+    return benchmark_catalog.resolve(feature_ids, checks=load_checks(), scenarios=scenario_presets())
+
+
+def cmd_benchmark(a):
+    """Definitions are local; live proofs reference only server-stored run IDs."""
+    try:
+        if a.action == "plan":
+            import benchmark_plan
+            result = benchmark_plan.plan(_feature_ids(a.features))
+            import dynamic_cases
+            result["native"]["case_definitions"] = dynamic_cases.catalog()
+        elif a.action == "variation":
+            import loadlab_variations
+            result = loadlab_variations.get_variation(a.id)
+            if result is None:
+                raise ValueError("unknown variation: " + a.id)
+        else:
+            runs = a.reference_run if a.action == "pin" else a.candidate_run
+            if len(runs) != 8 or len(set(runs)) != 8 or any(
+                not run or run.strip() != run for run in runs
+            ):
+                raise ValueError("a complete cohort requires exactly eight distinct stored run IDs")
+            import re
+            if a.action == "pin":
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", a.candidate_runtime_identity):
+                    raise ValueError("candidate runtime identity must be a complete sha256 pin")
+                features = _feature_ids(a.feature)
+                # Resolve all refs locally before sending a compact authoritative request.
+                catalog_selection(features)
+                body = {"reference_run_ids": runs,
+                        "candidate_runtime_identity": a.candidate_runtime_identity,
+                        "feature_ids": features}
+                endpoint = "/benchmark/pins"
+            else:
+                if not a.pin_id.strip() or a.pin_id.strip() != a.pin_id:
+                    raise ValueError("pin ID must name a stored pin")
+                if not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", a.manifest_sha256):
+                    raise ValueError("manifest authority must be a complete sha256")
+                body = {"pin_id": a.pin_id, "manifest_sha256": a.manifest_sha256,
+                        "candidate_run_ids": runs}
+                endpoint = "/benchmark/decisions"
+            from deploy import loadlab_nightly
+            result = loadlab_nightly.call("POST", endpoint, body)
+        print(json.dumps(result, indent=2))
+        return 0
+    except (ValueError, KeyError) as exc:
+        print(f"Invalid benchmark request: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # A lost response is not permission to replay a pin or decision write.
+        print(f"Benchmark request failed (not retried; inspect stored authority before resubmitting): "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_catalog(a):
+    """Credential-free definitions/resolution/planning, not a run receipt."""
+    import benchmark_catalog
+    try:
+        if a.action == "describe":
+            result = benchmark_catalog.describe()
+        else:
+            result = catalog_selection(_feature_ids([*a.features, *(a.feature or [])]))
+            if a.action == "plan":
+                reg = load_checks()
+                # No target is loaded: absent --cost means no cost narrowing in a
+                # definition plan, not permission to execute against any target.
+                target = type("CatalogPlan", (), {"allow": ("light", "heavy", "destructive")})()
+                selected = select(reg, a, target, result["check_ids"])
+                allowed = {c.id for c in selected}
+                result = {**result, "selected_check_ids": [c.id for c in selected],
+                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters"}
+                                              for cid in result["check_ids"] if cid not in allowed],
+                          "execution_scope": "Giga checks only; suite refs require tests/test.ts resolution",
+                          "target_safety": "not evaluated; run retains target, fixture and budget gates",
+                          "certification": "not executed"}
+        print(json.dumps(result, indent=2))
+        return 0
+    except ValueError as exc:
+        print(f"Invalid catalog selection: {exc}", file=sys.stderr)
+        return 2
+
+
 def cmd_run(a):
+    feature_values = getattr(a, "feature", None)
+    if feature_values and a.check:
+        print("No valid run: --check and --feature conflict", file=sys.stderr)
+        return 2
+    selection = None
+    if feature_values:
+        try:
+            selection = catalog_selection(_feature_ids(feature_values))
+        except ValueError as exc:
+            print(f"No valid run: {exc}", file=sys.stderr)
+            return 2
     reg = load_checks()
     target = core.Target.load(a.target)
     if a.max_sandboxes is not None:
         target.run_budget = a.max_sandboxes
-    checks = select(reg, a, target)
-    requested = {x.strip() for x in (a.check or "").split(",") if x.strip()}
+    checks = select(reg, a, target, selection["check_ids"] if selection else None)
+    requested = set(selection["check_ids"]) if selection else {x.strip() for x in (a.check or "").split(",") if x.strip()}
     omitted = requested - {c.id for c in checks}
     if omitted or not checks:
         print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
                                   + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
               file=sys.stderr)
+        if selection:
+            print(json.dumps({"benchmark_catalog": selection, "selected_check_ids": [c.id for c in checks],
+                              "excluded_checks": sorted(omitted), "certification": "not executed"}),
+                  file=sys.stderr)
         return 2
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
     label = a.label or target.name
     out = open(a.out, "a") if a.out else None
     header = {"run": run_id, "target": target.name, "label": label, "header": True, "checks": [c.id for c in checks],
               "ts": time.time(), "host": os.uname().nodename, "sha": a.sha or target_version(target)}
+    if selection:
+        header["benchmark_catalog"] = selection
+        header["catalog_execution"] = {"scope": "selected Giga checks only; not full feature or under-load certification",
+                                       "required_check_ids": selection["check_ids"], "excluded_checks": []}
     if a.rerun_of:
         header["rerun_of"] = a.rerun_of
     target.version = header["sha"] or ""
@@ -543,11 +661,38 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
+    benchmark = sub.add_parser("benchmark", help="fixed benchmark definitions and server-stored cohort proofs")
+    ba = benchmark.add_subparsers(dest="action", required=True)
+    bp = ba.add_parser("plan", help="credential-free full definitions and exact eight-load plan")
+    bp.add_argument("features", nargs="*")
+    bv = ba.add_parser("variation", help="credential-free executable discovery payload")
+    bv.add_argument("id")
+    pin = ba.add_parser("pin", help="pin eight stored reference runs before candidate execution")
+    pin.add_argument("--reference-run", action="append", required=True)
+    pin.add_argument("--candidate-runtime-identity", required=True)
+    pin.add_argument("--feature", action="append", default=[])
+    decide = ba.add_parser("decide", help="evaluate eight actual candidate runs against stored authority")
+    decide.add_argument("--pin-id", required=True)
+    decide.add_argument("--manifest-sha256", required=True)
+    decide.add_argument("--candidate-run", action="append", required=True)
+    catalog = sub.add_parser("catalog", help="credential-free baseline/feature definitions and plans")
+    actions = catalog.add_subparsers(dest="action", required=True)
+    actions.add_parser("describe")
+    for action in ("resolve", "plan"):
+        cp = actions.add_parser(action)
+        cp.add_argument("features", nargs="*")
+        cp.add_argument("--feature", action="append", help="additive feature IDs; repeatable or comma-separated")
+        if action == "plan":
+            cp.add_argument("--only", choices=["correctness", "perf"])
+            cp.add_argument("--category")
+            cp.add_argument("--cost")
+            cp.set_defaults(check=None)
     r = sub.add_parser("run")
     r.add_argument("--target", required=True)
     r.add_argument("--only", choices=["correctness", "perf"])
     r.add_argument("--category")
     r.add_argument("--check")
+    r.add_argument("--feature", action="append", help="baseline plus feature IDs; repeatable or comma-separated; conflicts with --check")
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)
     r.add_argument("--out")
@@ -603,6 +748,10 @@ def main():
     s.add_argument("--json")
     s.add_argument("--series", help="prod time series (giga.py run --series) to fold in as prod_series")
     a = ap.parse_args()
+    if a.cmd == "benchmark":
+        return cmd_benchmark(a)
+    if a.cmd == "catalog":
+        return cmd_catalog(a)
     if a.cmd == "list":
         for c in load_checks().values():
             print(f"{c.id:44s} {c.kind:11s} {c.category:12s} {c.cost:11s} {c.doc.splitlines()[0][:70] if c.doc else ''}")

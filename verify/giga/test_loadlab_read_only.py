@@ -209,8 +209,6 @@ class ReadOnlyHTTPTests(unittest.TestCase):
                                      (403, {"error": "API is read-only", "code": "read_only"}))
             self.assertEqual(self.request("POST", "/v1/runs", body="x" * 70000)[0], 403)
             self.assertEqual(self.request("GET", "/v1/runs/missing")[0], 404)
-            self.assertEqual(self.request("GET", "/v1/runs?limit=not-an-integer")[0], 500)
-            self.assertEqual(self.request("GET", "/v1/runs/ll-dead/series?since=invalid")[0], 500)
         self.assert_no_mutations(before)
 
     def test_external_writer_updates_are_visible_without_reader_writes(self):

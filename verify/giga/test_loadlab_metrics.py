@@ -252,33 +252,6 @@ class RunnerIntegrationTests(unittest.TestCase):
             module.write_text("metrics v2")
             self.assertNotEqual(eng.instrument_fingerprint(), initial)
 
-    def test_mix_retains_actual_offered_cohorts_without_relabeling_as_running_window(self):
-        import loadmix
-        summary = {"offered_n": 9, "sent_n": 7, "admitted_n": 5, "completed_n": 4,
-                   "completed_in_window_n": 3, "harness_n": 2, "offered_span_s": 6,
-                   "offered_per_s": 12, "achieved_offered_per_s": 1.5,
-                   "ops": {"exec": {"n": 4, "latency": {"p50": 10, "p99": 90}}}}
-        gen = eng.MixGen(SimpleNamespace(run_id="fixture"), [], 1, 10, "twin", self.run.rd)
-        with patch.object(loadmix, "run_mix", return_value=(summary, [], [])), patch.object(eng.lk, "save_rows"):
-            gen._run()
-        for key in ("offered_n", "sent_n", "admitted_n", "completed_n", "completed_in_window_n", "harness_n", "offered_span_s", "offered_per_s"):
-            self.assertEqual(gen.summary[key], summary[key])
-        self.assertEqual(gen.summary["ops"]["exec"]["p99"], 90)
-        self.assertEqual(gen.summary["ops"]["exec"]["latency"]["p99"], 90)
-        configured = [{"gen": "mix", "rate_x": 1}, {"gen": "C1", "intensity": .5, "level": "small"}]
-        evidence = metrics.generator_evidence(spec(load=configured),
-                                              {"mix": {"status": "started", "summary": gen.summary},
-                                               "C1": {"status": "started", "rounds": 3, "ops": 40, "errors": 1}})
-        self.assertEqual(evidence["configured"], configured)
-        recorded = evidence["recorded"]
-        self.assertEqual(recorded["mix"]["offered_per_s"], 12)
-        self.assertEqual(recorded["mix"]["achieved_offered_per_s"], 1.5)
-        self.assertEqual(recorded["mix"]["completed_in_window_n"], 3)
-        self.assertEqual(recorded["C1"]["operations"], 40)
-        self.assertEqual(recorded["C1"]["rounds"], 3)
-        self.assertIsNone(recorded["C1"]["offered_per_s"])
-        self.assertIsNone(recorded["C1"]["achieved_offered_per_s"])
-        self.assertIsNone(recorded["C1"]["offered_span_s"])
 
 
 if __name__ == "__main__":

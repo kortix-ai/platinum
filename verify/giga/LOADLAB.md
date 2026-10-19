@@ -397,11 +397,72 @@ The exact receipts and ownership proof are recorded in
 | Stop/snapshot churn | FAIL | PASS | Fork/clone capacity refusals; generator restart lifecycle also incomplete |
 | Mixed arrivals/read/file | FAIL | PASS | Generator GET returned HTTP404; this observation alone does not establish data loss or its cause |
 
-Every receipt recorded zero API-visible owned leftovers and no unverified
+Every receipt recorded zero API-visible owned sandbox leftovers and no unverified
 cleanup. Both original frozen campaign process IDs were unchanged. Recovery
 success does not erase stress failures. These short-run receipts predate
 host-identity collection and cannot acquire that provenance retroactively or
 certify a new larger case bank.
+
+## Shared baseline, additive features and correctness-first objective
+
+`benchmark_catalog.json` is the strict, dependency-free declarative entry point.
+The common baseline inherits existing offline suites and eval-honesty references;
+feature entries add existing flow, suite, check and scenario references. Commands,
+recorders and measured results are not copied into the catalog. Files and
+snapshots are worked examples; selecting them does not duplicate the baseline.
+
+```sh
+python3 verify/giga/giga.py benchmark plan files snapshots
+python3 verify/giga/deploy/loadlab_nightly.py \
+  --benchmark-profile baseline --feature files --feature snapshots --dry-run
+```
+
+The bounded discovery domain defines **10,752 distinct executable payloads**.
+These are configurations, not completed runs. The native bank defines **528
+consumed-input oracle cases** across five implementations: byte ranges (96),
+file mutation boundaries (96), file metadata (48), execution (144), and snapshot
+lineage/isolation (144). Other feature entries expose their existing executable
+references; zero native definitions never means that feature is certified.
+
+The optimization cohort is separate from the larger discovery domain: all eight
+canonical nominal loads, each with a fixed 1,800-second running window, the
+complete bank, and twenty scheduled W1 journeys. Ordinary C0 and independent
+recovery retain their original repetition counts. Native admission requires an
+explicitly isolated, heavy-enabled, non-Production lane and its configured
+resource allowance. The bank has a shared cumulative budget of 77 creates and
+at most six active owned sandboxes, with five independent oracle families.
+Planning never increases permissions or target budgets.
+
+Every required case must pass under every fixed load: **4,224 case/load
+observations per arm**. Fail, skip, error, duplicate, missing, out-of-window,
+unknown identity or unverified cleanup cannot earn a metric. Independent
+generator progress must cover the measured window; C11 credits verified file
+roundtrips, not generic operations or lifetime byte totals.
+
+The lower-is-better descriptive objective is the maximum, across all eight
+loads, of candidate W1 p95 divided by pinned-reference W1 p95. Each load needs
+at least twenty homogeneous, oracle-verified, client end-to-end samples;
+scheduled dispatch wait, retries and backoff remain in the journey latency.
+No C0 renormalization, missing-load reweighting, pooled heterogeneous requests,
+or statistically certified WIN is inferred from this scalar.
+
+For live work, the nightly runner first reads `/benchmark/runtime` and binds its
+actual source/archive and configured CP/host identity. Reference cohorts omit
+`--pin-id`; `giga.py benchmark pin` commits eight actual stored reference run IDs
+and the observed candidate identity. Candidate nightly cohorts require that
+existing `--pin-id`. The server binds one immutable attempt to each pinned load
+before queueing: a failed attempt cannot be replaced by a later green retry.
+`giga.py benchmark decide` reads eight stored candidate IDs and the independently
+obtained manifest SHA256; it persists every decision, including FAIL/INVALID.
+Client-supplied passing receipts are never accepted.
+
+Authenticated `/benchmark/plan`, `/benchmark/variations`, `/benchmark/cases`,
+`/benchmark/pins/{id}`, `/benchmark/decisions/{id}` and `/runs/{id}/cases`
+expose definitions or actual stored evidence. Definition pages are capped at
+100 rows. The read-only viewer refuses runtime probes and every POST; its
+catalog only reads disk. An API/CLI plan smoke observed all definitions, zero
+recorded new-bank cases, 528 unproven cases, and a null objective. Those zeros
+are not a claim that the native bank has passed.
 
 ## Storage
 
@@ -414,10 +475,11 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 
 ## Panel page ("Load Lab" tab)
 
-- **Overview inventory:** the complete registered Giga catalog is shown first, with
-  correctness/performance counts, workflow and generator definitions, and an expandable
-  list of every registered ID. `catalog.inventory` comes from the runner registry,
-  including load/continuity definitions; `catalog.checks` remains the feature/API
+- **Shared baseline first:** configuration definitions, native definitions and
+  actual executed/passed/failed/unproven cases are separate. Additive features
+  and technical references are collapsed. The complete registered Giga catalog
+  remains available below, including load/continuity definitions.
+  `catalog.checks` remains the feature/API
   subset accepted by the builder. Neither count means those definitions passed.
 - **Campaign coverage:** `catalog.campaign` reads the latest recorded manifest and
   its exact run receipts, not a truncated history page. It separates planned/accepted

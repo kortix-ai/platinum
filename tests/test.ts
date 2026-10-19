@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 
 import { existsSync } from "node:fs";
+import { assertSuiteSafety, loadCatalog, parseSelection, resolveCatalog, validateCatalog } from "./catalog";
+import type { Tier } from "./catalog";
 
 /**
  * Platinum's executable user-flow map.
@@ -14,11 +16,12 @@ import { existsSync } from "node:fs";
  *   bun tests/test.ts list [surface]
  *   bun tests/test.ts run offline
  *   bun tests/test.ts run <suite-id> [suite-id...]
+ *   bun tests/test.ts plan baseline|<feature-id>... [--tier <tier>]
+ *   bun tests/test.ts run baseline|feature:<id>... [--tier <tier>]
  *   bun tests/test.ts recorder <flow-id> > /tmp/flow.mjs
  */
 
 type Surface = "rest" | "web" | "sdk-ts" | "sdk-py" | "cli" | "mcp" | "host" | "edge";
-type Tier = "offline" | "integration" | "development" | "manual";
 type RecorderStep =
   | { action: "login"; caption: string }
   | { action: "goto"; path: string; caption: string }
@@ -43,8 +46,9 @@ type Suite = {
   description: string;
 };
 
-const suites: Suite[] = [
+export const suites: Suite[] = [
   { id: "flow-contract", tier: "offline", command: ["bun", "tests/test.ts", "validate"], description: "Flow-map invariants and referenced-file checks" },
+  { id: "catalog-contract", tier: "offline", command: ["bun", "test", "tests/catalog.test.ts"], description: "Real baseline/feature selection, inherited offline coverage, tier exclusions and live-execution safety" },
   { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs", "infra/ci/lanes.test.ts"], description: "One-guest CI allocation, isolated execution lanes, cancellation, durable cleanup and exact-SHA deployment dispatch" },
   { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
   { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
@@ -85,11 +89,11 @@ const suites: Suite[] = [
   { id: "region-outage", tier: "manual", command: ["bash", "verify/region-outage-e2e.sh"], description: "A regional control plane keeps serving while the home region's database is unreachable" },
 ];
 
-const flows: Flow[] = [
+export const flows: Flow[] = [
   {
     id: "load-correctness",
     journey: "Keep real user workflows and durable data correct while independent tenants generate mixed load",
-    surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "giga-load-nightly"],
+    surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "catalog-contract", "giga-load-nightly"],
     edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "catalog definitions, unique check coverage, attempts and production smoke are not added together", "duplicate receipts and stale queued passes cannot inflate coverage", "failed-response latency is not hidden by successful-only tails", "sparse percentile estimates and unavailable legacy measurements", "completion-window boundaries and client waiting versus last-attempt latency", "oracle-verified checkpoint bytes are not HTTP success goodput", "successful recovery cannot backfill failed stress observations", "generator shutdown and fresh post-load probes must be proved", "late/in-flight recovery checks and zero continuous samples remain unproven", "edited scenarios and incompatible product/instrument/baseline identities cannot imply a regression win", "verified load-transfer bytes include only complete hashed roundtrips, not partial traffic or running-window rates", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
     gap: "A passing harness suite proves detection logic, not fleet reliability; each load/feature combination needs its own saved isolated-lane run, and unsupported fixtures remain unproven.",
   },
@@ -358,6 +362,12 @@ async function validate() {
     if (!existsSync(cwd)) errors.push(`${suite.id}: cwd does not exist: ${suite.cwd ?? "."}`);
   }
 
+  try {
+    validateCatalog(loadCatalog().catalog, suites, flows);
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+  }
+
   if (errors.length) fail(errors.join("\n"));
   const gaps = flows.filter((flow) => flow.gap).length;
   console.log(`flow contract: ${flows.length} journeys, ${suites.length} suites, ${gaps} explicit gaps`);
@@ -376,18 +386,22 @@ function list(surface?: string) {
 }
 
 async function run(ids: string[]) {
-  if (ids.length === 0) fail("run requires 'offline' or one or more suite ids");
-  const selected = ids[0] === "offline"
-    ? suites.filter((suite) => suite.tier === "offline" && suite.id !== "flow-contract")
-    : ids.map((id) => suites.find((suite) => suite.id === id) ?? fail(`unknown suite ${id}`));
-
-  if (selected.some((suite) => suite.tier === "development")) {
-    const url = process.env.PT_API_URL ?? "";
-    if (url !== "https://api-dev.platinum.dev") fail("development suites require PT_API_URL=https://api-dev.platinum.dev");
-    if (!process.env.PT_QA_API_KEY) fail("development suites require PT_QA_API_KEY; personal CLI profiles are forbidden");
-  }
-  if (selected.some((suite) => suite.tier === "manual") && process.env.PT_ALLOW_FLEET_CHAOS !== "1") {
-    fail("manual fleet suites require PT_ALLOW_FLEET_CHAOS=1");
+  let selected: Suite[];
+  try {
+    const selection = parseSelection("run", ids);
+    if (selection.profile) {
+      const { catalog, catalog_sha256 } = loadCatalog();
+      const plan = resolveCatalog(catalog, suites, flows, selection.featureIds, selection.additionalTiers, catalog_sha256);
+      console.log(JSON.stringify(plan, null, 2));
+      selected = plan.selected_suite_refs.map((id) => suites.find((suite) => suite.id === id)!);
+    } else {
+      selected = selection.suiteIds[0] === "offline"
+        ? suites.filter((suite) => suite.tier === "offline" && suite.id !== "flow-contract")
+        : selection.suiteIds.map((id) => suites.find((suite) => suite.id === id) ?? fail(`unknown suite ${id}`));
+    }
+    assertSuiteSafety(selected, process.env);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
   }
 
   for (const suite of selected) {
@@ -418,9 +432,20 @@ function recorder(id: string) {
   process.stdout.write(`  }\n}\n`);
 }
 
-const [command = "validate", ...args] = process.argv.slice(2);
-if (command === "validate") await validate();
-else if (command === "list") list(args[0]);
-else if (command === "run") await run(args);
-else if (command === "recorder") recorder(args[0] ?? fail("recorder requires a flow id"));
-else fail(`unknown command ${command}`);
+if (import.meta.main) {
+  const [command = "validate", ...args] = process.argv.slice(2);
+  if (command === "validate") await validate();
+  else if (command === "list") list(args[0]);
+  else if (command === "plan") {
+    try {
+      const selection = parseSelection("plan", args);
+      const { catalog, catalog_sha256 } = loadCatalog();
+      console.log(JSON.stringify(resolveCatalog(catalog, suites, flows, selection.featureIds, selection.additionalTiers, catalog_sha256), null, 2));
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+  else if (command === "run") await run(args);
+  else if (command === "recorder") recorder(args[0] ?? fail("recorder requires a flow id"));
+  else fail(`unknown command ${command}`);
+}
