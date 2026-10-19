@@ -694,7 +694,8 @@ async function loadInventory(){
   if(latest){
    const query=new URLSearchParams(location.search);query.set('source',source.id);query.set('run',latest.id);
    measurements.innerHTML=`<div class=h style="margin-top:0"><h2>Latest instrumented measurement receipt</h2><a class=s href="/loadlab?${esc(query.toString())}">Open all measurement detail →</a></div>`+
-    `<div class=sm>${esc(latest.label||latest.id)} · ${esc(latest.target)} · ${esc(latest.summary?.verdict||'UNPROVEN')} · recorded ${esc(latest.ended?new Date(latest.ended*1000).toLocaleString():'time unavailable')}</div>`+
+    `<div class=sm>${esc(latest.label||latest.id)} · ${esc(latest.target)} · <strong>${esc(latest.summary?.verdict||'UNPROVEN')}</strong> · recorded ${esc(latest.ended?new Date(latest.ended*1000).toLocaleString():'time unavailable')}</div>`+
+    ((latest.summary?.verdict_reasons||[]).length?'<ul class=sm>'+latest.summary.verdict_reasons.slice(0,3).map(r=>`<li><strong>${esc(r.outcome)}</strong>: ${esc(r.detail)}</li>`).join('')+'</ul>':'')+
     BenchEvidence.render(latest.summary?.evidence,{workflowName:id=>(catalog.workflows||[]).find(w=>w.id===id)?.name||humanize(id),generatorName:id=>(catalog.generators||[]).find(g=>g.id===id)?.name||humanize(id),checkName:ckText});
   }else measurements.innerHTML='<h2>Detailed measurement receipts</h2>'+BenchEvidence.render(null);
   const p=catalog.campaign,q=new URLSearchParams(location.search);q.set('source',source.id);q.delete('run');
