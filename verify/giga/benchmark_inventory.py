@@ -135,7 +135,8 @@ def _blocker_sets(spec, bank, *, canonical, terminal):
                 or prior is not None and row["status"] == "error" and prior != "error"
                    and (not blocked or prior == "fail")
                 or prior == "pass" and not row["executed"]
-                or row.get("oracle_verified") is True and row["status"] != "pass"):
+                or type(row.get("oracle_verified")) is not bool
+                or row["oracle_verified"] != (row["status"] == "pass")):
             return None
         if row["executed"]:
             result["executed"].add(cid)

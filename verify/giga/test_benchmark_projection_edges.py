@@ -178,6 +178,11 @@ class ProjectionBoundaryTests(unittest.TestCase):
             [{**valid, 'oracle_outcome': 'invented-pass'}],
             [{**valid, 'status': 'skip'}],
             [{**valid, 'executed': False}],
+            [self.case_row(self.definitions[0], 'pass', oracle_verified=False)],
+            [{key: value for key, value in self.case_row(self.definitions[0], 'pass').items()
+              if key != 'oracle_verified'}],
+            [self.case_row(self.definitions[0], 'pass', oracle_verified=1)],
+            [self.case_row(self.definitions[0], 'error', oracle_verified=None)],
         ]
         for rows in invalid_rows:
             with self.subTest(rows=rows):
