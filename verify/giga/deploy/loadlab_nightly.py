@@ -32,6 +32,7 @@ unhealthy when the run started (a zombie cloud-hypervisor: the engine's host_hea
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import os
 import re
@@ -446,6 +447,7 @@ def main():
         return 1 if leaks else 0
     compiled = None
     runtime = None
+    admission_interval = None
     if a.benchmark_profile:
         if GIGA_DIR not in sys.path:
             sys.path.insert(0, GIGA_DIR)
@@ -472,6 +474,11 @@ def main():
                 ap.error("benchmark runtime lacks producer/source authority")
             if source["catalog_sha256"].removeprefix("sha256:") != compiled["selection"]["catalog_sha256"].removeprefix("sha256:"):
                 ap.error("local compiler and producer catalog authority differ")
+            admission = runtime.get("admission") or {}
+            interval = admission.get("minimum_interval_s")
+            if type(interval) not in (int, float) or not math.isfinite(interval) or not 0 < interval <= 600:
+                ap.error("producer has no bounded run-queue admission policy; no cohort has been submitted")
+            admission_interval = interval + .1
             if a.pin_id is not None:
                 pin = call("GET", f"/benchmark/pins/{a.pin_id}")
                 pinned = pin.get("manifest") if isinstance(pin, dict) else None
@@ -527,10 +534,15 @@ def main():
         return 0
     save_manifest(manifest_path, manifest)
     print(f"[nightly] manifest {manifest_path} ({len(manifest['jobs'])} planned jobs)", flush=True)
+    last_admission = None
     for entry in manifest["jobs"]:
+        if admission_interval is not None and last_admission is not None:
+            time.sleep(max(0, last_admission + admission_interval - time.monotonic()))
         spec = entry["spec"]
         entry["state"] = "submitting"
+        entry["submission_started_at"] = time.time()
         save_manifest(manifest_path, manifest)
+        last_admission = time.monotonic()
         try:
             r = unwrap(call("POST", "/runs", spec), "run")
         except Exception as exc:  # noqa: BLE001 — retain an ambiguous submission, never silently retry a POST

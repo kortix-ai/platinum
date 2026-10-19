@@ -285,6 +285,8 @@ def benchmark_runtime(target="lane"):
                            "instrument_sha256": benchmark_plan.instrument_sha256(),
                            "source_sha256": os.environ.get("GIGA_SOURCE_SHA256"),
                            "case_set_id": bank["id"], "case_set_sha256": bank["case_set_sha256"]},
+                "admission": {"minimum_interval_s": 1 / WRITES.rate,
+                              "scope": "control API run-queue POST admission only; not scenario load or measured journey pacing"},
                 "scope": "bounded read-only configured endpoint/host observation; not continuous or fleet-wide attestation"}
     finally:
         BENCHMARK_PROBE_LOCK.release()

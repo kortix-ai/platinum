@@ -88,19 +88,70 @@ def _sets(spec, bank, summary):
     return executed, passed, failed
 
 
+_FAMILIES = {
+    "ranges": ("File ranges", "Exact bytes at empty, edge and end-of-file boundaries."),
+    "mutations": ("File mutations", "Overwrite, append, truncate, rename and deletion against client-owned bytes."),
+    "metadata": ("File metadata", "Contents, permissions, hard links and symbolic links."),
+    "execution": ("Command execution", "Exit codes, separate output streams and environment isolation."),
+    "snapshots": ("Snapshots and clones", "Named rollback generations and independently verified parent/clone contents."),
+}
+
+
+def _metrics(spec, summary):
+    """Small diagnostic projections, never an optimization score or HTTP goodput."""
+    evidence = summary.get("evidence") or {}
+    window = summary.get("running_window")
+    window = window if isinstance(window, list) and len(window) == 2 and all(loadlab_metrics.number(t) for t in window) and window[0] < window[1] else None
+    requests = evidence.get("requests") or {}
+    attempts, retries = requests.get("attempts") or {}, requests.get("retries") or {}
+    outcomes, waits = attempts.get("outcomes") or {}, retries.get("waits") or {}
+    journey_p95 = None
+    source = evidence.get("source") or {}
+    instrument = source.get("instrument_sha256")
+    if isinstance(instrument, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", instrument):
+        definition = benchmark_plan.journey_definition(instrument=instrument)
+        if loadlab_metrics.qualified_journeys(spec, evidence, window, definition, "client_end_to_end_verified_journey"):
+            samples = evidence["workflows"][definition["journey_id"]]["repetitions"]
+            if len(samples) >= 20:
+                journey_p95 = sorted(row["wall_ms"] for row in samples)[math.ceil(.95 * len(samples)) - 1]
+    rows = [
+        ("journey_p95_ms", "Verified journey p95", journey_p95, "ms", "Complete homogeneous W1 client journey, including dispatch wait and retries.", "lower",
+         "At least 20 verified, enclosed samples; diagnostic timing is not an eligible optimization score."),
+        ("completed_requests_per_s", "Completed load requests", requests.get("completed_per_s"), "req/s", "Tapped load-generator logical completions, including errors; excludes untapped case/file/edge traffic and is not correctness goodput.", "context",
+         requests.get("availability", "unavailable")),
+        ("refused_429_attempts", "Rate-limited load attempts", outcomes.get("429"), "attempts", "Tracked load-generator HTTP429 attempts, including intermediate refusals; not all test/case refusals.", "context",
+         attempts.get("availability", "unavailable")),
+        ("refused_503_attempts", "Unavailable load attempts", outcomes.get("503"), "attempts", "Tracked load-generator HTTP503 attempts, including intermediate refusals; not all test/case refusals.", "context",
+         attempts.get("availability", "unavailable")),
+        ("retry_wait_ms", "Load retry wait work", waits.get("overlap_actual_ms"), "ms", "Completed tracked load retry waits clipped to this window, summed across calls; not wall utilization or all case waits.", "context",
+         waits.get("availability", "unavailable")),
+    ]
+    return [{"id": key, "name": name, "value": value if window is not None and type(value) in (int, float) and math.isfinite(value) and value >= 0 else None,
+             "unit": unit, "window": window, "meaning": meaning, "direction": direction, "qualification": qualification}
+            for key, name, value, unit, meaning, direction, qualification in rows]
+
+
 def _coverage(root, catalog, definitions):
     ids = {row["case_id"] for row in definitions}
-    loads = catalog["decision"]["required_load_ids"]
-    coverage = {"available": True, "defined_cases": len(ids), "required_loads": len(loads),
-                "required_observations": len(ids) * len(loads), "cohort_id": None, "run_ids": [],
+    by_case = {row["case_id"]: row for row in definitions}
+    required = catalog["decision"]["required_load_ids"]
+    preset_rows = {row["id"]: row for row in loadlab_scenarios.scenario_presets()}
+    scenario_rows = {row["id"]: row for row in loadlab_scenarios.scenario_catalog()["scenarios"]}
+    load_rows = {lid: {"id": lid, "name": preset_rows[lid]["name"],
+                       "description": scenario_rows[lid]["resource_hypothesis"], "state": "not_run", "run_id": None,
+                       "executed_cases": 0, "passed_cases": 0, "failed_cases": 0, "unproven_cases": len(ids),
+                       "qualified": False, "verdict": "UNPROVEN", "reason": "No recorded run for this required load.",
+                       "metrics": [], "source": {}} for lid in required}
+    details = {"loads": list(load_rows.values()), "failures": []}
+    coverage = {"available": True, "defined_cases": len(ids), "required_loads": len(required),
+                "required_observations": len(ids) * len(required), "cohort_id": None, "run_ids": [], "updated_at": None,
                 "scope": "Exact latest correctness-first-tail-v1 nightly manifest; unique cases require all eight canonical loads; standalone suite refs are not live execution."}
-    sets = {lid: (set(), set(), set()) for lid in loads}
+    sets = {lid: (set(), set(), set()) for lid in required}
     try:
         store_entries = {path.name for path in root.iterdir()}
-        nightly = root / "nightly"
         manifests = []
         if "nightly" in store_entries:
-            for path in sorted(nightly.iterdir(), key=lambda p: p.name):
+            for path in sorted((root / "nightly").iterdir(), key=lambda p: p.name):
                 if path.name.endswith("-manifest.json"):
                     value = _read(path)
                     if value.get("cohort_kind") == catalog["decision"]["id"]:
@@ -113,60 +164,90 @@ def _coverage(root, catalog, definitions):
                 raise ValueError("malformed benchmark manifest jobs")
             counts = Counter(job.get("preset") for job in jobs)
             run_counts = Counter(job.get("id") for job in jobs if isinstance(job.get("id"), str))
-            features = (manifest.get("benchmark_profile") or {}).get("feature_ids", [])
-            fixed = benchmark_plan.fixed_load_payloads(features)
+            fixed = benchmark_plan.fixed_load_payloads((manifest.get("benchmark_profile") or {}).get("feature_ids", []))
             current_instrument = benchmark_plan.instrument_sha256().removeprefix("sha256:")
             for job in jobs:
                 lid, rid = job.get("preset"), job.get("id")
-                if lid not in sets or counts[lid] != 1 or not isinstance(rid, str) or not _RUN.fullmatch(rid):
+                if lid not in sets:
+                    continue
+                row = load_rows[lid]
+                row.update(state=job.get("state", "unknown"), reason=str(job.get("error") or "Awaiting persisted case evidence.")[:240])
+                if counts[lid] != 1:
+                    row.update(state="invalid", reason="Duplicate attempts cannot replace a failed load.", run_id=None)
+                if not isinstance(rid, str) or not _RUN.fullmatch(rid):
                     continue
                 coverage["run_ids"].append(rid)
                 folder = root / rid
-                try:
-                    spec, status, bank = (_read(folder / name) for name in
-                                          ("spec.json", "status.json", "dynamic-cases.json"))
-                except FileNotFoundError:
-                    continue  # accepted but unexecuted/incomplete is explicitly unproven
-                try:
-                    summary = _read(folder / "summary.json")
-                except FileNotFoundError:
-                    summary = {}  # a running bank is observable, not terminally qualified
+                def optional(name):
+                    try:
+                        return _read(folder / name)
+                    except FileNotFoundError:
+                        return {}
+                spec, status, bank, summary = (optional(name) for name in ("spec.json", "status.json", "dynamic-cases.json", "summary.json"))
+                if counts[lid] == 1:
+                    row.update(run_id=rid, state=status.get("state", "unknown"), verdict=summary.get("verdict", "UNPROVEN"),
+                               reason=str(status.get("error") or "Full load, case, source and cleanup qualification is required.")[:240])
                 observed = _sets(spec, bank, summary)
-                canonical = (spec.get("scenario_id") == lid and run_counts[rid] == 1
+                canonical = (spec.get("scenario_id") == lid and counts[lid] == 1 and run_counts[rid] == 1
                              and loadlab_variations.payload_sha256(spec) == loadlab_variations.payload_sha256(fixed[lid]))
-                accepted = job.get("state") in ("submitted", "done", "finished")
-                pin = manifest.get("expected_runtime_identity")
                 source = (summary.get("evidence") or {}).get("source") or {}
                 declared = manifest.get("benchmark_source") or {}
-                authority = all(isinstance(source.get(key), str)
+                authority = all(isinstance(source.get(key), str) and isinstance(declared.get(key), str)
                                 and source[key].removeprefix("sha256:") == expected.removeprefix("sha256:")
-                                and isinstance(declared.get(key), str)
                                 and declared[key].removeprefix("sha256:") == source[key].removeprefix("sha256:")
-                                for key, expected in (("catalog_sha256", catalog["catalog_sha256"]),
-                                                      ("instrument_sha256", current_instrument)))
-                archive = source.get("source_sha256")
-                declared_archive = declared.get("source_sha256")
+                                for key, expected in (("catalog_sha256", catalog["catalog_sha256"]), ("instrument_sha256", current_instrument)))
+                archive, declared_archive = source.get("source_sha256"), declared.get("source_sha256")
                 authority = (authority and isinstance(archive, str) and isinstance(declared_archive, str)
                              and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", archive) is not None
                              and archive.removeprefix("sha256:") == declared_archive.removeprefix("sha256:"))
+                pin = manifest.get("expected_runtime_identity")
                 qualified = False
-                if (summary and canonical and accepted and status.get("state") == "done"
+                if (summary and canonical and job.get("state") in ("submitted", "done", "finished") and status.get("state") == "done"
                         and isinstance(pin, str) and spec.get("expected_runtime_identity") == pin and authority):
-                    checked = benchmark_receipts.engine.apply_verdict(
-                        copy.deepcopy(summary), spec, status.get("state"), status.get("error"))
+                    checked = benchmark_receipts.engine.apply_verdict(copy.deepcopy(summary), spec, status.get("state"), status.get("error"))
                     qualified = checked.get("verdict") == "PASS"
-                sets[lid] = (observed[0], observed[1] if qualified else set(), observed[2])
+                previous = sets[lid]
+                sets[lid] = (previous[0] | observed[0], previous[1] | (observed[1] if qualified else set()), previous[2] | observed[2])
+                for record in bank.get("results", []):
+                    if not isinstance(record, dict) or record.get("status") != "fail" or record.get("case_id") not in by_case:
+                        continue
+                    definition = by_case[record["case_id"]]
+                    if len(details["failures"]) < 8:
+                        family = definition["family"]
+                        details["failures"].append({"case_id": record["case_id"], "family": family,
+                            "name": _FAMILIES[family][0] + " oracle", "detail": str(record.get("detail") or "No detailed comparison was recorded.")[:240],
+                            "run_id": rid, "load_id": lid})
+                if counts[lid] == 1:
+                    progress = status.get("dynamic_progress") or {}
+                    provisional = not bank and isinstance(progress, dict) and type(progress.get("executed")) is int
+                    row.update(executed_cases=progress["executed"] if provisional else len(observed[0]),
+                               failed_cases=progress.get("failed") if provisional else len(observed[2]), passed_cases=len(observed[1]) if qualified else 0,
+                               unproven_cases=None if provisional else len(ids - (observed[1] if qualified else set()) - observed[2]),
+                               qualified=qualified, provisional=provisional, metrics=_metrics(spec, summary) if summary else [],
+                               cleanup=bank.get("cleanup"), source={key: source.get(key) for key in ("product_identity", "catalog_sha256", "instrument_sha256", "source_sha256")})
+                    if provisional and type(progress.get("failed")) is int and progress["failed"] > 0 and len(details["failures"]) < 8:
+                        details["failures"].append({"case_id": None, "family": None, "name": "Live oracle failures",
+                            "detail": str(progress["failed"]) + " failures reported; final per-case ledger is pending.", "run_id": rid, "load_id": lid})
+                    if observed[2]:
+                        row["reason"] = str(len(observed[2])) + " recorded case failures; no passing qualification."
+                    elif qualified:
+                        row["reason"] = "Complete stored correctness and source qualification."
+                for name in ("status.json", "dynamic-cases.json"):
+                    file = folder / name
+                    if file.exists():
+                        coverage["updated_at"] = max(coverage["updated_at"] or 0, file.stat().st_mtime)
         executed = set().union(*(row[0] for row in sets.values()))
         failed = set().union(*(row[2] for row in sets.values()))
         passed = set.intersection(*(row[1] for row in sets.values())) - failed
-        coverage.update(executed_cases=len(executed), passed_cases=len(passed), failed_cases=len(failed),
-                        unproven_cases=len(ids - passed - failed),
-                        executed_observations=sum(len(row[0]) for row in sets.values()),
-                        passed_observations=sum(len(row[1] - row[2]) for row in sets.values()))
-        return coverage, (executed, passed, failed)
+        coverage.update(executed_cases=len(executed), passed_cases=len(passed), failed_cases=len(failed), unproven_cases=len(ids - passed - failed),
+                        executed_observations=sum(len(row[0]) for row in sets.values()), passed_observations=sum(len(row[1] - row[2]) for row in sets.values()))
+        return coverage, (executed, passed, failed), details
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         coverage.update(available=False, **dict.fromkeys(_MEASUREMENTS), unavailable_reason=type(exc).__name__ + ": " + str(exc))
-        return coverage, None
+        for row in details["loads"]:
+            if not row.get("run_id"):
+                row.update(state="unavailable", executed_cases=None, passed_cases=None, failed_cases=None, unproven_cases=None)
+        return coverage, None, details
 
 
 def inventory(root, registry):
@@ -181,7 +262,16 @@ def inventory(root, registry):
     baseline_refs = benchmark_catalog.resolve(checks=registry, scenarios=scenarios)
     baseline = {**catalog["baseline"], "check_ids": baseline_refs["check_ids"]}
     definitions = dynamic_cases.catalog()
-    coverage, measured = _coverage(root, catalog, definitions)
+    coverage, measured, details = _coverage(root, catalog, definitions)
+    families = []
+    for family, (name, description) in _FAMILIES.items():
+        ids = {row["case_id"] for row in definitions if row["family"] == family}
+        row = {"id": family, "name": name, "description": description, "defined": len(ids),
+               "executed": None, "passed": None, "failed": None, "unproven": None}
+        if measured is not None:
+            executed, passed, failed = measured
+            row.update(executed=len(ids & executed), passed=len(ids & passed), failed=len(ids & failed), unproven=len(ids - passed - failed))
+        families.append(row)
     features = []
     for entry in catalog["features"]:
         refs = benchmark_catalog.resolve([entry["id"]], checks=registry, scenarios=scenarios)
@@ -232,7 +322,8 @@ def inventory(root, registry):
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         optimization.update(verdict="INVALID", reason="Latest decision unavailable: " + str(exc))
     return {"schema_version": 1, "catalog_sha256": catalog["catalog_sha256"], "baseline": baseline,
-            "features": features, "load_space": loadlab_variations.catalog(), "case_set": dynamic_cases.metadata(),
+            "features": features, "case_families": families, "loads": details["loads"], "failures": details["failures"],
+            "load_space": loadlab_variations.catalog(), "case_set": dynamic_cases.metadata(),
             "decision": catalog["decision"], "coverage": coverage, "optimization": optimization,
             "limitations": ["10,752 executable load definitions are not 10,752 recorded runs.",
                             "528 consumed-input case definitions use five oracle families, not 528 independently authored implementations.",

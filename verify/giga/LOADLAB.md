@@ -488,11 +488,26 @@ not guest output or arbitrary response dumps.
 
 The live baseline source reads persisted partial banks before terminal summary
 creation. Known failures appear immediately; passing credit still requires all
-eight qualified loads. For this partial bank, cohort counts are executed102,
-passed0, failed70 and unproven458: the32 local passes remain unproven across the
+eight qualified loads. This partial bank has `executed=102`, `passed=0`,
+`failed=70` and `unproven=458`: its 32 local passes remain unproven across the
 other required loads. Missing or malformed source data is unavailable, not zero.
 Historical journey identity is reconstructed from the recorded producer
 instrument; upgrading a viewer does not silently bind old samples to its code.
+
+C7 declared eight load jobs but only six were admitted: the control API refused
+the last two submissions with HTTP429. These are control-queue submission errors,
+separate from the target's `org_mutation` quota. The benchmark runner now reads
+the producer's `admission.minimum_interval_s` and spaces each one-time queue POST
+accordingly. It does not replay an ambiguous submission. This setup admission
+spacing changes neither the declared scenario pressure, case concurrency,
+running duration nor measured journey timing.
+
+Catalog evidence also exposes the five case families, all eight load rows,
+bounded actual failure examples and typed diagnostic metric rows. Every metric
+states its unit, measured window, meaning and qualification. Request completion
+rate is not correctness goodput; intermediate refused attempts are not the final
+logical-call failure count; retry wait sums are not wall utilization. Only the
+separately eligible pinned objective can be used as an optimization score.
 
 
 ## Storage

@@ -46,7 +46,7 @@ class PartialBankInventoryTests(unittest.TestCase):
                         "benchmark_profile": {"feature_ids": []}, "jobs": jobs}
             (nightly / "2026-10-19-manifest.json").write_text(json.dumps(manifest))
 
-            coverage, measured = benchmark_inventory._coverage(root, catalog, definitions)
+            coverage, measured, details = benchmark_inventory._coverage(root, catalog, definitions)
             self.assertTrue(coverage["available"])
             self.assertEqual(coverage["required_loads"], 8)
             self.assertEqual(coverage["executed_cases"], 102)
@@ -58,11 +58,16 @@ class PartialBankInventoryTests(unittest.TestCase):
             # cohort unproven is 458, not the raw bank's 426 unobserved cases.
             self.assertEqual(coverage["unproven_cases"], 458)
             self.assertEqual(tuple(map(len, measured)), (102, 0, 70))
+            observed_load = next(row for row in details["loads"] if row["run_id"] == "ll-partial-0")
+            self.assertFalse(observed_load["qualified"])
+            self.assertEqual(observed_load["failed_cases"], 70)
+            self.assertEqual(observed_load["passed_cases"], 0)
+            self.assertTrue(details["failures"])
             self.assertFalse(any(root.glob("*/summary.json")))
 
             # A source read failure is unknown, never a fabricated zero failure count.
             bank_path.write_text("{broken")
-            unavailable, measured = benchmark_inventory._coverage(root, catalog, definitions)
+            unavailable, measured, _details = benchmark_inventory._coverage(root, catalog, definitions)
             self.assertFalse(unavailable["available"])
             self.assertIsNone(measured)
             for key in ("executed_cases", "passed_cases", "failed_cases", "unproven_cases",
