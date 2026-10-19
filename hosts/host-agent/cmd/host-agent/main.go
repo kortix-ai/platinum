@@ -3473,6 +3473,9 @@ func handle(ctx context.Context, c hostCommand) {
 			if err != nil {
 				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
+			// A tarball archived before --sparse is dense: give its zeros back as
+			// holes now, or the resumed guest's first flush writes them (restore_sparse.go).
+			sparsifyRestoredTree(p.SandboxID, jailDir)
 			return nil
 		})
 		if err != nil {
@@ -3977,6 +3980,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("restore_from_backup tar: %v: %s", err, string(out))
 			break
 		}
+		sparsifyRestoredTree(p.SandboxID, stageDir) // a pre---sparse backup is dense (restore_sparse.go)
 		_ = os.Remove(bkPath)
 		stagedRootfs := filepath.Join(stageDir, p.SandboxID+".rootfs.ext4")
 		if _, err := os.Stat(stagedRootfs); err != nil {
@@ -5946,7 +5950,7 @@ const freezeHoldMs = 15000
 
 func stageBackupTarball(bkDir, bkPath, rootfsName, metaName string) error {
 	out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
-		"tar", "-I", "zstd -T2", "-cf", bkPath,
+		"tar", "--sparse", "-I", "zstd -T2", "-cf", bkPath, // holes stay holes on restore (restore_sparse.go)
 		"-C", bkDir, rootfsName, metaName).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("backup tar: %v: %s", err, string(out))
@@ -8288,7 +8292,9 @@ func prepareJailForCopyRestore(sandboxID, jailDir string) (excludes []string, er
 // matched anchored and literally so an entry of the same name nested inside a
 // quarantine directory is still archived.
 func archiveTarArgs(archPath, vmsRoot, sandboxID string, excludes []string) []string {
-	args := []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath}
+	// --sparse: the jail's images are mostly holes; without it every hole is
+	// archived as zeros and the unarchive writes them all back (restore_sparse.go).
+	args := []string{"-n", "19", "ionice", "-c", "3", "tar", "--sparse", "-I", "zstd -T2", "-cf", archPath}
 	if len(excludes) > 0 {
 		args = append(args, "--anchored", "--no-wildcards")
 		for _, name := range excludes {
