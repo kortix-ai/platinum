@@ -282,6 +282,20 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 
 ## Panel page ("Load Lab" tab)
 
+- **Overview inventory:** the complete registered Giga catalog is shown first, with
+  correctness/performance counts, workflow and generator definitions, and an expandable
+  list of every registered ID. `catalog.inventory` comes from the runner registry,
+  including load/continuity definitions; `catalog.checks` remains the feature/API
+  subset accepted by the builder. Neither count means those definitions passed.
+- **Campaign coverage:** `catalog.campaign` reads the latest recorded manifest and
+  its exact run receipts, not a truncated history page. It separates planned/accepted
+  runs, distinct selected/excluded checks, and proven/failed/unproven check IDs.
+  Repeated attempts do not inflate inventory; any failed attempt dominates a valid
+  pass elsewhere. Queued, skipped and invalid-load observations cannot prove coverage.
+  Missing/malformed latest manifests are unavailable, never silently replaced by old results.
+- **Production smoke:** the small production probe subset has its own label below
+  the benchmark inventory. Its pass ratio is not the total test catalog or campaign coverage.
+
 - **Evidence sources:** `GET /loadlab/api/sources` advertises configured datasets without
   exposing engine URLs or credentials. Requests use `/loadlab/api/source/<id>/<path>`.
   `canonical` retains its original history and controls. Setting `LOADLAB_CAMPAIGN_URL`

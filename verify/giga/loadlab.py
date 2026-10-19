@@ -144,17 +144,77 @@ def _unit_active(rid):
     return r.stdout.strip() in ("active", "activating", "deactivating")
 
 
+def _run_record(rid):
+    d = run_dir(rid)
+    if not d:
+        return None
+    st = status_of(rid) or {}
+    spec = _read(os.path.join(d, "spec.json"), {}) or {}
+    return {"id": rid, "label": spec.get("label"), "target": spec.get("target"), "state": st.get("state"),
+            "created": st.get("created"), "started": st.get("started"), "ended": st.get("ended"),
+            "summary": eng._short(summary_of(rid, st) or {}), "error": st.get("error")}
+
+
 def list_runs(limit=50):
     ds = sorted((d for d in glob.glob(os.path.join(ROOT, "ll-*")) if os.path.isdir(d)), reverse=True)[:limit]
-    out = []
-    for d in ds:
-        rid = os.path.basename(d)
-        st = status_of(rid) or {}
-        spec = _read(os.path.join(d, "spec.json"), {}) or {}
-        out.append({"id": rid, "label": spec.get("label"), "target": spec.get("target"), "state": st.get("state"),
-                    "created": st.get("created"), "started": st.get("started"), "ended": st.get("ended"),
-                    "summary": eng._short(summary_of(rid, st) or {}), "error": st.get("error")})
-    return out
+    return [r for d in ds if (r := _run_record(os.path.basename(d))) is not None]
+
+
+def _campaign_coverage(plan, records):
+    """Count unique checks, not repetitions; any failure dominates a passing observation."""
+    selected = set(plan["selection"]["selected"])
+    run_ids = {j["id"] for j in plan["jobs"] if j.get("id")}
+    by_id = {r["id"]: r for r in records if r}
+    observed, failed, proven = set(), set(), set()
+    states, verdicts = {}, {}
+    for rid in run_ids:
+        r = by_id.get(rid) or {}
+        state = r.get("state") or "missing"
+        states[state] = states.get(state, 0) + 1
+        summary = r.get("summary") or {}
+        if state in FINAL:
+            verdict = summary.get("verdict") or "UNPROVEN"
+            if verdict == "PASS" and state != "done":
+                verdict = "UNPROVEN"
+            verdicts[verdict] = verdicts.get(verdict, 0) + 1
+        if state in ("queued", "missing"):
+            continue
+        for cid, result in (summary.get("checks") or {}).items():
+            if cid not in selected:
+                continue
+            if result.get("pass", 0) or result.get("fail", 0):
+                observed.add(cid)
+            if result.get("fail", 0):
+                failed.add(cid)
+            if state == "done" and summary.get("verdict") == "PASS" and result.get("pass", 0):
+                proven.add(cid)
+    proven -= failed
+    return {"planned_runs": len(plan["jobs"]), "accepted_runs": len(run_ids),
+            "unconfirmed_runs": len(plan["jobs"]) - len(run_ids), "states": states, "verdicts": verdicts,
+            "selected_checks": sorted(selected), "excluded_checks": plan["selection"]["excluded"],
+            "observed_checks": sorted(observed), "proven_checks": sorted(proven),
+            "failed_checks": sorted(failed), "unproven_checks": sorted(selected - proven - failed)}
+
+
+def _campaign_inventory():
+    paths = sorted(glob.glob(os.path.join(ROOT, "nightly", "*-manifest.json")), reverse=True)
+    if not paths:
+        return None
+    plan = _read(paths[0])
+    try:
+        selection = plan["selection"]
+        if (not isinstance(selection["selected"], list) or not isinstance(selection["excluded"], list)
+                or not isinstance(plan["jobs"], list)
+                or any(not isinstance(cid, str) for cid in selection["selected"])):
+            raise ValueError("invalid selection")
+        ids = {j["id"] for j in plan["jobs"] if j.get("id")}
+        if any(not isinstance(rid, str) or "/" in rid or rid.startswith(".") for rid in ids):
+            raise ValueError("invalid run receipt")
+        result = _campaign_coverage(plan, [_run_record(rid) for rid in ids])
+        return {"available": True, "manifest": os.path.basename(paths[0]), **result}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {"available": False, "manifest": os.path.basename(paths[0]),
+                "error": "Latest campaign manifest is unreadable or incomplete; coverage is unproven"}
 
 
 def tail_jsonl(path, since, key="t", max_items=3600):
@@ -196,13 +256,15 @@ def catalog():
         wfs = [{"id": r, "name": eng.WORKFLOW_NAMES.get(r, r), "kind": v[0],
                 "gap_budget_ms": v[3], "latency_budget_x": v[2],
                 "what": (", ".join(v[1]) if isinstance(v[1], list) else v[1])} for r, v in cc.ROWS.items()]
-        chks = []
-        for cid, c in sorted(reg.items()):
-            if c.category in ("load", "continuity"):
-                continue
-            chks.append({"id": cid, "category": c.category, "kind": c.kind, "cost": c.cost,
-                         "what": (c.doc or "").split("\n")[0][:160], "serial": c.serial})
+        all_checks = [{"id": cid, "category": c.category, "kind": c.kind, "cost": c.cost,
+                       "what": (c.doc or "").split("\n")[0][:160], "serial": c.serial}
+                      for cid, c in sorted(reg.items())]
+        chks = [c for c in all_checks if c["category"] not in ("load", "continuity")]
+        by_kind = {}
+        for c in all_checks:
+            by_kind[c["kind"]] = by_kind.get(c["kind"], 0) + 1
         cat = {"generators": gens, "workflows": wfs, "checks": chks, "presets": PRESETS,
+               "inventory": {"registered_checks": len(all_checks), "by_kind": by_kind, "checks": all_checks},
                "limits": {"max_duration_s": eng.MAX_DURATION_S, "max_warmup_s": eng.MAX_WARMUP_S, "max_wait_s": eng.MAX_WAIT_S,
                           "max_generators": 6, "max_workflows": 8, "max_checks": 10, "reps": [1, 5],
                           "intensity": "0.1–1.0: ≥0.75 the target's own level, 0.4–0.75 one level below, <0.4 small"}}
@@ -229,6 +291,7 @@ def catalog():
                         "queued": sum(1 for r in list_runs(200) if r["target"] == name and r["state"] in ("queued",) + ACTIVE)})
     cat["targets"] = targets
     cat["read_only"] = READ_ONLY
+    cat["campaign"] = _campaign_inventory()
     return cat
 
 

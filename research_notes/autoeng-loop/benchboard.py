@@ -251,12 +251,14 @@ svg{display:block;width:100%}
 <nav id=nav><a href="#overview" data-t=overview>Overview</a><a href="#findings" data-t=findings>Findings</a><a href="#wins" data-t=wins>Changes</a><a href="#eval" data-t=eval>Checks</a><a href="/loadlab" id=ll>Load Lab</a><a href="#twin" data-t=twin>Test machine</a></nav></header>
 <main>
 <section class=tab id=tab-overview>
+ <div class="card pad" id=inventory style="margin-bottom:16px">Loading the complete benchmark inventory…</div>
  <div class="card pad" id=campaign style="display:none;margin-bottom:16px"></div>
+ <div class=h><h2>Production smoke subset and live health</h2><span class=s>Separate from the full benchmark inventory above</span></div>
  <div class=kpis>
   <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts, last 24 h</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
    <div class=x>Share of new sandboxes on production that failed to start. Healthy: under 0.5%. Over 1% raises an alert.</div></button>
-  <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Production self-test</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div>
-   <div class=x>A robot creates and uses real sandboxes on production every 15 min, the way a customer would. Healthy: every step passes.</div></button>
+  <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Production smoke subset</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div>
+   <div class=x>A small safety subset on production every 15 min. These smoke probes are NOT the total benchmark catalog or the deep-load campaign.</div></button>
   <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span><span id=kl_can>New host version on trial</span><span class=kb id=kb_can></span></div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div>
    <div class=x id=kx_can>One production host runs the new version for 24 h before the rest get it.</div></button>
   <button class=kpi data-d=d_twin><div class=l><span class=dot id=kd_twin></span>Test machine</div><div class=v id=k_twin>—</div><div class=c id=kc_twin>&nbsp;</div>
@@ -412,7 +414,7 @@ function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D
  const wn=D.wins||{};if(wn.ts&&mins(wn.ts)>120)A('warn',`The changes table is stale (updated ${ago(wn.ts)})`,'#wins');
  const c=canary();if(c&&c.verdict==='BLOCKED'&&c.gate_ts&&Date.now()/1000>=c.gate_ts)A('warn',`The trial of host version ${sha(c.build)} has ended without passing the release check`,'d_can',(c.why||[]).map(w=>[gateReason(w),'']));
  return out;}
-const SRC={pw:'Failed starts',d_syn:'Production self-test',d_can:'Trial',d_dev:'Development deploy','#twin':'Test machine','#wins':'Changes'};
+const SRC={pw:'Failed starts',d_syn:'Production smoke subset',d_can:'Trial',d_dev:'Development deploy','#twin':'Test machine','#wins':'Changes'};
 function goTo(go){const i=go.indexOf('#'),t=i<0?go:go.slice(0,i),anchor=i<0?null:go.slice(i+1);
  if(!t){location.hash=anchor;return;}
  OPEN=t;try{history.replaceState(null,'','#overview:'+t);}catch(e){}renderOverview();
@@ -432,8 +434,9 @@ function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga
  const syn=['prod','prod-journey'].filter(t=>gt[t]);
  if(syn.length){const ok=syn.reduce((a,t)=>a+gt[t].pass,0),n=syn.reduce((a,t)=>a+gt[t].pass+gt[t].fail+gt[t].error,0);
   const a=Math.min(...syn.map(t=>runAge(gt[t].run)).filter(x=>x!=null));
-  setK('syn',`${ok} of ${n} passed`,syn.map(t=>`${lc(tgtName(t).replace('Production, ',''))} ${gt[t].pass}/${gt[t].pass+gt[t].fail+gt[t].error}`).join(' · ')+` · last run ${agoMin(a)}`,n-ok?'bad':'ok');}
- else setK('syn','—','No self-test result yet; the next one starts within 15 min.','');
+  if(n>0)setK('syn',`${ok}/${n} smoke probes`,syn.map(t=>`${lc(tgtName(t).replace('Production, ',''))} ${gt[t].pass}/${gt[t].pass+gt[t].fail+gt[t].error}`).join(' · ')+` · last run ${agoMin(a)}`,n-ok?'bad':'ok');
+  else setK('syn','No results','Small production safety subset; not the complete benchmark catalog.','warn');}
+ else setK('syn','—','No smoke result yet; this is not the complete benchmark inventory.','');
  const hosts=Object.values(wn.hosts||{});
  if(hosts.length){const c=canary();
   const st=canaryNow(c),hs=(c.hosts||[]).join(', ');
@@ -473,8 +476,8 @@ function renderProd(){const pw=D.prodwatch||{};if(!pw.ts){$('pw').innerHTML=empt
   `<div class=h><h2>Production hosts</h2></div>`+tbl(['Host','State',{t:'Disk used',d:'Over 80% is a warning, over 88% an alert: a full disk stops new sandboxes.'},{t:'Sandbox OS version',d:'The Linux kernel the host gives to new sandboxes. Must match the templates.'},{t:'Host software',d:'Version of the program that runs sandboxes on this host.'},{t:'Last check-in',d:'Seconds since this host last reported to the control plane. Over 60 s means trouble.',n:1}],(pw.hosts||[]).map(h=>
    `<tr><td class=mono>${esc(h.ip)}</td><td>${h.state==='ready'?'ready':badge(h.state,'warn')}${h.cordon?' '+badge('takes no new sandboxes','warn'):''}</td><td class="${h.disk_pct>=88?'t-bad':h.disk_pct>=80?'t-warn':''}">${h.disk_pct??'—'}%</td><td class="mono dim">${esc(h.guest_kernel||'not reported')}</td><td class=mono>${esc(sha(h.agent))}</td><td class=n>${h.hb_age_s} s ago</td></tr>`))+
   ((pw.causes||[]).length?`<div class=h><h2>Why slow starts were slow</h2><span class=s>starts over ${(pw.slow_ms||5000)/1000} s, by the step that took longest</span></div>`+tbl(['Step that took longest',{t:'Starts',n:1},{t:'Typical',d:'Median time of that step in those starts.',n:1},{t:'Worst',n:1},{t:'Share of all slow time',n:1}],(pw.causes||[]).map(c=>`<tr><td>${esc(causeName(c.cause))}${cid(c.cause)}</td><td class=n>${c.n}</td><td class=n>${sec(c.p50)}</td><td class=n>${sec(c.max)}</td><td class=n>${c.share_pct}%</td></tr>`)):'');}
-function renderSyn(){const g=D.giga||{},gt=g.targets||{};const ts=Object.keys(gt).sort();
- if(!ts.length){$('d_syn').innerHTML=empty('No self-test result yet. The production self-test runs every 15 min.');return;}
+function renderSyn(){const g=D.giga||{},gt=g.targets||{};const ts=Object.keys(gt).filter(t=>t==='prod'||t==='prod-journey').sort();
+ if(!ts.length){$('d_syn').innerHTML=empty('No production smoke result yet. This small safety subset runs every 15 min.');return;}
  const ps=(g.prod_series||{}).timings||{};const pst=Object.keys(ps).filter(k=>k.endsWith('_ttfc')).sort();
  const fails=ts.filter(t=>t.startsWith('prod')).flatMap(t=>(gt[t].failed||[]).map(f=>[t,f]));
  $('d_syn').innerHTML=giTargets(ts,gt)+
@@ -667,27 +670,41 @@ document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,
   const x=el.getAttribute('data-x');if(x&&!(ev.target.tagName==='A')){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));return;}}});
 window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverview();};
 OPEN=hashState().open;
-async function loadCampaign(){
- const el=$('campaign');
+async function loadInventory(){
+ const inventory=$('inventory'),campaign=$('campaign');
  try{
   const sources=await(await fetch('/loadlab/api/sources',{cache:'no-store'})).json();
-  if(!(sources.sources||[]).some(s=>s.id==='campaign')){el.style.display='none';return;}
-  const response=await fetch('/loadlab/api/source/campaign/runs?limit=200',{cache:'no-store'});
-  if(!response.ok)throw new Error('Campaign evidence unavailable');
-  const runs=(await response.json()).runs||[], counts={PASS:0,FAIL:0,INVALID:0,unproven:0,running:0,queued:0};
-  for(const r of runs){if(r.state==='queued')counts.queued++;else if(['running','baseline','warmup','starting','launching','cooldown','waiting'].includes(r.state))counts.running++;
-   else{const v=(r.summary||{}).verdict;counts[Object.hasOwn(counts,v)?v:'unproven']++;}}
-  const q=new URLSearchParams(location.search);q.set('source','campaign');q.delete('run');
-  el.innerHTML=`<div class=h style="margin-top:0"><h2>Deep correctness under load · live campaign</h2><a class=s href="/loadlab?${esc(q.toString())}">Open latest evidence →</a></div>`+
-   `<div class=sm>${runs.length} saved tests · ${counts.PASS} pass · ${counts.FAIL} fail · ${counts.INVALID} invalid · ${counts.unproven} unproven · ${counts.running} active · ${counts.queued} queued</div>`+
-   `<div class="sm dim" style="margin-top:6px">Isolated lane only. Failures are retained. Historical runs keep their original product and instrument; this is not a claim that every stable feature passes every load.</div>`;
-  el.style.display='';
- }catch(e){el.style.display='';el.textContent='Latest load campaign evidence is unavailable; no passing result is inferred.';}
+  const source=(sources.sources||[]).find(s=>s.id==='campaign')||(sources.sources||[]).find(s=>s.id===sources.default);
+  if(!source)throw new Error('No evidence source');
+  const response=await fetch('/loadlab/api/source/'+encodeURIComponent(source.id)+'/catalog',{cache:'no-store'});
+  if(!response.ok)throw new Error('Benchmark inventory unavailable');
+  const catalog=await response.json(),inv=catalog.inventory;
+  if(!inv||!Array.isArray(inv.checks)||!Number.isInteger(inv.registered_checks))throw new Error('Full registry inventory missing');
+  const open=!!document.getElementById('registered-checks')?.open;
+  inventory.innerHTML=`<div class=h style="margin-top:0"><h2>Complete benchmark inventory</h2><a class=s href="#eval">Open measured check results →</a></div><div class=stats>`+
+   stat('Registered benchmark checks',inv.registered_checks,'Unique definitions in the full Giga registry; not a passing-test count')+
+   stat('User workflows',(catalog.workflows||[]).length,'Available journey definitions; not all workload combinations have run')+
+   stat('Load generators',(catalog.generators||[]).length,'Available load conditions, including mixed traffic')+`</div>`+
+   `<div class="sm dim">${inv.by_kind?.correctness||0} correctness checks · ${inv.by_kind?.perf||0} timing/load checks · ${(catalog.checks||[]).length} feature/API checks are a subset of the registry. Production smoke below is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
+   `<details id=registered-checks ${open?'open':''} style="margin-top:12px"><summary>Browse all ${inv.registered_checks} registered benchmark checks</summary>`+
+   tbl(['Check definition','Area','Kind','Cost'],inv.checks.map(c=>`<tr><td>${ckH(c.id)}</td><td>${esc(humanize(c.category))}</td><td>${esc(c.kind==='perf'?'Timing / benchmark':'Correctness')}</td><td>${esc(c.cost)}</td></tr>`))+`</details>`;
+  const p=catalog.campaign,q=new URLSearchParams(location.search);q.set('source',source.id);q.delete('run');
+  campaign.style.display='';
+  if(!p||!p.available){campaign.textContent=p?.error||'No recorded correctness-campaign manifest; coverage is unproven.';return;}
+  const states=p.states||{},verdicts=p.verdicts||{},active=Object.entries(states).filter(([s])=>!['done','failed','stopped','queued','missing'].includes(s)).reduce((n,[,v])=>n+v,0);
+  campaign.innerHTML=`<div class=h style="margin-top:0"><h2>Correctness under load · current campaign</h2><a class=s href="/loadlab?${esc(q.toString())}">Open campaign evidence →</a></div><div class=stats>`+
+   stat('Selected check IDs',p.selected_checks.length,`${p.excluded_checks.length} feature/API checks explicitly outside this campaign`)+
+   stat('Valid passing observations',p.proven_checks.length,'Unique checks with a passing valid-load run and no recorded failure; not every load combination')+
+   stat('Checks with failures',p.failed_checks.length,'Any failed attempt stays failed, even if another attempt passed','t-bad')+
+   stat('Unproven checks',p.unproven_checks.length,'Queued, skipped, missing, or measured without valid load','t-warn')+`</div>`+
+   `<div class=sm>${p.planned_runs} planned campaign runs · ${p.accepted_runs} accepted · ${verdicts.PASS||0} PASS · ${verdicts.FAIL||0} FAIL · ${verdicts.INVALID||0} INVALID · ${verdicts.UNPROVEN||0} unproven · ${active} active · ${states.queued||0} queued · ${p.unconfirmed_runs} unconfirmed</div>`+
+   `<div class="sm dim" style="margin-top:6px">Run counts, distinct checks and repeated attempts are different units; they are not added together. Historical runs retain their original product/instrument. Source: ${esc(p.manifest)}.</div>`;
+ }catch(e){inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';}
 }
 async function tick(){
  let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
  D=d||{}; render(); show(hashState().tab);}
-tick(); loadCampaign(); setInterval(tick,5000); setInterval(loadCampaign,15000);
+tick(); loadInventory(); setInterval(tick,5000); setInterval(loadInventory,15000);
 </script></body></html>""")
 
 
