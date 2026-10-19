@@ -211,7 +211,7 @@ def scorecard(rid, e, ops=None):
 
 
 # ---------------------------------------------------------------- continuity (CONTINUITY.md)
-GRADE = {"✓": 0, "~": 1, "✗": 2}
+GRADE = {"✓": 0, "~": 1, "?": 2, "✗": 3}
 
 
 def matrices(e):
@@ -226,12 +226,12 @@ def matrices(e):
 
 def matrix_text(m):
     cols = m["cols"]
-    lines = [f"    continuity: {m.get('intensity')} intensity, {m.get('reps')} reps per cell (✓ uninterrupted, ~ degraded, ✗ interrupted, — n/a)",
+    lines = [f"    continuity: {m.get('intensity')} intensity, {m.get('reps')} reps per cell (✓ uninterrupted, ~ degraded, ? unproven, ✗ interrupted, — n/a)",
              "          " + "".join(f"{c:>5}" for c in cols)]
     for r in m["rows"]:
         lines.append(f"    {r:>5} " + "".join(f"{m['cells'].get(f'{r}|{c}', {}).get('grade', ' '):>5}" for c in cols))
     for k, v in m["cells"].items():
-        if v.get("grade") in ("~", "✗"):
+        if v.get("grade") in ("~", "✗", "?", "—"):
             lines.append(f"    {k.replace('|', '×')} {v['grade']}: " + "; ".join(v.get("reasons") or [])[:160])
     if m.get("severity1"):
         lines.append("    SEVERITY-1 state loss: " + "; ".join(m["severity1"])[:300])
@@ -239,8 +239,8 @@ def matrix_text(m):
 
 
 def continuity_diff(runs, rid):
-    """Each cell's grade against the same cell in the most recent earlier matrix (same check,
-    same intensity): worse = ✓→~, ✓→✗, ~→✗; better the other way."""
+    """Each cell against the most recent comparable matrix; losing proof is a regression,
+    never a passing/ignored cell. Proven interruptions remain the worst grade."""
     idx = [r for r, _ in runs].index(rid)
     cur = matrices(runs[idx][1])
     worse, better = [], []

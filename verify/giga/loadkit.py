@@ -2,8 +2,8 @@
 
   OpenLoop(rate_per_s, duration_s, fn)   Poisson arrivals; latency from the INTENDED start
   ClosedLoop(workers, duration_s, fn)    capacity-style loop (says so in its rows)
-  summarize(rows, warmup_s=60)           per-op p50/p90/p99 of admitted ops, ok / shed (by
-                                         code) / hard-error counts, achieved rate, steady state
+  summarize(rows, warmup_s=60)           per-op p50/p90/p99 of correct ops, ok / shed (by
+                                         code) / hard-error counts, arrival/completion rates
   Telemetry(ctx, out_path)               per-second host / CP / DB samples next to the result
   Orgs(ctx)                              one client per org (meta.org_key_files), to spread
                                          load past the per-org write limit
@@ -20,7 +20,9 @@ LOAD.md §1 is the contract these implement:
 An op function is called as fn(i, intended_t) and returns a dict with at least:
   {"op": "<name>", "code": <http status or 0>, "ok": bool}
 and optionally "shed" (default: code in (429, 503)), "error" (str: why it is wrong), and
-any extra fields, which are kept on the row. Raising inside fn records an error row.
+any extra fields, which are kept on the row. Fail records a broken contract; unclassified
+Python exceptions are harness rows, never product proof. Consumers must reject harness-
+invalid measurements rather than grade their surviving operations as a successful load.
 """
 from __future__ import annotations
 
@@ -64,9 +66,9 @@ def _call(fn, i, intended):
         out = fn(i, intended)
     except Fail as e:  # a broken contract inside one op is an error row, not a dead run
         out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False, "error": f"fail: {e}"[:300]}
-    except Exception as e:  # noqa: BLE001 — anything else is also a hard error for this op
+    except Exception as e:  # noqa: BLE001 — an unclassified runner exception is not product proof
         out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False,
-               "error": f"{type(e).__name__}: {e}"[:300]}
+               "harness": True, "error_kind": "runner_exception", "error": f"{type(e).__name__}: {e}"[:300]}
     return _row(out, i, intended, start, time.time())
 
 
@@ -74,15 +76,17 @@ class OpenLoop:
     """Poisson arrivals at rate_per_s for duration_s. Each op's latency (`ms`) runs from its
     intended arrival, so queueing in the client or the platform counts against it; `service_ms`
     is the time the op itself ran. If max_inflight ops are already running when an arrival is
-    due, that op is recorded as an error `client_saturated` (the generator could not keep the
-    offered rate) instead of being silently delayed.
+    due, that op is recorded as a harness row `client_saturated`, not a platform error.
+    Every intended arrival remains in the result, including arrivals the generator cannot send.
 
         rows = OpenLoop(5, 120, fn).run()
     """
 
     def __init__(self, rate_per_s, duration_s, fn, max_inflight=256, seed=None):
-        if rate_per_s <= 0 or duration_s <= 0:
-            raise ValueError("rate and duration must be positive")
+        if not math.isfinite(rate_per_s) or not math.isfinite(duration_s) or rate_per_s <= 0 or duration_s <= 0:
+            raise ValueError("rate and duration must be finite and positive")
+        if int(max_inflight) < 1:
+            raise ValueError("max_inflight must be positive")
         self.rate, self.duration, self.fn, self.max_inflight = float(rate_per_s), float(duration_s), fn, int(max_inflight)
         self.rng = random.Random(seed)
         self.mode = "open"
@@ -108,7 +112,7 @@ class OpenLoop:
                 if full:
                     now = time.time()
                     rows.append(_row({"op": "arrival", "code": 0, "ok": False, "shed": False,
-                                      "error": "client_saturated"}, i, t, now, now))
+                                      "harness": True, "error": "client_saturated"}, i, t, now, now))
                     i += 1
                     continue
 
@@ -124,6 +128,7 @@ class OpenLoop:
                 rows.append(f.result())
         for r in rows:
             r["loop"] = "open"
+            r.update(window_start=t0, window_end=end, target_per_s=self.rate)
         rows.sort(key=lambda r: r["intended"])
         return rows
 
@@ -205,26 +210,45 @@ def steady_state(rows, bucket_s=60.0, max_slope=0.02):
 
 
 def summarize(rows, warmup_s=60):
-    """Per op: admitted (ok) latency p50/p90/p99/max, ok / shed-by-code / error-by-kind counts,
-    achieved ok rate over the scored window. Warm-up: the first warmup_s seconds of intended
-    time, or the first 10% of ops when the run is shorter than 3 x warmup_s."""
+    """Score by intended arrivals, never by completion/drain time.
+
+    Legacy latency/error fields describe platform rows; ok_per_s still includes drain time.
+    Harness rows remain in offered counts but never become product errors. New cohort rates
+    use the offered window; completed_per_s counts only completions inside that window.
+    admitted_n means an observed terminal 2xx, not proof that the operation was correct.
+    """
+    if not math.isfinite(warmup_s) or warmup_s < 0:
+        raise ValueError("warmup_s must be finite and nonnegative")
     if not rows:
-        return {"scored": 0, "ops": {}, "steady": {"steady": None, "why": "no rows"}}
-    t0 = min(r["intended"] for r in rows)
-    t1 = max(r["end"] for r in rows)
+        return {"scored": 0, "of": 0, "ops": {}, "error_rate": 0.0, "shed_n": 0,
+                "ok_per_s": 0.0, "offered_n": 0, "sent_n": 0, "admitted_n": 0,
+                "completed_n": 0, "completed_in_window_n": 0, "harness_n": 0,
+                "harness_share": 0.0, "offered_per_s": 0.0, "achieved_offered_per_s": 0.0,
+                "sent_per_s": 0.0, "admitted_per_s": 0.0, "completed_per_s": 0.0,
+                "steady": {"steady": None, "why": "no rows"}}
+    t0 = min(r.get("window_start", r["intended"]) for r in rows)
+    arrival_end = max(r.get("window_end", r["intended"]) for r in rows)
+    t1 = max(r.get("raw_end", r["end"]) for r in rows)
     span = t1 - t0
-    if span >= 3 * warmup_s:
+    arrival_span = arrival_end - t0
+    ordered = sorted(rows, key=lambda r: r["intended"])
+    if warmup_s == 0 or arrival_span >= 3 * warmup_s:
         cut = t0 + warmup_s
-        scored = [r for r in rows if r["intended"] >= cut]
+        scored = [r for r in ordered if r["intended"] >= cut]
         warm = {"warmup_s": warmup_s}
     else:
         k = int(len(rows) * 0.1)
-        scored = sorted(rows, key=lambda r: r["intended"])[k:]
+        scored = ordered[k:]
+        cut = scored[0]["intended"] if scored else t0
         warm = {"warmup_ops": k}
-    w0 = min((r["intended"] for r in scored), default=t0)
-    wspan = max(1e-9, max((r["end"] for r in scored), default=t1) - w0)
+    wspan = max(1e-9, max((r["end"] for r in scored), default=t1) - cut)
+    # Old caller-supplied rows may not carry the generator's window. Their completion
+    # boundary is the only available rate denominator; never invent a configured duration.
+    window_end = arrival_end if any("window_end" in r for r in rows) else max(arrival_end, t1)
+    offered_span = max(1e-9, window_end - cut)
+    platform = [r for r in scored if not r.get("harness")]
     ops = {}
-    for r in scored:
+    for r in platform:
         o = ops.setdefault(r.get("op", "op"), {"lat": [], "svc": [], "ok": 0, "shed": {}, "errors": {}, "n": 0})
         o["n"] += 1
         if r.get("ok"):
@@ -246,13 +270,41 @@ def summarize(rows, warmup_s=60):
                      "latency": dist(o["lat"]), "service": dist(o["svc"]),
                      "ok_per_s": round(o["ok"] / wspan, 3)}
     tot_err = sum(v["error_n"] for v in out.values())
-    tot = sum(v["n"] for v in out.values())
+    sent = len(platform)
+    admitted = sum(200 <= int(r.get("code") or 0) < 300 for r in platform)
+    completed_in_window = sum(r.get("raw_end", r["end"]) <= window_end for r in platform)
+    harness_n = len(scored) - sent
+    offered_rate = round(len(scored) / offered_span, 3)
     return {"scored": len(scored), "of": len(rows), **warm, "span_s": round(span, 1),
-            "loop": rows[0].get("loop"), "ops": out,
-            "error_rate": round(tot_err / max(1, tot), 4),
+            "offered_span_s": round(offered_span, 6), "loop": rows[0].get("loop"), "ops": out,
+            "error_rate": round(tot_err / max(1, sent), 4),
             "shed_n": sum(v["shed_n"] for v in out.values()),
             "ok_per_s": round(sum(v["ok"] for v in out.values()) / wspan, 3),
-            "steady": steady_state(scored)}
+            "offered_n": len(scored), "sent_n": sent, "admitted_n": admitted,
+            "completed_n": sent, "completed_in_window_n": completed_in_window,
+            "harness_n": harness_n, "harness_share": round(harness_n / max(1, len(scored)), 4),
+            "offered_per_s": offered_rate, "achieved_offered_per_s": offered_rate,
+            "sent_per_s": round(sent / offered_span, 3),
+            "admitted_per_s": round(admitted / offered_span, 3),
+            "completed_per_s": round(completed_in_window / offered_span, 3),
+            "steady": steady_state(platform)}
+
+
+def require_generator(rows, product_failures=()):
+    """Reject an incomplete driver without hiding independently observed broken contracts.
+
+    Call after evidence/cleanup, before interpreting rate/latency guardrails. Refusals and
+    generator saturation alone are not product failures; a wrong response still is.
+    """
+    harness = sum(bool(r.get("harness")) for r in rows)
+    if not harness:
+        return
+    broken = [str(r.get("error") or r.get("contract") or f"http {r.get('code')}")[:160]
+              for r in rows if not r.get("harness") and
+              ((not r.get("ok") and not r.get("shed")) or r.get("contract"))]
+    if broken or product_failures:
+        raise Fail("; ".join([*product_failures, *broken])[:1400])
+    raise Skip(f"INVALID: generator could not serve {harness}/{len(rows)} intended arrivals")
 
 
 def save_rows(rows, path):

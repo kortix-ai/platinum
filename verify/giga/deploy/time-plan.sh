@@ -11,6 +11,7 @@ export GIGA_LOAD=1 GIGA_TARGETS=/opt/giga/targets.json
 OUT=${OUT:-/var/lib/giga/load-time.jsonl}
 LOG=${LOG:-/var/lib/giga/load-time.log}
 ROUNDS=${ROUNDS:-2}
+result=0
 TWIN_PLAN="load.prod_mix_open load.lifecycle_churn load.chaos|GIGA_CHAOS_FAULTS=a,c,f load.chaos|GIGA_CHAOS_FAULTS=b,e load.chaos|GIGA_CHAOS_FAULTS=d load.soak"
 LANE_PLAN="load.prod_mix_open load.chaos load.lifecycle_churn load.soak"
 log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
@@ -64,12 +65,15 @@ for round in $(seq 1 "$ROUNDS"); do
     # SIGINT, not TERM: Python unwinds, so every fault's restore and the pool's cleanup run;
     # the dead-man timers on each machine restore anyway; then sweep whatever is left.
     env $(echo "$envs" | tr ';' ' ') $RUN "$label" --wait 60 -- sh -c \
-      "cd /opt/giga && timeout -s INT -k 300 $CAP python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT; \
-       python3 giga.py sweep --target $TARGET --older-min 0" >> "$LOG" 2>&1
+      "cd /opt/giga && timeout -s INT -k 300 $CAP python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT; rc=\$?; \
+       python3 giga.py sweep --target $TARGET --older-min 0; cleanup=\$?; \
+       [ \"\$rc\" -eq 0 ] || exit \"\$rc\"; exit \"\$cleanup\"" >> "$LOG" 2>&1
     rc=$?
     log "done r$round $item rc=$rc"
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || result=1
     sleep 60
   done
  done
 done
 log "plan complete"
+exit "$result"

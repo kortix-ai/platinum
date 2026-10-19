@@ -461,6 +461,7 @@ def load_network(ctx):
             t.join(400)
         tsum = _tsum(tm, t0)
     lk.save_rows(rows, lk.load_dir(ctx, "load.network.rows"))
+    lk.save_rows(solo_rows, lk.load_dir(ctx, "load.network.solo.rows"))
     loaded = lk.summarize(rows, warmup_s=min(30, secs // 4))
     lp = (loaded["ops"].get("preview") or {})
     ws_rtt = [x for h in holders for x in h.rtts]
@@ -470,7 +471,9 @@ def load_network(ctx):
     eg_err.update({i: "did not finish" for i in range(len(boxes)) if i not in dl})
     med = sorted(eg.values())[len(eg) // 2] if eg else None
     ctx.metric("loaded", {"preview": lp, "loop": {"error_rate": loaded["error_rate"], "shed_n": loaded["shed_n"],
-                                                  "ok_per_s": loaded["ok_per_s"], "steady": loaded["steady"]},
+                                                  "ok_per_s": loaded["ok_per_s"], "steady": loaded["steady"],
+                                                  "harness_n": loaded["harness_n"],
+                                                  "achieved_offered_per_s": loaded["achieved_offered_per_s"]},
                           "ws": {"held": len(holders), "drops": ws_drops, "rtt": lk.dist(ws_rtt),
                                  "errors": sorted({h.error for h in holders if h.error})[:5]},
                           "egress_MBps": eg, "egress_errors": eg_err, "egress_aggregate_MBps": round(sum(eg.values()), 1) if eg else None})
@@ -500,6 +503,9 @@ def load_network(ctx):
     _sweep(ctx, problems)
     ctx.note(f"{len(boxes)} boxes x {rate}/s: preview p99 {lp99} vs solo {sp99} ms, errors {err_rate}; WS {len(holders)} held, "
              f"{ws_drops} dropped; egress median {med} MB/s (solo {solo_eg}); heartbeat age max {hb}s")
+    correctness = ([f"{ws_drops} WebSockets dropped"] if ws_drops else []) + \
+                  ([f"egress failures: {eg_err}"] if eg_err else [])
+    lk.require_generator(solo_rows + rows, correctness)
     _verdict(ctx, problems, "network under load")
 
 

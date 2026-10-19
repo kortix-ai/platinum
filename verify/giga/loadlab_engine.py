@@ -25,6 +25,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -276,7 +277,8 @@ REAP_SETTLE_S = 180
 
 def _jread(path, default=None):
     try:
-        return json.load(open(path))
+        with open(path) as source:
+            return json.load(source)
     except (OSError, ValueError):
         return default
 
@@ -349,13 +351,6 @@ def reap_run(run_dir, by="runner", settle_s=REAP_SETTLE_S, rd=None):
         if not st.get("cleanup"):
             kv["cleanup"] = res
     leaked = res.get("leaked")
-    kv["summary"] = {**(st.get("summary") or {}), "leaked": leaked}
-    if rd:
-        rd.set(**kv)
-    else:
-        cur = _jread(os.path.join(run_dir, "status.json"), {}) or {}
-        cur.update(kv, updated=time.time())
-        _jwrite(os.path.join(run_dir, "status.json"), cur)
     sp = os.path.join(run_dir, "summary.json")
     sm = _jread(sp) or {"id": rid, "target": spec.get("target"), "label": spec.get("label"), "partial": True}
     sm["leaked"] = leaked
@@ -363,6 +358,14 @@ def reap_run(run_dir, by="runner", settle_s=REAP_SETTLE_S, rd=None):
         sm["cleanup"] = res
     if by != "runner":
         sm["after_exit"] = res
+    apply_verdict(sm, spec, st.get("state"), st.get("error"))
+    kv["summary"] = _short(sm)
+    if rd:
+        rd.set(**kv)
+    else:
+        cur = _jread(os.path.join(run_dir, "status.json"), {}) or {}
+        cur.update(kv, updated=time.time())
+        _jwrite(os.path.join(run_dir, "status.json"), cur)
     _jwrite(sp, sm)
     return res
 
@@ -676,6 +679,8 @@ class MixGen:
     def __init__(self, ctx, orgs, rate_x, seconds, target, rd):
         self.ctx, self.orgs, self.rate_x, self.seconds, self.target, self.rd = ctx, orgs, rate_x, seconds, target, rd
         self.thread, self.summary, self.error, self.pool = None, None, None, None
+        self.correctness_failures, self.state_lost = [], []
+        self.finished_at = None
 
     def start(self):
         import loadmix as lm
@@ -698,13 +703,26 @@ class MixGen:
             self.summary = {k: s.get(k) for k in ("offered_per_s", "ok_per_s", "error_rate", "shed_n", "harness_share")}
             self.summary["ops"] = {op: {"n": v["n"], "p50": v["latency"].get("p50"), "p99": v["latency"].get("p99"),
                                         "errors": v.get("errors")} for op, v in (s.get("ops") or {}).items()}
+            for row in rows:
+                detail = str(row.get("error") or "")
+                if not row.get("ok") and not row.get("harness") and not row.get("shed"):
+                    self.correctness_failures.append((detail or f"{row.get('op')}: HTTP {row.get('code')}")[:300])
+                if "state lost" in detail:
+                    self.state_lost.append(detail[:300])
             lk.save_rows(rows + harn, self.rd.path("mix-rows.jsonl"))
+        except core.Fail as exc:
+            self.correctness_failures.append(str(exc)[:300])
+            self.error = f"Fail: {exc}"[:300]
         except Exception as e:  # noqa: BLE001
             self.error = f"{type(e).__name__}: {e}"[:300]
+        finally:
+            self.finished_at = time.time()
 
     def stop(self):
         if self.thread:
             self.thread.join(timeout=max(30, self.seconds + 120))
+            if self.thread.is_alive():
+                self.error = self.error or "mix thread did not stop"
         if self.pool:
             try:
                 self.pool.close()
@@ -712,15 +730,45 @@ class MixGen:
                 self.error = self.error or f"pool close: {e}"[:200]
 
     def stats(self):
-        return {"summary": self.summary, "error": self.error, "rate_x": self.rate_x}
+        return {"summary": self.summary, "error": self.error, "rate_x": self.rate_x,
+                "correctness_failures": self.correctness_failures, "state_lost": self.state_lost,
+                "finished_at": self.finished_at}
 
 
 class AggGen:
     """One CONTINUITY.md column (C1–C20) as a generator."""
 
     def __init__(self, gid, ctx, orgs, level):
-        self.gid, self.ctx, self.orgs, self.level = gid, ctx, orgs, level
-        self.cm = lk.aggressor(gid, ctx, orgs=orgs, intensity=level, warmup_s=0)
+        self.gid, self.ctx, self.level = gid, ctx, level
+        # Same tenant credentials, separate ownership: teardown may delete only this generator's boxes.
+        self.orgs = [core.Ctx(c.t, c.run_id) for c in orgs]
+        self.cm = lk.aggressor(gid, ctx, orgs=self.orgs, intensity=level, warmup_s=0)
+        self.round_errors, self.correctness_failures = [], []
+        run_round = self.cm.a.round
+
+        def observed_round():
+            try:
+                return run_round()
+            except core.Fail as exc:
+                self.correctness_failures.append(str(exc)[:300])
+                raise
+            except Skip:
+                raise
+            except Exception as exc:  # noqa: BLE001 — loadkit otherwise counts these as ops errors
+                self.round_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+                raise
+
+        self.cm.a.round = observed_round
+        setup = self.cm.a.setup
+
+        def observed_setup():
+            try:
+                return setup()
+            except core.Fail as exc:
+                self.correctness_failures.append(str(exc)[:300])
+                raise
+
+        self.cm.a.setup = observed_setup
 
     def start(self):
         self.cm.__enter__()
@@ -733,7 +781,10 @@ class AggGen:
         return self.cm.skipped
 
     def stats(self):
-        return self.cm.summary()
+        stats = self.cm.summary()
+        stats["platform_errors"] = max(0, stats.get("errors", 0) - len(self.round_errors) - len(self.correctness_failures))
+        return {**stats, "round_errors": self.round_errors,
+                "correctness_failures": self.correctness_failures}
 
 
 class ScenarioGen:
@@ -751,14 +802,20 @@ class ScenarioGen:
     def _run(self):
         chk = core.REGISTRY[self.cid]
         while not self.stop_ev.is_set():
-            r = core.run_check(chk, self.ctx.t, self.ctx.run_id)
+            try:
+                r = core.run_check(chk, self.ctx.t, self.ctx.run_id)
+            except Exception as exc:  # noqa: BLE001 — retain thread failure as missing load evidence
+                self.results.append({"status": "error", "detail": f"{type(exc).__name__}: {exc}"[:300], "wall_ms": 0})
+                break
             self.results.append({"status": r["status"], "detail": r["detail"][:300], "wall_ms": r["wall_ms"]})
-            if r["status"] == "skip":
+            if r["status"] != "pass":
                 break
 
     def stop(self):
         if self.thread:
             self.thread.join(timeout=900)
+            if self.thread.is_alive():
+                self.results.append({"status": "error", "detail": "scenario thread did not stop", "wall_ms": 0})
 
     @property
     def skipped(self):
@@ -805,28 +862,165 @@ def _baseline_path(target):
     return os.path.join(ROOT, "baselines", f"{target}.json")
 
 
-def load_baseline(target, rows):
+def baseline_identity(ctx):
+    """Cache only against the effective fixture/config and a known deployed build."""
     try:
-        b = json.load(open(_baseline_path(target)))
-    except (OSError, ValueError):
+        code, body, _ = ctx.req("GET", "/", timeout=10, retry_429=False, retry_503=False)
+        build = body.get("sourceVersion") if code == 200 and isinstance(body, dict) else None
+    except Exception:  # noqa: BLE001 — an unknown build forbids cache reuse
+        build = None
+    if not build:
+        return None
+    try:
+        import urllib.parse
+        code, templates, _ = ctx.req("GET", "/v1/templates?name=" + urllib.parse.quote(ctx.t.template, safe=""),
+                                     timeout=10, retry_429=False, retry_503=False)
+        if code != 200 or not isinstance(templates, list) or not templates:
+            return None
+        fixtures = [t for t in templates if t.get("state") == "ready"]
+        if not fixtures:
+            return None
+    except Exception:  # noqa: BLE001 — uncertain fixture identity forbids cache reuse
+        return None
+    # A new oracle or timing boundary is a new instrument, even on the same product build.
+    instrument = hashlib.sha256()
+    directory = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with os.scandir(directory) as entries:
+            modules = sorted(e.name for e in entries if e.is_file() and e.name.endswith(".py")
+                             and not e.name.startswith("test_"))
+        if not modules:
+            return None
+        for name in modules:
+            instrument.update(name.encode() + b"\0")
+            with open(os.path.join(directory, name), "rb") as source:
+                instrument.update(source.read())
+    except OSError:
+        return None
+    config = {"api": ctx.t.api, "template": ctx.t.template, "shape": ctx.t.shape,
+              "meta": ctx.t.meta, "build": build, "fixtures": fixtures,
+              "instrument": instrument.hexdigest()}
+    return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def load_baseline(target, rows, identity=None, required_reps=3):
+    if identity is None:
         return {}
+    b = _jread(_baseline_path(target), {}) or {}
     now = time.time()
-    return {r: b[r]["base"] for r in rows if r in b and now - b[r].get("ts", 0) <= BASELINE_TTL_S and b[r].get("base")}
+    return {r: b[r]["base"] for r in rows if isinstance(b.get(r), dict)
+            and b[r].get("identity") == identity
+            and 0 <= now - b[r].get("ts", 0) <= BASELINE_TTL_S
+            and isinstance(b[r].get("base"), dict)
+            and b[r]["base"].get("_reps", 0) >= max(3, required_reps)}
 
 
-def save_baseline(target, base):
+def save_baseline(target, base, identity=None):
+    if identity is None:
+        return
     p = _baseline_path(target)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    try:
-        cur = json.load(open(p))
-    except (OSError, ValueError):
-        cur = {}
+    cur = _jread(p, {}) or {}
     for r, v in base.items():
         if v:
-            cur[r] = {"ts": time.time(), "base": v}
-    tmp = p + ".tmp"
-    json.dump(cur, open(tmp, "w"))
-    os.replace(tmp, p)
+            cur[r] = {"ts": time.time(), "identity": identity, "base": v}
+    _jwrite(p, cur)
+
+
+def apply_verdict(summary, spec, state, error=None):
+    """Recompute validity without letting missing evidence erase a demonstrated failure."""
+    reasons = [r for r in summary.get("verdict_reasons") or [] if r.get("outcome") == "FAIL"]
+
+    def add(outcome, code, scope, detail):
+        reason = {"outcome": outcome, "code": code, "scope": scope, "detail": str(detail)}
+        if reason not in reasons:
+            reasons.append(reason)
+
+    if state != "done":
+        add("INVALID", "incomplete_run", "run", error or f"run is {state}")
+    if summary.get("partial"):
+        add("INVALID", "partial_summary", "run", "runner did not finish an evidence summary")
+    if summary.get("stopped_by") or summary.get("brake"):
+        add("INVALID", "stopped_run", "run", summary.get("stopped_by") or summary.get("brake"))
+    if summary.get("running_s", 0) + 0.5 < spec.get("duration_s", 0):
+        add("INVALID", "short_window", "run", "requested running window was not completed")
+    if summary.get("worker_errors"):
+        add("INVALID", "worker_incomplete", "run", summary["worker_errors"])
+    if summary.get("suspect"):
+        add("INVALID", "environment_confounded", "environment", "; ".join(summary["suspect"]))
+    required = max(3, spec.get("reps", 3))
+    for row in spec.get("workflows", []):
+        grade = (summary.get("grades") or {}).get(row)
+        if grade == "✗":
+            add("FAIL", "workflow_failure", row, "; ".join((summary.get("why") or {}).get(row) or ["correctness/interruption failure"]))
+        elif grade not in ("✓", "~"):
+            add("INVALID", "workflow_unproven", row, "; ".join((summary.get("why") or {}).get(row) or ["no proven workflow grade"]))
+        if len((summary.get("rep_grades") or {}).get(row) or []) < required:
+            add("INVALID", "missing_repetitions", row, f"need {required} completed repetitions")
+        baseline = (summary.get("baselines") or {}).get(row) or {}
+        if baseline.get("_reps", 0) < required:
+            add("INVALID", "missing_baseline", row, "no healthy same-identity C0 with enough repetitions")
+    for cid in spec.get("checks", []):
+        check = summary.setdefault("checks", {}).setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0})
+        if check.get("fail", 0):
+            add("FAIL", "check_failure", cid, check.get("last_fail") or f"{check['fail']} failed check(s)")
+        if not check.get("pass", 0):
+            add("INVALID", "check_unproven", cid, "requested check has no passing observation")
+        if check.get("error", 0):
+            add("INVALID", "check_error", cid, check.get("last_error") or "check runner failed")
+    gens = summary.setdefault("load", {}).setdefault("generators", {})
+    traffic = [entry["gen"] for entry in spec.get("load", [])
+               if entry["gen"] == "mix" or (entry["gen"].startswith("C") and entry["gen"] not in FAULTS)]
+    if traffic and not summary["load"].get("measured_requests", 0):
+        add("INVALID", "missing_request_measurements", "load",
+            "traffic was requested but no completed API requests were independently captured in the running window")
+    for entry in spec.get("load", []):
+        gid = entry["gen"]
+        gen = gens.setdefault(gid, {"status": "not_started"})
+        if not gen or gen.get("status") != "started":
+            add("INVALID", "generator_not_started", gid, gen.get("error") or gen.get("status") or "no generator evidence")
+        for key in ("skipped", "error", "stop_error", "teardown_error", "still_running_after_join", "round_errors", "generator_invalid", "setup_short"):
+            if gen.get(key):
+                add("INVALID", "generator_incomplete", gid, f"{key}: {gen[key]}")
+        if gen.get("correctness_failures") or gen.get("state_lost"):
+            add("FAIL", "generator_correctness", gid, gen.get("correctness_failures") or gen["state_lost"])
+        if gen.get("platform_errors", 0):
+            add("FAIL", "generator_product_errors", gid, gen.get("error_kinds") or gen["platform_errors"])
+        if gid.startswith("C") and not gen.get("rounds", 0):
+            add("INVALID", "generator_no_rounds", gid, "no completed generator round")
+        if gid.startswith("C") and gid not in FAULTS and not gen.get("ops", 0):
+            add("INVALID", "generator_no_operations", gid, "generator produced no load operations")
+        if gid == "mix" and not gen.get("summary"):
+            add("INVALID", "generator_no_results", gid, "mix produced no summary")
+        if gid == "mix" and not sum(v.get("n", 0) for v in ((gen.get("summary") or {}).get("ops") or {}).values()):
+            add("INVALID", "generator_no_operations", gid, "mix produced no measured platform operations")
+        if gid == "mix" and (gen.get("summary") or {}).get("harness_share", 0) > 0.01:
+            add("INVALID", "generator_harness_saturation", gid, "load driver dropped more than 1% of arrivals")
+        if gid == "mix" and gen.get("finished_at") is not None:
+            run_end = (summary.get("running_window") or [None, None])[1]
+            if run_end is not None and gen["finished_at"] + 1 < run_end:
+                add("INVALID", "generator_ended_early", gid, "mix finished before the requested load window ended")
+        if gid.startswith("scenario:"):
+            runs = gen.get("runs") or []
+            if any(r.get("status") == "fail" for r in runs):
+                add("FAIL", "scenario_failure", gid, "scenario correctness/load contract failed")
+            if not runs or any(r.get("status") != "pass" for r in runs):
+                add("INVALID", "scenario_incomplete", gid, "scenario has missing, skipped or failed rounds")
+    if summary.get("state_loss", 0):
+        add("FAIL", "state_loss", "run", summary.get("state_loss_detail") or summary["state_loss"])
+    cleanup = summary.get("after_exit") or summary.get("cleanup") or {}
+    leaked = summary.get("leaked")
+    if (isinstance(leaked, (int, float)) and leaked > 0) or (isinstance(leaked, str) and leaked):
+        add("FAIL", "cleanup_leak", "cleanup", leaked)
+    for sweep in (summary.get("cleanup") or {}, summary.get("after_exit") or {}):
+        if sweep.get("leaked", 0):
+            add("FAIL", "cleanup_leak", "cleanup", sweep["leaked"])
+    if cleanup.get("leaked") != 0 or cleanup.get("error") or cleanup.get("unverified"):
+        add("INVALID", "cleanup_unverified", "cleanup", cleanup.get("error") or cleanup.get("unverified") or "no clean sweep proof")
+    summary["verdict"] = ("FAIL" if any(r["outcome"] == "FAIL" for r in reasons)
+                          else "INVALID" if reasons else "PASS")
+    summary["verdict_reasons"] = reasons
+    return summary
 
 
 # ============================================================================= the run
@@ -842,6 +1036,8 @@ class Run:
         self.tap.on_slow = lambda **kv: self.rd.event("slow_request", **kv)
         self.host_access = None     # None until telemetry starts; False: the target has no host SSH
         self.gens = []
+        self.generator_results = {e["gen"]: {"status": "not_started"} for e in spec["load"]}
+        self.worker_errors = []
         self.victims = {}           # continuous row -> object
         self.ep_reps = {}           # row -> [rep dicts]
         self.checks = {}            # id -> {"pass", "fail", "last_fail"}
@@ -855,6 +1051,9 @@ class Run:
         self.idle = None            # W16's IdleBoxes, torn down on every exit path
         self.cleanup = None         # reap_run()'s result once the run's orgs were swept
         self._born_lock = threading.Lock()
+        self.base, self.cont_reps = {}, {}
+        self._gen_lock = threading.Lock()
+        self._generators_stopped = False
 
     # ---- every box the run was handed back (core.BORN_HOOK)
     def _born(self, c, sid):
@@ -978,6 +1177,56 @@ class Run:
                         self.rd.event("state_loss", gen=g.gid, detail=s)
             self.tap.trim(t - 30)
 
+    def _start_generator(self, entry, ctx, orgs, seconds, target):
+        gid = entry["gen"]
+        record = self.generator_results[gid]
+        record["status"] = "starting"
+        gen = None
+        try:
+            if gid == "mix":
+                gen = MixGen(ctx, orgs, entry["rate_x"], seconds, target, self.rd)
+            elif gid.startswith("scenario:"):
+                gen = ScenarioGen(gid, core.Ctx(ctx.t, self.id), self.load_stop)
+            else:
+                gen = AggGen(gid, ctx, orgs, entry["level"])
+                for client in gen.orgs:
+                    self.tap.wrap(client, "load")
+            gen.start()
+            with self._gen_lock:
+                self.gens.append(gen)
+            skipped = getattr(gen, "skipped", None)
+            record["status"] = "skipped" if skipped else "started"
+            if skipped:
+                record["skipped"] = skipped
+            self.rd.event("generator", gen=gid, status=record["status"],
+                          **({"why": skipped} if skipped else {}))
+        except Exception as exc:  # noqa: BLE001 — retain every requested generator
+            record.update(status="startup_failed", error=f"{type(exc).__name__}: {exc}"[:300])
+            if isinstance(exc, core.Fail):
+                record["correctness_failures"] = [str(exc)[:300]]
+            self.rd.event("generator", gen=gid, status="failed", why=record["error"])
+            if gen is not None:
+                try:
+                    gen.stop()
+                except Exception as stop_exc:  # noqa: BLE001
+                    record["stop_error"] = str(stop_exc)[:200]
+
+    def _stop_generators(self):
+        self.load_stop.set()
+        if not self._generators_stopped:
+            self._generators_stopped = True
+            for gen in self.gens:
+                record = self.generator_results[gen.gid]
+                try:
+                    gen.stop()
+                except Exception as exc:  # noqa: BLE001
+                    record["stop_error"] = str(exc)[:200]
+                try:
+                    record.update(gen.stats())
+                except Exception as exc:  # noqa: BLE001
+                    record["error"] = f"stats: {exc}"[:200]
+        return self.generator_results
+
     # ---- phases
     def run(self):
         spec, rd = self.spec, self.rd
@@ -1002,6 +1251,11 @@ class Run:
         if not lockfh:
             if self.stop.is_set():
                 rd.set(state="stopped", ended=time.time(), error="stopped while waiting")
+            summary = apply_verdict({"partial": True, "load": {"generators": self.generator_results},
+                                     "cleanup": {"leaked": 0, "note": "never started"}},
+                                    spec, rd.status.get("state"), rd.status.get("error"))
+            rd.write("summary.json", summary)
+            rd.set(summary=_short(summary))
             rd.close()
             return 1
         tm = None
@@ -1056,7 +1310,7 @@ class Run:
                     self.victims[r] = v
                     rd.event("workflow", row=r, status="up")
                 except Exception as e:  # noqa: BLE001
-                    self.ep_reps[r] = [{"status": "fail" if not isinstance(e, Skip) else "skip",
+                    self.ep_reps[r] = [{"status": "skip" if isinstance(e, Skip) else "fail" if isinstance(e, core.Fail) else "error",
                                         "detail": f"setup: {type(e).__name__}: {str(e)[:200]}"}]
                     rd.event("workflow", row=r, status="setup_failed", detail=str(e)[:200])
                     v.teardown()
@@ -1066,67 +1320,61 @@ class Run:
                 try:
                     idle.setup()
                 except Exception as e:  # noqa: BLE001
-                    self.ep_reps["W16"] = [{"status": "fail", "detail": f"setup: {str(e)[:200]}"}]
+                    self.ep_reps["W16"] = [{"status": "fail" if isinstance(e, core.Fail) else "error", "detail": f"setup: {str(e)[:200]}"}]
                     idle.teardown()
                     idle = self.idle = None
-            # baseline (C0): reuse <= 2 h, else measure now, before any load
-            base = load_baseline(target, rows)
-            missing = [r for r in rows if r not in base and r != "W16"]
+            # C0 is reusable only for the same effective fixture/config and deployed build.
+            identity = baseline_identity(ctx)
+            required = max(3, spec["reps"])
+            base = self.base = load_baseline(target, rows, identity, required_reps=required)
+            missing = [r for r in rows if r not in base]
             if missing and not self.stop.is_set():
                 rd.set(state="warmup", phase="baseline")
                 rd.event("phase", state="warmup", phase="baseline", rows=missing)
                 b0 = time.time()
                 c0 = {}
                 for r in [x for x in missing if x in ep_rows]:
-                    if self.stop.is_set() or time.time() - b0 > MAX_BASELINE_S:
-                        break
-                    self.live_ep[r] = {"ok": None, "running": True, "phase": "baseline"}
-                    rep = cc.run_episodic(ctx, r) if cc.ROWS[r][0] == "episodic" else cc.long_lived_agent(ctx)
-                    c0[r] = [rep]
-                    self.live_ep[r] = {"ok": rep["status"] == "pass", "running": False, "phase": "baseline"}
+                    for _ in range(required):
+                        if self.stop.is_set() or time.time() - b0 > MAX_BASELINE_S:
+                            break
+                        self.live_ep[r] = {"ok": None, "running": True, "phase": "baseline"}
+                        rep = cc.run_episodic(ctx, r) if cc.ROWS[r][0] == "episodic" else cc.long_lived_agent(ctx)
+                        c0.setdefault(r, []).append(rep)
+                        self.live_ep[r] = {"ok": rep["status"] == "pass", "running": False, "phase": "baseline"}
                 cont_missing = [x for x in missing if x in self.victims]
                 if cont_missing:
-                    t0 = time.time()
-                    self.stop.wait(30)
-                    for r in cont_missing:
-                        c0[r] = [{"status": "pass", "cont": self.victims[r].slice(t0, time.time()), "steps": {}}]
-                fresh = {r: cc.baseline(reps) for r, reps in c0.items()}
+                    for _ in range(required):
+                        t0 = time.time()
+                        self.stop.wait(10)
+                        t1 = time.time()
+                        for r in cont_missing:
+                            c0.setdefault(r, []).append({"status": "pass", "cont": self.victims[r].slice(t0, t1), "steps": {}})
+                        if self.stop.is_set():
+                            break
+                if "W16" in missing and not self.stop.is_set():
+                    baseline_idle = cc.IdleBoxes(ctx, required)
+                    try:
+                        baseline_idle.setup()
+                        c0["W16"] = baseline_idle.finish()
+                    finally:
+                        baseline_idle.teardown()
+                fresh = {r: cc.baseline(reps, row=r, required_reps=required) for r, reps in c0.items()}
                 base.update({r: v for r, v in fresh.items() if v})
-                save_baseline(target, fresh)
+                save_baseline(target, fresh, identity)
                 rd.event("baseline", rows=sorted(fresh), measured_s=round(time.time() - b0))
             # generators
             if not self.stop.is_set():
                 rd.set(state="warmup", phase="load")
                 total = spec["warmup_s"] + spec["duration_s"]
-                lock = threading.Lock()
-
-                def start_one(e):
-                    g = None
-                    try:
-                        if e["gen"] == "mix":
-                            g = MixGen(ctx, agg_orgs, e["rate_x"], total, target, rd)
-                        elif e["gen"].startswith("scenario:"):
-                            g = ScenarioGen(e["gen"], core.Ctx(core.Target.load(tname), self.id), self.load_stop)
-                        else:
-                            g = AggGen(e["gen"], ctx, agg_orgs, e["level"])
-                        g.start()
-                        with lock:
-                            self.gens.append(g)
-                        sk = getattr(g, "skipped", None)
-                        rd.event("generator", gen=e["gen"], status="skipped" if sk else "started",
-                                 **({"why": sk} if sk else {}), level=e.get("level"), rate_x=e.get("rate_x"))
-                    except Exception as ex:  # noqa: BLE001
-                        rd.event("generator", gen=e["gen"], status="failed", why=f"{type(ex).__name__}: {str(ex)[:200]}")
-                        if g is not None:
-                            try:
-                                g.stop()
-                            except Exception:  # noqa: BLE001
-                                pass
-                ths = [threading.Thread(target=start_one, args=(e,), daemon=True) for e in spec["load"]]
+                ths = [threading.Thread(target=self._start_generator,
+                                        args=(e, ctx, agg_orgs, total, target), daemon=True)
+                       for e in spec["load"]]
                 for th in ths:
                     th.start()
                 for th in ths:
                     th.join(timeout=900)
+                    if th.is_alive():
+                        self.worker_errors.append("generator startup did not finish")
                 rd.event("phase", state="warmup", phase="load", generators=len(self.gens))
                 self.stop.wait(spec["warmup_s"])
             # running
@@ -1146,6 +1394,8 @@ class Run:
                 # still running is cut off (the reap deletes what it made), not waited for.
                 for th in (ep_thread, chk_thread):
                     th.join(timeout=60 if self.stop.is_set() else 600)
+                    if th.is_alive():
+                        self.worker_errors.append(f"{th.name}: did not finish before cleanup")
             # cooldown
             self.load_stop.set()
             rd.set(state="cooldown")
@@ -1159,21 +1409,13 @@ class Run:
                     cont_reps[r] = [{"status": "pass", "cont": v.slice(self.t_run0 + i * span, self.t_run0 + (i + 1) * span),
                                      "steps": {}, "t": [round(self.t_run0 + i * span, 1), round(self.t_run0 + (i + 1) * span, 1)]}
                                     for i in range(k)]
-            gstats = {}
-            for g in self.gens:
-                try:
-                    g.stop()
-                except Exception as ex:  # noqa: BLE001
-                    rd.event("error", message=f"{g.gid} stop: {ex}"[:200])
-                try:
-                    gstats[g.gid] = g.stats()
-                except Exception as ex:  # noqa: BLE001
-                    gstats[g.gid] = {"error": str(ex)[:200]}
+            self.cont_reps = cont_reps
+            gstats = self._stop_generators()
             if idle:
                 try:
                     self.ep_reps["W16"] = idle.finish()
                 except Exception as ex:  # noqa: BLE001
-                    self.ep_reps["W16"] = [{"status": "fail", "detail": str(ex)[:200]}]
+                    self.ep_reps["W16"] = [{"status": "fail" if isinstance(ex, core.Fail) else "error", "detail": str(ex)[:200]}]
             for r, v in list(self.victims.items()):
                 v.teardown()
                 self.live_ep[r] = {"ok": None, "done": True}
@@ -1185,14 +1427,15 @@ class Run:
             # refused delete dropped stayed up (62 on 2026-10-18). reap_run deletes and waits.
             cleanup = self._cleanup()
             summary = self._summary(cc, base, cont_reps, gstats, cleanup, tm)
-            rd.write("summary.json", summary)
-            self._giga_rows(summary)
-            final = "stopped" if self.stopped_by else "done"
+            final = "stopped" if self.stop.is_set() else "done"
             if tm and tm.tripped:
                 summary["brake"] = tm.tripped
+            apply_verdict(summary, spec, final)
+            rd.write("summary.json", summary)
+            self._giga_rows(summary)
             rd.set(state=final, ended=time.time(), summary=_short(summary))
             rd.event("phase", state=final)
-            return 0
+            return 0 if summary["verdict"] == "PASS" else 1
         except Exception as e:  # noqa: BLE001
             rd.set(state="failed", ended=time.time(), error=f"{type(e).__name__}: {e}"[:400])
             rd.event("error", message=traceback.format_exc()[-1200:])
@@ -1200,11 +1443,7 @@ class Run:
         finally:
             self.stop.set()
             self._done.set()
-            for g in self.gens:
-                try:
-                    g.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+            self._stop_generators()
             for v in self.victims.values():
                 try:
                     v.teardown()
@@ -1218,6 +1457,17 @@ class Run:
             # Every exit path sweeps (an exception, a stop mid-setup): the normal path already did.
             if self.cleanup is None:
                 self._cleanup()
+            if rd.status.get("state") == "failed":
+                if "cc" in locals():
+                    summary = self._summary(cc, self.base, self.cont_reps, self.generator_results, self.cleanup, None)
+                else:
+                    summary = {"partial": True, "checks": self.checks,
+                               "load": {"generators": self.generator_results}, "cleanup": self.cleanup}
+                apply_verdict(summary, spec, "failed", rd.status.get("error"))
+                rd.write("summary.json", summary)
+                if "grades" in summary:
+                    self._giga_rows(summary)
+                rd.set(summary=_short(summary))
             core.BORN_HOOK = None
             if tm:
                 try:
@@ -1235,12 +1485,24 @@ class Run:
         while time.time() < end and not self.stop.is_set():
             cid = ids[i % len(ids)]
             i += 1
-            r = core.run_check(core.REGISTRY[cid], ctx.t, self.id)
-            st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "last_fail": None})
-            key = "pass" if r["status"] == "pass" else ("skip" if r["status"] == "skip" else "fail")
+            st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None})
+            try:
+                r = core.run_check(core.REGISTRY[cid], ctx.t, self.id)
+            except Exception as exc:  # noqa: BLE001
+                st["error"] += 1
+                st["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                self.worker_errors.append(f"check {cid}: {st['last_error']}")
+                return
+            key = r["status"] if r["status"] in ("pass", "skip", "fail") else "error"
             st[key] += 1
             if key == "fail":
                 st["last_fail"] = r["detail"][:300]
+            if key == "error":
+                st["last_error"] = r["detail"][:300]
+            metrics = r.get("metrics") or {}
+            if metrics.get("state_loss", 0) or r.get("severity") or "SEVERITY-1" in (r.get("detail") or ""):
+                self.state_loss.append(f"{cid}: {r.get('detail', '')[:200]}")
+                self.rd.event("state_loss", check=cid, detail=r.get("detail", "")[:200])
             self.live_ep[cid] = {"ok": key == "pass" if key != "skip" else None, "pass": st["pass"], "fail": st["fail"]}
             self.rd.event("check", check=cid, status=r["status"], wall_ms=r["wall_ms"],
                           **({"detail": r["detail"][:300]} if key != "pass" else {}))
@@ -1259,7 +1521,11 @@ class Run:
                     return
                 self.live_ep[r] = {**self.live_ep.get(r, {}), "running": True, "rep": k + 1}
                 t0 = time.time()
-                rep = cc.run_episodic(ctx, r) if cc.ROWS[r][0] == "episodic" else cc.long_lived_agent(ctx)
+                try:
+                    rep = cc.run_episodic(ctx, r) if cc.ROWS[r][0] == "episodic" else cc.long_lived_agent(ctx)
+                except Exception as exc:  # noqa: BLE001
+                    self.worker_errors.append(f"workflow {r}: {type(exc).__name__}: {exc}"[:300])
+                    return
                 rep["t"] = [round(t0, 1), round(time.time(), 1)]
                 self.ep_reps.setdefault(r, []).append(rep)
                 ok = rep["status"] == "pass"
@@ -1283,6 +1549,10 @@ class Run:
                 msg = f"generator {gid} {how}: {str(st['skipped'])[:160]} — grades are not under the load asked for"
                 if msg not in self.suspect:
                     self.suspect.append(msg)
+            for loss in st.get("state_lost") or []:
+                detail = f"{gid}: {loss}"
+                if detail not in self.state_loss:
+                    self.state_loss.append(detail)
         grades, why, rep_grades = {}, {}, {}
         for r in self.spec["workflows"]:
             reps = cont_reps.get(r) or self.ep_reps.get(r) or []
@@ -1292,28 +1562,30 @@ class Run:
                 graded.append({"grade": gr, "why": w})
                 if sev and not any(x.startswith(r) for x in self.state_loss):
                     self.state_loss.append(f"{r}: {(w or [''])[0]}")
-            grades[r] = cc.grade_cell(graded) if graded else "—"
+            grades[r] = cc.grade_cell(graded, required_reps=max(3, self.spec["reps"]))
             rep_grades[r] = [x["grade"] for x in graded]
             reasons = sorted({x for g in graded for x in (g.get("why") or [])})[:5]
-            if not base.get(r) and grades[r] in ("✓", "~"):
-                reasons.append("no baseline: graded on interruption only")
+            if not base.get(r):
+                reasons.append("no healthy matching baseline")
+                if grades[r] != "✗":
+                    grades[r] = "?"
             if reasons:
                 why[r] = reasons
         t0, t1 = self.t_run0 or 0, self.t_run1 or time.time()
         allpts = []
         try:
-            for line in open(self.rd.path("series.jsonl")):
-                allpts.append(json.loads(line))
+            with open(self.rd.path("series.jsonl")) as source:
+                for line in source:
+                    allpts.append(json.loads(line))
         except (OSError, ValueError):
             pass
-        series = [p for p in allpts if t0 <= p["t"] <= t1]
-        n = sum(p["load"]["ops_s"] for p in series)
-        shed = sum(sum(p["load"]["shed_s"].values()) for p in series)
-        err = sum(p["load"]["err_s"] for p in series)
         # Latency over every successful request of the running window, not the max of 10 s p99s:
         # one 26 s request among ~60 in a window interpolated to an 11.5 s "p99" (Dev, 2026-10-17).
         with self.tap.lock:
             reqs = [r for r in self.tap.load_all if t0 <= r[0] <= t1]
+        n = len(reqs)
+        shed = sum(_shed(r[2]) for r in reqs)
+        err = sum(_err(r[2]) for r in reqs)
         lat = {}
         for _, op, code, ms, _ in reqs:
             if 200 <= code < 300:
@@ -1336,9 +1608,13 @@ class Run:
         return {
             "id": self.id, "target": self.spec["target"], "label": self.spec.get("label"),
             "grades": grades, "why": why, "rep_grades": rep_grades,
+            "baselines": base,
             "host_health": self.host_health, "suspect": self.suspect,
-            "checks": self.checks,
+            "checks": {cid: self.checks.get(cid) or {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None}
+                       for cid in self.spec["checks"]},
             "load": {"achieved_ops_s": round(n / dur, 2),
+                     "measured_requests": n,
+                     "request_scope": "Ctx.req API calls; raw file/edge transfers are accounted by generator evidence",
                      "p50_ms": {op: lk.pct(v, 50) for op, v in sorted(lat.items())},
                      "p99_ms": {op: lk.pct(v, 99) for op, v in sorted(lat.items())},
                      "max_ms": {op: round(max(v), 1) for op, v in sorted(lat.items())},
@@ -1354,23 +1630,31 @@ class Run:
             "leaked": (cleanup or {}).get("leaked"),
             "cleanup": cleanup,
             "running_s": round(t1 - t0) if t0 else 0, "stopped_by": self.stopped_by,
+            "running_window": [self.t_run0, self.t_run1],
+            "worker_errors": self.worker_errors,
             "telemetry": (tm.summarize() if tm else {}),
         }
 
     def _giga_rows(self, summary):
         """giga result rows (one per workflow + one per check + the run), so giga.py report reads a run."""
         rows = [{"run": self.id, "target": self.spec["target"], "header": True,
-                 "checks": [f"loadlab.{r}" for r in summary["grades"]] + list(summary["checks"]), "ts": time.time()}]
+                 "checks": [f"loadlab.workflow.{r}" for r in summary["grades"]] + list(summary["checks"]) + ["loadlab.run"], "ts": time.time()}]
         for r, g in summary["grades"].items():
             rows.append({"run": self.id, "target": self.spec["target"], "check": f"loadlab.workflow.{r}", "category": "loadlab",
-                         "kind": "perf", "cost": "heavy", "status": "fail" if g == "✗" else ("skip" if g == "—" else "pass"),
+                         "kind": "perf", "cost": "heavy", "status": "fail" if g == "✗" else ("pass" if g in ("✓", "~") else "skip"),
                          "detail": "; ".join(summary["why"].get(r, []))[:600], "wall_ms": 0, "timings": {}, "metrics": {"grade": g},
                          "notes": [], "sandboxes": 0, "calls": [], "ts": time.time()})
         for cid, st in summary["checks"].items():
             rows.append({"run": self.id, "target": self.spec["target"], "check": cid, "category": "loadlab-check",
-                         "kind": "correctness", "cost": "light", "status": "fail" if st["fail"] else "pass",
-                         "detail": st.get("last_fail") or "", "wall_ms": 0, "timings": {}, "metrics": st,
+                         "kind": "correctness", "cost": "light", "status": "fail" if st["fail"] else ("pass" if st["pass"] and not st.get("error") else "skip"),
+                         "detail": st.get("last_fail") or st.get("last_error") or "", "wall_ms": 0, "timings": {}, "metrics": st,
                          "notes": [], "sandboxes": 0, "calls": [], "ts": time.time()})
+        rows.append({"run": self.id, "target": self.spec["target"], "check": "loadlab.run", "category": "loadlab",
+                     "kind": "correctness", "cost": "light",
+                     "status": "pass" if summary["verdict"] == "PASS" else "fail",
+                     "detail": "; ".join(f"{r['code']}: {r['detail']}" for r in summary["verdict_reasons"])[:1200],
+                     "wall_ms": 0, "timings": {}, "metrics": {"verdict": summary["verdict"]},
+                     "notes": [], "sandboxes": 0, "calls": [], "ts": time.time()})
         lk.save_rows(rows, self.rd.path("giga.jsonl"))
 
 
@@ -1382,6 +1666,7 @@ def _short(s):
     return {"grades": s.get("grades"), "shed_pct": (s.get("load") or {}).get("shed_pct"),
             "err_pct": (s.get("load") or {}).get("err_pct"), "achieved_ops_s": (s.get("load") or {}).get("achieved_ops_s"),
             "state_loss": s.get("state_loss"), "leaked": s.get("leaked"), "suspect": s.get("suspect") or [],
+            "verdict": s.get("verdict"), "verdict_reasons": s.get("verdict_reasons") or [],
             "checks": {k: {"pass": v["pass"], "fail": v["fail"]} for k, v in (s.get("checks") or {}).items()}}
 
 

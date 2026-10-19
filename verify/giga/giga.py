@@ -12,8 +12,8 @@
 Every check is in checks_*.py (see core.py for the contract). A run writes one
 JSON line per check (status pass|fail|skip|error, timings, metrics) plus a run
 header; `summary` folds the latest run per target into a pass matrix and the
-start-kind latency table the panel shows. Exit code 1 when any correctness
-check failed, so CI and release gates can use it directly.
+start-kind latency table the panel shows. Exit 1 for any failed/error check,
+including load/perf checks; exit 2 when the requested work was not proven.
 """
 from __future__ import annotations
 
@@ -59,6 +59,13 @@ def cmd_run(a):
     if a.max_sandboxes is not None:
         target.run_budget = a.max_sandboxes
     checks = select(reg, a, target)
+    requested = {x.strip() for x in (a.check or "").split(",") if x.strip()}
+    omitted = requested - {c.id for c in checks}
+    if omitted or not checks:
+        print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
+                                  + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
+              file=sys.stderr)
+        return 2
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
     label = a.label or target.name
     out = open(a.out, "a") if a.out else None
@@ -89,11 +96,16 @@ def cmd_run(a):
         _emit(r, out)
     if a.series:
         _series(results, a.series)
-    failed = [r for r in results if r["status"] in ("fail", "error") and r["kind"] == "correctness"]
+    failed = [r for r in results if r["status"] in ("fail", "error")]
     print(f"\n{label} run {run_id} ({target.run_created} sandboxes): {sum(r['status'] == 'pass' for r in results)} pass, "
           f"{sum(r['status'] == 'fail' for r in results)} fail, {sum(r['status'] == 'error' for r in results)} error, "
           f"{sum(r['status'] == 'skip' for r in results)} skip")
-    return 1 if failed else 0
+    if failed:
+        return 1
+    if not any(r["status"] == "pass" for r in results) or any(
+            r["status"] != "pass" and r["check"] in requested for r in results):
+        return 2
+    return 0
 
 
 def _series(results, path):

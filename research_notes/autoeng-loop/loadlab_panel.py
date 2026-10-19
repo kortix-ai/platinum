@@ -520,7 +520,7 @@ const durWords=s=>{s=Math.round(s||0);if(s<90)return s+' seconds';const m=Math.r
 const sec=ms=>ms==null||isNaN(ms)?'—':ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(ms<10000?1:0)+' s';
 const rng=o=>{if(!o)return{min:0.1,max:1,default:1}; if(Array.isArray(o))return{min:+o[0],max:+o[1],default:+(o[2]??1)}; return{min:+(o.min??0.1),max:(typeof o.max==='object'?o.max:+(o.max??1)),default:+(o.default??1)}};
 const genKey=g=>(g&&g.rate_x!=null&&g.intensity==null)?'rate_x':'intensity';
-const gradeCls=g=>g==='✓'?'ok':g==='~'?'mid':g==='✗'?'bad':'na';
+const gradeCls=g=>g==='✓'?'ok':g==='~'||g==='?'?'mid':g==='✗'?'bad':'na';
 const ACTIVE=['queued','launching','waiting','warmup','running','cooldown'];
 const holderOf=t=>t&&(t.lock_holder||t.holder)||null; const busyOf=t=>!!(t&&(t.busy||holderOf(t)));
 const LIM=k=>CAT&&((CAT.limits&&CAT.limits[k]!=null)?CAT.limits[k]:CAT[k]);
@@ -550,10 +550,10 @@ const tgtDoes=t=>((LBL.targets||{})[t]||{}).does||'';
 const ckText=id=>codeWords((LBL.checks||{})[id]||((CAT&&CAT.checks)||[]).find(c=>c.id===id)?.what||humanize(String(id||'').split('.').slice(-1)[0])).replace(/production-like traffic/g,'mix');
 const ckShort=id=>{const t=ckText(id);return t.split(/[:;(]/)[0].trim().replace(/[.,]$/,'');};
 const ckH=id=>`${esc(ckText(id))}${cid(id)}`;
-const gradeName=g=>((LBL.grades||{})[g]||{}).name||'Not graded yet';
+const gradeName=g=>((LBL.grades||{})[g]||{}).name||(g==='?'?'Unproven':'Not graded yet');
 const gradeH=g=>`<span class="g ${gradeCls(g)}">${esc(gradeName(g))}</span>`;
 const opName=o=>(LBL.ops||{})[o]||String(o||'').replace(/_/g,' ');
-const stateLabel=(st,sum)=>{const c=stateColor(st,sum);return {done:c===ST.crit?'Finished, with problems':'Finished',running:'Running',warmup:'Warming up',cooldown:'Cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the place to be free',failed:'Could not run',stopped:'Stopped'}[st]||humanize(st||'unknown');};
+const stateLabel=(st,sum)=>{const c=stateColor(st,sum);if(st==='done')return sum&&sum.verdict==='INVALID'?'Finished, evidence invalid':c===ST.crit?'Finished, with problems':c===ST.warn?'Finished, unproven':'Finished';return {running:'Running',warmup:'Warming up',cooldown:'Cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the place to be free',failed:'Could not run',stopped:'Stopped'}[st]||humanize(st||'unknown');};
 // "gap 2098 ms > 1000 ms budget", "start 5025 ms vs C0 917 ms (> 1.5×)" -> words
 function whyParts(list,wf){const by={},bud=wf?catWf(wf).gap_budget_ms:null;for(const w of list||[]){let m;
   if((m=/^gap (\d+) ms(?: > (\d+) ms budget)?(?: at ([\d:]+))?(?: \(host cpu ([\d.]+)\))?/.exec(w))){const k='gap',v=+m[1],lim=m[2]?+m[2]:bud;
@@ -576,7 +576,8 @@ function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{ki
     (k==='slow_request'?`${e.source||''} ${e.op||''} → ${e.code??'?'} in ${Math.round(e.ms||0)} ms (last attempt ${Math.round(e.attempt_ms||0)} ms${e.backoff_ms?', client back-off '+Math.round(e.backoff_ms)+' ms':''})`:'')||st||'';
   if(k==='slow_request'){o.name=e.op||''; o.clientWait=(e.backoff_ms||0)>(e.ms||0)/2;}
   return o;}
-function stateColor(st,sum){if(st==='done')return (sum&&(nLoss(sum.state_loss)>0||Object.values(sum.grades||{}).includes('✗')))?ST.crit:ST.good;
+function stateColor(st,sum){if(st==='done'){if(sum&&(sum.verdict==='FAIL'||nLoss(sum.state_loss)>0||Object.values(sum.grades||{}).includes('✗')||Object.values(sum.checks||{}).some(c=>c.fail>0)))return ST.crit;
+    if(!sum||sum.verdict!=='PASS')return ST.warn;return ST.good;}
   if(st==='failed')return ST.crit; if(st==='stopped')return ST.idle; if(st==='waiting'||st==='queued'||st==='launching')return ST.warn; return ST.run;}
 
 // ---------------- builder ----------------
@@ -698,6 +699,7 @@ function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=
   const loads=(sp.load||[]).map(g=>lc(genPhrase(g)));
   const len=sum&&sum.running_s?sum.running_s:(+sp.duration_s||0);
   const out=[];
+  if(sum&&sum.verdict!=='PASS'){const verdict=sum.verdict||'UNPROVEN';out.push(`<span class="${verdict==='FAIL'?'bad':'warn'}">${esc(verdict)}: ${esc((sum.verdict_reasons||[]).map(r=>r.detail||r.code).join('; ')||'this run has no complete validity proof')}.</span>`);}
   const tg=RUN.target||sp.target;
   let lead=(loads.length?`Under ${joinAnd(loads)}`:'With no extra load')+(active?`, so far`:` for ${durWords(len)}`)+` on ${tg==='dev'?'Development':'the '+lc(tgtName(tg))}`;
   const the=w=>'the '+lc(wfName(w));
@@ -712,15 +714,16 @@ function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=
   if(kept.length)parts.push(`${esc(joinAnd(kept))} kept working`);
   for(const w of Object.keys(g).filter(w=>g[w]==='✗'))parts.push(`<span class=bad>${esc(the(w))} broke: ${esc(joinAnd(whyParts(why[w],w)))||'see below'}</span>`);
   for(const w of Object.keys(g).filter(w=>g[w]==='~'))parts.push(`<span class=warn>${esc(the(w))} was slower: ${esc(whyParts(why[w],w)[0]||'see below')}</span>`);
+  for(const w of Object.keys(g).filter(w=>g[w]==='?'||g[w]==='—'))parts.push(`<span class=warn>${esc(the(w))} is unproven: ${esc(joinAnd(whyParts(why[w],w)))||'insufficient evidence'}</span>`);
   out.push(esc(lead)+(parts.length?', '+parts.join('; '):'')+'.');
-  for(const [c,x] of Object.entries(sum.checks||{})){const n=(x.pass|0)+(x.fail|0);if(!n)continue;
-    out.push(`The check "${esc(ckShort(c))}" passed ${x.pass} of ${n} times${x.fail?`; ${x.fail===1?'the failure':'the last failure'}: ${esc(failWords(x.last_fail))}`:''}.`);}
+  for(const [c,x] of Object.entries(sum.checks||{})){const n=(x.pass|0)+(x.fail|0),sk=x.skip|0;
+    out.push(`The check "${esc(ckShort(c))}" ${n?`passed ${x.pass} of ${n} executed attempts`:'has no executed result'}${sk?`; ${sk} skipped`:''}${x.fail?`; ${x.fail===1?'the failure':'the last failure'}: ${esc(failWords(x.last_fail))}`:''}.`);}
   const sl=nLoss(sum.state_loss),det=Array.isArray(sum.state_loss_detail)?sum.state_loss_detail:[];
-  if(!sl)out.push('No sandbox lost its memory or running programs.');
+  if(!sl)out.push('No state loss was observed by the probes that ran; this is not proof for unmeasured workflows.');
   else{const srcs=[...new Set(det.map(d=>(/^(\w+):/.exec(d)||[])[1]).filter(Boolean))];const fromLoad=srcs.length&&srcs.every(s=>/^C/.test(s));
     out.push(`<span class=bad>${fromLoad?`Sandboxes created by the load itself (${esc(lc(joinAnd(srcs.map(genName))))})`:'Sandboxes'} came back without their memory or running programs ${sl} times${fromLoad?'; no watched user task lost data':''}.</span>`);}
   const Ls=sum.load||{};
-  if(Ls.shed_pct!=null)out.push(+Ls.shed_pct>0?`${Ls.shed_pct}% of requests were ${term('refused and retried','refused (try again)')}`+(+Ls.err_pct>0?`, and ${Ls.err_pct}% failed with an error.`:'; none failed outright.'):(+Ls.err_pct>0?`No request was refused, but ${Ls.err_pct}% failed with an error.`:'No request was refused or failed.'));
+  if(Ls.shed_pct!=null)out.push(+Ls.shed_pct>0?`${Ls.shed_pct}% of tracked API requests were ${term('refused and retried','refused (try again)')}`+(+Ls.err_pct>0?`, and ${Ls.err_pct}% had transport/server errors.`:'; none had transport/server errors.'):(+Ls.err_pct>0?`No tracked API request was refused, but ${Ls.err_pct}% had transport/server errors.`:'No tracked API request was refused or had a transport/server error.'));
   if(sum.host_access===false)out.push('Host load was not measured here.');
   else if(sum.peaks&&sum.peaks.host_cpu!=null)out.push(sum.peaks.host_cpu>=0.9?`The busiest host reached ${Math.round(100*sum.peaks.host_cpu)}% CPU, so the host itself was the limit.`:`The busiest host peaked at ${Math.round(100*sum.peaks.host_cpu)}% CPU.`);
   if(nLoss(sum.leaked))out.push(`<span class=warn>${nLoss(sum.leaked)} sandbox(es) were left behind after the test.</span>`);
@@ -750,11 +753,11 @@ function renderLive(){
   if(RUN.error)h+=`<div class=err style="display:block">${esc(codeWords(RUN.error))}</div>`;
   if(sum){const Ls=sum.load||{}, sl=nLoss(sum.state_loss);
     h+=`<div class=stats>`+
-      stat('Requests per second',esc(Ls.achieved_ops_s??'—'),'average while the load ran')+
+      stat('Tracked API requests/s',esc(Ls.achieved_ops_s??'—'),'Ctx.req calls; raw file/edge transfers are separate generator evidence')+
       stat(term('Refused (try again)','refused (try again)'),esc(Ls.shed_pct??'—')+'%','clients waited and retried; under 1% is fine')+
-      stat('Errors',esc(Ls.err_pct??'—')+'%','failed outright; should be 0',(+Ls.err_pct>0)?ST.crit:'')+
+      stat('Tracked API errors',esc(Ls.err_pct??'—')+'%','transport/server errors; wrong results are checked independently',(+Ls.err_pct>0)?ST.crit:'')+
       stat('Lost memory',esc(sl),'times a sandbox came back without its memory; should be 0',sl?ST.crit:'')+
-      stat('Left behind',esc(nLoss(sum.leaked)),'sandboxes not cleaned up; should be 0',nLoss(sum.leaked)?ST.warn:'')+
+      stat('Left behind',sum.leaked==null?'unknown':esc(nLoss(sum.leaked)),'sandboxes not cleaned up; unknown is not a clean result',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
       stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'peak; over 90% means the host was the limit')+`</div>`;}
   h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
   h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
@@ -777,7 +780,7 @@ function renderLive(){
   // at most 4 series per chart: the total, the two busiest kinds of request, everything else
   const oser=top.map((o,i)=>({name:opName(o),color:PAL[i+1],pts:seriesOf(p=>p.load.by_op[o])}));
   if(rest.length)oser.push({name:rest.length+' other kinds',color:PAL[3],pts:sumOf(rest,p=>p.load.by_op)});
-  drawChart('c_load',{title:'Requests per second',cap:'How hard the load pushed. Flat is good; a drop while the load runs means the platform slowed down.',unit:'per second',t0,t1,marks,series:[{name:'all',color:PAL[0],pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
+  drawChart('c_load',{title:'Tracked API requests per second',cap:'Completed Ctx.req calls. Raw file/edge transfers have separate generator evidence; this is not total platform traffic.',unit:'per second',t0,t1,marks,series:[{name:'tracked',color:PAL[0],pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
   const sheds=keysOf(p=>p.load.shed_s), sv={}; for(const p of SER)for(const [k,v] of Object.entries((p.load&&p.load.shed_s)||{}))sv[k]=(sv[k]||0)+(+v||0);
   const sTop=sheds.sort((a,b)=>(sv[b]||0)-(sv[a]||0)).slice(0,2), sRest=sheds.filter(k=>!sTop.includes(k));
   drawChart('c_shed',{title:'Refused and failed requests',cap:'Refused = "busy, try again" (clients retry). Failed = an error. Both should stay near 0.',unit:'per second',agg:'max',t0,t1,marks,series:sTop.map((k,i)=>({name:'refused ('+k+')',color:ST.warn,dash:i>0,pts:seriesOf(p=>p.load.shed_s[k])}))
@@ -814,10 +817,10 @@ function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.sum
   for(const c of sp.checks||[]){const ev=EVT.filter(e=>e.kind==='check'&&e.name===c); const last=ev[ev.length-1]; const s=sum&&sum.checks?sum.checks[c]:null;
     const pass=s?s.pass:ev.filter(e=>e.ok===true).length, fail=s?s.fail:ev.filter(e=>e.ok===false).length;
     let strip=''; for(const e of ev) strip+=`<rect x=${X(e.t).toFixed(1)} y=${e.ok===false?0:3} width=2.5 height=${e.ok===false?H:6} fill="${e.ok===false?ST.crit:ST.good}" opacity=${e.ok===false?1:.6} />`;
-    const dc=!last?ST.idle:(last.ok===false?ST.crit:ST.good);
-    const det=`passed ${pass} of ${pass+fail} times${s&&s.last_fail?'; last failure: '+failWords(s.last_fail):(last&&last.ok===false&&last.msg?'; last failure: '+failWords(last.msg):'')}`;
+    const dc=!last||last.ok==null?ST.idle:(last.ok===false?ST.crit:ST.good);
+    const det=`passed ${pass} of ${pass+fail} executed attempts${s&&s.skip?'; skipped '+s.skip+'×':''}${s&&s.last_fail?'; last failure: '+failWords(s.last_fail):(last&&last.ok===false&&last.msg?'; last failure: '+failWords(last.msg):'')}`;
     rows.push(`<tr><td class=name title="${esc(ckText(c))}">${dot(dc)} <span style="margin-left:6px">Check: ${esc(ckShort(c))}</span>${cid(c)}</td>`+
-      `<td><span class="g ${fail?'bad':pass?'ok':'na'}">${fail?'Failed '+fail+'×':pass?'Passed':'Not run yet'}</span></td><td class=det title="${esc(det)}"><div>${esc(cap1(det))}</div></td><td class=strip>${svgS(strip)}</td></tr>`);}
+      `<td><span class="g ${fail?'bad':pass?'ok':'na'}">${fail?'Failed '+fail+'×':pass?'Passed':s&&s.skip?'Unproven (skipped)':'Not run yet'}</span></td><td class=det title="${esc(det)}"><div>${esc(cap1(det))}</div></td><td class=strip>${svgS(strip)}</td></tr>`);}
   $('board').innerHTML=rows.length?`<table class=board><colgroup><col style="width:30%"><col style="width:120px"><col style="width:36%"><col></colgroup><tbody>${rows.join('')}</tbody></table>`:'<div class=empty>This test watched no user task and ran no check.</div>';}
 function renderEvents(){const ev=EVT.slice(-300).reverse();
   $('evn').textContent=EVT.length?EVT.length+' events':'';
@@ -842,7 +845,7 @@ async function stopRun(){if(!SEL||!confirm('Stop this test? Its sandboxes are cl
 async function loadRuns(){try{const r=await api('runs?limit=50'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
 function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The Load Lab engine is not answering; past tests will show when it is back.</div>';return;}
   if(!RUNS.length){$('hist').innerHTML='<div class=empty>No tests yet. The nightly load battery adds one every night.</div>';return;}
-  $('hist').innerHTML=`<table><thead><tr><th></th><th>Result</th><th>Test</th><th>Where</th><th>Started</th><th>Users' work</th><th class=n>Checks</th><th class=n title="requests per second · share refused (try again)">Requests/s · refused</th></tr></thead><tbody>`+
+  $('hist').innerHTML=`<table><thead><tr><th></th><th>Result</th><th>Test</th><th>Where</th><th>Started</th><th>Users' work</th><th class=n>Checks</th><th class=n title="tracked Ctx.req calls per second · share refused (try again)">Tracked req/s · refused</th></tr></thead><tbody>`+
    RUNS.map(r=>{const s=r.summary||{}; const g=s.grades||{}; const ck=Object.values(s.checks||{}); const cp=ck.reduce((a,c)=>a+(c.pass|0),0), cf=ck.reduce((a,c)=>a+(c.fail|0),0);
     return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}" title="${esc(r.error||'')}"><td style="width:28px"><input type=checkbox data-cmp="${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
      `<td style="white-space:nowrap">${dot(stateColor(r.state,r.summary))} <span style="margin-left:4px">${esc(stateLabel(r.state,r.summary))}</span></td><td title="${esc(labelOf(r))}"><div class=hl>${esc(labelOf(r))}</div>${cid(r.id)}</td>`+
@@ -852,7 +855,7 @@ function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The 
   document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute('data-cmp'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}
-const METRIC={achieved_ops_s:'Requests per second',shed_pct:'Refused (try again), %',err_pct:'Errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Lost memory',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Requests'};
+const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Lost memory',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
 async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class=sub style="margin-top:12px">Comparing…</div>';
   try{const r=await api(`compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`); const A=r.a||{}, B=r.b||{}; const sa=A.summary||A, sb=B.summary||B;
    const la=(RUNS||[]).find(x=>x.id===a)||{}, lb=(RUNS||[]).find(x=>x.id===b)||{};

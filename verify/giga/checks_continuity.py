@@ -2,7 +2,7 @@
 
 A *victim* workflow (W1–W16) runs in the target's own org while an *aggressor* load condition
 (C1–C20, aggressors.py) runs in other orgs. Each cell gets ✓ uninterrupted / ~ degraded /
-✗ interrupted / — not applicable, from ≥3 repetitions, against a no-load baseline (C0)
+✗ interrupted / ? unproven / — not applicable, from ≥3 repetitions, against a no-load baseline (C0)
 measured in the same run.
 
   continuity.matrix   rows × cols × reps     GIGA_CONT_ROWS, GIGA_CONT_COLS, GIGA_CONT_REPS
@@ -23,12 +23,14 @@ Grading (per repetition, then per cell):
      workflow could not start
   ~  correct and uninterrupted, but a step slower than budget × its C0 median AND by more than
      SLACK_MS (an absolute noise floor: a 40 ms step going to 70 ms is noise, not degradation)
-  ✓  otherwise
-  cell = ✗ if any repetition is ✗; ~ if at least half are ~; else ✓. State loss is SEVERITY-1.
+  ✓  otherwise, with complete sampling, repetitions and a healthy C0 baseline
+  cell = ✗ if any repetition is ✗; ? if evidence is incomplete; ~ if any is ~; else ✓.
+  State loss is SEVERITY-1. Skipped repetitions never establish continuity.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -42,7 +44,7 @@ import loadkit as lk
 from core import Fail, Skip, check, clock
 
 SLACK_MS = float(os.environ.get("GIGA_CONT_SLACK_MS", "150"))
-GRADE_ORDER = {"✓": 0, "~": 1, "✗": 2, "—": -1}
+GRADE_ORDER = {"✓": 0, "~": 1, "?": 2, "✗": 3, "—": -1}
 
 # id: (kind, what, latency budget factor, gap budget ms)
 ROWS = {
@@ -110,7 +112,75 @@ class _Follow(threading.Thread):
         super().__init__(daemon=True)
         self.c, self.sid, self.h, self.on_data, self.stop = c, sid, handle, on_data, stop
         self.offset, self.dropped, self.reconnects, self.errors = 0, 0, 0, []
+        self.integrity = []
         self.exited = False
+
+    def issues(self, t0, t1):
+        return [why for t, why in list(self.integrity) if t0 <= t <= t1]
+
+    def _event(self, event, data):
+        now = time.time()
+        if not isinstance(data, dict):
+            self.integrity.append((now, "stream event data is not an object"))
+            return
+        if event == "stdout":
+            text, offset, dropped = data.get("data"), data.get("offset"), data.get("dropped", 0)
+            if (not isinstance(text, str) or data.get("encoding", "utf8") != "utf8"
+                    or type(offset) is not int or offset < 0 or type(dropped) is not int or dropped < 0):
+                self.integrity.append((now, "stream stdout has invalid data, encoding, offset or dropped count"))
+                return
+            expected = self.offset + len(text.encode("utf-8")) + dropped
+            if offset != expected:
+                self.integrity.append((now, f"stream stdout offset {offset}, expected {expected} (previous {self.offset})"))
+            if dropped:
+                self.integrity.append((now, f"stream reported {dropped} dropped bytes"))
+                self.dropped += dropped
+            # A replay must not move the reconnect cursor backwards.
+            self.offset = max(self.offset, offset)
+            self.on_data(now, text)
+        elif event == "exit":
+            self.integrity.append((now, f"continuous process exited (code {data.get('exit_code')})"))
+            self.exited = True
+        elif event == "error":
+            self.errors.append((now, str(data)[:120]))
+
+    def _read_response(self, response):
+        """SSE IDs are consecutive within each connection; stdout offsets span reconnects."""
+        event, event_id, parts, seq = None, None, [], 0
+        for raw in response:
+            if self.stop.is_set():
+                return
+            line = raw.decode("utf-8").rstrip("\r\n")
+            if not line:
+                if parts:
+                    if event_id != str(seq + 1):
+                        self.integrity.append((time.time(), f"stream event id {event_id!r}, expected {seq + 1}"))
+                    if event_id and event_id.isdecimal():
+                        seq = int(event_id)
+                    else:
+                        seq += 1
+                    try:
+                        data = json.loads("\n".join(parts))
+                    except (ValueError, TypeError):
+                        self.integrity.append((time.time(), "stream event is not valid JSON"))
+                    else:
+                        self._event(event, data)
+                    if self.exited or event == "end":
+                        return
+                event, event_id, parts = None, None, []
+                continue
+            if line.startswith(":"):
+                continue
+            field, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if field == "event":
+                event = value
+            elif field == "id":
+                event_id = value
+            elif field == "data":
+                parts.append(value)
+        if parts:
+            self.integrity.append((time.time(), "stream ended inside an SSE event"))
 
     def run(self):
         while not self.stop.is_set() and not self.exited:
@@ -118,28 +188,9 @@ class _Follow(threading.Thread):
                    f"?max_seconds=1800&stdout_offset={self.offset}")
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.c.t.key}",
                                                        "Accept": "text/event-stream", "User-Agent": "giga-eval/1"})
-            ev = None
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    for raw in resp:
-                        if self.stop.is_set():
-                            return
-                        line = raw.decode("utf-8", "replace").rstrip("\n")
-                        if line.startswith("event:"):
-                            ev = line[6:].strip()
-                        elif line.startswith("data:"):
-                            d = json.loads(line[5:].strip() or "{}")
-                            if ev == "stdout":
-                                self.offset = d.get("offset") or self.offset
-                                self.dropped += int(d.get("dropped") or 0)
-                                self.on_data(time.time(), d.get("data") or "")
-                            elif ev == "exit":
-                                self.exited = True
-                                return
-                            elif ev == "error":
-                                self.errors.append((time.time(), str(d)[:120]))
-                            elif ev == "end":
-                                break
+                    self._read_response(resp)
             except Exception as e:  # noqa: BLE001 — the outage is the measurement; reconnect
                 self.errors.append((time.time(), f"{type(e).__name__}: {str(e)[:100]}"))
                 self.stop.wait(0.5)
@@ -152,6 +203,10 @@ class _Closed(Exception):
     def __init__(self, code, reason=""):
         super().__init__(f"closed {code} {reason}")
         self.code, self.reason = code, reason
+
+
+class _WrongEcho(Fail):
+    """A WebSocket answered with an invalid data frame, not a reconnectable transport drop."""
 
 
 def _proc(c, sid, body):
@@ -213,26 +268,43 @@ class Terminal(Continuous):
         self.sid = fl.make(self.c)
         self.h = _proc(self.c, self.sid, {"cmd": ["sh", "-c", 'while IFS= read -r l; do echo "E:$l"; done'], "pty": True})
         self.sent, self.got, self.send_err = {}, {}, []
+        self.attempted, self.echo_err = {}, []
         self.wrote = {}   # n -> when that line's stdin write returned (the typer waits for it)
         self.shed = {}    # n -> seconds that write spent in 429 back-off before it was accepted
         self.buf = ""
-
-        def on_data(t, text):
-            with self.lock:
-                self.buf += text
-                for m in re.finditer(r"E:(\d+)\r?\n", self.buf):
-                    self.got.setdefault(int(m.group(1)), t)
-                self.buf = self.buf[-64:]
-        self.follow = _Follow(self.c, self.sid, self.h, on_data, self.stop)
+        self.last_echo = -1
+        self.follow = _Follow(self.c, self.sid, self.h, self._on_data, self.stop)
         self.follow.start()
         self.threads.append(self.follow)
         self._thread(self._type)
         g.until(lambda: len(self.got) >= 3, 30, 0.5, "the terminal echoing")
 
+    def _on_data(self, t, text):
+        with self.lock:
+            self.buf += text
+            *full, self.buf = self.buf.split("\n")
+            for line in full:
+                line = line.rstrip("\r")
+                m = re.fullmatch(r"E:(\d+)", line)
+                if not m:
+                    # A PTY also echoes the typed input, without the application's E: prefix.
+                    if line and not line.isdecimal():
+                        self.echo_err.append((t, f"terminal returned invalid echo {line[:80]!r}"))
+                    continue
+                n = int(m.group(1))
+                if n not in self.attempted:
+                    self.echo_err.append((t, f"terminal echoed untyped line #{n}"))
+                if n in self.got or n <= self.last_echo:
+                    self.echo_err.append((t, f"terminal duplicated/reordered echo #{n}"))
+                self.last_echo = max(self.last_echo, n)
+                self.got.setdefault(n, t)
+
     def _type(self):
         n = 0
         while not self.stop.is_set():
             t = time.time()
+            with self.lock:
+                self.attempted[n] = t
             b0 = getattr(core._tls, "backoff", 0.0)   # Ctx.req adds every 429 back-off it slept here
             code, b, _ = self.c.req("POST", f"/v1/sandboxes/{self.sid}/processes/{self.h}/stdin",
                                     {"data": f"{n}\n"}, timeout=30)
@@ -276,13 +348,14 @@ class Terminal(Continuous):
     def slice(self, t0, t1):
         with self.lock:
             sent = {n: t for n, t in self.sent.items() if t0 <= t <= t1}
-            got = dict(self.got)
+            got = {n: t for n, t in self.got.items() if t <= t1}
             errs = [e for e in self.send_err if t0 <= e[0] <= t1]
+            why = [why for t, why in self.echo_err if t0 <= t <= t1]
         lat = [(got[n] - t) * 1000.0 for n, t in sent.items() if n in got]
-        lost = [n for n, t in sent.items() if n not in got and t < t1 - 3.0]
-        echoes = [got[n] for n in sent if n in got]
+        lost = [n for n, t in sent.items() if n not in got and t < t1 - ROWS[self.row][3] / 1000]
+        echoes = [t for n, t in got.items() if n in self.attempted and t0 <= t <= t1]
         gaps = _gaps(echoes, t0, t1)
-        why = []
+        why += self.follow.issues(t0, t1)
         if lost:
             why.append(f"{len(lost)} typed line(s) never echoed (first #{min(lost)})")
         if errs:
@@ -290,7 +363,8 @@ class Terminal(Continuous):
         at = _gap_at(echoes, t0, t1)
         mg = max(gaps) if gaps else None
         cause = self.gap_cause(at, at + mg / 1000.0) if (at is not None and mg and mg > ROWS["W5"][3]) else None
-        return {"lat": lk.dist(lat), "max_gap_ms": mg, "n": len(sent), "max_gap_at": at, "gap_cause": cause,
+        return {"lat": lk.dist(lat), "max_gap_ms": mg, "n": len(sent), "n_echo": len(echoes),
+                "duration_s": t1 - t0, "max_gap_at": at, "gap_cause": cause,
                 "wrong": why, "errors": [e[1] for e in self.follow.errors if t0 <= e[0] <= t1][:3]}
 
 
@@ -304,34 +378,36 @@ class LogStream(Continuous):
         self.h = _proc(self.c, self.sid, {"cmd": ["sh", "-c", 'i=0; while :; do echo "L $i"; i=$((i+1)); sleep 0.05; done']})
         self.lines, self.order_err, self.buf = [], [], ""
 
-        def on_data(t, text):
-            with self.lock:
-                self.buf += text
-                *full, self.buf = self.buf.split("\n")
-                for ln in full:
-                    m = re.match(r"L (\d+)\s*$", ln.strip())
-                    if not m:
-                        continue
-                    n = int(m.group(1))
-                    if self.lines and n != self.lines[-1][1] + 1:
-                        self.order_err.append((t, self.lines[-1][1], n))
-                    self.lines.append((t, n))
-        self.follow = _Follow(self.c, self.sid, self.h, on_data, self.stop)
+        self.follow = _Follow(self.c, self.sid, self.h, self._on_data, self.stop)
         self.follow.start()
         self.threads.append(self.follow)
         g.until(lambda: len(self.lines) >= 10, 30, 0.5, "the log stream flowing")
+
+    def _on_data(self, t, text):
+        with self.lock:
+            self.buf += text
+            *full, self.buf = self.buf.split("\n")
+            for line in full:
+                m = re.fullmatch(r"L (\d+)\r?", line)
+                if not m:
+                    self.order_err.append((t, "valid numbered line", repr(line[:80])))
+                    continue
+                n = int(m.group(1))
+                expected = self.lines[-1][1] + 1 if self.lines else 0
+                if n != expected:
+                    self.order_err.append((t, expected, n))
+                self.lines.append((t, n))
 
     def slice(self, t0, t1):
         with self.lock:
             inside = [(t, n) for t, n in self.lines if t0 <= t <= t1]
             bad = [e for e in self.order_err if t0 <= e[0] <= t1]
         gaps = _gaps([t for t, _ in inside], t0, t1)
-        why = []
+        why = self.follow.issues(t0, t1)
         if bad:
-            why.append(f"{len(bad)} missing/out-of-order line(s) (e.g. {bad[0][1]} then {bad[0][2]})")
-        if self.follow.dropped:
-            why.append(f"stream reported {self.follow.dropped} dropped bytes")
+            why.append(f"{len(bad)} missing/out-of-order/invalid line(s) (expected {bad[0][1]}, got {bad[0][2]})")
         return {"lat": None, "max_gap_ms": max(gaps) if gaps else None, "n": len(inside), "wrong": why,
+                "duration_s": t1 - t0,
                 "max_gap_at": _gap_at([t for t, _ in inside], t0, t1),
                 "errors": [e[1] for e in self.follow.errors if t0 <= e[0] <= t1][:3]}
 
@@ -391,6 +467,8 @@ class Preview(Continuous):
             if op == 8:
                 code = int.from_bytes(data[:2], "big") if len(data) >= 2 else None
                 raise _Closed(code, data[2:].decode("utf-8", "replace")[:60])
+            if op not in (1, 2):
+                raise _WrongEcho(f"WebSocket returned opcode {op}, not a text/binary data frame")
             return data
 
     def _ws_worker(self, k):
@@ -403,6 +481,8 @@ class Preview(Continuous):
                     ws = self.nw._WS(url, timeout=15)
                     if ws.status != 101:
                         raise Fail(f"ws upgrade {ws.status}")
+                    if not ws.accept_ok():
+                        raise _WrongEcho("WebSocket upgrade has an invalid Sec-WebSocket-Accept")
                 msg = f"{k}:{n}".encode()
                 c0 = clock()
                 data = self._echo(ws, msg)
@@ -410,6 +490,12 @@ class Preview(Continuous):
                 with self.lock:
                     self.ws[k].append((time.time(), ok, (clock() - c0) * 1000.0, None))
                 n += 1
+            except _WrongEcho:
+                with self.lock:
+                    self.ws[k].append((time.time(), False, None, None))
+                if ws:
+                    ws.close()
+                ws = None
             except _Closed as e:
                 # The server asked this client to reconnect: a browser does so at once, so do we
                 # (no 0.5 s pause). Whether the reconnect fits the gap budget is the measurement.
@@ -457,6 +543,7 @@ class Preview(Continuous):
         fails = [r for r in h if not r[2]]
         return {"lat": lk.dist([r[4] for r in h if r[2]]), "ws_rtt": lk.dist([r[2] for v in ws.values() for r in v if r[1]]),
                 "max_gap_ms": max(gaps) if gaps else None, "ws_max_gap_ms": ws_max, "n": len(h),
+                "duration_s": t1 - t0, "ws_samples": {k: sum(1 for r in v if r[1]) for k, v in ws.items()},
                 "max_gap_at": _gap_at(ok_t, t0, t1), "ws_closes": len(closes), "notes": notes,
                 "http_errors": len(fails), "codes": sorted({r[3] for r in fails})[:5], "wrong": why,
                 "errors": [r[3] for v in ws.values() for r in v if r[3]][:3]}
@@ -483,7 +570,7 @@ def run_episodic(ctx, row):
         if r["status"] == "skip" and status == "pass":
             status, detail = "skip", r["detail"]
         elif r["status"] in ("fail", "error"):
-            status, detail = "fail", f"{cid}: {r['detail']}"[:400]
+            status, detail = r["status"], f"{cid}: {r['detail']}"[:400]
             break
     steps["_wall"] = wall
     return {"status": status, "steps": steps, "detail": detail}
@@ -582,67 +669,133 @@ class IdleBoxes:
 
 # ============================================================================= grading
 
-def baseline(c0_reps):
-    """Per row: median of each step (episodic) or of latency p99 (continuous) over C0 reps."""
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def _step_values(rep):
+    steps = rep.get("steps") or {}
+    timed = {k: v for k, v in steps.items() if not k.startswith("_")}
+    # Checks without named timings still have a measured workflow, not a free latency pass.
+    return timed or ({"_wall": steps["_wall"]} if "_wall" in steps else {})
+
+
+def _coverage(row, rep):
+    """Missing measurements are unproven, not zero-latency successes."""
+    if ROWS[row][0] != "continuous":
+        steps = _step_values(rep)
+        return (["no workflow step timings"] if not steps else
+                [f"invalid timing for {k}" for k, v in steps.items() if not _number(v)])
+    cont = rep.get("cont") or {}
+    missing = []
+    if not _number(cont.get("duration_s")) or cont["duration_s"] <= 0:
+        missing.append("no positive sampling window")
+    if not _number(cont.get("n")) or cont["n"] <= 0:
+        missing.append("no continuous samples")
+    if not _number(cont.get("max_gap_ms")):
+        missing.append("no measured continuous gap")
+    for field in (("lat",) if row == "W5" else ("lat", "ws_rtt") if row == "W6" else ()):
+        dist = cont.get(field) or {}
+        if not _number(dist.get("n")) or dist["n"] <= 0 or not _number(dist.get("p99")):
+            missing.append(f"no measured {field} samples")
+    if row == "W5" and (not _number(cont.get("n_echo")) or cont["n_echo"] <= 0):
+        missing.append("no terminal echoes")
+    if row == "W6":
+        channels = cont.get("ws_samples") or {}
+        if any(not _number(channels.get(k, channels.get(str(k)))) or
+               channels.get(k, channels.get(str(k), 0)) <= 0 for k in range(4)):
+            missing.append("not all four WebSockets have echo samples")
+        if not _number(cont.get("ws_max_gap_ms")):
+            missing.append("no measured WebSocket gap")
+    return missing
+
+
+def baseline(c0_reps, row=None, required_reps=3):
+    """Medians only from a complete, healthy C0. `_reps` records its evidence count."""
+    required_reps = max(3, required_reps)
+    if len(c0_reps) < required_reps:
+        return {}
+    # Preserve the original one-argument API; new callers should supply the known row.
+    if row is None:
+        cont = c0_reps[0].get("cont")
+        if not cont:
+            row = "W1"
+        elif "ws_rtt" in cont or "ws_samples" in cont:
+            row = "W6"
+        elif "n_echo" in cont or cont.get("lat") is not None:
+            row = "W5"
+        else:
+            row = "W7"
+    if any(grade_rep(row, rep, {}, require_baseline=False)[0] != "✓" for rep in c0_reps):
+        return {}
     steps = {}
-    for r in c0_reps:
-        if r.get("status") != "pass":
-            continue
-        for k, v in (r.get("steps") or {}).items():
+    for rep in c0_reps:
+        for k, v in _step_values(rep).items():
             steps.setdefault(k, []).append(v)
-        lat = (r.get("cont") or {}).get("lat") or {}
-        if lat.get("p99") is not None:
-            steps.setdefault("_lat_p99", []).append(lat["p99"])
-        ws = (r.get("cont") or {}).get("ws_rtt") or {}
-        if ws.get("p99") is not None:
-            steps.setdefault("_ws_p99", []).append(ws["p99"])
-    return {k: _med(v) for k, v in steps.items()}
+        cont = rep.get("cont") or {}
+        for field, key in (("lat", "_lat_p99"), ("ws_rtt", "_ws_p99")):
+            if (cont.get(field) or {}).get("p99") is not None:
+                steps.setdefault(key, []).append(cont[field]["p99"])
+    # Changing step coverage cannot silently establish a partial baseline.
+    if any(len(values) != len(c0_reps) for values in steps.values()):
+        return {}
+    return {"_reps": len(c0_reps), **{k: _med(v) for k, v in steps.items()}}
 
 
-def grade_rep(row, rep, base):
-    """('✓'|'~'|'✗'|'—', [reasons], severity)."""
+def grade_rep(row, rep, base, *, require_baseline=True):
+    """('✓'|'~'|'✗'|'?'|'—', [reasons], severity); proven failures take precedence."""
     _, _, factor, gap_budget = ROWS[row]
-    if rep.get("status") == "skip":
-        return "—", [rep.get("detail", "")[:160]], None
-    if rep.get("status") != "pass":
+    if rep.get("status") == "fail":
         return "✗", [rep.get("detail", "")[:200] or "failed"], rep.get("severity")
+    cont = rep.get("cont") or {}
+    if cont.get("wrong"):
+        return "✗", cont["wrong"][:3], rep.get("severity")
+    gap = cont.get("max_gap_ms")
+    if gap_budget and _number(gap) and gap > gap_budget:
+        at = cont.get("max_gap_at")
+        when = f" at {time.strftime('%H:%M:%S', time.gmtime(at))} UTC" if _number(at) else ""
+        cause = f": {cont['gap_cause']}" if cont.get("gap_cause") else ""
+        return "✗", [f"gap {gap:.0f} ms > {gap_budget} ms budget{when}{cause}"], None
+    ws_gap = cont.get("ws_max_gap_ms")
+    if row == "W6" and _number(ws_gap) and ws_gap > Preview.WS_GAP_MS:
+        return "✗", [f"WebSocket gap {ws_gap:.0f} ms > {Preview.WS_GAP_MS} ms budget"], None
+    if rep.get("status") == "skip":
+        return "—", [rep.get("detail", "")[:160] or "workflow skipped"], None
+    if rep.get("status") != "pass":
+        return "?", [rep.get("detail", "")[:200] or "workflow did not produce a passing result"], None
+    missing = _coverage(row, rep)
+    values = _step_values(rep) if ROWS[row][0] != "continuous" else {}
+    for field, key in (("lat", "_lat_p99"), ("ws_rtt", "_ws_p99")):
+        if (cont.get(field) or {}).get("p99") is not None:
+            values[key] = cont[field]["p99"]
     why = []
-    cont = rep.get("cont")
-    if cont:
-        if cont.get("wrong"):
-            return "✗", cont["wrong"][:3], None
-        if gap_budget and (cont.get("max_gap_ms") or 0) > gap_budget:
-            at = cont.get("max_gap_at")
-            when = f" at {time.strftime('%H:%M:%S', time.gmtime(at))} UTC" if at else ""
-            cause = f": {cont['gap_cause']}" if cont.get("gap_cause") else ""
-            return "✗", [f"gap {cont['max_gap_ms']:.0f} ms > {gap_budget} ms budget{when}{cause}"], None
-        lat = (cont.get("lat") or {}).get("p99")
-        b = base.get("_lat_p99")
-        if lat is not None and b and lat > max(b * factor, b + SLACK_MS):
-            why.append(f"latency p99 {lat:.0f} ms vs C0 {b:.0f} ms (> {factor}×)")
-        ws = (cont.get("ws_rtt") or {}).get("p99")
-        bw = base.get("_ws_p99")
-        if ws is not None and bw and ws > max(bw * factor, bw + SLACK_MS):
-            why.append(f"WebSocket rtt p99 {ws:.0f} ms vs C0 {bw:.0f} ms")
-    for k, v in (rep.get("steps") or {}).items():
-        if k.startswith("_") or v is None:
-            continue
-        b = base.get(k)
-        if b and v > max(b * factor, b + SLACK_MS):
-            why.append(f"{k} {v:.0f} ms vs C0 {b:.0f} ms (> {factor}×)")
-    # notes (e.g. W6's server-initiated WebSocket closes that reconnected in budget) explain a
-    # grade; they never make one worse.
-    notes = (cont or {}).get("notes") or []
+    if require_baseline:
+        if not _number(base.get("_reps")) or base["_reps"] < 3:
+            missing.append("no healthy C0 baseline with at least 3 repetitions")
+        expected = set(values) | {k for k in base if not k.startswith("_") or k in ("_wall", "_lat_p99", "_ws_p99")}
+        for k in sorted(expected):
+            v, b = values.get(k), base.get(k)
+            if not _number(v):
+                missing.append(f"missing/invalid measurement for C0 step {k}")
+            elif not _number(b):
+                missing.append(f"no valid C0 timing for {k}")
+            elif v > max(b * factor, b + SLACK_MS):
+                name = {"_lat_p99": "latency p99", "_ws_p99": "WebSocket rtt p99"}.get(k, k)
+                why.append(f"{name} {v:.0f} ms vs C0 {b:.0f} ms (> {factor}×)")
+    notes = cont.get("notes") or []
+    if missing:
+        return "?", (missing[:3] + why[:1] + notes)[:5], None
     return ("~" if why else "✓"), (why[:4] + notes)[:5], None
 
 
-def grade_cell(reps):
-    gs = [r["grade"] for r in reps if r["grade"] != "—"]
-    if not gs:
-        return "—"
+def grade_cell(reps, required_reps=3):
+    """Worst proven grade; incomplete evidence can never dilute an interruption or pass."""
+    gs = [r.get("grade") for r in reps]
     if "✗" in gs:
         return "✗"
-    return "~" if sum(1 for x in gs if x == "~") * 2 >= len(gs) else "✓"
+    if len(gs) < max(3, required_reps) or any(g not in ("✓", "~") for g in gs):
+        return "?"
+    return "~" if "~" in gs else "✓"
 
 
 # ============================================================================= the matrix
@@ -652,6 +805,10 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
     ctx = continuity_ctx(ctx)
     intensity = _intensity(ctx)
     cont_s = float(cont_s or os.environ.get("GIGA_CONT_SLICE_S") or (30 if intensity == "small" else 60))
+    if not rows or any(r not in ROWS for r in rows) or any(c not in COLS for c in cols):
+        raise Fail("continuity requires known, nonempty workflow rows and known columns")
+    if reps < 1 or cont_s <= 0:
+        raise Fail("continuity requires positive repetitions and sampling duration")
     warmup_s = float(warmup_s if warmup_s is not None else os.environ.get("GIGA_CONT_WARMUP_S", "30"))
     if "C0" in cols:
         cols = ["C0"] + [c for c in cols if c != "C0"]
@@ -680,15 +837,17 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
                 except Skip as e:
                     results[(r, col)] = [{"status": "skip", "detail": str(e)}]
                     v.teardown()
-                except Exception as e:  # noqa: BLE001 — a victim that cannot start under no load is a finding too
-                    results[(r, col)] = [{"status": "fail", "detail": f"setup: {type(e).__name__}: {str(e)[:200]}"}]
+                except Exception as e:  # noqa: BLE001
+                    status = "fail" if isinstance(e, Fail) else "error"
+                    results[(r, col)] = [{"status": status, "detail": f"setup: {type(e).__name__}: {str(e)[:200]}"}]
                     v.teardown()
             if window:
                 idle = IdleBoxes(ctx, reps)
                 try:
                     idle.setup()
                 except Exception as e:  # noqa: BLE001
-                    results[("W16", col)] = [{"status": "fail", "detail": f"setup: {str(e)[:200]}"}]
+                    status = "fail" if isinstance(e, Fail) else "error"
+                    results[("W16", col)] = [{"status": status, "detail": f"setup: {str(e)[:200]}"}]
                     idle.teardown()
                     idle = None
             agg = None
@@ -696,7 +855,7 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
                 agg = lk.aggressor(col, ctx, intensity=intensity, warmup_s=warmup_s)
                 agg.__enter__()
                 if agg.skipped:
-                    note(f"{col} not applicable: {agg.skipped}")
+                    note(f"{col} load unproven: {agg.skipped}")
             try:
                 for k in range(reps):
                     if agg and agg.skipped:
@@ -720,10 +879,10 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
                     agg.__exit__(None, None, None)
                     agg_stats[col] = agg.summary()
             if idle:
-                results[("W16", col)] = idle.finish() if not (agg and agg.skipped) else [{"status": "skip", "detail": agg.skipped}]
+                results[("W16", col)] = idle.finish()
             if agg and agg.skipped:
                 for r in rows:
-                    results[(r, col)] = [{"status": "skip", "detail": f"{col}: {agg.skipped}"}]
+                    results.setdefault((r, col), [{"status": "skip", "detail": f"{col}: {agg.skipped}"}])
         finally:
             for v in victims.values():
                 v.teardown()
@@ -731,7 +890,7 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
                 idle.teardown()
 
     # grade against C0
-    base = {r: baseline(results.get((r, "C0"), [])) for r in rows}
+    base = {r: baseline(results.get((r, "C0"), []), row=r, required_reps=reps) for r in rows}
     cells = {}
     sev = []
     for r in rows:
@@ -739,16 +898,25 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
             reps_ = results.get((r, col), [])
             graded = []
             for rep in reps_:
-                gr, why, s = grade_rep(r, rep, base[r] if col != "C0" else {})
+                gr, why, s = grade_rep(r, rep, base[r], require_baseline=col != "C0")
                 graded.append({"grade": gr, "why": why, "status": rep.get("status"),
-                               "steps": {k: round(v, 1) for k, v in (rep.get("steps") or {}).items() if v is not None},
+                               "steps": {k: round(v, 1) if _number(v) else repr(v)
+                                         for k, v in (rep.get("steps") or {}).items()},
                                "cont": rep.get("cont"), "t": rep.get("t")})
                 if s:
                     sev.append(f"{r}×{col}: {why[0] if why else rep.get('detail', '')}")
-            cell = grade_cell(graded) if graded else "—"
+            cell = grade_cell(graded, required_reps=reps)
             reasons = sorted({w for x in graded for w in (x.get("why") or [])})[:5]
-            if col != "C0" and not base[r] and cell in ("✓", "~"):
-                reasons.append("no C0 baseline: graded on interruption only")
+            if len(graded) < max(3, reps):
+                reasons.append(f"only {len(graded)}/{max(3, reps)} required repetitions recorded")
+            if any(x["grade"] == "—" for x in graded):
+                reasons.append("skipped repetitions leave continuity unproven")
+            if col != "C0":
+                load_issues = _load_issues(agg_stats.get(col))
+                if load_issues:
+                    reasons.extend(load_issues)
+                    if cell != "✗":
+                        cell = "?"
             cells[f"{r}|{col}"] = {"grade": cell, "reps": graded, "reasons": reasons}
     matrix = {"rows": rows, "cols": cols, "reps": reps, "intensity": intensity, "slice_s": cont_s,
               "warmup_s": warmup_s, "target": ctx.t.name, "run": ctx.run_id, "ts": time.time(),
@@ -757,8 +925,12 @@ def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None)
     try:
         lk.save_rows([{"cell": k, **v} for k, v in cells.items()] + [{"matrix": matrix}], out_path)
         matrix["evidence"] = out_path
-    except OSError:
-        pass
+    except OSError as e:
+        matrix["evidence_error"] = f"{type(e).__name__}: {e}"
+        for cell in matrix["cells"].values():
+            cell["reasons"].append(f"per-repetition evidence not saved: {matrix['evidence_error']}")
+            if cell["grade"] != "✗":
+                cell["grade"] = "?"
     return matrix
 
 
@@ -769,7 +941,7 @@ def render(m):
     for r in m["rows"]:
         lines.append(f"{r:>5} " + " ".join(f"{m['cells'].get(f'{r}|{c}', {}).get('grade', ' '):>4}" for c in cols))
     for k, v in m["cells"].items():
-        if v["grade"] in ("~", "✗"):
+        if v["grade"] in ("~", "✗", "?", "—"):
             lines.append(f"  {k.replace('|', '×')} {v['grade']}: " + "; ".join(v["reasons"])[:200])
     if m.get("severity1"):
         lines.insert(0, "SEVERITY-1 (state loss): " + "; ".join(m["severity1"])[:300])
@@ -785,6 +957,35 @@ def _contract_breaks(m):
     """Cells the CONTINUITY.md contract forbids: any ✗ (C12/C13 same-host fast refusals are graded
     by the victim itself, so they do not reach ✗ for that reason), and every SEVERITY-1."""
     return [k for k, v in m["cells"].items() if v["grade"] == "✗"]
+
+
+def _load_issues(stats):
+    if not stats:
+        return ["no aggressor evidence"]
+    issues = []
+    if stats.get("skipped"):
+        issues.append(f"aggressor incomplete: {stats['skipped']}")
+    if not _number(stats.get("rounds")) or stats["rounds"] < 1:
+        issues.append("no completed aggressor rounds")
+    if stats.get("still_running_after_join"):
+        issues.append("aggressor still running after join")
+    if stats.get("teardown_error"):
+        issues.append(f"aggressor teardown unproven: {stats['teardown_error']}")
+    return issues
+
+
+def _require_proven(m):
+    if m.get("severity1"):
+        raise Fail("SEVERITY-1 state loss: " + "; ".join(m["severity1"])[:600])
+    breaks = _contract_breaks(m)
+    if breaks:
+        raise Fail(f"{len(breaks)} interrupted cell(s): " + "; ".join(
+            f"{k.replace('|', '×')}: {(m['cells'][k].get('reasons') or ['interrupted'])[0]}" for k in breaks)[:900])
+    unproven = [k for k, v in m["cells"].items() if v.get("grade") not in ("✓", "~")]
+    if unproven or not m["cells"]:
+        raise Fail("UNPROVEN continuity: " + ("; ".join(
+            f"{k.replace('|', '×')}: {(m['cells'][k].get('reasons') or ['missing evidence'])[0]}"
+            for k in unproven)[:900] or "no cells"))
 
 
 @check("continuity.matrix", "continuity", kind="perf", cost="heavy")
@@ -803,12 +1004,7 @@ def continuity_matrix(ctx):
     ctx.metric("continuity_text", render(m))
     for k, v in m["cells"].items():
         ctx.metric(f"cell:{k}", v["grade"])
-    breaks = _contract_breaks(m)
-    if m["severity1"]:
-        raise Fail("SEVERITY-1 state loss: " + "; ".join(m["severity1"])[:600])
-    if breaks:
-        raise Fail(f"{len(breaks)} interrupted cell(s): " + "; ".join(
-            f"{k.replace('|', '×')}: {(m['cells'][k]['reasons'] or ['?'])[0]}" for k in breaks)[:900])
+    _require_proven(m)
 
 
 @check("continuity.cell", "continuity", kind="perf", cost="heavy")
@@ -822,5 +1018,4 @@ def continuity_cell(ctx):
     m = run_matrix(ctx, [r], [col], int(os.environ.get("GIGA_CONT_REPS", "3")))
     ctx.metric("continuity", m)
     ctx.metric("continuity_text", render(m))
-    if m["cells"].get(f"{r}|{col}", {}).get("grade") == "✗":
-        raise Fail(f"{r}×{col} interrupted: " + "; ".join(m["cells"][f"{r}|{col}"]["reasons"])[:600])
+    _require_proven(m)

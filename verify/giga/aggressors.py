@@ -158,7 +158,7 @@ class CreateStorm(Aggressor):
                 return {"ok": False, "code": code, "error": f"create {code}: {why}"}
             ec, rc, out = run(c, sid, "echo up")
             rm(c, sid)
-            if ec != 200 or out.strip() != "up":
+            if ec != 200 or rc != 0 or out != "up\n":
                 return {"ok": False, "code": ec, "error": f"first exec {ec} rc={rc}"}
             return {"ok": True}
         return tally(pmap(one, jobs, par=n))
@@ -236,8 +236,25 @@ class StopStorm(_Boxes):
         self.st = st
 
     def round(self):
-        mb = self.size(64, 512, 512)
-        pmap(lambda b: run(b[0], b[1], f"head -c {mb}M /dev/urandom > /dev/shm/giga-dirty", timeout_ms=120000), self.boxes)
+        requested_mb = self.size(64, 512, 512)
+
+        def dirty(b):
+            c, sid = b
+            mb = min(requested_mb, max(1, _shape(c)[1] // 4))
+            code, rc, text = run(c, sid, f"head -c {mb}M /dev/urandom > /dev/shm/giga-dirty "
+                                 "&& wc -c < /dev/shm/giga-dirty", timeout_ms=120000)
+            return {"sid": sid, "mb": mb, "code": code, "rc": rc,
+                    "verified": code == 200 and rc == 0 and text.strip() == str(mb << 20)}
+
+        prepared = pmap(dirty, self.boxes)
+        self.stats["dirty_memory_mb"] = sum(r["mb"] for r in prepared if r["verified"])
+        failed = [r for r in prepared if not r["verified"]]
+        if failed:
+            for r in failed:
+                if r["code"] not in (200, 429, 503):
+                    self.err(f"dirty memory exec HTTP {r['code']}")
+            self.stats["generator_invalid"] = {"dirty_failed": failed}
+            raise Skip(f"INVALID: {len(failed)}/{len(prepared)} RAM fixtures were not dirtied; no stop storm measured")
         res = pmap(lambda b: self.st.stop_box(b[0], b[1]), self.boxes, par=len(self.boxes))
         out = tally([{"ok": code in (200, 202), "code": code, "error": None if code in (200, 202) else f"stop {code}"}
                      for _, _, code, _ in res])
@@ -341,9 +358,17 @@ class TenantFlood(_Boxes):
                     rm(c, s2)
                 return {"op": "create", "code": code if s2 is None else 200, "ok": bool(s2), "error": None if s2 else why}
             ec, rc, out = run(c, sid, "echo f")
-            return {"op": "exec", "code": ec, "ok": ec == 200 and out.strip() == "f"}
+            return {"op": "exec", "code": ec, "ok": ec == 200 and rc == 0 and out == "f\n"}
         rows = lk.OpenLoop(rate, dur, op, max_inflight=128).run()
         s = lk.summarize(rows, warmup_s=0)
+        if s["harness_n"]:
+            path = lk.load_dir(self.ctx, f"{self.name}-{self.stats['rounds']}-rows")
+            lk.save_rows(rows, path)
+            self.stats["generator_invalid"] = {"harness_n": s["harness_n"], "offered_n": s["offered_n"], "path": path}
+            self.add({"ops": s["sent_n"], "ok": sum(v["ok"] for v in s["ops"].values()),
+                      "shed": s["shed_n"], "errors": sum(v["error_n"] for v in s["ops"].values()),
+                      "error_kinds": {k: v for o in s["ops"].values() for k, v in o["errors"].items()}})
+            raise Skip(f"INVALID: generator saturated for {s['harness_n']}/{s['offered_n']} arrivals")
         return {"ops": sum(v["n"] for v in s["ops"].values()), "ok": sum(v["ok"] for v in s["ops"].values()),
                 "shed": s["shed_n"], "errors": sum(v["error_n"] for v in s["ops"].values()),
                 "error_kinds": {k: v for o in s["ops"].values() for k, v in o["errors"].items()}}
@@ -397,6 +422,14 @@ class ReadSaturation(_Boxes):
             return {"op": p.split("/")[-1] if "sbx_" not in p.split("/")[-1] else "get", "code": code}
         rows = lk.OpenLoop(rate, 60.0, op, max_inflight=256).run()
         s = lk.summarize(rows, warmup_s=0)
+        if s["harness_n"]:
+            path = lk.load_dir(self.ctx, f"{self.name}-{self.stats['rounds']}-rows")
+            lk.save_rows(rows, path)
+            self.stats["generator_invalid"] = {"harness_n": s["harness_n"], "offered_n": s["offered_n"], "path": path}
+            self.add({"ops": s["sent_n"], "ok": sum(v["ok"] for v in s["ops"].values()),
+                      "shed": s["shed_n"], "errors": sum(v["error_n"] for v in s["ops"].values()),
+                      "error_kinds": {k: v for o in s["ops"].values() for k, v in o["errors"].items()}})
+            raise Skip(f"INVALID: generator saturated for {s['harness_n']}/{s['offered_n']} arrivals")
         return {"ops": sum(v["n"] for v in s["ops"].values()), "ok": sum(v["ok"] for v in s["ops"].values()),
                 "shed": s["shed_n"], "errors": sum(v["error_n"] for v in s["ops"].values()),
                 "error_kinds": {k: v for o in s["ops"].values() for k, v in o["errors"].items()}}

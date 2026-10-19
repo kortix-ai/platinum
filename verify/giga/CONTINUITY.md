@@ -13,19 +13,28 @@ alongside the victim. Each cell is graded:
 | ✓ **uninterrupted** | every step correct; no step error; no gap above the workflow's gap budget; every step's latency ≤ its budget × the no-load baseline |
 | ~ **degraded** | every step correct and nothing interrupted, but at least one step took longer than its latency budget |
 | ✗ **interrupted** | any of: a step failed or returned a wrong result; a continuous workflow had a gap over its gap budget; state was lost (RAM, process, files, clock); the workflow could not start (shed past the client's retry budget) |
+| ? **unproven** | missing/invalid baseline, samples, timings, repetitions or achieved load evidence; not a pass |
 | — | not applicable (e.g. a fault that cannot reach the victim's host) |
 
-A cell is never graded on one run. It needs ≥3 repetitions:
-- ✗ if any repetition is interrupted;
-- ~ if the median is degraded.
+A cell needs at least 3 repetitions, and every requested repetition:
+- ✗ if any repetition is interrupted, even without a baseline or with other missing evidence;
+- ? if any repetition was skipped/unproven, fewer than `max(3, requested)` were recorded,
+  or the aggressor did not establish the requested load;
+- ~ if any repetition is degraded;
+- ✓ only if every repetition is correct, measured and within budget.
 
-The evidence (step timings, gaps, error bodies) is kept per cell.
+C0 must itself have complete, correct sampling and at least `max(3, requested)` healthy
+repetitions. A wrong answer or over-budget gap in C0 invalidates that baseline; it is
+never admitted merely because its wrapper says `status=pass`. Baselines record `_reps`;
+old caches without that provenance cannot prove a pass. A missing baseline does not hide
+a proven interruption. Missing timing keys (including renamed steps) are unproven, not
+zero-cost operations. The evidence (step timings, gaps, error bodies) is kept per cell.
 
 ## Victim workflows
 
 Each workflow is a sequence of real steps, each verified. **Continuous** workflows run
-the whole time the aggressor runs and are sampled every 100 ms. Their gap budget is the
-longest silence a user would tolerate before thinking it broke.
+the whole time the aggressor runs, at the cadence listed below. Their gap budget includes
+both window edges: a sampler that falls silent before the end cannot pass on earlier data.
 
 | id | workflow | steps (each verified) | kind | gap budget | latency budget |
 |---|---|---|---|---|---|
@@ -121,20 +130,21 @@ What we promise, to be proven cell by cell.
     - W15 `compat.e2b_py_sdk` + `compat.daytona_py_sdk`
   - W8 is its own sequence: RAM sha, a live process and a ticking counter through 3 stop/resume cycles.
   - Continuous rows sample every 100–500 ms:
-    - **W5:** PTY stdin → `E:<n>` echo over the process stream.
-    - **W6:** `GET /hello` through the edge from 4 workers (20 req/s), plus 4 WebSockets echoing every 500 ms. Control frames are not echoes: a ping is answered, and a server close (the CP closes every live WebSocket with 1012 when it drains for a deploy) is a drop the client reconnects from at once. Only the reconnect time counts, against the 1 s budget.
+    - **W5:** PTY stdin → exact `E:<n>` echo over the process stream. Complete lines are consumed once; malformed, untyped, duplicate and reordered echoes fail. Echoes after a slice ends cannot fill that slice's silence.
+    - **W6:** `GET /hello` through the edge from 4 workers (20 req/s), plus 4 WebSockets echoing every 500 ms. Every socket needs observed echoes; a missing socket is not inferred healthy from the other three. Handshake acceptance and text/binary data opcodes are checked, and payloads must match the sent sequence exactly. Control frames are not echoes: a ping is answered, a pong ignored, and a server close is a drop the client reconnects from at once. Only the reconnect time counts against the 1 s budget; a wrong echo is always a failure.
     - **W5 gap cause:** a gap over budget says which leg it was spent in: the stdin write (`POST …/stdin`, the typer waits for it) or the echo stream (SSE).
-    - **W7:** numbered lines over the process stream, with reconnects resuming from the last offset.
-- **Grading noise floor:** a step is degraded only if it is over budget × its C0 median **and** more than `SLACK_MS` (150 ms) over it. A 40 ms step going to 70 ms is noise.
+    - **W7:** numbered lines starting at zero over the process stream; malformed, missing, duplicated or reordered lines fail. SSE IDs are consecutive within a connection, and byte offsets remain contiguous across reconnects (each new connection restarts event IDs, not stdout offsets). Dropped bytes, offset jumps/replays and early process exit are interruption evidence for both W5 and W7, attributed to their observed slice.
+- **Grading noise floor:** a measured step is degraded only if it is over budget × its C0 median **and** more than `SLACK_MS` (150 ms) over it. A 40 ms step going to 70 ms is noise. W12 compares the actual `idle_to_autostop` / `wake_on_edge_request` timing keys; one slow wake cannot be diluted by two fast repetitions. Checks with no named step timing use measured `_wall`, not an untimed pass.
 - **Output:**
   - **Result row:** the check's row carries `metrics.continuity`: grades, reasons, C0 baselines, the aggressors' achieved intensity (rounds, ok/shed/errors), SEVERITY-1 items and a log. `metrics.continuity_text` is the rendered matrix.
-  - **Evidence:** per-repetition evidence (steps, gaps, latency distributions) goes to `$GIGA_LOAD_DIR/<run>/continuity.jsonl`.
-  - **Report and diff:** `giga.py report` renders the matrix. The diff lists `CONTINUITY WORSE` cells (✓→~, ✓→✗, ~→✗) against the latest earlier matrix of the same check and intensity.
+  - **Evidence:** per-repetition evidence (steps, gaps, latency distributions) goes to `$GIGA_LOAD_DIR/<run>/continuity.jsonl`. A write failure leaves the matrix unproven (unless an interruption was already proved), with `evidence_error`; it cannot quietly discard its receipts and pass.
+  - **Report and diff:** `giga.py report` renders every non-green reason, including `?`. The diff lists lost proof as `CONTINUITY WORSE`, alongside latency degradation and interruption, against the latest earlier matrix of the same check and intensity.
 - **Schedule:**
   - **After every Dev deploy:** devwatch runs the reduced matrix W1, W5, W6, W7, W8 × C0, C1, C2, C6 in the same run (`--continuity`). A cell that turns ✗ raises a Better Stack alert like a regressed check.
   - **Twin:** `deploy/continuity-plan.sh` (unit `giga-continuity-plan`) runs one column per twin window (W1, W5, W6, W7, W8 × C1, C2, C3, C6, C14), following storm-plan's rules: release gates first, ≤30 min, no suite slot within 35 min.
   - **Lane:** the fleet matrix (C1, C2, C3, C6, C7, C8, C14) runs once `lifecycle.create_exec_delete` passes on the lane.
-- **Release gate:** `rate.py` runs the release subset once per arm. Turning a ✓ or ~ cell into ✗, or any state loss on the candidate, fails the rating (`evalspec`: scenario `giga_continuity`). It is off until its twin wall time is measured: enable it with `GIGA_CONTINUITY_GATE=1` in `/etc/bench-suite.env`. The time budget is `GIGA_CONT_MIN` per arm, default 20.
+- **Release gate:** `rate.py` runs the release subset once per arm. Turning a ✓ or ~ cell into ✗, or any state loss on the candidate, fails the rating (`evalspec`: scenario `giga_continuity`). Unproven or missing cells, an unavailable runner and a missing matrix make the gate INVALID, never passing; a proven candidate interruption retains failure precedence. It is off until its twin wall time is measured: enable it with `GIGA_CONTINUITY_GATE=1` in `/etc/bench-suite.env`. The time budget is `GIGA_CONT_MIN` per arm, default 20.
+- **Offline regressions:** `cd verify/giga && python3 -m unittest test_continuity` exercises real sampler parsing/slicing and grading with deterministic frames and event times. It does not contact a platform and is not live continuity proof.
 
 ## Results
 

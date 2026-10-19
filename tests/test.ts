@@ -48,6 +48,9 @@ const suites: Suite[] = [
   { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs", "infra/ci/lanes.test.ts"], description: "One-guest CI allocation, isolated execution lanes, cancellation, durable cleanup and exact-SHA deployment dispatch" },
   { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
   { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
+  { id: "giga-harness", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "verify/giga", "-p", "test_*.py"], description: "Load measurement, independent durability oracles, evidence validity and non-green failure/skip verdicts" },
+  { id: "giga-durability-live", tier: "development", command: ["python3", "verify/giga/giga.py", "run", "--target", "dev", "--parallel", "1", "--check", "wf.files.stop_start,wf.files.fork_isolation,wf.files.snapshot_clone", "--cost", "light"], description: "QA-only byte-exact file/mode/link preservation through resume, fork isolation and snapshot clone/restore; requires QA GIGA_TARGETS" },
+  { id: "giga-load-nightly", tier: "manual", command: ["python3", "verify/giga/deploy/loadlab_nightly.py", "--target", "lane", "--no-alert"], description: "Isolated lane mixed-load battery with concurrent workflow/check probes and independent post-run cleanup guard; run on the bench CP" },
   { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
   { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "test"], description: "Preview token and proxy request contracts" },
   { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
@@ -82,6 +85,13 @@ const suites: Suite[] = [
 ];
 
 const flows: Flow[] = [
+  {
+    id: "load-correctness",
+    journey: "Keep real user workflows and durable data correct while independent tenants generate mixed load",
+    surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "giga-load-nightly"],
+    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
+    gap: "A passing harness suite proves detection logic, not fleet reliability; each load/feature combination needs its own saved isolated-lane run, and unsupported fixtures remain unproven.",
+  },
   {
     id: "ci-ephemeral-jobs",
     journey: "Run a CI job from a shared image and reclaim its sandbox on completion, failure, cancellation or controller restart",
@@ -200,8 +210,8 @@ const flows: Flow[] = [
   {
     id: "files",
     journey: "Read, write, list, stat, search, replace, watch, and delete guest files",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live", "client-surface-live"],
-    edgeCases: ["path traversal", "missing path", "binary encoding", "range bounds", "write-size limit", "UTF-8 boundary", "watch reconnect", "critical-path deletion"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live", "client-surface-live", "giga-harness", "giga-durability-live"],
+    edgeCases: ["path traversal", "missing path", "binary encoding", "range bounds", "write-size limit", "UTF-8 boundary", "watch reconnect", "critical-path deletion", "byte/mode/link preservation under load", "fork and snapshot generation isolation"],
     recorder: dashboard("Sandboxes"),
   },
   {

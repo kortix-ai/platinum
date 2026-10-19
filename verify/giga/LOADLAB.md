@@ -56,8 +56,9 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
   - `scenario:<id>`: any `load.*` check run as a generator.
 
   Several generators run **at the same time**: that is how a mixed load is made.
-- **`workflows`:** victims W1–W16, graded ✓ / ~ / ✗ against a no-load baseline measured in the same window. The baseline is skipped if one was measured on that target within the last 2 h.
-- **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Each pass or fail is timestamped.
+- **`workflows`:** victims W1–W16, graded ✓ / ~ / ✗ / ? against a healthy no-load baseline. `?` is unproven, never a pass. A cell needs at least three completed repetitions (or all requested repetitions if more), with no skipped/missing evidence; a proven ✗ still dominates missing evidence.
+- **Baseline cache:** reused for at most 2 h only with the same effective API, template ready-row identity, shape, target metadata/config, deployed `sourceVersion` and Python harness-source fingerprint. Changed measurement code invalidates the cache even when the product build is unchanged. Unknown build/fixture/instrument identity disables reuse. C0 itself needs at least three healthy repetitions; W16 measures its own no-load resume fixture. A fresh measurement remains usable in its own run even if cache identity cannot be established.
+- **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Every requested id appears in the result even if never reached. Zero passing observations, skip-only execution or runner exceptions cannot produce PASS.
 - **`template`** (optional): the victims' and aggressors' template, e.g. `"pt-base"` (1 vCPU / 1 GB boxes; `meta.continuity_template` in targets.json is the target's default). Without it the lane's boxes are kortix-twin at 4 vCPU / 8 GB, and a `large` C2 storm (40 boxes) alone outgrows the lane's 2 × 40 allocatable vCPU, so victims are refused for capacity the aggressor took.
 
 ## API (bench CP, `loadlab.py`, HTTP on :8090, bearer token)
@@ -88,7 +89,9 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 ### Results (run summary)
 
 ```json
-{"grades": {"W1": "~", "W5": "✓", "W6": "✓", "W7": "✗", "W8": "✓"},
+{"verdict": "FAIL",
+ "verdict_reasons": [{"outcome": "FAIL", "code": "workflow_failure", "scope": "W7", "detail": "gap exceeded budget"}],
+ "grades": {"W1": "~", "W5": "✓", "W6": "✓", "W7": "✗", "W8": "✓"},
  "why":    {"W7": ["gap 1.6 s > 1 s budget at 12:03:41 (host cpu 0.99)"]},
  "checks": {"exec.rtt": {"pass": 41, "fail": 0}, "lifecycle.create_exec_delete": {"pass": 18, "fail": 2, "last_fail": "..."}},
  "load":   {"achieved_ops_s": 40.8, "p99_ms": {...}, "shed_pct": 2.7, "err_pct": 0.0},
@@ -100,6 +103,12 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 
 - `leaked`: boxes of this run still alive after its sweep (an integer; `null` if the sweep itself failed). `cleanup.swept` counts the boxes the sweep had to delete because a generator or workflow left them: not a leak, but a sign of a refused delete.
 - `after_exit`: the API's post-exit sweep (same shape, plus `attempts`, `done`); after a SIGKILL it is the only cleanup the run had.
+- **Overall outcome:** `verdict` is `PASS`, `FAIL` or `INVALID`, independent of process state (`done` means execution finished, not correctness passed). `verdict_reasons` is an array of `{outcome, code, scope, detail}`. A demonstrated correctness/interruption failure, state loss or observed cleanup residue is **FAIL**, even alongside invalid evidence, a stopped run or a later clean sweep. Otherwise missing evidence is **INVALID**: missing/unhealthy C0, insufficient reps, no passing requested check, generator startup/round/teardown failure or skip, unfinished worker, driver saturation above 1%, unverified cleanup, stopped/braked/partial or short run. Only complete evidence with no failure is PASS. `~` remains a proven acceptable degraded workflow grade, not an invalidity.
+- `load.generators` records **every requested generator**, with `status` (`not_started`, `starting`, `started`, `skipped`, `startup_failed`), startup/stop errors and available stats. Unexpected round exceptions invalidate the experiment; explicit correctness failures remain FAIL. Mix wrong-output/state-loss evidence is retained separately from harness inability to offer load.
+- A pre-run unhealthy host, zombie VM, or known reference-build drift in `suspect` makes otherwise-green evidence INVALID. Actual wrong results still dominate as FAIL. Mixed generators share tenant credentials but never resource-ownership lists: stopping one must not delete another's boxes. Per-request taps are applied to those isolated clients before setup/load begins.
+- `baselines` retains C0 medians and `_reps` provenance for each workflow. `rep_grades`, per-check pass/fail/skip/error counts and `worker_errors` retain incompleteness rather than erasing it. Specs requesting only one or two workflow reps may run diagnostically, but cannot prove a passing cell.
+- `giga.jsonl` contains nonpassing workflow/check rows for missing/skip-only evidence plus a `loadlab.run` correctness gate. That gate is nonpassing for both INVALID and FAIL, with the distinction preserved in `metrics.verdict`. The runner also exits nonzero for either outcome.
+
 
 ## API response shapes (as built)
 
@@ -112,12 +121,12 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
     `holder` is who holds the lane's lock, or `"release gate queued (…)"` on the twin.
   - `generators`: `[{id, name, what, kind (load|fault|scenario), needs_host, dangerous, targets, intensity{min,max,default} | rate_x{min,default,max{target:x}}}]`.
   - `workflows`: `[{id, name, kind, gap_budget_ms, latency_budget_x, what}]`.
-  - `checks`: `[{id, category, kind, cost, what}]`.
+  - `checks`: `[{id, category, kind, cost, serial, what}]`; `serial` marks disruptive/standalone checks excluded by the optional correctness battery.
   - `presets`: `[{id, name, spec}]`.
   - `limits`: the caps.
 - `POST /v1/runs` → 201 `{id, state: "queued", warnings: [...], spec: <the clean, clamped spec>}`.
 - `GET /v1/runs?limit=50` → `{runs: [{id, label, target, state, created, started, ended, summary, error}]}`, newest first.
-  Here `summary` is the short form: `{grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}}`.
+  Here `summary` is the short form: `{verdict, verdict_reasons, grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}}`. List, detail and compare responses recompute the verdict against current execution/cleanup status; a vanished runner or missing summary is not implicitly green.
 - `GET /v1/runs/{id}` → the status (`id, state, phase, holder, created, launched, started, running_since, ended, warnings, error, target, host_access, hosts, host_note`) plus `spec` and the full `summary` once done.
   - `host_access` is `false` on a target without host SSH from the bench CP (Dev): `host_note` then says `"no host access: …"`, the series' `host` is `{}` and `peaks.host_cpu` is `null`. Show the note, not an idle host.
 - The full summary, beyond the Results example above:
@@ -145,7 +154,7 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 
 **Series fields, as built:**
 - `load`: the generators' requests in that second.
-  - Every request the generator orgs send counts, both the aggressor columns and `mix`.
+  - These are completed, tapped `Ctx.req` calls from the generators, not all platform traffic. Every generator has separate ownership clients and those clients retain the request tap. Raw file/edge helpers are accounted by their generator evidence, not this request-rate series. `load.request_scope` states this boundary and `load.measured_requests` retains the running-window count. Requested traffic with no independently captured request completions makes the run INVALID even if a generator self-reports successful rounds.
   - `by_op` keys are `create, start, stop, exec, get, list, expose, fork, process, files, delete, template, read, other`.
   - `p50_ms`/`p99_ms` are over the trailing 10 s of successful requests.
   - `shed_s` is keyed by status code; `err_s` counts code 0 and 5xx other than 503.
@@ -175,10 +184,59 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 ## Nightly battery (`deploy/loadlab_nightly.py`, 02:30 UTC)
 
 - Every preset runs on **one target, the lane** (`--target`). The twin presets run there at the knee (intensity 0.6): the twin's rating queue nearly always holds a priority ≤ 0 release gate, and the engine never takes the twin while one waits, so on 2026-10-18 both twin presets ended `failed` after 30 min without starting.
-- A night is compared with the previous night of the same preset **on the same target**. On a preset's first night every ✗ counts as a regression.
-- `latest.json` gives each ✗ and each failed run a plain-language `why`, e.g. *"W5 interactive terminal ✗ in 3 of 3 reps: went silent for 2.1 s (budget 1.0 s) at 02:32:01 UTC: <the leg it was spent in>"*. A run on an unhealthy host says `SUSPECT` and names the host.
+- A night is compared with the previous night of the same preset **on the same target**, but a current FAIL is always nonpassing even if yesterday already failed. INVALID/missing/stopped runs are also nonpassing; they are experiment invalidity, not a fabricated product regression.
+- `latest.json` includes each run's `verdict`/structured `verdict_reasons`, plus battery `verdict` and reason strings. Any run FAIL or proven leak makes the battery FAIL; otherwise any invalid/unfinished/empty battery or failed leak-guard observation makes it INVALID. `why` still describes workflow ✗ and failed execution in plain language; unhealthy hosts remain `SUSPECT`.
 - `--rebuild <date> [--suspect "…"]` re-derives a night's report from its runs without alerting.
 - **Leak guard:** after the battery (and at least 10 min after its last run ended), every org giga holds a key for on the target is listed; any box of a finished run (tagged with its id, named after it, in its `born.jsonl`, or forked from one of those) still up 10 min after the run ended is a regression, whatever that run's summary says. An `ll-` box of a run the API does not list counts once its id is 6 h old. `leaked > 0` in a summary is a regression for every run state, not only `done`.
+- Durability presets run on the lane with `pt-base`: `durability-io-under-load` combines C11 at 0.6 with C3 at 0.4 for 900 s; `durability-mixed-under-load` combines mix 1× with C6 at 0.4 for 1200 s. Both continuously sample terminal/preview/log workflows while repeating `wf.files.stop_start`, `wf.files.fork_isolation` and `wf.files.snapshot_clone`; the mixed preset also includes W8. Every check must produce passing evidence and any state-loss evidence survives the run-level grade.
+- `--correctness-battery --target lane` adds 900 s stable-feature correctness jobs beside the presets. Catalog checks are grouped by category in batches of at most four, under C8 reads plus C11 I/O (both intensity 0.3), using `pt-base` and no workflow baseline. Only light/heavy, nonserial correctness checks in the reviewed fixture-scoped tier are selected. Load/continuity, perf/destructive/serial checks, operator/host changes and account-level mutation checks without separate fixture proof are explicitly excluded; selected/excluded IDs and reasons are saved. This is bounded stable-feature coverage, not a claim that excluded features were tested.
+- Before the first submission, a timestamped `nightly/*-manifest.json` records the **entire** planned campaign with each spec and requested check ID. Atomic, flushed updates record submission intent and each returned run ID before waiting. A crash during an ambiguous POST leaves `submitting`, not a fabricated receipt or a silently repeated mutation. `latest.json` links that manifest; submission failures invalidate the battery.
+- Reports expose `coverage.requested`, `observed`, `passed_under_valid_load`, `failed` and `unproven` ID lists. A skip, missing result or pass observed without valid load evidence stays unproven; no synthetic 100% coverage is emitted. The default nightly preset selection is unchanged unless the flag is supplied.
+
+
+
+## Verified foundation smoke (2026-10-19)
+
+These runs used the isolated lane at `git:c48504921870`, `pt-base`, and the
+continuation harness snapshot. They are bounded smoke evidence, not a claim that
+every feature/load combination passes.
+
+| Run | Concurrent load | Load window | Durability journeys passed | Tracked API completions | Result |
+| --- | --- | --- | --- | --- | --- |
+| `ll-20261019T010513-bd43` | C8 reads + C11 file I/O, small | 120 s | 18 | 2,618 | PASS |
+| `ll-20261019T010514-d4f2` | C3 stops + C11 file I/O, small | 60 s | 9 | 793 | PASS |
+
+The first run also kept W5 terminal, W6 preview/four WebSockets and W7 log stream
+uninterrupted in all three repetitions, against three healthy C0 repetitions.
+Both runs recorded zero generator errors, detected state losses, and leaked
+sandboxes. C3 verified 256 MiB of dirty RAM per round across its four guests.
+The no-load file lifecycle smoke also passed all three journeys.
+
+The first mixed-load smoke failed correctly: generators shared clients' resource
+lists, so stopping C8 deleted a C11 guest. Ownership is now per generator. A replay
+exposed lost request taps on those new clients; the fix retains the taps and makes
+absent request evidence INVALID. Keep those earlier artifacts as failed/unproven
+instrument evidence, not passing platform benchmarks.
+
+`giga-harness` passed 96 detector regressions; 24 controlled campaign-shell
+executions proved failure/timeout/invalid verdicts survive successful cleanup.
+The Load Lab page was browser-checked with explicit invalid/skipped/unknown-cleanup
+fixtures. Those checks prove the harness/UI, separately from the live runs above.
+
+The deep campaign uses existing systemd-backed execution, not a chat cron:
+`giga-deep-campaign-20261019.service` drives the private loopback API
+`giga-loadlab-continuation-20261019.service` on port 8091. Evidence lives under
+`/var/lib/giga/loadlab-continuation-20261019/`, including `campaign.log`,
+`nightly/*-manifest.json`, per-run evidence, and the eventual `nightly/latest.json`.
+The plan has 187 selected correctness checks in 56 batches plus seven presets;
+49 catalog checks are explicitly excluded. Its configured load windows total
+15.58 h, excluding setup/cleanup/lock waits. Submission and running are not PASS;
+consult the final verdict and `coverage.unproven`.
+
+This isolated snapshot does not promote application branches or replace the
+canonical harness/rating queue. Its transient systemd services survive laptop/chat
+disconnects, not a bench-machine reboot. The saved manifest preserves submission
+intent and receipts; do not blindly resubmit an ambiguous POST after interruption.
 
 ## Storage
 

@@ -24,6 +24,7 @@ else
   PLAN=${PLAN:-"load.resume_storm@local,remote load.stop_storm load.fork_storm load.cold_template_wave load.resume_storm@mix load.resume_storm@local,remote load.stop_storm load.fork_storm load.cold_template_wave load.resume_storm@mix"}
 fi
 last=""
+result=0
 log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
 logw() { [ "$1" = "$last" ] || log "$1"; last=$1; }
 high_prio_waiting() {
@@ -70,13 +71,16 @@ for item in $PLAN; do
   tmp=$(mktemp)
   if [ "$MODE" = lane ]; then WAIT=1800; logw "wait: queued on the lane lock (held by $(cat "$OWNER" 2>/dev/null))"; else WAIT=60; fi
   GIGA_LOAD_RESUME_VARIANTS="$variants" "$RUN" "storm-${chk#load.}" --wait $WAIT -- sh -c \
-    "cd /opt/giga && timeout -s INT -k 120 1800 python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT > $tmp 2>&1; \
+    "cd /opt/giga && timeout -s INT -k 120 1800 python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT > $tmp 2>&1; rc=\$?; \
      r=\$(grep '\"header\": true' $OUT | tail -1 | python3 -c 'import json,sys; print(json.loads(sys.stdin.read() or \"{}\").get(\"run\",\"\"))'); \
-     [ -n \"\$r\" ] && cd /opt/giga && python3 giga.py sweep --target $TARGET --run \"\$r\""
+     cleanup=2; if [ -n \"\$r\" ]; then cd /opt/giga && python3 giga.py sweep --target $TARGET --run \"\$r\"; cleanup=\$?; fi; \
+     [ \"\$rc\" -eq 0 ] || exit \"\$rc\"; exit \"\$cleanup\""
   rc=$?
   cat "$tmp" >> "$LOG"; rm -f "$tmp"
   log "done $item rc=$rc"
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || result=1
   sleep 60
  done
 done
 log "plan complete"
+exit "$result"

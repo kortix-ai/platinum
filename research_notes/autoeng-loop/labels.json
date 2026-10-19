@@ -228,6 +228,10 @@
   "✗": {
    "name": "Broke",
    "tone": "bad"
+  },
+  "?": {
+   "name": "Unproven",
+   "tone": "warn"
   }
  },
  "ops": {

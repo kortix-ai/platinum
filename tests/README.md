@@ -89,6 +89,31 @@ PT_QA_API_KEY=<dedicated QA organization key>
 The runner rejects other live API URLs. It never reads a personal CLI profile.
 Fleet-chaos suites additionally require `PT_ALLOW_FLEET_CHAOS=1`.
 
+### Correctness during load
+
+`bun tests/test.ts run giga-harness` checks the load harness's failure detectors,
+not the live platform: wrong bytes/output, generator saturation, incomplete
+sampling, missing baselines/repetitions, and skipped or failed measurements must
+not become a green verdict.
+
+`giga-durability-live` runs the client-oracled file workflows through real
+stop/start, fork isolation, and named snapshot clone/restore. In addition to the
+Development requirements above, set `GIGA_TARGETS` to a private JSON fixture whose
+`dev` entry uses `api: "https://api-dev.platinum.dev"` and
+`key_env: "PT_QA_API_KEY"`, not a personal key file. Use a Python 3 guest template.
+The check refuses an unmatched QA key before creating resources.
+
+For load, the same checks are concurrent victims in Load Lab's durability presets.
+`giga-load-nightly` is manual and runs on the bench CP against the isolated lane,
+under its lock. It requires that machine's existing token/key files; no secret is
+passed in arguments. An isolated bench/lane fixture must explicitly set
+`meta.file_workflow_isolated=true`; this never permits Production.
+
+Keep the evidence tiers separate: an offline detector pass, a no-load live
+durability pass, and a mixed-load run are different claims. Saved reports list
+unproven coverage and cleanup uncertainty. API deletion is not physical host
+reclamation, and a finite battery cannot certify every feature under every load.
+
 ### Cross-client live regression gate
 
 `bun tests/test.ts run client-surface-live` uses the same real QA guest through

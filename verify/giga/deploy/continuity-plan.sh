@@ -18,6 +18,7 @@ ROWS=${ROWS:-W1,W5,W6,W7,W8}
 TWIN_COLS=${TWIN_COLS:-"C1 C2 C3 C6 C14"}
 LANE_COLS=${LANE_COLS:-C1,C2,C3,C6,C7,C8,C14}
 REPS=${REPS:-3}
+result=0
 log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
 high_prio_waiting() {
   python3 - <<'PY'
@@ -45,7 +46,7 @@ lane_ready() {
   python3 -c "import json,sys; sys.exit(0 if 'lane' in json.load(open('/opt/giga/targets.json')) else 1)" || return 1
   /usr/local/bin/lane-run continuity-proof --wait 600 -- timeout 600 python3 giga.py run --target lane \
     --check lifecycle.create_exec_delete --out /var/lib/giga/continuity/lane-proof.jsonl >> "$LOG" 2>&1
-  tail -1 "$LOG" | grep -q " 1 pass, 0 fail"
+  return $?
 }
 
 for col in $TWIN_COLS; do
@@ -60,10 +61,12 @@ for col in $TWIN_COLS; do
   log "twin: $ROWS x C0,$col x $REPS"
   GIGA_CONT_ROWS=$ROWS GIGA_CONT_COLS=$col GIGA_CONT_REPS=$REPS GIGA_CONT_INTENSITY=knee \
     /usr/local/bin/twin-run "continuity-$col" --wait 60 -- sh -c \
-    "timeout -s INT -k 120 1800 python3 -u giga.py run --target bench --cost heavy --check continuity.matrix --out $OUT; \
-     python3 giga.py sweep --target bench --older-min 0" >> "$LOG" 2>&1
+    "timeout -s INT -k 120 1800 python3 -u giga.py run --target bench --cost heavy --check continuity.matrix --out $OUT; rc=\$?; \
+     python3 giga.py sweep --target bench --older-min 0; cleanup=\$?; \
+     [ \"\$rc\" -eq 0 ] || exit \"\$rc\"; exit \"\$cleanup\"" >> "$LOG" 2>&1
   rc=$?
   log "done twin $col rc=$rc"
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || result=1
   sleep 60
  done
 done
@@ -72,11 +75,16 @@ if lane_ready; then
   log "lane: $ROWS x C0,$LANE_COLS x $REPS (fleet)"
   GIGA_CONT_ROWS=$ROWS GIGA_CONT_COLS=$LANE_COLS GIGA_CONT_REPS=$REPS \
     /usr/local/bin/lane-run continuity-fleet --wait 3600 -- sh -c \
-    "timeout -s INT -k 120 7200 python3 -u giga.py run --target lane --cost heavy --check continuity.matrix --out $OUT; \
-     python3 giga.py sweep --target lane --older-min 0" >> "$LOG" 2>&1
-  log "done lane rc=$?"
+    "timeout -s INT -k 120 7200 python3 -u giga.py run --target lane --cost heavy --check continuity.matrix --out $OUT; rc=\$?; \
+     python3 giga.py sweep --target lane --older-min 0; cleanup=\$?; \
+     [ \"\$rc\" -eq 0 ] || exit \"\$rc\"; exit \"\$cleanup\"" >> "$LOG" 2>&1
+  rc=$?
+  log "done lane rc=$rc"
+  [ "$rc" -eq 0 ] || result=1
 else
   log "lane not ready (target missing or lifecycle.create_exec_delete does not pass there): fleet matrix skipped"
+  result=1
 fi
 python3 giga.py report --in "$OUT" --target bench > /var/lib/giga/continuity/report-bench.txt 2>&1
 log "plan complete"
+exit "$result"

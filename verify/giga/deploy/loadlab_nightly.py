@@ -36,6 +36,7 @@ import json
 import os
 import re
 import time
+import sys
 import urllib.error
 import urllib.request
 
@@ -47,6 +48,58 @@ RANK = {"✓": 0, "~": 1, "✗": 2}
 TERMINAL = {"done", "failed", "stopped"}
 LEAK_GRACE_S = 600          # a finished run's boxes must be gone 10 min after it ended
 UNKNOWN_RUN_GRACE_S = 6 * 3600   # an ll- box of a run the API does not list: past any run's length
+
+
+def outcome(run):
+    if GIGA_DIR not in sys.path:
+        sys.path.insert(0, GIGA_DIR)
+    import loadlab_engine as eng
+    summary = dict(run.get("summary") or {})
+    spec = run.get("spec") or {}
+    if not spec:
+        summary["partial"] = True
+    return eng.apply_verdict(summary, spec, run.get("state"), run.get("error"))
+
+
+def report_verdict(report):
+    outcomes = [r.get("verdict", "INVALID") for r in report.get("runs") or []]
+    reasons = [f"{r.get('preset')}: {r.get('verdict', 'INVALID')}" for r in report.get("runs") or []
+               if r.get("verdict") != "PASS"]
+    for run in report.get("runs") or []:
+        if run.get("verdict") == "PASS" and run.get("regressions"):
+            outcomes.append("FAIL")
+            reasons.append(f"{run.get('preset')}: " + "; ".join(run["regressions"]))
+    if report.get("submission_errors"):
+        outcomes.append("INVALID")
+        reasons.append("some planned jobs were not submitted")
+    if report.get("correctness_battery") and not (report.get("selection") or {}).get("selected"):
+        outcomes.append("INVALID")
+        reasons.append("correctness battery selected no safely runnable checks")
+    if not outcomes or report.get("unfinished"):
+        outcomes.append("INVALID")
+        reasons.append("battery is empty or unfinished")
+    for leak in report.get("leaks") or []:
+        outcomes.append("INVALID" if leak.get("error") else "FAIL")
+    reasons += leak_lines(report.get("leaks") or [])
+    report["verdict"] = "FAIL" if "FAIL" in outcomes else "INVALID" if "INVALID" in outcomes else "PASS"
+    report["verdict_reasons"] = reasons
+    requested = set((report.get("selection") or {}).get("selected") or [])
+    observed, passed, failed = set(), set(), set()
+    for run in report.get("runs") or []:
+        requested.update(run.get("requested_checks") or [])
+        valid_load = not any(reason.get("outcome") == "INVALID" for reason in run.get("verdict_reasons") or [])
+        for cid, check in (run.get("checks") or {}).items():
+            if check.get("pass", 0) or check.get("fail", 0):
+                observed.add(cid)
+            if check.get("fail", 0):
+                failed.add(cid)
+            elif check.get("pass", 0) and not check.get("error") and valid_load:
+                passed.add(cid)
+    report["coverage"] = {"requested": sorted(requested), "observed": sorted(requested & observed),
+                          "passed_under_valid_load": sorted((requested & passed) - failed),
+                          "failed": sorted(requested & failed),
+                          "unproven": sorted(requested - passed - failed)}
+    return report
 
 
 def call(method, path, body=None, timeout=60):
@@ -85,6 +138,61 @@ def _twin_template():
         return (json.load(open(os.environ.get("GIGA_TARGETS", "/opt/giga/targets.json")))["bench"].get("meta") or {}).get("continuity_template")
     except (OSError, ValueError, KeyError):
         return "pt-base"
+
+
+def correctness_plan(catalog, target):
+    """Conservative fixture-scoped tier; explicit exclusions are part of the evidence."""
+    if target != "lane":
+        raise ValueError("--correctness-battery requires --target lane")
+    categories = {"archive", "compat", "concurrency", "env", "errors", "exec", "files", "flow",
+                  "integrity", "isolation", "journey", "lifecycle", "meta", "network", "oauth",
+                  "snapshot", "template", "volume", "workflow"}
+    readonly = {"auth.identity_and_org_reads", "account.platform_reads", "billing.reads_consistent",
+                "workers.read_contract"}
+    disruptive = {"relocation.exposure_survives_move", "meta.install_bundle_with_bootstrap_token"}
+    selected, excluded, groups = [], [], {}
+    for check in sorted(catalog.get("checks") or [], key=lambda c: c["id"]):
+        cid, category = check["id"], check.get("category")
+        reason = None
+        if category in ("load", "continuity"):
+            reason = "load/continuity are generators or separate experiments"
+        elif check.get("kind") != "correctness":
+            reason = "not a correctness check"
+        elif check.get("cost") not in ("light", "heavy"):
+            reason = "destructive or unreviewed cost tier"
+        elif "serial" not in check:
+            reason = "catalog lacks required serial safety metadata"
+        elif check["serial"]:
+            reason = "serial/disruptive operation"
+        elif cid in disruptive:
+            reason = "operator/host mutation"
+        elif category not in categories and cid not in readonly:
+            reason = "account-level mutation or unreviewed category; separate fixture proof required"
+        if reason:
+            excluded.append({"id": cid, "reason": reason})
+        else:
+            selected.append(cid)
+            groups.setdefault(category, []).append(cid)
+    jobs = []
+    for category, checks in sorted(groups.items()):
+        for start in range(0, len(checks), 4):
+            batch = checks[start:start + 4]
+            name = f"correctness-{category}-{start // 4 + 1:02d}"
+            jobs.append({"id": name, "spec": {"target": "lane", "template": "pt-base", "duration_s": 900,
+                         "reps": 3, "warmup_s": 30, "workflows": [], "checks": batch,
+                         "load": [{"gen": "C8", "intensity": 0.3}, {"gen": "C11", "intensity": 0.3}],
+                         "label": "stable correctness under read and I/O load: " + category}})
+    return jobs, {"selected": selected, "excluded": excluded, "policy": "fixture-scoped light/heavy, nonserial correctness"}
+
+
+def save_manifest(path, manifest):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w") as fh:
+        json.dump(manifest, fh, indent=1, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(temporary, path)
 
 
 def for_target(spec, target):
@@ -182,7 +290,10 @@ def leaked_of(s):
 
 def regressions(now, prev):
     out = []
-    s, p = now.get("summary") or {}, (prev or {}).get("summary") or {}
+    s, p = outcome(now), outcome(prev) if prev else {}
+    if s["verdict"] != "PASS":
+        detail = "; ".join(f"{r['scope']}: {r['detail']}" for r in s["verdict_reasons"])
+        out.append(f"run {s['verdict']}: {detail[:800]}")
     if (s.get("state_loss") or 0) > 0:
         out.append(f"state_loss {s['state_loss']}")
     if leaked_of(s):
@@ -293,35 +404,66 @@ def main():
     ap.add_argument("--suspect", action="append", default=[], help="with --rebuild: a confounder to attach to every finished run")
     ap.add_argument("--leak-check", action="store_true", help="only the leave-nothing-behind guard: exit 1 on a leak")
     ap.add_argument("--no-alert", action="store_true", help="report, do not raise a Better Stack event")
+    ap.add_argument("--correctness-battery", action="store_true",
+                    help="add conservative stable-feature correctness batches under load (lane only)")
     a = ap.parse_args()
+    if a.correctness_battery and a.target != "lane":
+        ap.error("--correctness-battery requires --target lane")
     if a.rebuild:
         return rebuild(a.rebuild, a.suspect)
     if a.leak_check:
         leaks = guard(wait=False)
-        print(json.dumps({"leaks": leaks}, indent=1, ensure_ascii=False))
+        verdict = "FAIL" if any(not leak.get("error") for leak in leaks) else "INVALID" if leaks else "PASS"
+        print(json.dumps({"verdict": verdict, "verdict_reasons": leak_lines(leaks), "leaks": leaks}, indent=1, ensure_ascii=False))
         if leaks and not a.no_alert:
             alert(f"giga Load Lab: {len(leaks)} leak(s)", "\n".join(leak_lines(leaks)))
         return 1 if leaks else 0
     cat = unwrap(call("GET", "/catalog"), "catalog")
     presets = cat.get("presets") or []
+    selection = {"selected": [], "excluded": []}
+    if a.correctness_battery:
+        extra, selection = correctness_plan(cat, a.target)
+        presets = [*presets, *extra]
     names = {w["id"]: w.get("name", w["id"]) for w in cat.get("workflows") or []}
     date = time.strftime("%Y-%m-%d", time.gmtime())
     jobs = []
+    manifest_path = os.path.join(OUT_DIR, time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}-manifest.json")
+    manifest = {"date": date, "target": a.target, "correctness_battery": a.correctness_battery,
+                "selection": selection, "jobs": [], "state": "submitting"}
     for p in presets:
         spec = for_target(p["spec"], p["spec"]["target"] if a.target == "preset" else a.target)
         spec["label"] = f"[nightly {p['id']}] " + spec.get("label", p["id"])
         spec["preset"] = p["id"]
         spec["wait_s"] = max(int(spec.get("wait_s") or 0), 3600)   # the engine's cap: outwait a lane plan item
-        if a.dry_run:
-            print("would submit", p["id"], spec["target"], spec.get("duration_s"), spec.get("template"), [(e["gen"], e.get("intensity")) for e in spec["load"]])
-            continue
-        r = unwrap(call("POST", "/runs", spec), "run")
-        moved = p["spec"]["target"] != spec["target"]
-        jobs.append({"preset": p["id"], "id": r["id"], "target": spec["target"],
-                     **({"note": f"preset target {p['spec']['target']}, run on {spec['target']}"} if moved else {})})
-        print(f"[nightly] {p['id']} -> {r['id']} ({spec['target']})", flush=True)
+        entry = {"preset": p["id"], "target": spec["target"], "spec": spec,
+                 "requested_checks": list(spec.get("checks") or []), "state": "planned"}
+        if p["spec"]["target"] != spec["target"]:
+            entry["note"] = f"preset target {p['spec']['target']}, run on {spec['target']}"
+        manifest["jobs"].append(entry)
     if a.dry_run:
+        print(json.dumps(manifest, indent=1, ensure_ascii=False))
         return 0
+    save_manifest(manifest_path, manifest)
+    print(f"[nightly] manifest {manifest_path} ({len(manifest['jobs'])} planned jobs)", flush=True)
+    for entry in manifest["jobs"]:
+        spec = entry["spec"]
+        entry["state"] = "submitting"
+        save_manifest(manifest_path, manifest)
+        try:
+            r = unwrap(call("POST", "/runs", spec), "run")
+        except Exception as exc:  # noqa: BLE001 — retain an ambiguous submission, never silently retry a POST
+            entry.update(state="submission_error", error=f"{type(exc).__name__}: {exc}"[:300])
+            save_manifest(manifest_path, manifest)
+            continue
+        job = {"preset": entry["preset"], "id": r["id"], "target": spec["target"],
+               "requested_checks": list(spec.get("checks") or []),
+               **({"note": entry["note"]} if entry.get("note") else {})}
+        jobs.append(job)
+        entry.update(id=r["id"], state="submitted")
+        save_manifest(manifest_path, manifest)
+        print(f"[nightly] {entry['preset']} -> {r['id']} ({spec['target']})", flush=True)
+    manifest["state"] = "waiting"
+    save_manifest(manifest_path, manifest)
     deadline = time.time() + a.wait_h * 3600
     pending = {j["id"] for j in jobs}
     while pending and time.time() < deadline:
@@ -331,6 +473,10 @@ def main():
                 pending.discard(rid)
         time.sleep(60)
     report, bad = build_report(date, jobs, names)
+    report["selection"] = selection
+    report["correctness_battery"] = a.correctness_battery
+    report["manifest"] = manifest_path
+    report["submission_errors"] = [entry for entry in manifest["jobs"] if entry["state"] != "submitted"]
     if pending:
         report["unfinished"] = sorted(pending)
         bad.append(f"{len(pending)} run(s) did not finish within {a.wait_h} h")
@@ -341,10 +487,17 @@ def main():
         leaks = [{"target": a.target, "org": "?", "error": f"leak guard failed: {type(e).__name__}: {str(e)[:200]}"}]
     report["leaks"] = leaks
     bad += leak_lines(leaks)
+    report_verdict(report)
+    if report["verdict"] != "PASS" and not bad:
+        bad += report["verdict_reasons"]
     write_report(report, date)
+    manifest["state"] = "finished"
+    manifest["verdict"] = report["verdict"]
+    manifest["ended"] = time.time()
+    save_manifest(manifest_path, manifest)
     if bad and not a.no_alert:
         alert(f"giga Load Lab nightly: {len(bad)} regression(s) {date}", "\n".join(bad))
-    return 1 if bad else 0
+    return 1 if bad or report["verdict"] != "PASS" else 0
 
 
 def build_report(date, jobs, names, extra_suspect=None):
@@ -354,8 +507,12 @@ def build_report(date, jobs, names, extra_suspect=None):
         r = unwrap(call("GET", f"/runs/{j['id']}"), "run")
         prev_id = previous(j["preset"], j["id"], j["target"])
         prev = unwrap(call("GET", f"/runs/{prev_id}"), "run") if prev_id else None
-        s = r.get("summary") or {}
-        suspect = (s.get("suspect") or r.get("suspect") or []) + (list(extra_suspect or []) if r.get("state") == "done" else [])
+        if extra_suspect and r.get("state") == "done":
+            summary = r.get("summary") or {}
+            r = {**r, "summary": {**summary,
+                 "suspect": (summary.get("suspect") or r.get("suspect") or []) + list(extra_suspect)}}
+        s = outcome(r)
+        suspect = s.get("suspect") or r.get("suspect") or []
         why = {}
         if r.get("state") == "done":
             regs = regressions(r, prev)
@@ -365,15 +522,17 @@ def build_report(date, jobs, names, extra_suspect=None):
             if suspect and not why:
                 why["run"] = "no ✗, but SUSPECT: " + "; ".join(suspect)[:400]
         else:
-            regs = [f"run ended {r.get('state')}"] + ([leaked_of(s)] if leaked_of(s) else [])
+            regs = [f"run {s['verdict']}: ended {r.get('state')}"] + ([leaked_of(s)] if leaked_of(s) else [])
             why["run"] = failed_why(r)
-        report["runs"].append({**{k: v for k, v in j.items() if k in ("preset", "id", "target", "note")},
+        report["runs"].append({**{k: v for k, v in j.items() if k in ("preset", "id", "target", "note", "requested_checks")},
                                "state": r.get("state"), "previous": prev_id,
-                               "grades": s.get("grades"), "why": why, "suspect": suspect, "regressions": regs})
+                               "verdict": s["verdict"], "verdict_reasons": s["verdict_reasons"],
+                               "grades": s.get("grades"), "checks": s.get("checks"),
+                               "why": why, "suspect": suspect, "regressions": regs})
         if regs:
             bad.append(f"{j['preset']} ({j['id']} vs {prev_id}): " + "; ".join(regs)
                        + ("".join(f"\n  {t}" for t in why.values())))
-    return report, bad
+    return report_verdict(report), bad
 
 
 def write_report(report, date):
@@ -388,14 +547,19 @@ def rebuild(date, extra_suspect):
     old = json.load(open(f"{OUT_DIR}/{date}.json"))
     cat = unwrap(call("GET", "/catalog"), "catalog")
     names = {w["id"]: w.get("name", w["id"]) for w in cat.get("workflows") or []}
-    jobs = [{k: r[k] for k in ("preset", "id", "target", "note") if k in r} for r in old.get("runs") or []]
+    jobs = [{k: r[k] for k in ("preset", "id", "target", "note", "requested_checks") if k in r} for r in old.get("runs") or []]
     report, _ = build_report(date, jobs, names, extra_suspect)
     report["ts"] = old.get("ts", report["ts"])
     report["rebuilt"] = time.time()
+    report["leaks"] = old.get("leaks") or []
+    for key in ("selection", "manifest", "submission_errors", "correctness_battery"):
+        if key in old:
+            report[key] = old[key]
+    report_verdict(report)
     if extra_suspect:
         report["suspect_note"] = list(extra_suspect)
     write_report(report, date)
-    return 0
+    return 0 if report["verdict"] == "PASS" else 1
 
 
 if __name__ == "__main__":

@@ -30,8 +30,9 @@ defined here, not yet built.
    - shed counts by code;
    - hard errors: anything else that isn't the promised contract.
    A scenario cannot look fast by refusing work.
-   - Timings exclude client 429 back-off (`core.clock()`), and the back-off itself is
-     reported as `rate_limited {n, ms}`.
+   - Open-loop timings include retry/backoff and client queueing from the intended arrival.
+     Focused checks using `core.clock()` exclude 429 backoff and report it separately;
+     those timings are not interchangeable with end-to-end load latency.
    - Org rate limits are a feature under test only in L19. Everywhere else, the
      scenario spreads load over enough orgs that the per-org limit (20 writes/s
      sustained) is not what it measures.
@@ -55,12 +56,66 @@ defined here, not yet built.
    - A scenario that leaves a sandbox, template, key, volume or IP allocated fails,
      even if every op passed.
 
+### Measurement validity and independent correctness
+
+Load and correctness are separate evidence streams. Aggressor request counts alone do
+not prove a workflow works: independent victim probes must verify its response/state
+while the aggressors run. A missing fixture, skipped check, dead sampler, incomplete
+repetition set, stale baseline, or failed generator is **unproven**, not a pass.
+Load Lab exposes `verdict: PASS | FAIL | INVALID` with structured `verdict_reasons`.
+A proved wrong result or state loss remains FAIL even if other measurements are invalid.
+
+`OpenLoop` retains every intended arrival. `client_saturated` and unclassified worker
+exceptions are harness rows; they do not inflate platform errors or disappear from
+offered load. Consumers must reject generator-invalid measurements before interpreting
+latency/rate guardrails, retaining independently observed product failures.
+
+The scored counters are operation cohorts, not HTTP attempt counts:
+
+| Field | Meaning |
+| --- | --- |
+| `offered_n` | All scored intended arrivals, including unsent/harness arrivals |
+| `sent_n`, `completed_n` | Non-harness terminal operation rows |
+| `admitted_n` | Terminal HTTP 2xx; not a correctness verdict |
+| `completed_in_window_n` | Non-harness operations whose raw completion falls inside the offered window |
+| `harness_n` | Scored arrivals the generator could not measure correctly |
+| `achieved_offered_per_s` | Scored offered arrivals divided by the scored offered window |
+| `completed_per_s` | Completions inside that window divided by its duration |
+
+Warmup is cut on intended arrivals, never on slow drain time or after filtering out
+harness rows. `raw_end`, `raw_ms`, and `raw_service_ms` retain verification/post-work
+that is excluded from operation latency. Legacy `ok_per_s` includes drain time;
+`run_mix.offered_per_s` remains the configured target, not achieved throughput.
+`run_mix.harness_share` covers the whole run; `harness_n` covers scored arrivals.
+
+`wf.files.stop_start`, `wf.files.fork_isolation`, and `wf.files.snapshot_clone`
+provide bounded correctness victims for Load Lab's `checks` list. Expected bytes and
+metadata originate in the client, not a guest checksum file that could be corrupted
+with the data. They check binary/empty/text/Unicode paths, modes and supported links,
+overwrite/append/truncate/fsync, resume, independent fork writes, named snapshot clone
+and rollback. State loss is explicit. They prove API cleanup, not physical reclamation;
+they do not claim archive, remote eviction, shared-volume, sparse-file, xattr or
+crash-consistency coverage. Those need their own fixtures and saved load evidence.
+
+Create/flood aggressors require both exact exec output and exit code zero.
+The stop-storm aggressor verifies that its RAM fixture was actually written before
+stopping any guest; dirty bytes are capped at a quarter of the guest's RAM and
+recorded as `dirty_memory_mb`. A failed preparation makes that load unproven,
+not a successful storm over untouched memory.
+
+Run `bun tests/test.ts run giga-harness` for detector regressions. A passing detector
+suite is not a live platform result. `giga.py run` exits 1 for any failed/error check,
+including `kind=perf` load checks; 2 for empty, excluded, or explicitly skipped work.
+The campaign shell launchers preserve measurement failure through cleanup and exit
+nonzero when any attempted item or its cleanup fails.
+
+
 ## 2. Where load runs
 
 | lane | what it is | used for | limits |
 |---|---|---|---|
 | **twin** | bench CP + one Elastic Metal host (8 CPU / 64 GB, prod kernel + CH), `/run/bench-twin.lock` | single-host capacity, storms, interference, pressure; release gating | one host, so nothing placement-related. Shared with ratings and the suite, so load runs only in windows (`twin-run --wait`) |
-| **load lane** (spec, being provisioned) | its own CP + 2 Elastic Metal hosts, isolated from the twin | multi-host: placement, fairness across hosts, relocation, remote resume across hosts, chaos, long soaks | none of the rating queue's contention |
+| **load lane** | its own CP + 2 Elastic Metal hosts, isolated from the twin | multi-host: placement, fairness across hosts, relocation, remote resume across hosts, chaos, long soaks | shared by load campaigns; take the lane lock and record the actual build/config |
 | **dev** | Development lane, 2 hosts | small-scale multi-host behaviour after every deploy (devwatch) | shared with the team, so ≤4 concurrent boxes from giga |
 | **prod** | synthetic only: pulse + journey | measuring running prod from outside; **never load** | ≤10 boxes per hour, Kortix-owned workspace |
 

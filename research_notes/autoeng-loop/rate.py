@@ -310,44 +310,66 @@ CONT_ROWS = os.environ.get("GIGA_CONT_GATE_ROWS", "W1,W5,W6,W7,W8")
 CONT_COLS = os.environ.get("GIGA_CONT_GATE_COLS", "C1,C2,C3,C6")
 
 
+def _continuity_cells():
+    rows = [r.strip() for r in CONT_ROWS.split(",") if r.strip()]
+    cols = ["C0"] + [c.strip() for c in CONT_COLS.split(",") if c.strip() and c.strip() != "C0"]
+    return {f"{r}|{c}" for r in rows for c in cols}
+
+
 def giga_continuity(label):
     """{cell: grade} of the continuity release subset on the twin as it is now (this arm), plus
-    "_severity1" (state losses) and "_error"; {} when giga is not installed."""
+    "_severity1" (state losses) and "_error". An unavailable enabled gate is unproven."""
     if not os.path.exists(GIGA):
-        return {}
+        return {"_error": "continuity gate requested but giga is not installed"}
     out = f"{STATE}/giga-cont-{label}.jsonl"
     env = dict(os.environ, GIGA_CONTINUITY="1", GIGA_CONT_ROWS=CONT_ROWS, GIGA_CONT_COLS=CONT_COLS,
                GIGA_CONT_REPS=os.environ.get("GIGA_CONT_GATE_REPS", "3"),
                GIGA_CONT_SLICE_S=os.environ.get("GIGA_CONT_GATE_SLICE_S", "30"))
     try:
-        subprocess.run(["python3", GIGA, "run", "--target", "bench", "--check", "continuity.matrix", "--cost", "heavy",
-                        "--out", out], timeout=CONT_MIN * 60 * 1.5, capture_output=True, text=True, env=env)
+        completed = subprocess.run(["python3", GIGA, "run", "--target", "bench", "--check", "continuity.matrix", "--cost", "heavy",
+                                   "--out", out], timeout=CONT_MIN * 60 * 1.5, capture_output=True, text=True, env=env)
     except subprocess.TimeoutExpired:
         return {"_error": f"continuity matrix timed out ({CONT_MIN * 1.5:.0f} min)"}
+    except OSError as e:
+        return {"_error": f"continuity runner unavailable: {e}"}
     try:
         rows = [json.loads(x) for x in open(out) if x.strip()]
         run = [r for r in rows if r.get("header")][-1]["run"]
-        m = next(r for r in rows if r.get("run") == run and r.get("check") == "continuity.matrix")["metrics"]["continuity"]
-    except (OSError, IndexError, ValueError, StopIteration, KeyError, TypeError) as e:
-        return {"_error": f"continuity produced no matrix: {e}"}
-    got = {k: v["grade"] for k, v in m["cells"].items()}
+        result = next(r for r in rows if r.get("run") == run and r.get("check") == "continuity.matrix")
+        m = result["metrics"]["continuity"]
+        got = {k: v.get("grade", "?") for k, v in m["cells"].items()}
+    except (OSError, IndexError, ValueError, StopIteration, KeyError, TypeError, AttributeError) as e:
+        return {"_error": f"continuity produced no valid matrix: {e}"}
+    for cell in _continuity_cells():
+        got.setdefault(cell, "?")
     got["_severity1"] = m.get("severity1") or []
     got["_reasons"] = {k: (v.get("reasons") or [])[:2] for k, v in m["cells"].items()}
+    if (completed.returncode or result.get("status") != "pass") and not any(v == "✗" for k, v in got.items() if not k.startswith("_")):
+        got["_error"] = f"continuity runner/check did not pass (exit {completed.returncode}, status {result.get('status')})"
     return got
 
 
 def continuity_row(i, a, b):
-    """A cell the baseline arm keeps uninterrupted (✓/~) and the candidate interrupts (✗) is the
-    candidate's; ✗ on both arms is pre-existing; a state loss on the candidate always counts."""
-    cells = [c for c in b if not c.startswith("_")]
-    broke = sorted(c for c in cells if b[c] == "✗" and a.get(c) in ("✓", "~"))
-    pre = sorted(c for c in cells if b[c] == "✗" and a.get(c) == "✗")
+    """Only complete evidence can clear the gate. A proven candidate failure stays visible
+    even when its baseline or another cell is unproven."""
+    cells = sorted(_continuity_cells() | {c for c in a.keys() | b.keys() if not c.startswith("_")})
+    broke = [c for c in cells if b.get(c) == "✗" and a.get(c) != "✗"]
+    pre = [c for c in cells if b.get(c) == "✗" and a.get(c) == "✗"]
     sev = list(b.get("_severity1") or [])
     why = b.get("_reasons") or {}
-    return {"block": i, "arm": "B", "scenario": "giga_continuity", "n": len(cells), "verified": len(cells) - len(broke),
+    unproven = [f"{arm}:{c.replace('|', '×')}" for arm, result in (("A", a), ("B", b))
+                for c in cells if result.get(c) not in ("✓", "~", "✗")]
+    errors = [str(result["_error"]) for result in (a, b) if result.get("_error")]
+    invalid = errors + (["unproven continuity cells: " + ", ".join(unproven)] if unproven else [])
+    if not cells:
+        invalid.append("no continuity cells requested")
+    return {"block": i, "arm": "B", "scenario": "giga_continuity", "n": len(cells),
+            "verified": sum(b.get(c) in ("✓", "~") for c in cells),
             "continuity_broken": [{"cell": c.replace("|", "×"), "baseline": a.get(c), "why": why.get(c)} for c in broke],
             "continuity_preexisting": [c.replace("|", "×") for c in pre], "continuity_severity1": sev,
-            "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+            "continuity_unproven": unproven, "giga_error": "; ".join(errors) or None,
+            "units": [], "samples": [], "stat": None,
+            "invalid": "; ".join(invalid) if invalid and not (broke or sev) else None}
 
 
 GIGA_FLAKY = os.environ.get("GIGA_FLAKY", "/var/lib/giga/flaky-bench.json")
@@ -570,14 +592,15 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                     status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
                            block=i + 1, arm=arm, scenario="giga_continuity", started=t0, eta=t0 + est * 60)
                     cont[arm] = giga_continuity(f"{spec['id']}-{arm}")
-                    if "A" in cont and "B" in cont and cont["A"] != {} and cont["B"] != {}:
+                    if "A" in cont and "B" in cont:
                         row = continuity_row(i, cont["A"], cont["B"])
                         rows.append(row)
                         led.write(json.dumps(row) + "\n")
                         led.flush()
                         print(f"[rate {spec['id']}] giga continuity: {row['verified']}/{row['n']} cells kept on the candidate"
                               f"{' NEWLY INTERRUPTED ' + ','.join(f['cell'] for f in row['continuity_broken']) if row['continuity_broken'] else ''}"
-                              f"{' SEVERITY-1 ' + '; '.join(row['continuity_severity1']) if row['continuity_severity1'] else ''}", flush=True)
+                              f"{' SEVERITY-1 ' + '; '.join(row['continuity_severity1']) if row['continuity_severity1'] else ''}"
+                              f"{' UNPROVEN ' + row['invalid'] if row['invalid'] else ''}", flush=True)
                 if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
                     look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
                     looks.append(look)

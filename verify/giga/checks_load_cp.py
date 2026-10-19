@@ -390,6 +390,7 @@ def rate_limits(ctx):
     orgs, large = guard(ctx, 5)
     flood, other = pick(orgs, 1), orgs[2] if len(orgs) > 2 else orgs[0]
     bad, notes, flood_rows = [], {}, []
+    allr = []
     m0 = metrics(ctx)
     rate_doc = m0.get("platinum_org_mut_rate_per_s", WRITE_RATE_DOC) if m0 else WRITE_RATE_DOC
     burst_doc = m0.get("platinum_org_mut_burst", WRITE_BURST_DOC) if m0 else WRITE_BURST_DOC
@@ -615,9 +616,14 @@ def rate_limits(ctx):
         notes["telemetry"] = tm.summary
     finally:
         drop_all(orgs)
+    generator_rows = solo + flood_rows + res["other"] + under + erows + mut["rows"] + srows + frows + allr
+    notes["generator"] = {"offered_n": len(generator_rows),
+                          "harness_n": sum(bool(r.get("harness")) for r in generator_rows)}
     ctx.metric("rate_limits", notes)
-    save(ctx, "rate_limits", flood_rows, notes)
+    save(ctx, "rate_limits", generator_rows, notes)
     lk.sweep(ctx, clients=list(orgs))
+    contract_failures = [f"429 contract: {v}" for v in (broken, ebroken, f_broken) if v]
+    lk.require_generator(generator_rows, contract_failures)
     if bad:
         raise Fail("; ".join(bad)[:1400])
 
@@ -895,8 +901,9 @@ def tenant_fairness(ctx):
         stop_flood.set()
         drop_all(orgs)
     ctx.metric("tenant_fairness", notes)
-    save(ctx, "tenant_fairness", [], notes)
+    save(ctx, "tenant_fairness", flood_rows, notes)
     lk.sweep(ctx, clients=list(orgs))
+    lk.require_generator(flood_rows, [f"victim journey: {e}" for e in errs])
     if bad:
         raise Fail("; ".join(bad)[:1400])
 
@@ -1020,7 +1027,8 @@ def stream_firehose(ctx):
         def get_op(i, intended):
             r = hreq(watcher, "GET", f"/v1/sandboxes/{wsid}", timeout=30)
             return {"op": "get", "code": r.code, "ok": r.code == 200}
-        solo = lk.summarize(lk.OpenLoop(5, 20, get_op, seed=7).run(), warmup_s=2)["ops"]["get"]
+        solo_rows = lk.OpenLoop(5, 20, get_op, seed=7).run()
+        solo = lk.summarize(solo_rows, warmup_s=2)["ops"].get("get", {"latency": lk.dist([])})
         with lk.Telemetry(ctx, lk.load_dir(ctx, "stream_firehose.telemetry")) as tm:
             time.sleep(10)
             idle_h = [x["health_ms"] for x in tm.samples if x["src"] == "cp" and "health_ms" in x]
@@ -1085,7 +1093,7 @@ def stream_firehose(ctx):
                 results = list(ex.map(one_box, range(n_boxes)))
             tw.join()
             win = tm.window(t0, time.time())
-        dur = lk.summarize(during["rows"], warmup_s=2)["ops"]["get"]
+        dur = lk.summarize(during["rows"], warmup_s=2)["ops"].get("get", {"latency": lk.dist([])})
         cp = win["cp"]
         total_mb = sum(s["bytes"] for r in results for s in r["streams"]) / 1e6
         notes.update(results=results, solo_get=solo["latency"], during_get=dur["latency"],
@@ -1118,8 +1126,13 @@ def stream_firehose(ctx):
     finally:
         drop_all(orgs)
     ctx.metric("stream_firehose", notes)
-    save(ctx, "stream_firehose", [], notes)
+    save(ctx, "stream_firehose", solo_rows + during["rows"], notes)
     lk.sweep(ctx, clients=list(orgs))
+    correctness = [f"{r['box']} stream bytes/EOF mismatch" for r in results
+                   if any(not s["match"] or s["dropped"] or s["error"] for s in r["streams"])]
+    correctness += [f"{r['box']} stdin/PTY mismatch" for r in results
+                    if not (r["stdin"] or {}).get("match") or (r["pty"] or {}).get("missing")]
+    lk.require_generator(solo_rows + during["rows"], correctness)
     if bad:
         raise Fail("; ".join(bad)[:1400])
 
@@ -1170,7 +1183,8 @@ def api_read_saturation(ctx):
             if op == "get" and r.code == 200 and (r.body or {}).get("id") != sid:
                 row.update(ok=False, error="get returned another box")
             return row
-        solo = lk.summarize(lk.OpenLoop(4, 45, write_op, seed=11).run(), warmup_s=5)["ops"]
+        solo_rows = lk.OpenLoop(4, 45, write_op, seed=11).run()
+        solo = lk.summarize(solo_rows, warmup_s=5)["ops"]
         st0, m0 = table_stats(ctx), metrics(ctx)
         with lk.Telemetry(ctx, lk.load_dir(ctx, "api_read_saturation.telemetry")) as tm:
             res = {}
@@ -1219,8 +1233,9 @@ def api_read_saturation(ctx):
     finally:
         drop_all(orgs)
     ctx.metric("api_read_saturation", notes)
-    save(ctx, "api_read_saturation", rrows, notes)
+    save(ctx, "api_read_saturation", solo_rows + rrows + res["w"], notes)
     lk.sweep(ctx, clients=list(orgs))
+    lk.require_generator(solo_rows + rrows + res["w"])
     if bad:
         raise Fail("; ".join(bad)[:1400])
 

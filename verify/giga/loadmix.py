@@ -262,7 +262,7 @@ class Pool:
         out = ((b2.get("result") or b2) if isinstance(b2, dict) else {})
         ttfc_ms = (time.time() - t0) * 1000
         box = Box(sid, org)
-        if c2 != 200 or str(out.get("stdout", "")).strip() != tok:
+        if c2 != 200 or out.get("stdout") != tok + "\n" or out.get("exit_code") != 0:
             self._drop(box, why="bad first exec")
             return ({"op": "create", "code": c2, "shed": _shed(c2), "ok": False, "create_ms": round(create_ms, 1),
                      **({} if _shed(c2) else {"error": f"first exec {c2} rc={out.get('exit_code')}"})}, None)
@@ -485,7 +485,7 @@ def op_get(pool, i, t):
         return {"op": "get", "code": 0, "ok": False, "harness": True, "error": "harness: no box"}
     code, b, _ = box.org.req("GET", f"/v1/sandboxes/{box.sid}", timeout=30, retry_503=False, retry_429=False)
     if code != 200:
-        return {"op": "get", "code": code}
+        return {"op": "get", "code": code, "ok": False}
     if not isinstance(b, dict) or b.get("id") != box.sid:
         return {"op": "get", "code": code, "ok": False, "error": f"GET answered another box: {str(b)[:80]}"}
     return {"op": "get", "code": code, "ok": True}
@@ -503,7 +503,7 @@ def op_exec(pool, i, t):
             return {"op": "exec", "code": code, "sid": box.sid,
                     **({} if _shed(code) else {"error": f"exec {code}: {str(b)[:100]}"})}
         out = (b.get("result") or b) if isinstance(b, dict) else {}
-        if str(out.get("stdout", "")).strip() != tok or out.get("exit_code") != 0:
+        if out.get("stdout") != tok + "\n" or out.get("exit_code") != 0:
             return {"op": "exec", "code": code, "ok": False, "error": f"exec answered {str(out.get('stdout'))[:40]!r} rc={out.get('exit_code')}"}
         return {"op": "exec", "code": 200, "ok": True}
     finally:
@@ -549,8 +549,8 @@ def op_start(pool, i, t):
         out = (b2.get("result") or b2) if isinstance(b2, dict) else {}
         with pool.lock:
             box.state, box.kind, box.running_since = "running", None, time.time()
-        if c2 != 200 or str(out.get("stdout", "")).strip() != "up":
-            return {"op": name, "code": c2, "ok": False, "error": f"first exec after start {c2}"}
+        if c2 != 200 or out.get("stdout") != "up\n" or out.get("exit_code") != 0:
+            return {"op": name, "code": c2, "ok": False, "error": f"first exec after start {c2} rc={out.get('exit_code')}"}
         p0 = time.time()
         row = {"op": name, "code": 200, "ok": True, "sid": box.sid}
         if box.sha:
@@ -601,16 +601,22 @@ def mix_fn(pool, mix=MIX, seed=None):
 
 
 def finish_rows(rows):
-    """Take post-measurement work back out of each row (verify_state, arming, deleting the
-    replaced box), and split harness rows out. Returns (platform_rows, harness_rows)."""
+    """Return measured platform/harness rows without destroying raw worker timings.
+
+    Post-work is excluded from TTFC, but raw_end/raw_ms/raw_service_ms retain its actual
+    cost and completion boundary. Reprocessing a finished row never subtracts it twice.
+    """
     plat, harn = [], []
-    for r in rows:
-        post = float(r.pop("post_ms", 0.0) or 0.0)
+    for base in rows:
+        r = dict(base)
+        post = float(r.get("post_ms", 0.0) or 0.0)
         if post:
-            r["end"] = round(r["end"] - post / 1000.0, 6)
-            r["ms"] = round(r["ms"] - post, 2)
-            r["service_ms"] = round(r["service_ms"] - post, 2)
-            r["post_ms"] = round(post, 1)
+            r.setdefault("raw_end", r["end"])
+            r.setdefault("raw_ms", r["ms"])
+            r.setdefault("raw_service_ms", r["service_ms"])
+            r["end"] = round(r["raw_end"] - post / 1000.0, 6)
+            r["ms"] = round(r["raw_ms"] - post, 2)
+            r["service_ms"] = round(r["raw_service_ms"] - post, 2)
         (harn if r.get("harness") else plat).append(r)
     return plat, harn
 
@@ -629,7 +635,7 @@ def run_mix(ctx, pool, rate_x, duration_s, seed=None, max_inflight=256):
     rows = lk.OpenLoop(rate_x * PROD_OPS_PER_S, duration_s, mix_fn(pool, seed=seed), max_inflight=max_inflight,
                        seed=seed).run()
     plat, harn = finish_rows(rows)
-    s = lk.summarize(plat, warmup_s=min(60, duration_s / 4))
+    s = lk.summarize(plat + harn, warmup_s=min(60, duration_s / 4))
     s["harness_rows"] = len(harn)
     s["harness_share"] = round(len(harn) / max(1, len(rows)), 4)
     s["offered_per_s"] = round(rate_x * PROD_OPS_PER_S, 2)

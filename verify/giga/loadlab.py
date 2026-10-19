@@ -61,6 +61,18 @@ PRESETS = [
               "load": [{"gen": "C1", "intensity": 1.0}, {"gen": "C2", "intensity": 1.0}, {"gen": "C3", "intensity": 1.0},
                        {"gen": "C6", "intensity": 1.0}],
               "workflows": ["W1", "W5", "W6", "W7", "W8"], "checks": [], "reps": 3}},
+    {"id": "durability-io-under-load", "name": "File durability under I/O and stop churn",
+     "spec": {"target": "lane", "template": "pt-base", "duration_s": 900,
+              "label": "file durability under I/O and stop churn", "reps": 3,
+              "load": [{"gen": "C11", "intensity": 0.6}, {"gen": "C3", "intensity": 0.4}],
+              "workflows": ["W5", "W6", "W7"],
+              "checks": ["wf.files.stop_start", "wf.files.fork_isolation", "wf.files.snapshot_clone"]}},
+    {"id": "durability-mixed-under-load", "name": "File durability under mixed traffic and tenant flood",
+     "spec": {"target": "lane", "template": "pt-base", "duration_s": 1200,
+              "label": "file durability under mixed traffic and tenant flood", "reps": 3,
+              "load": [{"gen": "mix", "rate_x": 1.0}, {"gen": "C6", "intensity": 0.4}],
+              "workflows": ["W5", "W6", "W7", "W8"],
+              "checks": ["wf.files.stop_start", "wf.files.fork_isolation", "wf.files.snapshot_clone"]}},
 ]
 
 
@@ -68,7 +80,8 @@ PRESETS = [
 
 def _read(path, default=None):
     try:
-        return json.load(open(path))
+        with open(path) as source:
+            return json.load(source)
     except (OSError, ValueError):
         return default
 
@@ -104,6 +117,22 @@ def status_of(rid):
     return st
 
 
+def summary_of(rid, status=None):
+    """Every response carries a verdict, including a runner that never wrote its summary."""
+    d = run_dir(rid)
+    if not d:
+        return None
+    st = status if status is not None else status_of(rid) or {}
+    spec = _read(os.path.join(d, "spec.json"), {}) or {}
+    summary = _read(os.path.join(d, "summary.json")) or {
+        **(st.get("summary") or {}), "partial": True,
+        "id": rid, "target": spec.get("target"), "label": spec.get("label")}
+    for key in ("cleanup", "after_exit"):
+        if st.get(key):
+            summary[key] = st[key]
+    return eng.apply_verdict(summary, spec, st.get("state"), st.get("error"))
+
+
 def _unit_active(rid):
     r = subprocess.run(["systemctl", "is-active", f"giga-loadlab-{rid}.service"], capture_output=True, text=True)
     return r.stdout.strip() in ("active", "activating", "deactivating")
@@ -118,7 +147,7 @@ def list_runs(limit=50):
         spec = _read(os.path.join(d, "spec.json"), {}) or {}
         out.append({"id": rid, "label": spec.get("label"), "target": spec.get("target"), "state": st.get("state"),
                     "created": st.get("created"), "started": st.get("started"), "ended": st.get("ended"),
-                    "summary": st.get("summary"), "error": st.get("error")})
+                    "summary": eng._short(summary_of(rid, st) or {}), "error": st.get("error")})
     return out
 
 
@@ -164,7 +193,7 @@ def catalog():
             if c.category in ("load", "continuity"):
                 continue
             chks.append({"id": cid, "category": c.category, "kind": c.kind, "cost": c.cost,
-                         "what": (c.doc or "").split("\n")[0][:160]})
+                         "what": (c.doc or "").split("\n")[0][:160], "serial": c.serial})
         cat = {"generators": gens, "workflows": wfs, "checks": chks, "presets": PRESETS,
                "limits": {"max_duration_s": eng.MAX_DURATION_S, "max_warmup_s": eng.MAX_WARMUP_S, "max_wait_s": eng.MAX_WAIT_S,
                           "max_generators": 6, "max_workflows": 8, "max_checks": 10, "reps": [1, 5],
@@ -286,6 +315,10 @@ def recover_once(now=None):
             st["after_exit"] = {"by": "recovery", "at": round(now, 1), "leaked": 0, "swept": 0, "done": True,
                                 "note": "never started: nothing was created"}
             _write(os.path.join(d, "status.json"), st)
+            summary = summary_of(rid, st)
+            _write(os.path.join(d, "summary.json"), summary)
+            st["summary"] = eng._short(summary)
+            _write(os.path.join(d, "status.json"), st)
             continue
         try:
             res = eng.reap_run(d, by="recovery", settle_s=300)
@@ -293,6 +326,10 @@ def recover_once(now=None):
             st["after_exit"] = {"by": "recovery", "at": round(now, 1), "error": f"{type(e).__name__}: {str(e)[:200]}",
                                 "attempts": int(ae.get("attempts") or 0) + 1}
             st["after_exit"]["done"] = st["after_exit"]["attempts"] >= 3
+            _write(os.path.join(d, "status.json"), st)
+            summary = summary_of(rid, st)
+            _write(os.path.join(d, "summary.json"), summary)
+            st["summary"] = eng._short(summary)
             _write(os.path.join(d, "status.json"), st)
             continue
         audit(action="recover", id=rid, state=state, leaked=res.get("leaked"), swept=res.get("swept"))
@@ -326,8 +363,8 @@ def new_id():
 # ============================================================================= compare
 
 def compare(a, b):
-    sa = _read(os.path.join(ROOT, a, "summary.json")) if run_dir(a) else None
-    sb = _read(os.path.join(ROOT, b, "summary.json")) if run_dir(b) else None
+    sa = summary_of(a)
+    sb = summary_of(b)
     if not sa or not sb:
         return None
     la, lb = sa.get("load") or {}, sb.get("load") or {}
@@ -429,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(parts) == 4:
                     st = status_of(rid) or {}
                     return self._send(200, {**st, "spec": _read(os.path.join(d, "spec.json")),
-                                            "summary": _read(os.path.join(d, "summary.json")) or st.get("summary")})
+                                            "summary": summary_of(rid, st)})
                 if parts[4] == "series":
                     return self._send(200, {"id": rid, "points": tail_jsonl(os.path.join(d, "series.jsonl"), since),
                                             "state": (status_of(rid) or {}).get("state"), "now": time.time()})
