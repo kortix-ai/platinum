@@ -53,6 +53,13 @@ celld deploy ./my-worker --bucket s3://my-worker --endpoint https://api.platinum
 celld r2 list my-bucket --bucket s3://my-worker --endpoint … --region platinum
 ```
 
+Python Workers deploy the same way (`main: src/entry.py`, the `python_workers`
+flag, packages vendored by `pywrangler sync`): `celld deploy` embeds Pyodide
+0.28.3 in the bundle, so the guest needs nothing. Measured on a dev cell,
+2026-10-19, with upstream's example: BeautifulSoup under Pyodide summarised a
+page in 6.8 s cold (the interpreter's first boot) and the KV read back took
+160 ms.
+
 `pt worker credentials` mints a short-lived S3 credential for ONE worker's
 folder (`orgs/<org>/workers/<name>/`); `/v1/worker-storage` is an S3 endpoint
 fenced exactly like the host's cell gateway (`apps/api/src/workerStorage.ts`).
