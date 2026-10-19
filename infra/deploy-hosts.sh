@@ -324,6 +324,15 @@ for H in "${HOSTS[@]}"; do
       sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh
     fi
 
+    # -- a reboot must not hang on a device that is gone --------------------
+    # Before the /proc gate, so even a host that gate refuses leaves with an
+    # fstab it can reboot on (prod 2026-10-19: node-1 stopped in emergency
+    # mode on a stale /data UUID; scripts/fstab-drop-stale.sh). It reads only
+    # /etc/fstab and blkid, never another process's /proc.
+    if [ -x /opt/platinum/infra/scripts/fstab-drop-stale.sh ]; then
+      sudo timeout 30 /opt/platinum/infra/scripts/fstab-drop-stale.sh | sed 's/^/    /' || echo \"    fstab check did not finish; left as it was\"
+    fi
+
     # -- a host whose /proc cannot be read cannot be rolled ---------------
     # ps and pgrep read /proc/<pid>/cmdline, which blocks for good behind a
     # task stuck in uninterruptible I/O. On 2026-09-24 51.158.248.122 had one:
