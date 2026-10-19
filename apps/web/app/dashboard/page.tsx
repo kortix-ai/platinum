@@ -1627,7 +1627,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900 text-[12px]' },
         h('div', { className: 'text-zinc-300' }, 'Signups are closed.'),
         h('div', { className: 'text-zinc-500 mt-1 leading-relaxed' },
-          'Platinum runs Kortix\'s white-label self-hosting customers, plus friends & family. To request access, email ',
+          'Platinum runs internally at Kortix, for white-label self-hosting customers, and for friends & family. To request access, email ',
           h('a', { href: ACCESS_MAILTO, className: 'text-zinc-300 hover:text-zinc-100 underline underline-offset-2' }, 'marko@kortix.ai'),
           '.'),
       ),
