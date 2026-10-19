@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "version": "2c252d8a09cd6684",
+  "script_name": "shop",
+  "main_module": "index.js",
+  "do_classes": [
+    "Cart"
+  ],
+  "sqlite_classes": [
+    "Cart"
+  ],
+  "modules": [
+    {
+      "name": "index.js",
+      "bytes": 419,
+      "sha256": "930693f755f39aedc137ee28ac74fa8d0620f9e873d86478a21f447e6bb273fb"
+    }
+  ],
+  "raw_metadata": {
+    "bindings": [
+      {
+        "class_name": "Cart",
+        "name": "CART",
+        "type": "durable_object_namespace"
+      },
+      {
+        "name": "AUTH",
+        "service": "auth",
+        "type": "service"
+      },
+      {
+        "name": "A_FIRST",
+        "text": "sorted",
+        "type": "plain_text"
+      },
+      {
+        "name": "SHOP_NAME",
+        "text": "platinum-shop",
+        "type": "plain_text"
+      }
+    ],
+    "compatibility_date": "2026-08-18",
+    "main_module": "index.js",
+    "migrations": {
+      "new_sqlite_classes": [
+        "Cart"
+      ]
+    }
+  }
+}

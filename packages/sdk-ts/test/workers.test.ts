@@ -2,8 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { manifestFromWrangler, parseJsonc } from '../src/workers';
 
-// THE MANIFEST WE SEND IS THE ONE CELLD WOULD WRITE. The fixture is a manifest
-// celld 0.3.0 itself produced for this wrangler.json on 2026-09-04; the
+// THE MANIFEST WE SEND IS THE ONE CELLD WOULD WRITE. Each fixture is a
+// manifest celld 0.6.2 itself produced for the matching wrangler config
+// (2026-10-19; 0.3.0 wrote the same fields for the pi-agent one); the
 // generator has to match it field for field, not merely look plausible.
 const wrangler = JSON.parse(readFileSync(new URL('./fixtures/wrangler.pi-agent.json', import.meta.url), 'utf8'));
 const celld = JSON.parse(readFileSync(new URL('./fixtures/celld-manifest.json', import.meta.url), 'utf8'));
@@ -17,19 +18,21 @@ describe('manifestFromWrangler', () => {
     expect(m.sqlite_classes).toEqual(celld.sqlite_classes);
     expect(m.raw_metadata).toEqual(celld.raw_metadata);
   });
-  test('a BUILT project (KV + R2 + queue) matches the manifest celld wrote for it — the service binding included', () => {
-    // The translated config the Platinum build emits, and the manifest celld
-    // itself produced for the same fixture (bindings e2e, MinIO). Without the
-    // `services` entry a deployed queue consumer never runs.
-    const built = JSON.parse(readFileSync(new URL('./fixtures/wrangler.shop.translated.json', import.meta.url), 'utf8'));
-    const shop = JSON.parse(readFileSync(new URL('./fixtures/celld-manifest.shop.json', import.meta.url), 'utf8'));
-    const m = manifestFromWrangler(built);
-    expect(m.do_classes).toEqual(shop.do_classes);
-    expect(m.sqlite_classes).toEqual(shop.sqlite_classes);
-    const ours = (m.raw_metadata as any).bindings.filter((b: any) => b.type !== 'plain_text' || b.name !== '__PLATINUM_BINDINGS');
-    const theirs = shop.raw_metadata.bindings.filter((b: any) => b.type !== 'plain_text' || b.name !== '__PLATINUM_BINDINGS');
-    expect(ours).toEqual(theirs);                                   // DO, service, vars — same order, same shapes
-    expect((m.raw_metadata as any).bindings.find((b: any) => b.type === 'service')).toEqual({ name: '__PT_SELF', service: 'shop', type: 'service' });
+  test('Durable Objects, a service binding and vars: celld\'s order and shapes exactly', () => {
+    const cfg = JSON.parse(readFileSync(new URL('./fixtures/wrangler.services.json', import.meta.url), 'utf8'));
+    const want = JSON.parse(readFileSync(new URL('./fixtures/celld-manifest.services.json', import.meta.url), 'utf8'));
+    const m = manifestFromWrangler(cfg);
+    expect(m.do_classes).toEqual(want.do_classes);
+    expect(m.sqlite_classes).toEqual(want.sqlite_classes);
+    expect(m.raw_metadata).toEqual(want.raw_metadata);
+  });
+  test('what only celld can deploy is refused by name, never dropped', () => {
+    expect(() => manifestFromWrangler({ name: 'w', kv_namespaces: [{ binding: 'KV', id: 'x' }], queues: {} })).toThrow(/kv_namespaces, queues: only `celld deploy`/);
+    expect(() => manifestFromWrangler({ name: 'w', triggers: { crons: ['* * * * *'] } })).toThrow(/triggers/);
+    expect(manifestFromWrangler({ name: 'w', kv_namespaces: [] }).script_name).toBe('w');   // an empty list declares nothing
+  });
+  test('a non-string var is refused, as celld refuses it', () => {
+    expect(() => manifestFromWrangler({ name: 'w', vars: { LIMITS: { items: 10 } } })).toThrow(/LIMITS must be a string/);
   });
 
   test('vars become plain_text bindings sorted by name, after the Durable Object bindings', () => {

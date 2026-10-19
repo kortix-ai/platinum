@@ -306,8 +306,11 @@ pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ## Workers
 
 ```
-pt worker deploy [dir] [--name <worker>] [--bundle <built file>] [--no-activate]
+pt worker deploy [dir] [--name <worker>] [--dry-run]
+pt worker credentials <name> [--ttl <seconds>] [--env]
 pt worker list · pt worker get <name> · pt worker activate <name> <version>
 ```
 
-`deploy` reads `wrangler.json[c]` in `dir` and the module it already built (`main`), derives celld's manifest, uploads it (`POST /v1/workers/<name>/versions`, version = first 16 hex of sha256) and activates it. No storage credentials and no celld binary; on celld 0.3.0 the cells it names must be restarted to load the version.
+`deploy` runs stock `celld deploy` on `dir` (its `wrangler.json[c]`, unmodified) against the Worker's storage endpoint, with a short-lived credential for that one Worker in celld's environment — every binding celld supports deploys as it would to a self-hosted fleet, and running cells adopt the version within 30 s. It needs `celld` (0.6.2) and `esbuild` on `PATH`, or `PT_CELLD`. Without celld it uploads one built module through the API (`--bundle`, `--no-activate`), which carries Durable Objects, services and string vars only, and refuses a config declaring anything else by name.
+
+`credentials --env` prints `export AWS_…` lines and the celld flags, for `celld r2 …`, `celld cell list` and friends.
