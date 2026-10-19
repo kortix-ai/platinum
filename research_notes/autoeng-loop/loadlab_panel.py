@@ -410,15 +410,14 @@ html,body{background:var(--bg)}
 body{margin:0;color:var(--fg);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
 a{color:var(--fg);text-decoration:none}a:hover{text-decoration:underline}
 header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.9);border-bottom:1px solid var(--line)}
-.bar{max-width:1440px;margin:0 auto;padding:0 24px;height:52px;display:flex;align-items:center;gap:12px}
+.bar{max-width:1200px;margin:0 auto;padding:0 24px;min-height:52px;display:flex;align-items:center;gap:12px}
 .brand{font-weight:600;font-size:14px}
 .env{font-size:12px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 8px;display:inline-flex;align-items:center;gap:6px}
 .upd{margin-left:auto;color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-nav{max-width:1440px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto}
+nav{max-width:1200px;margin:0 auto;padding:0 16px;display:flex;gap:4px;align-items:center;flex-wrap:wrap}
 nav a{color:var(--mut);font-size:13px;padding:8px 8px 10px;border-bottom:1px solid transparent;white-space:nowrap}
 nav a:hover{color:var(--fg);text-decoration:none}nav a.on{color:var(--fg);border-bottom-color:var(--fg)}
-main{max-width:1440px;margin:0 auto;padding:24px;display:grid;grid-template-columns:340px minmax(0,1fr);gap:24px;align-items:start}
-@media(max-width:1060px){main{grid-template-columns:minmax(0,1fr)}}
+main{max-width:1200px;margin:0 auto;padding:32px 24px 64px;display:flex;flex-direction:column;gap:32px;align-items:stretch}
 @media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}.upd{display:none}}
 .source-bar{height:auto;min-height:52px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px}.source-bar label{flex:none}.source-bar select{max-width:100%}.source-bar #sourcehint{flex:1 1 180px;min-width:0;overflow-wrap:anywhere}.env{min-width:0;overflow-wrap:anywhere}
 h2{font-size:14px;font-weight:600;margin:0}
@@ -433,12 +432,12 @@ h2{font-size:14px;font-weight:600;margin:0}
 .sec h3{margin:0 0 12px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px}.sec h3 .sub{font-weight:400;margin-left:auto}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .tgts{display:flex;flex-direction:column;gap:6px}
-.tgt{border:1px solid var(--line);border-radius:6px;padding:8px 10px;cursor:pointer;min-width:0;display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:baseline}
+.tgt{width:100%;text-align:left;border:1px solid var(--line);border-radius:6px;padding:12px;cursor:pointer;min-width:0;display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:baseline}
 .tgt:hover{border-color:var(--ring)}.tgt.sel{border-color:#71717a;background:#111}
 .tgt b{font-size:13px;font-weight:500}.tgt .sub{grid-column:1/-1;line-height:1.4}.tgt .lk{grid-column:2;grid-row:1;display:flex;align-items:center;gap:6px}
 .gen{border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin-top:8px}
 .gen .gh{display:flex;justify-content:space-between;gap:8px;align-items:baseline;font-size:13px}
-.gen .gd{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:2px 0 6px}
+.gen .gd{color:var(--mut);font-size:12px;overflow-wrap:anywhere;margin:4px 0 8px}
 .gen .warnl{color:var(--warn);font-size:12px;margin-bottom:6px}
 .gen .row{flex-wrap:nowrap}.gen .val{font-size:12px;color:var(--mut);min-width:68px;text-align:right;white-space:nowrap}
 input[type=range]{width:100%;accent-color:#fafafa;height:16px;margin:0}
@@ -449,7 +448,7 @@ button.primary:hover{background:#e4e4e7}button.primary:disabled{background:#2727
 button.stop{color:var(--bad)}
 button.x{border:0;padding:0 4px;color:var(--dim);background:none;font-size:14px;line-height:1}button.x:hover{color:var(--fg)}
 select,input[type=text],input[type=number],input[type=search]{background:var(--in);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font:13px var(--sans);outline:none;min-width:0}
-select:focus,input:focus{border-color:#52525b}
+select:focus,input:focus{border-color:#71717a}:focus-visible{outline:2px solid #a1a1aa;outline-offset:3px}
 .field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--mut)}
 .f2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
@@ -470,7 +469,6 @@ input[type=checkbox]{accent-color:#fafafa;margin:0}
 .prog{height:2px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:12px}.prog>i{display:block;height:100%}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:16px 24px;margin-top:16px}
 .stat{min-width:0}.stat .l{font-size:12px;color:var(--mut)}.stat .v{font-size:20px;font-weight:600}.stat .cap{font-size:12px;color:var(--dim);line-height:1.4;margin-top:2px}
-.grades{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px}
 .g{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:20px;padding:0 8px;border:1px solid var(--line);border-radius:6px;color:var(--mut);white-space:nowrap}
 .g.ok{color:var(--ok)}.g.mid{color:var(--warn)}.g.bad{color:var(--bad)}.g.na{color:var(--dim)}
 .charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;margin-top:24px}
@@ -489,8 +487,8 @@ th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);font-
 th{color:var(--dim);font-weight:500;font-size:12px;white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}td.n,th.n{text-align:right}
 tr.click{cursor:pointer}tr.click:hover td{background:#0f0f0f}tr.cur td{background:#111}
-.board{table-layout:fixed;min-width:760px}.board td{padding:9px 12px;vertical-align:top}.board td.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.board td.strip{padding-top:12px}
-.board td.det{color:var(--dim);font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.board{table-layout:fixed}.board td{padding:16px;vertical-align:top}.board td.name{overflow-wrap:anywhere}.board td.strip{padding-top:16px}
+.board td.det{color:var(--mut);font-size:13px;overflow-wrap:anywhere}
 details{border:1px solid var(--line);border-radius:var(--r);background:var(--card);margin-top:12px}
 details>summary{cursor:pointer;padding:10px 16px;font-size:13px;color:var(--mut);list-style:none;display:flex;gap:8px}
 details>summary::-webkit-details-marker{display:none}
@@ -501,21 +499,37 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .ev .k{min-width:84px;color:var(--dim)}.ev .tm{color:var(--dim);font-family:var(--mono)}
 .scroll{overflow-x:auto}
 .mt{margin-top:32px}
-.hl{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:340px}
 .cid{font-family:var(--mono);font-size:11px;color:var(--dim);margin-left:6px;white-space:nowrap}
-.term{border-bottom:1px dotted #52525b;cursor:help}
 .summary{font-size:15px;line-height:1.6;color:var(--fg);margin:16px 0 0;max-width:900px}
-.summary .bad{color:#fca5a5}.summary .warn{color:#fcd34d}
 .chcap{font-size:12px;color:var(--dim);margin:2px 0 4px;line-height:1.4}
 .lst label .ck{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.board td.det{white-space:normal;max-width:none}.board td.det div{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.board td.det{white-space:normal}.board td.det div{line-height:1.6}
+.page-intro h1{font-size:28px;letter-spacing:-.8px;line-height:1.2;margin:4px 0 12px;font-weight:600}.page-intro p{max-width:720px;margin:0;color:var(--mut)}
+.eyebrow{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.1em}.section-head{margin-bottom:16px}.section-head h2{font-size:19px;letter-spacing:-.3px}.section-head p{color:var(--mut);margin:4px 0 0}
+#benchmark.card{padding:0;border:0;background:none}.run-section{min-width:0}.run-section>.h{margin-bottom:16px}.run-section>.h h2{font-size:19px}
+.run-hero{padding:24px;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}.run-hero .meta{margin-top:16px;line-height:1.7;overflow-wrap:anywhere}
+.attention{margin-top:20px;border-left:2px solid var(--warn);padding:0 0 0 16px}.attention h3{font-size:14px;margin:0 0 8px}.attention ul{padding-left:18px;margin:0}.attention li{padding:4px 0;overflow-wrap:anywhere}.attention .sub{margin-top:8px}
+.metric-details{padding:0 20px 20px}.metric-details .stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}.charts{margin:0;padding:16px}
+#builder{margin:0}#builder>summary{padding:20px;font-size:15px;color:var(--fg)}.builder-intro{padding:16px 20px;color:var(--mut);border-bottom:1px solid var(--line)}.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.form>.sec{height:100%;padding:20px}.form>#scenarioDetails{grid-column:1/-1;padding:0 20px;margin:0!important}.form>.sec:last-child{grid-column:1/-1}
+.ops-nav{position:relative;margin:0 0 0 auto;background:transparent;border:0;border-radius:0}.ops-nav>summary{font-size:13px;padding:8px;color:var(--mut)}.ops-nav[open]>summary{border:0}.ops-links{position:absolute;right:0;top:100%;min-width:190px;padding:8px;background:#0a0a0a;border:1px solid var(--line);border-radius:8px;box-shadow:0 12px 30px #000}.ops-links a{display:block;border:0;padding:10px 12px}
+.history-table{table-layout:fixed}.history-table td{vertical-align:top;padding-top:16px;padding-bottom:16px}.history-open{border:0;padding:0;text-align:left;font-size:14px;font-weight:500;overflow-wrap:anywhere}.history-open:hover{background:none;text-decoration:underline}.history-meta{color:var(--mut);font-size:12px;margin-top:6px;line-height:1.7;overflow-wrap:anywhere}.history-evidence{margin-top:8px;color:var(--mut);font-size:12px;line-height:1.7}.history-table .cid{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:720px){main{gap:28px;padding-top:24px}.bar{flex-wrap:wrap}.brand{padding:12px 0}.page-intro h1{font-size:25px}.run-hero{padding:18px}.status .state{font-size:18px}.status .ttl{width:100%;white-space:normal}.form{grid-template-columns:1fr}.form>.sec{height:auto}.metric-details .stats{grid-template-columns:repeat(2,minmax(0,1fr))}.board,.board tbody,.board tr,.board td{display:block;width:auto}.board colgroup{display:none}.board tr{padding:16px;border-bottom:1px solid var(--line)}.board tr:last-child{border-bottom:0}.board td{padding:4px 0!important;border:0}.board td.name{font-weight:500}.board td.strip{margin-top:8px}.history-table,.history-table tbody,.history-table tr,.history-table td{display:block;width:auto}.history-table thead{display:none}.history-table tr{padding:16px;border-bottom:1px solid var(--line)}.history-table td{border:0;padding:5px 0}.history-table td:first-child{float:right;margin-left:12px}.history-table td.n{text-align:left}.ops-nav{margin-left:0}.ops-links{right:auto;left:0}.ev div{white-space:normal;overflow-wrap:anywhere}.ev .k{min-width:72px}.f2{gap:8px}}
 </style></head><body>
-<header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>Load Lab …</span><span class=upd id=tagline>Put the system under stress and watch whether users' work keeps going. Production is never used.</span></div>
+<header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>Evidence connection…</span><span class=upd id=tagline>Benchmark evidence · no production load</span></div>
 <div class="bar source-bar"><label for=source>Evidence source</label><select id=source aria-label="Evidence source"></select><span class=sub id=sourcehint></span></div>
-<nav id=nav><a data-h="#overview" href="/#overview">Overview</a><a data-h="#findings" href="/#findings">Findings</a><a data-h="#wins" href="/#wins">Changes</a><a data-h="#eval" href="/#eval">Checks</a><a class=on href="/loadlab">Load Lab</a><a data-h="#twin" href="/#twin">Test machine</a></nav></header>
+<nav id=nav aria-label="Primary"><a data-h="#overview" href="/#overview">Overview</a><a data-h="#tests" href="/#tests">Tests</a><a class=on aria-current=page href="/loadlab">Loads</a><a data-h="#eval" href="/#eval">Evaluations</a><details class=ops-nav><summary>Operations</summary><div class=ops-links><a data-h="#operations" href="/#operations">Production health</a><a data-h="#findings" href="/#findings">Findings</a><a data-h="#wins" href="/#wins">Changes</a><a data-h="#twin" href="/#twin">Test machine</a></div></details></nav></header>
 <main>
- <div class="card sec" id=benchmark style="grid-column:1/-1">Loading shared benchmark baseline…</div>
- <aside class="card form">
+ <section class=page-intro><div class=eyebrow>Benchmark / Loads</div><h1>Correctness under every load.</h1><p>Start with the eight required conditions. Then inspect a recorded run: what was exercised, what failed, and what its measurements actually mean. A finished run is not, by itself, a passing benchmark.</p></section>
+ <section id=benchmark class=card aria-label="Eight-load benchmark coverage">Loading benchmark evidence…</section>
+ <section class=run-section aria-labelledby=selected-heading>
+  <div class=h><h2 id=selected-heading>Selected run</h2><span class=end><button class=stop id=stop style="display:none">Stop test</button></span></div>
+  <div id=live><div class="card empty">Loading recorded run…</div></div>
+ </section>
+ <section aria-labelledby=history-heading>
+  <div class="h section-head"><h2 id=history-heading>Run history</h2><span class=s>Select a run or choose two to compare.</span><span class=end><button id=cmp disabled>Compare</button></span></div>
+  <div id=hist class="card scroll"><div class=empty>Loading…</div></div><div id=cmpout></div>
+ </section>
+ <details id=builder style="display:none"><summary>Advanced · configure a custom test</summary><div class=builder-intro>Custom tests are separate from the required benchmark cohort. These controls run only against an available test target; production is never used.</div><div class=form>
   <div class=sec><h3>Where to run</h3><div class=tgts id=targets></div><div class=sub style="margin-top:8px">Production is never used for load. Only one test runs on a place at a time.</div></div>
   <div class=sec><h3>Load to apply <span class=sub>add several to mix them</span></h3><select id=addgen style="width:100%"></select>
    <div id=gens></div></div>
@@ -536,13 +550,7 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
   <div class=sec><button class=primary id=start>Start test</button>
    <div class=sub id=why style="margin-top:8px"></div>
    <div class=err id=starterr></div></div>
- </aside>
- <div style="min-width:0">
-  <div class=h><h2>Result</h2><span class=end><button class=stop id=stop style="display:none">Stop test</button></span></div>
-  <div id=live><div class="card empty">Loading…</div></div>
-  <div class="h mt"><h2>Past tests</h2><span class=s>tick two to compare them</span><span class=end><button id=cmp disabled>Compare</button></span></div>
-  <div id=hist class="card scroll"><div class=empty>Loading…</div></div><div id=cmpout></div>
- </div>
+ </div></details>
 </main>
 <script>
 const LBL=__LABELS__;
@@ -555,7 +563,7 @@ const MAXPTS=2400;
 var OPENS={};
 let CAT=null, RUNS=[], SEL=null, RUN=null, SER=[], EVT=[], lastT=0, lastE=0, CMP=new Set();
 const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30,recovery_s:0};
-let SOURCE=null;
+let SOURCE=null, SOURCE_READ_ONLY=true, BUILDER_READY=false;
 const selectionKey=()=>'ll_sel_'+SOURCE;
 
 async function api(path,opt){
@@ -575,14 +583,21 @@ const holderOf=t=>t&&(t.lock_holder||t.holder)||null; const busyOf=t=>!!(t&&(t.b
 const LIM=k=>CAT&&((CAT.limits&&CAT.limits[k]!=null)?CAT.limits[k]:CAT[k]);
 const nLoss=x=>Array.isArray(x)?x.length:(x|0);
 const dot=c=>`<span class=dot style="background:${c}"></span>`;
-const keep=(k)=>`${OPENS[k]?'open':''} ontoggle="OPENS['${k}']=this.open"`;
+const keep=(k)=>`data-disclosure="${k}" ${OPENS[k]?'open':''} ontoggle="OPENS['${k}']=this.open"`;
 const cid=c=>`<span class=cid>${esc(c)}</span>`;
-const term=(text,key)=>`<span class=term title="${esc((LBL.terms||{})[key]||'')}">${esc(text)}</span>`;
 const lc=s=>s&&/^[A-Z][a-z]/.test(s)?s[0].toLowerCase()+s.slice(1):s;
 const cap1=s=>s?s[0].toUpperCase()+s.slice(1):s;
 const joinAnd=a=>a.length<2?(a[0]||''):a.slice(0,-1).join(', ')+' and '+a[a.length-1];
 const humanize=s=>cap1(String(s||'').replace(/[._:]+/g,' ').trim());
 const stat=(l,v,cap,col)=>`<div class=stat><div class=l>${l}</div><div class=v style="${col?'color:'+col:''}">${v}</div>${cap?`<div class=cap>${cap}</div>`:''}</div>`;
+function replacePanel(id,html){const host=$(id),active=document.activeElement;
+  const focused=active&&host.contains?.(active)?active:null;
+  const focusKey=focused&&(focused.getAttribute('data-focus')||focused.closest?.('details')?.getAttribute('data-disclosure'));
+  const opened=new Map();const detailKey=d=>d.getAttribute('data-disclosure')||d.querySelector('summary')?.textContent;
+  host.querySelectorAll('details').forEach(d=>opened.set(detailKey(d),d.open));
+  host.innerHTML=html;
+  host.querySelectorAll('details').forEach(d=>{const key=detailKey(d);if(opened.has(key))d.open=opened.get(key);});
+  if(focusKey){const next=[...host.querySelectorAll('[data-focus],details[data-disclosure]')].find(el=>(el.getAttribute('data-focus')||el.getAttribute('data-disclosure'))===focusKey);(next?.matches('details')?next.querySelector('summary'):next)?.focus({preventScroll:true});}}
 
 // ---------------- plain names: a code is never shown alone ----------------
 const catWf=id=>((CAT&&CAT.workflows)||[]).find(w=>w.id===id)||{};
@@ -602,7 +617,7 @@ const ckH=id=>`${esc(ckText(id))}${cid(id)}`;
 const gradeName=g=>((LBL.grades||{})[g]||{}).name||(g==='?'?'Unproven':'Not graded yet');
 const gradeH=g=>`<span class="g ${gradeCls(g)}">${esc(gradeName(g))}</span>`;
 const opName=o=>(LBL.ops||{})[o]||String(o||'').replace(/_/g,' ');
-const stateLabel=(st,sum)=>{const c=stateColor(st,sum);if(st==='done')return sum&&sum.verdict==='INVALID'?'Finished, evidence invalid':c===ST.crit?'Finished, with problems':c===ST.warn?'Finished, unproven':'Finished';return {running:'Running',recovering:'Observing recovery',warmup:'Warming up',cooldown:'Stopping pressure / cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the place to be free',failed:'Could not run',stopped:'Stopped'}[st]||humanize(st||'unknown');};
+const stateLabel=(st,sum)=>{const c=stateColor(st,sum);if(st==='done')return sum&&sum.verdict==='INVALID'?'Finished · invalid evidence':c===ST.crit?'Finished · failed evidence':c===ST.warn?'Finished · unproven':'Finished · local PASS';return {running:'Running',recovering:'Observing recovery',warmup:'Warming up',cooldown:'Stopping pressure / cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the test target',failed:'Run failed',stopped:'Stopped · incomplete'}[st]||humanize(st||'unknown');};
 // "gap 2098 ms > 1000 ms budget", "start 5025 ms vs C0 917 ms (> 1.5×)" -> words
 function whyParts(list,wf){const by={},bud=wf?catWf(wf).gap_budget_ms:null;for(const w of list||[]){let m;
   if((m=/^gap (\d+) ms(?: > (\d+) ms budget)?(?: at ([\d:]+))?(?: \(host cpu ([\d.]+)\))?/.exec(w))){const k='gap',v=+m[1],lim=m[2]?+m[2]:bud;
@@ -615,9 +630,11 @@ const labelOf=r=>codeWords((r&&(r.label||(r.spec||{}).label))||'Untitled test');
 const failWords=s=>{s=String(s||'');let m=/HTTP (\d{3}):?\s*\{?'?error'?:\s*'([^']+)'/.exec(s);if(m)return `the platform answered "${m[2]}" (HTTP ${m[1]})`;return codeWords(s.slice(0,120));};
 
 function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{kind:k}); o.name=e.name||e.check||e.row||e.gen||'';
-  const st=e.status||e.state;
+  const st=e.status||e.state||(k==='dynamic_case'?e.result?.status:null);
   if(e.ok===undefined){ if(k==='check'||(k==='workflow'&&st&&st!=='up')) o.ok=st==='pass'?true:st==='skip'?null:false;
-    if(k==='state_loss'||k==='error'||k==='brake') o.ok=false; }
+    if(k==='dynamic_case')o.ok=st==='pass'?true:['fail','error'].includes(st)?false:null;
+    if(k==='state_loss'||k==='error'||k==='brake'||(k==='generator'&&(['failed','error','startup_failed'].includes(st)||Object.values(e.errors||{}).some(x=>typeof x==='number'?x>0:!!x)))) o.ok=false; }
+  if(k==='dynamic_case'){o.name='Native oracle';o.msg=e.result?.detail||'Native case '+(st||'outcome unavailable');}
   if(!o.msg) o.msg=e.message||e.detail||e.why||(k==='phase'?[e.state,e.phase,e.holder].filter(Boolean).join(' · '):'')||
     (k==='generator'?[st,e.errors?JSON.stringify(e.errors):'',e.why].filter(Boolean).join(' '):'')||
     (k==='shed_burst'?`${e.sheds_s}/s refused (${(e.codes||[]).join(',')})`:'')||(k==='workflow'?`${st||''}${e.rep?' repeat '+e.rep:''}`:'')||
@@ -631,8 +648,8 @@ function stateColor(st,sum){if(st==='done'){if(sum&&(sum.verdict==='FAIL'||nLoss
 
 // ---------------- builder ----------------
 function renderTargets(){const ts=(CAT&&CAT.targets)||[];
-  $('targets').innerHTML=ts.map(t=>{const busy=busyOf(t), h=holderOf(t); return `<div class="tgt ${spec.target===t.id?'sel':''}" data-t="${esc(t.id)}" title="${esc(tgtDoes(t.id))}${h?' · in use by: '+esc(h):''}">`+
-   `<b>${esc(tgtName(t.id))}</b><span class="sub lk">${dot(busy?ST.warn:ST.good)}${busy?'in use':'free'}${t.queued?' · '+t.queued+' waiting':''}</span><span class=sub>${esc(cap1(tgtDoes(t.id)))}</span></div>`;}).join('')||'<span class=sub>No places to run on: the engine sent none.</span>';
+  replacePanel('targets',ts.map(t=>{const busy=busyOf(t), h=holderOf(t); return `<button type=button class="tgt ${spec.target===t.id?'sel':''}" data-t="${esc(t.id)}" data-focus="target-${esc(t.id)}" aria-pressed="${spec.target===t.id}" title="${esc(tgtDoes(t.id))}${h?' · in use by: '+esc(h):''}">`+
+   `<b>${esc(tgtName(t.id))}</b><span class="sub lk">${dot(busy?ST.warn:ST.good)}${busy?'in use':'free'}${t.queued?' · '+t.queued+' waiting':''}</span><span class=sub>${esc(cap1(tgtDoes(t.id)))}</span></button>`;}).join('')||'<span class=sub>No places to run on: the engine sent none.</span>');
   document.querySelectorAll('.tgt').forEach(el=>el.onclick=()=>{spec.target=el.getAttribute('data-t');renderTargets();renderGenPicker();renderGens();renderStart();});}
 const genOK=d=>!d||!Array.isArray(d.targets)||!spec.target||d.targets.includes(spec.target);
 const rmax=(r)=>typeof r.max==='object'&&r.max?(+(r.max[spec.target]??Math.max(...Object.values(r.max)))):r.max;
@@ -648,13 +665,13 @@ function renderGens(){
   $('gens').innerHTML=spec.load.map((g,i)=>{const d=genDef(g.gen)||{}; const k=g.rate_x!=null?'rate_x':'intensity'; const r=rng(d[k]); const mx=rmax(r); const v=Math.min(g[k],mx); g[k]=v;
     const warn=!genOK(d)?`<div class=warnl>Cannot run on ${esc(tgtName(spec.target))}. Works on: ${esc((d.targets||[]).map(tgtName).join(', '))}</div>`:(d.dangerous?`<div class=warnl>Pushes the host's safety limits (memory or disk). It stops itself if they trip.</div>`:'');
     return `<div class=gen><div class=gh><span><b style="font-weight:500">${esc(genName(g.gen))}</b>${cid(g.gen)}</span><button class=x data-rm="${i}" title="Remove">×</button></div>`+
-     `<div class=gd title="${esc(genDoes(g.gen))}">${esc(cap1(genDoes(g.gen)))}</div>${warn}<div class=row><input type=range data-i="${i}" data-k="${k}" min="${r.min}" max="${mx}" step="0.1" value="${v}">`+
+     `<div class=gd title="${esc(genDoes(g.gen))}">${esc(cap1(genDoes(g.gen)))}</div>${warn}<div class=row><input type=range aria-label="${esc(genName(g.gen))} strength" data-i="${i}" data-k="${k}" min="${r.min}" max="${mx}" step="0.1" value="${v}">`+
      `<span class=val id="gv${i}">${k==='rate_x'?(+v).toFixed(1)+'× production':'strength '+(+v).toFixed(1)+' ('+level({intensity:+v})+')'}</span></div></div>`;}).join('');
   document.querySelectorAll('#gens input[type=range]').forEach(el=>el.oninput=()=>{const i=+el.getAttribute('data-i');const k=el.getAttribute('data-k');
     spec.load[i][k]=+el.value; const o=$('gv'+i); if(o)o.textContent=k==='rate_x'?(+el.value).toFixed(1)+'× production':'strength '+(+el.value).toFixed(1)+' ('+level({intensity:+el.value})+')';});
   document.querySelectorAll('#gens [data-rm]').forEach(el=>el.onclick=()=>{spec.load.splice(+el.getAttribute('data-rm'),1);renderGens();renderStart();});}
 function renderWfs(){const ws=(CAT&&CAT.workflows)||[];
-  $('wfs').innerHTML=ws.map(w=>`<span class="chip ${spec.workflows.includes(w.id)?'on':''}" data-w="${esc(w.id)}" title="${esc(cap1(wfDoes(w.id)))}${w.gap_budget_ms?' · may freeze at most '+sec(w.gap_budget_ms):''}">${esc(wfName(w.id))}</span>`).join('');
+  replacePanel('wfs',ws.map(w=>`<button type=button class="chip ${spec.workflows.includes(w.id)?'on':''}" data-w="${esc(w.id)}" data-focus="workflow-${esc(w.id)}" aria-pressed="${spec.workflows.includes(w.id)}" title="${esc(cap1(wfDoes(w.id)))}${w.gap_budget_ms?' · may freeze at most '+sec(w.gap_budget_ms):''}">${esc(wfName(w.id))}</button>`).join(''));
   $('wfsel').textContent=spec.workflows.length?'· '+spec.workflows.length+' selected':'';
   document.querySelectorAll('#wfs .chip').forEach(el=>el.onclick=()=>{const id=el.getAttribute('data-w');const i=spec.workflows.indexOf(id);
     if(i<0)spec.workflows.push(id);else spec.workflows.splice(i,1); renderWfs(); renderStart();});}
@@ -673,7 +690,7 @@ const PRESETS=[
 ];
 const presetName=p=>(LBL.presets||{})[p.id]||humanize(p.name||p.id);
 function renderPresets(){const cp=((CAT&&CAT.presets)||[]).map(p=>({id:p.id,name:p.name,s:p.spec||p})); const ps=cp.length?cp:PRESETS;
-  $('presets').innerHTML=ps.map((p,i)=>`<span class=chip data-p="${i}">${esc(presetName(p))}</span>`).join('');
+  $('presets').innerHTML=ps.map((p,i)=>`<button type=button class=chip data-p="${i}">${esc(presetName(p))}</button>`).join('');
   document.querySelectorAll('#presets .chip').forEach(el=>el.onclick=()=>{const p=ps[+el.getAttribute('data-p')].s;
     const known=new Set(((CAT&&CAT.generators)||[]).map(g=>g.id));
     spec.load=(p.load||[]).filter(g=>!known.size||known.has(g.gen)).map(g=>Object.assign({},g));
@@ -688,7 +705,7 @@ function readForm(){spec.label=$('label').value.trim(); spec.duration_s=+$('dur'
   spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0));spec.recovery_s=Math.max(0,Math.min(LIM('max_recovery_s')??300,+$('recovery').value||0)); $('durv').textContent=durWords(spec.duration_s);}
 function blockers(){readForm(); const b=[]; const t=((CAT&&CAT.targets)||[]).find(x=>x.id===spec.target);
   if(!CAT)b.push('the Load Lab engine is not answering'); if(!spec.target)b.push('pick where to run'); else if(/^prod/i.test(spec.target))b.push('production is never used for load');
-  if(CAT&&CAT.read_only)b.push('this evidence source is read-only; canonical history retains the test controls');
+  if(SOURCE_READ_ONLY||(CAT&&CAT.read_only))b.push('this evidence source is read-only; canonical history retains the test controls');
   if(spec.recovery_s>0&&LIM('max_recovery_s')==null)b.push('this producer does not support recovery evidence');
   if(busyOf(t))b.push(tgtName(spec.target)+' is in use by another test');
   if(!spec.load.length&&!spec.workflows.length&&!spec.checks.length)b.push('add a load, a user task to watch, or a check');
@@ -751,39 +768,25 @@ function drawChart(id,o){const el=$(id); if(!el)return; const any=o.series.some(
 
 // ---------------- the result in words ----------------
 const brief=(value,max=180)=>{const text=String(value==null?'':value).replace(/\s+/g,' ');return text.length>max?text.slice(0,max)+'…':text;};
-function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=ACTIVE.includes(st);
-  const loads=(sp.load||[]).map(g=>lc(genPhrase(g)));
-  const len=sum&&sum.running_s?sum.running_s:(+sp.duration_s||0);
-  const out=[];
-  if(sum&&sum.verdict!=='PASS'){const verdict=sum.verdict||'UNPROVEN',n=(sum.verdict_reasons||[]).length;
-    out.push(`<span class="${verdict==='FAIL'?'bad':'warn'}">${esc(verdict)}: ${n?n+' recorded gate reasons; expand the saved diagnostics below':'this run has no complete validity proof'}.</span>`);}
-  const sl=nLoss(sum&&sum.state_loss);
-  if(sl)out.push(`<span class=bad>The instrument reported ${sl} state-loss signals. Older instruments can misclassify slow or unavailable probes; inspect the saved proof before concluding memory or process state was lost. The failing result is retained.</span>`);
-  const tg=RUN.target||sp.target;
-  let lead=(loads.length?`Under ${joinAnd(loads)}`:'With no extra load')+(active?`, so far`:` for ${durWords(len)}`)+` on ${tg==='dev'?'Development':'the '+lc(tgtName(tg))}`;
-  const the=w=>'the '+lc(wfName(w));
-  if(!sum){const ws=(sp.workflows||[]).map(w=>{const pts=SER.filter(p=>p.victims&&p.victims[w]);const v=pts.length?pts[pts.length-1].victims[w]:null;return [w,v];});
-    const bad=ws.filter(([w,v])=>v&&v.ok===false).map(([w])=>the(w)),ok=ws.filter(([w,v])=>v&&v.ok!==false).map(([w])=>the(w));
-    if(st==='failed')return `This test could not run${RUN.error?': '+esc(codeWords(RUN.error)):''}.`;
-    if(!SER.length)return `${esc(lead)}: waiting for the first numbers.${(RUN.holder||RUN.lock_holder)?' The place is busy with another test; this one starts when it is free.':''}`;
-    return esc(lead)+': '+[ok.length?`${esc(joinAnd(ok))} ${ok.length>1?'are':'is'} working`:'',bad.length?`<span class=bad>${esc(joinAnd(bad))} ${bad.length>1?'have':'has'} a problem right now</span>`:''].filter(Boolean).join('; ')+'. The full result appears when the test ends.';}
-  const g=sum.grades||{},why=sum.why||{};
-  const kept=Object.keys(g).filter(w=>g[w]==='✓').map(the);
-  const parts=[];
-  if(kept.length)parts.push(`${esc(joinAnd(kept))} kept working`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='✗'))parts.push(`<span class=bad>${esc(the(w))} broke: ${esc(brief(joinAnd(whyParts(why[w],w))))||'see below'}</span>`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='~'))parts.push(`<span class=warn>${esc(the(w))} was slower: ${esc(brief(whyParts(why[w],w)[0]||'see below'))}</span>`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='?'||g[w]==='—'))parts.push(`<span class=warn>${esc(the(w))} is unproven: ${esc(brief(joinAnd(whyParts(why[w],w))))||'insufficient evidence'}</span>`);
-  out.push(esc(lead)+(parts.length?', '+parts.join('; '):'')+'.');
-  for(const [c,x] of Object.entries(sum.checks||{})){const n=(x.pass|0)+(x.fail|0),sk=x.skip|0;
-    out.push(`The check "${esc(ckShort(c))}" ${n?`passed ${x.pass} of ${n} executed attempts`:'has no executed result'}${sk?`; ${sk} skipped`:''}${x.fail?`; ${x.fail===1?'the failure':'the last failure'}: ${esc(brief(failWords(x.last_fail)))}`:''}.`);}
-  if(!sl)out.push('No state loss was observed by the probes that ran; this is not proof for unmeasured workflows.');
-  const Ls=sum.load||{};
-  if(Ls.shed_pct!=null)out.push(+Ls.shed_pct>0?`${Ls.shed_pct}% of tracked API requests were ${term('refused and retried','refused (try again)')}`+(+Ls.err_pct>0?`, and ${Ls.err_pct}% had transport/server errors.`:'; none had transport/server errors.'):(+Ls.err_pct>0?`No tracked API request was refused, but ${Ls.err_pct}% had transport/server errors.`:'No tracked API request was refused or had a transport/server error.'));
-  if(sum.host_access===false)out.push('Host load was not measured here.');
-  else if(sum.peaks&&sum.peaks.host_cpu!=null)out.push(`The busiest host's whole-run CPU peak was ${Math.round(100*sum.peaks.host_cpu)}%; this alone does not identify a bottleneck.`);
-  if(nLoss(sum.leaked))out.push(`<span class=warn>${nLoss(sum.leaked)} sandbox(es) were left behind after the test.</span>`);
-  return out.join(' ');}
+function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,active=ACTIVE.includes(RUN.state);
+  const loads=(sp.load||[]).map(genPhrase),tasks=(sp.workflows||[]).map(wfName),checks=(sp.checks||[]).map(ckShort);
+  const lead=(loads.length?joinAnd(loads):'No added pressure')+' on '+tgtName(RUN.target||sp.target)+'.';
+  const scope=[tasks.length?'User tasks: '+joinAnd(tasks):'No user tasks selected',checks.length?'Repeated checks: '+joinAnd(checks):'No repeated checks selected'].join('. ')+'.';
+  let result;
+  if(sum)result=sum.verdict==='PASS'?'The saved run verdict is PASS. This is local evidence, not proof that every required load passed.':`The saved run verdict is ${sum.verdict||'unavailable'}. It does not qualify as passing evidence.`;
+  else result=active?'Evidence is still arriving. There is no final verdict yet.':'No terminal summary was recorded. This run cannot establish a pass.';
+  return esc(lead)+' '+esc(result)+'<br><span class=mut>'+esc(scope)+'</span>';}
+function runAttention(){const sum=RUN.summary,items=[],seen=new Set();
+  const add=text=>{text=brief(codeWords(text),300);if(text&&!seen.has(text)){seen.add(text);items.push(text);}};
+  if(RUN.error)add(RUN.error);
+  for(const r of sum?.verdict_reasons||[])add(typeof r==='string'?r:r.detail||r.message||r.reason||r.code||JSON.stringify(r));
+  for(const [w,g] of Object.entries(sum?.grades||{}))if(g!=='✓')add(wfName(w)+': '+(whyParts(sum?.why?.[w],w).join('; ')||gradeName(g)));
+  for(const [c,s] of Object.entries(sum?.checks||{}))if(s.fail>0)add(ckShort(c)+': '+s.fail+' failed attempt(s). '+(s.last_fail?failWords(s.last_fail):'Failure detail unavailable.'));
+  for(const e of EVT)if(e.ok===false||['error','brake','state_loss'].includes(e.kind))add((e.name?(/^W\d+$/.test(e.name)?wfName(e.name):e.kind==='check'?ckShort(e.name):humanize(e.name))+': ':'')+(e.msg||'Recorded failure; diagnostic detail unavailable.'));
+  if(nLoss(sum?.state_loss))add(nLoss(sum.state_loss)+' reported state-loss signals. Older probe classifications need independent review; the failing evidence is retained.');
+  if(nLoss(sum?.leaked))add(nLoss(sum.leaked)+' sandbox(es) remained after cleanup.');
+  if(!items.length){if(sum?.verdict==='PASS')return '';add(ACTIVE.includes(RUN.state)?'No failure diagnostic has been recorded yet. A running test is not a pass.':'No failure diagnostic is available. Missing evidence does not establish correctness.');}
+  return `<section class=attention aria-label="Run blockers"><h3>What needs attention</h3><ul>${items.slice(0,6).map(x=>`<li>${esc(x)}</li>`).join('')}</ul><div class=sub>${items.length>6?`${items.length-6} more recorded diagnostics are available below. `:''}Saved diagnostics and the event log retain the available detail, including failures before a final summary.</div></section>`;}
 
 // ---------------- live run ----------------
 function seriesOf(f){return SER.map(p=>{let v; try{v=f(p)}catch(e){v=null} return [p.t, v==null||isNaN(v)?null:+v];});}
@@ -794,31 +797,30 @@ function runWindow(){const sp=(RUN&&RUN.spec)||{}; const t0=(RUN&&RUN.started)||
   if(RUN&&RUN.ended) return [t0, Math.max(RUN.ended, last)];
   // live: the axis grows with the run (at least 2 min, never past the planned end) so early data is readable
   return [t0, Math.min(plan, Math.max(t0+120, last+20))];}
-function emptyLive(){const nxt=(LBL.schedule||{}).loadlab;return `<div class="card empty">Nothing running.${nxt?` Next scheduled test: ${esc(nxt)}.`:''} Start a test on the left, or open a past one below.</div>`;}
+function emptyLive(){return `<div class="card empty">No recorded run is selected. ${RUNS===null?'Run history is currently unavailable.':'Choose a run from the history below.'}${!SOURCE_READ_ONLY&&CAT&&!CAT.read_only?' Custom test controls are in Advanced.':''} Missing run evidence is not a pass.</div>`;}
 function renderLive(){
   if(!RUN){$('live').innerHTML=emptyLive(); $('stop').style.display='none'; return;}
   const st=RUN.state, sum=RUN.summary, sp=RUN.spec||{}; const [t0,t1]=runWindow(); const now=Date.now()/1000;
   const planned=(+sp.warmup_s||0)+(+sp.duration_s||0)+(+sp.recovery_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
   const col=stateColor(st,sum); LEGEND=ACTIVE.includes(st)?'now':'peak';
-  $('stop').style.display=ACTIVE.includes(st)&&!(CAT&&CAT.read_only)?'':'none';
+  $('stop').style.display=ACTIVE.includes(st)&&CAT&&!CAT.read_only&&!SOURCE_READ_ONLY?'':'none';
   try{if(history&&history.replaceState){const q=new URLSearchParams(location.search);q.set('source',SOURCE);q.set('run',RUN.id);history.replaceState(null,'','/loadlab?'+q.toString());}}catch(e){}
-  let h=`<div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} of ${dur(planned)}</span></div>`+
+  let h=`<div class=run-hero><div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} elapsed · ${dur(planned)} planned</span></div>`+
     `<div class=prog><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></div>`+
     `<p class=summary id=llsum>${runSummary()}</p>`+
-    `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load · ${sp.recovery_s||0} s separately measured post-load recovery${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div>`;
-  if(RUN.error)h+=`<div class=err style="display:block">${esc(codeWords(RUN.error))}</div>`;
-  if(sum&&(sum.verdict_reasons||[]).length)h+=`<details class=card style="margin:12px 0" ${OPENS.raw?'open':''} ontoggle="OPENS.raw=this.open"><summary style="padding:12px">Saved gate reasons and probe diagnostics (${sum.verdict_reasons.length})</summary><pre style="padding:12px;max-height:400px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({verdict_reasons:sum.verdict_reasons,state_loss:sum.state_loss,state_loss_detail:sum.state_loss_detail,why:sum.why,checks:sum.checks},null,2))}</pre></details>`;
+    `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load · ${sp.recovery_s||0} s separately measured post-load recovery${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div>${runAttention()}</div>`;
+  h+=`<div class="section-head mt"><h2>Checks in this run</h2><p>Task grades and repeated check attempts are local to this run. Timeline strips show recorded observations; gaps are not proof of health.</p></div><div class="card scroll" id=board></div>`;
+  if(sum&&(sum.verdict_reasons||[]).length)h+=`<details ${keep('raw')}><summary>Saved gate reasons and probe diagnostics (${sum.verdict_reasons.length})</summary><pre style="padding:16px;max-height:400px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({verdict_reasons:sum.verdict_reasons,state_loss:sum.state_loss,state_loss_detail:sum.state_loss_detail,why:sum.why,checks:sum.checks},null,2))}</pre></details>`;
   if(sum){const Ls=sum.load||{}, sl=nLoss(sum.state_loss);
-    h+=`<div class=stats>`+
-      stat('Tracked API requests/s',esc(Ls.achieved_ops_s??'—'),'Ctx.req calls; raw file/edge transfers are separate generator evidence')+
-      stat(term('Terminal refusals','refused (try again)'),esc(Ls.shed_pct??'—')+'%','final HTTP 429/503 responses; earlier refused retry attempts are not counted')+
-      stat('Tracked API errors',esc(Ls.err_pct??'—')+'%','final transport/server errors; not all retries or correctness failures',(+Ls.err_pct>0)?ST.crit:'')+
-      stat('State-loss signals',esc(sl),'instrument reports; older probe classifications need independent review',sl?ST.crit:'')+
-      stat('Left behind',sum.leaked==null?'unknown':esc(nLoss(sum.leaked)),'sandboxes not cleaned up; unknown is not a clean result',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
-      stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'observed whole-run peak; CPU alone does not identify a bottleneck')+`</div>`;}
-  h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
-  if(sum)h+=`<details ${keep('measurement-evidence')}><summary>Recorded measurement evidence · requests, retries, load, workflows and recovery</summary><div style="padding:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div></details>`;
-  h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
+    h+=`<details ${keep('run-metrics')}><summary>Run measurements · traffic, errors and cleanup</summary><div class=metric-details><div class=stats>`+
+      stat('Tracked API requests per second',esc(Ls.achieved_ops_s??'unavailable'),'Completed Ctx.req calls per second; raw file/edge transfers are separate. This is not validated goodput.')+
+      stat('Final requests refused',Ls.shed_pct==null?'unavailable':esc(Ls.shed_pct)+'%','Share ending in HTTP 429/503; earlier refused retry attempts are excluded.')+
+      stat('Final requests with errors',Ls.err_pct==null?'unavailable':esc(Ls.err_pct)+'%','Share ending in transport/server errors; excludes earlier retries and correctness failures.',(+Ls.err_pct>0)?ST.crit:'')+
+      stat('Reported state-loss signals',sum.state_loss==null?'unavailable':esc(sl),'Instrument reports, not confirmed process or memory loss; inspect the saved probe evidence.',sl?ST.crit:'')+
+      stat('Sandboxes left after cleanup',sum.leaked==null?'unavailable':esc(nLoss(sum.leaked)),'Recorded remaining sandbox count; unavailable is not a clean result.',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
+      stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'unavailable'),'Observed whole-run peak, not an average; CPU alone does not identify a bottleneck.')+`</div></div></details>`;
+    h+=`<details ${keep('measurement-evidence')}><summary>Measurement method · requests, retries, load and recovery</summary><div style="padding:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div></details>`;}
+  h+=`<details ${keep('charts')}><summary>Telemetry timelines · traffic, latency and host pressure</summary><div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div></details>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
     const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';
     h+=`<details ${keep('req')}><summary>Requests by kind <span class=sub>${ops2.length} kinds · successful ones only</span></summary><div class=scroll><table><thead><tr><th>Kind of request</th><th class=n>How many</th><th class=n title="half were faster">Typical</th><th class=n title="1 in 100 was slower">Slowest 1%</th><th class=n>Slowest</th></tr></thead><tbody>`+
@@ -829,8 +831,8 @@ function renderLive(){
       `<details ${keep('peaks')}><summary>Busiest moments <span class=sub>${pk.window==='whole run'?'whole test':esc(pk.window||'')} · control plane delay peaked at ${esc(pk.cp_loop_lag_ms??'—')} ms</span></summary>`+
       (Object.keys(ph).length?`<div class=scroll><table><thead><tr><th>Host</th><th class=n>CPU</th><th class=n>Memory</th><th class=n title="time spent waiting for the disk">Disk wait</th><th class=n>Disk busy</th><th class=n>Sandboxes</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>`<tr><td class=mono>${esc(hh)}</td><td class=n style="${(v.cpu||0)>=.9?'color:var(--bad)':''}">${pc(v.cpu)}</td><td class=n>${pc(v.mem_used)}</td><td class=n>${pc(v.iowait)}</td><td class=n>${pc(v.disk_busy)}</td><td class=n>${esc(v.vms??'—')}</td></tr>`).join('')+`</tbody></table></div>`:
         `<div class=empty style="padding:16px;${sum.host_access===false?'color:var(--warn)':''}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'No host numbers recorded.')}</div>`)+`</details>`;}
-  h+=`<details ${keep('ev')}><summary>Everything that happened, in order <span class=sub id=evn></span></summary><div class=ev id=evlog></div></details>`;
-  $('live').innerHTML=h;
+  h+=`<details ${keep('ev')}><summary>Recorded event log <span class=sub id=evn></span></summary><div class=ev id=evlog></div></details>`;
+  replacePanel('live',h);
   const marks=[]; const lon=RUN.running_since||RUN.warmup_until; if(lon)marks.push({t:lon,label:'load starts'});
   EVT.filter(e=>e.kind==='fault'||e.kind==='inject').forEach(e=>marks.push({t:e.t,label:genName(e.name)||'fault'}));
   EVT.filter(e=>e.kind==='phase'&&e.state==='recovering').forEach(e=>marks.push({t:e.t,label:'pressure stopped · recovery'}));
@@ -842,10 +844,10 @@ function renderLive(){
   drawChart('c_load',{title:'Tracked API requests per second',cap:'Completed Ctx.req calls. Raw file/edge transfers have separate generator evidence; this is not total platform traffic.',unit:'per second',t0,t1,marks,series:[{name:'tracked',color:PAL[0],pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
   const sheds=keysOf(p=>p.load.shed_s), sv={}; for(const p of SER)for(const [k,v] of Object.entries((p.load&&p.load.shed_s)||{}))sv[k]=(sv[k]||0)+(+v||0);
   const sTop=sheds.sort((a,b)=>(sv[b]||0)-(sv[a]||0)).slice(0,2), sRest=sheds.filter(k=>!sTop.includes(k));
-  drawChart('c_shed',{title:'Refused and failed requests',cap:'Refused = "busy, try again" (clients retry). Failed = an error. Both should stay near 0.',unit:'per second',agg:'max',t0,t1,marks,series:sTop.map((k,i)=>({name:'refused ('+k+')',color:ST.warn,dash:i>0,pts:seriesOf(p=>p.load.shed_s[k])}))
+  drawChart('c_shed',{title:'Refused and failed requests',cap:'Recorded refusal and error rates, per second. Refusals can trigger retries; these series are not a count of failed user tasks.',unit:'per second',agg:'max',t0,t1,marks,series:sTop.map((k,i)=>({name:'refused ('+k+')',color:ST.warn,dash:i>0,pts:seriesOf(p=>p.load.shed_s[k])}))
     .concat(sRest.length?[{name:'refused, other',color:PAL[3],pts:sumOf(sRest,p=>p.load.shed_s)}]:[]).concat([{name:'failed',color:ST.crit,pts:seriesOf(p=>p.load.err_s)}])});
   const lk=keysOf(p=>Object.assign({},p.load.p99_ms,p.load.p50_ms)); const lops=lk.sort((a,b)=>(vol[b]||0)-(vol[a]||0)).slice(0,2);
-  drawChart('c_lat',{title:'Response time',cap:'Solid: the slowest 1 in 100 answers. Dashed: a typical answer. Lower is better; the scale grows by ×10 per line.',unit:'ms',log:1,agg:'max',t0,t1,marks,series:lops.flatMap((o,i)=>[{name:opName(o)+', slowest 1%',color:PAL[i+1],pts:seriesOf(p=>p.load.p99_ms[o])},{name:'typical',color:PAL[i+1],dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
+  drawChart('c_lat',{title:'Request response time',cap:'Solid: recorded 99th percentile (99% at or below). Dashed: median (50% at or below). These are interval measurements, not a whole-run percentile; vertical scale is logarithmic.',unit:'ms',log:1,agg:'max',t0,t1,marks,series:lops.flatMap((o,i)=>[{name:opName(o)+', p99',color:PAL[i+1],pts:seriesOf(p=>p.load.p99_ms[o])},{name:'median',color:PAL[i+1],dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
   const lastP=SER[SER.length-1]||{}; const noHost=RUN.host_access===false||(sum&&sum.host_access===false)||lastP.host_access===false;
   const hnote=RUN.host_note||(sum&&sum.host_note)||'no host access on this target';
   const hosts=noHost?[]:keysOf(p=>p.host);
@@ -857,7 +859,7 @@ function renderLive(){
   if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>Network traffic</span><span class=sub>MB per second</span></div><div class=empty style="padding:24px 8px">Not measured: ${esc(hnote)}</div>`;}
   else if(hosts.length<=2) drawChart('c_net',{title:'Network traffic',cap:'Data in (solid) and out (dashed) of each host.',unit:'MB per second',t0,t1,series:hosts.flatMap((hh,i)=>[{name:hh+' in',color:PAL[i],pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:'out',color:PAL[i],dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
   else drawChart('c_net',{title:'Network traffic',cap:'Data in (solid) and out (dashed), all hosts together.',unit:'MB per second · '+hosts.length+' hosts',t0,t1,series:[{name:'in',color:PAL[0],pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_rx_mbs])))},{name:'out',color:PAL[0],dash:1,pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_tx_mbs])))}]});
-  drawChart('c_lag',{title:'Control plane delay',cap:'How long the API servers took to get to new work. Under 50 ms is healthy; spikes slow every request.',unit:'ms',agg:'max',t0,t1,marks,series:[{name:'delay',color:PAL[0],pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
+  drawChart('c_lag',{title:'Control plane event-loop delay',cap:'Recorded event-loop scheduling delay in milliseconds; not end-to-end request latency or a correctness verdict.',unit:'ms',agg:'max',t0,t1,marks,series:[{name:'delay',color:PAL[0],pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
   drawChart('c_db',{title:'Database connections in use',cap:'Connections the control plane holds open. Hitting its limit makes requests queue.',unit:'connections',t0,t1,series:[{name:'in use',color:PAL[0],pts:seriesOf(p=>p.cp.db_conns)}]});
   renderBoard(t0,t1); renderEvents();}
 function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.summary; const rows=[];
@@ -898,20 +900,22 @@ async function refreshRun(){if(!SEL){renderLive();return;}
     if(s)ingestSeries(s); if(e)ingestEvents(e);}
   catch(x){if(x.status===404){SEL=null;RUN=null;}}
   renderLive();}
-async function stopRun(){if((CAT&&CAT.read_only)||!SEL||!confirm('Stop this test? Its sandboxes are cleaned up either way.'))return; try{await post('runs/'+encodeURIComponent(SEL)+'/stop');}catch(x){alert('Could not stop: '+x.message);} refreshRun();}
+async function stopRun(){if(SOURCE_READ_ONLY||!CAT||CAT.read_only||!SEL||!confirm('Stop this test? Cleanup will be attempted; inspect its recorded result afterward.'))return; try{await post('runs/'+encodeURIComponent(SEL)+'/stop');}catch(x){alert('Could not stop: '+x.message);} refreshRun();}
 
 // ---------------- history + compare ----------------
 async function loadRuns(){try{const r=await api('runs?limit=200'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
 function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The Load Lab engine is not answering; past tests will show when it is back.</div>';return;}
-  if(!RUNS.length){$('hist').innerHTML='<div class=empty>No tests yet. The nightly load battery adds one every night.</div>';return;}
-  $('hist').innerHTML=`<table><thead><tr><th></th><th>Result</th><th>Test</th><th>Where</th><th>Started</th><th>Users' work</th><th class=n>Checks</th><th class=n title="tracked Ctx.req calls per second · share refused (try again)">Tracked req/s · refused</th></tr></thead><tbody>`+
-   RUNS.map(r=>{const s=r.summary||{}; const g=s.grades||{}; const ck=Object.values(s.checks||{}); const cp=ck.reduce((a,c)=>a+(c.pass|0),0), cf=ck.reduce((a,c)=>a+(c.fail|0),0);
-    return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}" title="${esc(r.error||'')}"><td style="width:28px"><input type=checkbox data-cmp="${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
-     `<td style="white-space:nowrap">${dot(stateColor(r.state,r.summary))} <span style="margin-left:4px">${esc(stateLabel(r.state,r.summary))}</span></td><td title="${esc(labelOf(r))}"><div class=hl>${esc(labelOf(r))}</div>${cid(r.id)}</td>`+
-     `<td>${esc(tgtName(r.target||''))}</td><td class=sub style="white-space:nowrap">${r.started?new Date(r.started*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—'}</td>`+
-     `<td><span style="display:inline-flex;gap:4px;flex-wrap:wrap">${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}">${esc(wfName(w))}: ${esc(lc(gradeName(v)))}</span>`).join('')||'<span class=sub>—</span>'}</span></td>`+
-     `<td class=n style="white-space:nowrap">${ck.length?`${cp} <span class=sub>passed</span> · <span style="${cf?'color:var(--bad)':''}">${cf}</span> <span class=sub>failed</span>`:'<span class=sub>—</span>'}</td><td class=n style="white-space:nowrap">${(()=>{const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;return o==null&&sh==null?'<span class=sub>—</span>':`${esc(o??'—')} · ${esc(sh??'—')}%`;})()}${nLoss(s.state_loss)?`<div style="color:var(--bad);font-size:12px">${nLoss(s.state_loss)} state-loss signals</div>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
-  document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute('data-cmp'))return; select(tr.getAttribute('data-r'));});
+  if(!RUNS.length){$('hist').innerHTML='<div class=empty>No recorded runs are available from this source. Required loads remain unproven until evidence is recorded.</div>';return;}
+  replacePanel('hist',`<table class=history-table><thead><tr><th style="width:44px"><span class=sub>Pick</span></th><th style="width:24%">Run status</th><th>Recorded run and user tasks</th><th style="width:23%">Check attempts / traffic</th></tr></thead><tbody>`+
+   RUNS.map(r=>{const s=r.summary||{},g=s.grades||{},ck=Object.values(s.checks||{}),cp=ck.reduce((a,c)=>a+(c.pass|0),0),cf=ck.reduce((a,c)=>a+(c.fail|0),0);
+    const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;
+    return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}"><td><input type=checkbox aria-label="Compare ${esc(labelOf(r))}" data-cmp="${esc(r.id)}" data-focus="compare-${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
+     `<td>${dot(stateColor(r.state,r.summary))} ${esc(stateLabel(r.state,r.summary))}${r.error?`<div class=history-evidence style="color:var(--bad)">${esc(brief(failWords(r.error)))}</div>`:''}${nLoss(s.state_loss)?`<div class=history-evidence style="color:var(--bad)">${nLoss(s.state_loss)} reported state-loss signals</div>`:''}</td>`+
+     `<td><button type=button class=history-open data-open="${esc(r.id)}" data-focus="run-${esc(r.id)}" ${r.id===SEL?'aria-current=true':''}>${esc(labelOf(r))}</button>${cid(r.id)}<div class=history-meta>${esc(tgtName(r.target||''))} · ${r.started?esc(new Date(r.started*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})):'start time unavailable'}</div>`+
+     `<div class=history-evidence>${Object.entries(g).map(([w,v])=>`${esc(wfName(w))}: <span class="${gradeCls(v)}">${esc(lc(gradeName(v)))}</span>`).join('<br>')||'Task results unavailable'}</div></td>`+
+     `<td><div>${ck.length?`${cp} passed · <span style="${cf?'color:var(--bad)':''}">${cf} failed</span> attempts`:'Check results unavailable'}</div><div class=history-meta>${o==null?'Request rate unavailable':esc(o)+' tracked requests/s'}<br>${sh==null?'Refusal share unavailable':esc(sh)+'% final requests refused'}</div></td></tr>`;}).join('')+`</tbody></table>`);
+  document.querySelectorAll('#hist [data-open]').forEach(button=>button.onclick=()=>select(button.getAttribute('data-open')));
+  document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target?.closest('button,input,a,details'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}
 const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Reported state-loss signals',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
@@ -934,25 +938,37 @@ async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class
   catch(x){$('cmpout').innerHTML=`<div class=err style="display:block">Could not compare: ${esc(x.message)}</div>`;}}
 
 // ---------------- boot ----------------
-async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`${dot(CAT.mock?ST.warn:ST.good)}Load Lab · ${CAT.mock?'practice data, not a real engine':'engine ready'}`;
+let BUILDER_SIGNATURE='';
+async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`${dot(CAT.mock?ST.warn:ST.good)}${CAT.mock?'Practice data · not measured evidence':'Evidence connected'}${SOURCE_READ_ONLY||CAT.read_only?' · read-only':''}`;
    if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}
    $('recovery').disabled=LIM('max_recovery_s')==null;$('recoveryhint').textContent=LIM('max_recovery_s')==null?'This producer has no recovery instrument; missing evidence is not a pass.':'Recovery is measured separately; it cannot erase stress failures.';}
-  catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Load Lab · engine not answering (${esc(x.message)})`;}
-  BenchEvidence.mountBenchmark($('benchmark'),CAT?.benchmark,{sourceId:SOURCE,sourceLabel:$('source').selectedOptions[0]?.textContent||SOURCE});
-  renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderScenario(); renderStart();}
+  catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Evidence unavailable (${esc(x.message)})`;}
+  const writable=CAT&&!CAT.read_only&&!SOURCE_READ_ONLY;
+  $('builder').style.display=writable?'':'none';
+  if(!writable)$('stop').style.display='none';
+  BenchEvidence.mountBenchmark($('benchmark'),CAT?.benchmark,{view:'loads',sourceId:SOURCE,sourceLabel:$('source').selectedOptions[0]?.textContent||SOURCE});
+  const signature=CAT?JSON.stringify([CAT.generators,CAT.workflows,CAT.checks,CAT.presets,CAT.scenario_matrix,CAT.limits]):'';
+  if(writable&&(!BUILDER_READY||signature!==BUILDER_SIGNATURE)){
+   const active=document.activeElement,inside=active&&$('builder').contains(active);
+   const focus=inside?{id:active.id,tag:active.tagName,attrs:[...active.attributes].filter(x=>x.name.startsWith('data-')).map(x=>[x.name,x.value]),start:active.selectionStart,end:active.selectionEnd}:null;
+   renderTargets();renderGenPicker();renderGens();renderWfs();renderChecks();renderPresets();renderScenario();BUILDER_READY=true;BUILDER_SIGNATURE=signature;
+   const replacement=focus?.id?$(focus.id):focus?.attrs.length?[...$('builder').querySelectorAll(focus.tag)].find(el=>focus.attrs.every(([key,value])=>el.getAttribute(key)===value)):null;
+   if(replacement){replacement.focus({preventScroll:true});if(focus.start!=null&&replacement.setSelectionRange)try{replacement.setSelectionRange(focus.start,focus.end)}catch(_error){}}
+  }else if(writable)renderTargets();
+  renderStart();}
 async function loadSources(){
   const config=await api('sources');
   const sources=config.sources||[];
   const requested=new URLSearchParams(location.search).get('source')||config.default;
   const selected=sources.find(s=>s.id===requested);
   if(!selected)throw new Error('Unknown evidence source');
-  SOURCE=selected.id;
+  SOURCE=selected.id;SOURCE_READ_ONLY=!!selected.read_only;
   $('source').innerHTML=sources.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
   $('source').value=SOURCE;
-  $('sourcehint').textContent=selected.read_only?'Live evidence · read-only · historical results keep their original instrument':'Existing results and test controls';
+  $('sourcehint').textContent=selected.read_only?'Read-only recorded evidence · no test scheduling or stop controls':'Recorded evidence · custom test controls available in Advanced';
   $('source').onchange=()=>{const q=new URLSearchParams(location.search);q.set('source',$('source').value);q.delete('run');location.assign('/loadlab?'+q.toString());};
 }
-async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null);return;}
+async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null,{view:'loads'});return;}
   await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem(selectionKey())}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
   if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}

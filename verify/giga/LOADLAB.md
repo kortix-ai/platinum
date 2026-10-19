@@ -516,6 +516,16 @@ minimum observed admission gap was 10.104 seconds. Its wrong-context negative
 control again recorded zero births and zero cleanup residue. Admission is not
 execution, a full-bank pass, or an optimization verdict.
 
+The first corrected API-read run (`ll-20261019T221722-45da`) persisted 12
+executed cases: four local passes, six failures and two errors. All six failure
+receipts explicitly recorded HTTP429 `rate_limited`. This proves refusal, not
+file corruption or a new platform bug. Family quarantine still blocks cleanup
+qualification despite zero reported remaining sandboxes and snapshots.
+The observed cohort therefore has zero all-load passes, six failed cases and
+522 unproven cases; it is not a 528-case pass. The default native panel source
+now follows this corrected cohort; the earlier C7 diagnostic remains retained
+through the separate campaign evidence source.
+
 Catalog evidence also exposes the five case families, all eight load rows,
 bounded actual failure examples and typed diagnostic metric rows. Every metric
 states its unit, measured window, meaning and qualification. Request completion
@@ -533,14 +543,25 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 - `events.jsonl`, `summary.json`;
 - `giga.jsonl`: raw result rows, so `giga.py report` works on a run.
 
-## Panel page ("Load Lab" tab)
+## Panel evidence views
 
-- **Shared baseline first:** configuration definitions, native definitions and
-  actual executed/passed/failed/unproven cases are separate. Additive features
-  and technical references are collapsed. The complete registered Giga catalog
-  remains available below, including load/continuity definitions.
-  `catalog.checks` remains the feature/API
-  subset accepted by the builder. Neither count means those definitions passed.
+- **Overview (`/#overview`):** latest cohort outcomes, leading failure families,
+  required-load coverage and the separately gated optimization objective.
+  Operations health is not presented as benchmark correctness.
+- **Tests (`/#tests`):** the five native oracle families explain what is compared.
+  Defined, executed, all-load passed, failed and unproven cases stay distinct;
+  wider feature references and registered definitions are available in disclosures.
+  `catalog.checks` remains the feature/API subset accepted by the advanced builder.
+- **Loads (`/loadlab`):** eight required conditions show attempt state, local
+  outcomes and qualification separately. Recorded metrics expose meaning, unit,
+  window and scope in details. Throughput is not correctness goodput. Detailed
+  run evidence remains accessible; custom construction is advanced and unavailable
+  on read-only sources.
+- **Evaluations (`/#eval`):** historical evaluator replay and actual paired
+  candidate ratings are separate from native correctness and its objective.
+  Replay sensitivity does not establish live A/A calibration or statistical power.
+- **Operations:** existing health, findings, changes, test-machine views and
+  operational detail deep links remain accessible outside the primary evidence story.
 - **Campaign coverage:** `catalog.campaign` reads the latest recorded manifest and
   its exact run receipts, not a truncated history page. It separates planned/accepted
   runs, distinct selected/excluded checks, and proven/failed/unproven check IDs.
@@ -554,8 +575,8 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   Legacy/unavailable measurements never become healthy zeros.
   File-journey pass/fail/skip/error observations are shown separately from successful
   checkpoint counters: a refused fork/clone can fail a journey without a byte mismatch.
-- **Production smoke:** the small production probe subset has its own label below
-  the benchmark inventory. Its pass ratio is not the total test catalog or campaign coverage.
+- **Production smoke:** the small production probe subset retains its own label.
+  Its pass ratio is not the total test catalog or campaign coverage.
 
 - **Evidence sources:** `GET /loadlab/api/sources` advertises configured datasets without
   exposing engine URLs or credentials. Requests use `/loadlab/api/source/<id>/<path>`.

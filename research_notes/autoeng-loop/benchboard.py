@@ -180,15 +180,15 @@ html,body{background:var(--bg)}
 body{margin:0;color:var(--fg);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
 a{color:var(--fg);text-decoration:none}a:hover{text-decoration:underline}
 header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.9);border-bottom:1px solid var(--line)}
-.bar{max-width:1280px;margin:0 auto;padding:0 24px;height:52px;display:flex;align-items:center;gap:12px}
+.bar{max-width:1200px;margin:0 auto;padding:0 24px;min-height:56px;display:flex;align-items:center;gap:12px}
 .brand{font-weight:600;font-size:14px;letter-spacing:-.01em}
 .env{font-size:12px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 8px}
 .upd{margin-left:auto;color:var(--dim);font-size:12px}
-nav{max-width:1280px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto}
-nav a{color:var(--mut);font-size:13px;padding:8px 8px 10px;border-bottom:1px solid transparent;white-space:nowrap}
+nav{max-width:1200px;margin:0 auto;padding:0 16px;display:flex;gap:4px;align-items:stretch;flex-wrap:wrap}
+nav a,nav>details>summary{color:var(--mut);font-size:14px;padding:10px 8px;border-bottom:2px solid transparent;white-space:nowrap}
 nav a:hover{color:var(--fg);text-decoration:none}
 nav a.on{color:var(--fg);border-bottom-color:var(--fg)}
-main{max-width:1280px;margin:0 auto;padding:24px}
+main{max-width:1200px;margin:0 auto;padding:28px 24px 64px}
 section.tab{display:none}section.tab.on{display:block}
 h2{font-size:14px;font-weight:600;margin:0}
 .h{display:flex;align-items:baseline;gap:12px;margin:32px 0 6px;flex-wrap:wrap}.tab>.h:first-child{margin-top:0}
@@ -249,17 +249,32 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 svg{display:block;width:100%}
 .scroll{overflow-x:auto}
 .note{color:var(--dim);font-size:12px;padding:0 16px 16px;line-height:1.6}
+nav>details{position:relative;margin:0;border:0;background:transparent}
+nav>details>summary{list-style:none;border-radius:0}
+nav>details>summary::after{content:"⌄";margin-left:8px;float:none}
+nav>details[open]>summary{border-bottom:2px solid var(--line)}
+.ops-menu{position:absolute;right:0;top:100%;min-width:200px;padding:6px;background:var(--card);border:1px solid var(--ring);border-radius:var(--r);box-shadow:0 12px 30px #0009}
+.ops-menu a{display:block;border:0;border-radius:4px;padding:10px 12px}.ops-menu a.on{background:#18181b}
+.page-intro{margin:0 0 24px;max-width:780px}.eyebrow{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px}
+h1{font-size:clamp(26px,4vw,34px);font-weight:600;letter-spacing:-.035em;line-height:1.2;margin:0 0 10px}
+.page-intro p{color:var(--mut);margin:0;line-height:1.65}.section-gap{margin-top:28px}
+.evidence-status{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:18px;margin-bottom:16px}.evidence-status p{margin:6px 0 0;color:var(--mut)}
+.tech-body{padding:16px}.tech-body>details:first-child{margin-top:0}.tech-body pre{overflow-wrap:anywhere;white-space:pre-wrap;font:12px/1.6 var(--mono)}
+a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-visible{outline:2px solid var(--run);outline-offset:3px}
+.kpi[aria-expanded=true]{border-color:#71717a}
+@media(max-width:520px){.bar{flex-wrap:wrap;gap:6px 10px;padding-top:10px;padding-bottom:10px}.upd{font-size:11px}.env{font-size:11px}nav{gap:0}nav a,nav>details>summary{font-size:13px;padding:10px 7px}.page-intro{margin-bottom:20px}.ops-menu{right:0;min-width:185px}.tech-body{padding:12px}.stats{gap:18px}.cid{white-space:normal;overflow-wrap:anywhere}}
 @media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}nav{padding:0 8px}.trunc{max-width:180px}}
 </style></head><body>
-<header><div class=bar><span class=brand>Platinum</span><span class=env id=env>—</span><span class=upd id=upd>loading…</span></div>
-<nav id=nav><a href="#overview" data-t=overview>Overview</a><a href="#findings" data-t=findings>Findings</a><a href="#wins" data-t=wins>Changes</a><a href="#eval" data-t=eval>Checks</a><a href="/loadlab" id=ll>Load Lab</a><a href="#twin" data-t=twin>Test machine</a></nav></header>
+<header><div class=bar><span class=brand>Platinum</span><span class=env id=env>Benchmark evidence</span><span class=upd id=upd role=status>Fetching panel data…</span></div>
+<nav id=nav aria-label="Primary navigation"><a href="#overview" data-t=overview>Overview</a><a href="#tests" data-t=tests>Tests</a><a href="/loadlab" id=ll>Loads</a><a href="#eval" data-t=eval>Evaluations</a><details id=operations-nav><summary>Operations</summary><div class=ops-menu><a href="#operations" data-t=operations>Production health</a><a href="#findings" data-t=findings>Findings</a><a href="#wins" data-t=wins>Changes</a><a href="#twin" data-t=twin>Test machine</a></div></details></nav></header>
 <main>
-<section class=tab id=tab-overview>
- <div class="card pad" id=benchmark-overview style="margin-bottom:16px">Loading shared benchmark baseline…</div>
- <details style="margin-bottom:16px"><summary>Technical benchmark inventory · definitions, not run results</summary><div class=pad id=inventory>Loading the complete benchmark inventory…</div></details>
- <details style="margin-bottom:16px"><summary>Historical correctness campaign · separate from the new native bank</summary><div class=pad id=campaign>Loading campaign receipts…</div></details>
- <details style="margin-bottom:16px"><summary>Independent measurement receipts · actual recorded metrics</summary><div class=pad id=measurements>Loading detailed measurement receipts…</div></details>
- <div class=h><h2>Production smoke subset and live health</h2><span class=s>Separate from the full benchmark inventory above</span></div>
+<section class=tab id=tab-overview aria-label="Benchmark overview">
+ <div class=page-intro><div class=eyebrow>Benchmark / decision</div><h1>What the evidence proves.</h1><p>Correctness first. See the observed outcome, what blocks a score, and which load conditions still need evidence.</p></div>
+ <div id=benchmark-overview>Loading benchmark evidence…</div>
+</section>
+<section class=tab id=tab-operations aria-label="Production operations">
+ <div class=page-intro><div class=eyebrow>Operations / separate evidence</div><h1>Production health.</h1><p>Production smoke, rollout and machine telemetry are operational context. They do not certify the native benchmark bank or its correctness gate.</p></div>
+ <div class=h><h2>Live health and rollout</h2><span class=s>Each source keeps its own measurement time</span></div>
  <div class=kpis>
   <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts, last 24 h</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
    <div class=x>Share of new sandboxes on production that failed to start. Healthy: under 0.5%. Over 1% raises an alert.</div></button>
@@ -280,19 +295,27 @@ svg{display:block;width:100%}
 <section class=tab id=tab-findings><div class=h><h2>Findings</h2><span class=s id=fd_s></span></div><p class=lead id=fd_about></p><div class=legend id=fd_leg></div><div id=fd_chips class=chips></div><div id=findlist></div></section>
 <section class=tab id=tab-wins><div class=h><h2>Changes on their way to users</h2><span class=s id=wins_s></span></div>
  <p class=lead>Every change that made Platinum faster or fixed a problem, from its speed test to production. A change ships in steps: merged, then <span class=term title="A copy of production used to try a release before customers get it.">staging</span>, then production; host changes then go through a 24-hour <span class=term id=t_canary>trial on one host</span>.</p><div id=winlist></div></section>
-<section class=tab id=tab-eval>
- <div class="card pad" id=benchmark-checks style="margin-bottom:16px">Loading shared benchmark baseline…</div>
- <div class=h><h2>Does Platinum do what it promises?</h2><span class=s id=giga_s></span></div>
- <p class=lead>Historical scheduled correctness checks below are separate from the native bank above. Production runs only a small smoke subset every 15 min, not the full catalog. A legacy or smoke pass cannot certify newly added definitions.</p><div id=giga></div>
- <details><summary>Failing now <span class=dim id=gf_n></span></summary><div class=scroll id=giga_fail></div></details>
- <details><summary>Results by area <span class=dim id=gc_n></span></summary><div class=scroll id=giga_cat></div></details>
- <details><summary>Start times <span class=dim id=gs_n></span></summary><div class=scroll id=giga_sk></div></details>
- <div class=h><h2>Does the evaluator reject bad evidence?</h2><span class=s id=meta_eval_s></span></div>
+<section class=tab id=tab-tests aria-label="Benchmark tests">
+ <div class=page-intro><div class=eyebrow>Benchmark / correctness</div><h1>What is tested, and what passed.</h1><p>Read oracle families before individual variations. A case is passed only with valid evidence across all eight required loads; definitions and local passes are not completed coverage.</p></div>
+ <div id=benchmark-tests>Loading test evidence…</div>
+ <details id=scheduled-tests class=section-gap><summary>Scheduled and production smoke checks · separate from native benchmark coverage <span class=dim id=giga_s></span></summary><div class=tech-body>
+  <p class=lead>These are actual historical scheduled results. Production runs only a small smoke subset every 15 min, not the native catalog. A legacy or smoke pass cannot certify newly added definitions; recorded results may be stale.</p><div id=giga></div>
+  <details id=scheduled-failures><summary>Recorded failures <span class=dim id=gf_n></span></summary><div class=scroll id=giga_fail></div></details>
+  <details id=scheduled-areas><summary>Results by area <span class=dim id=gc_n></span></summary><div class=scroll id=giga_cat></div></details>
+  <details id=scheduled-starts><summary>Start times <span class=dim id=gs_n></span></summary><div class=scroll id=giga_sk></div></details>
+ </div></details>
+ <details id=technical-inventory><summary>Technical registry · definitions, not run results</summary><div class=tech-body id=inventory>Loading the complete benchmark inventory…</div></details>
+ <details id=historical-campaign><summary>Historical correctness campaign · separate from the native bank</summary><div class=tech-body id=campaign>Loading campaign receipts…</div></details>
+ <details id=measurement-receipts><summary>Independent measurement receipts · actual recorded metrics</summary><div class=tech-body id=measurements>Loading detailed measurement receipts…</div></details>
+</section>
+<section class=tab id=tab-eval aria-label="Evaluator evidence">
+ <div class=page-intro><div class=eyebrow>Evaluations / trust and comparison</div><h1>Can we trust the evaluation?</h1><p>Two different questions: does the evaluator reject bad evidence, and what did paired candidate ratings actually observe? Neither replaces the native correctness gate.</p></div>
+ <div class=h><h2>Evaluator self-check</h2><span class=s id=meta_eval_s></span></div>
  <div id=meta_eval></div>
- <div class=h><h2>Speed ratings</h2><span class=s id=lb_s></span></div>
- <p class=lead>Each candidate change is timed against production's version on the test machine, in alternating rounds so both see the same conditions. The number is a <span class=term id=t_score>user-weighted speed score</span>: how much less users would wait.</p>
+ <div class=h><h2>Paired candidate ratings</h2><span class=s id=lb_s></span></div>
+ <p class=lead>Recorded candidate and reference timings from alternating rounds on the test machine. The <span class=term id=t_score>user-weighted speed score</span> belongs to this historical rating protocol, not the native benchmark's gated worst-load objective.</p>
  <div id=lb></div>
- <details><summary>How the speed score works</summary><div class=note id=lbhow style="padding-top:12px"></div></details>
+ <details id=rating-method><summary>Rating method, gates and scope</summary><div class=note id=lbhow style="padding-top:12px"></div></details>
 </section>
 <section class=tab id=tab-twin>
  <div class=h><h2>Timing production's own code</h2><span class=s id=suite_s></span></div>
@@ -426,7 +449,7 @@ function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D
 const SRC={pw:'Failed starts',d_syn:'Production smoke subset',d_can:'Trial',d_dev:'Development deploy','#twin':'Test machine','#wins':'Changes'};
 function goTo(go){const i=go.indexOf('#'),t=i<0?go:go.slice(0,i),anchor=i<0?null:go.slice(i+1);
  if(!t){location.hash=anchor;return;}
- OPEN=t;try{history.replaceState(null,'','#overview:'+t);}catch(e){}renderOverview();
+ OPEN=t;try{history.replaceState(null,'','#operations:'+t);}catch(e){}show('operations');renderOperations();enhanceRows();
  const el=anchor?$(anchor):$(t);if(el&&el.scrollIntoView)el.scrollIntoView({block:'start',behavior:'smooth'});}
 function canary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{});
  if(wn.canary)return wn.canary;
@@ -437,7 +460,7 @@ function canary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{});
 const left=t=>{const m=Math.round((t-Date.now()/1000)/60);return m<=0?'due':m<60?m+' min':Math.floor(m/60)+' h '+String(m%60).padStart(2,'0')+' m';};
 function canaryNow(c){if(!c)return null;let st=c.state;if(st==='soaking'&&c.gate_ts&&Date.now()/1000>=c.gate_ts)st=c.verdict==='BLOCKED'?'blocked':c.verdict==='PASS'?'pass':'measure';return st;}
 function setK(k,v,c,s){$('k_'+k).textContent=v;$('kc_'+k).textContent=c||'\u00a0';const d=$('kd_'+k);if(d)d.className='dot '+(s||'');}
-function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},wn=D.wins||{},lb=D.leaderboard||{},dr=D.devreg||{};
+function renderOperations(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},wn=D.wins||{},lb=D.leaderboard||{},dr=D.devreg||{};
  if(fl.total!=null){const p=100*fl.failed/Math.max(1,fl.total);setK('fail',p.toFixed(2)+'%',`${fl.failed} of ${(+fl.total).toLocaleString()} new sandboxes · measured ${ago(pw.ts)}`,p>1?'bad':p>=0.5?'warn':'ok');}
  else setK('fail','—','Waiting for the first production snapshot (refreshed hourly).','');
  const syn=['prod','prod-journey'].filter(t=>gt[t]);
@@ -463,12 +486,12 @@ function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga
  else setK('twin','—','No test-machine status yet.','');
  if(dr.ts){const n=L(dr.newly_failing);setK('dev',n?`${n} broke`:'Nothing broke',[L(dr.continuity_worse)?`but ${L(dr.continuity_worse)} user tasks got worse under load`:'',`${L(dr.newly_passing)} fixed`,`${L(dr.flaky)} flaky`,`deploy ${sha(dr.sha_to)}`].filter(Boolean).join(' · '),n?'bad':L(dr.continuity_worse)?'warn':'ok');}
  else setK('dev','—','No development deploy compared yet; the next deploy is compared automatically.','');
- const al=alerts(),nb=al.filter(a=>a.sev==='bad').length;
- setK('alerts',al.length?String(al.length):'Nothing',al.length?al[0].text+(al.length>1?` · +${al.length-1} more`:''):'Everything above is within its healthy range.',nb?'bad':al.length?'warn':'ok');
+ const al=alerts(),nb=al.filter(a=>a.sev==='bad').length,available=!!(pw.ts||wn.ts||Object.keys(gt).length||dr.ts||lb.now?.state);
+ setK('alerts',al.length?String(al.length):available?'0':'Unavailable',al.length?al[0].text+(al.length>1?` · +${al.length-1} more`:''):available?'No alerts in available operational sources; missing evidence is not a health pass.':'No operational snapshots available; no healthy state inferred.',nb?'bad':al.length?'warn':'');
  $('d_alerts').innerHTML=al.length?al.map(a=>`<div class=card style="margin-bottom:12px"><div class=alh>${dotc(a.sev)}<span>${esc(a.text)}</span><a class=go href="#" data-go="${esc(a.go)}">Open ${esc(SRC[a.go.split('#')[0]]||SRC[a.go]||'details')} →</a>${a.go.startsWith('d_dev')?`<a class=go href="/giga-dev-regressions.json${esc(location.search||'')}" target=_blank>raw data</a>`:''}</div>`+
-   (a.more.length?`<table class=fixed style="min-width:0"><colgroup><col style="width:34%"><col></colgroup><tbody>${a.more.slice(0,12).map(([k,v])=>`<tr><td style="white-space:normal">${/^W\d+\s*[×x]/.test(k)?cellH(k):LBL.checks&&LBL.checks[k]?ckH(k):esc(k)}</td><td class=dim style="white-space:normal">${codesH(String(v||'').slice(0,400))}</td></tr>`).join('')}</tbody></table>${a.more.length>12?`<div class=note style="padding-top:8px">and ${a.more.length-12} more in the source</div>`:''}`:'')+`</div>`).join(''):empty('Nothing needs attention. Every number on this page is within its healthy range.');
+   (a.more.length?`<table class=fixed style="min-width:0"><colgroup><col style="width:34%"><col></colgroup><tbody>${a.more.slice(0,12).map(([k,v])=>`<tr><td style="white-space:normal">${/^W\d+\s*[×x]/.test(k)?cellH(k):LBL.checks&&LBL.checks[k]?ckH(k):esc(k)}</td><td class=dim style="white-space:normal">${codesH(String(v||'').slice(0,400))}</td></tr>`).join('')}</tbody></table>${a.more.length>12?`<div class=note style="padding-top:8px">and ${a.more.length-12} more in the source</div>`:''}`:'')+`</div>`).join(''):empty(available?'No alerts in the available operational snapshots. Missing or stale evidence is not a health pass.':'Operational status unavailable. No healthy state inferred.');
  renderProd(); renderSyn(); renderCanary(); renderTwinNow(); renderDev();
- document.querySelectorAll('.kpi').forEach(b=>b.classList.toggle('on',b.getAttribute('data-d')===OPEN));
+ document.querySelectorAll('.kpi').forEach(b=>{const active=b.getAttribute('data-d')===OPEN;b.classList.toggle('on',active);b.setAttribute('aria-expanded',String(active));b.setAttribute('aria-controls',b.getAttribute('data-d'));});
  ['pw','d_syn','d_can','d_twin','d_dev','d_alerts'].forEach(id=>$(id).classList.toggle('on',id===OPEN));
  $('hint').style.display=OPEN?'none':'';}
 function renderProd(){const pw=D.prodwatch||{};if(!pw.ts){$('pw').innerHTML=empty('No production snapshot yet. It is taken every hour, read-only.');return;}
@@ -567,7 +590,7 @@ function renderWins(){const wn=D.wins||{},rows=wn.rows||[];
 function renderGiga(){const g=D.giga||{},gt=g.targets||{},ts=Object.keys(gt).sort();
  if(!ts.length){$('giga').innerHTML=empty('No check results yet. The test machine runs every check every 6 h.');$('giga_s').textContent='';['giga_fail','giga_cat','giga_sk'].forEach(i=>{$(i).innerHTML='';});['gf_n','gc_n','gs_n'].forEach(i=>{$(i).textContent='';});return;}
  const tot=ts.reduce((a,t)=>a+gt[t].fail+gt[t].error,0);
- $('giga_s').textContent=tot?`${tot} failing across ${ts.length} places`:`every check passes in all ${ts.length} places`;
+ $('giga_s').textContent=`${tot} failures/errors · ${ts.reduce((n,t)=>n+(Number.isFinite(gt[t].skip)?gt[t].skip:0),0)} skipped · ${ts.length} recorded targets`;
  const fails=ts.flatMap(t=>(gt[t].failed||[]).map(f=>[t,f]));
  const cats={};ts.forEach(t=>Object.values(gt[t].checks||{}).forEach(c=>{cats[c.category]=1;}));
  const cell=(t,cat)=>{const cs=Object.values(gt[t].checks||{}).filter(c=>c.category===cat);if(!cs.length)return '<td class="n dim">—</td>';
@@ -576,13 +599,13 @@ function renderGiga(){const g=D.giga||{},gt=g.targets||{},ts=Object.keys(gt).sor
  const skT=ts.filter(t=>Object.keys(gt[t].start_kinds||{}).length);
  $('giga').innerHTML=giTargets(ts,gt);
  $('gf_n').textContent=fails.length?String(fails.length):'none';
- $('giga_fail').innerHTML=fails.length?`<table class=fixed><colgroup><col style="width:150px"><col style="width:42%"><col></colgroup><thead><tr><th>Where</th><th>What the check proves</th><th>What went wrong</th></tr></thead><tbody>${fails.flatMap(([t,f],i)=>[`<tr class=x data-x="gf${i}"><td>${dotc('bad')} ${esc(tgtName(t))}</td><td title="${esc(ckText(f.check))}"><div class=two>${ckH(f.check)}</div></td><td class=dim><div class=two>${codesH(f.detail)}</div></td></tr>`,`<tr class="more ${EXP.has('gf'+i)?'on':''}" data-m="gf${i}"><td colspan=3><div style="color:var(--fg);margin-bottom:6px">${esc(ckText(f.check))}</div><span class=mono>${codesH(f.detail)}</span></td></tr>`]).join('')}</tbody></table>`:'<div class=empty>Every check passes everywhere.</div>';
+ $('giga_fail').innerHTML=fails.length?`<table class=fixed><colgroup><col style="width:150px"><col style="width:42%"><col></colgroup><thead><tr><th>Where</th><th>What the check proves</th><th>What went wrong</th></tr></thead><tbody>${fails.flatMap(([t,f],i)=>[`<tr class=x data-x="gf${i}"><td>${dotc('bad')} ${esc(tgtName(t))}</td><td title="${esc(ckText(f.check))}"><div class=two>${ckH(f.check)}</div></td><td class=dim><div class=two>${codesH(f.detail)}</div></td></tr>`,`<tr class="more ${EXP.has('gf'+i)?'on':''}" data-m="gf${i}"><td colspan=3><div style="color:var(--fg);margin-bottom:6px">${esc(ckText(f.check))}</div><span class=mono>${codesH(f.detail)}</span></td></tr>`]).join('')}</tbody></table>`:'<div class=empty>No failed check records in these scheduled receipts. Skipped or missing checks are not passes.</div>';
  $('gc_n').textContent=`${Object.keys(cats).length} areas, passed of total`;
  $('giga_cat').innerHTML=`<table><thead><tr><th>Area</th>${ts.map(t=>`<th class=n>${esc(tgtName(t))}</th>`).join('')}</tr></thead><tbody>${Object.keys(cats).sort().map(cat=>`<tr><td>${esc(humanize(cat))}</td>${ts.map(t=>cell(t,cat)).join('')}</tr>`).join('')}</tbody></table>`;
  $('gs_n').textContent=skT.length?`time until the first command runs, ${Object.keys(kinds).length} kinds of start`:'none';
  $('giga_sk').innerHTML=skT.length?`<table><thead><tr><th>Kind of start</th>${skT.map(t=>`<th class=n title="half of the starts were faster">${esc(tgtName(t))}, typical</th><th class=n title="1 in 10 starts took longer">slow end</th>`).join('')}</tr></thead><tbody>${Object.keys(kinds).sort().map(k=>`<tr><td>${esc(skName(k))}${cid(k)}</td>${skT.map(t=>{const v=(gt[t].start_kinds||{})[k];return v?`<td class=n>${sec(v.p50)}</td><td class="n dim">${sec(v.p90)}</td>`:'<td class="n dim">—</td><td class="n dim">—</td>';}).join('')}</tr>`).join('')}</tbody></table>`:'';}
 function lbSentence(e,lb){let s=codesH(candName(e));const sp=e.speedup_pct;
- if(sp!=null)s+=`: ${Math.round(Math.abs(sp))}% ${sp>=0?'less':'more'} waiting`;
+ if(Number.isFinite(sp))s+=`: ${Math.round(Math.abs(sp))}% ${sp>=0?'less':'more'} waiting`;
  const v=(e.confirm_of?'repeat run: ':'')+verdictName(e.verdict)+(e.status?`, ${verdictName(e.status)}`:'');
  const tone=(e.status&&verdictTone(e.status)==='bad')?'bad':verdictTone(e.verdict);
  s+=` <span class="${tone?'t-'+tone:'dim'}">(rating: ${esc(v)})</span>`;
@@ -598,7 +621,7 @@ function renderMetaEval(){
   return;
  }
  const count=x=>Number.isSafeInteger(x)&&x>=0?x:'unavailable';
- const when=t=>Number.isFinite(t)&&t>0?utc(t):'time unavailable';
+ const when=t=>Number.isFinite(t)&&t>0?new Date(t*1000).toISOString().replace('T',' ').replace('.000Z',' UTC'):'time unavailable';
  const labels={
   'no-op same-binary historical pairs':'Unchanged historical host/client measurements',
   broken:'Simulated missing resume verification',
@@ -619,27 +642,29 @@ function renderMetaEval(){
   ?`${count(dep.semantic_regressions)} semantic regressions and ${count(dep.synthetic_scorer_cases)} synthetic scorer cases passed on the recorded Linux source.`
   :'Recorded Linux guard outcome unavailable.';
  $('meta_eval_s').textContent=`${e.exam||'exam unavailable'} · receipt ${when(e.recorded_at)}`;
- $('meta_eval').innerHTML=`<p class=lead>Historical timing replay, not a live product run. ${count(e.complete_runs)} complete source runs from ${count(e.suite_records)} ledger records produced ${pairs} ordered pairs; pairs share observations and are not independent trials. Newest complete source run: ${when(e.newest_complete_source_run_at)}.</p>`+
+ const malformed=Object.values(controls).filter(hist=>!hist||typeof hist!=='object'||Array.isArray(hist)||!Object.values(hist).every(x=>Number.isSafeInteger(x)&&x>=0)||Object.values(hist).reduce((a,b)=>a+b,0)!==pairs).length;
+ $('meta_eval').innerHTML=`<div class="card evidence-status"><div>${badge('Historical replay receipt','')} ${badge('Live A/A calibration not established','warn')}<p>${count(e.complete_runs)} complete source runs · ${pairs} ordered pairs · ${Object.keys(controls).length} perturbations${malformed?` · <span class=t-warn>${malformed} incomplete control outcomes</span>`:''}.</p><p>Pairs reuse observations; they are not independent trials. Replay sensitivity is not a live power estimate or a false-positive probability.</p></div></div>`+
+  `<details id=evaluator-controls><summary>Control outcomes · unchanged measurements, broken evidence and simulated speed changes</summary><div class=tech-body>`+
   tbl(['Perturbation',...outcomes.map(v=>[v]),['Other/error']],rows)+
-  `<p class=note>NEUTRAL on a simulated improvement means no win was certified. These counts are not a live power estimate or a false-positive probability. Fresh live same-binary A/A calibration is not established here; no scoring thresholds were tuned to this replay.</p>`+
-  `<p class=note>Recorded canonical deployment: ${esc(dep.exam||'unavailable')} at ${when(dep.at)}. ${esc(guard)} Historical ledgers ${dep.history_unchanged===true?'were byte-preserved during cutover':'have no preservation proof in this receipt'}. The receipt does not attest that runtime source has remained unchanged since then.</p>`+
-  `<details><summary>Source identity and executed guard logs</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({source_main_sha:e.source_main_sha,ledger_sha256:e.ledger_sha256,source_hashes:e.source_hashes,guard_source_hashes:dep.source_hashes,guard_logs:dep.checks,fresh_live_AA:e.fresh_live_AA,scope:e.scope},null,2))}</pre></details>`;
+  `<p class="sm muted">NEUTRAL on a simulated improvement means no win was certified. No scoring thresholds were tuned to this replay. ${count(e.suite_records)} ledger records; newest complete source run: ${when(e.newest_complete_source_run_at)}.</p></div></details>`+
+  `<details id=evaluator-identity><summary>Receipt identity, deployment guard and technical logs</summary><div class=tech-body><p class="sm muted">Recorded canonical deployment: ${esc(dep.exam||'unavailable')} at ${when(dep.at)}. ${esc(guard)} Historical ledgers ${dep.history_unchanged===true?'were byte-preserved during cutover':'have no preservation proof in this receipt'}. This receipt does not attest that runtime source has remained unchanged since then.</p><pre>${esc(JSON.stringify({source_main_sha:e.source_main_sha,ledger_sha256:e.ledger_sha256,source_hashes:e.source_hashes,guard_source_hashes:dep.source_hashes,guard_logs:dep.checks,fresh_live_AA:e.fresh_live_AA,scope:e.scope},null,2))}</pre></div></details>`;
 }
 function renderLb(){const lb=D.leaderboard||{},le=lb.entries||[],W=(lb.weights||{}).default||{},scen=Object.keys(W),nw=lb.now||{};
  const G=lb.gates||{},pw=lb.power||{};
  $('t_score').setAttribute('title',(LBL.terms||{})['user-weighted speed score']||'');
  $('lbhow').innerHTML=`<b>What is timed.</b> The waits users actually have: ${scen.map(s=>`${esc(lc(suiteName(s)))} (${Math.round(100*W[s])}% of production's waiting)`).join(', ')}. Each is weighted by how much of production users' waiting it causes.<br><br>`+
   `<b>How.</b> The candidate and production's version take turns on the test machine (A, B, B, A, …), each round with a fresh template, so slow periods hit both. The result is the typical difference, with a 95% range.<br><br>`+
-  `<b>Rating.</b> First, problems: every sandbox must work, and no kind of wait may get more than ${Math.round(100*(G.regression_tol||0.05))}% slower. Then: "clearly faster" needs at least ${Math.round(100*(1-(G.win_score||0.99)))}% less waiting with the whole range faster; otherwise "no regression". `+
-  (pw.certifies_pct_by_pairs?`With 2 rounds it can tell apart a difference of ${pw.certifies_pct_by_pairs[2]}% or more; with 4, ${pw.certifies_pct_by_pairs[4]}%.`:'')+
-  `<br><br><span class=dim>Internal name of these rules: ${esc(lb.exam||'—')}. To rate a branch: <code>pae submit &lt;git-ref&gt;</code>.</span>`;
- $('lb_s').textContent=(nw.state==='rating'?`testing now: ${candName(nw)}, done about ${hm(nw.eta)}`:'idle')+` · ${(lb.plan||[]).length} waiting`;
- if(!le.length){$('lb').innerHTML=empty('Nothing rated yet. A rating takes about 90 minutes once a change is submitted.');return;}
- $('lb').innerHTML=tbl(['#','What was rated',{t:'Likely range',d:'The true saving is in this range with 95% confidence.',n:1},{t:'User-hours saved per day',d:"Production users' waiting saved per day if this shipped.",n:1},{t:'When',n:1}],le.flatMap((e,i)=>{const key='lb'+i,ps=e.per_scenario||{};
+  `<b>Recorded gates.</b> Every sandbox must work. Per-wait regression tolerance: ${Number.isFinite(G.regression_tol)?Math.round(100*G.regression_tol)+'%':'unavailable'}. Required score improvement: ${Number.isFinite(G.win_score)?Math.round(100*(1-G.win_score))+'%':'unavailable'}, with the whole recorded interval faster; a gate failure still blocks a win. `+
+  (pw.certifies_pct_by_pairs?`Recorded protocol sensitivity annotations: 2 rounds ${esc(pw.certifies_pct_by_pairs[2]??'unavailable')}%; 4 rounds ${esc(pw.certifies_pct_by_pairs[4]??'unavailable')}%. These are not fresh live calibration.`:'No sensitivity annotation is recorded.')+
+  `<br><br><span class=dim>Rule identity: ${esc(lb.exam||'unavailable')}. To rate a branch: <code>pae submit &lt;git-ref&gt;</code>. This protocol is separate from the native benchmark score.</span>`;
+ $('lb_s').textContent=(nw.state==='rating'?`rating ${candName(nw)} · estimated finish ${hm(nw.eta)}`:nw.state?`recorded state: ${nw.state}`:'scheduler status unavailable')+` · ${Array.isArray(lb.plan)?lb.plan.length+' queued':'queue unavailable'}`;
+ if(!le.length){$('lb').innerHTML=empty('No recorded paired ratings available. No candidate outcome or speed claim can be established from an empty source.');return;}
+ const latest=le.reduce((newest,e)=>Number.isFinite(e.ts)&&(!Number.isFinite(newest.ts)||e.ts>newest.ts)?e:newest,le[0]);
+ $('lb').innerHTML=`<div class="card pad"><div class="sm muted">${Number.isFinite(latest.ts)?'Newest timestamped rating · '+esc(new Date(latest.ts*1000).toLocaleString()):'Recorded rating · time and ordering unavailable'}</div><p style="margin:8px 0">${lbSentence(latest,lb)}</p><div class="sm muted">This is a recorded paired comparison, not a live calibration or a native-bank score. Open a rating for its scenarios, intervals and blocking gates.</div></div><details id=paired-ratings><summary>All ${le.length} recorded candidate ratings and per-scenario evidence</summary><div class=tech-body>`+tbl(['#','What was rated',{t:'Recorded 95% interval',d:'Interval reported by this rating receipt; validity and gates are shown in its details.',n:1},{t:'Estimated user-hours saved / day',d:"Recorded projection of production waiting saved per day if shipped, not measured production savings.",n:1},{t:'Recorded',n:1}],le.flatMap((e,i)=>{const key='lb'+i,ps=e.per_scenario||{};
   return [`<tr class=x data-x="${key}"><td class="dim">${i+1}</td><td><div class=two>${lbSentence(e,lb)}${e.pr?` <a class="dim mono" href="https://github.com/kortix-ai/platinum/pull/${e.pr}" target=_blank>#${e.pr}</a>`:''}</div></td>`+
    `<td class="n dim" style="white-space:nowrap">${e.ci_pct?`${e.ci_pct[0].toFixed(0)}% to ${e.ci_pct[1].toFixed(0)}%`:'—'}</td><td class=n>${e.wait_s_saved_per_day!=null?(e.wait_s_saved_per_day/3600).toFixed(1):'—'}</td><td class="n dim" style="white-space:nowrap">${e.ts?new Date(e.ts*1000).toLocaleDateString([], {month:'short',day:'numeric'})+' '+hm(e.ts):'—'}</td></tr>`,
    `<tr class="more ${EXP.has(key)?'on':''}" data-m="${key}"><td colspan=5>${scen.length?`<table style="margin-bottom:8px"><thead><tr><th>Wait</th><th class=n>Less waiting</th><th class=n>Production's version</th><th class=n>This change</th><th class=n>Range</th><th class=n>Samples</th></tr></thead><tbody>${scen.map(s=>{const x=ps[s];return x?`<tr><td>${esc(suiteName(s))} <span class=dim>${Math.round(100*W[s])}%</span></td><td class=n>${pct(100*(1-x.ratio))}</td><td class=n>${sec(x.base_p50)}</td><td class=n>${sec(x.cand_p50)}</td><td class="n dim">${x.ci?`${(100*(1-x.ci[1])).toFixed(0)}% to ${(100*(1-x.ci[0])).toFixed(0)}%${x.aa?'':' (wide: no history yet)'}`:'—'}</td><td class="n dim">${(x.n||[]).join(' + ')}</td></tr>`:'';}).join('')}</tbody></table>`:''}`+
-    `<span class=dim>Internal id ${esc(e.id)}${e.producer?` · made by ${codesH(e.producer)}`:''} · ${e.blocks||'?'} rounds, ${e.duration_min||'?'} min</span>${e.note?`<br>${codesH(e.note)}`:''}${(e.gates||[]).length?`<br><span class=t-bad>${e.gates.map(codesH).join('<br>')}</span>`:''}${e.rescored?`<br>rescored: ${esc(e.rescored.why)}`:''}</td></tr>`];}),'',['44px','','150px','120px','130px']);}
+    `<span class=dim>Internal id ${esc(e.id)}${e.producer?` · made by ${codesH(e.producer)}`:''} · ${e.blocks||'?'} rounds, ${e.duration_min||'?'} min</span>${e.note?`<br>${codesH(e.note)}`:''}${(e.gates||[]).length?`<br><span class=t-bad>${e.gates.map(codesH).join('<br>')}</span>`:''}${e.rescored?`<br>rescored: ${esc(e.rescored.why)}`:''}</td></tr>`];}),'',['44px','','150px','120px','130px'])+`</div></details>`;}
 
 // ---------------- test machine (twin) ----------------
 function renderSuite(){const su=(D.suite||{}).latest,sh=(D.suite||{}).history||[];
@@ -658,6 +683,7 @@ function renderSuite(){const su=(D.suite||{}).latest,sh=(D.suite||{}).history||[
      (cs?`<br>Slow-drift detector: ${cs.alarm?'alarm':'quiet'} (${cs.s_plus} of ${cs.h})${cs.improved?', steadily faster':''}`:'')+`</td></tr>`];}))+
   `<div class="sm dim" style="margin-top:8px">Machine: host software ${esc(fp.agent_md5||'?')}, kernel ${esc(fp.kernel||'?')}, disk scheduler ${esc(fp.scheduler||'?')}, storage reply ${(spf.probe||{}).s3_ms??'?'} ms${(spf.healed||[]).length?'; repaired before the run: '+spf.healed.map(esc).join(', '):''}. ${sh.filter(h=>(h.invalid||[]).length).length} past runs were not trusted because the machine had changed.</div>`;}
 function renderSut(){const cp=D.cp||[],cur=cp[cp.length-1]||{g:{}},g=cur.g||{};const lats=cp.map(x=>x.lat).filter(x=>x!=null).sort((a,b)=>a-b);
+ if(!cp.length){$('sut').innerHTML=empty('No control-plane snapshots available. Status is unknown, not down.');return;}
  $('sut').innerHTML=`<div class=stats>`+stat('Control plane',cur.ok?'up':'down','answers its health check',cur.ok?'t-ok':'t-bad')+
   stat('Hosts healthy',g.aec_hosts_total!=null?`${g.aec_hosts_healthy.toFixed(0)} of ${g.aec_hosts_total.toFixed(0)}`:'—','reporting and accepting work')+
   stat('Sandboxes',g.aec_sandboxes!=null?g.aec_sandboxes.toFixed(0):'—','on the test machine now')+
@@ -696,46 +722,58 @@ function renderExps(){const ex=(D.experiments||{}).experiments||[];
   `<table><thead><tr><th>Measured</th><th class=n>Before</th><th class=n>After</th><th class=n>Change (typical)</th><th class=n>95% range</th></tr></thead><tbody>${(e.rows||[]).map(r=>`<tr><td>${codesH(r.metric)}</td><td class=n>${esc(r.a)}</td><td class=n>${esc(r.b)}</td><td class="n ${r.delta_pct<0?'t-ok':'t-bad'}">${r.delta_pct==null?'—':(r.delta_pct>0?'+':'')+r.delta_pct+'%'}</td><td class="n dim">${esc(r.ci)}</td></tr>`).join('')}</tbody></table>${e.conclusion?`<div class="sm dim" style="margin-top:8px">${codesH(e.conclusion)}</div>`:''}</div>`).join(''):'<div class=empty>No A/B experiments yet.</div>';}
 
 // ---------------- shell ----------------
-const TABS=['overview','findings','wins','eval','twin'];
-function show(t){TAB=t||'overview';TABS.forEach(x=>{const s=$('tab-'+x);if(s)s.classList.toggle('on',x===TAB);});
- document.querySelectorAll('#nav a[data-t]').forEach(a=>a.classList.toggle('on',a.getAttribute('data-t')===TAB));}
-// #tab or #overview:<card> (a link can open one overview card's details)
-function hashState(){let h='';try{h=String(location.hash||'').replace('#','');}catch(e){}const [t,o]=h.split(':');return {tab:TABS.includes(t)?t:'overview',open:o||null};}
-function render(){const wn=D.wins||{};$('env').textContent=wn.cp?'production version '+sha(wn.cp):'production';
- $('upd').textContent='updated '+new Date().toLocaleTimeString();
+const TABS=['overview','tests','eval','operations','findings','wins','twin'];
+const OPS=['operations','findings','wins','twin'];
+function show(t){const changed=TAB!==(t||'overview');TAB=t||'overview';TABS.forEach(x=>{const s=$('tab-'+x);if(s)s.classList.toggle('on',x===TAB);});
+ document.querySelectorAll('#nav a[data-t]').forEach(a=>{const active=a.getAttribute('data-t')===TAB;a.classList.toggle('on',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
+ const menu=$('operations-nav');if(menu&&changed&&OPS.includes(TAB))menu.open=true;}
+// Preserve legacy #overview:<card> links after moving telemetry to Operations.
+function hashState(){let h='';try{h=String(location.hash||'').replace('#','');}catch(e){}const [t,o]=h.split(':');return {tab:t==='overview'&&o?'operations':TABS.includes(t)?t:'overview',open:o||null};}
+function detailState(){const state=new Map();document.querySelectorAll('main details[id]').forEach(el=>state.set(el.id,el.open));const active=document.activeElement;if(active&&active.matches&&active.matches('summary')){const details=active.parentNode;if(details&&details.id){state.focusId=details.id;state.focusNode=active;}}return state;}
+function restoreDetails(state){state.forEach((open,id)=>{const el=$(id);if(el)el.open=open;});if(state.focusId&&state.focusNode.isConnected===false){const summary=$(state.focusId)?.querySelector('summary');if(summary)summary.focus({preventScroll:true});}}
+function enhanceRows(){document.querySelectorAll('tr[data-x]').forEach(row=>{row.tabIndex=0;row.setAttribute('role','button');row.setAttribute('aria-expanded',String(EXP.has(row.getAttribute('data-x'))));row.setAttribute('aria-label','Show or hide details: '+row.textContent.trim());});}
+function render(){const opened=detailState(),focused=document.activeElement,key=focused&&focused.getAttribute&&focused.getAttribute('data-x');
+ $('env').textContent='Benchmark evidence';
  const tc=$('t_canary');if(tc)tc.setAttribute('title',(LBL.terms||{}).canary||'');
  const ll=$('ll');if(ll&&location.search)ll.setAttribute('href','/loadlab'+location.search);
- renderOverview(); renderFindings(); renderWins(); renderGiga(); renderMetaEval(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();}
+ renderOperations(); renderFindings(); renderWins(); renderGiga(); renderMetaEval(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();
+ restoreDetails(opened);enhanceRows();if(key){const row=Array.from(document.querySelectorAll('tr[data-x]')).find(el=>el.getAttribute('data-x')===key);if(row)row.focus({preventScroll:true});}}
 document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,el=el.parentNode){if(!el.getAttribute)continue;
   const go=el.getAttribute('data-go');if(go){ev.preventDefault&&ev.preventDefault();goTo(go);return;}
-  const d=el.getAttribute('data-d');if(d){OPEN=OPEN===d?null:d;try{history.replaceState(null,'','#overview'+(OPEN?':'+OPEN:''));}catch(e){}renderOverview();return;}
+  const d=el.getAttribute('data-d');if(d){OPEN=OPEN===d?null:d;try{history.replaceState(null,'','#operations'+(OPEN?':'+OPEN:''));}catch(e){}show('operations');renderOperations();enhanceRows();return;}
   const wf=el.getAttribute('data-wf');if(wf!==null){WF=wf||null;renderWins();return;}
   const fs=el.getAttribute('data-fs');if(fs!==null){FS=fs||null;renderFindings();return;}
-  const x=el.getAttribute('data-x');if(x&&!(ev.target.tagName==='A')){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));return;}}});
-window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverview();};
+  const x=el.getAttribute('data-x');if(x&&!(ev.target.closest&&ev.target.closest('a,button,summary,input,select,textarea'))){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));el.setAttribute('aria-expanded',String(EXP.has(x)));return;}}});
+document.addEventListener('keydown',ev=>{if((ev.key==='Enter'||ev.key===' ')&&ev.target.matches&&ev.target.matches('tr[data-x]')){ev.preventDefault();ev.target.click();}});
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape'&&$('operations-nav').open){$('operations-nav').open=false;$('operations-nav').querySelector('summary')?.focus();}});
+window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOperations();enhanceRows();};
 OPEN=hashState().open;
 async function loadInventory(){
  const inventory=$('inventory'),campaign=$('campaign'),measurements=$('measurements');
- const benchmark=(data,options={})=>['benchmark-overview','benchmark-checks'].forEach(id=>BenchEvidence.mountBenchmark($(id),data,options));
- let benchmarkLoaded=false;
+ const benchmark=(data,options={})=>[['benchmark-overview','overview'],['benchmark-tests','tests']].forEach(([id,view])=>BenchEvidence.mountBenchmark($(id),data,{...options,view}));
+ let benchmarkLoaded=false,opened=null,benchmarkOptions={};
  try{
-  const sources=await(await fetch('/loadlab/api/sources',{cache:'no-store'})).json();
+  const sourceResponse=await fetch('/loadlab/api/sources',{cache:'no-store'});
+  if(!sourceResponse.ok)throw new Error('Evidence sources unavailable');
+  const sources=await sourceResponse.json();
   const requested=new URLSearchParams(location.search).get('source')||sources.default;
   const source=(sources.sources||[]).find(s=>s.id===requested);
   if(!source)throw new Error('No evidence source');
+  benchmarkOptions={sourceId:source.id,sourceLabel:source.label||source.id};
   const response=await fetch('/loadlab/api/source/'+encodeURIComponent(source.id)+'/catalog',{cache:'no-store'});
   if(!response.ok)throw new Error('Benchmark inventory unavailable');
   const catalog=await response.json(),inv=catalog.inventory;
-  benchmark(catalog.benchmark,{sourceId:source.id,sourceLabel:source.label||source.id});
+  opened=detailState();
+  benchmark(catalog.benchmark,benchmarkOptions);
   benchmarkLoaded=true;
   if(!inv||!Array.isArray(inv.checks)||!Number.isInteger(inv.registered_checks))inventory.textContent='Full technical registry inventory unavailable; missing definitions are not zero.';
   else{
   const open=!!document.getElementById('registered-checks')?.open,scenarioOpen=!!document.getElementById('scenario-matrix')?.open;
-  inventory.innerHTML=`<div class=h style="margin-top:0"><h2>Complete benchmark inventory</h2><a class=s href="#eval">Open measured check results →</a></div><div class=stats>`+
+  inventory.innerHTML=`<div class=h style="margin-top:0"><h2>Complete technical registry</h2><a class=s href="#tests">Back to native test evidence →</a></div><div class=stats>`+
    stat('Registered benchmark checks',inv.registered_checks,'Unique definitions in the full Giga registry; not a passing-test count')+
    stat('User workflows',(catalog.workflows||[]).length,'Available journey definitions; not all workload combinations have run')+
    stat('Load generators',(catalog.generators||[]).length,'Available load conditions, including mixed traffic')+`</div>`+
-   `<div class="sm dim">${Number.isInteger(inv.by_kind?.correctness)?inv.by_kind.correctness:'unavailable'} correctness checks · ${Number.isInteger(inv.by_kind?.perf)?inv.by_kind.perf:'unavailable'} timing/load checks · ${Array.isArray(catalog.checks)?catalog.checks.length:'unavailable'} feature/API check definitions are a subset of the registry. Production smoke below is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
+   `<div class="sm dim">${Number.isInteger(inv.by_kind?.correctness)?inv.by_kind.correctness:'unavailable'} correctness checks · ${Number.isInteger(inv.by_kind?.perf)?inv.by_kind.perf:'unavailable'} timing/load checks · ${Array.isArray(catalog.checks)?catalog.checks.length:'unavailable'} feature/API check definitions are a subset of the registry. Scheduled production smoke is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
    `<details id=registered-checks ${open?'open':''} style="margin-top:12px"><summary>Browse all ${inv.registered_checks} registered benchmark checks</summary>`+
    tbl(['Check definition','Area','Kind','Cost'],inv.checks.map(c=>`<tr><td>${ckH(c.id)}</td><td>${esc(humanize(c.category))}</td><td>${esc(c.kind==='perf'?'Timing / benchmark':'Correctness')}</td><td>${esc(c.cost)}</td></tr>`))+`</details>`+
    `<details id=scenario-matrix ${scenarioOpen?'open':''} style="margin-top:12px"><summary>Browse ${(catalog.scenario_matrix?.scenarios||[]).length} bounded stress/recovery scenario definitions · not passing-test counts</summary>`+
@@ -762,12 +800,15 @@ async function loadInventory(){
    stat('Unproven checks',p.unproven_checks.length,'Queued, skipped, missing, or measured without valid load','t-warn')+`</div>`+
    `<div class=sm>${p.planned_runs} planned campaign runs · ${p.accepted_runs} accepted · ${verdicts.PASS||0} PASS · ${verdicts.FAIL||0} FAIL · ${verdicts.INVALID||0} INVALID · ${verdicts.UNPROVEN||0} unproven · ${active} active · ${states.queued||0} queued · ${p.unconfirmed_runs} unconfirmed</div>`+
    `<div class="sm dim" style="margin-top:6px">Run counts, distinct checks and repeated attempts are different units; they are not added together. Historical passes apply to their saved product/instrument, not automatically to newly changed check definitions. Source: ${esc(p.manifest)}.</div>`;
- }catch(e){if(!benchmarkLoaded)benchmark(null);inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
+ }catch(e){if(!opened)opened=detailState();if(!benchmarkLoaded)benchmark(null,benchmarkOptions);inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
+ finally{if(opened)restoreDetails(opened);enhanceRows();}
 }
+let lastPanelFetch=null;
 async function tick(){
- let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
- D=d||{}; render(); show(hashState().tab);}
-tick(); loadInventory(); setInterval(tick,5000); setInterval(loadInventory,15000);
+ let d;try{const response=await fetch('/data'+location.search,{cache:'no-store'});if(!response.ok)throw new Error('Panel refresh failed');d=await response.json();}catch(e){$('upd').textContent='Refresh failed'+(lastPanelFetch?' · last fetch '+lastPanelFetch.toLocaleTimeString():' · no panel data');$('upd').className='upd t-warn';if(!lastPanelFetch){D={};render();show(hashState().tab);}return;}
+ lastPanelFetch=new Date();$('upd').textContent='Panel fetched '+lastPanelFetch.toLocaleTimeString();$('upd').className='upd';
+ D=d||{};render();show(hashState().tab);}
+show(hashState().tab);tick();loadInventory();setInterval(tick,5000);setInterval(loadInventory,15000);
 </script></body></html>"""))
 
 
