@@ -245,6 +245,7 @@ func mountGuestWith(t testing.TB, hub *Hub, opts Options, ro nodefsrelay.Options
 		os.Remove(mnt)
 		t.Fatal(err)
 	}
+	watchMount(t, mnt)
 	var sess *Session
 	select {
 	case sess = <-l.first:

@@ -486,6 +486,24 @@ jobs:
           # 5.6 GB: vold's block tests set it whatever the package count). Above
           # 4 is unmeasured, so it stays capped there.
           p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
+          # A test binary blocked in uninterruptible I/O ignores the timeout and
+          # SIGKILL, and go test prints nothing of a package until it exits. So
+          # past the timeout, name every test binary still alive (its cwd is its
+          # package) with the kernel stack of each task in D state.
+          (
+            sleep 1200 </dev/null >/dev/null 2>&1
+            for d in /proc/[0-9]*; do
+              exe=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -1)
+              case "$exe" in *.test) ;; *) continue ;; esac
+              echo "::error::stuck test binary ${d#/proc/} in $(readlink "$d/cwd")"
+              for t in "$d"/task/*; do
+                grep -q '^State:.D' "$t/status" 2>/dev/null || continue
+                echo "task ${t##*/} wchan $(cat "$t/wchan")"
+                sudo -n cat "$t/stack" 2>/dev/null || cat "$t/stack" 2>/dev/null
+              done
+            done 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          ) &
+          trap "kill $! 2>/dev/null" EXIT
           # Bound each package below the 25-minute job limit. Timeouts are failures;
           # a stalled guest /proc inventory must be fixed, not given more time.
           GOMAXPROCS=$p go test -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
