@@ -1870,6 +1870,9 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
     volMaxCount: count > 0 ? count : null,
     volMaxGiB: sizeClass,
     volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')!),
+    // PRIVATE mounts (disks) per sandbox; node-share mounts never count. 8 is
+    // MAX_PRIVATE_MOUNTS_PER_SANDBOX in vol/mounts.ts (not imported: mounts.ts
+    // imports this file).
     volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox')!)),
     volMaxStoredGiB: stored > 0 ? Math.floor(stored) : null,
   };

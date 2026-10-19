@@ -115,7 +115,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -2840,9 +2840,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const required = `volumes:${mountSpecs.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
-      const maxMounts = volLimits(auth.orgId).volMaxMountsPerSandbox;
-      if (mountSpecs.length > maxMounts) {
-        return err(c, 403, 'quota_exceeded', `a sandbox may have at most ${maxMounts} volume mounts`, { limit: 'mounts', max: maxMounts });
+      // Only the mounts that will be disks count: share "node" ones do not.
+      // A node request that falls back to private is counted by insertMountRows.
+      const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
+      if (mountSpecs.filter((m) => m.share !== 'node').length > maxPrivate) {
+        const e = privateMountRefusal(maxPrivate);
+        return err(c, e.status, e.code, e.message, e.extra);
       }
     }
 
@@ -4209,6 +4212,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (isVsockCidCollision(e)) {
         return c.json({ error: 'host saturated — could not allocate a vsock cid', code: 'capacity' }, 503);
       }
+      // A mount refusal from inside the transaction (insertMountRows'
+      // private cap, assertSingleWriter): nothing was created.
+      if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
       throw e;
     } finally {
       // Every exit that did not commit a sandbox gives its in-flight slot back

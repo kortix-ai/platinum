@@ -442,3 +442,49 @@ dbTest('volume.prewarm goes only to hosts that run it, once per image, and mount
     await pg`UPDATE hosts SET metadata = metadata - 'volPrewarmV' WHERE id = ${hostB}`;
   }
 }, 30_000);
+
+// The per-sandbox mount cap counts disks only: a node attachment is a FUSE
+// relay over vsock and takes no PCI slot, so it never counts toward
+// volMaxMountsPerSandbox (8); a node request that runs private does.
+dbTest('node attachments do not count toward the private mount cap; private ones and fallbacks do', async () => {
+  const nodeVol = await makeVolume();
+  const diskVol = await makeVolume();
+  const s = await sandbox(hostA);
+  for (let i = 0; i < 10; i++) {
+    const b = await (await attach(s, { mount_path: `/n${i}`, volume: nodeVol.name, share: 'node' })).json() as any;
+    expect(b.share_effective).toBe('node');
+  }
+  for (let i = 0; i < 8; i++) {
+    expect([201, 202]).toContain((await attach(s, { mount_path: `/p${i}`, volume: diskVol.name })).status);
+  }
+  const ninth = await attach(s, { mount_path: '/p8', volume: diskVol.name });
+  expect(ninth.status).toBe(403);
+  expect(await ninth.json()).toMatchObject({ code: 'quota_exceeded', limit: 'mounts', max: 8 });
+  expect((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE sandbox_id = ${s} AND unmounted_at IS NULL`)[0].n).toBe(18);
+
+  // On host B the volume's replica is elsewhere (P1): the node request runs
+  // private, so with 8 disks already there it is refused, reason named.
+  const sb = await sandbox(hostB);
+  for (let i = 0; i < 8; i++) await attach(sb, { mount_path: `/p${i}`, volume: diskVol.name, read_only: true });
+  const fallback = await attach(sb, { mount_path: '/n0', volume: nodeVol.name, share: 'node' });
+  expect(fallback.status).toBe(403);
+  const fb = await fallback.json() as any;
+  expect(fb).toMatchObject({ code: 'quota_exceeded', limit: 'mounts', max: 8 });
+  expect(fb.error).toContain('replica_elsewhere');
+  expect((await replicasOf(nodeVol.id)).filter((r: any) => !r.closed_at)).toHaveLength(1);
+
+  // A start on a host where the node rows cannot be node-shared: the 8 disks
+  // boot, the node rows wait parked (still asking for node) instead of
+  // booting a VM with 18 disks.
+  const { volMountsForCommand } = await import('../vol/mounts');
+  const { db } = await import('../db/client');
+  const boot = await volMountsForCommand(db, s, hostB, 'sandbox.start', true);
+  expect(boot.volMounts!.filter((m: any) => m.share !== 'node')).toHaveLength(8);
+  expect(boot.volMounts!.filter((m: any) => m.share === 'node')).toHaveLength(0);
+  const nodeRows = await pg`SELECT state, share_effective, replica_id, error FROM volume_mounts WHERE sandbox_id = ${s} AND unmounted_at IS NULL AND mount_path LIKE '/n%'`;
+  expect(nodeRows).toHaveLength(10);
+  for (const r of nodeRows) {
+    expect([r.state, r.share_effective, r.replica_id]).toEqual(['parked', 'node', null]);
+    expect(r.error).toContain('no room');
+  }
+}, 30_000);

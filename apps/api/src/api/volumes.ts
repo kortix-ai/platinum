@@ -41,7 +41,7 @@ import {
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
   mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload,
 } from '../vol/mounts';
 import { headKey, mountKey, waitUntil } from '../vol/events';
@@ -245,7 +245,7 @@ export const volumesRoute = new Hono<Env>()
     return c.json({
       max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
       max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
-      max_mounts_per_sandbox: l.volMaxMountsPerSandbox, subdir_max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), used_volumes: Number(n),
+      max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX, subdir_max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), used_volumes: Number(n),
       ...(rootVolumeEnabled(auth.orgId) ? { root_volumes: Number(roots) } : {}),
     });
   }))
@@ -899,7 +899,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
       return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
     }
-    const limit = Math.min(MAX_MOUNTS_PER_SANDBOX, volLimits(auth.orgId).volMaxMountsPerSandbox);
+    const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
     let hostId = '';
     // Retrying the whole transaction on a dropped connection is safe because
     // of the replay check inside it: a first try whose COMMIT landed before
@@ -908,7 +908,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
       const liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
-      if (liveRows.length >= limit) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${limit} volume mounts`, { limit: 'mounts', max: limit });
+      if (liveRows.length >= MAX_MOUNTS_PER_SANDBOX) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'total_mounts', max: MAX_MOUNTS_PER_SANDBOX });
       const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
       // The same attach racing itself (a client retry while the first is in
       // flight): the sandbox row lock serialized them, so this one sees the
@@ -917,11 +917,18 @@ export const sandboxVolumesRoute = new Hono<Env>()
         return { row: clash, cmd: clash.commandId as string | null, replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
+      // The share is decided here (a node request can fall back to private),
+      // so the private cap is checked here too. A refusal rolls back the
+      // replica nodeShareColumns may have placed.
+      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath }, tx) : {};
+      if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) {
+        throw privateMountRefusal(maxPrivate, 'shareFallbackReason' in shareCols && shareCols.shareFallbackReason ? `share "node" runs private here: ${shareCols.shareFallbackReason}` : undefined);
+      }
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
-        ...(share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath }, tx) : {}),
+        ...shareCols,
       }).returning();
       // A node attachment has no device: the host serves it from the volume's
       // replica on that host (vol/nodeReplicas.ts), opened in this transaction.

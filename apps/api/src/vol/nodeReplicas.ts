@@ -37,7 +37,7 @@ import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
-import { volNodeShareDraining, volNodeShareXnode } from '../config';
+import { volLimits, volNodeShareDraining, volNodeShareXnode } from '../config';
 import { commitById, refOf } from './commits';
 import { headKey, mountKey, notifyVol } from './events';
 import { hostVolV } from './fastack';
@@ -391,6 +391,14 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
     await db.transaction(async (tx: Tx) => {
       const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, m.sandboxId)).limit(1).for('update');
       if (!sbx || sbx.deletedAt || sbx.state !== 'running' || !sbx.hostId) return;
+      // A disk past the private cap cannot be hot-plugged: the row stays
+      // parked, and the next start mounts it where there is room (mounts.ts).
+      const { privateMountCount } = await import('./nodeShareMove');
+      const max = volLimits(sbx.orgId).volMaxMountsPerSandbox;
+      if (await privateMountCount(sbx.id, tx) > max) {
+        await tx.update(volumeMounts).set({ error: `no room: the sandbox already has ${max} private mounts`, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+        return;
+      }
       const [updated] = await tx.update(volumeMounts).set({
         state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
         mountedCommitId: ref.commitId, deviceId: null, serial: null, error: null, updatedAt: new Date(),

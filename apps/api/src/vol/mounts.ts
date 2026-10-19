@@ -25,7 +25,33 @@ import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
 
-export const MAX_MOUNTS_PER_SANDBOX = 8;
+/**
+ * Mounts per sandbox, any share. A bound on the request, not on a device: a
+ * node-share mount is a FUSE relay over vsock (invm-agent volshare.go) and
+ * takes no PCI slot in the guest.
+ */
+export const MAX_MOUNTS_PER_SANDBOX = 64;
+
+/**
+ * Private mounts per sandbox. Each one is a virtio-blk disk on the guest's
+ * only PCI segment. Cloud Hypervisor v52 gives a segment 32 device ids
+ * (pci/src/bus.rs NUM_DEVICE_IDS); the host bridge, rng, root disk, guestkmod
+ * disk, net and vsock take 6 (host-agent startVM), each GPU one more plus a
+ * virtio-iommu. 8 is not that ceiling: it bounds the per-disk vold device and
+ * the up to 8 CH queue threads each disk gets. Raise it after measuring those.
+ * The org's volMaxMountsPerSandbox may lower it, never raise it (config.ts).
+ */
+export const MAX_PRIVATE_MOUNTS_PER_SANDBOX = 8;
+
+/** A mount row that runs as a disk in the guest (anything not node-shared). */
+export const runsPrivate = (r: { shareEffective?: string | null }): boolean => r.shareEffective !== 'node';
+
+/** The refusal for one private mount too many. `limit: 'mounts'` is the code clients already match. */
+export function privateMountRefusal(max: number, why?: string): VolConflict {
+  return new VolConflict(403, 'quota_exceeded',
+    `a sandbox may have at most ${max} private volume mounts; mounts with share "node" do not count${why ? ` (${why})` : ''}`,
+    { limit: 'mounts', max });
+}
 
 // ── the create-time `volumes` field ───────────────────────────────────────
 
@@ -66,8 +92,10 @@ function shareOpt(raw: unknown, field: string): { share?: ShareMode } {
 /**
  * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
  * "subdir"}}` and the legacy array `[{"volume_id","mount_path","subpath","mode"}]`.
- * Validates paths, overlap and the 8-mount ceiling; one volume may appear more
- * than once.
+ * Validates paths, overlap, the total ceiling and the private ceiling for the
+ * entries that do not ask for share "node" (a node request that falls back to
+ * private is counted where the share is decided: insertMountRows). One volume
+ * may appear more than once.
  */
 export function parseSandboxVolumes(raw: unknown): MountSpec[] {
   const specs: MountSpec[] = [];
@@ -93,8 +121,9 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
     throw new VolPathError('volumes must be an object keyed by mount path');
   }
   if (specs.length > MAX_MOUNTS_PER_SANDBOX) {
-    throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'mounts', max: MAX_MOUNTS_PER_SANDBOX });
+    throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'total_mounts', max: MAX_MOUNTS_PER_SANDBOX });
   }
+  if (specs.filter((s) => s.share !== 'node').length > MAX_PRIVATE_MOUNTS_PER_SANDBOX) throw privateMountRefusal(MAX_PRIVATE_MOUNTS_PER_SANDBOX);
   for (let i = 0; i < specs.length; i++) {
     const s = specs[i]!;
     s.mountPath = validateGuestMountPath(s.mountPath);
@@ -505,6 +534,13 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
       ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath }, tx) : {}),
     });
   }
+  // A node request this host cannot serve runs private: count it here, where
+  // the share is decided. Throwing rolls the create back, replicas included.
+  const max = volLimits(orgId).volMaxMountsPerSandbox;
+  const fellBack = values.filter((v) => v.shareFallbackReason);
+  if (values.filter(runsPrivate).length > max) {
+    throw privateMountRefusal(max, fellBack.length ? `${fellBack.length} share "node" mount(s) run private here: ${[...new Set(fellBack.map((v) => v.shareFallbackReason))].join(', ')}` : undefined);
+  }
   return tx.insert(volumeMounts).values(values).returning();
 }
 
@@ -696,6 +732,13 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   }
   const modes = await syncModesOf(rows, ex);
   const out: Array<VolMount | VolShareMount> = [];
+  // The root disk, then unflushed generations (their writes exist only on
+  // this host's overlay), then private rows, then node rows: a node row that
+  // falls back to private takes a disk only while one is left.
+  const rank = (r: MountRow) => (r.mountPath === '/' ? 0 : r.state === 'unflushed' ? 1 : runsPrivate(r) ? 2 : 3);
+  rows.sort((a, b) => rank(a) - rank(b));
+  const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
+  let privateDisks = 0;
   for (let row of rows) {
     const vinfo = modes.get(row.volumeId);
     const mode = vinfo?.syncMode;
@@ -714,6 +757,16 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A detach that left the mount unflushed: the user took it off; it only
     // drains now and is never mounted again.
     if (row.state === 'unflushed' && await detachRequested(row, ex)) continue;
+    // Every private mount is a disk. One past the cap would fail the VM's
+    // boot, so it waits parked (mounted at a later start that has room); a
+    // node request goes back to asking for a node share then.
+    if (privateDisks >= maxPrivate && row.state !== 'unflushed' && row.mountPath !== '/') {
+      await ex.update(volumeMounts).set({
+        state: 'parked', error: `no room: the sandbox already has ${maxPrivate} private mounts`, updatedAt: new Date(),
+        ...(row.shareRequested === 'node' ? { shareEffective: 'node', replicaId: null } : {}),
+      }).where(eq(volumeMounts.id, row.id));
+      continue;
+    }
     if (row.state === 'unflushed') {
       // Same host: reopen THAT generation, overlays and all (vold.Open on an
       // existing closed generation reattaches it). Opening generation+1 at
@@ -734,14 +787,14 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         vm.reopen = true;
         vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format);
       }
-      out.push(vm);
+      out.push(vm); privateDisks++;
       continue;
     }
     if (op === 'sandbox.create') {
       const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
       if (!c) continue;
       const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
-      if (ref) out.push(volMountPayload(row, ref, volV, mode, format));
+      if (ref) { out.push(volMountPayload(row, ref, volV, mode, format)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex);
@@ -750,7 +803,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
-    out.push(volMountPayload(updated, at.ref, volV, mode, format));
+    out.push(volMountPayload(updated, at.ref, volV, mode, format)); privateDisks++;
   }
   return { volMounts: out, hasRw };
 }

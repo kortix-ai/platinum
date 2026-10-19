@@ -394,7 +394,8 @@ They are not a live shared folder:
 | Volumes per organization | 3 | 10 | 25 |
 | Size of one volume | 10 GiB | 50 GiB | 100 GiB |
 | Commits per minute, per mount | 30 | 120 | 600 |
-| Volume mounts per sandbox | 8 | 8 | 8 |
+| Private volume mounts per sandbox (each is a disk in the VM; share `node` mounts do not count) | 8 | 8 | 8 |
+| Volume mounts per sandbox, any share | 64 | 64 | 64 |
 
 | Other limits | Value |
 |---|---|
@@ -415,7 +416,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `volume_not_found` | 404 | No volume has that name or id in this organization. | Check the name, or use `open` to create it. |
 | `volume_exists` | 409 | The name is taken (names ignore case). | Pick another name, or use `open`. |
 | `volume_busy` | 409 | A pull or detach found processes using the mount (`holders`), a delete found live mounts (`mounts`), or a clone or fork found mounted volumes. | Close the files and `cd /` for a pull or detach. Detach every mount before deleting, cloning, or forking. |
-| `quota_exceeded` | 403 | A limit was hit. `limit` names it: `volumes`, `bytes`, `stored_bytes`, `tags`, or `mounts`. | Delete volumes, files, or tags, or raise your tier. |
+| `quota_exceeded` | 403 | A limit was hit. `limit` names it: `volumes`, `bytes`, `stored_bytes`, `tags`, `mounts` (private mounts), or `total_mounts`. | Delete volumes, files, or tags, or raise your tier. |
 | `read_only_mount` | 409 | You asked a read-only mount to commit. | Mount it read/write, or write through `vol.files`. |
 | `path_exists` | 409 | The destination exists and `overwrite` is off, or a mount path is already used on that sandbox. | Pass `overwrite: true`, or pick another path. |
 | `path_not_found` | 404 | The file or directory does not exist at that version. | Check the path and `at`. |
