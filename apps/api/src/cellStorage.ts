@@ -62,11 +62,12 @@ export const CELL_REDIRECT_ENV_KEYS = [
 // on the platform's behalf — it is a route to two writers on one SQLite
 // database, which is corruption rather than data loss.
 //
-// Deliberately NARROW. CELLD_OUTPUT_GATE and CELLD_DURABILITY also weaken
-// durability, and they are NOT refused: they trade the tenant's own latency
-// against the tenant's own data, and the platform documents the trade rather
-// than forbidding it (see infra/celld/RUNBOOK.md). The line is whether the
-// setting can corrupt state, not whether it can lose it.
+// Deliberately NARROW. CELLD_DURABILITY also weakens durability, and it is NOT
+// refused: it trades the tenant's own latency against the tenant's own data,
+// and the platform documents the trade rather than forbidding it (see
+// infra/celld/RUNBOOK.md). The line is whether the setting can corrupt state,
+// not whether it can lose it. (CELLD_OUTPUT_GATE was the other such knob; celld
+// 0.6 removed it and refuses to start with it — CELLD_REMOVED_ENV_KEYS below.)
 export const CELL_CORRECTNESS_ENV_KEYS = [
   'CELLD_STORAGE_PROBE',
 ] as const;
@@ -76,6 +77,58 @@ export const CELL_MANAGED_ENV_KEYS: ReadonlyArray<string> = [
   ...CELL_REDIRECT_ENV_KEYS,
   ...CELL_CORRECTNESS_ENV_KEYS,
 ];
+
+// What celld itself REFUSES TO START with — not a platform policy, a fact about
+// the binary the pt-celld template pins (0.6.2, crates/celld/env_vars.rs). Any
+// of these in a cell's env, even set to "", and `celld` exits before it reads a
+// byte of its bucket: the cell boots, its supervisor restarts celld every lease
+// lifetime, and :8080 answers nothing, forever. A 400 that names the
+// replacement is the only useful place to say so.
+//
+// The CELLD_VAR_ prefix is the one users actually hit: it was how a v0.3.0
+// Worker got a value (`CELLD_VAR_X` became `env.X`), and upstream removed it
+// with the reason that silently ignoring it "reads inside a Worker as a missing
+// secret with nothing in the log".
+export const CELLD_REMOVED_ENV_PREFIX = 'CELLD_VAR_';
+export const CELLD_REMOVED_ENV_KEYS: Readonly<Record<string, string>> = {
+  CELLD_VARS_FILE: 'set `vars` in the Worker\'s wrangler config',
+  CELLD_OUTPUT_GATE: 'remove it; celld always waits for durability proof',
+  CELLD_STORAGE_PROBE: 'remove it; celld checks the storage contract before serving',
+  CELLD_SHUTDOWN_DRAIN_MS: 'set CELLD_SHUTDOWN_TOTAL_MS instead',
+  CELLD_DRAIN_TOKEN_WAIT_MS: 'set CELLD_SHUTDOWN_TOTAL_MS instead',
+  CELLD_MAX_LOADED_WORKERS: 'remove it; celld manages Dynamic Worker admission',
+  CELLD_WORKER_LOADER: 'declare `worker_loaders` in the wrangler config',
+  CELLD_AI_BINDING: 'remove it; call the AI provider from the Worker',
+  CELLD_AI_URL: 'remove it; call the AI provider from the Worker',
+  CELLD_OTEL_SINK: 'set CELLD_OTEL=1 or CELLD_OTEL=<collector URL>',
+  CELLD_EVICTIONS: 'remove it',
+  CELLD_PACED_HANDOFF: 'remove it',
+  CELLD_LOG_GROUP_COMMIT_MS: 'remove it',
+  CELLD_QUEUE_PRODUCER_GROUP_MS: 'remove it',
+  CELLD_LOG_BUNDLE: 'remove it',
+  CELLD_PRESENCE_SHADOW: 'remove it',
+  CELLD_LOG_CAPTURE_WORKERS: 'remove it',
+  CELLD_REBALANCE_BATCH_CELLS: 'remove it',
+  CELLD_CLOUD_RESTART_ON_DEPLOY: 'remove it',
+  CELLD_TEST_OTEL_SWEEP_MS: 'remove it',
+};
+
+// The names in `envVars` celld would refuse to start with, each paired with
+// what to do instead. Exact-case, as celld compares them.
+export function celldRefusedEnvKeys(
+  runtimeKey: string | null | undefined,
+  envVars: Record<string, string> | null | undefined,
+): Array<{ key: string; instead: string }> {
+  const runtime = runtimeKey || DEFAULT_RUNTIME;
+  if (!storageIsHostManaged(runtime) || !envVars) return [];
+  return Object.keys(envVars).sort().flatMap((key) => {
+    if (key.startsWith(CELLD_REMOVED_ENV_PREFIX)) {
+      return [{ key, instead: `set \`vars\` in the Worker's wrangler config (env.${key.slice(CELLD_REMOVED_ENV_PREFIX.length)})` }];
+    }
+    const instead = CELLD_REMOVED_ENV_KEYS[key];
+    return instead ? [{ key, instead }] : [];
+  });
+}
 
 // Which runtimes have their storage managed this way. Keyed off the runner
 // kind rather than the runtime key, so a second isolate-backed runtime inherits

@@ -25,6 +25,7 @@ import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { s3Cfg, makeClient } from '../s3';
 import { audit } from '../audit';
+import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION, CREDENTIAL_TTL_DEFAULT_S, CREDENTIAL_TTL_MAX_S } from '../workerStorage';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION = /^[0-9a-f]{16}$/;
@@ -239,6 +240,40 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cells = await cellsOf(auth.orgId, name);
     await audit(c, 'worker.activate', { resourceType: 'worker', resourceId: name,
       metadata: { version, script_name: script, cells: cells.map((s) => s.id) } });
-    // celld 0.3.0 loads a deployment at startup; 0.4.0 polls the pointer.
-    return c.json({ name, script_name: script, version, cells, restart_required: true });
+    // celld 0.6 polls the pointer (CELLD_DEPLOY_POLL_S, 30 s) and adopts the
+    // version in place: requests in flight finish on the old one, new requests
+    // use the new one, Durable Objects move at safe points. No restart.
+    return c.json({ name, script_name: script, version, cells, restart_required: false });
+  })
+  // POST /:name/storage-credentials — an S3 credential for THIS worker's folder,
+  // so stock celld tooling deploys to Platinum:
+  //
+  //   celld deploy . --bucket s3://<name> --endpoint <endpoint> --region platinum
+  //
+  // Short-lived and stateless (src/workerStorage.ts): it names its worker and
+  // expiry, and dies with the API key that minted it.
+  .post('/:name/storage-credentials', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    if (!s3Cfg()) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const body = z.object({ ttl_seconds: z.number().int().min(60).max(CREDENTIAL_TTL_MAX_S).optional() })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: `ttl_seconds: 60-${CREDENTIAL_TTL_MAX_S}`, code: 'bad_request' }, 400);
+    const ttl = body.data.ttl_seconds ?? CREDENTIAL_TTL_DEFAULT_S;
+    const expiresAt = Math.floor(Date.now() / 1000) + ttl;
+    const cred = mintWorkerStorageCredential({ orgId: auth.orgId, worker: name, expiresAt, apiKeyId: auth.apiKeyId ?? null, userId: auth.userId ?? null });
+    const origin = process.env.PT_PUBLIC_API_URL?.trim().replace(/\/+$/, '')
+      ?? (process.env.PT_PRODUCTION === '1' ? 'https://api.platinum.dev' : new URL(c.req.url).origin);
+    const endpoint = `${origin}${WORKER_STORAGE_PATH}`;
+    await audit(c, 'worker.storage_credentials', { resourceType: 'worker', resourceId: name, metadata: { ttl_seconds: ttl } });
+    return c.json({
+      worker: name,
+      access_key_id: cred.accessKeyId,
+      secret_access_key: cred.secretAccessKey,
+      region: WORKER_STORAGE_REGION,
+      endpoint,
+      bucket: `s3://${name}`,
+      expires_at: new Date(expiresAt * 1000).toISOString(),
+    }, 201);
   });

@@ -1,0 +1,163 @@
+import { test, expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { AwsClient } from 'aws4fetch';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg, cleanupOrg } from './test/factories';
+
+// THE WORKER STORAGE ENDPOINT, end to end against a real S3 (MinIO; the CI job
+// provides PT_INT_S3_*). Requests are signed exactly as celld's object_store
+// client signs them; the proof that stock `celld deploy` itself works through
+// it is verify/workers-parity (it needs the celld binary, which CI does not
+// carry). What is claimed here: each operation celld uses reaches the
+// provider fenced under the worker's folder and comes back in the caller's
+// namespace, and every credential that should not work does not.
+const S3 = process.env.PT_INT_S3_ENDPOINT ?? '';
+if (S3) {
+  process.env.PT_S3_ENDPOINT = S3;
+  process.env.PT_S3_BUCKET = process.env.PT_INT_S3_BUCKET ?? 'pt-int';
+  process.env.PT_S3_ACCESS_KEY = process.env.PT_INT_S3_ACCESS_KEY ?? '';
+  process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
+  process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
+}
+const { handleWorkerStorage, _setKeyStatusForTests } = await import('./api/workerStorage');
+const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
+const { s3Cfg, makeClient } = await import('./s3');
+const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
+
+let pg: ReturnType<typeof postgres> | null = null;
+let orgId = '';
+const BASE = 'http://cp.test/v1/worker-storage';
+const exp = () => Math.floor(Date.now() / 1000) + 600;
+const cred = (worker: string, apiKeyId: string | null = 'key_live') =>
+  mintWorkerStorageCredential({ orgId, worker, expiresAt: exp(), apiKeyId, userId: null });
+async function call(c: { accessKeyId: string; secretAccessKey: string }, method: string, path: string, init: { body?: string | Uint8Array; headers?: Record<string, string> } = {}) {
+  const aws = new AwsClient({ ...c, region: WORKER_STORAGE_REGION, service: 's3' });
+  // A server-side Request carries Content-Length; a constructed one does not,
+  // and S3 (so the endpoint) needs it on a PUT. celld always sends it.
+  const len = init.body === undefined ? {} : { 'content-length': String(typeof init.body === 'string' ? Buffer.byteLength(init.body) : init.body.byteLength) };
+  const req = await aws.sign(BASE + path, { method, body: init.body, headers: { ...init.headers, ...len } });
+  return handleWorkerStorage(req);
+}
+const raw = (k: string) => `orgs/${orgId}/workers/shop/${k}`;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  orgId = await makeOrg(pg);
+  _setKeyStatusForTests(async (id) => id === 'key_live');
+});
+afterAll(async () => {
+  if (!pg) return;
+  if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through the endpoint', async () => {
+  const c = cred('shop');
+  expect((await call(c, 'PUT', '/shop/deploy-blobs/assets/sha256/aa/abc', { body: 'asset-bytes', headers: { 'content-type': 'text/plain' } })).status).toBe(200);
+  expect(await makeClient(s3Cfg()!).file(raw('deploy-blobs/assets/sha256/aa/abc')).text()).toBe('asset-bytes');
+  const g = await call(c, 'GET', '/shop/deploy-blobs/assets/sha256/aa/abc');
+  expect(g.status).toBe(200);
+  expect(await g.text()).toBe('asset-bytes');
+  const h = await call(c, 'HEAD', '/shop/deploy-blobs/assets/sha256/aa/abc');
+  expect(h.status).toBe(200);
+  expect(h.headers.get('etag')).toBeTruthy();                       // celld treats a write without one as ambiguous
+});
+
+s3Test('conditional writes keep the compare-and-swap contract celld deploys with', async () => {
+  const c = cred('shop');
+  const ptr = JSON.stringify({ script_name: 'shop', version: '0123456789abcdef', prefix: 'deploy/shop/0123456789abcdef', rollout: { percent: 100 } });
+  expect((await call(c, 'PUT', '/shop/deploy/shop/current.json', { body: ptr, headers: { 'if-none-match': '*' } })).status).toBe(200);
+  expect((await call(c, 'PUT', '/shop/deploy/shop/current.json', { body: ptr, headers: { 'if-none-match': '*' } })).status).toBe(412);
+  const etag = (await call(c, 'HEAD', '/shop/deploy/shop/current.json')).headers.get('etag')!;
+  expect((await call(c, 'PUT', '/shop/deploy/shop/current.json', { body: ptr, headers: { 'if-match': '"stale"' } })).status).toBe(412);
+  expect((await call(c, 'PUT', '/shop/deploy/shop/current.json', { body: ptr, headers: { 'if-match': etag } })).status).toBe(200);
+});
+
+s3Test('a ranged GET answers 206 — celld refuses to start on a store that does not', async () => {
+  const c = cred('shop');
+  await call(c, 'PUT', '/shop/probe/range-x', { body: '0123456789abcdef' });
+  const r = await call(c, 'GET', '/shop/probe/range-x', { headers: { range: 'bytes=6-10' } });
+  expect(r.status).toBe(206);
+  expect(r.headers.get('content-range')).toBe('bytes 6-10/16');
+  expect(await r.text()).toBe('6789a');
+});
+
+s3Test('a listing is fenced to the worker and answered in its own namespace', async () => {
+  const c = cred('shop');
+  await call(c, 'PUT', '/shop/nodes/n1.json', { body: '{}' });
+  // Another worker's object in the same org must not appear.
+  await makeClient(s3Cfg()!).write(`orgs/${orgId}/workers/other/nodes/n2.json`, '{}');
+  const l = await call(c, 'GET', '/shop?list-type=2&prefix=nodes%2F&max-keys=128');
+  expect(l.status).toBe(200);
+  const xml = await l.text();
+  expect(xml).toContain('<Key>nodes/n1.json</Key>');
+  expect(xml).not.toContain('n2.json');
+  expect(xml).not.toContain('orgs/');
+  // No prefix at all is the worker root, not the bucket.
+  const all = await (await call(c, 'GET', '/shop?list-type=2')).text();
+  expect(all).toContain('<Key>nodes/n1.json</Key>');
+  expect(all).not.toContain('orgs/');
+});
+
+s3Test('DeleteObjects deletes the named keys inside the worker, and only those', async () => {
+  const c = cred('shop');
+  for (const k of ['r2/b/a.txt', 'r2/b/b.txt']) await call(c, 'PUT', `/shop/${k}`, { body: k });
+  const body = '<?xml version="1.0" encoding="UTF-8"?><Delete><Quiet>false</Quiet><Object><Key>r2/b/a.txt</Key></Object><Object><Key>r2/b/b.txt</Key></Object></Delete>';
+  const md5 = new Bun.CryptoHasher('md5').update(body).digest('base64');
+  const r = await call(c, 'POST', '/shop?delete', { body, headers: { 'content-md5': md5, 'content-type': 'application/xml' } });
+  expect(r.status).toBe(200);
+  const out = await r.text();
+  expect(out).toContain('<Key>r2/b/a.txt</Key>');
+  expect(out).not.toContain('orgs/');
+  expect(await makeClient(s3Cfg()!).file(raw('r2/b/a.txt')).exists()).toBe(false);
+  // A body naming a key outside the worker is refused whole, nothing deleted.
+  await call(c, 'PUT', '/shop/keep.txt', { body: 'k' });
+  const bad = '<Delete><Object><Key>keep.txt</Key></Object><Object><Key>../other/nodes/n2.json</Key></Object></Delete>';
+  expect((await call(c, 'POST', '/shop?delete', { body: bad })).status).toBe(403);
+  expect(await makeClient(s3Cfg()!).file(raw('keep.txt')).exists()).toBe(true);
+});
+
+s3Test('multipart upload round-trips — R2 puts over 8 MiB and every LTX file over 5 MiB use it', async () => {
+  const c = cred('shop');
+  const init = await call(c, 'POST', '/shop/r2/b/big.bin?uploads');
+  expect(init.status).toBe(200);
+  const initXml = await init.text();
+  expect(initXml).toContain('<Key>r2/b/big.bin</Key>');
+  const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(initXml)![1];
+  const part = new Uint8Array(5 * 1024 * 1024).fill(3);
+  const p1 = await call(c, 'PUT', `/shop/r2/b/big.bin?partNumber=1&uploadId=${encodeURIComponent(uploadId)}`, { body: part });
+  expect(p1.status).toBe(200);
+  const done = await call(c, 'POST', `/shop/r2/b/big.bin?uploadId=${encodeURIComponent(uploadId)}`,
+    { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p1.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  expect(done.status).toBe(200);
+  expect(await done.text()).not.toContain('orgs/');
+  expect((await call(c, 'HEAD', '/shop/r2/b/big.bin')).headers.get('content-length')).toBe(String(part.length));
+});
+
+s3Test('a version celld uploads appears in the Workers version index', async () => {
+  const c = cred('shop');
+  const manifest = JSON.stringify({ schema_version: 2, version: 'fedcba9876543210', script_name: 'shop', main_module: 'index.js', do_classes: [], sqlite_classes: [],
+    modules: [{ name: 'index.js', bytes: 42, sha256: 'x' }], raw_metadata: {} });
+  expect((await call(c, 'PUT', '/shop/deploy/shop/fedcba9876543210/manifest.json', { body: manifest })).status).toBe(200);
+  const idx = JSON.parse(await makeClient(s3Cfg()!).file(raw('versions/fedcba9876543210.json')).text());
+  expect(idx.script_name).toBe('shop');
+  expect(idx.bytes).toBe(42);
+});
+
+s3Test('every credential that should not work does not', async () => {
+  // Another worker's credential, naming this worker's bucket.
+  expect((await call(cred('other'), 'GET', '/shop/nodes/n1.json')).status).toBe(403);
+  // A credential whose API key was revoked.
+  expect((await call(cred('shop', 'key_revoked'), 'GET', '/shop/nodes/n1.json')).status).toBe(403);
+  // An expired one.
+  const old = mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: Math.floor(Date.now() / 1000) - 5, apiKeyId: 'key_live', userId: null });
+  expect((await call(old, 'GET', '/shop/nodes/n1.json')).status).toBe(403);
+  // A traversal out of the worker, however it is spelled.
+  for (const p of ['/shop/..%2Fother%2Fnodes%2Fn2.json', '/shop/a%2F..%2F..%2Fother%2Fx']) {
+    expect((await call(cred('shop'), 'GET', p)).status, p).toBe(403);
+  }
+  // A header that names a second key.
+  expect((await call(cred('shop'), 'PUT', '/shop/x', { body: 'x', headers: { 'x-amz-copy-source': `/pt-int/orgs/${orgId}/workers/other/nodes/n2.json` } })).status).toBe(501);
+});

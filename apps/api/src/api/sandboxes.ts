@@ -76,7 +76,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
+import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -3055,6 +3055,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         keys: rejectedEnv,
       }, 400);
     }
+    // Names the cell's celld refuses to START with. Without this the cell boots,
+    // celld exits on every restart, and nothing answers on :8080 — see
+    // CELLD_REMOVED_ENV_KEYS.
+    const celldRefused = celldRefusedEnvKeys(runtime, raw.envVars);
+    if (celldRefused.length) {
+      return c.json({
+        error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
+        code: 'runtime_env_removed',
+        keys: celldRefused.map((r) => r.key),
+        instead: Object.fromEntries(celldRefused.map((r) => [r.key, r.instead])),
+      }, 400);
+    }
     // Refused here, in milliseconds, rather than by the guest after ~4 minutes
     // of boots that cannot succeed on any host.
     const oversizedEnv = oversizedGuestEnv(raw.envVars);
@@ -4703,6 +4715,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         error: `runtime '${sbx.runtime ?? DEFAULT_RUNTIME}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
         code: 'runtime_manages_storage',
         keys: rejectedEnv,
+      }, 409);
+    }
+    // Only what this patch ADDS: a cell created on a v0.3.0 template may carry
+    // CELLD_VAR_* that its own celld still reads, and patching an unrelated key
+    // must not start failing on them.
+    const added = Object.fromEntries(Object.entries(body.env ?? {}).filter(([, v]) => v !== null));
+    const celldRefused = celldRefusedEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, added as Record<string, string>);
+    if (celldRefused.length) {
+      return c.json({
+        error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
+        code: 'runtime_env_removed',
+        keys: celldRefused.map((r) => r.key),
+        instead: Object.fromEntries(celldRefused.map((r) => [r.key, r.instead])),
       }, 409);
     }
     // Same ceiling the create body is held to, applied to the RESULT so a
