@@ -431,10 +431,11 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `rate_limited` | 429 | Four uploads are already in progress for your organization. | Wait for one to finish, then retry. |
 | `conflict` | 409 | The running sandbox is placed where it cannot mount this volume. | Stop and start the sandbox, then attach again. |
 
+> **Check out [KDRIVE](https://kdrive.platinum.dev)**, a versioned drive built on volumes.
+
 ## See also
 
 - **[Sandboxes](sandboxes.md)**: create options and lifecycle
 - **[Snapshots](snapshots.md)**: point-in-time copies of a sandbox's own disk
-- **[Example: a versioned drive](volumes-kdrive.md)**: how KDRIVE builds a drive with full history on volumes
 - **[CLI](cli.md#manage-volumes)**: every `pt vol` command
 - **[API reference](/docs/api)**: full request and response shapes

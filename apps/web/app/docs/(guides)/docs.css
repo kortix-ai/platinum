@@ -33,6 +33,7 @@
   --color-fd-accent-foreground: hsl(234 10% 14%);
   --color-fd-border: hsl(234 8% 86%);
   --color-fd-ring: var(--pt-accent);
+  --color-fd-idea: var(--pt-accent);
   color-scheme: light;
 }
 
