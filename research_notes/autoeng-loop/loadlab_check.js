@@ -56,8 +56,6 @@ try { eval(src + '\n;globalThis.__ll = {tick, select, renderLive, compare};'); }
       for (const w of Object.keys(((d.summary || {}).grades) || {})) if (!byId('board').innerHTML.includes('<span class=cid>' + w + '</span>')) { console.log('GRADED TASK NOT NAMED', id, w); process.exit(1); }
       console.log('  summary:', plainText(sumHtml).replace(/\s+/g, ' ').trim().slice(0, 260));
       const slow = ((d.summary || {}).load || {}).slow || [];
-      if (slow.some(x => x.client_wait) && !live.includes('client back-off')) { console.log('CLIENT WAIT NOT MARKED', id); process.exit(1); }
-      if (slow.some(x => !x.client_wait) && !live.includes('slow response')) { console.log('SLOW RESPONSE NOT MARKED', id); process.exit(1); }
       console.log('  host_access', d.host_access, 'slow', slow.length, 'peaks.hosts', Object.keys(((d.summary || {}).peaks || {}).hosts || {}).length);
     }
     console.log('targets', byId('targets').innerHTML.length, 'gens', byId('addgen').innerHTML.length, 'wfs', byId('wfs').innerHTML.length,

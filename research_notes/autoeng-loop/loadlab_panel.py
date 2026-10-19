@@ -26,6 +26,7 @@ import urllib.error
 import urllib.request
 
 import panel_labels  # plain names for every internal code (labels.json + check_docs.json)
+import panel_evidence
 
 LOADLAB_URL = os.environ.get("LOADLAB_URL", "http://78.232.61.137:8090/v1").rstrip("/")
 TOKEN_FILE = os.environ.get("LOADLAB_TOKEN_FILE", "/root/.loadlab-token")
@@ -387,7 +388,7 @@ MOCK_ENGINE = _Mock()
 # Google Fonts, system font when it does not load). Same tokens as the bench panel: pure black,
 # hairline borders, neutral series colours; green/amber/red/blue only ever mean ok/warn/fail/running.
 # ---------------------------------------------------------------------------------------------
-HTML = panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+HTML = panel_evidence.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Load Lab</title>
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
@@ -792,12 +793,13 @@ function renderLive(){
   if(sum){const Ls=sum.load||{}, sl=nLoss(sum.state_loss);
     h+=`<div class=stats>`+
       stat('Tracked API requests/s',esc(Ls.achieved_ops_s??'—'),'Ctx.req calls; raw file/edge transfers are separate generator evidence')+
-      stat(term('Refused (try again)','refused (try again)'),esc(Ls.shed_pct??'—')+'%','clients waited and retried; under 1% is fine')+
-      stat('Tracked API errors',esc(Ls.err_pct??'—')+'%','transport/server errors; wrong results are checked independently',(+Ls.err_pct>0)?ST.crit:'')+
+      stat(term('Terminal refusals','refused (try again)'),esc(Ls.shed_pct??'—')+'%','final HTTP 429/503 responses; earlier refused retry attempts are not counted')+
+      stat('Tracked API errors',esc(Ls.err_pct??'—')+'%','final transport/server errors; not all retries or correctness failures',(+Ls.err_pct>0)?ST.crit:'')+
       stat('State-loss signals',esc(sl),'instrument reports; older probe classifications need independent review',sl?ST.crit:'')+
       stat('Left behind',sum.leaked==null?'unknown':esc(nLoss(sum.leaked)),'sandboxes not cleaned up; unknown is not a clean result',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
-      stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'peak; over 90% means the host was the limit')+`</div>`;}
+      stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'observed whole-run peak; CPU alone does not identify a bottleneck')+`</div>`;}
   h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
+  if(sum)h+=`<div class="card pad" style="margin-top:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName})}</div>`;
   h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
     const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';
@@ -805,7 +807,7 @@ function renderLive(){
       ops2.map(o=>`<tr><td>${esc(cap1(opName(o)))}${cid(o)}</td><td class=n>${esc((L.n||{})[o]??'—')}</td><td class=n>${sec((L.p50_ms||{})[o])}</td><td class=n>${sec((L.p99_ms||{})[o])}</td><td class=n>${sec((L.max_ms||{})[o])}</td></tr>`).join('')+`</tbody></table></div></details>`+
       `<details ${keep('slow')}><summary>Requests that took 5 s or more <span class=sub>${slow.length?slow.length+' shown':'none'}</span></summary>`+
       (slow.length?`<div class=scroll><table><thead><tr><th>When</th><th>Kind</th><th>Answer</th><th class=n>Total wait</th><th class=n>Last try</th><th>Where the time went</th></tr></thead><tbody>`+slow.map(x=>`<tr><td class="sub mono">${fmtT(x.t)}</td><td>${esc(cap1(opName(x.op)))}</td><td>${esc(x.code)}</td><td class=n>${sec(x.ms)}</td><td class=n>${sec(x.attempt_ms)}</td>`+
-        `<td>${x.client_wait?`<span class="g mid" title="most of the wait was the client pausing before retrying a refused request">client back-off before retrying</span>`:`<span class="g bad" title="one answer from the platform was slow">slow response from the platform</span>`}</td></tr>`).join('')+`</tbody></table></div>`:'<div class=empty style="padding:16px">No request took 5 s or more.</div>')+`</details>`+
+        `<td>${x.client_wait?`<span class="g mid" title="wall time beyond the last attempt includes earlier attempts, retry waits and client overhead">earlier attempts / client waiting</span>`:`<span class="g bad" title="the recorded last attempt accounts for most of the wall time">slow last attempt</span>`}</td></tr>`).join('')+`</tbody></table></div>`:'<div class=empty style="padding:16px">No request took 5 s or more.</div>')+`</details>`+
       `<details ${keep('peaks')}><summary>Busiest moments <span class=sub>${pk.window==='whole run'?'whole test':esc(pk.window||'')} · control plane delay peaked at ${esc(pk.cp_loop_lag_ms??'—')} ms</span></summary>`+
       (Object.keys(ph).length?`<div class=scroll><table><thead><tr><th>Host</th><th class=n>CPU</th><th class=n>Memory</th><th class=n title="time spent waiting for the disk">Disk wait</th><th class=n>Disk busy</th><th class=n>Sandboxes</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>`<tr><td class=mono>${esc(hh)}</td><td class=n style="${(v.cpu||0)>=.9?'color:var(--bad)':''}">${pc(v.cpu)}</td><td class=n>${pc(v.mem_used)}</td><td class=n>${pc(v.iowait)}</td><td class=n>${pc(v.disk_busy)}</td><td class=n>${esc(v.vms??'—')}</td></tr>`).join('')+`</tbody></table></div>`:
         `<div class=empty style="padding:16px;${sum.host_access===false?'color:var(--warn)':''}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'No host numbers recorded.')}</div>`)+`</details>`;}
@@ -831,7 +833,7 @@ function renderLive(){
   $('c_hosts').innerHTML=noHost?`<div class=ch><div class=t><span>Hosts</span><span class=sub>no host access</span></div><div class=empty style="padding:20px 8px;color:var(--warn)">${esc(cap1(hnote))}</div><div class=sub style="padding:0 4px 4px">Host charts are hidden on purpose: an empty chart would look idle, but here nothing was measured.</div></div>`:
     (hosts.map((hh,i)=>`<div class=ch id=c_h${i}></div>`).join('')||'<div class=ch><div class=t><span>Hosts</span></div><div class=empty>No host numbers yet.</div></div>');
   const HM=[['cpu','CPU'],['mem_used','memory'],['iowait','disk wait'],['disk_busy','disk busy']];
-  hosts.forEach((hh,i)=>drawChart('c_h'+i,{title:'Host '+hh,cap:'How busy the machine was. Near 100% CPU or disk means the host itself was the limit.',unit:((SER.length&&SER[SER.length-1].host[hh]||{}).vms??'—')+' sandboxes',pct:1,max:1,t0,t1,marks,
+  hosts.forEach((hh,i)=>drawChart('c_h'+i,{title:'Host '+hh,cap:'Observed host pressure. CPU or disk saturation suggests contention; it does not independently identify the limiting resource.',unit:((SER.length&&SER[SER.length-1].host[hh]||{}).vms??'—')+' sandboxes',pct:1,max:1,t0,t1,marks,
     series:HM.map(([k,n],j)=>({name:n,color:PAL[j],pts:seriesOf(p=>p.host[hh][k])}))}));
   if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>Network traffic</span><span class=sub>MB per second</span></div><div class=empty style="padding:24px 8px">Not measured: ${esc(hnote)}</div>`;}
   else if(hosts.length<=2) drawChart('c_net',{title:'Network traffic',cap:'Data in (solid) and out (dashed) of each host.',unit:'MB per second',t0,t1,series:hosts.flatMap((hh,i)=>[{name:hh+' in',color:PAL[i],pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:'out',color:PAL[i],dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
@@ -934,4 +936,4 @@ $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare
 ['label','dur','reps','warm'].forEach(id=>$(id).oninput=renderStart);
 let n=0; setInterval(async()=>{n++; if(RUN&&ACTIVE.includes(RUN.state))await refreshRun(); if(n%3===0)await loadRuns(); if(n%8===0)await loadCatalog();},2000);
 tick();
-</script></body></html>""")
+</script></body></html>"""))

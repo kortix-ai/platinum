@@ -225,7 +225,7 @@ class RunnerEvidenceTests(unittest.TestCase):
                   "metrics": {"state_loss": 1}}
         with patch.object(core, "REGISTRY", {"files.probe": object()}), \
              patch.object(core, "run_check", return_value=result), \
-             patch.object(eng.time, "time", side_effect=[100, 100, 102, 102]):
+             patch.object(eng.time, "time", side_effect=[100, 100, 102, 102, 102, 102]):
             self.run._checks_loop(SimpleNamespace(t=None), 101)
         self.assertEqual(len(self.run.state_loss), 1)
         self.assertEqual(self.run.checks["files.probe"]["fail"], 1)

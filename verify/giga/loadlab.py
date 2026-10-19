@@ -217,6 +217,20 @@ def _campaign_inventory():
                 "error": "Latest campaign manifest is unreadable or incomplete; coverage is unproven"}
 
 
+def _measurement_inventory(records=None):
+    """Latest receipts, never the latest *passing* receipts or pooled incompatible runs."""
+    records = list_runs(50) if records is None else records
+    finished = [r for r in records if r.get("state") in FINAL]
+    measured = [r for r in finished
+                if isinstance((r.get("summary") or {}).get("evidence"), dict)
+                and r["summary"]["evidence"].get("version") == 1]
+    measured.sort(key=lambda r: r.get("ended") or r.get("created") or 0, reverse=True)
+    return {"available": bool(measured),
+            "scope": "Latest 50 run directories; completed instrumented receipts, not pooled campaign statistics",
+            "legacy_or_unavailable_runs": len(finished) - len(measured),
+            "runs": measured[:3]}
+
+
 def tail_jsonl(path, since, key="t", max_items=3600):
     out = []
     try:
@@ -292,6 +306,7 @@ def catalog():
     cat["targets"] = targets
     cat["read_only"] = READ_ONLY
     cat["campaign"] = _campaign_inventory()
+    cat["measurements"] = _measurement_inventory()
     return cat
 
 

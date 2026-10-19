@@ -3,9 +3,14 @@
 Run only in Development's dedicated QA org (PT_QA_API_KEY must match the target)
 or an explicitly isolated target (meta.file_workflow_isolated=true); never Production.
 Each run owns a fresh namespace and at most two 1-CPU/1-GiB guests (template minima
-still apply). Expected bytes, paths, modes and link relationships live in the client,
-not a checksum file copied with the guest. ~130 KiB exercises multiple disk blocks;
-this is not a throughput, sparse-file, remote-eviction, volume or crash-consistency test.
+still apply), with at most 32 inventory entries and <512 KiB logical fixture bytes
+per guest (excluding repeated reads/aliases). Client-owned bytes cover a 128-KiB
+binary and a 256-KiB logical sparse file with zero holes, middle/tail extents and
+exact EOF; no physical-allocation assertion is made. Durable file replacement,
+nested rename, unlink retention/recreation, modes and link relationships are
+checked against complete path inventories and client bytes at mutation/isolation,
+stop/start, fork and named snapshot clone/rollback boundaries. This is not a
+throughput, remote-eviction, volume, concurrent-writer or crash-consistency test.
 """
 from __future__ import annotations
 
@@ -26,6 +31,7 @@ from checks_deep_snapshot import restore
 from core import Fail, Skip, check, clock
 
 BINARY_SIZE = 128 * 1024 + 17
+SPARSE_SIZE = 256 * 1024 + 37
 SHAPE = (1, 1024, 10)
 
 
@@ -58,13 +64,21 @@ def _fsync(ctx, sid, root, paths):
            "print(json.dumps({'fsynced':len(paths)}))")
 
 
+def _sparse_extents(nonce):
+    return [(4093, hashlib.shake_256(f"{nonce}:sparse-middle".encode()).digest(1031)),
+            (SPARSE_SIZE - 113, hashlib.shake_256(f"{nonce}:sparse-tail".encode()).digest(79))]
+
+
 def _manifest(nonce):
     """All expected values originate here, before any guest read."""
     def file(data, mode=0o640):
         return {"kind": "file", "mode": mode, "data": data}
+    sparse = bytearray(SPARSE_SIZE)
+    for offset, data in _sparse_extents(nonce):
+        sparse[offset:offset + len(data)] = data
 
     return {
-        "": {"kind": "dir", "mode": 0o750},
+        "": {"kind": "dir", "mode": 0o750, "absent": ["atomic.tmp", "missing-target"]},
         "nested": {"kind": "dir", "mode": 0o750},
         "nested/层 one": {"kind": "dir", "mode": 0o750},
         "nested/层 one/深": {"kind": "dir", "mode": 0o750},
@@ -73,6 +87,9 @@ def _manifest(nonce):
         "notes.txt": file(f"{nonce}: original\nsecond line\r\nnaïve λ 雪\n".encode()),
         "nested/层 one/深/-λ file.txt": file(f"{nonce}: nested unicode and spaces\n".encode()),
         "run.sh": file(f"#!/bin/sh\nprintf '%s\\n' '{nonce}'\n".encode(), 0o755),
+        "sparse.bin": file(bytes(sparse), 0o600),
+        "deleted.txt": file(f"{nonce}: must stay deleted after mutation\n".encode(), 0o600),
+        "recreated.txt": file(f"{nonce}: old incarnation\n".encode(), 0o600),
     }
 
 
@@ -90,8 +107,23 @@ def _seed(ctx, sid, root_parent="/root"):
            "    os.chmod(path,0o750)\n"
            "print(json.dumps({'created':len(dirs)}))")
     for rel, ent in manifest.items():
-        if ent["kind"] == "file":
+        if ent["kind"] == "file" and rel != "sparse.bin":
             _put(ctx, sid, root + "/" + rel, ent["data"], mode=f"{ent['mode']:04o}")
+    # Write only extents and truncate to the client-known logical EOF. Holes must
+    # read as zeros, independent of whether the filesystem allocates their blocks.
+    extents = [(offset, base64.b64encode(data).decode()) for offset, data in _sparse_extents(nonce)]
+    _guest(ctx, sid, "import base64,json,os\n"
+           f"path={root + '/sparse.bin'!r}\n"
+           f"extents={extents!r}\n"
+           "with open(path,'xb',buffering=0) as f:\n"
+           f"    f.truncate({SPARSE_SIZE})\n"
+           "    for offset,data in extents:\n"
+           "        f.seek(offset)\n"
+           "        view=memoryview(base64.b64decode(data))\n"
+           "        while view: view=view[f.write(view):]\n"
+           "    os.fchmod(f.fileno(),0o600)\n"
+           "    os.fsync(f.fileno())\n"
+           "print(json.dumps({'sparse_created':True}))")
     # Optional means an explicit ENOTSUP/ENOSYS, not a failed setup or an omitted check.
     caps = _guest(ctx, sid, "import errno,json,os\n"
                   f"root={root!r}\n"
@@ -181,33 +213,65 @@ def _metadata_differences(manifest, actual):
     return bad
 
 
-def _lost(ctx, sid, stage, detail):
+def _increment(ctx, name, amount=1):
+    ctx.metric(name, ctx.metrics.get(name, 0) + amount)
+
+
+def _lost(ctx, sid, stage, detail, evidence):
     ctx.metric("state_loss", 1)
+    _increment(ctx, "verification_failures")
+    _increment(ctx, evidence)
     raise Fail(f"SEVERITY-1 state loss: {sid} {stage}: {detail}")
 
 
-def _verify(ctx, sid, root, manifest, stage):
+def _verify(ctx, sid, root, manifest, stage, absent=()):
+    """Credit comparisons only once the entire checkpoint has passed."""
     t0 = clock()
-    bad = _metadata_differences(manifest, _inventory(ctx, sid, root))
+    absent = set(manifest[""].get("absent", ())) | set(absent)
+    if absent & set(manifest):
+        raise Fail(f"invalid client oracle: expected both present and absent: {sorted(absent & set(manifest))}")
+    try:
+        actual = _inventory(ctx, sid, root)
+        if not isinstance(actual, dict):
+            raise Fail(f"file workflow inventory is not an object: {str(actual)[:80]}")
+    except Exception:
+        _increment(ctx, "verification_failures")
+        _increment(ctx, "inventory_failures")
+        raise
+    bad = _metadata_differences(manifest, actual)
     if bad:
-        _lost(ctx, sid, stage, f"{root}: " + "; ".join(bad[:5]))
+        if set(manifest) - set(actual):
+            _increment(ctx, "missing_path_failures")
+        _lost(ctx, sid, stage, f"{root}: " + "; ".join(bad[:5]), "metadata_mismatches")
+    # Exact inventory equality also rejects every unexpected path, not merely
+    # these named tombstones. Named negatives make absence comparison work explicit.
     reads = {p: e["data"] for p, e in manifest.items() if e["kind"] == "file"}
     for rel, ent in manifest.items():
         if ent["kind"] == "link" and ent["target"] != "missing-target":
             target = ent["target"].removeprefix(root + "/")
             reads[rel] = manifest[target]["data"]
     for rel, expected in reads.items():
-        code, data, _, _ = _get(ctx, sid, root + "/" + rel, expect=None)
+        try:
+            code, data, _, _ = _get(ctx, sid, root + "/" + rel, expect=None)
+            if code not in (200, 404):
+                raise Fail(f"{sid} {stage}: GET {root}/{rel} -> HTTP {code}: {data[:120]!r}")
+        except Exception:
+            _increment(ctx, "verification_failures")
+            _increment(ctx, "read_failures")
+            raise
         if code == 404:
-            _lost(ctx, sid, stage, f"{root}/{rel} disappeared during read")
-        if code != 200:
-            raise Fail(f"{sid} {stage}: GET {root}/{rel} -> HTTP {code}: {data[:120]!r}")
+            _lost(ctx, sid, stage, f"{root}/{rel} disappeared during read", "missing_path_failures")
         if data != expected:
             offset = next((i for i, (a, b) in enumerate(zip(data, expected)) if a != b), min(len(data), len(expected)))
             _lost(ctx, sid, stage, f"{root}/{rel}: wrong bytes at offset {offset}; size {len(data)} wanted {len(expected)}; "
-                  f"sha256 {hashlib.sha256(data).hexdigest()} wanted {hashlib.sha256(expected).hexdigest()}")
+                  f"sha256 {hashlib.sha256(data).hexdigest()} wanted {hashlib.sha256(expected).hexdigest()}",
+                  "byte_mismatches")
     ctx.time(f"verify_{stage}", (clock() - t0) * 1000)
-    ctx.metric("verified_checkpoints", ctx.metrics.get("verified_checkpoints", 0) + 1)
+    _increment(ctx, "verified_checkpoints")
+    _increment(ctx, "verified_logical_bytes", sum(len(data) for data in reads.values()))
+    _increment(ctx, "verified_file_reads", len(reads))
+    _increment(ctx, "verified_path_comparisons", len(manifest) + len(absent))
+    _increment(ctx, "verified_absence_comparisons", len(absent))
 
 
 def _mutate(ctx, sid, root, before, role, unchanged=()):
@@ -217,7 +281,8 @@ def _mutate(ctx, sid, root, before, role, unchanged=()):
     def checkpoint(operation):
         _verify(ctx, sid, root, manifest, f"{role}_{operation}")
         for peer, expected in unchanged:
-            _verify(ctx, peer, root, expected, f"unchanged_after_{role}_{operation}")
+            _verify(ctx, peer, root, expected, f"unchanged_after_{role}_{operation}",
+                    absent=set(manifest) - set(expected))
 
     data = f"{root}: {role} overwritten\n".encode()
     _put(ctx, sid, root + "/notes.txt", data, mode="0640")
@@ -250,6 +315,60 @@ def _mutate(ctx, sid, root, before, role, unchanged=()):
     if "binary.hard" in manifest:
         manifest["binary.hard"]["data"] = manifest["binary.bin"]["data"]
     checkpoint("truncate_fsync")
+
+    # Fill a former hole without touching the existing extents or logical EOF.
+    offset = 96 * 1024 + 7
+    patch = b"\xa5" + hashlib.shake_256(f"{root}:{role}:sparse".encode()).digest(2052)
+    _guest(ctx, sid, "import base64,json,os\n"
+           f"with open({root + '/sparse.bin'!r},'r+b',buffering=0) as f:\n"
+           f"    f.seek({offset})\n"
+           f"    view=memoryview(base64.b64decode({base64.b64encode(patch).decode()!r}))\n"
+           "    while view: view=view[f.write(view):]\n"
+           "    os.fsync(f.fileno())\n"
+           "print(json.dumps({'sparse_patched':True}))")
+    old = manifest["sparse.bin"]["data"]
+    manifest["sparse.bin"]["data"] = old[:offset] + patch + old[offset + len(patch):]
+    checkpoint("sparse_extent_fsync")
+
+    # Replace an unlinked staging inode, not one of the binary hardlink names.
+    # fsync staging contents before replace, then the containing directory.
+    replacement = f"{root}: {role} atomic replacement\n".encode()
+    _put(ctx, sid, root + "/atomic.tmp", replacement, mode="0640")
+    _fsync(ctx, sid, root, ["atomic.tmp"])
+    _guest(ctx, sid, "import json,os\n"
+           f"os.replace({root + '/atomic.tmp'!r},{root + '/notes.txt'!r})\n"
+           "print(json.dumps({'replaced':True}))")
+    manifest["notes.txt"] = {"kind": "file", "mode": 0o640, "data": replacement}
+    _fsync(ctx, sid, root, [""])
+    checkpoint("atomic_replace_fsync")
+
+    destination = f"{role}-renamed"
+    _guest(ctx, sid, "import json,os\n"
+           f"os.rename({root + '/nested'!r},{root + '/' + destination!r})\n"
+           "print(json.dumps({'renamed':True}))")
+    for path in list(manifest):
+        if path == "nested" or path.startswith("nested/"):
+            manifest[destination + path[len("nested"):]] = manifest.pop(path)
+            manifest[""]["absent"].append(path)
+    _fsync(ctx, sid, root, [""])
+    checkpoint("nested_rename_fsync")
+
+    _guest(ctx, sid, "import json,os\n"
+           f"os.unlink({root + '/deleted.txt'!r})\n"
+           f"os.unlink({root + '/recreated.txt'!r})\n"
+           "print(json.dumps({'unlinked':2}))")
+    for path in ("deleted.txt", "recreated.txt"):
+        del manifest[path]
+        manifest[""]["absent"].append(path)
+    _fsync(ctx, sid, root, [""])
+    checkpoint("unlink_fsync")
+
+    reincarnated = f"{root}: {role} new incarnation\n".encode()
+    _put(ctx, sid, root + "/recreated.txt", reincarnated, mode="0600")
+    manifest["recreated.txt"] = {"kind": "file", "mode": 0o600, "data": reincarnated}
+    manifest[""]["absent"].remove("recreated.txt")
+    _fsync(ctx, sid, root, ["recreated.txt", ""])
+    checkpoint("recreate_fsync")
 
     marker = f"{role}-only.txt"
     data = f"{root}: private to {role}\n".encode()
@@ -333,6 +452,11 @@ def _resources(ctx, boxes):
     snapshots = []
     ctx.metric("state_loss", 0)
     ctx.metric("cleanup_api_verified", 0)
+    for name in ("verified_checkpoints", "verified_logical_bytes", "verified_file_reads",
+                 "verified_path_comparisons", "verified_absence_comparisons",
+                 "verification_failures", "metadata_mismatches", "byte_mismatches",
+                 "missing_path_failures", "read_failures", "inventory_failures"):
+        ctx.metric(name, 0)
     try:
         yield snapshots
     except Skip as e:
@@ -372,8 +496,8 @@ def _box(ctx):
 
 @check("wf.files.stop_start", "files")
 def stop_start(ctx):
-    """Client-owned binary/empty/text/nested-unicode bytes and modes/links survive stop/start,
-    then overwrite, append, truncate and fsync checkpoints, then another stop/start."""
+    """Sparse/ordinary bytes, links and metadata survive two restarts around durable
+    overwrite/append/truncate, atomic replacement, nested rename and unlink/recreation."""
     with _resources(ctx, 1):
         sid = _box(ctx)
         root, original = _seed(ctx, sid)
@@ -386,8 +510,8 @@ def stop_start(ctx):
 
 @check("wf.files.fork_isolation", "files")
 def fork_isolation(ctx):
-    """Fork preserves client bytes/metadata; parent and child independently overwrite/append/
-    truncate/repoint links, never leaking a change to the peer, including across both restarts."""
+    """Parent/child preserve sparse and ordinary bytes, links and exact path sets;
+    each durable mutation leaves its peer unchanged, including after both restarts."""
     with _resources(ctx, 2) as snapshots:
         sid = _box(ctx)
         root, original = _seed(ctx, sid)
@@ -398,14 +522,17 @@ def fork_isolation(ctx):
         child_state = _mutate(ctx, child, root, original, "child", [(sid, parent_state)])
         for box, role in ((sid, "parent"), (child, "child")):
             _cycle(ctx, box, role)
-            _verify(ctx, sid, root, parent_state, f"parent_after_{role}_restart")
-            _verify(ctx, child, root, child_state, f"child_after_{role}_restart")
+            _verify(ctx, sid, root, parent_state, f"parent_after_{role}_restart",
+                    absent=set(child_state) - set(parent_state))
+            _verify(ctx, child, root, child_state, f"child_after_{role}_restart",
+                    absent=set(parent_state) - set(child_state))
 
 
 @check("wf.files.snapshot_clone", "files")
 def snapshot_clone(ctx):
     """Named snapshot A clones A despite later source B; clone C and source B diverge;
-    restoring source to A removes B-only paths and metadata, with both branches restart-durable."""
+    restoring A recovers deleted/renamed paths and removes B-only paths and bytes.
+    Both branches are checked after rollback and restarts."""
     with _resources(ctx, 2) as snapshots:
         sid = _box(ctx)
         root, original = _seed(ctx, sid)
@@ -413,15 +540,21 @@ def snapshot_clone(ctx):
         _verify(ctx, sid, root, original, "source_after_snapshot")
         parent_state = _mutate(ctx, sid, root, original, "source")
         child = _branch(ctx, sid, "clone", snapshots, snap)
-        _verify(ctx, child, root, original, "clone_of_named_snapshot")
+        _verify(ctx, child, root, original, "clone_of_named_snapshot",
+                absent=set(parent_state) - set(original))
         _verify(ctx, sid, root, parent_state, "source_after_clone")
         child_state = _mutate(ctx, child, root, original, "clone", [(sid, parent_state)])
         _cycle(ctx, child, "clone")
-        _verify(ctx, child, root, child_state, "clone_after_restart")
-        _verify(ctx, sid, root, parent_state, "source_after_clone_restart")
+        _verify(ctx, child, root, child_state, "clone_after_restart",
+                absent=set(parent_state) - set(child_state))
+        _verify(ctx, sid, root, parent_state, "source_after_clone_restart",
+                absent=set(child_state) - set(parent_state))
         restore(ctx, sid, snap)
-        _verify(ctx, sid, root, original, "source_after_restore")
-        _verify(ctx, child, root, child_state, "clone_after_source_restore")
+        rolled_back_paths = (set(parent_state) | set(child_state)) - set(original)
+        _verify(ctx, sid, root, original, "source_after_restore", absent=rolled_back_paths)
+        _verify(ctx, child, root, child_state, "clone_after_source_restore",
+                absent=set(parent_state) - set(child_state))
         _cycle(ctx, sid, "restored_source")
-        _verify(ctx, sid, root, original, "source_after_restore_restart")
-        _verify(ctx, child, root, child_state, "clone_after_source_restart")
+        _verify(ctx, sid, root, original, "source_after_restore_restart", absent=rolled_back_paths)
+        _verify(ctx, child, root, child_state, "clone_after_source_restart",
+                absent=set(parent_state) - set(child_state))

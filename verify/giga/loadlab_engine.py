@@ -37,6 +37,7 @@ import traceback
 
 import core
 import loadkit as lk
+import loadlab_metrics as lm_metrics
 from core import Skip
 
 ROOT = os.environ.get("GIGA_LOADLAB_DIR", "/var/lib/giga/loadlab")
@@ -427,7 +428,7 @@ class Tap:
             ms = (t1 - t0) * 1000.0
             # Ctx.req returns the LAST attempt's time; the wall time also holds its 429/503 back-off
             # sleeps (≥1.5 s each). attempt_ms ≈ ms: one slow attempt; ms ≫ attempt_ms: the client waited.
-            attempt = out[2] if isinstance(out, tuple) and len(out) > 2 and isinstance(out[2], (int, float)) else ms
+            attempt = out[2] if isinstance(out, tuple) and len(out) > 2 and lm_metrics.number(out[2]) else None
             op = op_of(method.upper(), path)
             with self.lock:
                 self.events.append((t1, source, op, code, ms))
@@ -435,8 +436,9 @@ class Tap:
                     self.load_all.append((t1, op, code, ms, attempt))
                 self.n += 1
             if ms >= self.SLOW_MS and self.on_slow:
-                self.on_slow(source=source, op=op, code=code, ms=round(ms), attempt_ms=round(attempt),
-                             backoff_ms=round(ms - attempt), started=round(t0, 3))
+                self.on_slow(source=source, op=op, code=code, ms=round(ms),
+                             attempt_ms=round(attempt) if attempt is not None else None,
+                             backoff_ms=round(max(0, ms - attempt)) if attempt is not None else None, started=round(t0, 3))
             return out
         ctx.req = req
         ctx._ll_tapped = True
@@ -700,9 +702,11 @@ class MixGen:
         try:
             s, rows, harn = lm.run_mix(self.ctx, self.pool, self.rate_x, self.seconds, seed=f"{self.ctx.run_id}-ll",
                                        max_inflight=64 if self.target == "dev" else 256)
-            self.summary = {k: s.get(k) for k in ("offered_per_s", "ok_per_s", "error_rate", "shed_n", "harness_share")}
-            self.summary["ops"] = {op: {"n": v["n"], "p50": v["latency"].get("p50"), "p99": v["latency"].get("p99"),
-                                        "errors": v.get("errors")} for op, v in (s.get("ops") or {}).items()}
+            # Preserve the actual offered-window cohorts/denominators, not only headline rates.
+            # These open-loop arrivals are not comparable to closed-loop C-generator intensity.
+            self.summary = {**s, "ops": {op: {**values, "p50": (values.get("latency") or {}).get("p50"),
+                                            "p99": (values.get("latency") or {}).get("p99")}
+                                      for op, values in (s.get("ops") or {}).items()}}
             for row in rows:
                 detail = str(row.get("error") or "")
                 if not row.get("ok") and not row.get("harness") and not row.get("shed"):
@@ -864,6 +868,25 @@ def _baseline_path(target):
     return os.path.join(ROOT, "baselines", f"{target}.json")
 
 
+def instrument_fingerprint():
+    """Hash the exact runner/oracle modules, including the evidence instrument."""
+    instrument = hashlib.sha256()
+    directory = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with os.scandir(directory) as entries:
+            modules = sorted(e.name for e in entries if e.is_file() and e.name.endswith(".py")
+                             and not e.name.startswith("test_"))
+        if not modules:
+            return None
+        for name in modules:
+            instrument.update(name.encode() + b"\0")
+            with open(os.path.join(directory, name), "rb") as source:
+                instrument.update(source.read())
+    except OSError:
+        return None
+    return instrument.hexdigest()
+
+
 def baseline_identity(ctx):
     """Cache only against the effective fixture/config and a known deployed build."""
     try:
@@ -885,23 +908,12 @@ def baseline_identity(ctx):
     except Exception:  # noqa: BLE001 — uncertain fixture identity forbids cache reuse
         return None
     # A new oracle or timing boundary is a new instrument, even on the same product build.
-    instrument = hashlib.sha256()
-    directory = os.path.dirname(os.path.abspath(__file__))
-    try:
-        with os.scandir(directory) as entries:
-            modules = sorted(e.name for e in entries if e.is_file() and e.name.endswith(".py")
-                             and not e.name.startswith("test_"))
-        if not modules:
-            return None
-        for name in modules:
-            instrument.update(name.encode() + b"\0")
-            with open(os.path.join(directory, name), "rb") as source:
-                instrument.update(source.read())
-    except OSError:
+    instrument = instrument_fingerprint()
+    if instrument is None:
         return None
     config = {"api": ctx.t.api, "template": ctx.t.template, "shape": ctx.t.shape,
               "meta": ctx.t.meta, "build": build, "fixtures": fixtures,
-              "instrument": instrument.hexdigest()}
+              "instrument": instrument}
     return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -1054,6 +1066,7 @@ class Run:
         self.cleanup = None         # reap_run()'s result once the run's orgs were swept
         self._born_lock = threading.Lock()
         self.base, self.cont_reps = {}, {}
+        self.baseline_identity = None
         self._gen_lock = threading.Lock()
         self._generators_stopped = False
 
@@ -1327,6 +1340,7 @@ class Run:
                     idle = self.idle = None
             # C0 is reusable only for the same effective fixture/config and deployed build.
             identity = baseline_identity(ctx)
+            self.baseline_identity = identity
             required = max(3, spec["reps"])
             base = self.base = load_baseline(target, rows, identity, required_reps=required)
             missing = [r for r in rows if r not in base]
@@ -1409,7 +1423,7 @@ class Run:
                 span = (run_end - self.t_run0) / k
                 for r, v in self.victims.items():
                     cont_reps[r] = [{"status": "pass", "cont": v.slice(self.t_run0 + i * span, self.t_run0 + (i + 1) * span),
-                                     "steps": {}, "t": [round(self.t_run0 + i * span, 1), round(self.t_run0 + (i + 1) * span, 1)]}
+                                     "steps": {}, "t": [self.t_run0 + i * span, self.t_run0 + (i + 1) * span]}
                                     for i in range(k)]
             self.cont_reps = cont_reps
             gstats = self._stop_generators()
@@ -1464,7 +1478,8 @@ class Run:
                     summary = self._summary(cc, self.base, self.cont_reps, self.generator_results, self.cleanup, None)
                 else:
                     summary = {"partial": True, "checks": self.checks,
-                               "load": {"generators": self.generator_results}, "cleanup": self.cleanup}
+                               "load": {"generators": self.generator_results}, "cleanup": self.cleanup,
+                               "evidence": self._evidence({}, {}, {}, self.generator_results)}
                 apply_verdict(summary, spec, "failed", rd.status.get("error"))
                 rd.write("summary.json", summary)
                 if "grades" in summary:
@@ -1488,15 +1503,20 @@ class Run:
             cid = ids[i % len(ids)]
             i += 1
             st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None})
+            started = time.time()
             try:
                 r = core.run_check(core.REGISTRY[cid], ctx.t, self.id)
             except Exception as exc:  # noqa: BLE001
                 st["error"] += 1
                 st["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                st.setdefault("observations", []).append({"status": "error", "t": [started, time.time()],
+                                                         "wall_ms": None, "metrics": {}})
                 self.worker_errors.append(f"check {cid}: {st['last_error']}")
                 return
             key = r["status"] if r["status"] in ("pass", "skip", "fail") else "error"
             st[key] += 1
+            st.setdefault("observations", []).append({"status": key, "t": [started, time.time()],
+                                                     "wall_ms": r.get("wall_ms"), "metrics": r.get("metrics") or {}})
             if key == "fail":
                 st["last_fail"] = r["detail"][:300]
             if key == "error":
@@ -1526,8 +1546,11 @@ class Run:
                     rep = cc.run_episodic(ctx, r) if cc.ROWS[r][0] == "episodic" else cc.long_lived_agent(ctx)
                 except Exception as exc:  # noqa: BLE001
                     self.worker_errors.append(f"workflow {r}: {type(exc).__name__}: {exc}"[:300])
+                    self.ep_reps.setdefault(r, []).append({"status": "error", "steps": {},
+                                                          "detail": f"{type(exc).__name__}: {exc}"[:300],
+                                                          "t": [t0, time.time()]})
                     return
-                rep["t"] = [round(t0, 1), round(time.time(), 1)]
+                rep["t"] = [t0, time.time()]
                 self.ep_reps.setdefault(r, []).append(rep)
                 ok = rep["status"] == "pass"
                 self.live_ep[r] = {"ok": ok if rep["status"] != "skip" else None, "running": False, "rep": k + 1,
@@ -1540,6 +1563,15 @@ class Run:
                     self.rd.event("state_loss", row=r, detail=rep.get("detail", "")[:200])
 
     # ---- summary
+    def _evidence(self, repetitions, rep_grades, kinds, generators=None):
+        with self.tap.lock:
+            rows = list(self.tap.load_all)
+        result = lm_metrics.build_evidence(self.spec, rows, repetitions, rep_grades, kinds,
+                                          self.checks, self.t_run0, self.t_run1, generators)
+        result["source"]["baseline_identity"] = self.baseline_identity
+        result["source"]["instrument_sha256"] = instrument_fingerprint()
+        return result
+
     def _summary(self, cc, base, cont_reps, gstats, cleanup, tm):
         # A generator that did not run (setup or a round skipped) leaves the victims graded under a
         # lighter load than asked for: say so, or a ✓ reads as a pass under that load.
@@ -1583,7 +1615,7 @@ class Run:
         # Latency over every successful request of the running window, not the max of 10 s p99s:
         # one 26 s request among ~60 in a window interpolated to an 11.5 s "p99" (Dev, 2026-10-17).
         with self.tap.lock:
-            reqs = [r for r in self.tap.load_all if t0 <= r[0] <= t1]
+            reqs = [r for r in self.tap.load_all if self.t_run0 is not None and t0 <= r[0] < t1]
         n = len(reqs)
         shed = sum(_shed(r[2]) for r in reqs)
         err = sum(_err(r[2]) for r in reqs)
@@ -1610,6 +1642,9 @@ class Run:
             "id": self.id, "target": self.spec["target"], "label": self.spec.get("label"),
             "grades": grades, "why": why, "rep_grades": rep_grades,
             "baselines": base,
+            "evidence": self._evidence({r: cont_reps.get(r) or self.ep_reps.get(r) or []
+                                        for r in self.spec["workflows"]},
+                                       rep_grades, {r: cc.ROWS[r][0] for r in self.spec["workflows"]}, gstats),
             "host_health": self.host_health, "suspect": self.suspect,
             "checks": {cid: self.checks.get(cid) or {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None}
                        for cid in self.spec["checks"]},
@@ -1620,8 +1655,9 @@ class Run:
                      "p99_ms": {op: lk.pct(v, 99) for op, v in sorted(lat.items())},
                      "max_ms": {op: round(max(v), 1) for op, v in sorted(lat.items())},
                      "n": {op: len(v) for op, v in sorted(lat.items())},
-                     "slow": [{"t": round(r[0], 1), "op": r[1], "code": r[2], "ms": round(r[3]), "attempt_ms": round(r[4]),
-                               "client_wait": r[3] - r[4] >= 1400} for r in slow[:10]],
+                     "slow": [{"t": round(r[0], 1), "op": r[1], "code": r[2], "ms": round(r[3]),
+                               "attempt_ms": round(r[4]) if r[4] is not None else None,
+                               "client_wait": r[3] - r[4] >= 1400 if r[4] is not None else None} for r in slow[:10]],
                      "shed_pct": round(100.0 * shed / max(1, n), 2), "err_pct": round(100.0 * err / max(1, n), 3),
                      "generators": gstats},
             "host_access": self.host_access,
@@ -1668,6 +1704,7 @@ def _short(s):
             "err_pct": (s.get("load") or {}).get("err_pct"), "achieved_ops_s": (s.get("load") or {}).get("achieved_ops_s"),
             "state_loss": s.get("state_loss"), "leaked": s.get("leaked"), "suspect": s.get("suspect") or [],
             "verdict": s.get("verdict"), "verdict_reasons": s.get("verdict_reasons") or [],
+            "evidence": s.get("evidence"),
             "checks": {k: {"pass": v["pass"], "fail": v["fail"]} for k, v in (s.get("checks") or {}).items()}}
 
 

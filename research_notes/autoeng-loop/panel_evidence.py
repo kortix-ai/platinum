@@ -1,0 +1,56 @@
+"""One evidence renderer for the overview and detailed Load Lab run page."""
+
+SCRIPT = r"""
+const BenchEvidence=(()=>{
+ const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const numeric=x=>typeof x==='number'&&Number.isFinite(x);
+ const num=x=>numeric(x)?x.toLocaleString(undefined,{maximumFractionDigits:3}):'unavailable';
+ const ms=x=>numeric(x)?num(x)+' ms':'unavailable';
+ const name=x=>String(x).replace(/[_.]/g,' ');
+ const table=(heads,rows)=>'<div class=scroll><table><thead><tr>'+heads.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+ const tail=(d,p)=>ms(d?.['p'+p+'_ms'])+(d?.tail_qualification?.['p'+p]==='sparse'?' <small>(sparse)</small>':'');
+ const distRow=(label,d)=>[esc(label),num(d?.n),ms(d?.p50_ms),tail(d,95),tail(d,99),ms(d?.max_ms)];
+ const counterNames={verified_checkpoints:'Fully verified checkpoints',verified_logical_bytes:'Logical bytes compared',verified_file_reads:'Byte-exact reads',verified_path_comparisons:'Metadata/path comparisons',verified_absence_comparisons:'Expected-absence comparisons',verification_failures:'Failed verification checkpoints',metadata_mismatches:'Metadata mismatches',byte_mismatches:'Byte mismatches',missing_path_failures:'Missing paths',read_failures:'Read failures (not proof of data loss)',inventory_failures:'Inventory failures',fixture_bytes:'Logical fixture size (not verified coverage)',state_loss:'Data-loss signals'};
+ function render(e,options={}){
+  if(e?.version!==1)return '<div class=meta>Detailed measurement evidence unavailable for this instrument. Historical outcomes remain unchanged; missing measurements are not zero or passing results.</div>';
+  const r=e.requests||{},f=e.file_verification||{},w=e.window||{},outcomes=r.outcomes||{};
+  let html='<div class=evidence-metrics data-evidence-version="1"><h3>Measured work and measurement quality</h3>'+
+   '<div class=meta>Window: '+esc(numeric(w.start)?new Date(w.start*1000).toISOString():'unavailable')+' → '+esc(numeric(w.end)?new Date(w.end*1000).toISOString():'unavailable')+' · '+num(w.duration_s)+' s · '+esc(w.selection||'unavailable')+'</div>';
+  html+='<div class=meta>Instrument SHA256: '+esc(e.source?.instrument_sha256||'unavailable')+' · baseline identity: '+esc(e.source?.baseline_identity||'unavailable')+'. Each receipt stands alone; incompatible runs are not pooled.</div>';
+  html+=table(['Tracked completions/s','HTTP 2xx responses/s','Oracle-verified request goodput/s'],[[num(r.completed_per_s),num(r.response_2xx_per_s),num(r.correctness_goodput_per_s)]]);
+  html+='<p class=meta>'+esc(r.scope||'Request sampling scope unavailable')+'. '+esc(r.correctness_goodput_unavailable_reason||'HTTP success alone does not prove correct work.')+'</p>';
+  html+=table(['Responses observed','HTTP 2xx','Other 4xx','HTTP 429','HTTP 503','Other 5xx','Transport failures','Other outcomes'],[[num(r.n),...['2xx','other4xx','429','503','other5xx','transport','other'].map(k=>num(outcomes[k]))]]);
+  const latency=r.latency||{};
+  html+=table(['User wall latency','Samples','p50','p95','p99','Maximum'],['all','success','failed'].map(k=>distRow(({all:'All outcomes',success:'HTTP 2xx only',failed:'Non-2xx outcomes'})[k],latency[k]?.wall_ms)));
+  html+='<p class=meta>Tail estimates marked sparse have fewer than 20 samples for p95 or 100 for p99. This is order-statistic resolution, not a confidence interval or an SLA proof. Failed responses remain in the all-outcome distribution.</p>';
+  if(f.availability==='observed'){
+   const totals=f.totals||{};
+   html+='<h3>Independent file-oracle evidence</h3>'+table(['Recorded comparison counter','Count'],Object.entries(totals).map(([k,v])=>[esc(counterNames[k]||name(k)),num(v)]));
+   html+='<p class=meta>'+esc(f.scope||'')+' · Checkpoints per observation second: '+num(f.verified_checkpoints_per_s)+' · logical comparison bytes/s: '+num(f.verified_logical_bytes_per_s)+' · denominator '+num(f.denominator_s)+' s. Repeated reads are logical comparison bytes, not unique persisted bytes or a completed-lifecycle count.</p>';
+  }else html+='<p class=meta>File verification counters unavailable: no recorded independent file-oracle observations. No file durability is inferred from HTTP success.</p>';
+  const configured=e.generators?.configured||[],recorded=e.generators?.recorded||{};
+  if(configured.length){
+   html+='<h3>Configured versus achieved load</h3>'+table(['Load condition','Configured level','Nominal offered/s','Observed arrivals/s','Sent/s','Completed in cohort window/s','Harness share'],configured.map(g=>{const v=recorded[g.gen]||{};return [esc(options.generatorName?.(g.gen)||name(g.gen))+' <span class=cid>'+esc(g.gen)+'</span>',numeric(g.rate_x)?num(g.rate_x)+'× nominal rate':numeric(g.intensity)?num(g.intensity)+' intensity':'unavailable',num(v.offered_per_s),num(v.achieved_offered_per_s),num(v.sent_per_s),num(v.completed_per_s),num(v.harness_share)];}));
+   html+='<p class=meta>Open-loop rates use the generator’s own scored arrival cohort, not the engine completion window. Harness share includes warmup; harness count, when recorded, describes the scored cohort. Closed-loop generators have no independently scheduled offered request rate.</p>';
+   if(options.detailed)html+=table(['Load condition','Mode','Status','Completed rounds','Recorded operations','Offered cohort seconds','Scored harness arrivals'],configured.map(g=>{const v=recorded[g.gen]||{};return [esc(options.generatorName?.(g.gen)||name(g.gen)),esc(name(v.kind||'unavailable')),esc(v.status||'unavailable'),num(v.rounds),num(v.operations),num(v.offered_span_s),num(v.harness_n)];}));
+  }
+  const wfs=Object.entries(e.workflows||{});
+  if(wfs.length){
+   html+='<h3>User workflow repetitions</h3>'+table(['Workflow','Observed / required','Missing','Pass','Fail','Skip','Error','Unknown'],wfs.map(([id,v])=>[esc(options.workflowName?.(id)||name(id))+' <span class=cid>'+esc(id)+'</span>',num(v.observed_repetitions)+' / '+num(v.required_repetitions),num(v.missing_repetitions),...['pass','fail','skip','error','unknown'].map(k=>num(v.outcomes?.[k]))]));
+   html+='<p class=meta>Observed repetitions are not automatically successful journeys. Missing, skipped and failed repetitions remain visible. No whole-workflow correctness goodput is inferred without a recorded whole-workflow oracle.</p>';
+  }
+  if(options.detailed){
+   const ops=Object.entries(r.by_operation||{});
+   if(ops.length)html+='<h3>Per-operation latency and client waiting</h3>'+table(['Operation','Samples','All p95','All p99','Failed p95','Last-attempt p95','Earlier attempts / client wait p95'],ops.map(([id,v])=>[esc(options.operationName?.(id)||name(id)),num(v.n),tail(v.latency?.all?.wall_ms,95),tail(v.latency?.all?.wall_ms,99),tail(v.latency?.failed?.wall_ms,95),tail(v.latency?.all?.last_attempt_ms,95),tail(v.latency?.all?.client_wait_ms,95)]))+'<p class=meta>'+esc(r.timing_scope||'Client wait is total wall time minus the last attempt: earlier attempts, backoff and overhead, not pure server or backoff time.')+'</p>';
+   const steps=wfs.flatMap(([id,v])=>Object.entries(v.steps||{}).map(([step,d])=>distRow((options.workflowName?.(id)||name(id))+' · '+name(step),d.all).concat(num(d.failed?.n))));
+   if(steps.length)html+='<h3>Measured workflow step latency</h3>'+table(['Workflow / step','Samples','p50','p95','p99','Maximum','Failed observations'],steps)+'<p class=meta>These distributions describe repetition-level step observations, sometimes per-repetition timing medians, not pooled underlying request latencies. They include recorded drain after the running window. A completed step does not prove that its whole workflow passed.</p>';
+  }
+  return html+'</div>';
+ }
+ return {render};
+})();
+"""
+
+
+def inject(html):
+    return html.replace("</head>", "<script>" + SCRIPT + "</script></head>", 1)

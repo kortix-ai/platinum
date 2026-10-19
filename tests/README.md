@@ -102,8 +102,16 @@ not become a green verdict.
 The blocking `test-guards` CI job discovers and runs the same `test_*.py`
 detector regressions and rejects an empty discovery.
 
+Versioned run evidence retains failed-response latency, qualified sparse tails,
+completion-window boundaries, configured/achieved load and client waiting versus
+last-attempt time. HTTP success is not correctness goodput. Fully verified file
+checkpoint/byte counters have their own explicit observation denominator; absent
+legacy evidence stays unavailable. See `verify/giga/LOADLAB.md` for the contract.
+
 `giga-durability-live` runs the client-oracled file workflows through real
-stop/start, fork isolation, and named snapshot clone/restore. In addition to the
+stop/start, fork isolation, and named snapshot clone/restore, including logical
+sparse holes/EOF, fsynced atomic replacement, directory rename, deletion/recreation
+and rollback absence checks. In addition to the
 Development requirements above, set `GIGA_TARGETS` to a private JSON fixture whose
 `dev` entry uses `api: "https://api-dev.platinum.dev"` and
 `key_env: "PT_QA_API_KEY"`, not a personal key file. Use a Python 3 guest template.

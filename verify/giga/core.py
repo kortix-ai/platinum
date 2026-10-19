@@ -243,7 +243,8 @@ class Ctx:
                 with urllib.request.urlopen(r, timeout=timeout) as resp:
                     payload, code = resp.read(), resp.status
             except urllib.error.HTTPError as e:
-                payload, code = e.read(), e.code
+                with e:
+                    payload, code = e.read(), e.code
             except Exception as e:  # noqa: BLE001 — connection failures are results too
                 payload, code = json.dumps({"error": str(e)[:200]}).encode(), 0
             ms = (time.perf_counter() - t0) * 1000.0

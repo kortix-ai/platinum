@@ -124,6 +124,39 @@ behavior are unchanged.
 - `baselines` retains C0 medians and `_reps` provenance for each workflow. `rep_grades`, per-check pass/fail/skip/error counts and `worker_errors` retain incompleteness rather than erasing it. Specs requesting only one or two workflow reps may run diagnostically, but cannot prove a passing cell.
 - `giga.jsonl` contains nonpassing workflow/check rows for missing/skip-only evidence plus a `loadlab.run` correctness gate. That gate is nonpassing for both INVALID and FAIL, with the distinction preserved in `metrics.verdict`. The runner also exits nonzero for either outcome.
 
+### Measurement evidence v1
+
+New full and short summaries include `evidence.version=1`. Older summaries do not
+gain fabricated observations when viewed with a newer panel. `source` records the
+actual baseline identity and SHA256 of the instrument's non-test Python modules.
+Each receipt stands alone; different products, instruments and load windows are
+not pooled into a fleet-wide percentile.
+
+| Evidence | Measurement and denominator |
+|---|---|
+| `requests` | Completed, tapped load-generator `Ctx.req` logical calls in the half-open running window `[start,end)`; includes calls begun during warmup that finish inside it, excludes drain completions. Raw file/edge transfers and untapped check requests are outside this sample. |
+| Outcome cohorts | Terminal 2xx, other 4xx, 429, 503, other 5xx, transport failures and other responses. Terminal responses do not enumerate earlier refused retry attempts. |
+| Latency distributions | Pooled recorded wall times for all, successful and failed responses, plus last-attempt and residual client-wait times. Residual waiting includes earlier attempts, backoff and overhead; it is not pure backoff or server time. |
+| Sparse tails | Sample p50/p95/p99/max always carry sample counts. p95 below 20 observations and p99 below 100 are marked sparse. These are rank-resolution labels, not confidence intervals or SLA certification. |
+| Open-loop load | Configured nominal arrivals/s, achieved arrivals/s, sent/admitted/completed counts and rates, and driver saturation. Rates use the generator's scored arrival-cohort span, not the engine completion window. Harness share includes warmup; scored harness count has a different denominator. |
+| Closed-loop load | Configured intensity, actual completed rounds/operations and generator state. Independently scheduled offered RPS is unavailable, never inferred from completions. |
+| Workflows | Actual pass/fail/skip/error/unknown repetitions, missing required repetitions, and per-step sample distributions. Some steps are repetition medians, not underlying request samples; continuous window slices are not completed transactions. |
+| File verification | Fully successful checkpoint counts, logical bytes/read/path/absence comparisons, and distinct verification/read/mismatch failures emitted by the independent oracle. Earlier successful checkpoints remain measured if a later checkpoint fails. |
+
+File checkpoint and logical-byte rates use the complete recorded check-observation
+envelope, including drain/cleanup outside the running window. Repeated comparisons
+are not unique persisted bytes, fixture size is not verified coverage, and a
+checkpoint is not a completed lifecycle. Missing counters or observation times
+leave their rates unavailable. HTTP 2xx/s is successful-response throughput, not
+oracle-verified request goodput. Whole-workflow correctness goodput also remains
+unavailable without a recorded whole-workflow oracle count.
+
+The bounded file journeys additionally prove logical sparse holes/extents and EOF,
+fsynced atomic replacement, nested-directory rename, deletion and same-path
+recreation across stop/start, fork isolation and named snapshot rollback. They do
+not certify physical sparse allocation, power-loss/crash consistency or throughput.
+
+
 
 ## API response shapes (as built)
 
@@ -141,12 +174,12 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
   - `limits`: the caps.
 - `POST /v1/runs` → 201 `{id, state: "queued", warnings: [...], spec: <the clean, clamped spec>}`.
 - `GET /v1/runs?limit=50` → `{runs: [{id, label, target, state, created, started, ended, summary, error}]}`, newest first.
-  Here `summary` is the short form: `{verdict, verdict_reasons, grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}}`. List, detail and compare responses recompute the verdict against current execution/cleanup status; a vanished runner or missing summary is not implicitly green.
+  Here `summary` is the short form: `{verdict, verdict_reasons, grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}, evidence}`. List, detail and compare responses recompute the verdict against current execution/cleanup status; a vanished runner or missing summary is not implicitly green. `evidence` is absent/unavailable for legacy runs.
 - `GET /v1/runs/{id}` → the status (`id, state, phase, holder, created, launched, started, running_since, ended, warnings, error, target, host_access, hosts, host_note`) plus `spec` and the full `summary` once done.
   - `host_access` is `false` on a target without host SSH from the bench CP (Dev): `host_note` then says `"no host access: …"`, the series' `host` is `{}` and `peaks.host_cpu` is `null`. Show the note, not an idle host.
 - The full summary, beyond the Results example above:
   - `load.p50_ms`/`p99_ms`/`max_ms`/`n` per op: over every successful request of the running window (not the series' 10 s windows).
-  - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` means most of `ms` was the client's 429/503 back-off, not one slow response.
+  - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` identifies substantial time outside that attempt, including earlier attempts, retry waits and client overhead. It does not isolate backoff or prove a server-side bottleneck.
   - `peaks`: `{host_cpu, cp_loop_lag_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
   - `host_access`, `host_note`: as in the status.
   - `rep_grades`: `{row: ["✓", "✗", "✓"]}`, each repetition's grade (the cell grade is ✗ if any is).
@@ -293,6 +326,11 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   Repeated attempts do not inflate inventory; any failed attempt dominates a valid
   pass elsewhere. Queued, skipped and invalid-load observations cannot prove coverage.
   Missing/malformed latest manifests are unavailable, never silently replaced by old results.
+- **Measured receipts:** `catalog.measurements` selects the latest completed versioned
+  receipts from the latest 50 run directories, not only passing runs. Each receipt
+  retains its verdict, target, timestamp, instrument identity and explicit sampling
+  windows. The overview and detailed run page share one evidence renderer.
+  Legacy/unavailable measurements never become healthy zeros.
 - **Production smoke:** the small production probe subset has its own label below
   the benchmark inventory. Its pass ratio is not the total test catalog or campaign coverage.
 
@@ -303,7 +341,9 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   `LOADLAB_CAMPAIGN_TOKEN_FILE` defaults to `/root/.loadlab-campaign-token`.
   Campaign writes are refused by both the panel proxy and the independent read-only API.
   The source selector reloads the page and preserves source-specific run selections.
-  No historical evidence files are copied, rewritten or erased during a panel update.
+  Existing historical receipts are never rewritten or erased during a panel update.
+  Newly produced independent native receipts may be published unchanged alongside
+  them; the original campaign manifest still defines its exact coverage scope.
 - **Board-only deployment:** `PANEL_SCRATCH=<private-dir> LOADLAB_CAMPAIGN_URL=<viewer-v1-url>
   sh research_notes/autoeng-loop/deploy-panel.sh board` stages a separate board release
   before stopping the prior board; the loop's code and working directory are untouched.

@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import panel_labels  # plain names for every internal code (labels.json + check_docs.json)
 import loadlab_panel  # the Load Lab page + its server-side proxy to the bench-CP engine (verify/giga/LOADLAB.md)
+import panel_evidence
 
 CP = os.environ.get("CP_URL", "http://127.0.0.1:3000").rstrip("/")
 TOKEN = os.environ.get("BENCH_ADMIN_TOKEN", "")
@@ -162,7 +163,7 @@ def _ledger_tail(max_runs=40, max_bytes=4_000_000):
     return [r["summary"] for r in runs], last_recs
 
 
-HTML = panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+HTML = panel_evidence.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Platinum</title>
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
@@ -253,6 +254,7 @@ svg{display:block;width:100%}
 <section class=tab id=tab-overview>
  <div class="card pad" id=inventory style="margin-bottom:16px">Loading the complete benchmark inventory…</div>
  <div class="card pad" id=campaign style="display:none;margin-bottom:16px"></div>
+ <div class="card pad" id=measurements style="margin-bottom:16px">Loading detailed measurement receipts…</div>
  <div class=h><h2>Production smoke subset and live health</h2><span class=s>Separate from the full benchmark inventory above</span></div>
  <div class=kpis>
   <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts, last 24 h</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
@@ -671,7 +673,7 @@ document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,
 window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverview();};
 OPEN=hashState().open;
 async function loadInventory(){
- const inventory=$('inventory'),campaign=$('campaign');
+ const inventory=$('inventory'),campaign=$('campaign'),measurements=$('measurements');
  try{
   const sources=await(await fetch('/loadlab/api/sources',{cache:'no-store'})).json();
   const source=(sources.sources||[]).find(s=>s.id==='campaign')||(sources.sources||[]).find(s=>s.id===sources.default);
@@ -688,6 +690,13 @@ async function loadInventory(){
    `<div class="sm dim">${inv.by_kind?.correctness||0} correctness checks · ${inv.by_kind?.perf||0} timing/load checks · ${(catalog.checks||[]).length} feature/API checks are a subset of the registry. Production smoke below is only a small subset. Repository unit/SDK/Go suites are separate.</div>`+
    `<details id=registered-checks ${open?'open':''} style="margin-top:12px"><summary>Browse all ${inv.registered_checks} registered benchmark checks</summary>`+
    tbl(['Check definition','Area','Kind','Cost'],inv.checks.map(c=>`<tr><td>${ckH(c.id)}</td><td>${esc(humanize(c.category))}</td><td>${esc(c.kind==='perf'?'Timing / benchmark':'Correctness')}</td><td>${esc(c.cost)}</td></tr>`))+`</details>`;
+  const m=catalog.measurements,latest=m?.runs?.[0];
+  if(latest){
+   const query=new URLSearchParams(location.search);query.set('source',source.id);query.set('run',latest.id);
+   measurements.innerHTML=`<div class=h style="margin-top:0"><h2>Latest instrumented measurement receipt</h2><a class=s href="/loadlab?${esc(query.toString())}">Open all measurement detail →</a></div>`+
+    `<div class=sm>${esc(latest.label||latest.id)} · ${esc(latest.target)} · ${esc(latest.summary?.verdict||'UNPROVEN')} · recorded ${esc(latest.ended?new Date(latest.ended*1000).toLocaleString():'time unavailable')}</div>`+
+    BenchEvidence.render(latest.summary?.evidence,{workflowName:id=>(catalog.workflows||[]).find(w=>w.id===id)?.name||humanize(id),generatorName:id=>(catalog.generators||[]).find(g=>g.id===id)?.name||humanize(id)});
+  }else measurements.innerHTML='<h2>Detailed measurement receipts</h2>'+BenchEvidence.render(null);
   const p=catalog.campaign,q=new URLSearchParams(location.search);q.set('source',source.id);q.delete('run');
   campaign.style.display='';
   if(!p||!p.available){campaign.textContent=p?.error||'No recorded correctness-campaign manifest; coverage is unproven.';return;}
@@ -698,14 +707,14 @@ async function loadInventory(){
    stat('Checks with failures',p.failed_checks.length,'Any failed attempt stays failed, even if another attempt passed','t-bad')+
    stat('Unproven checks',p.unproven_checks.length,'Queued, skipped, missing, or measured without valid load','t-warn')+`</div>`+
    `<div class=sm>${p.planned_runs} planned campaign runs · ${p.accepted_runs} accepted · ${verdicts.PASS||0} PASS · ${verdicts.FAIL||0} FAIL · ${verdicts.INVALID||0} INVALID · ${verdicts.UNPROVEN||0} unproven · ${active} active · ${states.queued||0} queued · ${p.unconfirmed_runs} unconfirmed</div>`+
-   `<div class="sm dim" style="margin-top:6px">Run counts, distinct checks and repeated attempts are different units; they are not added together. Historical runs retain their original product/instrument. Source: ${esc(p.manifest)}.</div>`;
- }catch(e){inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';}
+   `<div class="sm dim" style="margin-top:6px">Run counts, distinct checks and repeated attempts are different units; they are not added together. Historical passes apply to their saved product/instrument, not automatically to newly changed check definitions. Source: ${esc(p.manifest)}.</div>`;
+ }catch(e){inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
 }
 async function tick(){
  let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
  D=d||{}; render(); show(hashState().tab);}
 tick(); loadInventory(); setInterval(tick,5000); setInterval(loadInventory,15000);
-</script></body></html>""")
+</script></body></html>"""))
 
 
 class H(BaseHTTPRequestHandler):

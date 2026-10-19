@@ -262,9 +262,9 @@
 "webhooks.create_validation": "Create/PATCH refuse a non-URL, private/loopback/link-local targets, a short secret, an unknown or wildcard event and an empty PATCH: 4xx, never 5xx, nothing created.",
 "webhooks.failed_delivery_retried": "A hook whose endpoint answers 500 records the delivery failed (response_code 500); once the endpoint is fixed (PATCH url), a manual retry re-delivers it, signed, and the row turns success; unknown delivery ids are 404.",
 "webhooks.signed_complete_and_filtered": "A receiver (on the runner, or in a sandbox behind the edge) gets the ping and sandbox.created / state_updated(stopped) / deleted for a sandbox, each signed (HMAC over the raw body), in the documented envelope; the secret",
-"wf.files.fork_isolation": "Fork preserves client bytes/metadata; parent and child independently overwrite/append/ truncate/repoint links, never leaking a change to the peer, including across both restarts.",
-"wf.files.snapshot_clone": "Named snapshot A clones A despite later source B; clone C and source B diverge; restoring source to A removes B-only paths and metadata, with both branches restart-durable.",
-"wf.files.stop_start": "Client-owned binary/empty/text/nested-unicode bytes and modes/links survive stop/start, then overwrite, append, truncate and fsync checkpoints, then another stop/start.",
+"wf.files.fork_isolation": "Parent/child preserve sparse and ordinary bytes, links and exact path sets; each durable mutation leaves its peer unchanged, including after both restarts.",
+"wf.files.snapshot_clone": "Named snapshot A clones A despite later source B; clone C and source B diverge; restoring A recovers deleted/renamed paths and removes B-only paths and bytes.",
+"wf.files.stop_start": "Sparse/ordinary bytes, links and metadata survive two restarts around durable overwrite/append/truncate, atomic replacement, nested rename and unlink/recreation.",
 "workers.deploy_version_and_activate": "Upload two bundles of one worker (content-addressed: re-uploading is idempotent), activate one then the other: GET and versions follow; a changed manifest on the same bundle 409; bad manifest/version/name 400; unknown ve",
 "workers.read_contract": "List, get and versions agree: each listed worker's version is the one GET reports active, exactly one version is active; unknown name 404, bad name 400 (machine codes)."
 }

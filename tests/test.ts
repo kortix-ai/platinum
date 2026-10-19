@@ -89,7 +89,7 @@ const flows: Flow[] = [
     id: "load-correctness",
     journey: "Keep real user workflows and durable data correct while independent tenants generate mixed load",
     surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "giga-load-nightly"],
-    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "catalog definitions, unique check coverage, attempts and production smoke are not added together", "duplicate receipts and stale queued passes cannot inflate coverage", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
+    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "catalog definitions, unique check coverage, attempts and production smoke are not added together", "duplicate receipts and stale queued passes cannot inflate coverage", "failed-response latency is not hidden by successful-only tails", "sparse percentile estimates and unavailable legacy measurements", "completion-window boundaries and client waiting versus last-attempt latency", "oracle-verified checkpoint bytes are not HTTP success goodput", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
     gap: "A passing harness suite proves detection logic, not fleet reliability; each load/feature combination needs its own saved isolated-lane run, and unsupported fixtures remain unproven.",
   },
   {
@@ -211,7 +211,7 @@ const flows: Flow[] = [
     id: "files",
     journey: "Read, write, list, stat, search, replace, watch, and delete guest files",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live", "client-surface-live", "giga-harness", "giga-durability-live"],
-    edgeCases: ["path traversal", "missing path", "binary encoding", "range bounds", "write-size limit", "UTF-8 boundary", "watch reconnect", "critical-path deletion", "byte/mode/link preservation under load", "fork and snapshot generation isolation"],
+    edgeCases: ["path traversal", "missing path", "binary encoding", "range bounds", "write-size limit", "UTF-8 boundary", "watch reconnect", "critical-path deletion", "byte/mode/link preservation under load", "fork and snapshot generation isolation", "logical sparse holes and EOF survive lifecycle", "fsynced atomic replacement and nested-directory rename", "deletion retention, same-path recreation and snapshot rollback", "failed comparisons cannot inflate verified bytes or checkpoint counts"],
     recorder: dashboard("Sandboxes"),
   },
   {
