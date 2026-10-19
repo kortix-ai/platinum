@@ -451,9 +451,11 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
   value that differs per cell — a session id, a token — needs its own Worker, or the
   request.
 - **Container images ride the deploy, whole.** `celld deploy` uploads each image as one
-  `deploy/images/<key>.tar` PUT, and the control plane's endpoint sits behind a CDN with a
-  100 MB request cap — so `pt worker deploy` of an image larger than that fails at the
-  upload. Under it (the Containers example's python:3.12-alpine) it works end to end.
+  `deploy/images/<key>.tar` PUT, and the control plane's endpoint sits behind Cloudflare,
+  which refuses a large request body before it reaches the origin (measured on api-dev,
+  2026-10-19: 120 MB → 413 from Cloudflare, 90 MB passes). So `pt worker deploy` of an
+  image above ~100 MB fails at the upload; the Sandbox SDK's 225 MB image is one. Under it
+  (the Containers example's python:3.12-alpine) it works end to end.
 
 ## The application-side trap
 
