@@ -11,6 +11,7 @@ import core
 import loadlab
 import loadlab_engine as eng
 from deploy import loadlab_nightly as nightly
+from test_loadlab_identity import product_fixture
 
 
 def spec(**changes):
@@ -235,10 +236,9 @@ class CacheAndConsumerTests(unittest.TestCase):
     def test_cache_rejects_changed_template_config_build_and_unknown_identity(self):
         with tempfile.TemporaryDirectory() as root, patch.object(eng, "ROOT", root):
             target = SimpleNamespace(api="http://fixture", template="pt-base", shape=(1, 1024, 10), meta={})
-            ctx = SimpleNamespace(t=target, req=Mock(side_effect=lambda _m, path, **_k:
-                                  (200, {"sourceVersion": "build-a"}, 0) if path == "/" else
-                                  (200, [{"id": "tpl-a", "state": "ready"}], 0)))
-            identity = eng.baseline_identity(ctx)
+            ctx = SimpleNamespace(t=target, req=Mock(return_value=(200, [{"id": "tpl-a", "state": "ready"}], 0)))
+            product = product_fixture()
+            identity = eng.baseline_identity(ctx, product)
             self.assertIsNotNone(identity)
             base = {"W1": {"_reps": 3, "create": 10}}
             eng.save_baseline("lane", base, identity)
@@ -246,32 +246,33 @@ class CacheAndConsumerTests(unittest.TestCase):
             for field, value in (("template", "other"), ("shape", (2, 2048, 10)), ("meta", {"flag": True})):
                 old = getattr(target, field)
                 setattr(target, field, value)
-                self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx)), {})
+                self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx, product)), {})
                 setattr(target, field, old)
-            for build, fixture in (("build-b", "tpl-a"), ("build-a", "tpl-b")):
-                ctx.req.side_effect = lambda _m, path, **_k: ((200, {"sourceVersion": build}, 0) if path == "/"
-                                     else (200, [{"id": fixture, "state": "ready"}], 0))
-                self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx)), {})
+            for build, fixture in (("git:bbbbbbbbbbbb", "tpl-a"), ("git:aaaaaaaaaaaa", "tpl-b")):
+                ctx.req.return_value = (200, [{"id": fixture, "state": "ready"}], 0)
+                self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx, product_fixture(build))), {})
+            changed_host = copy.deepcopy(product)
+            changed_host["hosts"]["host-a"]["kernel_release"] = "6.9.0-fixture"
+            self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx, changed_host)), {})
+            self.assertIsNone(eng.baseline_identity(ctx, {"control_plane_version": "git:aaaaaaaaaaaa"}))
             self.assertEqual(eng.load_baseline("lane", ["W1"]), {})
             ctx.req.side_effect = RuntimeError("identity unreachable")
-            self.assertIsNone(eng.baseline_identity(ctx))
+            self.assertIsNone(eng.baseline_identity(ctx, product))
 
     def test_baseline_rejects_changed_measurement_code(self):
         with tempfile.TemporaryDirectory() as root, patch.object(eng, "ROOT", root), \
              patch.object(eng, "__file__", os.path.join(root, "loadlab_engine.py")):
             target = SimpleNamespace(api="http://fixture", template="pt-base", shape=(1, 1024, 10), meta={})
-            ctx = SimpleNamespace(t=target, req=Mock(side_effect=lambda _m, path, **_k:
-                                  (200, {"sourceVersion": "same-product-build"}, 0) if path == "/" else
-                                  (200, [{"id": "same-template", "state": "ready"}], 0)))
+            ctx = SimpleNamespace(t=target, req=Mock(return_value=(200, [{"id": "same-template", "state": "ready"}], 0)))
             probe = os.path.join(root, "checks_probe.py")
             with open(probe, "w") as handle:
                 handle.write("measurement version one")
-            identity = eng.baseline_identity(ctx)
+            identity = eng.baseline_identity(ctx, product_fixture())
             base = {"W1": {"_reps": 3, "create": 10}}
             eng.save_baseline("lane", base, identity)
             with open(probe, "w") as handle:
                 handle.write("changed oracle and timing boundaries")
-            self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx)), {})
+            self.assertEqual(eng.load_baseline("lane", ["W1"], eng.baseline_identity(ctx, product_fixture())), {})
 
     def test_api_cannot_reuse_green_summary_after_runner_dies(self):
         with tempfile.TemporaryDirectory() as root, patch.object(loadlab, "ROOT", root):

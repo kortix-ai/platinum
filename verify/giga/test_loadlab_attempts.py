@@ -1,0 +1,334 @@
+"""Offline consumer regressions over real localhost HTTP attempts and transport failures."""
+import json
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import core
+import loadlab_engine as eng
+import loadlab_metrics as metrics
+
+
+class AttemptEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.real_sleep = time.sleep
+        self.seen = []
+        self.seen_lock = threading.Lock()
+        self.route = lambda _method, _path, _body, _ordinal: (200, {"ok": True})
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_call(self):
+                payload = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.loads(payload) if payload else None
+                with owner.seen_lock:
+                    owner.seen.append((self.command, self.path, body))
+                    ordinal = sum(row[1] == self.path for row in owner.seen)
+                code, answer = owner.route(self.command, self.path, body, ordinal)
+                if code is None:
+                    # A real accepted socket closes without an HTTP response.
+                    self.close_connection = True
+                    return
+                data = json.dumps(answer).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = handle_call
+            do_POST = handle_call
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+        self.addCleanup(self.close_server)
+        self.tap = eng.Tap()
+        self.ctx = self.tap.wrap(core.Ctx(core.Target(
+            "loopback", f"http://127.0.0.1:{self.server.server_port}", "fixture-secret-key"), "ll-attempts"), "load")
+
+    def close_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join()
+
+    def evidence(self, start=1, end=10**12):
+        with self.tap.lock:
+            return metrics.request_evidence(list(self.tap.load_all), start, end,
+                                            attempts=list(self.tap.load_attempts), waits=list(self.tap.load_waits))
+
+    def short_sleep(self, _requested):
+        self.real_sleep(.003)
+
+    def test_transient_refusals_remain_visible_after_final_success_with_measured_waits(self):
+        for refusal in (429, 503):
+            with self.subTest(refusal=refusal):
+                self.route = lambda _m, _p, _b, n: (refusal if n == 1 else 200, {"ok": True})
+                self.tap = eng.Tap()
+                self.ctx = self.tap.wrap(core.Ctx(self.ctx.t, "ll-attempts"), "load")
+                path = f"/transient-{refusal}?token=fixture-query-secret"
+                with patch.object(core.time, "sleep", side_effect=self.short_sleep) as sleeper:
+                    result = self.ctx.req("GET", path)
+                self.assertEqual(len(result), 3)
+                self.assertEqual(result[0], 200)
+                sleeper.assert_called_once_with(1.5)
+                ev = self.evidence()
+                self.assertEqual(ev["n"], 1)
+                self.assertEqual(ev["outcomes"]["2xx"], 1)
+                self.assertEqual(ev["outcomes"][str(refusal)], 0)
+                attempts = ev["attempts"]
+                self.assertEqual(attempts["availability"], "observed")
+                self.assertEqual(attempts["n"], 2)
+                self.assertEqual(attempts["outcomes"][str(refusal)], 1)
+                self.assertEqual(attempts["outcomes"]["2xx"], 1)
+                self.assertEqual(attempts["latency_ms"]["n"], 2)
+                self.assertEqual(ev["retries"]["decisions_n"], 1)
+                self.assertEqual(ev["retries"]["by_status"][str(refusal)], 1)
+                waits = ev["retries"]["waits"]
+                self.assertEqual(waits["completed_n"], 1)
+                self.assertEqual(waits["requested_ms"]["p50_ms"], 1500)
+                self.assertGreater(waits["actual_ms"]["p50_ms"], 0)
+                self.assertLess(waits["actual_ms"]["p50_ms"], 1500)
+                self.assertEqual([r["attempt"] for r in self.tap.load_attempts], [1, 2])
+                recorded = json.dumps(self.tap.load_attempts + self.tap.load_waits)
+                for secret in ("fixture-secret-key", "fixture-query-secret", path, "Authorization"):
+                    self.assertNotIn(secret, recorded)
+                if refusal == 429:
+                    self.assertEqual(self.ctx.rate_limited[0], 1)
+
+    def test_exhausted_retries_still_have_six_real_attempts_and_five_waits(self):
+        for refusal in (429, 503):
+            with self.subTest(refusal=refusal):
+                self.route = lambda *_args: (refusal, {"refused": True})
+                self.tap = eng.Tap()
+                self.ctx = self.tap.wrap(core.Ctx(self.ctx.t, "ll-attempts"), "load")
+                before = len(self.seen)
+                with patch.object(core.time, "sleep", side_effect=self.short_sleep) as sleeper:
+                    code, body, _ms = self.ctx.req("GET", f"/exhausted-{refusal}")
+                self.assertEqual((code, body), (refusal, {"refused": True}))
+                self.assertEqual(len(self.seen) - before, 6)
+                self.assertEqual([call.args[0] for call in sleeper.call_args_list], [1.5, 3, 4.5, 6, 7.5])
+                ev = self.evidence()
+                self.assertEqual(ev["n"], 1)
+                self.assertEqual(ev["attempts"]["n"], 6)
+                self.assertEqual(ev["attempts"]["outcomes"][str(refusal)], 6)
+                self.assertEqual(ev["retries"]["decisions_n"], 5)
+                self.assertEqual(ev["retries"]["waits"]["completed_n"], 5)
+                self.assertFalse(self.tap.load_attempts[-1]["retry"])
+
+    def test_retry_disable_flags_are_independent(self):
+        for refusal, flags in ((429, {"retry_503": False}), (503, {"retry_429": False})):
+            with self.subTest(refusal=refusal):
+                self.route = lambda _m, _p, _b, n: (refusal if n == 1 else 200, {})
+                before = len(self.seen)
+                with patch.object(core.time, "sleep", side_effect=self.short_sleep):
+                    self.assertEqual(self.ctx.req("GET", f"/independent-{refusal}", **flags)[0], 200)
+                self.assertEqual(len(self.seen) - before, 2)
+
+    def test_disabled_retries_record_terminal_refusals_without_waits(self):
+        self.route = lambda _m, path, _b, _n: (429 if path == "/429" else 503, {})
+        with patch.object(core.time, "sleep", side_effect=AssertionError("retry disabled")):
+            for code in (429, 503):
+                self.assertEqual(self.ctx.req("GET", f"/{code}", retry_429=False, retry_503=False)[0], code)
+        ev = self.evidence()
+        self.assertEqual(len(self.seen), 2)
+        self.assertEqual(ev["attempts"]["n"], 2)
+        self.assertEqual(ev["retries"]["decisions_n"], 0)
+        self.assertEqual(ev["retries"]["waits"]["completed_n"], 0)
+        self.assertEqual(ev["retries"]["waits"]["overlap_actual_ms"], 0)
+
+    def test_real_transport_failure_is_known_failure_not_missing_evidence(self):
+        self.route = lambda *_args: (None, None)
+        with patch.object(core.time, "sleep", side_effect=AssertionError("transport must not retry")):
+            self.assertEqual(self.ctx.req("GET", "/disconnect")[0], 0)
+        ev = self.evidence()
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(ev["outcomes"]["transport"], 1)
+        self.assertEqual(ev["attempts"]["availability"], "observed")
+        self.assertEqual(ev["attempts"]["n"], 1)
+        self.assertEqual(ev["attempts"]["outcomes"]["transport"], 1)
+        self.assertEqual(ev["retries"]["decisions_n"], 0)
+
+    def test_concurrent_calls_keep_attempt_numbers_operations_and_waits_separate(self):
+        self.route = lambda _m, _p, _b, n: (503 if n == 1 else 200, {})
+        barrier = threading.Barrier(2)
+        results, errors = [], []
+
+        def sleeper(_requested):
+            barrier.wait(timeout=5)
+            self.real_sleep(.003)
+
+        def worker(method, path):
+            try:
+                results.append(self.ctx.req(method, path))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=("GET", "/v1/templates")),
+                   threading.Thread(target=worker, args=("POST", "/v1/sandboxes/sbx_fixture/exec"))]
+        with patch.object(core.time, "sleep", side_effect=sleeper):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual([row[0] for row in results], [200, 200])
+        grouped = {}
+        for row in self.tap.load_attempts:
+            grouped.setdefault(row["call_id"], []).append(row)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual({rows[0]["op"] for rows in grouped.values()}, {"template", "exec"})
+        for call_id, rows in grouped.items():
+            self.assertEqual([r["attempt"] for r in rows], [1, 2])
+            self.assertEqual([r["code"] for r in rows], [503, 200])
+            self.assertEqual(len({r["op"] for r in rows}), 1)
+            waits = [r for r in self.tap.load_waits if r["call_id"] == call_id]
+            self.assertEqual(len(waits), 1)
+            self.assertEqual(waits[0]["op"], rows[0]["op"])
+        ev = self.evidence()
+        self.assertEqual(ev["n"], 2)
+        self.assertEqual(ev["attempts"]["n"], 4)
+        self.assertEqual(ev["retries"]["waits"]["completed_n"], 2)
+
+    def test_attempt_is_published_before_logical_completion_and_wait_overlap_is_clipped(self):
+        self.route = lambda _m, _p, _b, n: (503 if n == 1 else 200, {})
+        sleeping, release = threading.Event(), threading.Event()
+        results = []
+
+        def sleeper(_requested):
+            sleeping.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("fixture wait timed out")
+
+        start = time.time()
+        worker = threading.Thread(target=lambda: results.append(self.ctx.req("GET", "/boundary")))
+        try:
+            with patch.object(core.time, "sleep", side_effect=sleeper):
+                worker.start()
+                self.assertTrue(sleeping.wait(timeout=5))
+                self.real_sleep(.01)
+                end = time.time()
+                ev = self.evidence(start, end)
+                self.assertEqual(ev["n"], 0)
+                self.assertEqual(ev["attempts"]["n"], 1)
+                self.assertEqual(ev["attempts"]["outcomes"]["503"], 1)
+                self.assertEqual(ev["retries"]["decisions_n"], 1)
+                self.assertEqual(ev["retries"]["waits"]["overlap_n"], 0)
+                self.real_sleep(.01)
+                release.set()
+                worker.join(timeout=5)
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0][0], 200)
+        ev = self.evidence(start, end)
+        self.assertEqual(ev["n"], 0)
+        self.assertEqual(ev["attempts"]["n"], 1)
+        self.assertEqual(ev["attempts"]["outcomes"]["2xx"], 0)
+        waits = ev["retries"]["waits"]
+        self.assertEqual(waits["completed_n"], 0)
+        self.assertEqual(waits["actual_ms"]["n"], 0)
+        self.assertEqual(waits["overlap_n"], 1)
+        self.assertEqual(waits["cross_boundary_n"], 1)
+        self.assertGreater(waits["overlap_actual_ms"], 0)
+        self.assertLess(waits["overlap_actual_ms"], self.tap.load_waits[0]["elapsed_ms"])
+
+    def test_tapped_create_keeps_tagging_and_cleanup_hook_registration(self):
+        self.route = lambda *_args: (201, {"id": "sbx_fixture"})
+        body = {"template": "fixture", "metadata": {"caller": "kept"}}
+        born = Mock()
+        with patch.object(core, "BORN_HOOK", born):
+            result = self.ctx.req("POST", "/v1/sandboxes", body)
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[0], 201)
+        born.assert_called_once_with(self.ctx, "sbx_fixture")
+        sent = self.seen[0][2]
+        self.assertEqual(sent["metadata"], {"caller": "kept", "giga_run": "ll-attempts"})
+        self.assertTrue(sent["name"].startswith("ll-attempts-"))
+        self.assertEqual(body, {"template": "fixture", "metadata": {"caller": "kept"}})
+        self.assertEqual(self.evidence()["attempts"]["by_operation"]["create"]["n"], 1)
+
+    def test_slow_request_separates_actual_sleep_from_residual_client_wait(self):
+        self.route = lambda _m, _p, _b, n: (503 if n == 1 else 200, {})
+        self.tap.SLOW_MS = 0
+        self.tap.on_slow = Mock()
+        with patch.object(core.time, "sleep", side_effect=self.short_sleep):
+            self.ctx.req("GET", "/slow")
+        event = self.tap.on_slow.call_args.kwargs
+        self.assertEqual(event["requested_retry_wait_ms"], 1500)
+        self.assertEqual(event["backoff_ms"], round(self.tap.load_waits[0]["elapsed_ms"]))
+        self.assertIn("client_wait_ms", event)
+        self.assertLess(event["backoff_ms"], event["requested_retry_wait_ms"])
+
+
+class MissingAttemptEvidenceTests(unittest.TestCase):
+    def test_logical_wall_elapsed_uses_monotonic_clock_not_wall_timestamp_difference(self):
+        tap = eng.Tap()
+        client = tap.wrap(SimpleNamespace(req=Mock(return_value=(200, {}, 1))), "load")
+        with patch.object(eng.time, "time", side_effect=[106, 105]), \
+             patch.object(eng.time, "perf_counter", side_effect=[10, 10.025]):
+            client.req("GET", "/legacy")
+        ev = metrics.request_evidence(tap.load_all, 100, 110)
+        self.assertEqual(ev["n"], 1)
+        self.assertEqual(ev["latency"]["all"]["wall_ms"]["p50_ms"], 25)
+
+    def test_legacy_rows_and_untapped_clients_do_not_invent_zero_attempts(self):
+        for rows in ([(105, "read", 503, 10, 9)], [(105, "read", 0, 10, None)]):
+            with self.subTest(rows=rows):
+                ev = metrics.request_evidence(rows, 100, 110)
+                self.assertEqual(ev["n"], 1)
+                self.assertEqual(ev["attempts"]["availability"], "unavailable")
+                self.assertIsNone(ev["attempts"]["n"])
+                self.assertIsNone(ev["attempts"]["outcomes"])
+                self.assertIsNone(ev["retries"]["decisions_n"])
+                self.assertIsNone(ev["retries"]["waits"]["completed_n"])
+        tap = eng.Tap()
+        client = tap.wrap(SimpleNamespace(req=Mock(return_value=(503, {}, 1))), "load")
+        client.req("GET", "/legacy")
+        ev = metrics.request_evidence(tap.load_all, 1, 10**12,
+                                      attempts=tap.load_attempts, waits=tap.load_waits)
+        self.assertEqual(ev["attempts"]["availability"], "unavailable")
+        self.assertIsNone(ev["attempts"]["n"])
+        self.assertEqual(ev["attempts"]["coverage"]["logical_calls_without_observer_n"], 1)
+
+    def test_known_cross_boundary_wait_survives_missing_logical_observation(self):
+        attempts = [{"kind": "attempt", "attempt": 1, "start": 98, "end": 99,
+                     "code": 503, "elapsed_ms": 1000, "retry": True, "call_id": 1, "op": "read"}]
+        waits = [{"kind": "wait", "attempt": 1, "start": 99, "end": 111,
+                  "code": 503, "elapsed_ms": 12000, "requested_ms": 1500, "call_id": 1, "op": "read"}]
+        ev = metrics.request_evidence([(105, "read", 503, 10, 9)], 100, 110,
+                                      attempts=attempts, waits=waits)
+        self.assertEqual(ev["attempts"]["availability"], "partial")
+        self.assertEqual(ev["attempts"]["n"], 0)
+        self.assertEqual(ev["retries"]["decisions_n"], 0)
+        wait = ev["retries"]["waits"]
+        self.assertEqual(wait["availability"], "partial")
+        self.assertEqual(wait["completed_n"], 0)
+        self.assertEqual(wait["overlap_n"], 1)
+        self.assertEqual(wait["cross_boundary_n"], 1)
+        self.assertEqual(wait["overlap_actual_ms"], 10000)
+
+    def test_mixed_observation_is_partial_and_exact_window_end_is_excluded(self):
+        rows = [(105, "read", 200, 10, 9, True), (106, "read", 503, 10, 9)]
+        attempts = [{"kind": "attempt", "attempt": 1, "start": 104, "end": 105,
+                     "code": 200, "elapsed_ms": 1000, "retry": False, "call_id": 1, "op": "read"},
+                    {"kind": "attempt", "attempt": 1, "start": 109, "end": 110,
+                     "code": 503, "elapsed_ms": 1000, "retry": True, "call_id": 2, "op": "read"}]
+        ev = metrics.request_evidence(rows, 100, 110, attempts=attempts, waits=[])
+        self.assertEqual(ev["attempts"]["availability"], "partial")
+        self.assertEqual(ev["attempts"]["n"], 1)
+        self.assertEqual(ev["attempts"]["outcomes"]["503"], 0)
+        self.assertEqual(ev["retries"]["decisions_n"], 0)
+        self.assertEqual(ev["attempts"]["coverage"]["logical_calls_with_observer_n"], 1)
+        self.assertEqual(ev["attempts"]["coverage"]["logical_calls_without_observer_n"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

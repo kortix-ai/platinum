@@ -10,6 +10,8 @@ import hashlib
 import json
 import math
 
+import loadlab_identity as product_observer
+
 
 SAFETY = {
     "targets": ["lane"], "template": "pt-base", "dangerous": False,
@@ -337,6 +339,20 @@ def comparison_eligibility(runs):
             identity[key] = source.get(key)
             if not identity[key]:
                 reasons.append({"run_id": rid, "code": "missing_" + key, "detail": f"legacy/missing {key}; identity must not be inferred"})
+        evidence = (run.get("summary") or {}).get("evidence") or {}
+        window = evidence.get("window")
+        window = window if isinstance(window, dict) else {}
+        measured_end = window.get("end")
+        recovery = evidence.get("recovery")
+        recovery_window = recovery.get("window") if isinstance(recovery, dict) else []
+        recovery_window = recovery_window if isinstance(recovery_window, (list, tuple)) else []
+        if len(recovery_window) == 2 and isinstance(recovery_window[1], (int, float)) and not isinstance(recovery_window[1], bool):
+            measured_end = max(measured_end, recovery_window[1]) if isinstance(measured_end, (int, float)) else recovery_window[1]
+        runtime, problem = product_observer.bound_signature(source, window.get("start"), measured_end)
+        identity["runtime_identity"] = runtime
+        if problem:
+            reasons.append({"run_id": rid, "code": problem,
+                            "detail": "complete observed CP/host snapshots must match and enclose measurement; legacy or uncertain identity is not inferred"})
         identities.append(identity)
         try:
             problems = _complete_reasons(run)
@@ -345,7 +361,7 @@ def comparison_eligibility(runs):
         for problem in problems:
             reasons.append({"run_id": rid, "code": "incomplete_evidence", "detail": problem})
     if identities:
-        for key in ("target", "configuration_signature", "instrument_sha256", "baseline_identity", "product_identity"):
+        for key in ("target", "configuration_signature", "instrument_sha256", "baseline_identity", "product_identity", "runtime_identity"):
             if any(i[key] != identities[0][key] for i in identities[1:]):
                 reasons.append({"run_id": None, "code": "different_" + key, "detail": f"saved runs have different {key}; labels/families are not compatibility"})
     return {"eligible": not reasons, "reasons": reasons, "run_ids": [r.get("id") for r in runs],

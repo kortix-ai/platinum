@@ -28,7 +28,8 @@ class RequestEvidenceTests(unittest.TestCase):
         client = SimpleNamespace(req=Mock(return_value=(200, {}, 3.0)))
         tap.wrap(client, "load")
         # Started before running, completed at its start; completed at its end; drained after end.
-        with patch.object(eng.time, "time", side_effect=[99.0, 100.0, 108.0, 110.0, 109.0, 111.0]):
+        with patch.object(eng.time, "time", side_effect=[99.0, 100.0, 108.0, 110.0, 109.0, 111.0]), \
+             patch.object(eng.time, "perf_counter", side_effect=[1.0, 2.0, 3.0, 5.0, 6.0, 8.0]):
             for _ in range(3):
                 client.req("POST", "/v1/sandboxes/sbx/exec")
         evidence = metrics.request_evidence(tap.load_all, 100.0, 110.0)
@@ -211,6 +212,31 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(record["t"], [101.125, 105.375])
         self.assertEqual(self.run.checks["files.probe"]["fail"], 1)
 
+
+    def test_run_evidence_passes_live_attempts_separately_from_logical_completions(self):
+        self.run.t_run0, self.run.t_run1 = 100, 110
+        self.run.tap.attempt_observation_enabled = True
+        self.run.tap.load_all.append((111, "read", 200, 2000, 1, True))
+        self.run.tap.load_attempts.append(
+            {"kind": "attempt", "attempt": 1, "start": 104, "end": 105,
+             "code": 503, "elapsed_ms": 1000, "retry": True, "op": "read", "call_id": 1})
+        self.run.tap.load_waits.append(
+            {"kind": "wait", "attempt": 1, "start": 105, "end": 111,
+             "code": 503, "elapsed_ms": 6000, "requested_ms": 1500, "op": "read", "call_id": 1})
+        ev = self.run._evidence({}, {}, {})["requests"]
+        self.assertEqual(ev["n"], 0)
+        self.assertEqual(ev["attempts"]["n"], 1)
+        self.assertEqual(ev["attempts"]["outcomes"]["503"], 1)
+        self.assertEqual(ev["retries"]["decisions_n"], 1)
+        self.assertEqual(ev["retries"]["waits"]["overlap_actual_ms"], 5000)
+        self.assertEqual(ev["retries"]["waits"]["completed_n"], 0)
+
+    def test_run_without_observer_evidence_does_not_claim_zero_attempts(self):
+        self.run.t_run0, self.run.t_run1 = 100, 110
+        ev = self.run._evidence({}, {}, {})["requests"]
+        self.assertEqual(ev["attempts"]["availability"], "unavailable")
+        self.assertIsNone(ev["attempts"]["n"])
+        self.assertIsNone(ev["retries"]["waits"]["completed_n"])
 
     def test_instrument_fingerprint_includes_metrics_module_not_regressions(self):
         folder = Path(self.tmp.name)

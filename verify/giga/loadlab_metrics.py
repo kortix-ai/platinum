@@ -72,7 +72,57 @@ def request_latency(rows):
     return result
 
 
-def request_evidence(rows, start, end):
+def attempt_evidence(rows, attempts, waits, start, end):
+    """Attempt completions, retry decisions, and completed wait intervals are distinct cohorts."""
+    valid = number(start) and number(end) and end > start
+    observed_calls = sum(len(r) > 5 and r[5] is True for r in rows)
+    missing_calls = len(rows) - observed_calls
+    selected = [a for a in (attempts or []) if start <= a["end"] < end] if valid else []
+    available = valid and attempts is not None and (not missing_calls or bool(attempts) or bool(waits) or bool(observed_calls))
+    availability = ("unavailable" if not available else "partial" if missing_calls
+                    else "observed" if selected else "no_observations")
+    attempt_rows = [(a["end"], a["op"], a["code"], a["elapsed_ms"]) for a in selected]
+    by_op = {}
+    for row in attempt_rows:
+        by_op.setdefault(row[1], []).append(row)
+    attempt_result = {
+        "availability": availability,
+        "scope": "Ctx.req urlopen attempts completing in [start,end), including intermediate refusals and transport failures; urllib-internal redirect hops are not separately traced; independent of final logical-call cohort; partial counts are observed lower bounds, not reconstructed totals",
+        "n": len(selected) if available else None,
+        "outcomes": counts(attempt_rows) if available else None,
+        "completed_per_s": round(len(selected) / (end - start), 6) if available else None,
+        "latency_ms": distribution(a["elapsed_ms"] for a in selected),
+        "by_operation": {op: {"n": len(samples), "outcomes": counts(samples),
+                              "latency_ms": distribution(r[3] for r in samples)}
+                         for op, samples in sorted(by_op.items())},
+        "coverage": {"logical_calls_with_observer_n": observed_calls,
+                     "logical_calls_without_observer_n": missing_calls,
+                     "scope": "coverage counts use final logical completions in [start,end), not the attempt cohort; no attempts/request ratio is inferred"}}
+    decisions = [a for a in selected if a["retry"]]
+    completed = [w for w in (waits or []) if start <= w["end"] < end] if valid else []
+    overlap = [w for w in (waits or []) if w["start"] < end and w["end"] > start] if valid else []
+    waits_available = available and waits is not None
+    wait_availability = ("unavailable" if not waits_available else "partial" if missing_calls
+                         else "observed" if completed or overlap else "no_observations")
+    retry_result = {
+        "availability": availability,
+        "scope": "retry decisions selected by the refused attempt's completion in [start,end); terminal or retry-disabled refusals are attempts, not retry decisions",
+        "decisions_n": len(decisions) if available else None,
+        "by_status": {str(code): sum(a["code"] == code for a in decisions) for code in (429, 503)} if available else None,
+        "waits": {
+            "availability": wait_availability,
+            "completed_n": len(completed) if waits_available else None,
+            "requested_ms": distribution(w["requested_ms"] for w in completed),
+            "actual_ms": distribution(w["elapsed_ms"] for w in completed),
+            "overlap_n": len(overlap) if waits_available else None,
+            "overlap_actual_ms": round(sum(max(0, min(w["end"], end) - max(w["start"], start)) * 1000
+                                          for w in overlap), 3) if waits_available else None,
+            "cross_boundary_n": sum(w["start"] < start or w["end"] >= end for w in overlap) if waits_available else None,
+            "scope": "requested/actual distributions use waits completing in [start,end); actual is measured monotonic sleep elapsed, not wall-minus-last-attempt; overlap_actual_ms clips only completed measured wait intervals to [start,end), summed across calls (not wall utilization); unfinished sleeps are not yet observable and never credited"}}
+    return attempt_result, retry_result
+
+
+def request_evidence(rows, start, end, *, attempts=None, waits=None):
     valid_window = number(start) and number(end) and end > start
     rows = [r for r in rows if start <= r[0] < end] if valid_window else []
     outcomes = counts(rows)
@@ -80,9 +130,11 @@ def request_evidence(rows, start, end):
     by_op = {}
     for row in rows:
         by_op.setdefault(row[1], []).append(row)
+    attempt_result, retry_result = attempt_evidence(rows, attempts, waits, start, end)
     return {"availability": "observed" if rows else "no_observations" if valid_window else "unavailable",
             "scope": "load-generator tapped Ctx.req logical calls; final response only; excludes raw file/edge transfers and untapped check requests",
             "n": len(rows), "outcomes": outcomes,
+            "attempts": attempt_result, "retries": retry_result,
             "completed_per_s": round(len(rows) / duration, 6) if duration and rows else None,
             "response_2xx_per_s": round(outcomes["2xx"] / duration, 6) if duration and rows else None,
             "correctness_goodput_per_s": None,
@@ -207,14 +259,14 @@ def generator_evidence(spec, generators):
     return {"configured": spec.get("load", []), "recorded": recorded}
 
 
-def build_evidence(spec, rows, repetitions, rep_grades, kinds, checks, start, end, generators=None):
+def build_evidence(spec, rows, repetitions, rep_grades, kinds, checks, start, end, generators=None, *, attempts=None, waits=None):
     return {"version": 1, "source": {"schema": "loadlab.evidence.v1", "instrument": "loadlab_engine.Tap + recorded workflow/check results"},
             "quantile_method": "linear interpolation over recorded samples; never average per-window percentiles",
             "tail_qualification_scope": "rank resolution only, not confidence or an SLA: p95 sparse below 20 samples; p99 sparse below 100",
             "window": {"start": start, "end": end,
                        "duration_s": end - start if number(start) and number(end) and end > start else None,
                        "selection": "completion in [start,end)"},
-            "requests": request_evidence(rows, start, end),
+            "requests": request_evidence(rows, start, end, attempts=attempts, waits=waits),
             "workflows": workflow_evidence(spec, repetitions, rep_grades, kinds, start, end),
             "generators": generator_evidence(spec, generators or {}),
             "file_verification": file_evidence(checks)}

@@ -39,6 +39,7 @@ import core
 import loadkit as lk
 import loadlab_metrics as lm_metrics
 import loadlab_scenarios as scenarios
+import loadlab_identity as product_observer
 from core import Skip
 
 ROOT = os.environ.get("GIGA_LOADLAB_DIR", "/var/lib/giga/loadlab")
@@ -418,8 +419,11 @@ class Tap:
     def __init__(self):
         self.lock = threading.Lock()
         self.events = []          # (end_t, source, op, code, ms): trimmed to the last 30 s
-        self.load_all = []        # (end_t, op, code, ms, attempt_ms) of every "load" request: the summary's
-                                  # percentiles (a max of the series' 10 s p99s inflates one outlier to "p99")
+        self.load_all = []        # (end_t, op, code, wall_ms, last_attempt_ms, observed) per logical call
+        self.load_attempts = []   # at most six records per tapped Ctx.req, retained for this run only
+        self.load_waits = []      # at most five completed waits per call; no per-call attempt buffers
+        self.attempt_observation_enabled = False
+        self.call_sequence = 0
         self.n = 0
         self.on_slow = None
 
@@ -427,26 +431,51 @@ class Tap:
         if getattr(ctx, "_ll_tapped", False):
             return ctx
         orig = ctx.req
+        supports_observer = getattr(orig, "__func__", None) is core.Ctx.req
+        if supports_observer and source == "load":
+            with self.lock:
+                self.attempt_observation_enabled = True
 
         def req(method, path, *a, **kw):
             t0 = time.time()
+            clock0 = time.perf_counter()
+            op = op_of(method.upper(), path)
+            with self.lock:
+                self.call_sequence += 1
+                call_id = self.call_sequence
+            waits = [0.0, 0.0] if supports_observer else None
+            if supports_observer:
+                downstream = kw.pop("_observe", None)
+
+                def observe(record):
+                    if record["kind"] == "wait":
+                        waits[0] += record["elapsed_ms"]
+                        waits[1] += record["requested_ms"]
+                    if source == "load":
+                        with self.lock:
+                            collection = self.load_attempts if record["kind"] == "attempt" else self.load_waits
+                            collection.append({**record, "call_id": call_id, "op": op})
+                    if downstream is not None:
+                        downstream(record)
+
+                kw["_observe"] = observe
             out = orig(method, path, *a, **kw)
+            ms = (time.perf_counter() - clock0) * 1000.0
             t1 = time.time()
             code = int((out[0] if isinstance(out, tuple) and out else 0) or 0)
-            ms = (t1 - t0) * 1000.0
-            # Ctx.req returns the LAST attempt's time; the wall time also holds its 429/503 back-off
-            # sleeps (≥1.5 s each). attempt_ms ≈ ms: one slow attempt; ms ≫ attempt_ms: the client waited.
             attempt = out[2] if isinstance(out, tuple) and len(out) > 2 and lm_metrics.number(out[2]) else None
-            op = op_of(method.upper(), path)
             with self.lock:
                 self.events.append((t1, source, op, code, ms))
                 if source == "load":
-                    self.load_all.append((t1, op, code, ms, attempt))
+                    self.load_all.append((t1, op, code, ms, attempt, supports_observer))
                 self.n += 1
             if ms >= self.SLOW_MS and self.on_slow:
                 self.on_slow(source=source, op=op, code=code, ms=round(ms),
                              attempt_ms=round(attempt) if attempt is not None else None,
-                             backoff_ms=round(max(0, ms - attempt)) if attempt is not None else None, started=round(t0, 3))
+                             backoff_ms=round(waits[0]) if waits is not None else None,
+                             requested_retry_wait_ms=round(waits[1]) if waits is not None else None,
+                             client_wait_ms=round(max(0, ms - attempt)) if attempt is not None else None,
+                             started=round(t0, 3))
             return out
         ctx.req = req
         ctx._ll_tapped = True
@@ -902,8 +931,8 @@ def instrument_fingerprint():
     directory = os.path.dirname(os.path.abspath(__file__))
     try:
         with os.scandir(directory) as entries:
-            modules = sorted(e.name for e in entries if e.is_file() and e.name.endswith(".py")
-                             and not e.name.startswith("test_"))
+            modules = sorted(e.name for e in entries if e.is_file() and (
+                e.name == "benchmark_catalog.json" or (e.name.endswith(".py") and not e.name.startswith("test_"))))
         if not modules:
             return None
         for name in modules:
@@ -915,15 +944,13 @@ def instrument_fingerprint():
     return instrument.hexdigest()
 
 
-def baseline_identity(ctx):
-    """Cache only against the effective fixture/config and a known deployed build."""
-    try:
-        code, body, _ = ctx.req("GET", "/", timeout=10, retry_429=False, retry_503=False)
-        build = body.get("sourceVersion") if code == 200 and isinstance(body, dict) else None
-    except Exception:  # noqa: BLE001 — an unknown build forbids cache reuse
-        build = None
+def baseline_identity(ctx, product=None):
+    """Reuse C0 only for a complete observed CP/host runtime and effective fixture/config."""
+    product = product if product is not None else product_observer.observe(ctx)
+    runtime = product_observer.signature(product)
+    build = product.get("control_plane_version") if isinstance(product, dict) else None
     ctx._loadlab_product_identity = build
-    if not build:
+    if runtime is None:
         return None
     try:
         import urllib.parse
@@ -936,12 +963,11 @@ def baseline_identity(ctx):
             return None
     except Exception:  # noqa: BLE001 — uncertain fixture identity forbids cache reuse
         return None
-    # A new oracle or timing boundary is a new instrument, even on the same product build.
     instrument = instrument_fingerprint()
     if instrument is None:
         return None
     config = {"api": ctx.t.api, "template": ctx.t.template, "shape": ctx.t.shape,
-              "meta": ctx.t.meta, "build": build, "fixtures": fixtures,
+              "meta": ctx.t.meta, "build": build, "runtime_identity": runtime, "fixtures": fixtures,
               "instrument": instrument}
     return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -1131,6 +1157,7 @@ class Run:
         self._gen_lock = threading.Lock()
         self._generators_stopped = False
         self.product_identity = None
+        self.product_start = self.product_end = None
         self.recovery = None
         self._recovery_lock = threading.Lock()
         self._stress_workers = []
@@ -1407,7 +1434,8 @@ class Run:
                     idle.teardown()
                     idle = self.idle = None
             # C0 is reusable only for the same effective fixture/config and deployed build.
-            identity = baseline_identity(ctx)
+            self.product_start = product_observer.observe(ctx)
+            identity = baseline_identity(ctx, self.product_start)
             self.product_identity = getattr(ctx, "_loadlab_product_identity", None)
             self.baseline_identity = identity
             required = max(3, spec["reps"])
@@ -1517,6 +1545,7 @@ class Run:
             # lk.sweep() only ASSERTED and listed two of the run's orgs' worth of clients; boxes a
             # refused delete dropped stayed up (62 on 2026-10-18). reap_run deletes and waits.
             cleanup = self._cleanup()
+            self._observe_product_end(ctx)
             summary = self._summary(cc, base, cont_reps, gstats, cleanup, tm)
             final = "stopped" if self.stop.is_set() else "done"
             if tm and tm.tripped:
@@ -1548,6 +1577,8 @@ class Run:
             # Every exit path sweeps (an exception, a stop mid-setup): the normal path already did.
             if self.cleanup is None:
                 self._cleanup()
+            if ctx is not None and self.product_start is not None and self.product_end is None:
+                self._observe_product_end(ctx)
             if rd.status.get("state") == "failed":
                 if "cc" in locals():
                     summary = self._summary(cc, self.base, self.cont_reps, self.generator_results, self.cleanup, None)
@@ -1568,6 +1599,15 @@ class Run:
                     pass
             release(lockfh, target)
             rd.close()
+
+    def _observe_product_end(self, ctx):
+        try:
+            self.product_end = product_observer.observe(ctx, self.product_start)
+        except Exception:
+            self.product_end = {"schema_version": 1, "errors": ["runtime identity observation failed"]}
+        observation = product_observer.stability(self.product_start, self.product_end)
+        if observation["changes"]:
+            self.suspect.append("product identity changed during the run: " + ", ".join(observation["changes"]))
 
     def _recovery_evidence(self):
         import copy
@@ -1766,12 +1806,16 @@ class Run:
     def _evidence(self, repetitions, rep_grades, kinds, generators=None):
         with self.tap.lock:
             rows = list(self.tap.load_all)
+            attempts = list(self.tap.load_attempts) if self.tap.attempt_observation_enabled else None
+            waits = list(self.tap.load_waits) if self.tap.attempt_observation_enabled else None
         result = lm_metrics.build_evidence(self.spec, rows, repetitions, rep_grades, kinds,
-                                          self.checks, self.t_run0, self.t_run1, generators)
+                                          self.checks, self.t_run0, self.t_run1, generators,
+                                          attempts=attempts, waits=waits)
         result["source"]["baseline_identity"] = self.baseline_identity
         result["source"]["instrument_sha256"] = instrument_fingerprint()
         result["source"].update(scenarios.scenario_identity(self.spec))
         result["source"]["product_identity"] = self.product_identity
+        result["source"]["product_observation"] = product_observer.stability(self.product_start, self.product_end)
         if self.spec.get("recovery_s", 0):
             result["recovery"] = self._recovery_evidence()
         return result

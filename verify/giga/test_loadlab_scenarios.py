@@ -3,6 +3,8 @@ import copy
 import unittest
 
 import loadlab_scenarios as scenarios
+import loadlab_identity
+from test_loadlab_identity import product_fixture
 
 
 def normalized_spec(**changes):
@@ -31,6 +33,8 @@ def passing_receipt(rid="a", **spec_changes):
                 "grades": {w: "✓" for w in spec["workflows"]},
                 "rep_grades": {w: ["✓"] * 3 for w in spec["workflows"]},
                 "file_verification": {"by_check": copy.deepcopy(file_checks)}}
+    before = product_fixture()
+    after = product_fixture(at=max(650, 101 + spec["duration_s"], 501 + spec["recovery_s"]))
     summary = {"verdict": "PASS", "verdict_reasons": [], "running_s": spec["duration_s"],
                "cleanup": {"leaked": 0}, "leaked": 0, "state_loss": 0,
                "grades": {w: "✓" for w in spec["workflows"]},
@@ -39,8 +43,10 @@ def passing_receipt(rid="a", **spec_changes):
                "load": {"generators": {e["gen"]: {"status": "started", "ops": 500, "rounds": 2} for e in spec["load"]}},
                "recovery": copy.deepcopy(recovery),
                "evidence": {"version": 1, "source": {"instrument_sha256": "instrument-a", "baseline_identity": "baseline-a",
-                           "product_identity": "product-a", "configuration_signature": scenarios.configuration_signature(spec)},
-                            "window": {"duration_s": spec["duration_s"]}, "requests": {"n": 500},
+                           "product_identity": before["control_plane_version"],
+                           "product_observation": loadlab_identity.stability(before, after),
+                           "configuration_signature": scenarios.configuration_signature(spec)},
+                            "window": {"start": 100, "end": 100 + spec["duration_s"], "duration_s": spec["duration_s"]}, "requests": {"n": 500},
                             "workflows": workflows, "file_verification": {"by_check": file_checks}, "recovery": recovery,
                             "generators": {"recorded": {e["gen"]: {"availability": "observed"} for e in spec["load"]}}}}
     return {"id": rid, "state": "done", "spec": spec, "summary": summary}
@@ -188,6 +194,32 @@ class ComparisonEligibilityTests(unittest.TestCase):
             mutations(b)[i]()
             with self.subTest(mutation=i):
                 result = scenarios.comparison_eligibility([passing_receipt(), b])
+                self.assertFalse(result["eligible"], result)
+                self.assertTrue(result["side_by_side"])
+
+    def test_missing_host_identity_changes_and_unbound_collection_block_comparison(self):
+        for defect in ("legacy", "kernel", "restarted", "binary", "host_set", "late_before", "early_after", "interval_missing"):
+            with self.subTest(defect=defect):
+                run = passing_receipt("b")
+                source = run["summary"]["evidence"]["source"]
+                proof = source["product_observation"]
+                if defect == "legacy":
+                    source.pop("product_observation")
+                elif defect == "late_before":
+                    proof["before"]["completed_at"] = 101
+                elif defect == "early_after":
+                    proof["after"]["observed_at"] = 619
+                elif defect == "interval_missing":
+                    proof["after"].pop("observed_at")
+                elif defect == "host_set":
+                    proof["after"]["hosts"]["other"] = proof["after"]["hosts"].pop("host-a")
+                else:
+                    field, value = {"kernel": ("kernel_release", "different"),
+                                    "restarted": ("agent_main_pid", 456),
+                                    "binary": ("agent_executable_sha256", "f" * 64)}[defect]
+                    proof["after"]["hosts"]["host-a"][field] = value
+                # Retain the original claimed stable flag: raw snapshots, not flags, decide.
+                result = scenarios.comparison_eligibility([passing_receipt(), run])
                 self.assertFalse(result["eligible"], result)
                 self.assertTrue(result["side_by_side"])
 

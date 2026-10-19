@@ -219,25 +219,31 @@ class Ctx:
         self.reserved = 0            # counted against the run budget by reserve()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
-    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True):
+    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None):
         """retry_503=False shows a check the platform's real refusals; a 429 is still retried,
         because the org's rate limit is never the contract under test (a release gate FAILed
         train 3 on a 429 where a 404 was expected, 2026-10-16). Load and concurrency checks,
         which measure refusals, pass retry_429=False.
-        Every create is tagged with this run (tag_create), whichever helper sent it."""
+        Every create is tagged with this run (tag_create), whichever helper sent it.
+        _observe is an internal per-call sink for payload-free attempt/wait records;
+        records are delivered when each attempt or wait finishes, not at logical completion."""
         if method.upper() == "POST" and path.split("?")[0].rstrip("/") == "/v1/sandboxes":
             body = tag_create(body, self.run_id)
-        code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429)
+        if _observe is None:
+            code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429)
+        else:
+            code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, _observe=_observe)
         self.calls.append((method.upper(), path.split('?')[0], code))
         note_born(self, method, path, code, b)
         return code, b, ms
 
-    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True):
+    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None):
         data = json.dumps(body).encode() if body is not None else None
         for attempt in range(6):
             r = urllib.request.Request(self.t.api + path, data=data, method=method,
                                        headers={"Authorization": f"Bearer {self.t.key}", "Content-Type": "application/json",
                                                 "User-Agent": "giga-eval/1"})
+            started = time.time() if _observe is not None else None
             t0 = time.perf_counter()
             try:
                 with urllib.request.urlopen(r, timeout=timeout) as resp:
@@ -248,13 +254,28 @@ class Ctx:
             except Exception as e:  # noqa: BLE001 — connection failures are results too
                 payload, code = json.dumps({"error": str(e)[:200]}).encode(), 0
             ms = (time.perf_counter() - t0) * 1000.0
-            if ((code == 429 and retry_429) or (code == 503 and retry_503)) and attempt < 5:
+            retry = ((code == 429 and retry_429) or (code == 503 and retry_503)) and attempt < 5
+            if _observe is not None:
+                _observe({"kind": "attempt", "attempt": attempt + 1, "start": started,
+                          "end": started + ms / 1000.0, "code": code, "elapsed_ms": ms, "retry": retry})
+            if retry:
                 pause = min(10.0, 1.5 * (attempt + 1))
                 if code == 429:
                     _tls.backoff = getattr(_tls, "backoff", 0.0) + pause + ms / 1000.0
                     self.rate_limited[0] += 1
                     self.rate_limited[1] += pause * 1000.0 + ms
-                time.sleep(pause)
+                if _observe is None:
+                    time.sleep(pause)
+                else:
+                    wait_started = time.time()
+                    wait_clock = time.perf_counter()
+                    try:
+                        time.sleep(pause)
+                    finally:
+                        wait_ms = (time.perf_counter() - wait_clock) * 1000.0
+                        _observe({"kind": "wait", "attempt": attempt + 1, "code": code,
+                                  "start": wait_started, "end": wait_started + wait_ms / 1000.0,
+                                  "requested_ms": pause * 1000.0, "elapsed_ms": wait_ms})
                 continue
             if raw:
                 return code, payload, ms

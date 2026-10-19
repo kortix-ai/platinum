@@ -57,7 +57,7 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 
   Several generators run **at the same time**: that is how a mixed load is made.
 - **`workflows`:** victims W1–W16, graded ✓ / ~ / ✗ / ? against a healthy no-load baseline. `?` is unproven, never a pass. A cell needs at least three completed repetitions (or all requested repetitions if more), with no skipped/missing evidence; a proven ✗ still dominates missing evidence.
-- **Baseline cache:** reused for at most 2 h only with the same effective API, template ready-row identity, shape, target metadata/config, deployed `sourceVersion` and Python harness-source fingerprint. Changed measurement code invalidates the cache even when the product build is unchanged. Unknown build/fixture/instrument identity disables reuse. C0 itself needs at least three healthy repetitions; W16 measures its own no-load resume fixture. A fresh measurement remains usable in its own run even if cache identity cannot be established.
+- **Baseline cache:** reused for at most 2 h only with the same effective API, template ready-row identity, shape, target metadata/config, observed CP version, configured host kernels/boot IDs, host-agent service generations and executable digests, and exact instrument source/data fingerprint. Unknown or changed runtime/fixture/instrument identity disables reuse. C0 itself needs at least three healthy repetitions; W16 measures its own no-load resume fixture. A fresh measurement remains usable in its own run even if cache identity cannot be established.
 - **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Every requested id appears in the result even if never reached. Zero passing observations, skip-only execution or runner exceptions cannot produce PASS.
 - **`template`** (optional): the victims' and aggressors' template, e.g. `"pt-base"` (1 vCPU / 1 GB boxes; `meta.continuity_template` in targets.json is the target's default). Without it the lane's boxes are kortix-twin at 4 vCPU / 8 GB, and a `large` C2 storm (40 boxes) alone outgrows the lane's 2 × 40 allocatable vCPU, so victims are refused for capacity the aggressor took.
 - **`recovery_s`** (optional): integer 0–300, default 0. After requested generators have stopped and stress workers have joined, continuous victims remain alive for a distinct `recovering` window. Fresh checks and workflow repetitions have independent counters/grades; they cannot backfill stress evidence or erase an earlier FAIL. Missing/late probes, incomplete workers, zero continuous samples, unverified shutdown or unavailable C0 make recovery INVALID; demonstrated mismatches remain FAIL.
@@ -155,15 +155,17 @@ behavior are unchanged.
 
 New full and short summaries include `evidence.version=1`. Older summaries do not
 gain fabricated observations when viewed with a newer panel. `source` records the
-actual baseline identity and SHA256 of the instrument's non-test Python modules.
+actual baseline identity and SHA256 of the instrument's non-test Python modules and declarative benchmark catalog when present.
 Each receipt stands alone; different products, instruments and load windows are
 not pooled into a fleet-wide percentile.
 
 | Evidence | Measurement and denominator |
 |---|---|
 | `requests` | Completed, tapped load-generator `Ctx.req` logical calls in the half-open running window `[start,end)`; includes calls begun during warmup that finish inside it, excludes drain completions. Raw file/edge transfers and untapped check requests are outside this sample. |
-| Outcome cohorts | Terminal 2xx, other 4xx, 429, 503, other 5xx, transport failures and other responses. Terminal responses do not enumerate earlier refused retry attempts. |
+| Logical outcome cohort | Terminal 2xx, other 4xx, 429, 503, other 5xx, transport failures and other responses. A terminal HTTP200 can still have earlier HTTP429/503 attempts. |
 | Latency distributions | Pooled recorded wall times for all, successful and failed responses, plus last-attempt and residual client-wait times. Residual waiting includes earlier attempts, backoff and overhead; it is not pure backoff or server time. |
+| `requests.attempts` | Each completed `urlopen` invocation, independently selected by its own completion in `[start,end)`, including attempts belonging to a still-running logical call. Not packets or urllib-internal redirects. Legacy/partial observer coverage remains unavailable/partial, never inferred zero. |
+| `requests.retries` | Actual retry decisions after refused attempts; requested and monotonic-measured sleeps completing in the window, plus completed-wait overlap clipped to the window. Sum across clients is not wall utilization. Unfinished waits receive no credit. Logical and invocation cohorts are not divided to invent a retry percentage. |
 | Sparse tails | Sample p50/p95/p99/max always carry sample counts. p95 below 20 observations and p99 below 100 are marked sparse. These are rank-resolution labels, not confidence intervals or SLA certification. |
 | Open-loop load | Configured nominal arrivals/s, achieved arrivals/s, sent/admitted/completed counts and rates, and driver saturation. Rates use the generator's scored arrival-cohort span, not the engine completion window. Harness share includes warmup; scored harness count has a different denominator. |
 | Closed-loop load | Configured intensity, actual completed rounds/operations and generator state. Independently scheduled offered RPS is unavailable, never inferred from completions. |
@@ -206,11 +208,25 @@ They are neither unique persisted bytes nor wire bytes, and are not divided by t
 different engine running window to invent a throughput rate.
 
 Regression comparison requires compatible actual configuration, target,
-instrument, baseline and observed product identity plus complete passing
-stress/recovery evidence. Missing legacy identity or any failed/incomplete
+instrument, baseline and observed runtime identity plus complete passing
+stress/recovery evidence. Before/after observations record the CP manifest version
+and each configured host's kernel, boot UUID, host-agent invocation/PID,
+executable stat and SHA256; generation/stat matches avoid rehashing unchanged
+binaries. Collection intervals must enclose the actual measurement/recovery
+window. Raw snapshots are recomputed: claimed stability flags cannot override
+changes, errors, missing hosts or collection times.
+
+This is endpoint observation of configured machines, not continuous, fleet-wide
+or cryptographic attestation. Missing legacy identity or any failed/incomplete
 observation disables regression interpretation, not side-by-side inspection.
 Current failures remain failures even when no comparable previous receipt exists.
 No API/panel comparison pools percentiles or claims a causal/statistical win.
+
+A read-only native observer smoke collected complete before/after identities
+from both configured hosts with no changes or probe errors and a valid enclosing
+interval. Product: `git:c48504921870`; proof:
+`/var/lib/giga/runtime-identity-readonly-20261019.json`. No load or deployment was
+performed by this metadata smoke.
 
 
 
@@ -361,6 +377,31 @@ This isolated snapshot does not promote application branches or replace the
 canonical harness/rating queue. Its transient systemd services survive laptop/chat
 disconnects, not a bench-machine reboot. The saved manifest preserves submission
 intent and receipts; do not blindly resubmit an ambiguous POST after interruption.
+
+## Native nominal receipt batch (2026-10-19)
+
+These are completed native experiments, not definition counts. Product remained
+`git:c48504921870`, instrument
+`c6ed07e035aac293d9eaedd825481fc105626eab42a07983203fc0b3368108df`.
+The exact receipts and ownership proof are recorded in
+`/var/lib/giga/scenario-recovery-20261019T160543Z/proof.json`.
+
+| Condition | Stress | Separate recovery | Recorded failure |
+|---|---|---|---|
+| API reads | PASS | PASS | — |
+| Create burst | PASS | PASS | — |
+| Resume burst | PASS | PASS | — |
+| File I/O | PASS | PASS | — |
+| Tenant contention | PASS | PASS | — |
+| CPU/I/O contention | FAIL | PASS | Owned file journey restart refused with HTTP503 capacity |
+| Stop/snapshot churn | FAIL | PASS | Fork/clone capacity refusals; generator restart lifecycle also incomplete |
+| Mixed arrivals/read/file | FAIL | PASS | Generator GET returned HTTP404; this observation alone does not establish data loss or its cause |
+
+Every receipt recorded zero API-visible owned leftovers and no unverified
+cleanup. Both original frozen campaign process IDs were unchanged. Recovery
+success does not erase stress failures. These short-run receipts predate
+host-identity collection and cannot acquire that provenance retroactively or
+certify a new larger case bank.
 
 ## Storage
 

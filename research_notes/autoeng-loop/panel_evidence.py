@@ -19,9 +19,20 @@ const BenchEvidence=(()=>{
    '<div class=meta>Window: '+esc(numeric(w.start)?new Date(w.start*1000).toISOString():'unavailable')+' → '+esc(numeric(w.end)?new Date(w.end*1000).toISOString():'unavailable')+' · '+num(w.duration_s)+' s · '+esc(w.selection||'unavailable')+'</div>';
   html+='<div class=meta>Scenario: '+esc(e.source?.scenario_id||'custom / legacy')+' · actual configuration '+esc(e.source?.configuration_signature||'unavailable')+' · '+(e.source?.customized===true?'customized, not the nominal preset':'nominal match not inferred without recorded identity')+' · observed product '+esc(e.source?.product_identity||'unavailable')+'</div>';
   html+='<div class=meta>Instrument SHA256: '+esc(e.source?.instrument_sha256||'unavailable')+' · baseline identity: '+esc(e.source?.baseline_identity||'unavailable')+'. Each receipt stands alone; incompatible runs are not pooled.</div>';
+  const identity=e.source?.product_observation;
+  html+='<div class=meta>Runtime stability: '+esc(identity?.stable===true?'matching before/after CP and host snapshots':identity?.stable===false?'CHANGED — comparison blocked':'unproven — comparison blocked')+'. '+esc(identity?.scope||'Legacy receipts have no host kernel, boot or running-agent identity proof.')+'</div>';
   html+=table(['Tracked completions/s','HTTP 2xx responses/s','Oracle-verified request goodput/s'],[[num(r.completed_per_s),num(r.response_2xx_per_s),num(r.correctness_goodput_per_s)]]);
   html+='<p class=meta>'+esc(r.scope||'Request sampling scope unavailable')+'. '+esc(r.correctness_goodput_unavailable_reason||'HTTP success alone does not prove correct work.')+'</p>';
-  html+=table(['Responses observed','HTTP 2xx','Other 4xx','HTTP 429','HTTP 503','Other 5xx','Transport failures','Other outcomes'],[[num(r.n),...['2xx','other4xx','429','503','other5xx','transport','other'].map(k=>num(outcomes[k]))]]);
+  const attempts=r.attempts||{},attemptOutcomes=attempts.outcomes||{};
+  html+=table(['Completion cohort','Observed','HTTP 2xx','Other 4xx','HTTP 429','HTTP 503','Other 5xx','Transport failures','Other outcomes'],[
+   ['Logical calls',num(r.n),...['2xx','other4xx','429','503','other5xx','transport','other'].map(k=>num(outcomes[k]))],
+   ['Transport invocations · '+esc(attempts.availability||'unavailable'),num(attempts.n),...['2xx','other4xx','429','503','other5xx','transport','other'].map(k=>num(attemptOutcomes[k]))]]);
+  html+='<p class=meta>Transport invocations and logical calls are separate completion-window cohorts; their ratio is not a retry rate. '+esc(attempts.scope||'Earlier refusals are unavailable for this legacy instrument, not zero. A transport invocation is not a packet count or an internal redirect count.')+'</p>';
+  const retries=r.retries||{},waits=retries.waits||{};
+  html+='<details><summary>Retry decisions and measured waiting · '+esc(retries.availability||'unavailable')+'</summary>'+
+   table(['Retry decisions','After 429','After 503','Completed waits','Measured wait overlap with window'],[[num(retries.decisions_n),num(retries.by_status?.['429']),num(retries.by_status?.['503']),num(waits.completed_n),ms(waits.overlap_actual_ms)]])+
+   table(['Completed wait distribution','Samples','p50','p95','p99','Maximum'],[distRow('Requested sleep',waits.requested_ms),distRow('Actual monotonic sleep',waits.actual_ms)])+
+   '<p class=meta>'+esc(retries.scope||'Retry decisions unavailable.')+' '+esc(waits.scope||'Measured sleep unavailable; wall minus last attempt is not pure backoff.')+'</p></details>';
   const latency=r.latency||{};
   html+=table(['User wall latency','Samples','p50','p95','p99','Maximum'],['all','success','failed'].map(k=>distRow(({all:'All outcomes',success:'HTTP 2xx only',failed:'Non-2xx outcomes'})[k],latency[k]?.wall_ms)));
   html+='<p class=meta>Tail estimates marked sparse have fewer than 20 samples for p95 or 100 for p99. This is order-statistic resolution, not a confidence interval or an SLA proof. Failed responses remain in the all-outcome distribution.</p>';
