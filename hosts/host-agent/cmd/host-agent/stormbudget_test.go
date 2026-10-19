@@ -55,7 +55,14 @@ func TestStormBudgetProseMatchesRealCapacities(t *testing.T) {
 	// What the process ACTUALLY enforces.
 	realArchive := cap(archiveGate)
 	realHeavy := heavyOpsGate.cap
-	realBuild := cap(buildGate)
+	// buildGate's width is derived from the host (buildSlotsFor), so the budget
+	// states its CEILING: the most any host can run. This host's width must sit
+	// inside it, or the budget is not a bound at all.
+	realBuild := buildSlotCeiling
+	if w := cap(buildGate); w < buildSlotFloor || w > buildSlotCeiling {
+		t.Errorf("buildGate is %d wide on this host, outside [%d, %d] — the budget's build term does not bound it",
+			w, buildSlotFloor, buildSlotCeiling)
+	}
 	realTotal := realArchive + realHeavy + realBuild
 
 	for _, m := range found {
@@ -68,7 +75,7 @@ func TestStormBudgetProseMatchesRealCapacities(t *testing.T) {
 			t.Errorf("prose says heavyOpsGate(%d), real capacity is %d", h, realHeavy)
 		}
 		if bl != realBuild {
-			t.Errorf("prose says buildGate(%d), real capacity is %d", bl, realBuild)
+			t.Errorf("prose says buildGate(%d), the build width ceiling is %d", bl, realBuild)
 		}
 		if a+h+bl != total {
 			t.Errorf("prose does not even add up: %d + %d + %d = %d, stated %d", a, h, bl, a+h+bl, total)

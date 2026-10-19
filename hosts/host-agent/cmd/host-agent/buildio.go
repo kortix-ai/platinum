@@ -46,6 +46,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -578,15 +579,118 @@ var buildHeartbeatInterval = 30 * time.Second
 // idle builds, but still shares the queue's total throughput ceiling) can stretch.
 // Capping concurrency keeps the storm from forming.
 //
-// 2 (not 1): serializing builds entirely would needlessly slow the common
-// two-tenant-building case and there is ample CPU/RAM headroom (one host = 96
-// vcpu / 377 GB); 2 lets a second build proceed while still bounding the disk
-// pressure to a level the idle-class ordering comfortably absorbs. Builds that
-// exceed the cap simply queue on this channel — they are async (own goroutine)
-// so nothing user-facing blocks; the command just completes a little later.
+// WIDTH, re-derived 2026-10-18. It was a flat 2 on every host, from a 40-vCPU
+// lane box to a 48-CPU / 377 GiB prod host, and 2 was the whole of the giga L10
+// result: 8 concurrent builds on one lane host ran 2 at a time in four waves of
+// ~8 s (slot waits 0.9 / 8.5 / 16.4 / 24.3 s) while each build's own work stayed
+// at its solo 10 s and the host idled at ~30% CPU. Builds were not contending for
+// anything; they were waiting for a number.
+//
+// So the width is now the host's: one slot per buildCPUsPerSlot online CPUs and
+// per buildRAMMiBPerSlot of RAM, never below buildSlotFloor (the old 2, which
+// every host keeps) and never above buildSlotCeiling. Lane / twin / small dev
+// hosts (8 CPUs) stay at 2; a 16-CPU host gets 4; a prod general host gets 8.
+//
+//   - CPU. A build's heavy phases (tar, mkfs.ext4 -d, layer commit, most RUN
+//     steps) are one or two cores each. At one slot per 4 CPUs a host whose
+//     every slot is busy still has half or more of its CPUs for its VMs, and
+//     pt-builds.slice (CPUWeight=50, CPUQuota=2400%) still makes builds yield
+//     to pt-vms.slice wherever that slice is installed.
+//   - RAM. A heavy npm / pip step peaks at a few GiB and the build tree has no
+//     memory cap of its own, so 8 GiB per slot.
+//   - Disk. The guard that matters is free space, and it is dynamic: while the
+//     data disk or the podman store is below buildCacheEvictPct free, every
+//     build also takes a buildSlotFloor-wide slot, so the host drops back to the
+//     old width until space returns (buildDiskTight).
+//   - Boots. Unchanged and still load-bearing: every build process group is
+//     SIGSTOPped while a guest boots (runBuildPauseWatcher), however many run.
+//   - NIC. Covered by the storm budget below; a build's chunk upload runs after
+//     its slot is released and takes the host-wide CAS PUT budget instead.
+//
+// Builds that exceed the width queue on this channel in arrival order. They are
+// async (own goroutine), so nothing user-facing blocks.
 //
 // Buffered channel as a counting semaphore: acquire = send, release = receive.
-var buildGate = make(chan struct{}, 2)
+var buildGate = make(chan struct{}, buildSlotsFor(hostOnlineCPUs(), hostRAMMiB()))
+
+const (
+	buildSlotFloor     = 2 // every host, and every host under disk pressure
+	buildSlotCeiling   = 8 // the storm budget's build term
+	buildCPUsPerSlot   = 4
+	buildRAMMiBPerSlot = 8 * 1024
+)
+
+// buildSlotsFor is the build width of a host with cpus online CPUs and ramMiB
+// of RAM. An unreadable value (0) can only push it down to the floor.
+func buildSlotsFor(cpus, ramMiB int) int {
+	n := cpus / buildCPUsPerSlot
+	if r := ramMiB / buildRAMMiBPerSlot; r < n {
+		n = r
+	}
+	if n < buildSlotFloor {
+		n = buildSlotFloor
+	}
+	if n > buildSlotCeiling {
+		n = buildSlotCeiling
+	}
+	return n
+}
+
+// hostOnlineCPUs is the host's logical CPUs as /proc/cpuinfo lists them, before
+// the overcommit hostVCPUTotal applies (prod: 48, reported as cpu_total 240).
+// Off Linux, the Go runtime's view.
+func hostOnlineCPUs() int {
+	b, _ := os.ReadFile("/proc/cpuinfo")
+	if n := strings.Count(string(b), "processor\t:"); n > 0 {
+		return n
+	}
+	return runtime.NumCPU()
+}
+
+// hostRAMMiB is MemTotal from /proc/meminfo, 0 when it cannot be read.
+func hostRAMMiB() int {
+	b, _ := os.ReadFile("/proc/meminfo")
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			var kb int
+			fmt.Sscanf(line, "MemTotal: %d kB", &kb)
+			return kb / 1024
+		}
+	}
+	return 0
+}
+
+// buildTightGate is the old width, taken IN ADDITION to buildGate by every build
+// that starts while buildDiskTight. Taken first, so a build waiting here holds
+// no buildGate slot and does not keep the image prune (gc_build.go, which needs
+// every buildGate slot) from reclaiming space.
+var buildTightGate = make(chan struct{}, buildSlotFloor)
+
+// buildDiskTight reports whether the build store is short enough of space that
+// builds should run at the floor width. Every build writes the podman store
+// (layers), the build scratch and the template dir; the last two live on the
+// data root, the store usually does too but not always (gc_build.go,
+// layerCacheFreePct). An unreadable filesystem is not evidence of pressure.
+// A var so tests can force either answer.
+var buildDiskTight = func() bool {
+	for _, pct := range []int64{dataDiskFreePct(), buildStoreFreePct()} {
+		if pct >= 0 && pct < buildCacheEvictPct {
+			return true
+		}
+	}
+	return false
+}
+
+// buildGraphRoot is podman's image store, resolved once: `podman info` is an
+// exec, and the store does not move while the agent runs.
+var buildGraphRoot = sync.OnceValue(podmanGraphRoot)
+
+func buildStoreFreePct() int64 {
+	if root := buildGraphRoot(); root != "" {
+		return freePctOf(root)
+	}
+	return -1
+}
 
 // acquireBuildSlot takes a build concurrency slot AND yields the disk to any
 // in-flight cold boot before returning. A booting guest needs only a few seconds
@@ -602,15 +706,26 @@ var buildGate = make(chan struct{}, 2)
 // The moment it returns is when templateID's build starts doing work: it is
 // recorded for buildActiveMs, so the build is billed from here and not for the
 // time it spent queued behind other builds or held off by a booting guest.
-func acquireBuildSlot(templateID string) {
+//
+// It returns the release for exactly the slots it took: defer it.
+func acquireBuildSlot(templateID string) (release func()) {
+	tight := buildDiskTight()
+	if tight {
+		buildTightGate <- struct{}{}
+	}
 	buildGate <- struct{}{}
 	deadline := time.Now().Add(20 * time.Second)
 	for guestBooting() && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	buildSlotAt.Store(templateID, time.Now())
+	return func() {
+		<-buildGate
+		if tight {
+			<-buildTightGate
+		}
+	}
 }
-func releaseBuildSlot() { <-buildGate }
 
 // buildSlotAt maps a template id to when its build last acquired a slot.
 var buildSlotAt sync.Map
@@ -677,8 +792,9 @@ func releaseArchiveSlot() { <-archiveGate }
 // one deadlines and RECOVERY ITSELF fails, the same shape as the 2026-07-21
 // archive storm. Kept SEPARATE from archiveGate so a background archive burst
 // can't block a foreground user resume (and vice-versa); max concurrent NIC
-// byte-movers is now archiveGate(4) + heavyOpsGate(2) + buildGate(2) = 8, far
-// under the ~21 that stormed. Excess ops queue on the channel — each runs in its
+// byte-movers is now archiveGate(4) + heavyOpsGate(2) + buildGate(8) = 14, far
+// under the ~21 that stormed (buildGate's term is its ceiling, buildSlotCeiling;
+// most hosts run fewer). Excess ops queue on the channel — each runs in its
 // own command goroutine (handle()), so nothing user-facing blocks.
 // PRIORITY, added 2026-08-09. The comment above ends "nothing user-facing
 // blocks", and that was simply false: sandbox.create's materialize takes a slot
@@ -708,8 +824,11 @@ func releaseArchiveSlot() { <-archiveGate }
 // moved and re-runs the whole thing later, which is worse for the disk this is
 // protecting. Rule 1 is what makes preemption unnecessary.
 //
-// Total NIC byte-movers is archiveGate(4) + heavyOpsGate(2) + buildGate(2) = 8
-// (archiveGate widened 2026-09-24), so the 2026-07-21 storm bound still holds.
+// Total NIC byte-movers is archiveGate(4) + heavyOpsGate(2) + buildGate(8) = 14
+// (archiveGate widened 2026-09-24; buildGate derived from the host since
+// 2026-10-18, 8 being its ceiling), so the 2026-07-21 storm bound still holds. A
+// build's NIC traffic inside its slot is the base-image pull; its chunk upload
+// runs after the slot is released, under the host-wide CAS PUT budget.
 //
 // THAT SENTENCE IS A NIC BUDGET AND IT IS ONLY A NIC BUDGET. It was read on
 // 2026-08-13 as if it were the host's whole I/O budget, and read that way it
@@ -1563,7 +1682,8 @@ var backupPauseGate = make(chan struct{}, 1)
 // clone, n=161. A create must never wait on one of those, and now it cannot.
 //
 // This does NOT raise any per-class cap. cloneGate stays 4, backupPauseGate
-// stays 1, heavyOpsGate/buildGate stay 2 each, and archiveGate (4 since
+// stays 1, heavyOpsGate stays 2, buildGate is 2-8 by host size (2026-10-18; builds
+// do not reflink), and archiveGate (4 since
 // 2026-09-24, for backup throughput) still sends its reflink step through here. Those still bound
 // their class, still carry the fg/bg priority the class needs, and now funnel
 // into one bound on the disk.

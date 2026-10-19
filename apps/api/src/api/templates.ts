@@ -20,7 +20,8 @@ import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, type BuildProducingOp } from '../buildOps';
+import { chooseAndReserveBuildHost, settleBuild, type BuildHostCandidate } from '../buildPlacement';
 import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
@@ -154,26 +155,56 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
-  const pick = async (withinSeconds: number) => {
-    const rows = await db.execute(sqlExpr`
-      SELECT id, region FROM hosts
-       WHERE state='ready'
-         AND pool = ${GENERAL_POOL}
-         AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
-         ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
-         AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
-       LIMIT 1`);
-    return (rows as any[])[0] ?? null;
-  };
-  const fresh = await pick(BUILD_HOST_FRESH_S);
-  if (fresh) return fresh;
-  const stale = await pick(BUILD_HOST_TOLERANCE_S);
-  if (stale) {
-    console.warn(`[build] no host with a fresh heartbeat; queueing on ${stale.id} `
+  //
+  // LOAD, added 2026-10-18. Among hosts that pass all of the above, the one with
+  // the fewest builds already queued or running wins; the heartbeat is only the
+  // tie-break now. Ordering by heartbeat alone sent a whole burst to one host
+  // while the others sat idle (giga L10: 8 of 8 builds on one host, 3x a solo
+  // build, all of it waiting for that host's 2 build slots). The choice and its
+  // reservation live in buildPlacement.ts.
+  const rows = await db.execute(sqlExpr`
+    SELECT h.id, h.region,
+           h.last_heartbeat > NOW() - (${BUILD_HOST_FRESH_S} || ' seconds')::INTERVAL AS fresh,
+           COALESCE(h.metadata->>'cordoned','') = 'true' AS cordoned,
+           (EXTRACT(EPOCH FROM h.last_heartbeat) * 1000)::float8 AS heartbeat_ms,
+           (SELECT count(*)::int FROM host_commands hc
+             WHERE hc.host_id = h.id
+               AND hc.status IN ('pending', 'in_progress')
+               AND hc.op IN ${BUILD_PRODUCING_OPS_SQL}) AS live_builds
+      FROM hosts h
+     WHERE h.state='ready'
+       AND h.pool = ${GENERAL_POOL}
+       AND h.last_heartbeat > NOW() - (${BUILD_HOST_TOLERANCE_S} || ' seconds')::INTERVAL
+       ${excludeHostId ? sqlExpr`AND h.id <> ${excludeHostId}` : sqlExpr``}
+       AND ${dcs ? sqlExpr`h.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}`);
+  const candidates: BuildHostCandidate[] = (rows as any[]).map((r) => ({
+    id: r.id,
+    region: r.region ?? null,
+    fresh: r.fresh === true,
+    cordoned: r.cordoned === true,
+    liveBuilds: Number(r.live_builds ?? 0),
+    heartbeatMs: Number(r.heartbeat_ms ?? 0),
+  }));
+  // No await between the choice and its reservation (buildPlacement.ts).
+  const pick = chooseAndReserveBuildHost(candidates);
+  if (!pick) return null;
+  if (!pick.fresh) {
+    console.warn(`[build] no host with a fresh heartbeat; queueing on ${pick.id} `
       + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
   }
-  return stale;
+  return { id: pick.id, region: pick.region };
+}
+
+/** enqueueHostCommand for a template build on the host pickBuildHost chose,
+ *  then let that host's placement reservation settle (buildPlacement.ts). */
+async function enqueueTemplateBuild(args: {
+  hostId: string;
+  sandboxId: null;
+  op: BuildProducingOp;
+  payload: Record<string, unknown>;
+}): Promise<void> {
+  await enqueueHostCommand(args);
+  settleBuild(args.hostId);
 }
 
 // Shared prelude for every base-template build path: size cap + cheap collision
@@ -590,7 +621,7 @@ async function buildInlineTemplate(
     throw new Error(`No build host: ${await response.text()}`);
   }
 
-  await enqueueHostCommand({
+  await enqueueTemplateBuild({
     hostId: host.id, sandboxId: null,
     op: 'template.build_from_spec',
     payload: {
@@ -936,7 +967,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
 
-    await enqueueHostCommand({
+    await enqueueTemplateBuild({
       hostId: host.id,
       sandboxId: null,
       op: 'template.build_from_image',
@@ -1040,7 +1071,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
-    await enqueueHostCommand({
+    await enqueueTemplateBuild({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_spec',
       payload: {
@@ -1152,7 +1183,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
-    await enqueueHostCommand({
+    await enqueueTemplateBuild({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_context',
       payload: {
@@ -1225,7 +1256,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
-    await enqueueHostCommand({
+    await enqueueTemplateBuild({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_git',
       payload: {
@@ -1316,7 +1347,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
-    await enqueueHostCommand({
+    await enqueueTemplateBuild({
       hostId: host.id, sandboxId: null,
       op: 'template.patch',
       payload: {

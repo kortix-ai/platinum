@@ -18,47 +18,56 @@
 // 14 days were read by Kortix as "Platinum runs out of build capacity" when it
 // was a liveness window failing closed.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
-import postgres from 'postgres';
-import { dbTest, DB_READY } from './test/integration';
+//
+// Runs the REAL pickHealthyBuildHost. This file used to assert against a copy of
+// its SQL; that copy went stale the day the pick learned to read build load
+// (2026-10-18, buildPlacement.ts), which is the reason not to keep one. Every
+// other ready host is parked for the duration, so a pick can only be one of
+// these two.
 
-const PG_URL = process.env.DATABASE_URL
-  ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
+import { expect, beforeAll, afterAll, beforeEach, describe } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, DB_READY, intPg } from './test/integration';
+import { pickHealthyBuildHost, BUILD_HOST_FRESH_S, BUILD_HOST_TOLERANCE_S } from './api/templates';
+import { resetBuildReservations } from './buildPlacement';
 
 let pg: ReturnType<typeof postgres> | null = null;
+let parked: string[] = [];
 const HEALTHY = 'host_bhc_healthy';
 const CORDONED = 'host_bhc_cordoned';
 
-// Verbatim ordering from pickHealthyBuildHost().
-const pick = (p: any, withinSeconds: number) => p`
-  SELECT id FROM hosts
-   WHERE state = 'ready'
-     AND id IN (${HEALTHY}, ${CORDONED})
-     AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
-   ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
-   LIMIT 1`;
+const pick = async () => (await pickHealthyBuildHost(null))?.id ?? null;
 
 async function host(id: string, opts: { cordoned?: boolean; hbAgeSec?: number } = {}) {
   const md = pg!.json(opts.cordoned
     ? { cordoned: 'true', cordonReason: 'host_reset' }
     : {} as any);
   await pg!`
-    INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+    INSERT INTO hosts (id, region, zone, public_ip, state, pool, cpu_total, ram_total_mb, disk_total_gb,
                        last_heartbeat, created_at, metadata)
-    VALUES (${id}, 'test-dc', 'tz', ${'203.0.113.' + (id === HEALTHY ? '97' : '98')}, 'ready',
+    VALUES (${id}, 'test-dc', 'tz', ${'203.0.113.' + (id === HEALTHY ? '97' : '98')}, 'ready', 'general',
             8, 16384, 1000, now() - ${`${opts.hbAgeSec ?? 0} seconds`}::interval, now(), ${md})
     ON CONFLICT (id) DO UPDATE
-      SET state = 'ready',
+      SET state = 'ready', pool = 'general',
           last_heartbeat = now() - ${`${opts.hbAgeSec ?? 0} seconds`}::interval,
           metadata = ${md}`;
 }
 
-beforeAll(async () => { if (DB_READY) pg = postgres(PG_URL, { max: 4, connect_timeout: 5 }); });
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg(4);
+  parked = ((await pg`UPDATE hosts SET state = 'lost'
+                       WHERE state = 'ready' AND id NOT IN (${HEALTHY}, ${CORDONED}) RETURNING id`) as any[]).map((r) => r.id);
+});
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM hosts WHERE id IN (${HEALTHY}, ${CORDONED})`;
+  if (parked.length) await pg`UPDATE hosts SET state = 'ready' WHERE id = ANY(${parked})`;
   await pg.end();
 });
+// Each pick reserves a build on the host it chose; these cases are about the
+// cordon and liveness keys alone, so start each one with no load anywhere.
+beforeEach(() => resetBuildReservations());
 
 describe('build placement and the cordon', () => {
   dbTest('THE INCIDENT: a healthy host is chosen over a cordoned one', async () => {
@@ -66,8 +75,7 @@ describe('build placement and the cordon', () => {
     // old `ORDER BY last_heartbeat DESC` that is exactly what made it win.
     await host(CORDONED, { cordoned: true, hbAgeSec: 0 });
     await host(HEALTHY, { hbAgeSec: 5 });
-    const [row] = await pick(pg!, 60);
-    expect(row.id).toBe(HEALTHY);
+    expect(await pick()).toBe(HEALTHY);
   });
 
   dbTest('a cordoned host is still usable when it is the ONLY one', async () => {
@@ -75,32 +83,31 @@ describe('build placement and the cordon', () => {
     // into a 503. Better a build on a suspect host than no builds at all.
     await pg!`DELETE FROM hosts WHERE id = ${HEALTHY}`;
     await host(CORDONED, { cordoned: true });
-    const [row] = await pick(pg!, 60);
-    expect(row?.id).toBe(CORDONED);
+    expect(await pick()).toBe(CORDONED);
   });
 
   dbTest('among two healthy hosts the freshest heartbeat still wins', async () => {
     // The original ordering must survive underneath the cordon preference.
     await host(CORDONED, { hbAgeSec: 30 });   // not cordoned here
     await host(HEALTHY, { hbAgeSec: 1 });
-    const [row] = await pick(pg!, 60);
-    expect(row.id).toBe(HEALTHY);
+    expect(await pick()).toBe(HEALTHY);
   });
 
   dbTest('among two CORDONED hosts the freshest still wins', async () => {
     await host(CORDONED, { cordoned: true, hbAgeSec: 1 });
     await host(HEALTHY, { cordoned: true, hbAgeSec: 30 });
-    const [row] = await pick(pg!, 60);
-    expect(row.id).toBe(CORDONED);
+    expect(await pick()).toBe(CORDONED);
   });
 
   dbTest('the heartbeat window still excludes a silent host entirely', async () => {
     // The cordon preference must not accidentally resurrect a host that the
     // liveness tier already ruled out.
     await pg!`DELETE FROM hosts WHERE id IN (${HEALTHY}, ${CORDONED})`;
-    await host(HEALTHY, { hbAgeSec: 600 });
-    expect((await pick(pg!, 60)).length).toBe(0);
-    // …and the tolerance tier is what rescues it, unchanged.
-    expect((await pick(pg!, 900)).length).toBe(1);
+    // Past the tolerance tier: no host at all.
+    await host(HEALTHY, { hbAgeSec: BUILD_HOST_TOLERANCE_S + 60 });
+    expect(await pick()).toBeNull();
+    // …and inside it (stale, not fresh) the tolerance tier still rescues it.
+    await host(HEALTHY, { hbAgeSec: BUILD_HOST_FRESH_S + 30 });
+    expect(await pick()).toBe(HEALTHY);
   });
 });

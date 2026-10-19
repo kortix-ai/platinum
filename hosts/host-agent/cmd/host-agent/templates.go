@@ -320,8 +320,8 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
-	acquireBuildSlot(templateID)
-	defer releaseBuildSlot()
+	releaseSlot := acquireBuildSlot(templateID)
+	defer releaseSlot()
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
 	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
@@ -386,8 +386,8 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// slot is released — the prune skips itself while any slot is held.
 	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
-	acquireBuildSlot(templateID)
-	defer releaseBuildSlot()
+	releaseSlot := acquireBuildSlot(templateID)
+	defer releaseSlot()
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
@@ -600,8 +600,8 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// prune skips itself while any slot is held.
 	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
-	acquireBuildSlot(templateID)
-	defer releaseBuildSlot()
+	releaseSlot := acquireBuildSlot(templateID)
+	defer releaseSlot()
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
@@ -719,8 +719,8 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
-	acquireBuildSlot(templateID)
-	defer releaseBuildSlot()
+	releaseSlot := acquireBuildSlot(templateID)
+	defer releaseSlot()
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}

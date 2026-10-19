@@ -393,7 +393,11 @@ func TestStatedReflinkBudgetMatchesTheGate(t *testing.T) {
 		{"backupPauseGate", cap(backupPauseGate), 1},
 		{"archiveGate", cap(archiveGate), 4}, // widened 2026-09-24 for backup throughput, not for reflinks
 		{"heavyOpsGate", heavyOpsGate.cap, 2},
-		{"buildGate", cap(buildGate), 2},
+		// buildGate's width follows the host since 2026-10-18 (buildSlotsFor), for
+		// build throughput, not for reflinks: no build path reflinks. Its floor
+		// and ceiling are the numbers that cannot drift unnoticed.
+		{"buildSlotFloor", buildSlotFloor, 2},
+		{"buildSlotCeiling", buildSlotCeiling, 8},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s is %d, was %d — the aggregate reflink bound was supposed to sit UNDER the "+

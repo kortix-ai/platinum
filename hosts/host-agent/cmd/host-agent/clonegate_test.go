@@ -70,9 +70,11 @@ func TestCloneGateIsSizedForSpawnsNotBuilds(t *testing.T) {
 	// serialise ordinary spawn bursts for no reason. And a cap this side of the
 	// measured degradation keeps the worst in-flight clone (~5s at 4) far inside
 	// the 90s slow-boot cordon.
-	if cloneGate.cap < cap(buildGate) {
-		t.Fatalf("clone cap %d is tighter than the build cap %d — clones are far shorter and should not be throttled harder",
-			cloneGate.cap, cap(buildGate))
+	// Against the build FLOOR, the width every host has: buildGate itself is
+	// sized per host (2-8) for build throughput, which says nothing about clones.
+	if cloneGate.cap < buildSlotFloor {
+		t.Fatalf("clone cap %d is tighter than the build floor %d — clones are far shorter and should not be throttled harder",
+			cloneGate.cap, buildSlotFloor)
 	}
 	if cloneGate.cap > 8 {
 		t.Fatalf("clone cap %d is high enough to re-admit the degradation this bounds (3.2x was already reached at 4)", cloneGate.cap)
