@@ -89,7 +89,7 @@ const flows: Flow[] = [
     id: "load-correctness",
     journey: "Keep real user workflows and durable data correct while independent tenants generate mixed load",
     surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "giga-load-nightly"],
-    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
+    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
     gap: "A passing harness suite proves detection logic, not fleet reliability; each load/feature combination needs its own saved isolated-lane run, and unsupported fixtures remain unproven.",
   },
   {

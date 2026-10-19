@@ -43,7 +43,7 @@ import core
 import gutil
 import loadkit as lk
 import loadmix as lm
-from core import Fail, Skip, check
+from core import Fail, Skip, StateLoss, check
 
 # ----------------------------------------------------------------------------- guards / clients
 
@@ -356,15 +356,19 @@ def host_upgrade_roll(ctx):
             for p in pstats:
                 if p["gap_s"] is None or p["gap_s"] >= 5:
                     problems.append(f"exec probe on {p['sid']}: gap {p['gap_s']} s")
-            lost_state = []
+            lost_state, probe_errors = [], []
             for b in list(pool.boxes):
                 if b.state == "running" and b.sha:
                     try:
                         lk.verify_state(b.org, b.sid, b.sha, b.pid, "after the roll")
                     except Fail as e:
-                        lost_state.append(f"{b.sid}: {e}"[:160])
+                        (lost_state if isinstance(e, StateLoss) else probe_errors).append(f"{b.sid}: {e}"[:200])
+            ctx.metric("state_loss", ctx.metrics.get("state_loss", 0) + len(lost_state))
+            ctx.metric("state_probe_errors", probe_errors)
             if lost_state:
                 problems.append(f"SEVERITY-1 state lost across the roll: {lost_state[:3]}")
+            if probe_errors:
+                problems.append(f"state verification failed across the roll: {probe_errors[:3]}")
             # Every create issued during the roll either completed (running, first exec ok) or
             # answered a retryable code. A 2xx that left the box not running is the contract
             # break the prod pulse caught (#1650): loadmix records it as create_not_running.
@@ -857,13 +861,15 @@ def s3_saturation(ctx):
                 if ok and c == 202:
                     b.org.wait_state(b.sid, {"running"}, timeout=600)
                 ms = (time.time() - s0) * 1000
-                err = None
+                err, failure_category = None, None
                 try:
                     b.org.exec(b.sid, "true")
                     lk.verify_state(b.org, b.sid, b.sha, b.pid, "remote resume under S3 load")
                 except Fail as e:
                     err = str(e)[:160]
-                results["resume"].append({"sid": b.sid, "code": c, "ms": round(ms), "error": err})
+                    failure_category = e.category
+                results["resume"].append({"sid": b.sid, "code": c, "ms": round(ms), "error": err,
+                                          "failure_category": failure_category})
 
             def stop(b):
                 s0 = time.time()
@@ -879,7 +885,10 @@ def s3_saturation(ctx):
                     for h in n0}
             retries = {h[0]: _journal_count(h, t_storm, "attempt") for h in hosts}
             r_ms = [r["ms"] for r in results["resume"] if not r["error"] and r["code"] in (200, 202)]
-            lost = [r for r in results["resume"] if r["error"]]
+            lost = [r for r in results["resume"] if core.is_state_loss(r)]
+            probe_errors = [r for r in results["resume"] if r["error"] and not core.is_state_loss(r)]
+            ctx.metric("state_loss", ctx.metrics.get("state_loss", 0) + len(lost))
+            ctx.metric("state_probe_errors", probe_errors)
             unpublished = [r for r in results["stop"] if not r["published"]]
             ctx.metric("solo_remote_ms", round(solo_ms))
             ctx.metric("storm_remote_ms", lk.dist(r_ms))
@@ -890,6 +899,8 @@ def s3_saturation(ctx):
             ctx.time("storm_remote_resume", lk.pct(r_ms, 50) or 0)
             if lost:
                 problems.append(f"SEVERITY-1 {len(lost)} box(es) not the same machine after a remote resume: {lost[:2]}")
+            if probe_errors:
+                problems.append(f"{len(probe_errors)} remote resume state verification(s) failed: {probe_errors[:2]}")
             p99 = lk.pct(r_ms, 99)
             if p99 and p99 > 3 * solo_ms:
                 problems.append(f"remote resume p99 {p99:.0f} ms > 3× solo {solo_ms:.0f} ms")
@@ -1037,14 +1048,16 @@ def drain_under_load(ctx):
             now_where = _host_of_sbx(ctx, on_a_before)
             moved = [s for s in on_a_before if now_where.get(s) and now_where.get(s) != a_id]
             rec["stopped_on_a_before"], rec["moved_off"] = len(on_a_before), len(moved)
-            lost = []
+            lost, probe_errors = [], []
             for bx in [bb for bb in pool.boxes if bb.sid in moved][:6]:
                 try:
                     bx.org.req("POST", f"/v1/sandboxes/{bx.sid}/start?wait_for_state=running", {}, timeout=300)
                     lk.verify_state(bx.org, bx.sid, bx.sha, bx.pid, "after the drain move")
                 except Fail as e:
-                    lost.append(f"{bx.sid}: {e}"[:160])
+                    (lost if isinstance(e, StateLoss) else probe_errors).append(f"{bx.sid}: {e}"[:200])
+            ctx.metric("state_loss", ctx.metrics.get("state_loss", 0) + len(lost))
             rec["state_lost"] = lost
+            rec["state_probe_errors"] = probe_errors
             nerr, n, kinds = _user_errors(rows, t_drain)
             rec["user_errors"] = {"n": nerr, "of": n, "kinds": kinds}
             if rec["new_on_drained"]:
@@ -1053,6 +1066,8 @@ def drain_under_load(ctx):
                 problems.append(f"{len(rec['starts_on_drained'])} start/resume(s) sent to the draining host: {rec['starts_on_drained'][:3]}")
             if lost:
                 problems.append(f"SEVERITY-1 state lost after the drain move: {lost[:2]}")
+            if probe_errors:
+                problems.append(f"state verification failed after the drain move: {probe_errors[:2]}")
             if nerr:
                 problems.append(f"{nerr}/{n} user ops failed non-retryably during the drain: {kinds}")
         finally:

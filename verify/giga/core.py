@@ -97,6 +97,32 @@ def clock() -> float:
 class Fail(AssertionError):
     """The platform broke a promise. The message says which, with evidence."""
 
+    category = "contract"
+
+
+class StateLoss(Fail):
+    """A completed probe independently proved missing or changed machine state."""
+
+    category = "state_loss"
+
+
+class StateProbeIncomplete(Fail):
+    """State could not be established; the original oracle must remain intact."""
+
+    category = "state_probe_incomplete"
+
+
+class StateProbeSlow(Fail):
+    """A completed state probe violated latency, not the state-preservation contract."""
+
+    category = "state_probe_latency"
+
+
+def is_state_loss(result):
+    """Structured state evidence only; diagnostic wording/severity is not proof."""
+    return (result.get("failure_category") == StateLoss.category
+            or (result.get("metrics") or {}).get("state_loss", 0) > 0)
+
 
 class Skip(Exception):
     """This check does not apply to this target (feature off, no GPU, ...)."""
@@ -315,7 +341,7 @@ class Ctx:
 def run_check(chk: Check, target: Target, run_id: str) -> dict:
     ctx = Ctx(target, run_id)
     t0 = time.time()
-    status, detail = "pass", ""
+    status, detail, failure_category = "pass", "", None
     na = target.not_applicable(chk.id)
     try:
         if na:  # recorded like a Skip, so reports never count it as a failure or a pass
@@ -325,6 +351,7 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
         status, detail = "skip", str(e)
     except Fail as e:
         status, detail = "fail", str(e)
+        failure_category = e.category
     except Exception as e:  # noqa: BLE001
         status, detail = "error", f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-400:]}"
     finally:
@@ -341,5 +368,6 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
             "timings": ctx.timings, "metrics": ctx.metrics, "notes": ctx.notes, "sandboxes": ctx.created,
             "calls": sorted({f"{m} {p} {c}" for m, p, c in ctx.calls}),
             "rate_limited": {"n": ctx.rate_limited[0], "ms": round(ctx.rate_limited[1])},
+            **({"failure_category": failure_category} if failure_category else {}),
             **({"na": True} if na else {}),
             "ts": time.time()}

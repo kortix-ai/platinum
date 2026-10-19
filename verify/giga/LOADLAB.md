@@ -63,6 +63,21 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 
 ## API (bench CP, `loadlab.py`, HTTP on :8090, bearer token)
 
+For an independent evidence-only viewer, point `GIGA_LOADLAB_DIR` at the existing campaign
+root and `GIGA_LOADLAB_TOKEN_FILE` at an existing nonempty dedicated viewer token file
+(for example `/etc/giga/loadlab-view.token`), then run
+`python3 loadlab.py --read-only --bind 127.0.0.1 --port 8093`. Keep the loopback binding
+unless a remote panel proxy requires network access; then restrict that access and use
+the dedicated viewer token rather than sharing the writable service's token. The catalog reports
+`read_only: true`; authenticated GETs read current on-disk evidence, including concurrent
+runner updates. A dead runner is still reported as failed and verdicts are recomputed,
+but inferred statuses and fallback summaries are never persisted. This mode starts no
+scheduler or recovery worker, sends no tenant cleanup or unit-stop requests, and changes
+no campaign, audit, owner, or token files. Every POST returns 403 (`code: "read_only"`)
+after authentication (401 without a valid token), before parsing its body or applying
+write rate limits. Without `--read-only`, the existing writable service and its recovery
+behavior are unchanged.
+
 | method | path | returns |
 |---|---|---|
 | GET | `/v1/catalog` | targets with their scale and lock; generators (id, name, what it does, intensity range); workflows (id, name, kind, gap budget); checks (id, category, cost) |
@@ -223,6 +238,24 @@ executions proved failure/timeout/invalid verdicts survive successful cleanup.
 The Load Lab page was browser-checked with explicit invalid/skipped/unknown-cleanup
 fixtures. Those checks prove the harness/UI, separately from the live runs above.
 
+The follow-up instrument passed 136 detector/security regressions, including real
+HTTP read-only/source-authorization checks. Native smoke
+`state-capacity-smoke-20261019-1792406032` on the same pinned product proved the
+original 64 MiB RAM checksum and PID across local stop/start; five replacements
+kept the pool at one guest; C3 completed four stops and four starts with 256 MiB
+of verified dirty RAM. C6 ran two independent fixture orgs for 60.30 s at the
+unchanged requested 25 arrivals/s/org: 2,996 operations, 2,460 successes, 536 real
+429 refusals and no other errors; churn attempted 37 creates per org.
+These are native scenario/calibration proofs, not a claim of victim continuity
+during that C6 run.
+
+A controlled six-second native clock command remained a latency failure, not
+state loss; deliberate corruption of only the owned guest's RAM was detected as
+`StateLoss`. The original oracle remained intact until deletion. All 69 owned
+IDs returned API 404; physical reclamation was not asserted. The artifact is
+`/var/lib/giga/state-capacity-smoke-20261019.json`; its source archive SHA256 is
+`9f1c2d65cce7e6493481aeaec7b6f73804a402e3879b355f781ee4bde4f64bbc`.
+
 The deep campaign uses existing systemd-backed execution, not a chat cron:
 `giga-deep-campaign-20261019.service` drives the private loopback API
 `giga-loadlab-continuation-20261019.service` on port 8091. Evidence lives under
@@ -248,6 +281,20 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 - `giga.jsonl`: raw result rows, so `giga.py report` works on a run.
 
 ## Panel page ("Load Lab" tab)
+
+- **Evidence sources:** `GET /loadlab/api/sources` advertises configured datasets without
+  exposing engine URLs or credentials. Requests use `/loadlab/api/source/<id>/<path>`.
+  `canonical` retains its original history and controls. Setting `LOADLAB_CAMPAIGN_URL`
+  adds a separate default `campaign` view; its dedicated
+  `LOADLAB_CAMPAIGN_TOKEN_FILE` defaults to `/root/.loadlab-campaign-token`.
+  Campaign writes are refused by both the panel proxy and the independent read-only API.
+  The source selector reloads the page and preserves source-specific run selections.
+  No historical evidence files are copied, rewritten or erased during a panel update.
+- **Board-only deployment:** `PANEL_SCRATCH=<private-dir> LOADLAB_CAMPAIGN_URL=<viewer-v1-url>
+  sh research_notes/autoeng-loop/deploy-panel.sh board` stages a separate board release
+  before stopping the prior board; the loop's code and working directory are untouched.
+  Supply `.loadlab-campaign-token` inside the private scratch directory. Keep the viewer
+  network-restricted to the panel proxy; a hostname/IP change requires updating that allowlist.
 
 - **Builder:**
   - a target picker;

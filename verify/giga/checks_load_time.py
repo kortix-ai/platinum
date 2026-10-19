@@ -39,7 +39,7 @@ import checks_startkind as sk
 import gutil
 import loadkit as lk
 import loadmix as lm
-from core import Fail, Skip, check
+from core import Fail, Skip, StateLoss, check
 
 # ----------------------------------------------------------------------------- guard
 
@@ -486,7 +486,7 @@ def _stuck(pool, ctx):
 
 def _verify_some(pool, n=6):
     """Start or exec a sample of pool boxes and check the same-machine state survived."""
-    bad, done = [], 0
+    lost, probe_errors, done = [], [], 0
     for _ in range(n):
         b = pool.checkout("running")
         if not b:
@@ -496,10 +496,10 @@ def _verify_some(pool, n=6):
                 lk.verify_state(b.org, b.sid, b.sha, b.pid, "after the fault")
                 done += 1
         except Fail as e:
-            bad.append(f"{b.sid}: {e}"[:200])
+            (lost if isinstance(e, StateLoss) else probe_errors).append(f"{b.sid}: {e}"[:200])
         finally:
             pool.release(b)
-    return done, bad
+    return done, lost, probe_errors
 
 
 FAULTS = {
@@ -608,7 +608,8 @@ def chaos_check(ctx):
                 if key == "a" and isinstance(f, chaos.AgentRestart):
                     time.sleep(max(0, 120 - (time.time() - t_end_fault)))
                     ph["orphaned_claims"] = f.orphaned_claims()
-                ph["verified_after"], ph["state_lost"] = _verify_some(pool)
+                ph["verified_after"], ph["state_lost"], ph["state_probe_errors"] = _verify_some(pool)
+                ctx.metric("state_loss", ctx.metrics.get("state_loss", 0) + len(ph["state_lost"]))
                 ph["restored"] = chaos.restored(ctx)
                 lk.save_rows(rows, path.replace(".jsonl", f"-{key}.jsonl"))
                 phases.append(ph)
@@ -635,6 +636,8 @@ def chaos_check(ctx):
                              f"{[c['op'] for c in ph['orphaned_claims']][:5]}")
                 if ph["state_lost"]:
                     p.append(f"state lost after the fault: {ph['state_lost'][:2]}")
+                if ph["state_probe_errors"]:
+                    p.append(f"state verification failed after the fault: {ph['state_probe_errors'][:2]}")
                 if key == "c" and ph.get("killed_box_state") == "running":
                     p.append("the killed box still reads 'running' 2 min later")
                 if p:
@@ -847,7 +850,7 @@ def _churn_box(ctx, org, rng, end, rows, lock, ledger, k):
             rec("fork_delete", t0)
             think()
         except Fail as e:
-            rec("lifecycle", time.time(), ok=False, code=0, error=f"{sid}: {e}")
+            rec("lifecycle", time.time(), ok=False, code=0, error=f"{sid}: {e}", failure_category=e.category)
         except Exception as e:  # noqa: BLE001
             rec("lifecycle", time.time(), ok=False, code=0, error=f"{sid}: {type(e).__name__}: {e}")
         finally:
@@ -926,6 +929,8 @@ def lifecycle_churn(ctx):
             if r["ok"]:
                 ctx.time(f"churn_{op}", r["ms"])
     errs = [r for r in rows if not r["ok"]]
+    losses = [r for r in errs if r.get("failure_category") == StateLoss.category]
+    ctx.metric("state_loss", len(losses))
     err_rate = len(errs) / max(1, len(rows))
     ctx.metric("transitions", per)
     ctx.metric("boxes", {"created": len(ledger), "deleted": len(deleted)})
@@ -941,6 +946,8 @@ def lifecycle_churn(ctx):
              f"violations {len(inv.violations)}, billing {bill.get('diff_s')}s of {bill.get('allowed_s')}s allowed, "
              f"VM dirs left {len(dirs)}, S3 boxes with objects {len(s3_left)}/{len(s3)}")
     bad = []
+    if losses:
+        bad.append(f"SEVERITY-1 state lost in {len(losses)} lifecycle(s): {[r['error'] for r in losses[:2]]}")
     if err_rate > 0.005:
         bad.append(f"{len(errs)}/{len(rows)} transitions failed: {sorted({r.get('error', '')[:80] for r in errs})[:4]}")
     if inv.stuck:

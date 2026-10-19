@@ -45,7 +45,7 @@ try { eval(src + '\n;globalThis.__ll = {tick, select, renderLive, compare};'); }
       if (live.length < 500 || need.length || !byId('c_load').innerHTML.includes('<path') || byId('board').innerHTML.length < 200) {
         console.log('EMPTY RENDER', need); process.exit(1); }
       // host_access false: the note replaces the host charts; an unmeasured host must never draw as an idle one
-      const d = fx.routes[`runs/${id}`] || {}, hosts = byId('c_hosts').innerHTML;
+      const d = fx.routes[`source/${fx.source}/runs/${id}`] || {}, hosts = byId('c_hosts').innerHTML;
       if (d.host_access === false && (!hosts.includes('no host access') || hosts.includes('<svg'))) { console.log('HOST NOTE MISSING', id); process.exit(1); }
       if (d.host_access !== false && !hosts.includes('id=c_h0')) { console.log('HOST CHARTS MISSING', id); process.exit(1); }
       // the result leads with a plain paragraph, and nothing on the page shows a bare code or grade glyph

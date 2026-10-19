@@ -41,7 +41,7 @@ import urllib.request
 import core
 import gutil as g
 import loadkit as lk
-from core import Fail, Skip, check, clock
+from core import Fail, Skip, StateLoss, StateProbeIncomplete, check, clock
 
 SLACK_MS = float(os.environ.get("GIGA_CONT_SLACK_MS", "150"))
 GRADE_ORDER = {"✓": 0, "~": 1, "?": 2, "✗": 3, "—": -1}
@@ -557,12 +557,13 @@ CONTINUOUS = {"W5": Terminal, "W6": Preview, "W7": LogStream}
 def run_episodic(ctx, row):
     """Run the row's check(s) as the workflow; {'status', 'steps': {name: ms}, 'detail'}."""
     _, ids, _, _ = ROWS[row]
-    steps, status, detail, wall = {}, "pass", "", 0
+    steps, status, detail, wall, failure_category, state_loss = {}, "pass", "", 0, None, False
     for cid in ids:
         chk = core.REGISTRY.get(cid)
         if not chk:
             return {"status": "skip", "steps": {}, "detail": f"no check {cid} in this build"}
         r = core.run_check(chk, ctx.t, ctx.run_id)
+        state_loss = state_loss or core.is_state_loss(r)
         wall += r["wall_ms"]
         for k, v in (r.get("timings") or {}).items():
             if v:
@@ -571,9 +572,11 @@ def run_episodic(ctx, row):
             status, detail = "skip", r["detail"]
         elif r["status"] in ("fail", "error"):
             status, detail = r["status"], f"{cid}: {r['detail']}"[:400]
+            failure_category = r.get("failure_category")
             break
     steps["_wall"] = wall
-    return {"status": status, "steps": steps, "detail": detail}
+    return {"status": status, "steps": steps, "detail": detail, "failure_category": failure_category,
+            "metrics": {"state_loss": int(state_loss)}}
 
 
 def long_lived_agent(ctx, cycles=3):
@@ -581,7 +584,7 @@ def long_lived_agent(ctx, cycles=3):
     aggressor runs. Any loss is SEVERITY-1."""
     import checks_flows as fl
     c = _vctx(ctx)
-    steps, status, detail, severity = {}, "pass", "", None
+    steps, status, detail, failure_category = {}, "pass", "", None
     mb = int(os.environ.get("GIGA_CONT_W8_MB") or {"small": 128, "knee": 512, "large": 1024}[_intensity(ctx)])
     # The state must fit the box. It lives in /dev/shm, a tmpfs of half the guest's RAM, so with a
     # small continuity template (1 GB) even 512 MB fails "No space left on device" (healthy-lane
@@ -595,7 +598,10 @@ def long_lived_agent(ctx, cycles=3):
         c.exec(sid, "setsid sh -c 'i=0; while :; do i=$((i+1)); echo $i > /run/giga.counter; sleep 0.2; done' "
                     "</dev/null >/dev/null 2>&1 & " + g.sh_wait_file("/run/giga.counter"))
         for k in range(1, cycles + 1):
-            before = int(c.exec(sid, "cat /run/giga.counter")[0].strip() or 0)
+            sample = c.exec(sid, "cat /run/giga.counter")[0].strip()
+            if not sample.isdigit():
+                raise StateProbeIncomplete(f"counter probe before resume {k} returned {sample[:80]!r}")
+            before = int(sample)
             t = clock()
             g.stop(c, sid)
             steps[f"stop_{k}"] = (clock() - t) * 1000
@@ -603,20 +609,22 @@ def long_lived_agent(ctx, cycles=3):
             g.start(c, sid)
             c.exec(sid, "true")
             steps[f"resume_{k}"] = (clock() - t) * 1000
-            try:
-                lk.verify_state(c, sid, sha, pid, f"W8 resume {k}")
-            except Fail as e:
-                severity = "SEVERITY-1"
-                raise Fail(f"state lost on resume {k}: {e}")
+            lk.verify_state(c, sid, sha, pid, f"W8 resume {k}")
             time.sleep(0.6)
-            after = int(c.exec(sid, "cat /run/giga.counter")[0].strip() or 0)
-            if after <= before:
-                severity = "SEVERITY-1"
-                raise Fail(f"the counter process did not continue across resume {k} ({before} -> {after})")
+            sample = c.exec(sid, "cat /run/giga.counter")[0].strip()
+            if not sample.isdigit():
+                raise StateProbeIncomplete(f"counter probe after resume {k} returned {sample[:80]!r}")
+            after = int(sample)
+            if after < before:
+                raise StateLoss(f"counter rolled back across resume {k} ({before} -> {after})")
+            if after == before:
+                raise Fail(f"the counter process did not advance across resume {k} ({before} -> {after}); "
+                           "nonprogress alone does not prove lost state")
     except Skip as e:
         status, detail = "skip", str(e)
     except Fail as e:
         status, detail = "fail", str(e)[:400]
+        failure_category = e.category
     except Exception as e:  # noqa: BLE001
         status, detail = "fail", f"{type(e).__name__}: {e}"[:400]
     finally:
@@ -626,7 +634,8 @@ def long_lived_agent(ctx, cycles=3):
             except Exception:  # noqa: BLE001
                 pass
     steps = {k: round(v, 1) for k, v in steps.items()}
-    return {"status": status, "steps": steps, "detail": detail, "severity": severity}
+    return {"status": status, "steps": steps, "detail": detail, "failure_category": failure_category,
+            "severity": "SEVERITY-1" if failure_category == StateLoss.category else None}
 
 
 class IdleBoxes:
@@ -656,7 +665,9 @@ class IdleBoxes:
                 lk.verify_state(self.c, sid, sha, pid, "W16 idle box resume")
                 out.append({"status": "pass", "steps": {"resume": round(ms, 1)}, "detail": ""})
             except Fail as e:
-                out.append({"status": "fail", "steps": {}, "detail": str(e)[:300], "severity": "SEVERITY-1"})
+                out.append({"status": "fail", "steps": {}, "detail": str(e)[:300],
+                            "failure_category": e.category,
+                            "severity": "SEVERITY-1" if isinstance(e, StateLoss) else None})
         return out
 
     def teardown(self):
@@ -746,10 +757,10 @@ def grade_rep(row, rep, base, *, require_baseline=True):
     """('✓'|'~'|'✗'|'?'|'—', [reasons], severity); proven failures take precedence."""
     _, _, factor, gap_budget = ROWS[row]
     if rep.get("status") == "fail":
-        return "✗", [rep.get("detail", "")[:200] or "failed"], rep.get("severity")
+        return "✗", [rep.get("detail", "")[:200] or "failed"], "SEVERITY-1" if core.is_state_loss(rep) else None
     cont = rep.get("cont") or {}
     if cont.get("wrong"):
-        return "✗", cont["wrong"][:3], rep.get("severity")
+        return "✗", cont["wrong"][:3], "SEVERITY-1" if core.is_state_loss(rep) else None
     gap = cont.get("max_gap_ms")
     if gap_budget and _number(gap) and gap > gap_budget:
         at = cont.get("max_gap_at")
@@ -976,7 +987,7 @@ def _load_issues(stats):
 
 def _require_proven(m):
     if m.get("severity1"):
-        raise Fail("SEVERITY-1 state loss: " + "; ".join(m["severity1"])[:600])
+        raise StateLoss("SEVERITY-1 state loss: " + "; ".join(m["severity1"])[:600])
     breaks = _contract_breaks(m)
     if breaks:
         raise Fail(f"{len(breaks)} interrupted cell(s): " + "; ".join(

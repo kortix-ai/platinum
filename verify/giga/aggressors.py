@@ -21,7 +21,7 @@ import time
 
 import gutil as g
 import loadkit as lk
-from core import Fail, Skip, clock
+from core import Fail, Skip, StateLoss, clock
 from loadkit import Aggressor, register_aggressor
 
 
@@ -211,12 +211,16 @@ class ResumeStorm(_Boxes):
                 lk.verify_state(c, sid, sha, pid, "aggressor resume")
             except Fail as e:
                 out["errors"] += 1
-                out["error_kinds"]["aggressor box lost state"] = out["error_kinds"].get("aggressor box lost state", 0) + 1
-                self.stats.setdefault("state_lost", []).append(f"{sid}: {str(e)[:120]}")
-                try:
-                    self.armed[sid] = (c, *lk.arm_state(c, sid, self.size(32, 128, 256)))
-                except Exception:  # noqa: BLE001
-                    self.armed.pop(sid, None)
+                kind = e.category
+                out["error_kinds"][kind] = out["error_kinds"].get(kind, 0) + 1
+                self.stats.setdefault("state_probe_errors", []).append(
+                    {"sid": sid, "failure_category": kind, "detail": str(e)[:300]})
+                if isinstance(e, StateLoss):
+                    self.stats.setdefault("state_lost", []).append(f"{sid}: {str(e)[:200]}")
+                    try:
+                        self.armed[sid] = (c, *lk.arm_state(c, sid, self.size(32, 128, 256)))
+                    except Exception:  # noqa: BLE001
+                        self.armed.pop(sid, None)
         out["remote"] = remote
         out["unpublished"] = unpublished
         return out
@@ -255,14 +259,20 @@ class StopStorm(_Boxes):
                     self.err(f"dirty memory exec HTTP {r['code']}")
             self.stats["generator_invalid"] = {"dirty_failed": failed}
             raise Skip(f"INVALID: {len(failed)}/{len(prepared)} RAM fixtures were not dirtied; no stop storm measured")
-        res = pmap(lambda b: self.st.stop_box(b[0], b[1]), self.boxes, par=len(self.boxes))
-        out = tally([{"ok": code in (200, 202), "code": code, "error": None if code in (200, 202) else f"stop {code}"}
-                     for _, _, code, _ in res])
-        out2 = tally(pmap(lambda b: self.st.start_box(b[0], b[1]), self.boxes, par=len(self.boxes)))
-        for k in ("ops", "ok", "shed", "errors"):
-            out[k] += out2[k]
-        for k, v in out2["error_kinds"].items():
-            out["error_kinds"][k] = out["error_kinds"].get(k, 0) + v
+        stopped = pmap(lambda b: self.st.stop_box(b[0], b[1]), self.boxes, par=len(self.boxes))
+        stop_rows = [{"sid": sid, "ok": code in (200, 202), "code": code, "ms": ms, "t": t,
+                      "error": None if code in (200, 202) else f"stop {code}"}
+                     for sid, ms, code, t in stopped]
+        ready = {r["sid"] for r in stop_rows if r["ok"]}
+        starts = pmap(lambda b: self.st.start_box(b[0], b[1]),
+                      [b for b in self.boxes if b[1] in ready], par=len(self.boxes))
+        out = tally(stop_rows + starts)
+        if any(not r["ok"] for r in stop_rows + starts):
+            # A refused start leaves our guest stopped, not ready for the next dirty exec.
+            # Preserve this round's real refusals/errors, then stop offering unproven load.
+            self.stats["generator_invalid"] = {"lifecycle_failed": {"stops": stop_rows, "starts": starts}}
+            self.add(out)
+            raise Skip("INVALID: stop storm lifecycle incomplete; no next round over stopped/unconfirmed guests")
         return out
 
 
@@ -347,11 +357,16 @@ class TenantFlood(_Boxes):
         dur = 60.0
         lock = threading.Lock()
         i = [0]
+        churn_i = [0]
 
         def op(n, _intended):
             with lock:
                 c, sid = self.boxes[i[0] % len(self.boxes)]
                 i[0] += 1
+                if n % 40 == 39:
+                    # The 40-arrival stride otherwise pins churn to one org for 2/8 boxes.
+                    c = self.boxes[churn_i[0] % len(self.boxes)][0]
+                    churn_i[0] += 1
             if n % 40 == 39:
                 s2, code, why = mk(c, tag=self.name + "-churn")
                 if s2:

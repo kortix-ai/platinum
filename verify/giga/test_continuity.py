@@ -377,7 +377,7 @@ class MatrixEvidence(unittest.TestCase):
             calls += 1
             if calls == 4:
                 agg.skipped = "round: generator saturated"
-                return rep(status="fail", detail="state lost", severity="SEVERITY-1")
+                return rep(status="fail", detail="state lost", failure_category=core.StateLoss.category)
             return rep(steps={"wake_on_edge_request": 600})
         measured = self.matrix(outcome, agg)
         self.assertEqual(measured["cells"]["W12|C1"]["grade"], BROKE)

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Ship ascent + benchloop + benchboard to the prod observability sandbox and
-# (re)start both as managed processes.  Usage: deploy-panel.sh [sim|live] [extra loop env as K=V ...]
+# Ship the board alone, or the full loop kit, to the existing observability sandbox.
+# Usage: deploy-panel.sh [board|sim|live] [extra loop env as K=V ...]
 set -e
 MODE="${1:-sim}"; shift 2>/dev/null || true
 S=${PANEL_SCRATCH:?set PANEL_SCRATCH to a private dir holding prod-panel-pass.txt}
@@ -26,18 +26,25 @@ node "$SRC/loadlab_check.js" "$S/loadlab-fixtures.json" "$S/loadlab.js" >/dev/nu
 # and against real finished runs captured from the engine, when the scratch dir holds them
 [ -s "$S/loadlab-real.json" ] && node "$SRC/loadlab_check.js" "$S/loadlab-real.json" "$S/loadlab.js" >/dev/null
 echo "loadlab render check ok"
-tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py \
-  panel_labels.py labels.json check_docs.json findings.json
-# The org write limit (429, 20/s) refuses a request before it runs, so every sandbox call is retried.
+# Board-only releases never replace the running loop's code or working directory.
 retry() { for i in $(seq 1 20); do "$@" 2>/dev/null && return 0; sleep 3; done; echo "FAILED after 20 tries: $2 $3" >&2; return 1; }
-retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
-# [p]ython: the pattern must not match this exec's own shell command line
-retry pt --profile prod sandbox exec "$SB" 'set -e
-pkill -f "[p]ython3 -u benchboard.py" || true; [ "'"$MODE"'" = board ] || pkill -f "[p]ython3 -u benchloop.py" || true; sleep 1
+if [ "$MODE" = board ]; then
+  PANEL_BOARD_DIR="/root/panel-releases/$(date -u +%Y%m%dT%H%M%SZ)"
+  export PANEL_BOARD_DIR
+  tar -czf "$S/benchkit.tgz" benchboard.py loadlab_panel.py panel_labels.py labels.json check_docs.json findings.json
+  retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
+  retry pt --profile prod sandbox exec "$SB" "set -e; mkdir -p '$PANEL_BOARD_DIR'; tar xzf /root/benchkit.tgz -C '$PANEL_BOARD_DIR'; echo 'board staged'"
+else
+  tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py \
+    panel_labels.py labels.json check_docs.json findings.json
+  retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
+  retry pt --profile prod sandbox exec "$SB" 'set -e
+pkill -f "[p]ython3 -u benchboard.py" || true; pkill -f "[p]ython3 -u benchloop.py" || true; sleep 1
 rm -rf /root/kit.new && mkdir -p /root/kit.new && tar xzf /root/benchkit.tgz -C /root/kit.new
 mv /root/kit.new/benchloop.py /root/kit.new/benchboard.py /root/kit.new/loadlab_panel.py /root/kit.new/stress_cp.py \
    /root/kit.new/panel_labels.py /root/kit.new/labels.json /root/kit.new/check_docs.json /root/kit.new/findings.json /root/kit.new/ascent/
 rm -rf /root/kit && mv /root/kit.new /root/kit && echo "kit unpacked"'
+fi
 [ -s "$S/.bench-admin-token" ] || ssh -i ~/.ssh/pt_bench_ed25519 root@78.232.61.137 'set -a; . /etc/platinum/control-plane.env; printf %s "$ADMIN_TOKEN"' > "$S/.bench-admin-token"
 [ -s "$S/.bench-api-key" ] || ssh -i ~/.ssh/pt_bench_ed25519 root@78.232.61.137 'cat /root/bench-api-key' > "$S/.bench-api-key"
 # The Load Lab engine's bearer token: a mode-600 file in the sandbox, read server-side by the
@@ -46,11 +53,16 @@ rm -rf /root/kit && mv /root/kit.new /root/kit && echo "kit unpacked"'
 if [ -s "$S/.loadlab-token" ]; then
   retry pt --profile prod sandbox cp "$S/.loadlab-token" "$SB:/root/.loadlab-token" >/dev/null
   retry pt --profile prod sandbox exec "$SB" 'chmod 600 /root/.loadlab-token && echo "loadlab token in place"'
+  if [ -n "${LOADLAB_CAMPAIGN_URL:-}" ]; then
+    [ -s "$S/.loadlab-campaign-token" ] || { echo "missing private campaign viewer token" >&2; exit 1; }
+    retry pt --profile prod sandbox cp "$S/.loadlab-campaign-token" "$SB:/root/.loadlab-campaign-token" >/dev/null
+    retry pt --profile prod sandbox exec "$SB" 'chmod 600 /root/.loadlab-campaign-token'
+  fi
 else
   echo "loadlab token not on the bench CP yet: the Load Lab page will say the engine token is missing" >&2
 fi
 python3 - "$S" "$MODE" "$@" <<'EOF'
-import json, sys
+import json, os, shlex, sys
 S, mode, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
 tok = open(f"{S}/.bench-admin-token").read().strip()
 key = open(f"{S}/.bench-api-key").read().strip()
@@ -69,14 +81,30 @@ for kv in extra:
 board = {**base, "BENCH_USER": "admin", "BENCH_PASS": pw, "PORT": "8080",
          "CP_URL": "http://78.232.61.137:3000", "BENCH_ADMIN_TOKEN": tok,
          "LOADLAB_URL": "http://78.232.61.137:8090/v1", "LOADLAB_TOKEN_FILE": "/root/.loadlab-token",
+         "LOADLAB_CAMPAIGN_URL": os.environ.get("LOADLAB_CAMPAIGN_URL", ""),
+         "LOADLAB_CAMPAIGN_TOKEN_FILE": "/root/.loadlab-campaign-token",
          "BENCH_FIDELITY_NOTE": "The test machine is an AMD EPYC 8024P (the same family as production's 8434P) with 8 cores, 64 GB of memory and fast NVMe disks, "
                                 "running production's kernel and code. Create times were the same from 8 to 32 cores, and a 32-core version matched production on all 7 compared steps. "
                                 "Its host is empty while production hosts carry hundreds of sandboxes, so its times run about 15-20% below production's and do not show production's rare multi-second delays. "
                                 "Per-customer limits are lifted here to find the real capacity (production allows 10, 25 or 50 starts at once by plan, and 5 per second per address)."}
 json.dump({"cmd": loop_cmd, "cwd": "/root/kit/ascent", "timeout_ms": 0, "env": loop},
           open(f"{S}/.proc-loop.json", "w"))
-json.dump({"cmd": "exec python3 -u benchboard.py", "cwd": "/root/kit/ascent", "timeout_ms": 0, "env": board},
+board_dir = os.environ.get("PANEL_BOARD_DIR", "/root/kit/ascent")
+json.dump({"cmd": "exec python3 -u " + shlex.quote(board_dir + "/benchboard.py"), "cwd": board_dir, "timeout_ms": 0, "env": board},
           open(f"{S}/.proc-board.json", "w"))
+stop_board = """import os,pathlib,signal
+for path in pathlib.Path('/proc').iterdir():
+    if not path.name.isdigit(): continue
+    try:
+        args=(path/'cmdline').read_bytes().split(b'\\0')
+        if not any(arg.rsplit(b'/',1)[-1]==b'benchboard.py' for arg in args): continue
+        env=dict(x.split(b'=',1) for x in (path/'environ').read_bytes().split(b'\\0') if b'=' in x)
+        if env.get(b'PORT',b'8080')==b'8080': os.kill(int(path.name),signal.SIGTERM)
+    except (FileNotFoundError,ProcessLookupError,PermissionError): continue
+print('prior board stopped; loop untouched')
+"""
+json.dump({"cmd": "python3 -c " + shlex.quote(stop_board), "timeout_ms": 15000},
+          open(f"{S}/.stop-board.json", "w"))
 EOF
 # The org write limit (429, 20/s) can refuse a start AFTER the old process was
 # killed; a refused start must be retried, never reported as deployed.
@@ -88,6 +116,7 @@ start() {  # $1 = label, $2 = spec file
   echo "FAILED to start $1 after 30 tries" >&2; return 1
 }
 [ "$MODE" = "board" ] || start loop "$S/.proc-loop.json"
+retry pt --profile prod api POST "/v1/sandboxes/$SB/exec" -d @"$S/.stop-board.json" >/dev/null
 start board "$S/.proc-board.json"
-rm -f "$S/.proc-loop.json" "$S/.proc-board.json"
+rm -f "$S/.proc-loop.json" "$S/.proc-board.json" "$S/.stop-board.json"
 echo "deployed mode=$MODE"

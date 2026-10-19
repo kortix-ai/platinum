@@ -33,7 +33,7 @@ def _step(ctx, name):
     try:
         yield
     except Fail as e:
-        raise Fail(f"step {name}: {e}") from None
+        raise type(e)(f"step {name}: {e}") from e
     ctx.time(f"journey_{name}", (clock() - t0) * 1000)
 
 

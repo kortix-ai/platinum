@@ -707,11 +707,13 @@ class MixGen:
                 detail = str(row.get("error") or "")
                 if not row.get("ok") and not row.get("harness") and not row.get("shed"):
                     self.correctness_failures.append((detail or f"{row.get('op')}: HTTP {row.get('code')}")[:300])
-                if "state lost" in detail:
+                if core.is_state_loss(row):
                     self.state_lost.append(detail[:300])
             lk.save_rows(rows + harn, self.rd.path("mix-rows.jsonl"))
         except core.Fail as exc:
             self.correctness_failures.append(str(exc)[:300])
+            if isinstance(exc, core.StateLoss):
+                self.state_lost.append(str(exc)[:300])
             self.error = f"Fail: {exc}"[:300]
         except Exception as e:  # noqa: BLE001
             self.error = f"{type(e).__name__}: {e}"[:300]
@@ -1499,8 +1501,7 @@ class Run:
                 st["last_fail"] = r["detail"][:300]
             if key == "error":
                 st["last_error"] = r["detail"][:300]
-            metrics = r.get("metrics") or {}
-            if metrics.get("state_loss", 0) or r.get("severity") or "SEVERITY-1" in (r.get("detail") or ""):
+            if core.is_state_loss(r):
                 self.state_loss.append(f"{cid}: {r.get('detail', '')[:200]}")
                 self.rd.event("state_loss", check=cid, detail=r.get("detail", "")[:200])
             self.live_ep[cid] = {"ok": key == "pass" if key != "skip" else None, "pass": st["pass"], "fail": st["fail"]}
@@ -1534,7 +1535,7 @@ class Run:
                 self.rd.event("workflow", row=r, rep=k + 1, status=rep["status"],
                               **({"detail": rep.get("detail", "")[:300]} if not ok else {}),
                               steps={s: round(v) for s, v in (rep.get("steps") or {}).items() if isinstance(v, (int, float))})
-                if rep.get("severity"):
+                if core.is_state_loss(rep):
                     self.state_loss.append(f"{r} rep {k + 1}: {rep.get('detail', '')[:160]}")
                     self.rd.event("state_loss", row=r, detail=rep.get("detail", "")[:200])
 

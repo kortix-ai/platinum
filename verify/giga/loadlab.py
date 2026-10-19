@@ -2,6 +2,8 @@
 """Load Lab API (LOADLAB.md) on the bench CP: :8090, bearer token from /etc/giga/loadlab.token.
 
   python3 loadlab.py [--port 8090]        (systemd: verify/giga/deploy/giga-loadlab.service)
+  python3 loadlab.py --read-only --bind 127.0.0.1 --port 8093
+    (existing GIGA_LOADLAB_DIR evidence and GIGA_LOADLAB_TOKEN_FILE; no recovery or scheduler)
 
 Runs are started with systemd-run (unit giga-loadlab-<id>), so they outlive this process; the
 scheduler starts the oldest queued run of a target once no other run of that target is active.
@@ -37,6 +39,7 @@ GIGA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "giga.py")
 ACTIVE = ("launching", "waiting", "warmup", "running", "cooldown")
 FINAL = ("done", "failed", "stopped")
 SCHED_LOCK = threading.Lock()
+READ_ONLY = False
 
 PRESETS = [
     {"id": "prod-mix-2x-interactive", "name": "prod mix 2× + terminal/preview/log victims",
@@ -87,6 +90,8 @@ def _read(path, default=None):
 
 
 def _write(path, obj):
+    if READ_ONLY:
+        raise PermissionError("read-only API cannot write evidence")
     tmp = path + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(obj, fh, default=str)
@@ -113,7 +118,8 @@ def status_of(rid):
         if not grace and not _unit_active(rid):
             st.update(state="failed", error=st.get("error") or "runner exited without a final state (see runner.log)",
                       ended=st.get("ended") or time.time())
-            _write(os.path.join(d, "status.json"), st)
+            if not READ_ONLY:
+                _write(os.path.join(d, "status.json"), st)
     return st
 
 
@@ -168,6 +174,8 @@ def tail_jsonl(path, since, key="t", max_items=3600):
 
 
 def audit(**kv):
+    if READ_ONLY:
+        raise PermissionError("read-only API cannot write audit records")
     os.makedirs(ROOT, exist_ok=True)
     with open(AUDIT, "a") as fh:
         fh.write(json.dumps({"ts": time.time(), **kv}, default=str) + "\n")
@@ -204,7 +212,8 @@ def catalog():
         cfg = eng._target_cfg(name)
         meta = cfg.get("meta") or {}
         try:
-            holder = open(owner).read().strip() or None
+            with open(owner) as source:
+                holder = source.read().strip() or None
         except OSError:
             holder = None
         busy = holder is not None
@@ -219,6 +228,7 @@ def catalog():
                         "max_mix_rate_x": max_rx,
                         "queued": sum(1 for r in list_runs(200) if r["target"] == name and r["state"] in ("queued",) + ACTIVE)})
     cat["targets"] = targets
+    cat["read_only"] = READ_ONLY
     return cat
 
 
@@ -228,6 +238,8 @@ STOP_TIMEOUT_S = 600   # SIGINT -> cooldown + teardown + reap; SIGKILL after thi
 
 
 def launch(rid, spec):
+    if READ_ONLY:
+        raise PermissionError("read-only API cannot launch runs")
     d = os.path.join(ROOT, rid)
     rt = int(spec.get("wait_s", 1800)) + eng.MAX_BASELINE_S + int(spec.get("warmup_s", 30)) + int(spec["duration_s"]) + 900
     here = os.path.dirname(GIGA)   # the runner runs THIS checkout's code (a second instance runs its own)
@@ -250,6 +262,8 @@ def launch(rid, spec):
 
 
 def schedule_once():
+    if READ_ONLY:
+        return
     with SCHED_LOCK:
         runs = list(reversed(list_runs(300)))  # oldest first
         active = {r["target"] for r in runs if r["state"] in ACTIVE}
@@ -294,6 +308,8 @@ def recover_once(now=None):
     its own cleanup (stragglers its daemon threads made), a stop that outran TimeoutStopSec, a
     SIGKILL / OOM / reboot (status_of turns such a run 'failed'), and runs that were in flight
     while this API was down. A run that never created anything is marked clean without a call."""
+    if READ_ONLY:
+        return []
     now = now or time.time()
     done = []
     for r in list_runs(300):
@@ -481,6 +497,8 @@ class Handler(BaseHTTPRequestHandler):
         path, _ = self._route()
         if not self._auth():
             return
+        if READ_ONLY:
+            return self._send(403, {"error": "API is read-only", "code": "read_only"})
         if not WRITES.take(self._ip()):
             return self._send(429, {"error": "rate_limited", "code": "rate_limited"}, {"Retry-After": "10"})
         try:
@@ -530,24 +548,39 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def ensure_token():
+    if READ_ONLY:
+        with open(TOKEN_FILE) as source:
+            token = source.read().strip()
+        if not token:
+            raise ValueError("read-only API requires a nonempty existing token file")
+        return token
     if not os.path.exists(TOKEN_FILE):
         os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
         fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(secrets.token_urlsafe(32) + "\n")
     os.chmod(TOKEN_FILE, 0o600)
-    return open(TOKEN_FILE).read().strip()
+    with open(TOKEN_FILE) as source:
+        return source.read().strip()
 
 
 def main():
+    global READ_ONLY
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=int(os.environ.get("GIGA_LOADLAB_PORT", "8090")))
     ap.add_argument("--bind", default=os.environ.get("GIGA_LOADLAB_BIND", "0.0.0.0"))
+    ap.add_argument("--read-only", action="store_true", help="serve existing evidence without writes, scheduling or recovery")
     a = ap.parse_args()
-    os.makedirs(ROOT, exist_ok=True)
+    READ_ONLY = a.read_only
+    if READ_ONLY:
+        if not os.path.isdir(ROOT):
+            ap.error("read-only API requires an existing GIGA_LOADLAB_DIR")
+    else:
+        os.makedirs(ROOT, exist_ok=True)
     Handler.token = ensure_token()
-    threading.Thread(target=recoverer, daemon=True).start()   # first pass at startup: runs that died with us
-    threading.Thread(target=scheduler, daemon=True).start()
+    if not READ_ONLY:
+        threading.Thread(target=recoverer, daemon=True).start()   # first pass at startup: runs that died with us
+        threading.Thread(target=scheduler, daemon=True).start()
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.daemon_threads = True
     print(f"[loadlab] listening on {a.bind}:{a.port}, runs in {ROOT}", flush=True)

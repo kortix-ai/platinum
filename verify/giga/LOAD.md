@@ -65,6 +65,18 @@ repetition set, stale baseline, or failed generator is **unproven**, not a pass.
 Load Lab exposes `verdict: PASS | FAIL | INVALID` with structured `verdict_reasons`.
 A proved wrong result or state loss remains FAIL even if other measurements are invalid.
 
+Resume state proofs use typed failures, not error-message matching. `state_loss`
+(SEVERITY-1) requires a successful probe proving missing/different RAM bytes, a
+missing pre-stop process, or a finite guest clock more than 2.5 s outside the
+observer's complete request interval; an observer wall-clock step invalidates that
+clock proof. Midpoint skew from a slow exec whose timestamp is inside that interval
+is `state_probe_latency`, still FAIL, not clock loss. HTTP 429/503, transport errors,
+nonzero probe exits and malformed/empty responses are `state_probe_incomplete`,
+also FAIL with their original error retained, never corruption evidence. Neither
+incomplete nor slow probes replace/re-arm the original RAM/process oracle. A
+stalled counter is an availability failure; a successfully sampled counter
+rollback is state-loss evidence.
+
 `OpenLoop` retains every intended arrival. `client_saturated` and unclassified worker
 exceptions are harness rows; they do not inflate platform errors or disappear from
 offered load. Consumers must reject generator-invalid measurements before interpreting
@@ -102,6 +114,12 @@ The stop-storm aggressor verifies that its RAM fixture was actually written befo
 stopping any guest; dirty bytes are capped at a quarter of the guest's RAM and
 recorded as `dirty_memory_mb`. A failed preparation makes that load unproven,
 not a successful storm over untouched memory.
+After a failed stop/start cycle, C3 retains every stop/start result and its real
+shed/error counts in `generator_invalid.lifecycle_failed`, then stops as INVALID.
+It never dirties a guest its own failed start left stopped or labels the resulting
+expected exec 409 a product error. Failed victim operations remain failures.
+C6 rotates create/delete churn independently of its every-40th-arrival selector;
+otherwise 2/8-box rounds concentrate every churn request in one tenant.
 
 Run `bun tests/test.ts run giga-harness` for detector regressions. A passing detector
 suite is not a live platform result. `giga.py run` exits 1 for any failed/error check,
@@ -158,6 +176,11 @@ Each scenario lists:
 - **Pass:** hard errors ≤0.1%. At 1× and 2×, every op's p99 is within 1.5× its solo value.
 - **Extensions built as `load.prod_mix_open`** (`checks_load.py` + `loadmix.py`; opt-in `GIGA_LOAD=1`):
   - **Pool:** boxes spread round-robin over the target's orgs (bench: 10 load orgs, `meta.org_key_files`). Each box is armed with RAM and a live process, so every resume is verified.
+    Recreates claim the old running box before creating its replacement, so the new
+    box cannot be selected instead and silently grow the pool. No replaceable box
+    is harness under-delivery. The stopped-box reserve is fixture availability,
+    not a reservation of host CPU/RAM for victims; concurrent churn can exhaust
+    real allocation limits, and refused victims stay failed.
   - **Arrivals:** `loadkit.OpenLoop` at 1×, 2× and 4× of 17.96 ops/s (prod's daily average); each op is drawn from the mix.
   - **Starts take an already-stopped box.** A background stopper keeps a reserve. For 88% of slots it waits for the host's `snap → S3 elapsed=` line (one journal follower per host), then evicts the stop snapshot like prod's evictor, so those starts fetch. Start latency runs from the intended start to the first exec; `verify_state` runs after it and is taken back out (`post_ms`).
   - **Solo baseline first:** get ×20, exec ×20, expose ×10, local and remote resumes ×4 each, create ×3.

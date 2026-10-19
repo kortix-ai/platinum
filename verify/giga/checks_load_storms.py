@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 
 import checks_startkind as sk
 import loadkit as lk
-from core import Fail, Skip, check, clock
+from core import Fail, Skip, StateLoss, check, clock
 
 VMS = "/var/platinum/data/vms"
 TEMPLATES = "/var/platinum/data/templates"
@@ -142,15 +142,17 @@ def start_box(ctx, sid, deadline_s=None):
 
 
 def check_states(ctx, armed, what):
-    """verify_state on every box in parallel: [(sid, error)] for each one that lost state."""
+    """Return (proven losses, failed/incomplete probes), each [(sid, detail)]."""
     def one(sid):
         sha, pid = armed[sid]
         try:
             lk.verify_state(ctx, sid, sha, pid, what)
             return None
         except Fail as e:
-            return (sid, str(e)[:200])
-    return [x for x in par_map(one, list(armed), par=8) if x]
+            return (isinstance(e, StateLoss), sid, str(e)[:200])
+    failures = [x for x in par_map(one, list(armed), par=8) if x]
+    return ([(sid, detail) for lost, sid, detail in failures if lost],
+            [(sid, detail) for lost, sid, detail in failures if not lost])
 
 
 TRANSITIONAL = ("starting", "stopping", "resuming", "pausing", "creating", "pending", "migrating", "restoring", "provisioning")
@@ -383,7 +385,8 @@ def resume_storm(ctx):
             shed_out = [r for r in rs if r.get("shed_out")]
             errs = [r for r in rs if not r["ok"] and not r.get("shed_out")]
             stuck = settle_states(ctx, sids, timeout=120)
-            losses = check_states(ctx, {s: armed[s] for s in (r["sid"] for r in ok)}, f"resume storm {v}")
+            losses, probe_errors = check_states(ctx, {s: armed[s] for s in (r["sid"] for r in ok)}, f"resume storm {v}")
+            ctx.metric("state_loss", ctx.metrics.get("state_loss", 0) + len(losses))
             ev = resume_events(ctx, since, sids) if host_ok else {}
             modes = {}
             for e in ev.values():
@@ -402,6 +405,7 @@ def resume_storm(ctx):
                        shed_n=sum(r.get("sheds") or 0 for r in rs), shed_codes=shed_codes, shed_out=len(shed_out),
                        errors=[r["error"] for r in errs + shed_out][:5], error_n=len(errs),
                        state_losses=[f"{s}: {e}" for s, e in losses][:5], state_loss_n=len(losses),
+                       state_probe_errors=[f"{s}: {e}" for s, e in probe_errors][:5], state_probe_error_n=len(probe_errors),
                        stuck_after_120s=stuck, first_running_s=round(min((r["running_at"] for r in ok), default=t_end) - t_storm, 2),
                        last_running_s=round(max((r["running_at"] for r in ok), default=t_end) - t_storm, 2),
                        host_modes=modes,
@@ -410,8 +414,9 @@ def resume_storm(ctx):
             for r in ok:
                 ctx.time(f"resume_storm_{v}_ttfc", r["ttfc"])
             report[v] = row
-            rules.append((f"{v}: 0 state losses", len(losses) == 0 and not errs,
-                          f"{len(losses)} lost state, {len(errs)} hard errors: {(row['state_losses'] + [r['error'] for r in errs])[:2]}"))
+            rules.append((f"{v}: every state probe passes", not losses and not probe_errors and not errs,
+                          f"{len(losses)} lost state, {len(probe_errors)} failed probes, {len(errs)} hard errors: "
+                          f"{(row['state_losses'] + row['state_probe_errors'] + [r['error'] for r in errs])[:2]}"))
             rules.append((f"{v}: every box running within 120 s (sheds retried like an SDK)", not shed_out,
                           f"{len(shed_out)} of {len(sids)} still refused after 120 s; {row['shed_boxes']} boxes shed {row['shed_n']}x {shed_codes}"))
             rules.append((f"{v}: nothing mid-transition after 120 s", not stuck, f"stuck: {stuck}"))
@@ -535,8 +540,10 @@ def stop_storm(ctx):
         # every box comes back as the same machine
         starts = par_map(lambda s: start_box(ctx, s, deadline_s=180.0), sids, par=8)
         start_errs = [r["error"] for r in starts if not r["ok"]]
-        losses = check_states(ctx, {r["sid"]: armed[r["sid"]] for r in starts if r["ok"]}, "after the stop storm")
-        report.update(resume_errors=start_errs[:5], state_losses=[f"{s}: {e}" for s, e in losses][:5])
+        losses, probe_errors = check_states(ctx, {r["sid"]: armed[r["sid"]] for r in starts if r["ok"]}, "after the stop storm")
+        ctx.metric("state_loss", ctx.metrics.get("state_loss", 0) + len(losses))
+        report.update(resume_errors=start_errs[:5], state_losses=[f"{s}: {e}" for s, e in losses][:5],
+                      state_probe_errors=[f"{s}: {e}" for s, e in probe_errors][:5])
         for s in list(ctx.sandboxes):
             ctx.delete(s)
     report["telemetry"] = tm.summary
@@ -555,8 +562,9 @@ def stop_storm(ctx):
          f"{e_storm} vs {e_solo} ms ({ratio(e_storm, e_solo)}x)"),
         ("victim create TTFC <= 2x solo", None if not (c_solo and c_storm) else c_storm <= 2 * c_solo,
          f"p50 {c_storm} vs {c_solo} ms ({ratio(c_storm, c_solo)}x), {storm['create_ttfc']['n']} creates in the storm"),
-        ("every box resumes as the same machine", not start_errs and not losses,
-         f"{len(start_errs)} resume errors, {len(losses)} state losses: {(start_errs + [e for _, e in losses])[:2]}"),
+        ("every box resumes as the same machine", not start_errs and not losses and not probe_errors,
+         f"{len(start_errs)} resume errors, {len(losses)} state losses, {len(probe_errors)} failed probes: "
+         f"{(start_errs + [e for _, e in losses] + [e for _, e in probe_errors])[:2]}"),
     ]
     ctx.note(f"{len(sids)} stops: p50 {report['stop_ms']['p50']} ms, all stopped in {report['all_stopped_s']} s; "
              f"published {len(done)}/{len(sids)} (slowest {round(max(pub_s or [0]), 1)} s); victim exec p99 {e_solo} -> {e_storm} ms, "

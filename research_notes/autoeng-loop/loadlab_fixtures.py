@@ -13,4 +13,7 @@ for rid in (live, done, dev):
     routes[f"runs/{rid}"] = m.detail(rid)
     routes[f"runs/{rid}/series"] = m.series(rid, 0)
     routes[f"runs/{rid}/events"] = m.events(rid, 0)
-json.dump({"routes": routes, "check_runs": [live, done, dev]}, open(sys.argv[1], "w"))
+routes = {f"source/canonical/{path}": body for path, body in routes.items()}
+routes["sources"] = {"default": "canonical", "sources": [
+    {"id": "canonical", "label": "Canonical history", "read_only": False}]}
+json.dump({"routes": routes, "source": "canonical", "check_runs": [live, done, dev]}, open(sys.argv[1], "w"))

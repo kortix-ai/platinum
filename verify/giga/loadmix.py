@@ -30,7 +30,7 @@ import threading
 import time
 
 import loadkit as lk
-from core import Fail
+from core import Fail, StateLoss
 
 TPL = os.environ.get("GIGA_LOAD_TEMPLATE", "pt-base")
 SHAPE = (1, 1024, 10)
@@ -557,11 +557,12 @@ def op_start(pool, i, t):
             try:
                 row["skew_s"] = round(lk.verify_state(box.org, box.sid, box.sha, box.pid, name), 3)
             except Fail as e:
-                row.update(ok=False, error=f"state lost: {e}"[:200])
-                try:                    # re-arm, so later resumes of this box are verified again
-                    box.sha, box.pid = lk.arm_state(box.org, box.sid, pool.arm_mb)
-                except Fail:
-                    pool.retire_later(box, "could not re-arm")
+                row.update(ok=False, error=f"state verification: {e}"[:300], failure_category=e.category)
+                if isinstance(e, StateLoss):
+                    try:  # A proven loss is recorded before replacing its broken oracle.
+                        box.sha, box.pid = lk.arm_state(box.org, box.sid, pool.arm_mb)
+                    except Fail:
+                        pool.retire_later(box, "could not re-arm")
         row["post_ms"] = (time.time() - p0) * 1000
         return row
     finally:
@@ -571,18 +572,21 @@ def op_start(pool, i, t):
 def op_recreate(pool, i, t):
     """A user's create (create → first exec); the pool stays the same size: an idle running
     box is deleted afterwards (outside the measured part)."""
-    row, box = pool.create()
-    p0 = time.time()
-    if box:
-        old = pool.checkout("running")
-        if old and old is not box:
+    old = pool.checkout("running")
+    if not old:
+        return {"op": "create", "code": 0, "ok": False, "harness": True,
+                "error": "harness: no running box to replace"}
+    try:
+        row, box = pool.create()
+        p0 = time.time()
+        if box:
             pool.delete(old)
-        elif old:
-            pool.release(old)
-    row["post_ms"] = row.get("post_ms", 0.0) + (time.time() - p0) * 1000
-    if row.get("ok") and row.get("ttfc_ms") is not None:
-        row["ttfc_only"] = True
-    return row
+        row["post_ms"] = row.get("post_ms", 0.0) + (time.time() - p0) * 1000
+        if row.get("ok") and row.get("ttfc_ms") is not None:
+            row["ttfc_only"] = True
+        return row
+    finally:
+        pool.release(old)
 
 
 OPS = {"get": op_get, "exec": op_exec, "expose": op_expose, "restart": op_start, "recreate": op_recreate}

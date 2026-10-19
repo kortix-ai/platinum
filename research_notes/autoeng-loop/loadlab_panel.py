@@ -8,6 +8,7 @@ holds the page, a server-side proxy to that API, and a mock of the same contract
                       the built-in mock instead (development, render checks)
   LOADLAB_TOKEN_FILE  the bearer token file (default /root/.loadlab-token, mode 600). The token is
                       added server-side on every proxied call; it never reaches the browser or a log.
+  LOADLAB_CAMPAIGN_URL optional read-only campaign API; canonical history stays on LOADLAB_URL.
 
 Safety: the proxy refuses any spec whose target is prod before it is forwarded (the engine refuses
 it again); only /loadlab/api/<path> with a conservative character set is forwarded.
@@ -28,26 +29,34 @@ import panel_labels  # plain names for every internal code (labels.json + check_
 
 LOADLAB_URL = os.environ.get("LOADLAB_URL", "http://78.232.61.137:8090/v1").rstrip("/")
 TOKEN_FILE = os.environ.get("LOADLAB_TOKEN_FILE", "/root/.loadlab-token")
-MOCK = LOADLAB_URL == "mock"
+CAMPAIGN_URL = os.environ.get("LOADLAB_CAMPAIGN_URL", "").rstrip("/")
+SOURCES = {"canonical": {"label": "Canonical history", "url": LOADLAB_URL, "read_only": False,
+                          "token_file": TOKEN_FILE}}
+if CAMPAIGN_URL:
+    SOURCES["campaign"] = {"label": "Deep correctness campaign", "url": CAMPAIGN_URL, "read_only": True,
+                           "token_file": os.environ.get("LOADLAB_CAMPAIGN_TOKEN_FILE", "/root/.loadlab-campaign-token")}
 MAX_BODY = 64 * 1024
 
 _PATH = re.compile(r"^[A-Za-z0-9_\-./]{1,200}$")
 _QUERY = re.compile(r"^[A-Za-z0-9_\-.=&%:,]{0,400}$")
-_tok = {"mtime": None, "value": ""}
+_tok = {}
 
 
-def _token():
+def _token(path):
     try:
-        st = os.stat(TOKEN_FILE)
+        st = os.stat(path)
     except OSError:
         return ""
-    if _tok["mtime"] != st.st_mtime:
+    identity = (st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _tok.get(path)
+    if not cached or cached[0] != identity:
         try:
-            with open(TOKEN_FILE) as f:
-                _tok.update(value=f.read().strip(), mtime=st.st_mtime)
+            with open(path) as f:
+                cached = (identity, f.read().strip())
+                _tok[path] = cached
         except OSError:
             return ""
-    return _tok["value"]
+    return cached[1]
 
 
 def is_prod(spec) -> bool:
@@ -61,9 +70,22 @@ def _err(code, msg, **extra):
 
 
 def proxy(method: str, rest: str, query: str, body: bytes | None):
-    """(status, json bytes) for /loadlab/api/<rest>?<query>."""
-    if not _PATH.match(rest or "") or ".." in rest or not _QUERY.match(query or ""):
+    """(status, JSON bytes); sources are fixed server-side, never supplied as URLs by the client."""
+    if not _PATH.fullmatch(rest or "") or ".." in rest or not _QUERY.fullmatch(query or ""):
         return _err(400, "bad path")
+    if rest == "sources" and method == "GET":
+        return 200, json.dumps({
+            "default": "campaign" if CAMPAIGN_URL else "canonical",
+            "sources": [{"id": name, "label": s["label"], "read_only": s["read_only"]}
+                        for name, s in SOURCES.items()],
+        }).encode()
+    parts = rest.split("/", 2)
+    if len(parts) != 3 or parts[0] != "source" or parts[1] not in SOURCES:
+        return _err(404, "unknown evidence source")
+    source = SOURCES[parts[1]]
+    rest = parts[2]
+    if source["read_only"] and method != "GET":
+        return _err(403, "campaign evidence is read-only; use canonical controls to schedule a new test")
     if method == "POST":
         if body is not None and len(body) > MAX_BODY:
             return _err(413, "spec too large")
@@ -76,22 +98,31 @@ def proxy(method: str, rest: str, query: str, body: bytes | None):
                 return _err(400, "spec must be an object")
             if is_prod(spec):
                 return _err(400, "prod is never a Load Lab target (synthetic only, never load)")
-    if MOCK:
-        return MOCK_ENGINE.handle(method, rest, query, body)
-    tok = _token()
-    if not tok:
-        return _err(503, "Load Lab token missing on the panel (LOADLAB_TOKEN_FILE)")
-    url = f"{LOADLAB_URL}/{rest}" + (f"?{query}" if query else "")
-    req = urllib.request.Request(url, data=(body or b"{}") if method == "POST" else None, method=method,
-                                 headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
-                                          "User-Agent": "benchboard-loadlab/1"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read() or json.dumps({"error": f"engine answered {e.code}"}).encode()
-    except Exception as e:  # noqa: BLE001 — never echo the URL/token, only the failure class
-        return _err(502, "Load Lab engine unreachable", detail=type(e).__name__)
+    if source["url"] == "mock":
+        code, payload = MOCK_ENGINE.handle(method, rest, query, body)
+    else:
+        tok = _token(source["token_file"])
+        if not tok:
+            return _err(503, "Load Lab token missing on the panel (LOADLAB_TOKEN_FILE)")
+        url = f"{source['url']}/{rest}" + (f"?{query}" if query else "")
+        req = urllib.request.Request(url, data=(body or b"{}") if method == "POST" else None, method=method,
+                                     headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+                                              "User-Agent": "benchboard-loadlab/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                code, payload = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read() or json.dumps({"error": f"engine answered {e.code}"}).encode()
+        except Exception as e:  # noqa: BLE001 — never echo the URL/token
+            return _err(502, "Load Lab engine unreachable", detail=type(e).__name__)
+    if code == 200 and rest == "catalog":
+        try:
+            cat = json.loads(payload)
+            cat["read_only"] = bool(cat.get("read_only") or source["read_only"])
+            payload = json.dumps(cat).encode()
+        except (ValueError, TypeError, AttributeError):
+            return _err(502, "Load Lab catalog is not a valid object")
+    return code, payload
 
 
 # ---------------------------------------------------------------------------------------------
@@ -470,6 +501,7 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .board td.det{white-space:normal;max-width:none}.board td.det div{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 </style></head><body>
 <header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>Load Lab …</span><span class=upd id=tagline>Put the system under stress and watch whether users' work keeps going. Production is never used.</span></div>
+<div class=bar><label for=source>Evidence source</label><select id=source aria-label="Evidence source"></select><span class=sub id=sourcehint></span></div>
 <nav id=nav><a data-h="#overview" href="/#overview">Overview</a><a data-h="#findings" href="/#findings">Findings</a><a data-h="#wins" href="/#wins">Changes</a><a data-h="#eval" href="/#eval">Checks</a><a class=on href="/loadlab">Load Lab</a><a data-h="#twin" href="/#twin">Test machine</a></nav></header>
 <main>
  <aside class="card form">
@@ -509,9 +541,12 @@ const MAXPTS=2400;
 var OPENS={};
 let CAT=null, RUNS=[], SEL=null, RUN=null, SER=[], EVT=[], lastT=0, lastE=0, CMP=new Set();
 const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30};
+let SOURCE=null;
+const selectionKey=()=>'ll_sel_'+SOURCE;
 
 async function api(path,opt){
-  const r=await fetch('/loadlab/api/'+path,opt); const tx=await r.text(); let j; try{j=JSON.parse(tx)}catch(e){j={raw:tx}}
+  const prefix=path==='sources'?'':'source/'+encodeURIComponent(SOURCE)+'/';
+  const r=await fetch('/loadlab/api/'+prefix+path,opt); const tx=await r.text(); let j; try{j=JSON.parse(tx)}catch(e){j={raw:tx}}
   if(!r.ok){const e=new Error((j&&j.error)||('HTTP '+r.status)); e.status=r.status; e.body=j; throw e;} return j;}
 const post=(p,b)=>api(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b||{})});
 const fmtT=t=>t?new Date(t*1000).toISOString().slice(11,19):'—';
@@ -635,6 +670,7 @@ function readForm(){spec.label=$('label').value.trim(); spec.duration_s=+$('dur'
   spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0)); $('durv').textContent=durWords(spec.duration_s);}
 function blockers(){readForm(); const b=[]; const t=((CAT&&CAT.targets)||[]).find(x=>x.id===spec.target);
   if(!CAT)b.push('the Load Lab engine is not answering'); if(!spec.target)b.push('pick where to run'); else if(/^prod/i.test(spec.target))b.push('production is never used for load');
+  if(CAT&&CAT.read_only)b.push('this campaign is read-only; canonical history retains the test controls');
   if(busyOf(t))b.push(tgtName(spec.target)+' is in use by another test');
   if(!spec.load.length&&!spec.workflows.length&&!spec.checks.length)b.push('add a load, a user task to watch, or a check');
   const bad=spec.load.filter(g=>!genOK(genDef(g.gen))).map(g=>genName(g.gen)); if(bad.length)b.push(bad.join(', ')+' cannot run on '+tgtName(spec.target));
@@ -695,11 +731,15 @@ function drawChart(id,o){const el=$(id); if(!el)return; const any=o.series.some(
   el.innerHTML=chartHTML(el,o); bindHover(el);}
 
 // ---------------- the result in words ----------------
+const brief=(value,max=180)=>{const text=String(value==null?'':value).replace(/\s+/g,' ');return text.length>max?text.slice(0,max)+'…':text;};
 function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=ACTIVE.includes(st);
   const loads=(sp.load||[]).map(g=>lc(genPhrase(g)));
   const len=sum&&sum.running_s?sum.running_s:(+sp.duration_s||0);
   const out=[];
-  if(sum&&sum.verdict!=='PASS'){const verdict=sum.verdict||'UNPROVEN';out.push(`<span class="${verdict==='FAIL'?'bad':'warn'}">${esc(verdict)}: ${esc((sum.verdict_reasons||[]).map(r=>r.detail||r.code).join('; ')||'this run has no complete validity proof')}.</span>`);}
+  if(sum&&sum.verdict!=='PASS'){const verdict=sum.verdict||'UNPROVEN',n=(sum.verdict_reasons||[]).length;
+    out.push(`<span class="${verdict==='FAIL'?'bad':'warn'}">${esc(verdict)}: ${n?n+' recorded gate reasons; expand the saved diagnostics below':'this run has no complete validity proof'}.</span>`);}
+  const sl=nLoss(sum&&sum.state_loss);
+  if(sl)out.push(`<span class=bad>The instrument reported ${sl} state-loss signals. Older instruments can misclassify slow or unavailable probes; inspect the saved proof before concluding memory or process state was lost. The failing result is retained.</span>`);
   const tg=RUN.target||sp.target;
   let lead=(loads.length?`Under ${joinAnd(loads)}`:'With no extra load')+(active?`, so far`:` for ${durWords(len)}`)+` on ${tg==='dev'?'Development':'the '+lc(tgtName(tg))}`;
   const the=w=>'the '+lc(wfName(w));
@@ -712,16 +752,13 @@ function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=
   const kept=Object.keys(g).filter(w=>g[w]==='✓').map(the);
   const parts=[];
   if(kept.length)parts.push(`${esc(joinAnd(kept))} kept working`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='✗'))parts.push(`<span class=bad>${esc(the(w))} broke: ${esc(joinAnd(whyParts(why[w],w)))||'see below'}</span>`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='~'))parts.push(`<span class=warn>${esc(the(w))} was slower: ${esc(whyParts(why[w],w)[0]||'see below')}</span>`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='?'||g[w]==='—'))parts.push(`<span class=warn>${esc(the(w))} is unproven: ${esc(joinAnd(whyParts(why[w],w)))||'insufficient evidence'}</span>`);
+  for(const w of Object.keys(g).filter(w=>g[w]==='✗'))parts.push(`<span class=bad>${esc(the(w))} broke: ${esc(brief(joinAnd(whyParts(why[w],w))))||'see below'}</span>`);
+  for(const w of Object.keys(g).filter(w=>g[w]==='~'))parts.push(`<span class=warn>${esc(the(w))} was slower: ${esc(brief(whyParts(why[w],w)[0]||'see below'))}</span>`);
+  for(const w of Object.keys(g).filter(w=>g[w]==='?'||g[w]==='—'))parts.push(`<span class=warn>${esc(the(w))} is unproven: ${esc(brief(joinAnd(whyParts(why[w],w))))||'insufficient evidence'}</span>`);
   out.push(esc(lead)+(parts.length?', '+parts.join('; '):'')+'.');
   for(const [c,x] of Object.entries(sum.checks||{})){const n=(x.pass|0)+(x.fail|0),sk=x.skip|0;
-    out.push(`The check "${esc(ckShort(c))}" ${n?`passed ${x.pass} of ${n} executed attempts`:'has no executed result'}${sk?`; ${sk} skipped`:''}${x.fail?`; ${x.fail===1?'the failure':'the last failure'}: ${esc(failWords(x.last_fail))}`:''}.`);}
-  const sl=nLoss(sum.state_loss),det=Array.isArray(sum.state_loss_detail)?sum.state_loss_detail:[];
+    out.push(`The check "${esc(ckShort(c))}" ${n?`passed ${x.pass} of ${n} executed attempts`:'has no executed result'}${sk?`; ${sk} skipped`:''}${x.fail?`; ${x.fail===1?'the failure':'the last failure'}: ${esc(brief(failWords(x.last_fail)))}`:''}.`);}
   if(!sl)out.push('No state loss was observed by the probes that ran; this is not proof for unmeasured workflows.');
-  else{const srcs=[...new Set(det.map(d=>(/^(\w+):/.exec(d)||[])[1]).filter(Boolean))];const fromLoad=srcs.length&&srcs.every(s=>/^C/.test(s));
-    out.push(`<span class=bad>${fromLoad?`Sandboxes created by the load itself (${esc(lc(joinAnd(srcs.map(genName))))})`:'Sandboxes'} came back without their memory or running programs ${sl} times${fromLoad?'; no watched user task lost data':''}.</span>`);}
   const Ls=sum.load||{};
   if(Ls.shed_pct!=null)out.push(+Ls.shed_pct>0?`${Ls.shed_pct}% of tracked API requests were ${term('refused and retried','refused (try again)')}`+(+Ls.err_pct>0?`, and ${Ls.err_pct}% had transport/server errors.`:'; none had transport/server errors.'):(+Ls.err_pct>0?`No tracked API request was refused, but ${Ls.err_pct}% had transport/server errors.`:'No tracked API request was refused or had a transport/server error.'));
   if(sum.host_access===false)out.push('Host load was not measured here.');
@@ -744,19 +781,20 @@ function renderLive(){
   const st=RUN.state, sum=RUN.summary, sp=RUN.spec||{}; const [t0,t1]=runWindow(); const now=Date.now()/1000;
   const planned=(+sp.warmup_s||0)+(+sp.duration_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
   const col=stateColor(st,sum); LEGEND=ACTIVE.includes(st)?'now':'peak';
-  $('stop').style.display=ACTIVE.includes(st)?'':'none';
-  try{if(history&&history.replaceState)history.replaceState(null,'','/loadlab?run='+encodeURIComponent(RUN.id));}catch(e){}
+  $('stop').style.display=ACTIVE.includes(st)&&!(CAT&&CAT.read_only)?'':'none';
+  try{if(history&&history.replaceState){const q=new URLSearchParams(location.search);q.set('source',SOURCE);q.set('run',RUN.id);history.replaceState(null,'','/loadlab?'+q.toString());}}catch(e){}
   let h=`<div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} of ${dur(planned)}</span></div>`+
     `<div class=prog><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></div>`+
     `<p class=summary id=llsum>${runSummary()}</p>`+
     `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div>`;
   if(RUN.error)h+=`<div class=err style="display:block">${esc(codeWords(RUN.error))}</div>`;
+  if(sum&&(sum.verdict_reasons||[]).length)h+=`<details class=card style="margin:12px 0" ${OPENS.raw?'open':''} ontoggle="OPENS.raw=this.open"><summary style="padding:12px">Saved gate reasons and probe diagnostics (${sum.verdict_reasons.length})</summary><pre style="padding:12px;max-height:400px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify({verdict_reasons:sum.verdict_reasons,state_loss:sum.state_loss,state_loss_detail:sum.state_loss_detail,why:sum.why,checks:sum.checks},null,2))}</pre></details>`;
   if(sum){const Ls=sum.load||{}, sl=nLoss(sum.state_loss);
     h+=`<div class=stats>`+
       stat('Tracked API requests/s',esc(Ls.achieved_ops_s??'—'),'Ctx.req calls; raw file/edge transfers are separate generator evidence')+
       stat(term('Refused (try again)','refused (try again)'),esc(Ls.shed_pct??'—')+'%','clients waited and retried; under 1% is fine')+
       stat('Tracked API errors',esc(Ls.err_pct??'—')+'%','transport/server errors; wrong results are checked independently',(+Ls.err_pct>0)?ST.crit:'')+
-      stat('Lost memory',esc(sl),'times a sandbox came back without its memory; should be 0',sl?ST.crit:'')+
+      stat('State-loss signals',esc(sl),'instrument reports; older probe classifications need independent review',sl?ST.crit:'')+
       stat('Left behind',sum.leaked==null?'unknown':esc(nLoss(sum.leaked)),'sandboxes not cleaned up; unknown is not a clean result',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
       stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'peak; over 90% means the host was the limit')+`</div>`;}
   h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
@@ -824,7 +862,7 @@ function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.sum
   $('board').innerHTML=rows.length?`<table class=board><colgroup><col style="width:30%"><col style="width:120px"><col style="width:36%"><col></colgroup><tbody>${rows.join('')}</tbody></table>`:'<div class=empty>This test watched no user task and ran no check.</div>';}
 function renderEvents(){const ev=EVT.slice(-300).reverse();
   $('evn').textContent=EVT.length?EVT.length+' events':'';
-  const kindName=k=>({check:'check',workflow:'user task',phase:'stage',generator:'load',slow_request:'slow request',shed_burst:'refusals',state_loss:'lost memory',fault:'fault',inject:'fault',note:'note',error:'error',brake:'safety stop'})[k]||k;
+  const kindName=k=>({check:'check',workflow:'user task',phase:'stage',generator:'load',slow_request:'slow request',shed_burst:'refusals',state_loss:'reported state loss',fault:'fault',inject:'fault',note:'note',error:'error',brake:'safety stop'})[k]||k;
   $('evlog').innerHTML=ev.map(e=>{const c=e.ok===false||e.kind==='error'||e.kind==='state_loss'||e.kind==='brake'||(e.kind==='slow_request'&&!e.clientWait)?ST.crit:e.kind==='fault'||e.kind==='inject'||e.kind==='shed_burst'||e.kind==='slow_request'?ST.warn:'';
     const nm=/^W\d+$/.test(e.name)?wfName(e.name):/^C\d+$/.test(e.name)||e.name==='mix'?genName(e.name):e.name;
     return `<div title="${esc((nm||'')+' '+codeWords(e.msg||''))}"><span class=tm>${fmtT(e.t)}</span><span class=k>${esc(kindName(e.kind||''))}</span><span style="${c?'color:'+c:''}">${esc(nm||'')} <span class=mut>${esc(codeWords(e.msg||''))}</span></span></div>`;}).join('')||'<div class=sub>Nothing yet.</div>';}
@@ -832,17 +870,17 @@ function ingestSeries(r){const pts=(r&&(r.points||r.series))||(Array.isArray(r)?
   if(SER.length>MAXPTS)SER=SER.slice(-MAXPTS);}
 function ingestEvents(r){const ev=(r&&r.events)||(Array.isArray(r)?r:[]); for(const e of ev){if(e&&e.t>=lastE){EVT.push(normEvent(e));}} if(ev.length)lastE=Math.max(lastE,...ev.map(e=>e.t||0))+0.001;
   if(EVT.length>5000)EVT=EVT.slice(-5000);}
-async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem('ll_sel',id)}catch(e){} await refreshRun(); renderHist();}
+async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem(selectionKey(),id)}catch(e){} await refreshRun(); renderHist();}
 async function refreshRun(){if(!SEL){renderLive();return;}
   try{RUN=await api('runs/'+encodeURIComponent(SEL));
     const [s,e]=await Promise.all([api(`runs/${encodeURIComponent(SEL)}/series?since=${lastT}`).catch(()=>null),api(`runs/${encodeURIComponent(SEL)}/events?since=${Math.floor(lastE)}`).catch(()=>null)]);
     if(s)ingestSeries(s); if(e)ingestEvents(e);}
   catch(x){if(x.status===404){SEL=null;RUN=null;}}
   renderLive();}
-async function stopRun(){if(!SEL||!confirm('Stop this test? Its sandboxes are cleaned up either way.'))return; try{await post('runs/'+encodeURIComponent(SEL)+'/stop');}catch(x){alert('Could not stop: '+x.message);} refreshRun();}
+async function stopRun(){if((CAT&&CAT.read_only)||!SEL||!confirm('Stop this test? Its sandboxes are cleaned up either way.'))return; try{await post('runs/'+encodeURIComponent(SEL)+'/stop');}catch(x){alert('Could not stop: '+x.message);} refreshRun();}
 
 // ---------------- history + compare ----------------
-async function loadRuns(){try{const r=await api('runs?limit=50'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
+async function loadRuns(){try{const r=await api('runs?limit=200'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
 function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The Load Lab engine is not answering; past tests will show when it is back.</div>';return;}
   if(!RUNS.length){$('hist').innerHTML='<div class=empty>No tests yet. The nightly load battery adds one every night.</div>';return;}
   $('hist').innerHTML=`<table><thead><tr><th></th><th>Result</th><th>Test</th><th>Where</th><th>Started</th><th>Users' work</th><th class=n>Checks</th><th class=n title="tracked Ctx.req calls per second · share refused (try again)">Tracked req/s · refused</th></tr></thead><tbody>`+
@@ -851,11 +889,11 @@ function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The 
      `<td style="white-space:nowrap">${dot(stateColor(r.state,r.summary))} <span style="margin-left:4px">${esc(stateLabel(r.state,r.summary))}</span></td><td title="${esc(labelOf(r))}"><div class=hl>${esc(labelOf(r))}</div>${cid(r.id)}</td>`+
      `<td>${esc(tgtName(r.target||''))}</td><td class=sub style="white-space:nowrap">${r.started?new Date(r.started*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—'}</td>`+
      `<td><span style="display:inline-flex;gap:4px;flex-wrap:wrap">${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}">${esc(wfName(w))}: ${esc(lc(gradeName(v)))}</span>`).join('')||'<span class=sub>—</span>'}</span></td>`+
-     `<td class=n style="white-space:nowrap">${ck.length?`${cp} <span class=sub>passed</span> · <span style="${cf?'color:var(--bad)':''}">${cf}</span> <span class=sub>failed</span>`:'<span class=sub>—</span>'}</td><td class=n style="white-space:nowrap">${(()=>{const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;return o==null&&sh==null?'<span class=sub>—</span>':`${esc(o??'—')} · ${esc(sh??'—')}%`;})()}${nLoss(s.state_loss)?`<div style="color:var(--bad);font-size:12px">lost memory ${nLoss(s.state_loss)}×</div>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
+     `<td class=n style="white-space:nowrap">${ck.length?`${cp} <span class=sub>passed</span> · <span style="${cf?'color:var(--bad)':''}">${cf}</span> <span class=sub>failed</span>`:'<span class=sub>—</span>'}</td><td class=n style="white-space:nowrap">${(()=>{const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;return o==null&&sh==null?'<span class=sub>—</span>':`${esc(o??'—')} · ${esc(sh??'—')}%`;})()}${nLoss(s.state_loss)?`<div style="color:var(--bad);font-size:12px">${nLoss(s.state_loss)} state-loss signals</div>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
   document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute('data-cmp'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}
-const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Lost memory',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
+const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Reported state-loss signals',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
 async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class=sub style="margin-top:12px">Comparing…</div>';
   try{const r=await api(`compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`); const A=r.a||{}, B=r.b||{}; const sa=A.summary||A, sb=B.summary||B;
    const la=(RUNS||[]).find(x=>x.id===a)||{}, lb=(RUNS||[]).find(x=>x.id===b)||{};
@@ -875,7 +913,20 @@ async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`$
    if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}}
   catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Load Lab · engine not answering (${esc(x.message)})`;}
   renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderStart();}
-async function tick(){await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem('ll_sel')}catch(e){}
+async function loadSources(){
+  const config=await api('sources');
+  const sources=config.sources||[];
+  const requested=new URLSearchParams(location.search).get('source')||config.default;
+  const selected=sources.find(s=>s.id===requested);
+  if(!selected)throw new Error('Unknown evidence source');
+  SOURCE=selected.id;
+  $('source').innerHTML=sources.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
+  $('source').value=SOURCE;
+  $('sourcehint').textContent=selected.read_only?'Live campaign evidence · read-only · historical results keep their original instrument':'Existing results and test controls';
+  $('source').onchange=()=>{const q=new URLSearchParams(location.search);q.set('source',$('source').value);q.delete('run');location.assign('/loadlab?'+q.toString());};
+}
+async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;return;}
+  await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem(selectionKey())}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
   if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}
 try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').replace(/[?&]$/,''); document.querySelectorAll('#nav a[data-h]').forEach(a=>a.setAttribute('href','/'+qs+a.getAttribute('data-h')));}catch(e){}

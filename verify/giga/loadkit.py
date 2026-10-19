@@ -964,8 +964,11 @@ def arm_state(ctx, sid, mb=128):
 
 
 def verify_state(ctx, sid, sha, pid, what="resume"):
-    """Fail unless the box came back as the same machine (RAM sha, live process, clock within
-    2.5 s). Returns the clock skew in seconds."""
+    """Verify the original RAM/process/clock oracle; return midpoint clock skew in seconds.
+
+    Raises core.StateLoss only for proven loss, StateProbeIncomplete for failed/malformed
+    probes, or StateProbeSlow for the existing slow-sample contract. All remain Fail.
+    """
     import checks_startkind as sk
     return sk.verify_same_machine(ctx, sid, sha, pid, what)
 

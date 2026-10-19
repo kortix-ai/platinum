@@ -251,6 +251,7 @@ svg{display:block;width:100%}
 <nav id=nav><a href="#overview" data-t=overview>Overview</a><a href="#findings" data-t=findings>Findings</a><a href="#wins" data-t=wins>Changes</a><a href="#eval" data-t=eval>Checks</a><a href="/loadlab" id=ll>Load Lab</a><a href="#twin" data-t=twin>Test machine</a></nav></header>
 <main>
 <section class=tab id=tab-overview>
+ <div class="card pad" id=campaign style="display:none;margin-bottom:16px"></div>
  <div class=kpis>
   <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts, last 24 h</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
    <div class=x>Share of new sandboxes on production that failed to start. Healthy: under 0.5%. Over 1% raises an alert.</div></button>
@@ -666,10 +667,27 @@ document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,
   const x=el.getAttribute('data-x');if(x&&!(ev.target.tagName==='A')){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));return;}}});
 window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverview();};
 OPEN=hashState().open;
+async function loadCampaign(){
+ const el=$('campaign');
+ try{
+  const sources=await(await fetch('/loadlab/api/sources',{cache:'no-store'})).json();
+  if(!(sources.sources||[]).some(s=>s.id==='campaign')){el.style.display='none';return;}
+  const response=await fetch('/loadlab/api/source/campaign/runs?limit=200',{cache:'no-store'});
+  if(!response.ok)throw new Error('Campaign evidence unavailable');
+  const runs=(await response.json()).runs||[], counts={PASS:0,FAIL:0,INVALID:0,unproven:0,running:0,queued:0};
+  for(const r of runs){if(r.state==='queued')counts.queued++;else if(['running','baseline','warmup','starting','launching','cooldown','waiting'].includes(r.state))counts.running++;
+   else{const v=(r.summary||{}).verdict;counts[Object.hasOwn(counts,v)?v:'unproven']++;}}
+  const q=new URLSearchParams(location.search);q.set('source','campaign');q.delete('run');
+  el.innerHTML=`<div class=h style="margin-top:0"><h2>Deep correctness under load · live campaign</h2><a class=s href="/loadlab?${esc(q.toString())}">Open latest evidence →</a></div>`+
+   `<div class=sm>${runs.length} saved tests · ${counts.PASS} pass · ${counts.FAIL} fail · ${counts.INVALID} invalid · ${counts.unproven} unproven · ${counts.running} active · ${counts.queued} queued</div>`+
+   `<div class="sm dim" style="margin-top:6px">Isolated lane only. Failures are retained. Historical runs keep their original product and instrument; this is not a claim that every stable feature passes every load.</div>`;
+  el.style.display='';
+ }catch(e){el.style.display='';el.textContent='Latest load campaign evidence is unavailable; no passing result is inferred.';}
+}
 async function tick(){
  let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
  D=d||{}; render(); show(hashState().tab);}
-tick(); setInterval(tick,5000);
+tick(); loadCampaign(); setInterval(tick,5000); setInterval(loadCampaign,15000);
 </script></body></html>""")
 
 
