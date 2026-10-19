@@ -917,8 +917,10 @@ async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class
      if(v&&typeof v==='object'&&!Array.isArray(v)){ for(const [op,dv] of Object.entries(v)) rows.push(`<tr><td>${esc(METRIC[k]||humanize(k))}, ${esc(opName(op))}</td><td>${esc(((sa.load||{})[k]||{})[op]??'—')}</td><td>${esc(((sb.load||{})[k]||{})[op]??'—')}</td><td class=n>${num(dv&&typeof dv==='object'?dv.delta:dv)}</td></tr>`);}
      else rows.push(`<tr><td>${esc(METRIC[k]||humanize(k))}</td><td>${esc(v&&v.a!=null?v.a:(val(sa,k)??'—'))}</td><td>${esc(v&&v.b!=null?v.b:(val(sb,k)??'—'))}</td><td class=n>${num(v&&typeof v==='object'?v.delta:v)}</td></tr>`);}
    const eligibility=r.comparison;
-   const note=eligibility?.eligible?'Compatible recorded conditions; these are observed differences, not a causal or statistical performance win.':'Regression interpretation unavailable: '+(eligibility?.reasons||[]).map(x=>x.detail||x.code).join('; ');
-   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><p class=meta>${esc(note||'Comparison identity is unavailable; inspect side by side only.')}</p><table><thead><tr><th></th><th>${esc(labelOf(la))}${cid(a)}</th><th>${esc(labelOf(lb))}${cid(b)}</th><th class=n>Observed difference (second − first)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
+   const note=eligibility?.eligible?'Compatible recorded conditions; these are observed differences, not a causal or statistical performance win.':'Regression interpretation unavailable. Inspect side by side only; incompatible or missing evidence cannot establish a performance win.';
+   const reasons=eligibility?.reasons||[];
+   const details=reasons.length?`<details><summary>${reasons.length} recorded comparison limits</summary><ul>${reasons.map(x=>`<li>${x.run_id?cid(x.run_id)+' ':''}${esc(x.detail||x.code)}</li>`).join('')}</ul></details>`:'';
+   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><p class=meta>${esc(note)}</p>${details}<table><thead><tr><th></th><th>${esc(labelOf(la))}${cid(a)}</th><th>${esc(labelOf(lb))}${cid(b)}</th><th class=n>Observed difference (second − first)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
   catch(x){$('cmpout').innerHTML=`<div class=err style="display:block">Could not compare: ${esc(x.message)}</div>`;}}
 
 // ---------------- boot ----------------

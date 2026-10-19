@@ -270,14 +270,15 @@ def _verify(ctx, sid, root, manifest, stage, absent=(), request_options=None):
     for rel, expected in reads.items():
         try:
             code, data, _, _ = _get(ctx, sid, root + "/" + rel, expect=None, **(request_options or {}))
-            if code not in (200, 404):
-                raise Fail(f"{sid} {stage}: GET {root}/{rel} -> HTTP {code}: {data[:120]!r}")
+            if code != 200:
+                # The API also uses 404 for guest/proxy read errors. Only the
+                # independent inventory or a successful wrong body proves loss.
+                raise FileRequestFailure(f"{sid} {stage}: GET {root}/{rel} -> HTTP {code}: {data[:120]!r}",
+                                         status=code, kind="http" if code else "transport")
         except Exception:
             _increment(ctx, "verification_failures")
             _increment(ctx, "read_failures")
             raise
-        if code == 404:
-            _lost(ctx, sid, stage, f"{root}/{rel} disappeared during read", "missing_path_failures")
         if data != expected:
             offset = next((i for i, (a, b) in enumerate(zip(data, expected)) if a != b), min(len(data), len(expected)))
             _lost(ctx, sid, stage, f"{root}/{rel}: wrong bytes at offset {offset}; size {len(data)} wanted {len(expected)}; "

@@ -148,10 +148,10 @@ def _canonical(value):
 def configuration(spec):
     """Canonicalize a normalized spec, not a label or mutable preset lookup.
 
-    Victim/check/generator order is irrelevant; multiplicity is retained. Wait/label/id
-    affect scheduling/display, not the experiment. Missing measurement phases are not
-    silently defaulted for legacy records. Effective target/template identity is also
-    required separately by comparison_eligibility.
+    Victim/check/generator order and multiplicity are retained: startup order and
+    sequential probes affect admission and finite-window coverage. Wait/label/id
+    affect scheduling/display, not the experiment. Missing phases never acquire
+    invented defaults; effective target/template identity is required separately.
     """
     keys = ("target", "duration_s", "warmup_s", "recovery_s", "reps", "load", "workflows", "checks")
     if not isinstance(spec, dict) or any(key not in spec for key in keys):
@@ -169,9 +169,6 @@ def configuration(spec):
     for key in ("workflows", "checks"):
         if not isinstance(result[key], list) or any(not isinstance(e, str) for e in result[key]):
             raise ValueError(f"invalid normalized {key}")
-        result[key].sort()
-    result["load"] = sorted((_canonical(e) for e in result["load"]),
-                            key=lambda e: json.dumps(e, sort_keys=True, separators=(",", ":")))
     return _canonical(result)
 
 

@@ -436,6 +436,9 @@ class AtomicHTTPFixture:
                 if fault == "read_http":
                     self.reply(503, b'{"code":"busy"}', "application/json")
                     return
+                if fault == "read_proxy404":
+                    self.reply(404, b'{"error":"vsock proxy: connection reset"}', "application/json")
+                    return
                 if fault == "disconnect":
                     self.close_connection = True
                     return
@@ -705,6 +708,18 @@ class AtomicVisibilityTests(unittest.TestCase):
             self.assertEqual(fixture.ctx.metrics["atomic_final_checkpoints"], 0)
             self.assertEqual(fixture.ctx.metrics["read_failures"], 1)
             self.assertEqual(fixture.path.read_bytes(), final)
+
+    def test_file_service_404_after_present_inventory_is_not_proven_data_loss(self):
+        with AtomicHTTPFixture("read_proxy404") as fixture:
+            final = hashlib.shake_256(b"final-proxy-404").digest(files.ATOMIC_SIZE)
+            with self.assertRaises(files.FileRequestFailure) as error:
+                files._atomic_finish(fixture.ctx, "source", str(fixture.root), fixture.manifest(), final)
+            self.assertEqual(error.exception.http_status, 404)
+            self.assertEqual(fixture.path.read_bytes(), final)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+            self.assertEqual(fixture.ctx.metrics["read_failures"], 1)
+            self.assertEqual(fixture.ctx.metrics.get("missing_path_failures", 0), 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_final_checkpoints"], 0)
 
 
 

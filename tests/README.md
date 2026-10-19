@@ -123,6 +123,8 @@ readers, complete client-owned A/B payload checks during real request overlap,
 typed transport/refusal counters and a distinct final payload checked before and
 after stop/start. Offline regressions inject mixed/partial/stale bytes, ambiguous
 write acknowledgements, socket failures, missing overlap and retention failure.
+A file-service 404 after a matching inventory remains a request/read failure,
+not confirmed missing data; independent missing paths and wrong bytes still fail.
 In addition to the
 Development requirements above, set `GIGA_TARGETS` to a private JSON fixture whose
 `dev` entry uses `api: "https://api-dev.platinum.dev"` and

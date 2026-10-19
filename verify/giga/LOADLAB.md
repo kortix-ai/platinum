@@ -61,7 +61,7 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 - **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Every requested id appears in the result even if never reached. Zero passing observations, skip-only execution or runner exceptions cannot produce PASS.
 - **`template`** (optional): the victims' and aggressors' template, e.g. `"pt-base"` (1 vCPU / 1 GB boxes; `meta.continuity_template` in targets.json is the target's default). Without it the lane's boxes are kortix-twin at 4 vCPU / 8 GB, and a `large` C2 storm (40 boxes) alone outgrows the lane's 2 × 40 allocatable vCPU, so victims are refused for capacity the aggressor took.
 - **`recovery_s`** (optional): integer 0–300, default 0. After requested generators have stopped and stress workers have joined, continuous victims remain alive for a distinct `recovering` window. Fresh checks and workflow repetitions have independent counters/grades; they cannot backfill stress evidence or erase an earlier FAIL. Missing/late probes, incomplete workers, zero continuous samples, unverified shutdown or unavailable C0 make recovery INVALID; demonstrated mismatches remain FAIL.
-- **`scenario_id`** (optional): a known reviewed scenario starting point. Actual normalized configuration, not its label, is SHA256-fingerprinted. Edited settings are explicitly `customized`; legacy/incomplete configurations have unavailable identity, not invented defaults.
+- **`scenario_id`** (optional): a known reviewed scenario starting point. Actual normalized configuration, not its label, is SHA256-fingerprinted. Workflow/check/generator order is preserved because startup and sequential probe order affect admission and finite-window coverage. Edited settings are explicitly `customized`; legacy/incomplete configurations have unavailable identity, not invented defaults.
 
 ### Distinct bounded stress and recovery conditions
 
@@ -193,6 +193,11 @@ verified again after stop/start. Transport errors, HTTP refusals, missing overla
 and byte violations have separate counters; a timed-out write may have committed
 and is not silently replayed. This proves finite client request-interval overlap,
 not server syscall simultaneity, universal atomicity or crash consistency.
+
+A file-service 404 is not independently confirmed data loss: the API can also
+return 404 for guest/proxy read failures. A non-200 read remains a typed request
+failure with no verified-checkpoint credit. Independent missing-path inventory
+or a successful response containing wrong bytes still proves a preservation failure.
 
 C11 additionally records only complete upload/guest-SHA/client-download-length/SHA
 verified roundtrips and their upload/download logical payload bytes. Those counters

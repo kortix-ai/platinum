@@ -56,19 +56,6 @@ class ConfigurationIdentityTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertNotEqual(signature, scenarios.configuration_signature({**base, **changes}))
 
-    def test_order_and_number_representation_not_display_metadata_define_experiment(self):
-        a = normalized_spec(load=[{"gen": "C8", "intensity": 1, "level": "knee"},
-                                  {"gen": "mix", "rate_x": 1}], workflows=["W1", "W5"])
-        b = copy.deepcopy(a)
-        b.update(label="edited label", scenario_id="some-other-label", wait_s=600)
-        b["load"].reverse()
-        b["load"][0]["rate_x"] = 1.0
-        b["load"][1]["intensity"] = 1.0
-        b["checks"].reverse()
-        b["workflows"].reverse()
-        self.assertEqual(scenarios.configuration_signature(a), scenarios.configuration_signature(b))
-        b["checks"].append(b["checks"][0])
-        self.assertNotEqual(scenarios.configuration_signature(a), scenarios.configuration_signature(b))
 
     def test_edited_preset_is_explicitly_customized_not_nominal_by_name(self):
         nominal = scenarios.get_scenario("api-read-pressure")["spec"]
@@ -114,6 +101,22 @@ class ComparisonEligibilityTests(unittest.TestCase):
                         {"load": [{"gen": "C8", "intensity": .2, "level": "small"}]}):
             with self.subTest(changes=changes):
                 result = scenarios.comparison_eligibility([passing_receipt(), passing_receipt("b", **changes)])
+                self.assertFalse(result["eligible"])
+                self.assertIn("different_configuration_signature", self.codes(result))
+                self.assertTrue(result["side_by_side"])
+
+    def test_reordered_execution_schedules_cannot_establish_comparison_eligibility(self):
+        schedules = {
+            "checks": ["exec.rtt", "wf.files.atomic_visibility"],
+            "workflows": ["W1", "W5"],
+            "load": [{"gen": "C8", "intensity": .6, "level": "knee"},
+                     {"gen": "C11", "intensity": .2, "level": "small"}],
+        }
+        for field, order in schedules.items():
+            with self.subTest(field=field):
+                a = passing_receipt("a", **{field: order})
+                b = passing_receipt("b", **{field: list(reversed(order))})
+                result = scenarios.comparison_eligibility([a, b])
                 self.assertFalse(result["eligible"])
                 self.assertIn("different_configuration_signature", self.codes(result))
                 self.assertTrue(result["side_by_side"])
@@ -188,11 +191,8 @@ class ComparisonEligibilityTests(unittest.TestCase):
                 self.assertFalse(result["eligible"], result)
                 self.assertTrue(result["side_by_side"])
 
-    def test_order_equivalence_eligible_but_missing_actual_spec_not_inferred_from_scenario(self):
+    def test_missing_actual_spec_is_not_inferred_from_a_known_scenario(self):
         b = passing_receipt("b")
-        b["spec"]["checks"].reverse()
-        b["spec"]["label"] = "new display name"
-        self.assertTrue(scenarios.comparison_eligibility([passing_receipt(), b])["eligible"])
         b.pop("spec")
         result = scenarios.comparison_eligibility([passing_receipt(), b])
         self.assertFalse(result["eligible"])
