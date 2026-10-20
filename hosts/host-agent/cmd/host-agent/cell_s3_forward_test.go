@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -290,6 +291,42 @@ func TestGatewayStreamsObjectBodiesUntouched(t *testing.T) {
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/000001.ltx", time.Now().UTC(), nil))
 	if rec.Body.String() != payload {
 		t.Fatalf("object body altered (got %d bytes, want %d)", rec.Body.Len(), len(payload))
+	}
+}
+
+// An R2 object stored with httpMetadata.contentEncoding "gzip" is stored by S3
+// with Content-Encoding: gzip, and S3 hands back exactly those bytes. Go's
+// transport, left to itself, asks for gzip and quietly gunzips any response
+// that says gzip — so the guest got other bytes, no Content-Encoding and no
+// Content-Length, and R2 get() of such an object returned the wrong body.
+func TestGatewayReturnsAStoredContentEncodingAsStored(t *testing.T) {
+	resetCellS3(t)
+	var stored bytes.Buffer
+	zw := gzip.NewWriter(&stored)
+	_, _ = zw.Write([]byte(strings.Repeat("hello gz\n", 20)))
+	_ = zw.Close()
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(stored.Len()))
+		w.WriteHeader(200)
+		_, _ = w.Write(stored.Bytes())
+	}
+	g := newTestCellGateway(t, fp)
+	g.client = &http.Client{Timeout: 30 * time.Second, Transport: cellS3Transport()}
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/r2/b/enc.gz", time.Now().UTC(), nil))
+	if !bytes.Equal(rec.Body.Bytes(), stored.Bytes()) {
+		t.Fatalf("the guest got %d bytes, not the %d stored", rec.Body.Len(), stored.Len())
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("Content-Length") != strconv.Itoa(stored.Len()) {
+		t.Fatalf("stored headers lost: Content-Encoding %q Content-Length %q", rec.Header().Get("Content-Encoding"), rec.Header().Get("Content-Length"))
+	}
+	if ae := fpHdr(fp).Get("Accept-Encoding"); ae != "" {
+		t.Fatalf("the gateway asked the provider for %q; the guest asked for nothing", ae)
 	}
 }
 
