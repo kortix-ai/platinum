@@ -586,25 +586,53 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 - `events.jsonl`, `summary.json`;
 - `giga.jsonl`: raw result rows, so `giga.py report` works on a run.
 
-## Panel evidence views
+## Benchmaxxer panel
 
-- **Overview (`/#overview`):** latest cohort outcomes, leading failure families,
-  required-load coverage and the separately gated optimization objective.
-  Operations health is not presented as benchmark correctness.
-- **Tests (`/#tests`):** the five native oracle families explain what is compared.
-  Defined, executed, all-load passed, failed and unproven cases stay distinct;
-  wider feature references and registered definitions are available in disclosures.
-  `catalog.checks` remains the feature/API subset accepted by the advanced builder.
-- **Loads (`/loadlab`):** eight required conditions show attempt state, local
-  outcomes and qualification separately. Recorded metrics expose meaning, unit,
-  window and scope in details. Throughput is not correctness goodput. Detailed
-  run evidence remains accessible; custom construction is advanced and unavailable
-  on read-only sources.
-  Explicit run links and history selections land at the selected evidence below
-  the current sticky header; background refresh does not move the reader.
-- **Evaluations (`/#eval`):** historical evaluator replay and actual paired
-  candidate ratings are separate from native correctness and its objective.
-  Replay sensitivity does not establish live A/A calibration or statistical power.
+The shared terminal shell uses pure black, vibrant status accents, compact ASCII
+navigation and self-hosted Ioskeley Mono SemiCondensed (regular/semibold). Font
+files are unmodified from the [v2.1.0 web release](https://github.com/ahatem/IoskeleyMono/releases/tag/v2.1.0),
+distributed with their SIL OFL notice in `research_notes/autoeng-loop/assets/`.
+No runtime font CDN is required.
+
+- **Overview (`/#overview`):** exact cohort counts, eight load outcomes, bounded
+  saved failure excerpts, individual case atlas and gated optimization readiness.
+  Atlas cells link to source-aware case searches; excerpts are not a complete ledger.
+- **Tests (`/#tests`):** searchable, filterable, paginated native definitions,
+  the complete `catalog.inventory.checks` registry, and canonical suite commands.
+  `catalog.checks` is only the advanced-builder feature/API subset, not the full
+  standalone inventory. Suite commands retain POSIX argument quoting.
+  `case_inventory` uses the same exact-manifest sets as aggregate coverage:
+  failures dominate, missing historical outcomes remain unknown, and a local
+  pass cannot qualify a case across all required loads. Missing ledgers do not
+  establish that a case was unexecuted.
+- **End-to-end (`/#e2e`):** `journey_inventory` comes from the credential-free
+  `bun --no-env-file tests/test.ts inventory` export, cached by source/tool identity.
+  It includes canonical surfaces, suites, fixture gaps and actual recorder steps.
+  Definitions are not live certification. `workflow_inventory` separately exposes
+  W1–W16 definitions and recorded per-load repetitions; repetitions do not certify
+  an entire product journey. Export failure is unavailable, never an empty pass.
+- **Loads (`/loadlab`):** eight required conditions keep attempt state, local
+  outcomes, qualification and exact run links separate. Configuration-library
+  counts are definitions, not executed workload totals. Source-aware selections
+  open saved run evidence below the sticky header; refresh does not move the reader.
+  Construction and stop controls remain unavailable on read-only datasets.
+- **Metrics (`/#eval`):** the qualified worst-load candidate/reference objective
+  remains blocked without 100% required correctness. Diagnostic rows retain their
+  own load, unit/direction and recorded window duration. Their evidence disclosures
+  expose full endpoints, meaning, qualification and saved run. Incompatible windows
+  are not pooled; HTTP success is not verified goodput. Historical evaluator
+  replay and paired ratings remain a separate disclosure, not native qualification
+  or proof of live A/A calibration or statistical power.
+
+Search/filter/page state survives catalog refresh, including focused input and
+caret. Ctrl/Meta-K opens navigation, `/` focuses the current inventory search,
+and Escape dismisses navigation. Narrow-screen navigation is an immediate,
+focus-contained drawer; closed Operations links are excluded from its tab cycle.
+Observer updates do not migrate, overwrite or re-certify frozen receipts.
+The fingerprint algorithm and receipt-qualification gates are unchanged. Adding
+observer modules changes the current instrument hash; it does not validate older
+receipts under that new identity.
+
 - **Operations:** existing health, findings, changes, test-machine views and
   operational detail deep links remain accessible outside the primary evidence story.
   Its menu opens only on request, not on route changes; Escape dismisses it and

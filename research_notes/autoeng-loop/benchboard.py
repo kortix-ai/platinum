@@ -168,9 +168,7 @@ def _ledger_tail(max_runs=40, max_bytes=4_000_000):
 
 HTML = panel_evidence.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>Platinum</title>
-<link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel=stylesheet>
+<title>Benchmaxxer</title>
 <style>
 :root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--line:#1f1f1f;--ring:#27272a;--fg:#fafafa;--mut:#a1a1aa;--dim:#71717a;
  --ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--run:#3b82f6;--r:8px;
@@ -265,11 +263,11 @@ a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-vi
 @media(max-width:520px){.bar{flex-wrap:wrap;gap:6px 10px;padding-top:10px;padding-bottom:10px}.upd{font-size:11px}.env{font-size:11px}nav{gap:0}nav a,nav>details>summary{font-size:13px;padding:10px 7px}.page-intro{margin-bottom:20px}.ops-menu{right:0;min-width:185px}.tech-body{padding:12px}.stats{gap:18px}.cid{white-space:normal;overflow-wrap:anywhere}}
 @media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}nav{padding:0 8px}.trunc{max-width:180px}}
 </style></head><body>
-<header><div class=bar><span class=brand>Platinum</span><span class=env id=env>Benchmark evidence</span><span class=upd id=upd role=status>Fetching panel data…</span></div>
-<nav id=nav aria-label="Primary navigation"><a href="#overview" data-t=overview>Overview</a><a href="#tests" data-t=tests>Tests</a><a href="/loadlab" id=ll>Loads</a><a href="#eval" data-t=eval>Evaluations</a><details id=operations-nav><summary>Operations</summary><div class=ops-menu><a href="#operations" data-t=operations>Production health</a><a href="#findings" data-t=findings>Findings</a><a href="#wins" data-t=wins>Changes</a><a href="#twin" data-t=twin>Test machine</a></div></details></nav></header>
+__BENCHMAXXER_SIDEBAR__
+<header class=panel-topbar><div class=bar><button type=button id=sidebar-toggle aria-controls=panel-sidebar aria-expanded=false aria-label="Open navigation">☰</button><span class=panel-crumb>BENCHMARK / <b id=panel-page-label>Overview</b></span><span class=env id=env>Saved evidence</span><span class=upd id=upd role=status>Fetching panel data…</span><div class=panel-header-actions><a href="/#overview" data-h="#overview">Cohort</a><button type=button id=panel-refresh>Refresh evidence</button></div></div></header>
 <main>
 <section class=tab id=tab-overview aria-label="Benchmark overview">
- <div class=page-intro><div class=eyebrow>Benchmark / decision</div><h1>What the evidence proves.</h1><p>Correctness first. See the observed outcome, what blocks a score, and which load conditions still need evidence.</p></div>
+ <div class="page-intro overview-intro"><h1>Benchmark overview</h1><p>Exact recorded evidence, correctness gates and comparison readiness.</p></div>
  <div id=benchmark-overview>Loading benchmark evidence…</div>
 </section>
 <section class=tab id=tab-operations aria-label="Production operations">
@@ -296,8 +294,9 @@ a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-vi
 <section class=tab id=tab-wins><div class=h><h2>Changes on their way to users</h2><span class=s id=wins_s></span></div>
  <p class=lead>Every change that made Platinum faster or fixed a problem, from its speed test to production. A change ships in steps: merged, then <span class=term title="A copy of production used to try a release before customers get it.">staging</span>, then production; host changes then go through a 24-hour <span class=term id=t_canary>trial on one host</span>.</p><div id=winlist></div></section>
 <section class=tab id=tab-tests aria-label="Benchmark tests">
- <div class=page-intro><div class=eyebrow>Benchmark / correctness</div><h1>What is tested, and what passed.</h1><p>Read oracle families before individual variations. A case is passed only with valid evidence across all eight required loads; definitions and local passes are not completed coverage.</p></div>
+ <div class=page-intro><h1>Test inventory</h1><p>Every native variant, standalone check and suite command. Definitions, recorded observations and qualified passes remain separate.</p></div>
  <div id=benchmark-tests>Loading test evidence…</div>
+ <details id=other-protocols class=benchmark-summary><summary>Other protocols and historical receipts</summary><div class=tech-body>
  <details id=scheduled-tests class=section-gap><summary>Scheduled and production smoke checks · separate from native benchmark coverage <span class=dim id=giga_s></span></summary><div class=tech-body>
   <p class=lead>These are actual historical scheduled results. Production runs only a small smoke subset every 15 min, not the native catalog. A legacy or smoke pass cannot certify newly added definitions; recorded results may be stale.</p><div id=giga></div>
   <details id=scheduled-failures><summary>Recorded failures <span class=dim id=gf_n></span></summary><div class=scroll id=giga_fail></div></details>
@@ -307,15 +306,21 @@ a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-vi
  <details id=technical-inventory><summary>Technical registry · definitions, not run results</summary><div class=tech-body id=inventory>Loading the complete benchmark inventory…</div></details>
  <details id=historical-campaign><summary>Historical correctness campaign · separate from the native bank</summary><div class=tech-body id=campaign>Loading campaign receipts…</div></details>
  <details id=measurement-receipts><summary>Independent measurement receipts · actual recorded metrics</summary><div class=tech-body id=measurements>Loading detailed measurement receipts…</div></details>
+ </div></details>
 </section>
-<section class=tab id=tab-eval aria-label="Evaluator evidence">
- <div class=page-intro><div class=eyebrow>Evaluations / trust and comparison</div><h1>Can we trust the evaluation?</h1><p>Two different questions: does the evaluator reject bad evidence, and what did paired candidate ratings actually observe? Neither replaces the native correctness gate.</p></div>
- <div class=h><h2>Evaluator self-check</h2><span class=s id=meta_eval_s></span></div>
- <div id=meta_eval></div>
+<section class=tab id=tab-e2e aria-label="End-to-end evidence">
+ <div class=page-intro><h1>End-to-end evidence</h1><p>Canonical product journeys and actual under-load workflow repetitions. Neither borrows certification from a unit test or a native case count.</p></div>
+ <div id=benchmark-e2e>Loading end-to-end inventory…</div>
+</section>
+<section class=tab id=tab-eval aria-label="Benchmark metrics">
+ <div class=page-intro><h1>Metrics and optimization</h1><p>Qualified score first. Diagnostic measurements keep their own units, source, window and qualification.</p></div>
+ <div id=benchmark-metrics>Loading recorded metrics…</div>
+ <details id=evaluator-history class=section-gap><summary>Evaluator integrity and historical A/B ratings · separate protocol</summary><div class=tech-body>
+ <div class=h><h2>Evaluator self-check</h2><span class=s id=meta_eval_s></span></div><div id=meta_eval></div>
  <div class=h><h2>Paired candidate ratings</h2><span class=s id=lb_s></span></div>
- <p class=lead>Recorded candidate and reference timings from alternating rounds on the test machine. The <span class=term id=t_score>user-weighted speed score</span> belongs to this historical rating protocol, not the native benchmark's gated worst-load objective.</p>
- <div id=lb></div>
+ <p class=lead>Historical alternating candidate/reference rounds. The <span class=term id=t_score>user-weighted speed score</span> is not the native bank's gated worst-load objective.</p><div id=lb></div>
  <details id=rating-method><summary>Rating method, gates and scope</summary><div class=note id=lbhow style="padding-top:12px"></div></details>
+ </div></details>
 </section>
 <section class=tab id=tab-twin>
  <div class=h><h2>Timing production's own code</h2><span class=s id=suite_s></span></div>
@@ -766,7 +771,7 @@ function renderExps(){const ex=(D.experiments||{}).experiments||[];
   `<table><thead><tr><th>Measured</th><th class=n>Before</th><th class=n>After</th><th class=n>Change (typical)</th><th class=n>95% range</th></tr></thead><tbody>${(e.rows||[]).map(r=>`<tr><td>${codesH(r.metric)}</td><td class=n>${esc(r.a)}</td><td class=n>${esc(r.b)}</td><td class="n ${r.delta_pct<0?'t-ok':'t-bad'}">${r.delta_pct==null?'—':(r.delta_pct>0?'+':'')+r.delta_pct+'%'}</td><td class="n dim">${esc(r.ci)}</td></tr>`).join('')}</tbody></table>${e.conclusion?`<div class="sm dim" style="margin-top:8px">${codesH(e.conclusion)}</div>`:''}</div>`).join(''):'<div class=empty>No A/B experiments yet.</div>';}
 
 // ---------------- shell ----------------
-const TABS=['overview','tests','eval','operations','findings','wins','twin'];
+const TABS=['overview','tests','e2e','eval','operations','findings','wins','twin'];
 const OPS=['operations','findings','wins','twin'];
 function show(t){const changed=TAB!==(t||'overview');TAB=t||'overview';TABS.forEach(x=>{const s=$('tab-'+x);if(s)s.classList.toggle('on',x===TAB);});
  document.querySelectorAll('#nav a[data-t]').forEach(a=>{const active=a.getAttribute('data-t')===TAB;a.classList.toggle('on',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
@@ -795,7 +800,7 @@ window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOpera
 OPEN=hashState().open;
 async function loadInventory(){
  const inventory=$('inventory'),campaign=$('campaign'),measurements=$('measurements');
- const benchmark=(data,options={})=>[['benchmark-overview','overview'],['benchmark-tests','tests']].forEach(([id,view])=>BenchEvidence.mountBenchmark($(id),data,{...options,view}));
+ const benchmark=(data,options={})=>[['benchmark-overview','overview'],['benchmark-tests','tests'],['benchmark-e2e','e2e'],['benchmark-metrics','metrics']].forEach(([id,view])=>BenchEvidence.mountBenchmark($(id),data,{...options,view}));
  let benchmarkLoaded=false,opened=null,benchmarkOptions={};
  try{
   const sourceResponse=await fetch('/loadlab/api/sources',{cache:'no-store'});
@@ -808,6 +813,8 @@ async function loadInventory(){
   const response=await fetch('/loadlab/api/source/'+encodeURIComponent(source.id)+'/catalog',{cache:'no-store'});
   if(!response.ok)throw new Error('Benchmark inventory unavailable');
   const catalog=await response.json(),inv=catalog.inventory;
+  benchmarkOptions.checks=Array.isArray(inv?.checks)?inv.checks:catalog.checks;
+  BenchShell.update(source,catalog.benchmark,catalog.read_only,catalog);
   opened=detailState();
   benchmark(catalog.benchmark,benchmarkOptions);
   benchmarkLoaded=true;
@@ -878,6 +885,17 @@ class H(BaseHTTPRequestHandler):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="platinum bench panel"')
             self.end_headers(); self.wfile.write(b"auth required"); return
+        asset = self.path.partition("?")[0]
+        if asset in ("/assets/IoskeleyMono-SemiCondensed.woff2", "/assets/IoskeleyMono-SemiCondensedSemiBold.woff2", "/assets/IoskeleyMono-LICENSE.txt"):
+            name = asset.rsplit("/", 1)[1]
+            try:
+                with open(os.path.join(os.path.dirname(__file__), "assets", name), "rb") as f:
+                    payload = f.read()
+            except OSError:
+                self._send(404, b"asset unavailable", "text/plain")
+                return
+            self._send(200, payload, "font/woff2" if name.endswith(".woff2") else "text/plain; charset=utf-8")
+            return
         if self.path == "/loadlab" or self.path.startswith("/loadlab?"):
             self._send(200, loadlab_panel.HTML.encode(), "text/html; charset=utf-8")
             return

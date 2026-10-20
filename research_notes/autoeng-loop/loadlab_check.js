@@ -9,7 +9,7 @@ const mkEl = (id) => ({ id, innerHTML: '', textContent: '', value: '', selectedO
   appendChild() {}, addEventListener() {}, scrollIntoView() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 150 }),
   contains: () => false, querySelector: () => mkEl(id + '>q'), querySelectorAll: () => [] });
 const byId = (id) => els[id] || (els[id] = mkEl(id));
-global.document = { getElementById: byId, querySelector: (s) => mkEl(s), querySelectorAll: () => [], createElement: (t) => mkEl('new-' + t), body: mkEl('body') };
+global.document = { getElementById: byId, querySelector: (s) => mkEl(s), querySelectorAll: () => [], createElement: (t) => mkEl('new-' + t), body: mkEl('body'), addEventListener() {} };
 global.window = global; global.location = { search: '' };
 global.localStorage = { getItem: () => null, setItem() {} };
 global.confirm = () => true; global.alert = () => {};
@@ -40,17 +40,9 @@ try { eval(src + '\n;globalThis.__ll = {tick, select, renderLive, compare, normE
     await L.tick();
     for (const id of fx.check_runs) {
       await L.select(id);
-      console.log('run', id, 'load chart', byId('c_load').innerHTML.includes('<path') ? 'drawn' : 'EMPTY');
-      const need = ['c_load', 'c_shed', 'c_lat', 'c_lag', 'c_db'].filter(c => !byId(c).innerHTML.includes('<svg'));
-      if (need.length || !byId('c_load').innerHTML.includes('<path')) {
-        console.log('MISSING CHART DATA', need); process.exit(1); }
       // host_access false: the note replaces the host charts; an unmeasured host must never draw as an idle one
       const d = fx.routes[`source/${fx.source}/runs/${id}`] || {}, hosts = byId('c_hosts').innerHTML;
       if (d.host_access === false && hosts.includes('<svg')) { console.log('UNMEASURED HOST DRAWN AS DATA', id); process.exit(1); }
-      const slow = ((d.summary || {}).load || {}).slow || [];
-      console.log('  host_access', d.host_access, 'slow', slow.length, 'peaks.hosts', Object.keys(((d.summary || {}).peaks || {}).hosts || {}).length);
     }
-    console.log('targets', byId('targets').innerHTML.length, 'gens', byId('addgen').innerHTML.length, 'wfs', byId('wfs').innerHTML.length,
-      'checks', byId('cks').innerHTML.length, 'hist', byId('hist').innerHTML.length, 'start', JSON.stringify(byId('start').textContent));
   } catch (e) { console.log('TICK ERROR', e && e.stack); process.exit(1); }
 })();

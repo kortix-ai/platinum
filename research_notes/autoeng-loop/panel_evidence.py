@@ -1,5 +1,7 @@
 """One evidence renderer for the overview and detailed Load Lab run page."""
 
+import panel_shell
+
 SCRIPT = r"""
 const BenchEvidence=(()=>{
  const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -55,11 +57,6 @@ const BenchEvidence=(()=>{
   });
  }
  const metricWindow=m=>Array.isArray(m.window)&&m.window.length===2?stamp(m.window[0])+' → '+stamp(m.window[1]):'unavailable';
- function loadMetricPreview(load){
-  const metrics=list(load.metrics).map(object).filter(m=>numeric(m.value)).slice(0,2);
-  if(!metrics.length)return '<p class=benchmark-note>Measurements unavailable</p>';
-  return '<dl class=benchmark-load-metrics>'+metrics.map(m=>'<div><dt>'+esc(typeof m.name==='string'?m.name:statusLabel(m.id))+'</dt><dd>'+num(m.value)+(numeric(m.value)&&typeof m.unit==='string'?' '+esc(m.unit):'')+'</dd></div>').join('')+'</dl>';
- }
  function loadMetrics(load){
   const metrics=list(load.metrics).map(object);
   if(!metrics.length)return '<p class=benchmark-empty>Measurements unavailable for this load. No latency, throughput or correctness is inferred from its state.</p>';
@@ -74,19 +71,17 @@ const BenchEvidence=(()=>{
   if(Array.isArray(b.loads))return b.loads.map(object);
   return list(object(b.decision).required_load_ids).filter(id=>typeof id==='string').map(id=>({id,name:name(id),state:'unavailable',reason:'Load definition only; recorded load evidence unavailable.'}));
  }
- function loadTable(b,options,preview=false){
+ function loadTable(b,options){
   const loads=benchmarkLoads(b);
   if(!loads.length)return '<p class=benchmark-empty>Required load conditions unavailable. Missing evidence is not a completed run or a pass.</p>';
-  if(preview)return '<ul class=benchmark-load-preview>'+loads.map(l=>'<li><span>'+esc(typeof l.name==='string'?l.name:statusLabel(l.id))+'</span><span>'+outcome(loadVerdict(l))+'<small>'+esc(statusLabel(l.state))+(l.provisional===true?' · provisional':'')+'</small></span></li>').join('')+'</ul>';
-  return table(['Required load condition','Latest attempt','Case outcomes · this load only','Comparison gate','Run and measurements'],loads.map((l,index)=>{
+  return table(['Required load','Attempt','Observed','Local pass','Failed','Unproven','Gate','Receipts'],loads.map((l,index)=>{
    const id=typeof l.id==='string'?l.id:String(index);
-   const localCounts='<dl class=benchmark-inline-counts><div><dt>Executed</dt><dd>'+count(l.executed_cases)+'</dd></div><div><dt>Local pass</dt><dd>'+count(l.passed_cases)+'</dd></div><div><dt>Failed</dt><dd>'+count(l.failed_cases)+'</dd></div><div><dt>Unproven</dt><dd>'+count(l.unproven_cases)+'</dd></div></dl>'+(l.provisional===true?'<p>Provisional live progress; final per-case ledger is pending.</p>':'');
    const sourceRows=recordedFields({source:l.source,cleanup:l.cleanup});
-   const detail='<h3>Execution and cleanup blockers</h3>'+caseBlockers(l.case_blockers)+loadMetrics(l)+disclosure('load-source-'+id,'Recorded source, identity and cleanup',table(['Recorded field','Value'],sourceRows));
-   return ['<strong>'+esc(typeof l.name==='string'?l.name:statusLabel(l.id))+'</strong>'+(typeof l.description==='string'?'<p>'+esc(l.description)+'</p>':''),
-    esc(statusLabel(l.state))+'<p>Saved run verdict: '+esc(typeof l.verdict==='string'?l.verdict:'unavailable')+'</p>',localCounts,
-    outcome(loadVerdict(l))+'<p>'+esc(typeof l.reason==='string'?l.reason:'Qualification reason unavailable.')+'</p><small>'+(l.qualified===true?'Backend-qualified':l.qualified===false?'Not qualified':'Qualification unavailable')+'</small>',
-    runLink(l.run_id,options,'Open run')+loadMetricPreview(l)+disclosure('load-'+id,'Metric definitions, windows and scope',detail)];
+   const detail='<p>'+esc(l.description||'Load description unavailable.')+'</p><p>'+esc(l.reason||'Qualification reason unavailable.')+'</p><p>Saved run verdict: '+esc(l.verdict||'unavailable')+' · '+(l.qualified===true?'backend-qualified':'not backend-qualified')+'</p><h3>Execution and cleanup blockers</h3>'+caseBlockers(l.case_blockers)+loadMetrics(l)+disclosure('load-source-'+id,'Source, identity and cleanup',table(['Recorded field','Value'],sourceRows));
+   return ['<strong>'+esc(l.name||statusLabel(l.id))+'</strong>',esc(statusLabel(l.state))+(l.provisional===true?' · provisional':''),
+    ...['executed_cases','passed_cases','failed_cases','unproven_cases'].map(key=>count(l[key])),
+    '<span title="'+esc(l.reason||'Qualification unavailable.')+'">'+outcome(loadVerdict(l))+'</span>',
+    runLink(l.run_id,options,'Run')+disclosure('load-'+id,'Metrics / scope',detail)];
   }));
  }
 function caseBlockers(value){
@@ -190,9 +185,9 @@ function eligibleObjective(b){
  function objective(b){
   const o=object(b.optimization),eligible=eligibleObjective(b);
   const reason=o.eligible===true&&!completeCoverage(b)?'The latest cohort does not establish 100% correctness across all required loads.':typeof o.reason==='string'&&o.reason?o.reason:'No eligible PASS decision with a finite positive metric is recorded.';
-  return '<section class=benchmark-objective aria-label="Gated benchmark score"><h3>Speed score <span class="benchmark-score '+(eligible?'benchmark-pass':'')+'">'+(eligible?esc(String(o.metric))+'×':'null · blocked')+'</span></h3>'+
-   '<p>'+(eligible?'Eligible descriptive comparison, not a statistically certified WIN.':esc(reason))+'</p>'+
-   '<p class=benchmark-note>Worst-load W1 journey p95: candidate ÷ reference, in ×; lower is better. Uses each pinned run’s scored window, then the worst of eight required load ratios. Both arms need 100% correctness, valid identity and cleanup; missing, skipped, errored or failed evidence blocks the score.</p></section>';
+  return '<section class=benchmark-objective aria-label="Gated benchmark score"><h3>Optimization</h3>'+
+   table(['Objective','Score','Unit / direction','Correctness gate'],[['Worst-load W1 p95',eligible?esc(String(o.metric)):'<strong>null · blocked</strong>','candidate / reference × · lower','100% across 8 loads · both pinned arms']])+
+   '<p>'+esc(reason)+'</p>'+disclosure('score-contract','Score contract','<p>Each pinned run’s scored window is used, then the worst of eight load ratios. Source, identity, window and cleanup must qualify. Failed, skipped, errored or missing evidence blocks optimization. An eligible descriptive comparison is not a statistically certified WIN.</p>')+'</section>';
  }
  function provenance(b,options){
   const c=object(b.coverage),o=object(b.optimization),baseline=object(b.baseline),cases=object(b.case_set),space=object(b.load_space),decision=object(b.decision);
@@ -210,51 +205,242 @@ function eligibleObjective(b){
    '<p>Exact recorded runs: '+(list(c.run_ids).length?list(c.run_ids).map(id=>runLink(id,options)).join(', '):'unavailable')+'</p>'+
    '<p>Historical receipts and Production smoke do not certify this bank. Native evidence does not certify every feature or prove post-load recovery.</p>'+refs(baseline)+notes(baseline.limitations)+notes(b.limitations));
  }
+ const nativeStatus=(row,b)=>row.status==='FAIL'?'FAIL':row.status==='PASS'&&object(b.case_inventory).availability==='available'&&object(b.coverage).available===true?'PASS':'UNPROVEN';
+ function viewLink(options,view,extra={}){
+  const query=new URLSearchParams();
+  if(typeof options.sourceId==='string')query.set('source',options.sourceId);
+  Object.entries(extra).forEach(([key,value])=>query.set(key,value));
+  return '/'+(query.size?'?'+query.toString():'')+'#'+view;
+ }
+ const pane=(title,body,kind='')=>'<section class="director-pane '+kind+'"><h2>'+esc(title)+'</h2>'+body+'</section>';
+ function meter(value,total,tone='accent'){
+  const filled=Number.isInteger(value)&&Number.isInteger(total)&&total>0?Math.min(28,Math.max(0,Math.round(value/total*28))):0;
+  return '<span class="director-meter '+tone+'" aria-hidden=true>'+Array.from({length:28},(_,index)=>'<i'+(index<filled?' class=filled':'')+'></i>').join('')+'</span>';
+ }
+ function failureSummary(detail){
+  const raw=typeof detail==='string'?detail:'unavailable',end=raw.lastIndexOf('}');
+  try{
+   const receipt=JSON.parse(raw.slice(0,end+1)),observed=object(receipt.observed);
+   const parts=[typeof receipt.operation==='string'?receipt.operation:null,Number.isSafeInteger(observed.http)?'HTTP '+observed.http:null,typeof observed.code==='string'?observed.code:null].filter(Boolean);
+   return parts.length?parts.join(' · ')+raw.slice(end+1):raw;
+  }catch{return raw;}
+ }
+ function directorOverview(b,options){
+  const c=object(b.coverage),available=c.available===true,loads=benchmarkLoads(b),required=c.required_loads;
+  const cases=available?c.defined_cases:null,known=key=>available?c[key]:null,blockers=object(b.case_blockers),optimization=object(b.optimization);
+  const done=loads.filter(load=>load.state==='done').length,loadPasses=loads.filter(load=>loadVerdict(load)==='PASS'&&load.qualified===true).length;
+  const gauges=[['Observed variants',known('executed_cases'),cases,'accent'],['Qualified variants',known('passed_cases'),cases,'mint'],['Known failures',known('failed_cases'),cases,'coral'],['Still unproven',known('unproven_cases'),cases,'amber'],['Completed loads',done,required,'accent'],['Qualified loads',loadPasses,required,'mint']];
+  const gaugeRows=gauges.map(([label,value,total,tone])=>'<div class=director-gauge><span>'+esc(label)+'</span>'+meter(value,total,tone)+'<b>'+count(value)+'<span class=dim>/'+count(total)+'</span></b></div>').join('');
+  const cohortRows=[['Recorded cohort','<code class=director-clip title="'+esc(text(c.cohort_id))+'">'+esc(text(c.cohort_id))+'</code>'],['Case/load observations',count(known('executed_observations'))+' / '+count(c.required_observations)],['Unexecuted variants',count(blockers.unexecuted_cases)],['Record completeness',esc(blockers.availability||'unavailable')],['File updated',stamp(c.updated_at)],['Source',esc(options.sourceLabel||'Selected evidence source')]];
+  const eligible=eligibleObjective(b),scoreRows=[['Comparison',eligible?'<strong class=director-mint>'+num(optimization.metric)+'×</strong>':'<strong class=director-amber>BLOCKED</strong>'],['Objective','worst-load W1 p95'],['Direction','lower · candidate/reference'],['Correctness gate','100% · both pinned arms'],['Decision',esc(optimization.decision_id||'not recorded')],['Statistical claim','not a certified WIN']];
+  const loadRows=loads.map(load=>['<a href="'+esc('/loadlab'+(typeof options.sourceId==='string'?'?source='+encodeURIComponent(options.sourceId):'')+(load.run_id?(typeof options.sourceId==='string'?'&':'?')+'run='+encodeURIComponent(load.run_id):'')+'#selected-run')+'">'+esc(load.name||load.id)+'</a>',esc(statusLabel(load.state)),count(load.passed_cases),count(load.failed_cases),count(load.unproven_cases),outcome(loadVerdict(load))]);
+  const savedFailures=list(b.failures).map(object),failureRows=savedFailures.map(failure=>[
+   failure.case_id?'<a href="'+esc(viewLink(options,'tests',{test_query:failure.case_id}))+'">'+esc(failure.family||'case')+'</a>':esc(failure.name||'progress'),
+   '<span class=director-clip title="'+esc(text(failure.load_id))+'">'+esc(text(failure.load_id))+'</span>',
+   '<span class=director-diagnostic title="'+esc(text(failure.detail))+'">'+esc(failureSummary(failure.detail))+'</span>'
+  ]);
+  const inventory=object(b.case_inventory),caseRows=list(inventory.rows).map(object);
+  const atlas=caseRows.length?'<div class=director-atlas aria-label="Every native case; individual outcomes and execution evidence">'+caseRows.map(row=>{
+   const status=nativeStatus(row,b),tone=status==='PASS'?'mint':status==='FAIL'?'coral':row.execution==='observed'?'accent':'unknown';
+   return '<a class="'+tone+'" tabindex=-1 href="'+esc(viewLink(options,'tests',{test_query:row.id}))+'" title="'+esc(row.id+' · '+status+' · '+row.execution)+'" aria-label="'+esc(row.id+' · '+status)+'"></a>';
+  }).join('')+'</div>':'<p class=benchmark-empty>Individual case evidence unavailable.</p>';
+  const familyRows=list(b.case_families).map(object).map(family=>'<div class=director-family><span>'+esc(family.name||family.id)+'</span>'+meter(family.executed,family.defined)+'<b>'+count(family.executed)+' / '+count(family.defined)+'</b></div>').join('');
+  const journeys=object(b.journey_inventory),journeyRows=list(journeys.rows).map(object);
+  const journeyPreview=journeyRows.length?table(['Registered journey','Live proof'],journeyRows.slice(0,4).map(row=>['<a href="'+esc(viewLink(options,'e2e'))+'" title="'+esc(row.journey)+'">'+esc(row.id)+'</a>','<span class=director-amber>unproven</span>'])):'<p class=benchmark-empty>Canonical journey export unavailable.</p>';
+  return '<div class=director-overview><div class=director-top>'+
+   pane('Correctness gates',gaugeRows+'<p class=director-caption>Unique case outcomes. Completion is not qualification.</p>')+
+   pane('Recorded cohort',table(['Field','Recorded value'],cohortRows),'director-key-values')+
+   pane('Optimization',table(['Gate','State'],scoreRows)+'<p class=director-caption title="'+esc(optimization.reason||'')+'">'+esc((optimization.reason||'No eligible comparison.').slice(0,160))+'</p>','director-key-values')+
+   '</div><div class=director-middle>'+
+   pane('Required loads · '+count(loads.length),table(['Load condition','State','Local pass','Failed','Unproven','Gate'],loadRows)+'<p class=director-caption>Local passes do not qualify a case across all eight loads. <a href="/loadlab'+(typeof options.sourceId==='string'?'?source='+esc(encodeURIComponent(options.sourceId)):'')+'">Open loads and full run measurements →</a></p>','director-loads')+
+   pane('Saved failure excerpts · '+count(savedFailures.length),failureRows.length?table(['Case family','Load','Recorded reason'],failureRows)+'<p class=director-caption>Examples, not the complete failure ledger. <a href="'+esc(viewLink(options,'tests'))+'">Search every native definition and receipt →</a></p>':'<p class=benchmark-empty>No individual diagnostics are recorded. Missing evidence is not a pass.</p>','director-failures')+
+   '</div><div class=director-bottom>'+
+   pane('Native case atlas · '+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-accent>observed / unproven</span><span>unexecuted / unknown</span></div>','director-atlas-pane')+
+   pane('Oracle observation coverage',familyRows+'<p class=director-caption>Observed / defined, not passed / defined.</p>')+
+   pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys, real workload repetitions and fixture gaps →</a></p>')+
+   '</div></div>';
+ }
+ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',e2e_scope:'product',page:1});
+ const codes=values=>list(values).map(value=>'<code>'+esc(value)+'</code>').join(' · ')||'unavailable';
+ const matching=(row,query)=>!query||row.toLowerCase().includes(query.toLowerCase().trim());
+ const selectControl=(key,label,values,value)=>'<label class=benchmark-filter><span class=benchmark-sr-label>'+esc(label)+'</span><select data-benchmark-control="'+key+'" aria-label="'+esc(label)+'" title="'+esc(label)+'">'+values.map(([id,title])=>'<option value="'+esc(id)+'"'+(value===id?' selected':'')+'>'+esc(title)+'</option>').join('')+'</select></label>';
+ const searchControl=state=>'<label class="benchmark-filter benchmark-search"><span class=benchmark-sr-label>Search this inventory</span><input type=search maxlength=256 data-benchmark-control=query aria-label="Search this inventory" placeholder="Search name, ID, behavior or input…" value="'+esc(state.query)+'"></label>';
+ function inventoryToolbar(state,filters=''){
+  return '<div class=benchmark-toolbar>'+searchControl(state)+filters+'<button type=button class=benchmark-button data-benchmark-action=reset aria-label="Clear filters">Reset</button></div>';
+ }
+ function inventoryPage(rows,state,label){
+  const size=25,pages=Math.max(1,Math.ceil(rows.length/size)),page=Math.min(Math.max(1,state.page),pages),start=(page-1)*size;
+  const range=rows.length?num(start+1)+'–'+num(Math.min(start+size,rows.length)):'0';
+  return {rows:rows.slice(start,start+size),footer:'<div class=benchmark-pager><p role=status aria-live=polite>Showing '+range+' of '+num(rows.length)+' '+esc(label)+'</p><div><button type=button class=benchmark-button data-benchmark-action=page data-value="'+(page-1)+'"'+(page===1?' disabled':'')+'>Previous</button><span>Page '+page+' / '+pages+'</span><button type=button class=benchmark-button data-benchmark-action=page data-value="'+(page+1)+'"'+(page===pages?' disabled':'')+'>Next</button></div></div>'};
+ }
+ function noMatches(){return '<p class=benchmark-empty>No matches in this inventory. Clear the filters to see all definitions.</p>';}
+ function nativeInventory(b,options,state){
+  const inventory=object(b.case_inventory),rows=list(inventory.rows).map(object);
+  if(inventory.schema_version!==1||!rows.length||rows.some(row=>typeof row.id!=='string'||!row.id))
+   return '<p class=benchmark-empty>Individual case inventory unavailable from this reader. Family aggregates below remain inspectable; missing individual evidence is not zero tests or a pass.</p>';
+  const families=[['all','All oracle families'],...list(b.case_families).map(f=>[text(f.id),text(f.name)])];
+  const status=row=>nativeStatus(row,b);
+  const filtered=rows.filter(row=>(state.family==='all'||row.family_id===state.family)&&(state.status==='all'||status(row)===state.status)&&matching([row.id,row.name,row.family_name,row.feature_id,row.oracle,row.inputs].join(' '),state.query));
+  const page=inventoryPage(filtered,state,'native variants');
+  const body=page.rows.map(row=>{
+   const observed=list(row.observations).map(object);
+   const facts=observed.length?table(['Required load','Recorded outcome','Load qualified','Observed at','Saved run','Recorded detail'],observed.map(record=>[
+    esc(text(record.load_id)),esc(statusLabel(record.status)),record.qualified===true?'yes':'no',stamp(record.observed_at),runLink(record.run_id,options),esc(text(record.detail))
+   ])):'<p>No identity-matched observation is recorded for this definition. Missing evidence does not prove that a workload was executed.</p>';
+   const execution={observed:'Observed',unexecuted:'Unexecuted',not_recorded:'Not recorded',unavailable:'Unavailable'}[row.execution]||'Unavailable';
+   return ['<strong>'+esc(text(row.family_name))+'</strong><code class=benchmark-id title="'+esc(row.id)+'">'+esc(row.id)+'</code>',
+    esc(text(row.inputs)),
+    esc(execution)+'<p>'+count(row.observed_loads)+' / '+count(row.required_loads)+' loads</p>',
+    outcome(status(row))+'<p>'+count(row.passed_loads)+' qualified · '+count(row.failed_loads)+' failed loads</p>',
+    disclosure('native-'+row.id,'Evidence','<p><code>'+esc(row.id)+'</code></p><p>'+esc(text(row.oracle))+'</p>'+facts+'<p>Local outcomes are not all-load qualification.</p>')];
+  });
+  return '<p class=benchmark-note>'+count(rows.length)+' native definitions · 5 oracle families · qualified across all 8 loads only</p>'+
+   inventoryToolbar(state,selectControl('family','Oracle family',families,state.family)+selectControl('status','Qualified outcome',[['all','All outcomes'],['FAIL','Failed'],['UNPROVEN','Unproven'],['PASS','Passed all loads']],state.status))+
+   (body.length?table(['Native test / oracle','Consumed inputs','Loads observed','Qualified outcome','Receipt'],body):noMatches())+page.footer;
+ }
+ function journeyInventory(b,options,state){
+  const registry=object(b.journey_inventory),workflows=object(b.workflow_inventory);
+  const scope=selectControl('e2e_scope','Journey source',[['product','Registered product journeys'],['load','Under-load workflows']],state.e2e_scope);
+  if(state.e2e_scope==='load'){
+   const rows=list(workflows.rows).map(object).filter(row=>matching([row.id,row.name,row.kind,row.description].join(' '),state.query));
+   const page=inventoryPage(rows,state,'under-load workflow definitions');
+   const body=page.rows.map(row=>{
+    const records=list(row.observations).map(object),repetitions=records.flatMap(record=>list(record.repetitions));
+    const detail=records.length?table(['Load','Observed / requested repetitions','Recorded outcomes','Saved run'],records.map(record=>{
+     const reps=list(record.repetitions).map(object),counts={pass:0,fail:0,error:0,skip:0,unknown:0};
+     reps.forEach(rep=>{const key=Object.hasOwn(counts,rep.status)?rep.status:'unknown';counts[key]++;});
+     return [esc(text(record.load_id)),count(reps.length)+' / '+count(record.requested_repetitions),Object.entries(counts).map(([key,value])=>esc(key)+': '+count(value)).join(' · '),runLink(record.run_id,options)];
+    })):'<p>No recorded repetition evidence is linked to this workflow in the selected cohort.</p>';
+    return ['<strong>'+esc(text(row.name))+'</strong><p><code>'+esc(text(row.id))+'</code> · '+esc(text(row.kind))+'</p>',esc(text(row.description)),count(records.length)+' load records<p>'+count(repetitions.length)+' recorded repetitions</p>','<span class=benchmark-unknown>UNPROVEN · not whole-journey certification</span>',disclosure('workflow-'+row.id,'Repetitions by load',detail)];
+   });
+   return '<p class=benchmark-note>Real workload definitions and their saved repetition facts. Counts are not complete-journey correctness or pooled latency.</p>'+inventoryToolbar(state,scope)+
+    (workflows.schema_version!==1?'<p class=benchmark-empty>Recorded workflow inventory unavailable; no run or pass is inferred.</p>':body.length?table(['Under-load workflow','What it exercises','Recorded evidence','Whole-journey proof','Inspect'],body):noMatches())+page.footer;
+  }
+  const rows=list(registry.rows).map(object);
+  const surfaces=[...new Set(rows.flatMap(row=>list(row.surfaces)))].filter(value=>typeof value==='string').sort();
+  const filtered=rows.filter(row=>(state.surface==='all'||list(row.surfaces).includes(state.surface))&&matching([row.id,row.journey,...list(row.surfaces),...list(row.suites),...list(row.edge_cases),row.gap].join(' '),state.query));
+  const page=inventoryPage(filtered,state,'registered journeys');
+  const body=page.rows.map(row=>{
+   const steps=list(row.recorder_steps).map(object);
+   const detail='<h3>Proving suites</h3><p>'+codes(row.suites)+'</p><h3>Live evidence</h3><p>'+esc(object(row.evidence).reason||'No linked live proof.')+'</p><h3>Fixture gap</h3><p>'+esc(row.gap||'None declared; live certification remains unproven.')+'</p><h3>Named edge cases</h3>'+notes(row.edge_cases)+'<h3>Recorder steps</h3>'+(steps.length?'<ol>'+steps.map(step=>'<li>'+esc(text(step.caption))+' <code>'+esc(text(step.action))+'</code>'+(step.path?' · <code>'+esc(step.path)+'</code>':'')+'</li>').join('')+'</ol>':'<p>No browser recorder is defined.</p>');
+   return ['<strong>'+esc(text(row.journey))+'</strong><code class=benchmark-id>'+esc(text(row.id))+'</code>',codes(row.surfaces),count(list(row.suites).length)+' suites',
+    '<span class=director-amber title="'+esc(object(row.evidence).reason||'No linked live proof.')+'">UNPROVEN</span>',
+    (row.gap?'<span class=director-amber>Fixture gap</span>':'<span class=dim>No gap declared</span>')+disclosure('journey-'+row.id,'Evidence / steps',detail)];
+  });
+  return '<p class=benchmark-note>'+count(rows.length)+' canonical journeys · registry, suites and recorder steps are not live certification</p>'+
+   inventoryToolbar(state,scope+selectControl('surface','User surface',[['all','All surfaces'],...surfaces.map(value=>[value,value])],state.surface))+
+   (registry.availability!=='available'?'<p class=benchmark-empty>'+esc(registry.reason||'Canonical journey export unavailable. No empty registry or live pass is inferred.')+'</p>':body.length?table(['End-to-end journey','Surfaces','Proving suites','Live proof','Known gap / steps'],body):noMatches())+page.footer+
+   disclosure('journey-source','Registry provenance','<p>Source: <code>'+esc(object(registry.source).path||'tests/test.ts')+'</code> · SHA256 <code>'+esc(object(registry.source).sha256||'unavailable')+'</code>. Unknown live results remain unproven.</p>');
+ }
+ function checkInventory(options,state){
+  const rows=list(options.checks).map(object),categories=[...new Set(rows.map(row=>row.category).filter(value=>typeof value==='string'))].sort();
+  const filtered=rows.filter(row=>(state.family==='all'||row.category===state.family)&&matching([row.id,row.category,row.kind,row.cost,row.what].join(' '),state.query));
+  const page=inventoryPage(filtered,state,'standalone check definitions');
+  return '<p class=benchmark-note>'+count(rows.length)+' selected-source check definitions · saved execution evidence is separate</p>'+
+   inventoryToolbar(state,selectControl('family','Check area',[['all','All areas'],...categories.map(value=>[value,value])],state.family))+
+   (page.rows.length?table(['Check','What it verifies','Area / kind','Cost','Execution'],page.rows.map(row=>['<code>'+esc(text(row.id))+'</code>',esc(text(row.what)),esc(text(row.category))+'<p>'+esc(text(row.kind))+'</p>',esc(text(row.cost))+(row.serial===true?' · serialized':''),'<span class=director-amber title="No saved outcome is linked here. Native passing credit is never borrowed.">UNPROVEN</span>'])):rows.length?noMatches():'<p class=benchmark-empty>Registry unavailable; not zero tests.</p>')+page.footer;
+ }
+ const shellCommand=args=>list(args).map(value=>{const token=String(value);return /^[A-Za-z0-9_@%+=:,./-]+$/.test(token)?token:"'"+token.replace(/'/g,"'\\''")+"'";}).join(' ');
+ function suiteInventory(b,state){
+  const registry=object(b.journey_inventory),rows=list(registry.suites).map(object),tiers=[...new Set(rows.map(row=>row.tier).filter(value=>typeof value==='string'))];
+  const filtered=rows.filter(row=>(state.tier==='all'||row.tier===state.tier)&&matching([row.id,row.tier,row.description,row.cwd,...list(row.command)].join(' '),state.query)),page=inventoryPage(filtered,state,'suite definitions');
+  return '<p class=benchmark-note>'+count(rows.length)+' canonical suites · commands only, not executed by this panel</p>'+
+   inventoryToolbar(state,selectControl('tier','Execution tier',[['all','All tiers'],...tiers.map(value=>[value,value])],state.tier))+
+   (registry.availability!=='available'?'<p class=benchmark-empty>Canonical suite export unavailable; no execution is inferred.</p>':page.rows.length?table(['Suite','Tier','What it proves','Directory','Canonical command'],page.rows.map(row=>['<code>'+esc(text(row.id))+'</code>',esc(text(row.tier)),esc(text(row.description)),'<code>'+esc(row.cwd||'.')+'</code>','<code class=benchmark-command title="'+esc(shellCommand(row.command))+'">'+esc(shellCommand(row.command))+'</code>'])):noMatches())+page.footer;
+ }
+ function testInventory(b,options){
+  const state=options.controls||freshControls(),tabs=[['native','Native cases'],['checks','Standalone checks'],['suites','Suite commands']];
+  const nav='<div class=benchmark-inventory-tabs role=group aria-label="Test inventory kind">'+tabs.map(([id,label])=>'<button type=button class="benchmark-button'+(state.inventory===id?' selected':'')+'" data-benchmark-action=inventory data-value="'+id+'" aria-pressed="'+(state.inventory===id)+'">'+label+'</button>').join('')+'</div>';
+  const renderers={native:()=>nativeInventory(b,options,state),checks:()=>checkInventory(options,state),suites:()=>suiteInventory(b,state)};
+  return '<div class=benchmark-inventory>'+nav+(renderers[state.inventory]||renderers.native)()+'</div>';
+ }
+ function metricInventory(b,options){
+  const state=options.controls||freshControls(),loads=benchmarkLoads(b),rows=loads.flatMap(load=>list(load.metrics).map(metric=>({...object(metric),load_id:load.id,load_name:load.name,run_id:load.run_id})));
+  const filtered=rows.filter(row=>(state.load==='all'||row.load_id===state.load)&&matching([row.id,row.name,row.meaning,row.load_name,row.unit,row.qualification].join(' '),state.query)),page=inventoryPage(filtered,state,'recorded metrics');
+  return objective(b)+'<h2 class=benchmark-section-title>Diagnostic metrics</h2><p class=benchmark-note>'+count(rows.length)+' recorded values · separate load windows · never a correctness override</p><div class=benchmark-inventory>'+
+   inventoryToolbar(state,selectControl('load','Required load',[['all','All loads · separate rows'],...loads.map(load=>[text(load.id),typeof load.name==='string'?load.name:text(load.id)])],state.load))+
+   (page.rows.length?table(['Metric','Load','Value','Unit / direction','Window','Receipt'],page.rows.map(row=>{
+    const window=list(row.window),duration=window.length===2&&window.every(numeric)&&window[1]>=window[0]?num(window[1]-window[0])+' s':'unavailable';
+    const detail='<p>'+esc(row.meaning||'Meaning unavailable')+'</p><p>Recorded window: '+metricWindow(row)+'</p><p>Qualification: '+esc(row.qualification||'unavailable')+'</p>'+runLink(row.run_id,options,'Full run measurements');
+    return ['<strong title="'+esc(row.meaning||'Meaning unavailable')+'">'+esc(row.name||statusLabel(row.id))+'</strong>',esc(row.load_name||row.load_id),
+     num(row.value),esc(row.unit||'unavailable')+' · '+esc(['lower','higher'].includes(row.direction)?row.direction:'context'),duration,disclosure('metric-'+row.load_id+'-'+row.id,'Evidence',detail)];
+   })):rows.length?noMatches():'<p class=benchmark-empty>No recorded metrics; unavailable values are not healthy zeros.</p>')+page.footer+'</div>'+
+   disclosure('metric-populations','Measurement populations','<p>HTTP success is not verified goodput. Transport attempts, logical calls, workflow repetitions and compared bytes have different denominators. Each receipt preserves its exact window, qualification and run. Incompatible windows are never pooled.</p>');
+ }
  function renderBenchmark(value,options={}){
-  const b=object(value),c=object(b.coverage),view=['overview','tests','loads'].includes(options.view)?options.view:'overview';
+  const b=object(value),view=['overview','tests','e2e','loads','metrics'].includes(options.view)?options.view:'overview';
   if(b.schema_version!==1||!Object.keys(object(b.baseline)).length)return '<section class="benchmark-summary benchmark-view-'+view+'" aria-label="Benchmark evidence"><h2>Benchmark evidence unavailable</h2><p>Missing data is not zero or a pass. Historical receipts and Production smoke cannot certify this case bank.</p><p class=benchmark-note>Speed score: <strong>null · blocked</strong>. Required correctness and pinned evidence have not been established.</p></section>';
-  const available=c.available===true,observed=key=>available?count(c[key]):'unavailable';
-  const eligible=eligibleObjective(b);
   let html='<section class="benchmark-summary benchmark-view-'+view+'" aria-label="Benchmark evidence">';
   if(view==='overview'){
-   const knownFailures=(numeric(c.failed_cases)&&c.failed_cases>0)||list(b.failures).some(f=>typeof object(f).run_id==='string')||benchmarkLoads(b).some(l=>numeric(l.failed_cases)&&l.failed_cases>0);
-   const title=knownFailures?(available?'Correctness is blocking the score':'Failures recorded; exact case totals are pending'):!available?'Correctness evidence is unavailable':eligible?'Correctness cleared. A speed comparison is available.':'The benchmark is not yet proven';
-   html+='<header class=benchmark-intro><p class=benchmark-eyebrow>Latest recorded benchmark cohort</p><h2>'+title+'</h2><p>First prove the same cases under every required load. Only then compare candidate and reference speed.</p></header>'+
-    '<dl class=benchmark-outcomes><div class=benchmark-fail><dt>Failed cases</dt><dd>'+observed('failed_cases')+'</dd></div><div><dt>Passed · all 8 loads</dt><dd>'+observed('passed_cases')+'</dd></div><div><dt>Still unproven</dt><dd>'+observed('unproven_cases')+'</dd></div></dl>'+
-    '<p class=benchmark-note>'+observed('executed_cases')+' unique cases executed'+(numeric(c.defined_cases)?' of '+count(c.defined_cases)+' defined':'')+'. A local pass in one load is not a case pass; unexecuted, skipped and incomplete evidence stays unproven.</p>'+
-    caseBlockerDetails(b)+'<section class=benchmark-block><h3>What is blocking confidence</h3>'+failures(b,options)+'</section>'+
-    '<section class=benchmark-block><div class=benchmark-section-heading><h3>Required load coverage</h3><a href="/loadlab'+(typeof options.sourceId==='string'?'?source='+esc(encodeURIComponent(options.sourceId)):'')+'">Explore loads →</a></div>'+loadTable(b,options,true)+'<p class=benchmark-note>Attempt state is not a correctness verdict. All eight conditions are required; a stopped or failed attempt never silently falls back to a previous green run.</p></section>'+objective(b);
+   html+=directorOverview(b,options);
   }else if(view==='tests'){
-   html+='<h2 class=benchmark-section-title>Oracle families</h2>'+oracleFamilies(b)+caseBlockerDetails(b,true)+
-    '<section class=benchmark-block><h3>Observed failures</h3>'+failures(b,options)+'</section>'+featureCatalog(b)+objective(b);
+   html+=testInventory(b,options)+disclosure('test-method','Evidence, oracles and feature references',
+    '<p>'+esc(object(b.case_inventory).scope||'Case provenance unavailable.')+'</p>'+disclosure('oracle-families','Oracle families',oracleFamilies(b))+caseBlockerDetails(b,true)+disclosure('test-failures','Failure receipts',failures(b,options))+featureCatalog(b)+provenance(b,options));
+  }else if(view==='e2e'){
+   html+='<div class=benchmark-inventory>'+journeyInventory(b,options,{...(options.controls||freshControls()),inventory:'e2e'})+'</div>';
+  }else if(view==='metrics'){
+   html+=metricInventory(b,options);
   }else{
    html+='<h2 class=benchmark-section-title>Eight required conditions</h2><p class=benchmark-note>Configuration library: <strong>'+count(object(b.load_space).planned_payloads)+'</strong> definitions, not executed runs.</p>'+loadTable(b,options)+
     '<p class=benchmark-note>Local outcomes apply only to that load. A unique case passes only across all eight required loads; failed, missing or unqualified evidence blocks the score.</p>'+objective(b);
   }
-  return html+provenance(b,options)+'</section>';
+  return html+(view==='tests'?'':provenance(b,options))+'</section>';
  }
  const benchmarkMounts=new WeakMap();
+ function paintBenchmark(host,record){
+  const active=document.activeElement,inside=host.contains(active),control=inside?active.dataset?.benchmarkControl:null;
+  const selection=control&&typeof active.selectionStart==='number'?[active.selectionStart,active.selectionEnd]:null;
+  const html=renderBenchmark(record.value,{...record.options,controls:record.controls});
+  if(record.html===html)return;
+  const opened=new Set([...host.querySelectorAll('details[open][data-benchmark-key]')].map(node=>node.dataset.benchmarkKey));
+  const focused=inside?active.closest('details[data-benchmark-key]')?.dataset.benchmarkKey:null;
+  const focusedHref=inside&&active.tagName==='A'?active.getAttribute('href'):null;
+  const scrolls=[...host.querySelectorAll('.scroll')].map(node=>[node.scrollLeft,node.scrollTop]);
+  host.innerHTML=html;
+  host.querySelectorAll('details[data-benchmark-key]').forEach(node=>{node.open=opened.has(node.dataset.benchmarkKey);if(!control&&!focusedHref&&focused===node.dataset.benchmarkKey)node.querySelector('summary')?.focus({preventScroll:true});});
+  host.querySelectorAll('.scroll').forEach((node,index)=>{if(scrolls[index]){node.scrollLeft=scrolls[index][0];node.scrollTop=scrolls[index][1];}});
+  if(control){
+   const input=[...host.querySelectorAll('[data-benchmark-control]')].find(node=>node.dataset.benchmarkControl===control);
+   input?.focus({preventScroll:true});
+   if(input&&selection)input.setSelectionRange(...selection);
+  }else if(focusedHref)[...host.querySelectorAll('a[href]')].find(node=>node.getAttribute('href')===focusedHref)?.focus({preventScroll:true});
+  record.html=html;
+ }
  function mountBenchmark(host,value,options={}){
   if(!host)return;
-  const active=document.activeElement;
-  if(host.contains(active)&&active.matches('input,textarea,select,[contenteditable="true"]'))return;
-  const html=renderBenchmark(value,options);
-  if(benchmarkMounts.get(host)===html)return;
-  const opened=new Set([...host.querySelectorAll('details[open][data-benchmark-key]')].map(x=>x.dataset.benchmarkKey));
-  const focused=host.contains(active)?active.closest('details[data-benchmark-key]')?.dataset.benchmarkKey:null;
-  const focusedHref=host.contains(active)&&active.tagName==='A'?active.getAttribute('href'):null;
-  const oldScrolls=[...host.querySelectorAll('.scroll')],scrollOffsets=oldScrolls.map(x=>[x.scrollLeft,x.scrollTop]),focusedScroll=oldScrolls.indexOf(active);
-  host.innerHTML=html;
-  host.querySelectorAll('details[data-benchmark-key]').forEach(x=>{
-   x.open=opened.has(x.dataset.benchmarkKey);
-   if(!focusedHref&&focused===x.dataset.benchmarkKey)x.querySelector('summary')?.focus({preventScroll:true});
-  });
-  if(focusedHref)[...host.querySelectorAll('a[href]')].find(x=>x.getAttribute('href')===focusedHref)?.focus({preventScroll:true});
-  host.querySelectorAll('.scroll').forEach((x,index)=>{
-   if(scrollOffsets[index]){x.scrollLeft=scrollOffsets[index][0];x.scrollTop=scrollOffsets[index][1];}
-   if(index===focusedScroll)x.focus({preventScroll:true});
-  });
-  benchmarkMounts.set(host,html);
+  let record=benchmarkMounts.get(host);
+  if(!record){
+   record={value,options,controls:freshControls(),html:null};
+   if(options.view==='e2e')record.controls.inventory='e2e';
+   if(options.view==='tests'){
+    const query=new URLSearchParams(location.search).get('test_query');
+    if(query)record.controls.query=query.slice(0,256);
+   }
+   benchmarkMounts.set(host,record);
+   const change=event=>{
+    const control=event.target.closest('[data-benchmark-control]');
+    if(!control||!host.contains(control))return;
+    const key=control.dataset.benchmarkControl;
+    if(!Object.hasOwn(record.controls,key)||record.controls[key]===control.value)return;
+    record.controls[key]=control.value;record.controls.page=1;paintBenchmark(host,record);
+   };
+   host.addEventListener('input',change);host.addEventListener('change',change);
+   host.addEventListener('click',event=>{
+    const button=event.target.closest('button[data-benchmark-action]');
+    if(!button||!host.contains(button)||button.disabled)return;
+    const action=button.dataset.benchmarkAction;
+    if(action==='inventory'){
+     const kind=button.dataset.value;if(!['native','e2e','checks','suites'].includes(kind))return;
+     record.controls={...freshControls(),inventory:kind};
+    }else if(action==='reset'){
+     record.controls={...freshControls(),inventory:record.controls.inventory,e2e_scope:record.controls.e2e_scope};
+    }else if(action==='page'){
+     const page=Number(button.dataset.value);if(!Number.isSafeInteger(page)||page<1)return;record.controls.page=page;
+    }else return;
+    paintBenchmark(host,record);
+   });
+  }
+  record.value=value;record.options=options;paintBenchmark(host,record);
  }
  function render(e,options={}){
   if(e?.version!==1)return '<div class=meta>Detailed measurement evidence unavailable for this instrument. Historical outcomes remain unchanged; missing measurements are not zero or passing results.</div>';
@@ -392,4 +578,4 @@ def inject(html):
 .benchmark-blocker-table>.scroll>table>tbody>tr>td::before{display:none}
 }
 </style>"""
-    return html.replace("</head>", style + "<script>" + SCRIPT + "</script></head>", 1)
+    return panel_shell.inject(html.replace("</head>", style + "<script>" + SCRIPT + "</script></head>", 1))

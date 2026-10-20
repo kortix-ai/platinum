@@ -398,9 +398,7 @@ MOCK_ENGINE = _Mock()
 # ---------------------------------------------------------------------------------------------
 HTML = panel_evidence.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>Load Lab</title>
-<link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel=stylesheet>
+<title>Benchmaxxer · Loads</title>
 <style>
 :root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--line:#1f1f1f;--ring:#27272a;--fg:#fafafa;--mut:#a1a1aa;--dim:#71717a;--in:#09090b;
  --ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--run:#3b82f6;--r:8px;
@@ -515,11 +513,11 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .history-table{table-layout:fixed}.history-table td{vertical-align:top;padding-top:16px;padding-bottom:16px}.history-open{border:0;padding:0;text-align:left;font-size:14px;font-weight:500;overflow-wrap:anywhere}.history-open:hover{background:none;text-decoration:underline}.history-meta{color:var(--mut);font-size:12px;margin-top:6px;line-height:1.7;overflow-wrap:anywhere}.history-evidence{margin-top:8px;color:var(--mut);font-size:12px;line-height:1.7}.history-table .cid{white-space:normal;overflow-wrap:anywhere}
 @media(max-width:720px){main{gap:28px;padding-top:24px}.bar{flex-wrap:wrap}.brand{padding:12px 0}.page-intro h1{font-size:25px}.run-hero{padding:18px}.status .state{font-size:18px}.status .ttl{width:100%;white-space:normal}.form{grid-template-columns:1fr}.form>.sec{height:auto}.metric-details .stats{grid-template-columns:repeat(2,minmax(0,1fr))}.board,.board tbody,.board tr,.board td{display:block;width:auto}.board colgroup{display:none}.board tr{padding:16px;border-bottom:1px solid var(--line)}.board tr:last-child{border-bottom:0}.board td{padding:4px 0!important;border:0}.board td.name{font-weight:500}.board td.strip{margin-top:8px}.history-table,.history-table tbody,.history-table tr,.history-table td{display:block;width:auto}.history-table thead{display:none}.history-table tr{padding:16px;border-bottom:1px solid var(--line)}.history-table td{border:0;padding:5px 0}.history-table td:first-child{float:right;margin-left:12px}.history-table td.n{text-align:left}.ops-nav{margin-left:0}.ops-links{right:auto;left:0}.ev div{white-space:normal;overflow-wrap:anywhere}.ev .k{min-width:72px}.f2{gap:8px}}
 </style></head><body>
-<header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>Evidence connection…</span><span class=upd id=tagline>Benchmark evidence · no production load</span></div>
-<div class="bar source-bar"><label for=source>Evidence source</label><select id=source aria-label="Evidence source"></select><span class=sub id=sourcehint></span></div>
-<nav id=nav aria-label="Primary"><a data-h="#overview" href="/#overview">Overview</a><a data-h="#tests" href="/#tests">Tests</a><a class=on aria-current=page href="/loadlab">Loads</a><a data-h="#eval" href="/#eval">Evaluations</a><details class=ops-nav><summary>Operations</summary><div class=ops-links><a data-h="#operations" href="/#operations">Production health</a><a data-h="#findings" href="/#findings">Findings</a><a data-h="#wins" href="/#wins">Changes</a><a data-h="#twin" href="/#twin">Test machine</a></div></details></nav></header>
+__BENCHMAXXER_SIDEBAR__
+<header class=panel-topbar><div class=bar><button type=button id=sidebar-toggle aria-controls=panel-sidebar aria-expanded=false aria-label="Open navigation">☰</button><span class=panel-crumb>BENCHMARK / <b id=panel-page-label>Loads</b></span><span class=env id=eng>Evidence connection…</span><span class=upd id=tagline>Saved load records</span><div class=panel-header-actions><a href="/#overview" data-h="#overview">Cohort</a><button type=button id=panel-refresh>Refresh evidence</button></div></div>
+<div class="bar source-bar"><label for=source>Evidence source</label><select id=source aria-label="Evidence source"></select><span class=sub id=sourcehint></span></div></header>
 <main>
- <section class=page-intro><div class=eyebrow>Benchmark / Loads</div><h1>Correctness under every load.</h1><p>Start with the eight required conditions. Then inspect a recorded run: what was exercised, what failed, and what its measurements actually mean. A finished run is not, by itself, a passing benchmark.</p></section>
+ <section class=page-intro><h1>Load conditions and recorded runs</h1><p>Eight required conditions, their actual case outcomes, measured pressure and saved run evidence. Completion alone is not a pass.</p></section>
  <section id=benchmark class=card aria-label="Eight-load benchmark coverage">Loading benchmark evidence…</section>
  <section id=selected-run class=run-section aria-labelledby=selected-heading>
   <div class=h><h2 id=selected-heading>Selected run</h2><span class=end><button class=stop id=stop style="display:none">Stop test</button></span></div>
@@ -952,6 +950,7 @@ async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`$
   $('builder').style.display=writable?'':'none';
   if(!writable)$('stop').style.display='none';
   BenchEvidence.mountBenchmark($('benchmark'),CAT?.benchmark,{view:'loads',sourceId:SOURCE,sourceLabel:$('source').selectedOptions[0]?.textContent||SOURCE});
+  BenchShell.update({id:SOURCE,label:$('source').selectedOptions[0]?.textContent||SOURCE},CAT?.benchmark,CAT?.read_only,CAT||{});
   const signature=CAT?JSON.stringify([CAT.generators,CAT.workflows,CAT.checks,CAT.presets,CAT.scenario_matrix,CAT.limits]):'';
   if(writable&&(!BUILDER_READY||signature!==BUILDER_SIGNATURE)){
    const active=document.activeElement,inside=active&&$('builder').contains(active);
