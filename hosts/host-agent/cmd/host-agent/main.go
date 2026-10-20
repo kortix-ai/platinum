@@ -1687,539 +1687,541 @@ func heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			tick++
-			buildStart := time.Now()
-			// The VMs this beat's per-sandbox probes walk. NOT the owned set the
-			// beat reports: that is captured again right before the POST,
-			// because the probes can take longer than the control plane's 60 s
-			// phantom window and a VM created meanwhile must not read as absent.
-			owned, _ := ownedSandboxSnapshot()
-			body := map[string]any{"agentInstanceId": agentInstanceID}
-			// A successful heartbeat is the CP's authoritative receipt for an
-			// in-place agent roll. Register only runs on process bootstrap, so
-			// without this the database could keep reporting an older candidate
-			// even while the new binary is serving mounts.
-			body["agentVersion"] = agentVersion
-			// The commands this process holds: one the control plane still
-			// has in progress here and this list lacks died with an earlier
-			// process (failCommandsOfDeadAgent in api/hosts.ts).
-			held := []string{} // never null: an older control plane refuses a null list
-			inflightCmds.Range(func(k, _ any) bool {
-				if id, ok := k.(string); ok && len(held) < 2000 {
-					held = append(held, id)
-				}
-				return true
-			})
-			body["heldCommands"] = held
-			// Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive
-			// (wedged_vmm.go). Every beat, empty included, so the CP clears a box as
-			// soon as its VMM is gone; /start relocates or refuses a listed box
-			// instead of sending it a start this host can never complete.
-			body["wedgedSandboxes"] = wedgedSandboxIDs()
-			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
-			// scheduler handed out; this is what the filesystem actually reports
-			// after templates, CAS chunks and guest writes. Omitted entirely when
-			// it cannot be measured, so the control plane sees stale/absent
-			// telemetry and fails closed.
-			if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
-				// The volume block cache may still grow to its limit on this
-				// disk; that headroom is not free for placement.
-				body["dataDiskFreeGb"] = max(freeGiB-volDiskReserveBytes()/(1<<30), 0)
-				body["dataDiskTotalGb"] = totalGiB
+		case <-heartbeatWake:
+			// A cell's state change, delivered now (beatEarlyForCell).
+		}
+		tick++
+		buildStart := time.Now()
+		// The VMs this beat's per-sandbox probes walk. NOT the owned set the
+		// beat reports: that is captured again right before the POST,
+		// because the probes can take longer than the control plane's 60 s
+		// phantom window and a VM created meanwhile must not read as absent.
+		owned, _ := ownedSandboxSnapshot()
+		body := map[string]any{"agentInstanceId": agentInstanceID}
+		// A successful heartbeat is the CP's authoritative receipt for an
+		// in-place agent roll. Register only runs on process bootstrap, so
+		// without this the database could keep reporting an older candidate
+		// even while the new binary is serving mounts.
+		body["agentVersion"] = agentVersion
+		// The commands this process holds: one the control plane still
+		// has in progress here and this list lacks died with an earlier
+		// process (failCommandsOfDeadAgent in api/hosts.ts).
+		held := []string{} // never null: an older control plane refuses a null list
+		inflightCmds.Range(func(k, _ any) bool {
+			if id, ok := k.(string); ok && len(held) < 2000 {
+				held = append(held, id)
 			}
-			// Stamp the snapshot-compatibility family on every heartbeat. The
-			// register-time field is the canonical source on bootstrap; this
-			// line is the "in-place upgrade" path — a host that registered
-			// before family existed will populate hosts.family on its next
-			// heartbeat without operator action. Cheap (one short string).
-			if hostFamily != "" {
-				body["family"] = hostFamily
+			return true
+		})
+		body["heldCommands"] = held
+		// Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive
+		// (wedged_vmm.go). Every beat, empty included, so the CP clears a box as
+		// soon as its VMM is gone; /start relocates or refuses a listed box
+		// instead of sending it a start this host can never complete.
+		body["wedgedSandboxes"] = wedgedSandboxIDs()
+		// Observed data-disk capacity. hosts.disk_allocated_gb is what the
+		// scheduler handed out; this is what the filesystem actually reports
+		// after templates, CAS chunks and guest writes. Omitted entirely when
+		// it cannot be measured, so the control plane sees stale/absent
+		// telemetry and fails closed.
+		if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
+			// The volume block cache may still grow to its limit on this
+			// disk; that headroom is not free for placement.
+			body["dataDiskFreeGb"] = max(freeGiB-volDiskReserveBytes()/(1<<30), 0)
+			body["dataDiskTotalGb"] = totalGiB
+		}
+		// Stamp the snapshot-compatibility family on every heartbeat. The
+		// register-time field is the canonical source on bootstrap; this
+		// line is the "in-place upgrade" path — a host that registered
+		// before family existed will populate hosts.family on its next
+		// heartbeat without operator action. Cheap (one short string).
+		if hostFamily != "" {
+			body["family"] = hostFamily
+		}
+		// Every beat, so a re-staged guest kernel reaches placement within
+		// one beat. Omitted when unreadable: the CP reads absent as unknown.
+		if gk := reportedGuestKernel(); gk != "" {
+			body["guestKernel"] = gk
+		}
+		// In-place upgrade path for the CPU-model migration key (same
+		// rationale as family above): a host that registered before this
+		// field existed populates hosts.metadata.cpuModel on its next tick.
+		if hostCpuModel != "" {
+			body["cpuModel"] = hostCpuModel
+		}
+		// Whether this host's CH skips snapshot holes on prefault (see
+		// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
+		// after the agent restarts, and the fleet view shows which hosts lag.
+		body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
+		// Whether this host can hit the UFFD-close livelock (uffd_livelock.go):
+		// "" when not, else why. The fleet view shows which hosts still need
+		// the patched CH or the kernel upgrade.
+		body["chUffdLivelockExposure"] = uffdLivelockExposure(chHasHoleAwarePrefault(), chHasUffdUnregister(), hostKernelRelease())
+		// Advertise S3/CAS capability so the migration path knows whether
+		// the cross-host fast-resume CAS pull is available on this host.
+		// Without this, the CP can't tell if `sandbox.fetch_snap` would
+		// succeed on a target and would have to attempt + observe failure
+		// every time — wasted round-trip. True iff s3Client AND casMat
+		// are both non-nil (both are set together in main() when the
+		// PT_S3_* env vars are populated).
+		body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
+		body["peering"] = peerStatsSnapshot()
+		body["guestIPv6"] = guestIP6Snapshot()
+		body["guestInput"] = guestInputSnapshot()
+		// Aggregate counters only: no endpoint, token path, certificate path,
+		// object key, tenant, or hash is ever placed in heartbeat metadata.
+		// Field absence means the optional cache is disabled.
+		if regionalCacheClient != nil {
+			m := regionalCacheClient.Snapshot()
+			body["regionalCache"] = map[string]uint64{
+				"hits": m.Hits, "misses": m.Misses, "errors": m.Errors,
+				"circuitSkips": m.CircuitSkips, "bytesRead": m.BytesRead,
+				"fillsQueued": m.FillsQueued, "fillsStored": m.FillsStored,
+				"fillsCoalesced": m.FillsCoalesced,
+				"fillsDropped":   m.FillsDropped, "fillErrors": m.FillErrors,
+				"fillsSuppressed": m.FillsSuppressed,
+				"corruptions":     m.Corruptions, "slowResponses": m.SlowResponses,
+				"runnerUpHits": m.RunnerUpHits, "readRepairs": m.ReadRepairs,
+				"fillsRedirected": m.FillsRedirected,
+				"secondCopies":    m.SecondCopies, "secondCopyErrors": m.SecondCopyErrors,
 			}
-			// Every beat, so a re-staged guest kernel reaches placement within
-			// one beat. Omitted when unreadable: the CP reads absent as unknown.
-			if gk := reportedGuestKernel(); gk != "" {
-				body["guestKernel"] = gk
+		}
+		// Org-secret DELIVERY capability. Every beat, because this is the
+		// one advertisement that must be able to go DOWN: the CP writes
+		// hosts.secret_policy_v from it verbatim (absent ⇒ 0), so a host
+		// that loses the datapath — rolled back binary, or a restart where
+		// boot hardening now fails — stops attracting credential-bearing
+		// sandboxes within one beat instead of keeping a latched value that
+		// no longer describes it. One small int; sent unconditionally so
+		// that "the field is missing" only ever means "the agent predates
+		// it", never "this beat happened to omit it".
+		advertisedSecretsV := secretsCapability()
+		body["secretsV"] = advertisedSecretsV
+		// Quarantine-reader contract, on every beat and unconditionally.
+		// The CP writes hosts.cas_trash_v from this field with absent ⇒ 0,
+		// so a beat that omitted it would retract the capability and stall
+		// the fleet's chunk sweep until the next one that carried it.
+		body["casTrashV"] = cas.TrashWireVersion
+		// Unarchive-reader contract, on every beat and unconditionally, for the
+		// reason above it: the CP writes hosts.unarchive_refs_v with absent => 0,
+		// so a beat that omitted it would retract the capability and stall the
+		// tarball reaper until the next beat that carried it.
+		body["unarchiveRefsV"] = UnarchiveRefsWireVersion
+		// Volumes: unconditional, a missing field reads as 0 (same discipline
+		// as casTrashV). The CP places mounts and gateways only on volV>=1
+		// hosts whose fingerprint matches the volume's storage.
+		volBeatFields(body)
+		body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
+		// Which executors this host can run, for the CP's placement gate.
+		// Unconditional, same discipline as secretsV and casTrashV above: a
+		// field that is sometimes present would make "absent" ambiguous
+		// between "old agent" and "this beat omitted it", and the CP reads
+		// absent as "microVM", so the ambiguity would be silent.
+		body["runnerKinds"] = advertisedRunnerKinds()
+		// Same idea for the OTHER cross-host path: whether this host can ssh
+		// to a peer, which is what the rsync transfer fallback needs. The
+		// agent has no peer list to probe unprompted, so this reports the
+		// LAST real probe (taken on the first transfer to a given target).
+		// During the 2026-07-21 incident this was false on every prod host
+		// (root login disallowed) and nobody found out until 684 transfers
+		// had failed; now the first failure publishes the fact to the fleet
+		// instead of only to a log line.
+		if ok, known := lastSSHProbe(); known {
+			body["transferSsh"] = ok
+		}
+		// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
+		// to read /proc/stat) and gives the CP a number it can alert on
+		// without needing per-host Prometheus scraping. Sent every tick
+		// because it's tiny (one int) and rapidly-changing.
+		if pct, steal, loadAvg, ok := readCPUUsedAndStealPct(); ok {
+			body["cpuUsedPct"] = pct
+			body["cpuStealPct"] = steal
+			body["loadAvg1"] = loadAvg
+		}
+		// I/O pressure, same cadence and same reason as cpuUsedPct above:
+		// one number, so the CP can NAME a host's state instead of
+		// inferring it. Omitted (never zero) when /proc/pressure/io is
+		// unreadable — see readIOPressure.
+		if psi, ok := readIOPressure(); ok {
+			body["ioPressurePct"] = psi
+		}
+		// The RAM analogue, and for the same reason cpuUsedPct exists: it is
+		// the only signal that distinguishes "sold a lot of tickets"
+		// (ram_allocated vs ramAllocRatio) from "passengers actually flying".
+		// Same tick cadence and same cost — one float, one /proc read.
+		// Absent, never 0, when it can't be measured (see memUsedPctFrom).
+		// The CP reads it as metadata.mem_used_pct in hostHealthGate().
+		if pct, ok := readMemUsedPct(); ok {
+			body["memUsedPct"] = pct
+		}
+		// The VM slice measured against ITS OWN limit (see vmSliceMemPctFrom). The
+		// host number above also carries hugetlb, host services and the kernel, so it
+		// reaches the CP's refuse line only after pt-vms.slice is already past
+		// MemoryHigh, where every tenant stalls. Omitted when unmeasurable.
+		if pct, ok := readVMSliceMemPct(); ok {
+			body["vmSliceMemPct"] = pct
+		}
+		if tick%6 == 0 {
+			// diskJailDirs is filled at send time, against the same owned
+			// set the beat reports.
+			// Template-presence snapshot for placement and the admin
+			// dashboard's topology view. Read from presenceRefreshLoop's
+			// latest scan, never scanned here: the chunk cache it reports
+			// on holds millions of files. Sent under `templatePresence` to
+			// keep the top-level heartbeat shape untouched for older CPs.
+			if p := latestPresence.Load(); p != nil {
+				body["templatePresence"] = *p
 			}
-			// In-place upgrade path for the CPU-model migration key (same
-			// rationale as family above): a host that registered before this
-			// field existed populates hosts.metadata.cpuModel on its next tick.
-			if hostCpuModel != "" {
-				body["cpuModel"] = hostCpuModel
+			// Per-VM cgroup isolation state. Near-immutable, so it rides the
+			// 30s branch. everDegraded/uncappedVMs are sticky: scopes are
+			// assigned at spawn and never re-parented, so a VM launched while
+			// the slice was missing stays uncapped for its whole life.
+			// A CP that never sees this key must treat it as UNKNOWN, never
+			// as degraded (older agents send nothing).
+			lm, everDegraded, uncapped := currentLaunchMode()
+			body["cgroupIsolation"] = map[string]any{
+				"vmSlice":      lm.VMSlice,
+				"buildSlice":   lm.BuildSlice,
+				"reason":       lm.Reason,
+				"everDegraded": everDegraded,
+				"uncappedVMs":  uncapped,
 			}
-			// Whether this host's CH skips snapshot holes on prefault (see
-			// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
-			// after the agent restarts, and the fleet view shows which hosts lag.
-			body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
-			// Whether this host can hit the UFFD-close livelock (uffd_livelock.go):
-			// "" when not, else why. The fleet view shows which hosts still need
-			// the patched CH or the kernel upgrade.
-			body["chUffdLivelockExposure"] = uffdLivelockExposure(chHasHoleAwarePrefault(), chHasUffdUnregister(), hostKernelRelease())
-			// Advertise S3/CAS capability so the migration path knows whether
-			// the cross-host fast-resume CAS pull is available on this host.
-			// Without this, the CP can't tell if `sandbox.fetch_snap` would
-			// succeed on a target and would have to attempt + observe failure
-			// every time — wasted round-trip. True iff s3Client AND casMat
-			// are both non-nil (both are set together in main() when the
-			// PT_S3_* env vars are populated).
-			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
-			body["peering"] = peerStatsSnapshot()
-			body["guestIPv6"] = guestIP6Snapshot()
-			body["guestInput"] = guestInputSnapshot()
-			// Aggregate counters only: no endpoint, token path, certificate path,
-			// object key, tenant, or hash is ever placed in heartbeat metadata.
-			// Field absence means the optional cache is disabled.
-			if regionalCacheClient != nil {
-				m := regionalCacheClient.Snapshot()
-				body["regionalCache"] = map[string]uint64{
-					"hits": m.Hits, "misses": m.Misses, "errors": m.Errors,
-					"circuitSkips": m.CircuitSkips, "bytesRead": m.BytesRead,
-					"fillsQueued": m.FillsQueued, "fillsStored": m.FillsStored,
-					"fillsCoalesced": m.FillsCoalesced,
-					"fillsDropped":   m.FillsDropped, "fillErrors": m.FillErrors,
-					"fillsSuppressed": m.FillsSuppressed,
-					"corruptions":     m.Corruptions, "slowResponses": m.SlowResponses,
-					"runnerUpHits": m.RunnerUpHits, "readRepairs": m.ReadRepairs,
-					"fillsRedirected": m.FillsRedirected,
-					"secondCopies":    m.SecondCopies, "secondCopyErrors": m.SecondCopyErrors,
-				}
+			// /dev POPULATION. One readdir; reported so the CP can cordon a
+			// host whose device tree has decayed.
+			//
+			// PROD 2026-08-06, node-4: /dev fell to TEN entries against 216 on
+			// its two healthy rack-mates. podman lost /dev/null mid-build
+			// ("open /dev/null: no such file or directory"), a customer's
+			// template build produced no output for 45 minutes and was
+			// terminalized, and systemctl failed so the host silently lost its
+			// cgroup isolation (vmSlice true→false). It kept serving and kept
+			// taking new work throughout.
+			//
+			// The existing capability guard could not see it: it probes TAP and
+			// kvm, and BOTH of those nodes get recreated on demand — /dev/null,
+			// /dev/kvm and /dev/net/tun all carried timestamps from minutes
+			// earlier. So the guard passed on a host that was 95% gone. The
+			// COUNT is what discriminates, and it is nearly free to collect.
+			//
+			// Reported raw, with no threshold here: the CP decides, so the
+			// judgement can be tuned without rolling the fleet. A CP that never
+			// sees this key must treat it as UNKNOWN, never as degraded.
+			if ents, err := os.ReadDir("/dev"); err == nil {
+				body["devEntries"] = len(ents)
 			}
-			// Org-secret DELIVERY capability. Every beat, because this is the
-			// one advertisement that must be able to go DOWN: the CP writes
-			// hosts.secret_policy_v from it verbatim (absent ⇒ 0), so a host
-			// that loses the datapath — rolled back binary, or a restart where
-			// boot hardening now fails — stops attracting credential-bearing
-			// sandboxes within one beat instead of keeping a latched value that
-			// no longer describes it. One small int; sent unconditionally so
-			// that "the field is missing" only ever means "the agent predates
-			// it", never "this beat happened to omit it".
-			advertisedSecretsV := secretsCapability()
-			body["secretsV"] = advertisedSecretsV
-			// Quarantine-reader contract, on every beat and unconditionally.
-			// The CP writes hosts.cas_trash_v from this field with absent ⇒ 0,
-			// so a beat that omitted it would retract the capability and stall
-			// the fleet's chunk sweep until the next one that carried it.
-			body["casTrashV"] = cas.TrashWireVersion
-			// Unarchive-reader contract, on every beat and unconditionally, for the
-			// reason above it: the CP writes hosts.unarchive_refs_v with absent => 0,
-			// so a beat that omitted it would retract the capability and stall the
-			// tarball reaper until the next beat that carried it.
-			body["unarchiveRefsV"] = UnarchiveRefsWireVersion
-			// Volumes: unconditional, a missing field reads as 0 (same discipline
-			// as casTrashV). The CP places mounts and gateways only on volV>=1
-			// hosts whose fingerprint matches the volume's storage.
-			volBeatFields(body)
-			body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
-			// Which executors this host can run, for the CP's placement gate.
-			// Unconditional, same discipline as secretsV and casTrashV above: a
-			// field that is sometimes present would make "absent" ambiguous
-			// between "old agent" and "this beat omitted it", and the CP reads
-			// absent as "microVM", so the ambiguity would be silent.
-			body["runnerKinds"] = advertisedRunnerKinds()
-			// Same idea for the OTHER cross-host path: whether this host can ssh
-			// to a peer, which is what the rsync transfer fallback needs. The
-			// agent has no peer list to probe unprompted, so this reports the
-			// LAST real probe (taken on the first transfer to a given target).
-			// During the 2026-07-21 incident this was false on every prod host
-			// (root login disallowed) and nobody found out until 684 transfers
-			// had failed; now the first failure publishes the fact to the fleet
-			// instead of only to a log line.
-			if ok, known := lastSSHProbe(); known {
-				body["transferSsh"] = ok
+			// Snapshot-template inventory for the warm-pool provisioner.
+			// Without this, the CP can't tell whether a host has built
+			// e.g. warm-base-256 yet — it would enqueue restore_clone on
+			// any candidate, causing failed-start when the snapshot
+			// isn't there. From presenceRefreshLoop's latest scan.
+			if st := latestSnapTemplates.Load(); st != nil {
+				body["snapshotTemplates"] = *st
 			}
-			// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
-			// to read /proc/stat) and gives the CP a number it can alert on
-			// without needing per-host Prometheus scraping. Sent every tick
-			// because it's tiny (one int) and rapidly-changing.
-			if pct, steal, loadAvg, ok := readCPUUsedAndStealPct(); ok {
-				body["cpuUsedPct"] = pct
-				body["cpuStealPct"] = steal
-				body["loadAvg1"] = loadAvg
+			// Where this host's CAS chunks came from (L1 / L2 / S3 / trash)
+			// plus L2 request outcomes, cumulative since the agent started.
+			// The CP diffs consecutive beats into hourly rows, using
+			// agentInstanceId to spot a restart, so a dropped beat loses
+			// nothing. Separate from `regionalCache` above: that is the L2
+			// client's own view (no L1/S3 split, no timeout split).
+			// Absent when S3 is off — no data, never zero.
+			if casMat != nil {
+				body["casTierTotals"] = cas.TierTotalsSnapshot()
 			}
-			// I/O pressure, same cadence and same reason as cpuUsedPct above:
-			// one number, so the CP can NAME a host's state instead of
-			// inferring it. Omitted (never zero) when /proc/pressure/io is
-			// unreadable — see readIOPressure.
-			if psi, ok := readIOPressure(); ok {
-				body["ioPressurePct"] = psi
+		}
+		// Storage panel from presenceRefreshLoop's latest scan, with total
+		// and free from one statfs on every beat: the CP's placement gate
+		// and disk cordon read them, and a 5-minute-old reading let a
+		// filling host keep taking sandboxes.
+		if du := heartbeatDiskUsage(); du != nil {
+			body["diskUsage"] = *du
+		}
+		// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
+		// 6th tick (~30 s) so the CP can detect a guest going ENOSPC well
+		// before in-VM SQLite/log writers start failing. Cheap (one
+		// vsock RPC per running VM, single statfs syscall on the other
+		// side) but we still cap concurrency to avoid hammering CH's
+		// vsock buffer when a host has hundreds of VMs.
+		vmDiskEveryN := 6
+		if v := os.Getenv("PT_VM_DISK_TICKS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				vmDiskEveryN = n
 			}
-			// The RAM analogue, and for the same reason cpuUsedPct exists: it is
-			// the only signal that distinguishes "sold a lot of tickets"
-			// (ram_allocated vs ramAllocRatio) from "passengers actually flying".
-			// Same tick cadence and same cost — one float, one /proc read.
-			// Absent, never 0, when it can't be measured (see memUsedPctFrom).
-			// The CP reads it as metadata.mem_used_pct in hostHealthGate().
-			if pct, ok := readMemUsedPct(); ok {
-				body["memUsedPct"] = pct
+		}
+		if tick%vmDiskEveryN == 0 && len(owned) > 0 {
+			type sbxDiskEntry struct {
+				SandboxID  string `json:"sandboxId"`
+				TotalBytes int64  `json:"totalBytes"`
+				AvailBytes int64  `json:"availBytes"`
+				UsedPct    int    `json:"usedPct"`
 			}
-			// The VM slice measured against ITS OWN limit (see vmSliceMemPctFrom). The
-			// host number above also carries hugetlb, host services and the kernel, so it
-			// reaches the CP's refuse line only after pt-vms.slice is already past
-			// MemoryHigh, where every tenant stalls. Omitted when unmeasurable.
-			if pct, ok := readVMSliceMemPct(); ok {
-				body["vmSliceMemPct"] = pct
+			// Per-sandbox guest-agent liveness (advisory). The disk RPC below is a
+			// vsock round-trip to the in-VM agent, so its success IS a liveness probe
+			// — reuse it. Closes the "state=running but exec→504, agent dead" blind
+			// spot: the CP exposes agent_ready so a wedged guest is visible. Fail-open
+			// — NEVER used to flip state (a transient 2s vsock miss must not kill a VM).
+			type sbxAgentEntry struct {
+				SandboxID     string `json:"sandboxId"`
+				Ready         bool   `json:"ready"`
+				RuntimeReady  *bool  `json:"runtimeReady,omitempty"`
+				RuntimeReason string `json:"runtimeReason,omitempty"`
 			}
-			if tick%6 == 0 {
-				// diskJailDirs is filled at send time, against the same owned
-				// set the beat reports.
-				// Template-presence snapshot for placement and the admin
-				// dashboard's topology view. Read from presenceRefreshLoop's
-				// latest scan, never scanned here: the chunk cache it reports
-				// on holds millions of files. Sent under `templatePresence` to
-				// keep the top-level heartbeat shape untouched for older CPs.
-				if p := latestPresence.Load(); p != nil {
-					body["templatePresence"] = *p
-				}
-				// Per-VM cgroup isolation state. Near-immutable, so it rides the
-				// 30s branch. everDegraded/uncappedVMs are sticky: scopes are
-				// assigned at spawn and never re-parented, so a VM launched while
-				// the slice was missing stays uncapped for its whole life.
-				// A CP that never sees this key must treat it as UNKNOWN, never
-				// as degraded (older agents send nothing).
-				lm, everDegraded, uncapped := currentLaunchMode()
-				body["cgroupIsolation"] = map[string]any{
-					"vmSlice":      lm.VMSlice,
-					"buildSlice":   lm.BuildSlice,
-					"reason":       lm.Reason,
-					"everDegraded": everDegraded,
-					"uncappedVMs":  uncapped,
-				}
-				// /dev POPULATION. One readdir; reported so the CP can cordon a
-				// host whose device tree has decayed.
-				//
-				// PROD 2026-08-06, node-4: /dev fell to TEN entries against 216 on
-				// its two healthy rack-mates. podman lost /dev/null mid-build
-				// ("open /dev/null: no such file or directory"), a customer's
-				// template build produced no output for 45 minutes and was
-				// terminalized, and systemctl failed so the host silently lost its
-				// cgroup isolation (vmSlice true→false). It kept serving and kept
-				// taking new work throughout.
-				//
-				// The existing capability guard could not see it: it probes TAP and
-				// kvm, and BOTH of those nodes get recreated on demand — /dev/null,
-				// /dev/kvm and /dev/net/tun all carried timestamps from minutes
-				// earlier. So the guard passed on a host that was 95% gone. The
-				// COUNT is what discriminates, and it is nearly free to collect.
-				//
-				// Reported raw, with no threshold here: the CP decides, so the
-				// judgement can be tuned without rolling the fleet. A CP that never
-				// sees this key must treat it as UNKNOWN, never as degraded.
-				if ents, err := os.ReadDir("/dev"); err == nil {
-					body["devEntries"] = len(ents)
-				}
-				// Snapshot-template inventory for the warm-pool provisioner.
-				// Without this, the CP can't tell whether a host has built
-				// e.g. warm-base-256 yet — it would enqueue restore_clone on
-				// any candidate, causing failed-start when the snapshot
-				// isn't there. From presenceRefreshLoop's latest scan.
-				if st := latestSnapTemplates.Load(); st != nil {
-					body["snapshotTemplates"] = *st
-				}
-				// Where this host's CAS chunks came from (L1 / L2 / S3 / trash)
-				// plus L2 request outcomes, cumulative since the agent started.
-				// The CP diffs consecutive beats into hourly rows, using
-				// agentInstanceId to spot a restart, so a dropped beat loses
-				// nothing. Separate from `regionalCache` above: that is the L2
-				// client's own view (no L1/S3 split, no timeout split).
-				// Absent when S3 is off — no data, never zero.
-				if casMat != nil {
-					body["casTierTotals"] = cas.TierTotalsSnapshot()
-				}
+			type sbxProbe struct {
+				disk  *sbxDiskEntry
+				agent sbxAgentEntry
 			}
-			// Storage panel from presenceRefreshLoop's latest scan, with total
-			// and free from one statfs on every beat: the CP's placement gate
-			// and disk cordon read them, and a 5-minute-old reading let a
-			// filling host keep taking sandboxes.
-			if du := heartbeatDiskUsage(); du != nil {
-				body["diskUsage"] = *du
-			}
-			// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
-			// 6th tick (~30 s) so the CP can detect a guest going ENOSPC well
-			// before in-VM SQLite/log writers start failing. Cheap (one
-			// vsock RPC per running VM, single statfs syscall on the other
-			// side) but we still cap concurrency to avoid hammering CH's
-			// vsock buffer when a host has hundreds of VMs.
-			vmDiskEveryN := 6
-			if v := os.Getenv("PT_VM_DISK_TICKS"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					vmDiskEveryN = n
-				}
-			}
-			if tick%vmDiskEveryN == 0 && len(owned) > 0 {
-				type sbxDiskEntry struct {
-					SandboxID  string `json:"sandboxId"`
-					TotalBytes int64  `json:"totalBytes"`
-					AvailBytes int64  `json:"availBytes"`
-					UsedPct    int    `json:"usedPct"`
-				}
-				// Per-sandbox guest-agent liveness (advisory). The disk RPC below is a
-				// vsock round-trip to the in-VM agent, so its success IS a liveness probe
-				// — reuse it. Closes the "state=running but exec→504, agent dead" blind
-				// spot: the CP exposes agent_ready so a wedged guest is visible. Fail-open
-				// — NEVER used to flip state (a transient 2s vsock miss must not kill a VM).
-				type sbxAgentEntry struct {
-					SandboxID     string `json:"sandboxId"`
-					Ready         bool   `json:"ready"`
-					RuntimeReady  *bool  `json:"runtimeReady,omitempty"`
-					RuntimeReason string `json:"runtimeReason,omitempty"`
-				}
-				type sbxProbe struct {
-					disk  *sbxDiskEntry
-					agent sbxAgentEntry
-				}
-				const concurrency = 8
-				sem := make(chan struct{}, concurrency)
-				results := make(chan sbxProbe, len(owned))
-				var wg sync.WaitGroup
-				for _, sid := range owned {
-					wg.Add(1)
-					sem <- struct{}{}
-					go func(id string) {
-						defer wg.Done()
-						defer func() { <-sem }()
-						// Liveness via ping (universal across agent versions); disk via
-						// disk_stats (best-effort — older baked agents lack the op).
-						alive, d, runtimeReady, runtimeReason := guestProbe(id)
-						if alive {
-							markBootReady(id) // a live box is permanently watchdog-exempt
-						}
-						pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive, RuntimeReady: runtimeReady, RuntimeReason: runtimeReason}}
-						if d != nil {
-							pr.disk = &sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
-						}
-						results <- pr
-					}(sid)
-				}
-				wg.Wait()
-				close(results)
-				out := make([]sbxDiskEntry, 0, len(owned))
-				agents := make([]sbxAgentEntry, 0, len(owned))
-				for r := range results {
-					if r.disk != nil {
-						out = append(out, *r.disk)
+			const concurrency = 8
+			sem := make(chan struct{}, concurrency)
+			results := make(chan sbxProbe, len(owned))
+			var wg sync.WaitGroup
+			for _, sid := range owned {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(id string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					// Liveness via ping (universal across agent versions); disk via
+					// disk_stats (best-effort — older baked agents lack the op).
+					alive, d, runtimeReady, runtimeReason := guestProbe(id)
+					if alive {
+						markBootReady(id) // a live box is permanently watchdog-exempt
 					}
-					agents = append(agents, r.agent)
+					pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive, RuntimeReady: runtimeReady, RuntimeReason: runtimeReason}}
+					if d != nil {
+						pr.disk = &sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
+					}
+					results <- pr
+				}(sid)
+			}
+			wg.Wait()
+			close(results)
+			out := make([]sbxDiskEntry, 0, len(owned))
+			agents := make([]sbxAgentEntry, 0, len(owned))
+			for r := range results {
+				if r.disk != nil {
+					out = append(out, *r.disk)
 				}
-				body["sandboxDiskStats"] = out
-				body["sandboxAgentReady"] = agents
+				agents = append(agents, r.agent)
+			}
+			body["sandboxDiskStats"] = out
+			body["sandboxAgentReady"] = agents
 
-				// Per-sandbox host-side resource usage, read straight from the
-				// VM's cgroup v2 scope (cpu.stat usage_usec = cumulative CPU-µs
-				// the VM burned on the host; memory.current = bytes resident).
-				// Pure local file reads — no guest RPC — so we do it inline on
-				// the same 30s cadence. The CP turns cumulative usage_usec into a
-				// live cpu% by delta vs the previous heartbeat's stored value.
-				type sbxResEntry struct {
-					SandboxID       string `json:"sandboxId"`
-					CPUUsageUsec    int64  `json:"cpuUsageUsec"`
-					MemCurrentBytes int64  `json:"memCurrentBytes"`
-					// omitempty: an older CP ignores it, and a newer CP treats
-					// its absence as "unknown limit" — so host and CP can roll
-					// in either order.
-					MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
+			// Per-sandbox host-side resource usage, read straight from the
+			// VM's cgroup v2 scope (cpu.stat usage_usec = cumulative CPU-µs
+			// the VM burned on the host; memory.current = bytes resident).
+			// Pure local file reads — no guest RPC — so we do it inline on
+			// the same 30s cadence. The CP turns cumulative usage_usec into a
+			// live cpu% by delta vs the previous heartbeat's stored value.
+			type sbxResEntry struct {
+				SandboxID       string `json:"sandboxId"`
+				CPUUsageUsec    int64  `json:"cpuUsageUsec"`
+				MemCurrentBytes int64  `json:"memCurrentBytes"`
+				// omitempty: an older CP ignores it, and a newer CP treats
+				// its absence as "unknown limit" — so host and CP can roll
+				// in either order.
+				MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
+			}
+			res := make([]sbxResEntry, 0, len(owned))
+			for _, sid := range owned {
+				cpu, mem, memMax, ok := cgroupResStatsFor(sid)
+				if !ok {
+					continue
 				}
-				res := make([]sbxResEntry, 0, len(owned))
-				for _, sid := range owned {
-					cpu, mem, memMax, ok := cgroupResStatsFor(sid)
-					if !ok {
-						continue
+				res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax})
+			}
+			if len(res) > 0 {
+				body["sandboxResStats"] = res
+			}
+		}
+		// Chunk-warmer: tell CP which templates we've pre-cached chunks
+		// for. CP responds with the list of templates we should still
+		// be warming. Both sides idempotent — if the warmer hasn't
+		// initialized yet (S3 disabled), this is just an empty array.
+		if casWarm != nil {
+			body["warmedTemplates"] = casWarm.Warmed()
+		}
+		// Installed source version, written by install.sh into
+		// /etc/platinum/install-version. Lets the topology view show
+		// drift between hosts (e.g. "h1 git:abc123, h2 git:def456").
+		// Cached after first successful read to avoid the file-stat
+		// every 5 s — the file's content is immutable per install.
+		if v := readInstalledVersion(); v != "" {
+			body["installedVersion"] = v
+		}
+		var resp struct {
+			Stale         []string `json:"stale"`
+			ReapDisk      []string `json:"reapDisk"`
+			ReapTemplates []string `json:"reapTemplates"`
+			Warm          []struct {
+				TemplateID    string `json:"templateId"`
+				ManifestS3Key string `json:"manifestS3Key"`
+				TotalSize     int64  `json:"totalSizeBytes"`
+			} `json:"warm"`
+			// Authoritative keep-set for snapshot-template eviction + manifest
+			// keys for sidecar-less rootfs eviction (see setEvictState). Absent
+			// on older CPs → nil → the sweeps fail-closed (evict nothing new).
+			KeepSnapshots     []string `json:"keepSnapshots"`
+			TemplateManifests []struct {
+				Name          string `json:"name"`
+				ManifestS3Key string `json:"manifestS3Key"`
+			} `json:"templateManifests"`
+			// Org-secrets epoch per sandbox. The heartbeat runs every 5 s
+			// against the lease loop's 15 s, so this is the FASTER
+			// revocation signal: an epoch here that disagrees with the one
+			// a lease was armed under fails condition 4 of the health gate
+			// and the credential is zeroized on the next sweep. Absent on a
+			// CP that predates the feature → nil → the gate falls back to
+			// the epoch the lease itself carried.
+			SecretsEpochs map[string]int64 `json:"secretsEpochs"`
+			// Set when the CP had to cut the feed short. A partial map must not
+			// be read as "these are the only sandboxes with secrets" — past the
+			// cap the same ids fall off every time, so the ones that dropped
+			// would never be leased again.
+			SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
+			RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+			// One L2 node's object sample to check against the local
+			// chunk cache (l2probe.go). Absent on most beats.
+			L2Probe *l2ProbeWire `json:"l2Probe"`
+			// Public keys the volume gateway verifies X-Pt-Vol-Grant with.
+			VolGrantKeys *volGrantKeyring `json:"volGrantKeys"`
+			// Sandbox groups the CP authorises to talk to each other on the
+			// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
+			// unlike SecretsEpochs two fields up where absent means "no
+			// opinion": this drives an ALLOWLIST, so the only safe reading of
+			// silence is "authorise nothing", and an old CP that never sends
+			// the field therefore keeps guest-to-guest traffic dropped —
+			// which is exactly today's behaviour.
+			PeerGroups []peerGroupWire `json:"peerGroups"`
+		}
+		// Capture the owned set at send time. The control plane judges it
+		// against the moment the beat arrives: a running sandbox older than
+		// 60 s that is missing from the list is marked failed-start and its
+		// VM reaped as stale on the next beat (prod 2026-09-16 and
+		// 2026-09-23: healthy VMs created while a beat was still building).
+		var l2ProbeSent *l2ProbeAnswer
+		if a := pendingL2ProbeAnswer(); a != nil {
+			body["l2Probe"] = a
+			l2ProbeSent = a
+		}
+		sendOwned, sendInMap := ownedSandboxSnapshot()
+		ownedAt := time.Now()
+		body["ownedSandboxes"] = sendOwned
+		if tick%6 == 0 {
+			if dirs := jailDirsNotInVMs(sendInMap); len(dirs) > 0 {
+				body["diskJailDirs"] = dirs
+			}
+		}
+		buildMs := time.Since(buildStart).Milliseconds()
+		body["heartbeatBuildMs"] = buildMs
+		body["ownedSandboxesAgeMs"] = time.Since(ownedAt).Milliseconds()
+		if buildMs > 10_000 {
+			log.Printf("[host-agent] WARN heartbeat took %dms to build (tick %d): a probe is stalling the beat", buildMs, tick)
+		}
+		if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+			// A silently dropped heartbeat is indistinguishable from a
+			// healthy agent: the loop keeps ticking, the process keeps
+			// logging everything else, and the only symptom is the host
+			// ageing out to `lost` on the control plane while every other
+			// route from the same process still works. Say it out loud,
+			// rate-limited so a CP outage cannot flood the journal.
+			noteHeartbeatPostFailure(err)
+			requeueL2ProbeAnswer(l2ProbeSent)
+			continue
+		}
+		heartbeatFailureState.Lock()
+		heartbeatFailureState.reason = ""
+		heartbeatFailureState.Unlock()
+		noteAcceptedSecretsCapability(advertisedSecretsV)
+		if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {
+			if err := applyRegionalCacheHeartbeat(regionalCacheClient, regionalCacheHTTPConfig, hostID, region, *resp.RegionalCacheConfig); err != nil {
+				// Retain the last valid client until its signed grant expires. A
+				// malformed/transient CP response must never replace a working
+				// topology, and expiry naturally returns this path to static/S3.
+				log.Printf("[host-agent] regional cache: rejected heartbeat topology: %v", err)
+			} else {
+				volNoteL2Topology(*resp.RegionalCacheConfig)
+			}
+		}
+		volNoteGrantKeys(resp.VolGrantKeys)
+		takeL2Probe(resp.L2Probe)
+		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
+		// Only a CHANGED answer costs a reconcile. A cell ensemble that has
+		// to re-form is the expensive failure mode here (PEERING.md), so the
+		// steady state must be zero nft transactions, not "cheap" ones —
+		// this runs every 5 s forever, on every host.
+		if setPeerGroups(resp.PeerGroups) {
+			reconcilePeerSets()
+		}
+		// Refresh the evictor's keep-list + manifest map. Only overwrite when
+		// the CP actually sent the field (nil = old CP / transient omission),
+		// so a single fieldless response can't blank a good keep-set.
+		if resp.KeepSnapshots != nil || resp.TemplateManifests != nil {
+			var manifests map[string]string
+			if resp.TemplateManifests != nil {
+				manifests = make(map[string]string, len(resp.TemplateManifests))
+				for _, m := range resp.TemplateManifests {
+					if m.Name != "" && m.ManifestS3Key != "" {
+						manifests[m.Name] = m.ManifestS3Key
 					}
-					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax})
-				}
-				if len(res) > 0 {
-					body["sandboxResStats"] = res
 				}
 			}
-			// Chunk-warmer: tell CP which templates we've pre-cached chunks
-			// for. CP responds with the list of templates we should still
-			// be warming. Both sides idempotent — if the warmer hasn't
-			// initialized yet (S3 disabled), this is just an empty array.
-			if casWarm != nil {
-				body["warmedTemplates"] = casWarm.Warmed()
+			setEvictState(resp.KeepSnapshots, manifests)
+		}
+		if casWarm != nil && len(resp.Warm) > 0 {
+			targets := make([]cas.WarmTarget, 0, len(resp.Warm))
+			for _, w := range resp.Warm {
+				targets = append(targets, cas.WarmTarget{
+					TemplateID: w.TemplateID, ManifestS3Key: w.ManifestS3Key, TotalSize: w.TotalSize,
+				})
 			}
-			// Installed source version, written by install.sh into
-			// /etc/platinum/install-version. Lets the topology view show
-			// drift between hosts (e.g. "h1 git:abc123, h2 git:def456").
-			// Cached after first successful read to avoid the file-stat
-			// every 5 s — the file's content is immutable per install.
-			if v := readInstalledVersion(); v != "" {
-				body["installedVersion"] = v
-			}
-			var resp struct {
-				Stale         []string `json:"stale"`
-				ReapDisk      []string `json:"reapDisk"`
-				ReapTemplates []string `json:"reapTemplates"`
-				Warm          []struct {
-					TemplateID    string `json:"templateId"`
-					ManifestS3Key string `json:"manifestS3Key"`
-					TotalSize     int64  `json:"totalSizeBytes"`
-				} `json:"warm"`
-				// Authoritative keep-set for snapshot-template eviction + manifest
-				// keys for sidecar-less rootfs eviction (see setEvictState). Absent
-				// on older CPs → nil → the sweeps fail-closed (evict nothing new).
-				KeepSnapshots     []string `json:"keepSnapshots"`
-				TemplateManifests []struct {
-					Name          string `json:"name"`
-					ManifestS3Key string `json:"manifestS3Key"`
-				} `json:"templateManifests"`
-				// Org-secrets epoch per sandbox. The heartbeat runs every 5 s
-				// against the lease loop's 15 s, so this is the FASTER
-				// revocation signal: an epoch here that disagrees with the one
-				// a lease was armed under fails condition 4 of the health gate
-				// and the credential is zeroized on the next sweep. Absent on a
-				// CP that predates the feature → nil → the gate falls back to
-				// the epoch the lease itself carried.
-				SecretsEpochs map[string]int64 `json:"secretsEpochs"`
-				// Set when the CP had to cut the feed short. A partial map must not
-				// be read as "these are the only sandboxes with secrets" — past the
-				// cap the same ids fall off every time, so the ones that dropped
-				// would never be leased again.
-				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
-				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
-				// One L2 node's object sample to check against the local
-				// chunk cache (l2probe.go). Absent on most beats.
-				L2Probe *l2ProbeWire `json:"l2Probe"`
-				// Public keys the volume gateway verifies X-Pt-Vol-Grant with.
-				VolGrantKeys *volGrantKeyring `json:"volGrantKeys"`
-				// Sandbox groups the CP authorises to talk to each other on the
-				// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
-				// unlike SecretsEpochs two fields up where absent means "no
-				// opinion": this drives an ALLOWLIST, so the only safe reading of
-				// silence is "authorise nothing", and an old CP that never sends
-				// the field therefore keeps guest-to-guest traffic dropped —
-				// which is exactly today's behaviour.
-				PeerGroups []peerGroupWire `json:"peerGroups"`
-			}
-			// Capture the owned set at send time. The control plane judges it
-			// against the moment the beat arrives: a running sandbox older than
-			// 60 s that is missing from the list is marked failed-start and its
-			// VM reaped as stale on the next beat (prod 2026-09-16 and
-			// 2026-09-23: healthy VMs created while a beat was still building).
-			var l2ProbeSent *l2ProbeAnswer
-			if a := pendingL2ProbeAnswer(); a != nil {
-				body["l2Probe"] = a
-				l2ProbeSent = a
-			}
-			sendOwned, sendInMap := ownedSandboxSnapshot()
-			ownedAt := time.Now()
-			body["ownedSandboxes"] = sendOwned
-			if tick%6 == 0 {
-				if dirs := jailDirsNotInVMs(sendInMap); len(dirs) > 0 {
-					body["diskJailDirs"] = dirs
-				}
-			}
-			buildMs := time.Since(buildStart).Milliseconds()
-			body["heartbeatBuildMs"] = buildMs
-			body["ownedSandboxesAgeMs"] = time.Since(ownedAt).Milliseconds()
-			if buildMs > 10_000 {
-				log.Printf("[host-agent] WARN heartbeat took %dms to build (tick %d): a probe is stalling the beat", buildMs, tick)
-			}
-			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
-				// A silently dropped heartbeat is indistinguishable from a
-				// healthy agent: the loop keeps ticking, the process keeps
-				// logging everything else, and the only symptom is the host
-				// ageing out to `lost` on the control plane while every other
-				// route from the same process still works. Say it out loud,
-				// rate-limited so a CP outage cannot flood the journal.
-				noteHeartbeatPostFailure(err)
-				requeueL2ProbeAnswer(l2ProbeSent)
+			casWarm.Enqueue(targets)
+		}
+		for _, sid := range resp.Stale {
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
+			volReapStaleVM(sid)
+		}
+		reaped := 0
+		for _, sid := range resp.ReapDisk {
+			// NEVER delete a jail dir we are actively working in.
+			//
+			// The CP decides what is orphaned from ITS view, and a
+			// restore_clone in flight looks exactly like an orphan to it:
+			// the jail dir exists, config.json is written, but no VM is
+			// live yet. Deleting it mid-restore produced
+			//
+			//   sandbox.restore_clone failed: open …/snap/config.json:
+			//   no such file or directory
+			//
+			// on prod 2026-08-10. The host is the only party that knows
+			// what it is doing right now, so the check belongs here. Skipped
+			// dirs are not lost — the CP re-sends ReapDisk on the next
+			// heartbeat, by which time the command has finished.
+			if sandboxBusy(sid) {
+				log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
 				continue
 			}
-			heartbeatFailureState.Lock()
-			heartbeatFailureState.reason = ""
-			heartbeatFailureState.Unlock()
-			noteAcceptedSecretsCapability(advertisedSecretsV)
-			if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {
-				if err := applyRegionalCacheHeartbeat(regionalCacheClient, regionalCacheHTTPConfig, hostID, region, *resp.RegionalCacheConfig); err != nil {
-					// Retain the last valid client until its signed grant expires. A
-					// malformed/transient CP response must never replace a working
-					// topology, and expiry naturally returns this path to static/S3.
-					log.Printf("[host-agent] regional cache: rejected heartbeat topology: %v", err)
-				} else {
-					volNoteL2Topology(*resp.RegionalCacheConfig)
-				}
+			moved, err := trashJailDir(sid)
+			if err != nil {
+				log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
+				continue
 			}
-			volNoteGrantKeys(resp.VolGrantKeys)
-			takeL2Probe(resp.L2Probe)
-			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
-			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
-			// to re-form is the expensive failure mode here (PEERING.md), so the
-			// steady state must be zero nft transactions, not "cheap" ones —
-			// this runs every 5 s forever, on every host.
-			if setPeerGroups(resp.PeerGroups) {
-				reconcilePeerSets()
+			releaseStoppedIPHold(sid) // the jaildir has left vms/ (or was already gone): no resume, no claim on the address
+			if moved {
+				reaped++
 			}
-			// Refresh the evictor's keep-list + manifest map. Only overwrite when
-			// the CP actually sent the field (nil = old CP / transient omission),
-			// so a single fieldless response can't blank a good keep-set.
-			if resp.KeepSnapshots != nil || resp.TemplateManifests != nil {
-				var manifests map[string]string
-				if resp.TemplateManifests != nil {
-					manifests = make(map[string]string, len(resp.TemplateManifests))
-					for _, m := range resp.TemplateManifests {
-						if m.Name != "" && m.ManifestS3Key != "" {
-							manifests[m.Name] = m.ManifestS3Key
-						}
-					}
-				}
-				setEvictState(resp.KeepSnapshots, manifests)
+		}
+		if reaped > 0 {
+			log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
+		}
+		for _, name := range resp.ReapTemplates {
+			if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
+				continue
 			}
-			if casWarm != nil && len(resp.Warm) > 0 {
-				targets := make([]cas.WarmTarget, 0, len(resp.Warm))
-				for _, w := range resp.Warm {
-					targets = append(targets, cas.WarmTarget{
-						TemplateID: w.TemplateID, ManifestS3Key: w.ManifestS3Key, TotalSize: w.TotalSize,
-					})
-				}
-				casWarm.Enqueue(targets)
+			if err := os.RemoveAll(filepath.Join(dataRoot, "templates", name)); err != nil {
+				log.Printf("[host-agent] heartbeat: reap-template %s failed: %v", name, err)
 			}
-			for _, sid := range resp.Stale {
-				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-				volReapStaleVM(sid)
-			}
-			reaped := 0
-			for _, sid := range resp.ReapDisk {
-				// NEVER delete a jail dir we are actively working in.
-				//
-				// The CP decides what is orphaned from ITS view, and a
-				// restore_clone in flight looks exactly like an orphan to it:
-				// the jail dir exists, config.json is written, but no VM is
-				// live yet. Deleting it mid-restore produced
-				//
-				//   sandbox.restore_clone failed: open …/snap/config.json:
-				//   no such file or directory
-				//
-				// on prod 2026-08-10. The host is the only party that knows
-				// what it is doing right now, so the check belongs here. Skipped
-				// dirs are not lost — the CP re-sends ReapDisk on the next
-				// heartbeat, by which time the command has finished.
-				if sandboxBusy(sid) {
-					log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
-					continue
-				}
-				moved, err := trashJailDir(sid)
-				if err != nil {
-					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
-					continue
-				}
-				releaseStoppedIPHold(sid) // the jaildir has left vms/ (or was already gone): no resume, no claim on the address
-				if moved {
-					reaped++
-				}
-			}
-			if reaped > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
-			}
-			for _, name := range resp.ReapTemplates {
-				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
-					continue
-				}
-				if err := os.RemoveAll(filepath.Join(dataRoot, "templates", name)); err != nil {
-					log.Printf("[host-agent] heartbeat: reap-template %s failed: %v", name, err)
-				}
-			}
-			if n := len(resp.ReapTemplates); n > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphaned template dir(s)", n)
-			}
+		}
+		if n := len(resp.ReapTemplates); n > 0 {
+			log.Printf("[host-agent] heartbeat: reaped %d orphaned template dir(s)", n)
 		}
 	}
 }

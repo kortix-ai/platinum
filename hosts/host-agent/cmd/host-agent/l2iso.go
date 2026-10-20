@@ -662,6 +662,10 @@ func isPeerMember(sandboxID string) bool {
 	return false
 }
 
+// heartbeatWake asks heartbeatLoop for a beat now, off its 5 s tick. Buffered 1
+// with a non-blocking send, like peerReconcileWake: a burst is one extra beat.
+var heartbeatWake = make(chan struct{}, 1)
+
 // peerGroupsEqual compares two wire answers exactly, including member ORDER.
 // The CP sorts before sending precisely so this comparison is stable; treating
 // a reordering as a change would rewrite nft elements on a beat that decided
