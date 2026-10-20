@@ -124,7 +124,11 @@ else
 fi
 
 echo "== the cron trigger ran once per minute across the fleet, the stop and the crash included"
-python3 - "$(get 0 /t/fleet/cron)" <<'EOF' || FAILED=1
+# A fast run reaches here inside three minutes: wait for three occurrences.
+for _ in $(seq 1 40); do
+  C=$(get 0 /t/fleet/cron); [ "$(echo "$C" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo 0)" -ge 3 ] && break; sleep 5
+done
+python3 - "$C" <<'EOF' || FAILED=1
 import json, sys
 t = {int(k): v for k, v in json.loads(sys.argv[1]).items()}
 mins = sorted(t)
