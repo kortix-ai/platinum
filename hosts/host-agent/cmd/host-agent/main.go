@@ -5211,6 +5211,14 @@ func handle(ctx context.Context, c hostCommand) {
 	post := func() error {
 		return postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 	}
+	// Once the CP has the new state, a cell's peers learn it on this host's
+	// next beat: ask for that beat now (beatEarlyForCell). A no-op for every
+	// microVM and for a completion that carries no state.
+	delivered := func() {
+		if sid, _ := stateUpdate["sandboxId"].(string); sid != "" {
+			beatEarlyForCell(sid)
+		}
+	}
 	var cerr error
 	for attempt, backoff := 0, 500*time.Millisecond; attempt < 4; attempt, backoff = attempt+1, backoff*2 {
 		if cerr = post(); cerr == nil {
@@ -5218,7 +5226,9 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		time.Sleep(backoff)
 	}
-	if cerr != nil {
+	if cerr == nil {
+		delivered()
+	} else {
 		// The control plane is down for longer than the retries above (a
 		// restart): keep resending in the background. A completion that
 		// never lands leaves the row in_progress until its visibility
@@ -5231,6 +5241,7 @@ func handle(ctx context.Context, c hostCommand) {
 				log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, err)
 			} else {
 				log.Printf("[host-agent] complete delivered late cmd=%s op=%s", c.ID, c.Op)
+				delivered()
 			}
 		}()
 	}

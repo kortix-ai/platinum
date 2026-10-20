@@ -115,3 +115,82 @@ func TestEveryBootPathWakesThePeerReconcile(t *testing.T) {
 		t.Fatal("nothing consumes peerReconcileWake: every wake is dropped")
 	}
 }
+
+func drainHeartbeatWake() bool {
+	select {
+	case <-heartbeatWake:
+		return true
+	default:
+		return false
+	}
+}
+
+// A cell's state change is delivered on this host's next beat; that beat is
+// asked for now. Every other sandbox on the host waits for the tick: a beat is
+// a full build, and microVM lifecycle is every create, stop and start here.
+func TestACellStateChangeAsksForABeatNow(t *testing.T) {
+	resetCellS3(t)
+	drainHeartbeatWake()
+	t.Cleanup(func() { drainHeartbeatWake() })
+
+	if beatEarlyForCell("sbx_VM") || drainHeartbeatWake() {
+		t.Fatal("a microVM's completion asked for an early beat")
+	}
+	if beatEarlyForCell("") || drainHeartbeatWake() {
+		t.Fatal("a completion with no sandbox asked for an early beat")
+	}
+
+	// Started: the host minted the cell's storage identity at boot.
+	if _, err := mintCellS3Identity("sbx_STARTED", "org_1", "10.42.0.31"); err != nil {
+		t.Fatal(err)
+	}
+	if !beatEarlyForCell("sbx_STARTED") || !drainHeartbeatWake() {
+		t.Fatal("a cell that finished starting did not ask for a beat")
+	}
+
+	// Stopped: the identity is gone by completion time; the stop named the runtime.
+	noteStopRuntime("sbx_STOPPED", "cell")
+	t.Cleanup(func() { noteStopRuntime("sbx_STOPPED", "") })
+	if !beatEarlyForCell("sbx_STOPPED") || !drainHeartbeatWake() {
+		t.Fatal("a cell that finished stopping did not ask for a beat")
+	}
+
+	// Deleted while running: no identity, no stop hint, but a group names it.
+	setPeerGroupsForTest(t, []peerGroupWire{{ID: "org_1/workers/w", Sandboxes: []string{"sbx_DELETED", "sbx_STARTED"}}})
+	if !beatEarlyForCell("sbx_DELETED") || !drainHeartbeatWake() {
+		t.Fatal("a peer member's completion did not ask for a beat")
+	}
+
+	// Coalesced and never blocking: a burst of completions is one beat.
+	beatEarlyForCell("sbx_STARTED")
+	beatEarlyForCell("sbx_STOPPED")
+	beatEarlyForCell("sbx_DELETED")
+	if !drainHeartbeatWake() || drainHeartbeatWake() {
+		t.Fatal("a burst of completions queued other than exactly one beat")
+	}
+}
+
+// The wiring, which needs a control plane to exercise: the beat loop takes the
+// wake, and the completion asks for it only AFTER the CP has the new state —
+// a beat sent before the completion lands is answered with the old group.
+func TestACellCompletionIsDeliveredOnTheNextBeat(t *testing.T) {
+	src := srcOf(t, "main.go")
+	loop := src[strings.Index(src, "func heartbeatLoop("):]
+	loop = loop[:strings.Index(loop, "\n}\n")]
+	if !strings.Contains(loop, "case <-t.C:\n\t\tcase <-heartbeatWake:\n") {
+		t.Fatal("heartbeatLoop does not beat on heartbeatWake: every early beat is dropped")
+	}
+	h := src[strings.Index(src, "func handle("):]
+	h = h[:strings.Index(h, "\n}\n")]
+	retry := strings.Index(h, "if cerr = post(); cerr == nil {")
+	wake := strings.Index(h, "if cerr == nil {\n\t\tdelivered()\n")
+	if retry < 0 || wake < 0 || wake < retry {
+		t.Fatal("handle() must ask for the early beat once the completion POST has succeeded, not before")
+	}
+	if !strings.Contains(h, "complete delivered late cmd=%s op=%s\", c.ID, c.Op)\n\t\t\t\tdelivered()") {
+		t.Fatal("a completion delivered late never asks for its beat")
+	}
+	if !strings.Contains(h, "beatEarlyForCell(sid)") {
+		t.Fatal("delivered() no longer goes through beatEarlyForCell's cell gate")
+	}
+}

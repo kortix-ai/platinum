@@ -666,6 +666,33 @@ func isPeerMember(sandboxID string) bool {
 // with a non-blocking send, like peerReconcileWake: a burst is one extra beat.
 var heartbeatWake = make(chan struct{}, 1)
 
+// beatEarlyForCell is the DELIVERY half of the CP dropping its group cache.
+//
+// A cell's start or stop completion drops the CP's peer-group cache, so the
+// next beat carries the new group — but the next beat is 0-5 s away. Measured
+// on dev after #1778: a restarted cell's neighbour reached it 2.2, 5.4, 2.3 and
+// 2.3 s after it ran, every second of it the ensemble acking through the bucket.
+// Peers share a host (PEERING.md), so the beat that delivers the change is THIS
+// host's own, and it can be had as soon as the completion has landed.
+//
+// The stop direction matters as much: cell_stop.go picks handoff or preserve
+// from the last group heard, so a neighbour that stops inside that window
+// waits out a 15 s handoff to a peer that is already gone.
+//
+// Only for a cell, or a sandbox a group names: a beat is a full build, and
+// every microVM create, stop and start on the host must not cost one. Call it
+// once the CP has taken the completion. Reports whether it woke the loop.
+func beatEarlyForCell(sandboxID string) bool {
+	if sandboxID == "" || !(stopsDiskOnly(sandboxID) || isPeerMember(sandboxID)) {
+		return false
+	}
+	select {
+	case heartbeatWake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
 // peerGroupsEqual compares two wire answers exactly, including member ORDER.
 // The CP sorts before sending precisely so this comparison is stable; treating
 // a reordering as a change would rewrite nft elements on a beat that decided
