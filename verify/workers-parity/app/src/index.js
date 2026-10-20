@@ -212,7 +212,7 @@ export class Probe extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/alarm/arm") {
-      await this.ctx.storage.setAlarm(Date.now() + 2000);
+      await this.ctx.storage.setAlarm(Date.now() + Number(url.searchParams.get("ms") ?? 2000));
       return Response.json({ armed: await this.ctx.storage.getAlarm() });
     }
     if (url.pathname === "/alarm/state") {
@@ -352,7 +352,7 @@ async function queueStatus(env, run) {
 export class ParityFlow extends WorkflowEntrypoint {
   async run(event, step) {
     const a = await step.do("first", async () => event.payload.start + 1);
-    await step.sleep("nap", "1 second");
+    await step.sleep("nap", event.payload.nap ?? "1 second");
     const b = await step.do("second", { retries: { limit: 2, delay: "1 second" } }, async () => a * 10);
     return { a, b, self: typeof self };
   }
@@ -534,12 +534,12 @@ export default {
       case "/t/loader": return testLoader(env, ctx, run);
       case "/t/web": return testWeb(env);
       case "/t/net": return testNet(env);
-      case "/t/alarm/arm": return env.PROBE.getByName(`alarm-${run}`).fetch("http://do/alarm/arm");
+      case "/t/alarm/arm": return env.PROBE.getByName(`alarm-${run}`).fetch(`http://do/alarm/arm?ms=${url.searchParams.get("ms") ?? 2000}`);
       case "/t/alarm/state": return env.PROBE.getByName(`alarm-${run}`).fetch("http://do/alarm/state");
       case "/t/q/send": return queueSend(env, run, Number(url.searchParams.get("n") ?? 5), url.searchParams.get("fail") === "1");
       case "/t/q/status": return queueStatus(env, run);
       case "/t/wf/create": {
-        const inst = await env.WF.create({ params: { start: 4 } });
+        const inst = await env.WF.create({ params: { start: 4, nap: url.searchParams.get("nap") ?? undefined } });
         return Response.json({ id: inst.id });
       }
       case "/t/wf/status": return Response.json(await (await env.WF.get(url.searchParams.get("id"))).status());
