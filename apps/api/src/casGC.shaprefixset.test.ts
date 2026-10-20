@@ -184,3 +184,42 @@ test('the whole point: it costs a fraction of what the Set did', () => {
   // 5.46 M SHAs (prod's live set) → 2^23 slots = 64 MiB, versus ~760 MiB as strings.
   expect(s.byteLength * (5_460_000 / N)).toBeLessThan(512 * 1024 * 1024);
 });
+
+test('the set never holds a doubled buffer: ~1.125x the distinct count, not up to 4x', () => {
+  // PROD 2026-10-20: the buffer doubled whenever a compaction left it over half
+  // full, so just past 2^27 distinct SHAs it asked for 4 GiB while the 2 GiB
+  // it copied from was still alive — 7.58 GiB of a 10 GiB cgroup, five nights
+  // running. Same shape, scaled down: just past a power of two, with every
+  // SHA referenced twice, the way manifests repeat their base layers.
+  const N = (1 << 20) + 1000;
+  const s = new ShaPrefixSet();
+  for (let r = 0; r < 2; r++) for (let i = 0; i < N; i++) s.add(sha(i));
+  s.seal();
+  expect(s.size).toBe(N);
+  // Exact array + 1/8 slack + the pending batch (1/8 of the set, power of two).
+  expect(s.byteLength).toBeLessThan(N * 8 * 1.5);
+  for (let i = 0; i < N; i += 997) expect(s.has(sha(i))).toBe(true);
+  const p = s.sortedPrefixes();
+  for (let i = 1; i < p.length; i++) if (p[i]! <= p[i - 1]!) throw new Error(`not strictly ascending at ${i}`);
+});
+
+test('merging into the set between seals keeps every earlier SHA', () => {
+  // revalidate() adds to a sealed set and re-seals; the in-place merge from the
+  // back must not overwrite what is already there.
+  const s = new ShaPrefixSet();
+  for (let i = 0; i < 200_000; i += 2) s.add(sha(i));
+  s.seal();
+  for (let i = 1; i < 200_000; i += 2) s.add(sha(i));
+  s.seal();
+  expect(s.size).toBe(200_000);
+  for (let i = 0; i < 200_000; i++) if (!s.has(sha(i))) throw new Error(`lost ${i}`);
+});
+
+test('sortedPrefixes() are the first 16 hex chars as a u64, the L2 liveset format', () => {
+  const s = new ShaPrefixSet();
+  const shas = [sha(3), sha(1), 'ffffffffffffffff' + sha(9).slice(16), '0000000000000001' + sha(8).slice(16)];
+  for (const h of shas) s.add(h);
+  s.seal();
+  const want = shas.map((h) => BigInt('0x' + h.slice(0, 16))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  expect([...s.sortedPrefixes()]).toEqual(want);
+});

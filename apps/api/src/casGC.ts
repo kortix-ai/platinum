@@ -1061,6 +1061,21 @@ export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
 }
 
 /** Where a chunk key's quarantined twin lives. */
+// Release a large typed array's memory now rather than whenever the collector
+// next runs: the sweep's memory guard reads the cgroup, which counts a dead
+// 2 GiB buffer exactly like a live one. No-op where transfer() is missing.
+function detach(a: BigUint64Array): void {
+  try { (a.buffer as any).transfer?.(0); } catch { /* already detached */ }
+}
+
+// ShaPrefixSet keeps u64 prefixes as (hi, lo) u32 pairs in a little-endian view.
+if (new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1) {
+  throw new Error('ShaPrefixSet assumes a little-endian host');
+}
+let PREFIX_HI = 0, PREFIX_LO = 0;
+const cmp = (ah: number, al: number, bh: number, bl: number): number =>
+  ah !== bh ? (ah < bh ? -1 : 1) : al !== bl ? (al < bl ? -1 : 1) : 0;
+
 /**
  * Membership set for hex chunk SHAs, held as sorted 64-bit prefixes.
  *
@@ -1095,31 +1110,47 @@ export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
  * malformed input instead of risking a live chunk being unmatched.
  */
 export class ShaPrefixSet {
+  // [0, n) of buf is the set: sorted, distinct. New prefixes queue in `pend`
+  // and are merged in by flush(); see flush() for why the buffer never doubles.
+  //
+  // Every loop here reads the arrays through Uint32 views, never as BigInt: a
+  // u64 above 2^53 read out of a BigUint64Array is a fresh heap BigInt, so one
+  // merge pass over 150 M entries allocated gigabytes of them, and the old
+  // prefix() built ~32 per SHA added. Element i is (lo = u32[2i], hi = u32[2i+1])
+  // on the little-endian hosts this runs on; only sort() and sortedPrefixes()
+  // see the u64s, and sort() is native.
   private buf = new BigUint64Array(1 << 16);
+  private w = new Uint32Array(this.buf.buffer);
   private n = 0;
+  private pend = new BigUint64Array(1 << 16);
+  private pw = new Uint32Array(this.pend.buffer);
+  private k = 0;
   private sealedAt = -1;
   /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
   private readonly odd = new Set<string>();
 
   /** Bytes this structure holds for its entries — the number the sweep's memory
-   *  budget actually pays. Deterministic (the backing array's length), unlike an
+   *  budget actually pays. Deterministic (the backing arrays' lengths), unlike an
    *  RSS delta, which is whatever the allocator and the collector were doing at
    *  the moment of measurement. */
-  get byteLength(): number { return this.buf.byteLength; }
+  get byteLength(): number { return this.buf.byteLength + this.pend.byteLength; }
 
-  private static prefix(sha: string): bigint | null {
-    if (sha.length !== 64) return null;
-    let v = 0n;
+  // The first 16 hex chars as two u32s, into PREFIX_HI / PREFIX_LO; false for
+  // anything that is not 64 hex chars.
+  private static prefix(sha: string): boolean {
+    if (sha.length !== 64) return false;
+    let hi = 0, lo = 0;
     for (let i = 0; i < 16; i++) {
       const c = sha.charCodeAt(i);
       let d: number;
       if (c >= 48 && c <= 57) d = c - 48;            // 0-9
       else if (c >= 97 && c <= 102) d = c - 87;      // a-f
       else if (c >= 65 && c <= 70) d = c - 55;       // A-F
-      else return null;
-      v = (v << 4n) | BigInt(d);
+      else return false;
+      if (i < 8) hi = ((hi << 4) | d) >>> 0; else lo = ((lo << 4) | d) >>> 0;
     }
-    return v;
+    PREFIX_HI = hi; PREFIX_LO = lo;
+    return true;
   }
 
   add(sha: string): void {
@@ -1128,33 +1159,88 @@ export class ShaPrefixSet {
     // strictly needed — but "any add requires a re-seal" is one invariant to
     // hold in your head instead of two, and the cost is one extra sort.
     this.sealedAt = -1;
-    const p = ShaPrefixSet.prefix(sha);
-    if (p === null) { this.odd.add(sha); return; }
-    if (this.n === this.buf.length) this.compact();
-    this.buf[this.n++] = p;
+    if (!ShaPrefixSet.prefix(sha)) { this.odd.add(sha); return; }
+    if (this.k === this.pend.length) this.flush();
+    this.pw[2 * this.k] = PREFIX_LO;
+    this.pw[2 * this.k + 1] = PREFIX_HI;
+    this.k++;
   }
 
   /**
-   * Sort + dedupe in place. Called on overflow as well as by seal(), so a
-   * manifest set whose chunk REFERENCES far exceed its distinct chunks (the
-   * normal case for CAS — that is the point of it) never grows the buffer past
-   * what the distinct count needs.
+   * Sort + dedupe the pending prefixes and merge them into the set.
+   *
+   * PROD 2026-10-20: the fill used to grow ONE buffer by doubling whenever a
+   * compaction left it over half full. At 149,359 manifests the live set
+   * crossed 2^27 distinct SHAs, the next compaction asked for a 4 GiB array
+   * while the 2 GiB one it was copying from was still alive, and the cgroup
+   * read 7.58 GiB of a 10 GiB limit: five nights of stand-downs at 90% of the
+   * fill, nothing reclaimed. Replayed at that size on Bun 1.4.2 the old code
+   * peaked at 9.74 GiB rss.
+   *
+   * So the set is kept nearly exact. Pending prefixes are merged in place from
+   * the back when the slack holds them, and only when it does not is a new
+   * array allocated, 1/8 larger than needed; the old one is detached on the
+   * spot rather than left for the collector.
+   *
+   * The pending batch scales with the set (1/8 of it, 64 Ki..16 Mi entries),
+   * so the number of merges stays near 8 x references / distinct whatever the
+   * fleet's size.
    */
-  private compact(): void {
-    const a = this.buf.subarray(0, this.n);
-    a.sort();
-    let w = 0;
-    for (let r = 0; r < a.length; r++) if (r === 0 || a[r] !== a[r - 1]) a[w++] = a[r]!;
-    this.n = w;
-    // Still nearly full after deduping → genuinely that many distinct SHAs.
-    if (this.n > (this.buf.length >>> 1)) {
-      const bigger = new BigUint64Array(this.buf.length * 2);
-      bigger.set(this.buf.subarray(0, this.n));
-      this.buf = bigger;
+  private flush(): void {
+    const k = this.k;
+    this.k = 0;
+    if (k > 0) {
+      this.pend.subarray(0, k).sort();
+      const p = this.pw;
+      let u = 0;
+      for (let r = 0; r < k; r++) {
+        if (u > 0 && p[2 * r] === p[2 * u - 2] && p[2 * r + 1] === p[2 * u - 1]) continue;
+        p[2 * u] = p[2 * r]!; p[2 * u + 1] = p[2 * r + 1]!; u++;
+      }
+      const n = this.n, b = this.w;
+      // How many pending prefixes are not already in the set.
+      let m = 0;
+      for (let i = 0, j = 0; j < u;) {
+        const c = i < n ? cmp(b[2 * i + 1]!, b[2 * i]!, p[2 * j + 1]!, p[2 * j]!) : 1;
+        if (c < 0) i++;
+        else { if (c > 0) m++; else i++; j++; }
+      }
+      if (m > 0) {
+        let dbuf = this.buf, d = b;
+        if (n + m > this.buf.length) {
+          dbuf = new BigUint64Array(n + m + Math.max((n + m) >>> 3, 1 << 16));
+          d = new Uint32Array(dbuf.buffer);
+        }
+        // Merge from the back: the write cursor never overtakes the read one,
+        // so this is safe in place and equally right into a fresh array.
+        let i = n - 1, j = u - 1, w = n + m - 1;
+        while (j >= 0) {
+          const c = i >= 0 ? cmp(b[2 * i + 1]!, b[2 * i]!, p[2 * j + 1]!, p[2 * j]!) : -1;
+          if (c >= 0) {
+            d[2 * w] = b[2 * i]!; d[2 * w + 1] = b[2 * i + 1]!; w--; i--;
+            if (c === 0) j--;
+          } else {
+            d[2 * w] = p[2 * j]!; d[2 * w + 1] = p[2 * j + 1]!; w--; j--;
+          }
+        }
+        if (dbuf !== this.buf) {
+          d.set(b.subarray(0, 2 * (i + 1)));
+          const old = this.buf;
+          this.buf = dbuf; this.w = d;
+          detach(old);
+        }
+        this.n = n + m;
+      }
+    }
+    const want = Math.min(1 << 24, Math.max(1 << 16, 2 ** Math.ceil(Math.log2(Math.max(1, this.n >>> 3)))));
+    if (want !== this.pend.length) {
+      detach(this.pend);
+      this.pend = new BigUint64Array(want);
+      this.pw = new Uint32Array(this.pend.buffer);
     }
   }
 
-  seal(): void { this.compact(); this.sealedAt = this.n; }
+  seal(): void { this.flush(); this.sealedAt = this.n; }
 
   /** The sealed set's prefixes, ascending and distinct — a view, not a copy.
    *  The L2 liveset is exactly this array (cacheLiveset.ts). */
@@ -1170,14 +1256,14 @@ export class ShaPrefixSet {
       throw new Error('ShaPrefixSet.has() before seal() — the live set is not sorted, every chunk would read as an orphan');
     }
     if (this.odd.size && this.odd.has(sha)) return true;
-    const p = ShaPrefixSet.prefix(sha);
-    if (p === null) return false;
-    let lo = 0, hi = this.n - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const v = this.buf[mid]!;
-      if (v === p) return true;
-      if (v < p) lo = mid + 1; else hi = mid - 1;
+    if (!ShaPrefixSet.prefix(sha)) return false;
+    const hi = PREFIX_HI, lo = PREFIX_LO, b = this.w;
+    let l = 0, h = this.n - 1;
+    while (l <= h) {
+      const mid = (l + h) >>> 1;
+      const c = cmp(b[2 * mid + 1]!, b[2 * mid]!, hi, lo);
+      if (c === 0) return true;
+      if (c < 0) l = mid + 1; else h = mid - 1;
     }
     return false;
   }
