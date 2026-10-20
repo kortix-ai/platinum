@@ -72,7 +72,16 @@ const BenchCharts=(()=>{
     svg+=`<path d="M${L},${T}V${T+ih}H${W-R}" fill="none" stroke="#52525b" stroke-width="1" shape-rendering="crispEdges"/>`;
     for(const v of ticks){const y=Y(v).toFixed(1);svg+=`<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="#27272a" stroke-width="1" shape-rendering="crispEdges"/><text x="${L-8}" y="${+y+4}" fill="#a1a1aa" font-size="11" text-anchor="end">${fv(v)}</text>`;}
     for(let i=0;i<=2;i++){const t=t0+(t1-t0)*i/2;svg+=`<text x="${X(t).toFixed(1)}" y="${H-3}" fill="#a1a1aa" font-size="11" text-anchor="${i===0?'start':i===2?'end':'middle'}">${fmtT(t)}</text>`;}
-    for(const m of o.marks||[]){if(!finite(m.t)||m.t<t0||m.t>t1)continue;const x=X(m.t),right=x>W/2;svg+=`<line x1="${x}" x2="${x}" y1="${T}" y2="${T+ih}" stroke="#71717a" stroke-dasharray="2 3"/><text x="${x+(right?-4:4)}" y="${T+10}" text-anchor="${right?'end':'start'}" fill="#a1a1aa" font-size="10">${esc(m.label)}</text>`;}
+    const markerLanes=[[],[],[]];
+    for(const m of o.marks||[]){
+      if(!finite(m.t)||m.t<t0||m.t>t1)continue;
+      const x=X(m.t),raw=String(m.label||'recorded event'),limit=Math.max(1,Math.floor(iw/6)),label=raw.length>limit?raw.slice(0,limit-1)+'…':raw;
+      const width=Math.min(iw,label.length*6),left=Math.max(L,Math.min(W-R-width,x>W/2?x-4-width:x+4)),end=left+width;
+      const lane=markerLanes.findIndex(boxes=>boxes.every(([a,b])=>end+8<a||left>b+8));
+      svg+=`<g class="tc-event"><title>${esc(raw+' · '+fmtT(m.t))}</title><line x1="${x}" x2="${x}" y1="${T}" y2="${T+ih}" stroke="#71717a" stroke-dasharray="2 3"/>`;
+      if(lane>=0){markerLanes[lane].push([left,end]);svg+=`<text class="tc-event-label" x="${left}" y="${T+10+lane*12}" fill="#a1a1aa" font-size="10">${esc(label)}</text>`;}
+      svg+='</g>';
+    }
     for(const sr of series){let d='',points='',prev=null;
       for(const [t,v] of sr.pts){if(v==null||t<t0||t>t1){prev=null;continue;}const x=X(t).toFixed(1),y=Y(v).toFixed(1);d+=prev==null||t-prev>gap?'M'+x+','+y:'H'+x+'V'+y;points+=`<rect x="${+x-1}" y="${+y-1}" width="2" height="2" fill="${esc(sr.color)}"/>`;prev=t;}
       svg+=`<path d="${d}" fill="none" stroke="${esc(sr.color)}" stroke-width="1" ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin="miter" stroke-linecap="butt" vector-effect="non-scaling-stroke"/>${points}`;
