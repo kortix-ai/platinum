@@ -130,6 +130,10 @@ curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Beare
 
 Query params: `state`, `limit` (default 50, max 200), `offset`, and `paginated=true`. Results are org-scoped.
 
+For `paginated=true`, each region reads its local rows and `total` from one
+database snapshot. Separate pages or regions do not share a snapshot; concurrent
+writes can still move items between successive offset pages.
+
 ## Parent and child sandboxes
 
 A sandbox can be the child of another sandbox. Set `parent_id` at create time. A sandbox without a `parent_id` is a top-level sandbox.

@@ -202,7 +202,7 @@ export const flows: Flow[] = [
     id: "sandbox-lifecycle",
     journey: "Inspect, rename, stop, start, pause, resume, resize, and delete a sandbox",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "lifecycle-races", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live"],
-    edgeCases: ["repeated transition", "transition race", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop"],
+    edgeCases: ["repeated transition", "transition race", "list rows and total share a snapshot during concurrent insert/delete", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop"],
     recorder: dashboard("Sandboxes"),
   },
   {

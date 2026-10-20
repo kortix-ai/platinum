@@ -4534,8 +4534,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
-    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
-      .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset);
+    const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
+      const rows = await connection.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
+        .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset);
+      const total = paginated
+        ? (await connection.execute<{ count: number }>(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`))[0].count
+        : 0;
+      return { rows, total };
+    };
+    // One local MVCC snapshot: a concurrent create/delete cannot change the
+    // total after the rows were read. Release it before template/peer lookups.
+    const { rows, total: localTotal } = paginated
+      ? await db.transaction(readLocalPage, { isolationLevel: 'repeatable read', accessMode: 'read only' })
+      : await readLocalPage(db);
     // Inline-resolve template name for the UI (avoids a separate round-trip per
     // page render). One batched lookup covers the local page or regional prefix.
     if (rows.length) {
@@ -4558,8 +4569,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const page = merged.rows.slice(offset, offset + limit);
       if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map(r => r.region).join(','));
       if (!paginated) return c.json(page);
-      const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
-      const localTotal = Number(count ?? 0);
       const remote = replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
       return c.json({
         rows: page, total: localTotal + remote, offset, limit,
@@ -4569,8 +4578,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     if (!paginated) return c.json(out);
-    const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
-    return c.json({ rows: out, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
+    return c.json({ rows: out, total: localTotal, offset, limit, has_more: offset + rows.length < localTotal });
   })
 
   // GET /v1/sandboxes/:id/children — the direct children of one sandbox.
