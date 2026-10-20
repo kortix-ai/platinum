@@ -604,10 +604,16 @@ background, not a colored edge rail. Refresh has a static beveled border and an
 immediate pressed state without movement. There are no animated transitions,
 smooth scrolling or scroll snapping, and evidence refresh does not jump the page.
 Overview tables grow to fit complete rows and captions rather than subtracting
-an arbitrary height. Long inventory scrollers retain their column headers.
-Coverage gauges use whole discrete blocks (never rounded up to complete);
-missing counts remain unmeasured. Time-series charts use stepped traces,
+an arbitrary height. Table headers remain below the fixed topbar during both
+page and inner-table scrolling. Numeric rails and card rows align across panes.
+Coverage gauges use whole discrete blocks and one-decimal percentages, both
+truncated rather than rounded up to complete; exact counts remain authoritative.
+Missing counts remain unmeasured. Time-series charts use stepped traces,
 square samples and monospace axes while preserving missing-data gaps.
+Fixed-width gauge rails show missing counts as `n/a`, with full unavailable
+labels in their titles; missing data is never rendered as measured zero.
+The case atlas is one Tab stop, with arrow-key and Home/End navigation to every
+case; selection and focus survive evidence repaint.
 
 - **Overview (`/#overview`):** exact cohort counts, eight load outcomes, bounded
   saved failure excerpts, individual case atlas and gated optimization readiness.

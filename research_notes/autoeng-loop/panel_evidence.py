@@ -18,6 +18,11 @@ const BenchEvidence=(()=>{
  const list=x=>Array.isArray(x)?x:[];
  const text=x=>typeof x==='string'?x:'unavailable';
  const count=x=>Number.isInteger(x)&&x>=0?num(x):'unavailable';
+ function meterCount(value){
+  // Keep missing values explicit without widening the aligned chart rail.
+  if(!Number.isSafeInteger(value)||value<0)return 'n/a';
+  return num(value);
+ }
  const notes=x=>list(x).length?'<ul>'+list(x).map(v=>'<li>'+esc(typeof v==='string'?v:'Unrecognized limitation')+'</li>').join('')+'</ul>':'';
  function refs(entry){
   const groups=[['Flow references','flow_refs'],['Suite tiers','suite_tiers'],['Suite references','suite_refs'],['Suite references','suites'],['Evaluation suites','eval_suite_refs'],['Evaluation suites','eval_suites'],['Evaluation profiles','eval_profiles'],['Giga check IDs','check_ids'],['Giga check selectors','check_prefixes'],['Scenario references','scenario_ids']];
@@ -217,7 +222,7 @@ function eligibleObjective(b){
   const measured=Number.isSafeInteger(value)&&value>=0&&Number.isSafeInteger(total)&&total>=0&&value<=total;
   const segments=Number.isSafeInteger(total)&&total>0?Math.min(28,total):28;
   const ratio=measured&&total>0?value/total:null,filled=ratio===null?0:Math.floor(ratio*segments);
-  const scale=ratio===null?(measured?'no definitions':'unmeasured'):num(ratio*100)+'%';
+  const scale=ratio===null?(measured?'empty':'unmeasured'):num(Math.floor(ratio*1000)/10)+'%';
   const description=label+': '+(measured?count(value)+' of '+count(total)+(total>0?' ('+scale+')':'; no defined denominator'):'unmeasured; a missing or invalid count is not zero')+'. Each full block represents '+(measured&&total>0?num(total/segments):'an unavailable number of')+' scale units; partial blocks are not filled.';
   return '<span class=director-meter-wrap role=img aria-label="'+esc(description)+'"><span class="director-meter '+tone+(measured?'':' unmeasured')+'" style="--meter-segments:'+segments+'" aria-hidden=true>'+Array.from({length:segments},(_,index)=>'<i'+(index<filled?' class=filled':'')+'></i>').join('')+'</span><span class=director-meter-scale aria-hidden=true><span>0</span><span>'+scale+'</span><span>'+count(total)+'</span></span></span>';
  }
@@ -236,7 +241,7 @@ function eligibleObjective(b){
   const done=recordedLoads&&loads.every(load=>typeof load.state==='string'&&load.state!=='unavailable')?loads.filter(load=>load.state==='done').length:null;
   const loadPasses=recordedLoads&&loads.every(load=>typeof load.qualified==='boolean')?loads.filter(load=>loadVerdict(load)==='PASS'&&load.qualified===true).length:null;
   const gauges=[['Observed cases',known('executed_cases'),cases,'observed','Observed native variants; execution is not qualification'],['Qualified cases',known('passed_cases'),cases,'mint','Native variants qualified across all required loads'],['Known failures',known('failed_cases'),cases,'coral','Native variants with recorded failures'],['Unproven cases',known('unproven_cases'),cases,'amber','Native variants not qualified across all required loads'],['Completed loads',done,required,'observed','Completed load runs; completion is not qualification'],['Qualified loads',loadPasses,required,'mint','Load runs with a qualified PASS']];
-  const gaugeRows=gauges.map(([label,value,total,tone,description])=>'<div class=director-gauge><span>'+esc(label)+'</span>'+meter(value,total,tone,description)+'<b>'+count(value)+'<span class=dim>/'+count(total)+'</span></b></div>').join('');
+  const gaugeRows=gauges.map(([label,value,total,tone,description])=>'<div class=director-gauge><span>'+esc(label)+'</span>'+meter(value,total,tone,description)+'<b title="'+esc(count(value)+' / '+count(total))+'">'+meterCount(value)+'<span class=dim>/'+meterCount(total)+'</span></b></div>').join('');
   const cohortRows=[['Recorded cohort','<code class=director-clip title="'+esc(text(c.cohort_id))+'">'+esc(text(c.cohort_id))+'</code>'],['Case/load observations',count(known('executed_observations'))+' / '+count(c.required_observations)],['Unexecuted variants',count(blockers.unexecuted_cases)],['Record completeness',esc(blockers.availability||'unavailable')],['File updated',stamp(c.updated_at)],['Source',esc(options.sourceLabel||'Selected evidence source')]];
   const eligible=eligibleObjective(b),scoreRows=[['Comparison',eligible?'<strong class=director-mint>'+num(optimization.metric)+'×</strong>':'<strong class=director-amber>BLOCKED</strong>'],['Objective','worst-load W1 p95'],['Direction','lower · candidate/reference'],['Correctness gate','100% · both pinned arms'],['Decision',esc(optimization.decision_id||'not recorded')],['Statistical claim','not a certified WIN']];
   const loadRows=loads.map(load=>['<a href="'+esc('/loadlab'+(typeof options.sourceId==='string'?'?source='+encodeURIComponent(options.sourceId):'')+(load.run_id?(typeof options.sourceId==='string'?'&':'?')+'run='+encodeURIComponent(load.run_id):'')+'#selected-run')+'">'+esc(load.name||load.id)+'</a>',esc(statusLabel(load.state)),count(load.passed_cases),count(load.failed_cases),count(load.unproven_cases),outcome(loadVerdict(load))]);
@@ -246,23 +251,23 @@ function eligibleObjective(b){
    '<span class=director-diagnostic title="'+esc(text(failure.detail))+'">'+esc(failureSummary(failure.detail))+'</span>'
   ]);
   const inventory=object(b.case_inventory),caseRows=list(inventory.rows).map(object);
-  const atlas=caseRows.length?'<div class=director-atlas role=group aria-label="'+esc('Native case atlas: '+count(caseRows.length)+' linked definitions in inventory order. One square per case; observed execution is not qualification. Recorded failures take precedence.')+'">'+caseRows.map(row=>{
+  const atlas=caseRows.length?'<div class=director-atlas role=group aria-label="'+esc('Native case atlas: '+count(caseRows.length)+' linked definitions in inventory order. One square per case; observed execution is not qualification. Recorded failures take precedence.')+'" aria-description="One Tab stop. Use arrow keys to move between cases, Home or End for the first or last case, and Enter to open its evidence.">'+caseRows.map((row,index)=>{
    const status=nativeStatus(row,b),tone=status==='PASS'?'mint':status==='FAIL'?'coral':row.execution==='observed'?'observed':'unknown';
    const description=row.id+' · '+(status==='PASS'?'qualified across required loads':status==='FAIL'?'failed':'unproven')+' · execution '+(typeof row.execution==='string'?row.execution:'unmeasured');
-   return '<a class="'+tone+'" href="'+esc(viewLink(options,'tests',{test_query:row.id}))+'" title="'+esc(description)+'" aria-label="'+esc(description)+'"></a>';
+   return '<a class="'+tone+'" data-atlas-index="'+index+'" tabindex="'+(index===0?'0':'-1')+'" href="'+esc(viewLink(options,'tests',{test_query:row.id}))+'" title="'+esc(description)+'" aria-label="'+esc(description)+'"></a>';
   }).join('')+'</div>':'<p class=benchmark-empty>Individual case evidence unavailable.</p>';
-  const familyRows=list(b.case_families).map(object).map(family=>'<div class=director-family><span>'+esc(family.name||family.id)+'</span>'+meter(family.executed,family.defined,'observed',(family.name||family.id||'Oracle family')+' observed cases; observation is not qualification')+'<b>'+count(family.executed)+' / '+count(family.defined)+'</b></div>').join('');
+  const familyRows=list(b.case_families).map(object).map(family=>'<div class=director-family><span>'+esc(family.name||family.id)+'</span>'+meter(family.executed,family.defined,'observed',(family.name||family.id||'Oracle family')+' observed cases; observation is not qualification')+'<b title="'+esc(count(family.executed)+' / '+count(family.defined))+'">'+meterCount(family.executed)+'<span class=dim>/'+meterCount(family.defined)+'</span></b></div>').join('');
   const journeys=object(b.journey_inventory),journeyRows=list(journeys.rows).map(object);
   const journeyPreview=journeyRows.length?table(['Registered journey','Live proof'],journeyRows.slice(0,4).map(row=>['<a href="'+esc(viewLink(options,'e2e'))+'" title="'+esc(row.journey)+'">'+esc(row.id)+'</a>','<span class=director-amber>unproven</span>'])):'<p class=benchmark-empty>Canonical journey export unavailable.</p>';
   return '<div class=director-overview><div class=director-top>'+
-   pane('Correctness gates',gaugeRows+'<p class=director-caption>Case counts are unique variants. Blocks show whole scale steps; exact counts and percentages remain authoritative. Completion is not qualification.</p>')+
+   pane('Correctness gates',gaugeRows+'<p class=director-caption>Case counts are unique variants. Blocks and one-decimal percentages are truncated scale hints; exact counts are authoritative. Completion is not qualification.</p>')+
    pane('Recorded cohort',table(['Field','Recorded value'],cohortRows),'director-key-values')+
    pane('Optimization',table(['Gate','State'],scoreRows)+'<p class=director-caption title="'+esc(optimization.reason||'')+'">'+esc((optimization.reason||'No eligible comparison.').slice(0,160))+'</p>','director-key-values')+
    '</div><div class=director-middle>'+
    pane('Required loads · '+count(loads.length),table(['Load condition','State','Local pass','Failed','Unproven','Gate'],loadRows)+'<p class=director-caption>Local passes do not qualify a case across all eight loads. <a href="/loadlab'+(typeof options.sourceId==='string'?'?source='+esc(encodeURIComponent(options.sourceId)):'')+'">Open loads and full run measurements →</a></p>','director-loads')+
    pane('Saved failure excerpts · '+count(savedFailures.length),failureRows.length?table(['Case family','Load','Recorded reason'],failureRows)+'<p class=director-caption>Examples, not the complete failure ledger. <a href="'+esc(viewLink(options,'tests'))+'">Search every native definition and receipt →</a></p>':'<p class=benchmark-empty>No individual diagnostics are recorded. Missing evidence is not a pass.</p>','director-failures')+
    '</div><div class=director-bottom>'+
-   pane('Native case atlas · '+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-observed>observed / unproven</span><span class=director-amber>unexecuted / unknown</span></div><p class=director-caption>1 square = 1 native definition · inventory order · select any case for its evidence. Failure takes precedence over execution.</p>','director-atlas-pane')+
+   pane('Native case atlas · '+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-observed>observed / unproven</span><span>unexecuted / unknown</span></div><p class=director-caption>1 square = 1 native definition · inventory order · select any case for its evidence. Failure takes precedence over execution.</p>','director-atlas-pane')+
    pane('Oracle observation coverage',familyRows+'<p class=director-caption>Observed / defined, not passed / defined. Empty = measured zero; dashed = unmeasured.</p>')+
    pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys, real workload repetitions and fixture gaps →</a></p>')+
    '</div></div>';
@@ -403,9 +408,16 @@ function eligibleObjective(b){
   const focused=inside?active.closest('details[data-benchmark-key]')?.dataset.benchmarkKey:null;
   const focusedHref=inside&&active.tagName==='A'?active.getAttribute('href'):null;
   const scrolls=[...host.querySelectorAll('.scroll')].map(node=>[node.scrollLeft,node.scrollTop]);
+  const atlasSelection=host.querySelector('.director-atlas a[tabindex="0"]')?.getAttribute('href');
   host.innerHTML=html;
   host.querySelectorAll('details[data-benchmark-key]').forEach(node=>{node.open=opened.has(node.dataset.benchmarkKey);if(!control&&!focusedHref&&focused===node.dataset.benchmarkKey)node.querySelector('summary')?.focus({preventScroll:true});});
   host.querySelectorAll('.scroll').forEach((node,index)=>{if(scrolls[index]){node.scrollLeft=scrolls[index][0];node.scrollTop=scrolls[index][1];}});
+  const atlas=host.querySelector('.director-atlas');
+  if(atlas&&atlasSelection){
+   for(const link of atlas.children)if(link.getAttribute('href')===atlasSelection){
+    atlas.firstElementChild.tabIndex=-1;link.tabIndex=0;break;
+   }
+  }
   if(control){
    const input=[...host.querySelectorAll('[data-benchmark-control]')].find(node=>node.dataset.benchmarkControl===control);
    input?.focus({preventScroll:true});
@@ -432,6 +444,17 @@ function eligibleObjective(b){
     record.controls[key]=control.value;record.controls.page=1;paintBenchmark(host,record);
    };
    host.addEventListener('input',change);host.addEventListener('change',change);
+   host.addEventListener('keydown',event=>{
+    const cell=event.target.closest('.director-atlas a');
+    if(!cell||!host.contains(cell)||!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;
+    const atlas=cell.parentElement,index=Number(cell.dataset.atlasIndex);
+    const columns=getComputedStyle(atlas).gridTemplateColumns.split(' ').length;
+    const next=event.key==='Home'?0:event.key==='End'?atlas.children.length-1:
+     index+(event.key==='ArrowLeft'?-1:event.key==='ArrowRight'?1:event.key==='ArrowUp'?-columns:columns);
+    event.preventDefault();
+    if(next<0||next>=atlas.children.length||next===index)return;
+    cell.tabIndex=-1;atlas.children[next].tabIndex=0;atlas.children[next].focus();
+   });
    host.addEventListener('click',event=>{
     const button=event.target.closest('button[data-benchmark-action]');
     if(!button||!host.contains(button)||button.disabled)return;
@@ -544,7 +567,7 @@ def inject(html):
 .benchmark-summary .benchmark-outcomes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin:24px 0 12px;padding:20px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .benchmark-summary .benchmark-outcomes div{min-width:0}.benchmark-summary .benchmark-outcomes dt{font-size:13px;color:var(--mut);line-height:1.5}.benchmark-summary .benchmark-outcomes dd{font-size:clamp(22px,4vw,32px);font-weight:600;letter-spacing:-.025em;line-height:1.3;margin:8px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .benchmark-summary .benchmark-fail{color:var(--bad,#ef4444)}.benchmark-summary .benchmark-pass{color:var(--ok,#22c55e)}.benchmark-summary .benchmark-unknown{color:var(--mut)}
-.benchmark-summary .benchmark-verdict{font-size:12px;font-weight:500;letter-spacing:.025em;white-space:normal}
+.benchmark-summary .benchmark-verdict{font-size:12px;font-weight:500;letter-spacing:.025em;white-space:nowrap;min-width:max-content;max-width:none}
 .benchmark-summary .benchmark-failures{list-style:none;padding:0;margin:0}.benchmark-summary .benchmark-failures>li{display:grid;grid-template-columns:minmax(0,1fr) minmax(140px,220px);gap:16px;padding:16px 0;border-bottom:1px solid var(--line)}.benchmark-summary .benchmark-failures>li:first-child{border-top:1px solid var(--line)}.benchmark-summary .benchmark-failures strong{font-size:14px;font-weight:500;color:var(--fg)}.benchmark-summary .benchmark-failures p{margin:4px 0 0}.benchmark-summary .benchmark-failures details{align-self:start}
 .benchmark-summary .benchmark-load-preview{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px;list-style:none;margin:0;padding:0}.benchmark-summary .benchmark-load-preview li{display:flex;gap:16px;justify-content:space-between;align-items:baseline;min-width:0;padding:12px 0;border-bottom:1px solid var(--line);font-size:13px;color:var(--fg)}.benchmark-summary .benchmark-load-preview li>span:last-child{text-align:right;flex:none;max-width:45%}.benchmark-summary .benchmark-load-preview small{display:block;font-size:11px;color:var(--mut);margin-top:2px}
 .benchmark-summary .benchmark-objective{margin:28px 0;padding:20px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}.benchmark-summary .benchmark-objective h3{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px 20px}.benchmark-summary .benchmark-score{font-size:16px;font-weight:500;font-variant-numeric:tabular-nums}.benchmark-summary .benchmark-objective p:last-child{margin-bottom:0}
