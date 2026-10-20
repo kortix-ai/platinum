@@ -631,6 +631,20 @@ address still produce distinct node ids.
 
 ## A fleet is per ORG. Peering is per HOST. That mismatch is fine, and here is why
 
+**Correction (2026-10-20): it is fine for ACKS, not for REQUESTS.** Everything
+below measures the log tier, which re-forms around an unreachable member. But
+celld also forwards every Durable Object, KV, D1, queue and workflow call to the
+node that OWNS it, at its advertised guest address, and a node on another host
+cannot reach that address at all. On dev, `verify/workers-parity/fleet.sh` put
+a Worker's third cell on a second host: it failed every KV, D1 and DO check with
+`owner unreachable`, and queue messages sent through it were never delivered.
+So the control plane now keeps a Worker's live cells on ONE host
+(`apps/api/src/workerFleetHost.ts`): the first is placed freely, every later one
+where the others run, and a full host refuses the create instead of splitting
+the Worker. The fleet in the measurements below is a fleet the CP no longer
+builds.
+
+
 celld discovers fleet members by listing `orgs/<org>/nodes/` — measured from a
 live run, and there is no host component in that prefix. The peer allowlist only
 ever opens paths between sandboxes **on one host**, because a bridge drop is the
