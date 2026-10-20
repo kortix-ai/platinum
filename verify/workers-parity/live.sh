@@ -66,6 +66,25 @@ else
   echo "  FAIL redeploy  pt worker deploy of an existing script failed"; FAILED=1
 fi
 
+echo "== new version: the running cell adopts it in place, no restart"
+# The redeploy above re-uploads the version the cell already runs. This one
+# changes it (PARITY_VAR), then puts the original back for the claims below.
+serves() {  # $1 = PARITY_VAR to wait for, $2 = seconds; prints how many it took
+  for i in $(seq 1 "$2"); do [ "$(curl -s -m 5 "$URL/t/var?t=$TOKEN")" = "$1" ] && { echo "$i"; return 0; }; sleep 1; done; return 1
+}
+started() { pt sandbox get "$SB" -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["started_at"])'; }
+BOOT=$(started)
+V2=$(mktemp -d); cp -R "$HERE/app/." "$V2"; sed -i.orig 's/"parity-v1"/"parity-v2"/' "$V2/wrangler.jsonc"
+pt worker deploy "$V2" --name "$W" -q
+if took=$(serves parity-v2 120) && [ "$(started)" = "$BOOT" ]; then
+  echo "  PASS adopt     the running cell served the new version ${took}s after the deploy, same boot"
+else
+  echo "  FAIL adopt     the new version never reached the running cell in place"; FAILED=1
+fi
+pt worker deploy "$HERE/app" --name "$W" -q
+serves parity-v1 120 >/dev/null || { echo "  FAIL adopt     the original version never came back"; FAILED=1; }
+rm -rf "$V2"
+
 echo "== stop + start: the host hands off first, then a cold boot reads the cell back"
 pt sandbox stop "$SB" -q
 wait_state stopped 120
