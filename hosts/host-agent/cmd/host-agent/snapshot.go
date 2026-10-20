@@ -595,6 +595,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			log.Printf("[host-agent] restoreVM resume warn for %s: %s", sandboxID, out)
 		}
 	}
+	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 
 	if clone {
 		// Ask invm-agent to flip its eth0 to the new IP. Retry while the
@@ -1135,6 +1136,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
 	}
+	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	tResume := time.Now()
 
 	// Wait for invm-agent to be reachable on this clone's vsock socket.

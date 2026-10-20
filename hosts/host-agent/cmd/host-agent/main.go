@@ -1338,8 +1338,8 @@ func main() {
 				if err != nil {
 					continue
 				}
-				if st.Mode().Perm() != 0o666 {
-					_ = os.Chmod(p, 0o666)
+				if st.Mode().Perm() != 0o660 {
+					openVsockSock(p)
 				}
 			}
 		}
@@ -5803,15 +5803,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	log.Printf("[perf] %s chStart=%dms", sandboxID, time.Since(tTap).Milliseconds())
 
-	// Open up the vsock unix socket so the control-plane (running as a
-	// different uid than CH) can dial it. CH binds with rwx-by-owner only;
-	// without this the control plane gets ECONNREFUSED. Long-term we should
-	// scope this to a platinum group and chmod 660 — chmod 666 is the
-	// minimum-viable fix for the security migration.
+	// Open the vsock unix socket to the platinum group so a control plane on
+	// this box (running as a different uid than CH) can dial it. CH binds
+	// with rwx-by-owner only; without this the control plane gets EACCES.
+	// Snapshot restores re-bind it, so those paths call openVsockSock too.
 	go func(sock string) {
 		for tries := 0; tries < 100; tries++ {
 			if _, err := os.Stat(sock); err == nil {
-				_ = os.Chmod(sock, 0o666)
+				openVsockSock(sock)
 				return
 			}
 			time.Sleep(20 * time.Millisecond)

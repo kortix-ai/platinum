@@ -2271,6 +2271,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
 	}
+	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	step("ch-resumed")
 	timing.begin("guest_ready")
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
