@@ -278,7 +278,9 @@ said.
    and a stale element does not go stale, it gets inherited.
    Grants are just as prompt. A cell's start or stop completion drops the
    CP's group cache, so the next beat carries the new group (the cache alone
-   held a restarted cell's peers off for 10-15 s on dev). And a booting VM
+   held a restarted cell's peers off for 10-15 s on dev), and the host asks
+   for that beat as soon as the completion lands (`beatEarlyForCell`) instead
+   of waiting 0-5 s for its tick (2.2-5.4 s measured on dev without it). And a booting VM
    that the last answer already names wakes a reconcile on the host
    (`wakePeerReconcileIfMember`): a quick stop+start between two beats leaves
    the answer unchanged, and without the wake the new TAP waited for the tick.
