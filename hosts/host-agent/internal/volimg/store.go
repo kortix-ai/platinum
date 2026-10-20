@@ -743,15 +743,14 @@ func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []by
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		rerr := s.refresh(ctx, key)
-		if rerr == nil {
+		if s.refresh(ctx, key) == nil {
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		if !isNoSuchKey(rerr) {
-			return sha, false, rerr
-		}
-		// Swept between the HEAD and the copy: fall through and PUT.
+		// Swept between the HEAD and the copy, or the copy failed (a
+		// self-copy has one 10 s try, and one that hangs on a single key
+		// failed every seed build that held the block): we hold the bytes,
+		// and a PUT is a claim too, so fall through and PUT.
 	}
 	if err := s.put(ctx, key, Encode(raw)); err != nil {
 		return sha, false, err
@@ -1030,12 +1029,11 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 	}
 	if ok {
 		if time.Since(oi.LastModified) > dedupRefreshAge {
-			if rerr := s.refresh(ctx, key); rerr == nil {
+			if s.refresh(ctx, key) == nil {
 				s.markKnown(org, sha)
 				return nil
-			} else if !isNoSuchKey(rerr) {
-				return rerr
 			}
+			// Swept, or the copy failed: store a fresh copy below.
 		} else {
 			s.markKnown(org, sha)
 			return nil

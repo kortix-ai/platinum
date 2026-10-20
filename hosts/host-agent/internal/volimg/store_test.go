@@ -29,6 +29,8 @@ type fakeS3 struct {
 	// stallGets holds this many GETs open without a byte, like a bucket
 	// stall, until the client gives up.
 	stallGets atomic.Int64
+	// stallCopies holds every self-copy open until the client gives up.
+	stallCopies atomic.Bool
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +41,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key := parts[1]
 	if r.Method == http.MethodGet && f.stallGets.Add(-1) >= 0 {
+		<-r.Context().Done()
+		return
+	}
+	if r.Header.Get("X-Amz-Copy-Source") != "" && f.stallCopies.Load() {
+		f.copies.Add(1)
 		<-r.Context().Done()
 		return
 	}
@@ -172,6 +179,32 @@ func TestHasDoesNotVouchForOldObjects(t *testing.T) {
 				t.Fatalf("claim refreshed = %v, want %v", got, c.wantCopy)
 			}
 		})
+	}
+}
+
+// A dedup hit on an old block whose refresh copy never answers still stores
+// the block: the writer holds its bytes, and a PUT is a claim too. Failing
+// instead failed a whole root-volume seed build on one block.
+func TestPutStoresTheBlockWhenTheRefreshFails(t *testing.T) {
+	st, fake := newFakeStore(t)
+	raw := bytes.Repeat([]byte{9}, BlockSize)
+	sha := Sum(raw)
+	key := "vol/" + ObjectKey("org", KindBlocks, sha.String())
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	fake.objs[key] = raw
+	fake.mod[key] = old
+	fake.stallCopies.Store(true)
+	got, up, err := st.Put(context.Background(), "org", raw)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got != sha.String() || !up || fake.copies.Load() == 0 {
+		t.Fatalf("Put = %s up=%v copies=%d, want %s re-uploaded after a refresh", got, up, fake.copies.Load(), sha)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if !fake.mod[key].After(old) {
+		t.Fatal("block LastModified did not move: the reference is invisible to the sweep")
 	}
 }
 
