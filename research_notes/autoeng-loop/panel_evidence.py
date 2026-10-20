@@ -446,11 +446,11 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
   const shownRefused=refused.sort((a,b)=>refusalVolume.get(b)-refusalVolume.get(a)||a.localeCompare(b)).slice(0,3);
   const common={t0,t1,marks,h:190,legend:data.finished?'peak':'now'};
   const charts=[
-   {...common,title:'Tracked Ctx.req requests/s',unit:'requests/s',
-    cap:'Load-source logical completions, not total platform traffic or oracle-verified goodput. Total plus '+shownOps.length+' of '+requestOps.length+' recorded operation series; absent operation samples remain gaps.',
+   {...common,title:'Tracked request rate',unit:'requests/s',
+    cap:'Completed Ctx.req calls, not platform traffic or verified goodput. Total + '+shownOps.length+' of '+requestOps.length+' operation traces; absent samples are gaps.',
     series:[{name:'tracked total',color:palette[0],pts:pts(point=>point.load?.ops_s)},...shownOps.map((op,index)=>({name:opLabel(op),color:palette[index+1],pts:pts(point=>point.load?.by_op?.[op])}))]},
-   {...common,title:'Per-operation response latency · log axis',unit:'ms · logarithmic',log:true,agg:'max',
-    cap:'HTTP 2xx only, preceding 10-second intervals: solid p99, dashed median. Two busiest recorded operations at most; not whole-window percentiles. Missing intervals are gaps.',
+   {...common,title:'Response latency',unit:'ms',log:true,agg:'max',
+    cap:'Log scale · HTTP 2xx, preceding 10 s. Solid p99, dashed median; two busiest operations, not whole-run percentiles.',
     series:latencyOps.flatMap((op,index)=>[{name:opLabel(op)+' p99',color:palette[index],pts:pts(point=>point.load?.p99_ms?.[op])},{name:opLabel(op)+' median',color:palette[index],dash:true,pts:pts(point=>point.load?.p50_ms?.[op])}])},
    {...common,title:'Refused / failed requests',unit:'requests/s',agg:'max',
     cap:'Final load-source logical-call outcomes per second; not earlier retry attempts or failed user tasks. '+shownRefused.length+' of '+refused.length+' recorded refusal-code series plus failed calls.',
@@ -495,24 +495,23 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
  }
  function metricTimeline(b,options,state){
   const loads=recordedLoads(b),load=loads.find(row=>row.id===state.trace_load),timeline=options.timeline||{},data=timeline.data;
-  const selector='<label class="benchmark-filter metric-trace-selector"><span>Recorded load / run</span><select data-benchmark-control=trace_load aria-label="Recorded load / run"'+(!loads.length?' disabled':'')+'>'+
-   (loads.length?loads.map(row=>'<option value="'+esc(row.id)+'"'+(row.id===state.trace_load?' selected':'')+'>'+esc((row.name||row.id)+' · '+row.run_id)+'</option>').join(''):'<option>No recorded runs available</option>')+'</select></label>';
+  const selector='<label class="benchmark-filter metric-trace-selector"><span>Recorded load</span><select data-benchmark-control=trace_load aria-label="Recorded load / run" title="'+esc(load?.name||load?.id||'Recorded load')+'"'+(!loads.length?' disabled':'')+'>'+
+   (loads.length?loads.map(row=>'<option value="'+esc(row.id)+'"'+(row.id===state.trace_load?' selected':'')+'>'+esc(row.name||row.id)+'</option>').join(''):'<option>No recorded runs available</option>')+'</select></label>';
   let html='<section class=metric-timeline aria-label="Recorded run time-series graphs"><div class=metric-screen-heading><h2 class=benchmark-section-title>Recorded run timelines</h2>'+selector+'</div>'+
-   '<p class=metric-trace-identity><strong>Source:</strong> '+esc(options.sourceLabel||options.sourceId||'unavailable')+' <code>'+esc(options.sourceId||'unavailable')+'</code> · <strong>Load:</strong> '+esc(load?.name||load?.id||'unavailable')+' · <strong>Run:</strong> '+runLink(load?.run_id,options)+'</p>';
+   '<p class=metric-trace-identity><span title="Evidence source: '+esc(options.sourceId||'unavailable')+'">'+esc(options.sourceLabel||options.sourceId||'unavailable')+'</span> · <strong>Load:</strong> '+esc(load?.name||load?.id||'unavailable')+' · <strong>Run:</strong> '+runLink(load?.run_id,options)+'</p>';
   if(timeline.status==='error'||timeline.status==='unavailable')return html+'<p class="benchmark-empty metric-trace-error" role=status>'+esc(timeline.error)+'</p></section>';
   if(timeline.status!=='ready')html+='<p class=metric-trace-state role=status>'+(data?'Refreshing this run’s recorded snapshot…':'Loading selected source/run detail and recorded samples…')+'</p>';
   if(!data)return html+'</section>';
   const {run,points}=data,window=traceWindow(data),running=list(run.summary?.running_window),evidenceWindow=object(run.summary?.evidence?.window);
-  html+='<p class=metric-trace-window><strong>Trace axis:</strong> '+(window?stamp(window[0])+' → '+stamp(window[1]):'unavailable; no distinct recorded timestamps')+
-   ' · '+count(points.length)+' samples · '+esc(statusLabel(run.state))+' · saved verdict '+esc(run.summary?.verdict||'unavailable')+'</p>'+
-   '<p class=benchmark-note>Whole-run / sample extent, including recorded warmup and recovery; never the independent ledger’s summary window. Run timing: '+stamp(run.started)+' → '+stamp(run.ended)+
-   '. Running measurement window: '+(running.length===2?stamp(running[0])+' → '+stamp(running[1]):stamp(evidenceWindow.start)+' → '+stamp(evidenceWindow.end))+'.</p>';
+  html+='<p class=metric-trace-window>'+count(points.length)+' recorded samples · UTC · '+esc(statusLabel(run.state))+' · saved verdict '+esc(run.summary?.verdict||'unavailable')+' · comparison '+(eligibleObjective(b)?'eligible':'blocked')+'</p>'+
+   disclosure('trace-window','Time windows & measurement scope','<p>Full trace (UTC): '+(window?stamp(window[0])+' → '+stamp(window[1]):'unavailable; no distinct recorded timestamps')+
+    '.</p><p>Whole-run / sample extent includes recorded warmup and recovery; it is not the ledger’s independent summary window. Plot clocks and hover timestamps use UTC.</p><p>Run timing (UTC): '+stamp(run.started)+' → '+stamp(run.ended)+
+    '.</p><p>Running measurement window (UTC): '+(running.length===2?stamp(running[0])+' → '+stamp(running[1]):stamp(evidenceWindow.start)+' → '+stamp(evidenceWindow.end))+'.</p>');
   if(data.invalidTimes)html+='<p class=benchmark-note>'+count(data.invalidTimes)+' samples have invalid/missing epoch timestamps and cannot be placed on an axis.</p>';
   if(data.eventNote)html+='<p class=benchmark-note>'+esc(data.eventNote)+'</p>';
   if(!points.length)html+='<p class=benchmark-empty>No recorded telemetry samples in this run. A missing series is not a healthy zero.</p>';
   if(!window)return html+'<p class=benchmark-empty>No valid recorded time window for axis plots. Exact run and summary receipts remain available; no timeline is invented.</p></section>';
-  html+='<div class=metric-chart-grid>'+list(timeline.charts).map((chart,index)=>'<section class=metric-trace-card aria-label="'+esc(chart.title)+'"><div data-metric-chart="'+index+'"></div>'+
-   (chart.series.some(series=>series.pts.some(point=>numeric(point[1])))?'':'<p class=metric-trace-unavailable>Unavailable — no finite recorded '+esc(chart.unit)+' samples for this telemetry family.</p>')+'</section>').join('')+'</div>';
+  html+='<div class=metric-chart-grid>'+list(timeline.charts).map((chart,index)=>'<section class=metric-trace-card aria-label="'+esc(chart.title)+'"><div data-metric-chart="'+index+'"></div></section>').join('')+'</div>';
   if(!points.some(point=>numeric(point.cp?.rss_mb)))html+='<p class=benchmark-note>CP resident memory: unavailable — no finite recorded RSS samples.</p>';
   if(!points.some(point=>numeric(point.cp?.db_conns)))html+='<p class=benchmark-note>Database connections: unavailable — not recorded for this run. Missing is not zero connections.</p>';
   return html+'<p class=benchmark-note>Stepped traces use recorded epoch samples; gaps / unavailable values are not zeros. Hover for recorded values and timestamps. No host-health or optimization-win claim is inferred from these diagnostic graphs.</p></section>';

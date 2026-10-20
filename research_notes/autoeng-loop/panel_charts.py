@@ -3,6 +3,7 @@
 _STYLE = r"""<style id="bench-terminal-charts">
 .terminal-chart{position:relative;min-width:0;background:#000;border:1px solid #27272a;border-radius:0;padding:12px 12px 8px;color:#fafafa;font:12px/1.5 IoskeleyMono,"Ioskeley Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;box-sizing:border-box}
 .terminal-chart .tc-title{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;font-weight:500}
+.terminal-chart .tc-title>.tc-sub{flex:none;white-space:nowrap}
 .terminal-chart .tc-sub,.terminal-chart .tc-caption,.terminal-chart .tc-note{color:#a1a1aa;font-size:12px;font-weight:400}
 .terminal-chart .tc-caption{margin:2px 0 4px;line-height:1.4}
 .terminal-chart .tc-note{margin:4px 0 0;font-size:11px}

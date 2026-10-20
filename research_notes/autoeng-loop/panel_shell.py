@@ -164,7 +164,6 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .metric-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 7px;align-items:stretch}
 .metric-trace-card{display:flex;flex-direction:column;min-width:0;background:#000;border-radius:0}
 .metric-trace-card>.terminal-chart{flex:1}
-.benchmark-summary .metric-trace-unavailable{border:1px dashed var(--line);border-top:0;margin:0;padding:7px 10px;font-size:11px;color:var(--warn)}
 .benchmark-view-metrics>.benchmark-inventory{margin-top:18px}
 @media(max-width:680px){.metric-chart-grid{grid-template-columns:1fr}.metric-screen-heading{align-items:stretch}.metric-trace-selector{width:100%;flex-direction:column;align-items:stretch;gap:4px}.metric-trace-selector select{width:100%}}
 
