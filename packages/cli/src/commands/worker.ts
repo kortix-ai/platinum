@@ -138,7 +138,7 @@ const credentials = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', description: 'Worker name', required: true },
     ttl: { type: 'string', description: 'Lifetime in seconds (60-43200, default 3600)' },
-    env: { type: 'boolean', description: 'Print `export` lines for eval, plus the celld flags' },
+    env: { type: 'boolean', description: 'Print `export` lines for eval: the credential and the fleet, so celld needs no flags' },
   },
   run: handler(async (ctx, args) => {
     const ttlSeconds = args.ttl === undefined ? undefined : Number(args.ttl);
@@ -149,7 +149,11 @@ const credentials = defineCommand({
       `export AWS_ACCESS_KEY_ID='${c.access_key_id}'`,
       `export AWS_SECRET_ACCESS_KEY='${c.secret_access_key}'`,
       `export AWS_REGION='${c.region}'`,
-      `# celld deploy . --bucket ${c.bucket} --endpoint ${c.endpoint} --region ${c.region}   (expires ${c.expires_at})`,
+      // The fleet itself: celld r2, celld cell list and celld deploy read these
+      // when no --bucket / --endpoint is given.
+      `export CELLD_BUCKET='${c.bucket}'`,
+      `export S3_ENDPOINT='${c.endpoint}'`,
+      `# celld r2 list <bucket_name> · celld cell list · celld deploy .   (expires ${c.expires_at})`,
       '',
     ].join('\n'));
   }),
