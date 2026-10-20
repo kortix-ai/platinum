@@ -10,7 +10,8 @@
 // check). So the first cell of a Worker is placed freely and every later one
 // where the others run; a full host refuses the create rather than split it.
 import { sql } from 'drizzle-orm';
-import { sandboxes } from './db/schema';
+import { hosts, sandboxes } from './db/schema';
+import { hostRunnerKindGate, ramAllocRatio } from './scheduler';
 
 /** States in which a cell's celld runs, or is about to. A stopped cell holds no lease. */
 const LIVE = ['provisioning', 'starting', 'running', 'resuming', 'restoring', 'migrating'];
@@ -26,4 +27,21 @@ export async function workerFleetHost(dbOrTx: any, orgId: string, worker: string
      GROUP BY host_id ORDER BY n DESC, host_id LIMIT 1
   `)) as any[];
   return (rows[0]?.host_id as string | undefined) ?? null;
+}
+
+/**
+ * Where a Worker's FIRST cell should go: the live cell host with the most
+ * allocatable RAM left, since every later cell joins it. Passed as a placement
+ * preference, which outranks queue depth and the lottery but not eligibility —
+ * a host the scheduler refuses is skipped as before. Null when there is none.
+ */
+export async function roomiestCellHost(dbOrTx: any): Promise<string | null> {
+  const rows = (await dbOrTx.execute(sql`
+    SELECT id FROM ${hosts}
+     WHERE state = 'ready' AND extract(epoch from now() - last_heartbeat) < 60
+       AND ${hostRunnerKindGate('cell')}
+     ORDER BY ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb DESC, id
+     LIMIT 1
+  `)) as any[];
+  return (rows[0]?.id as string | undefined) ?? null;
 }

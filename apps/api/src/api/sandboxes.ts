@@ -98,7 +98,7 @@ import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
-import { workerFleetHost } from '../workerFleetHost';
+import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -3726,6 +3726,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
           ? poolPref.snapshotName : null;
       const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
+      const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
       const placement = pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
@@ -3751,10 +3752,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             pool: reqPool, poolFallback: reqPoolFallback,
             deferCapacityReconcile: deferral,
             // A Worker's first cell (a later one is pinned above) sets the host
-            // every later one joins: it goes where there is room, by the RAM
-            // lottery, not where the template already is (dev 2026-10-20: a
-            // 93%-allocated host beside a 250 GB empty one).
-            ...(worker !== null ? { preferTemplateDir: null, preferTemplateId: null } : {}),
+            // every later one joins: it goes to the roomiest one, not where the
+            // template already is nor where the queue is shortest (dev
+            // 2026-10-20: a 93-99%-allocated host beside a 250 GB empty one).
+            ...(worker !== null ? { preferTemplateDir: null, preferTemplateId: null, preferHostIds: roomiest ? [roomiest] : null } : {}),
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId, workerHost }; return; }
 
