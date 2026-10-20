@@ -6795,12 +6795,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           code: 'relocation_snapshot_unavailable', state: 'stopped',
         }, 503);
       }
+      // A cell goes where its Worker's live cells run, or waits: on any other
+      // host it could reach none of them (workerFleetHost.ts).
+      const fleetHost = mustRelocate && sbx.worker ? await workerFleetHost(db, sbx.orgId, sbx.worker, id) : null;
+      if (fleetHost && fleetHost === sbx.hostId) {
+        await dropStartClaim(id, claim);
+        return c.json({ error: `the host Worker ${sbx.worker}'s cells run on is full, and a cell on another host could not reach them`,
+          code: 'capacity', state: 'stopped', retry_after: 10 }, 503, { 'Retry-After': '10' });
+      }
       if (mustRelocate) {
         let reservedTarget: string | null = null;
         try {
           // The stop-snap carries the guest IP; a host that already claims it
           // refuses the resume (guestIpPlacement.ts). Steer around those.
-          const sched = await scheduleAvoidingGuestIp({
+          let sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -6839,7 +6847,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ...await templateLocalityFor(sbx.templateId),
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
+            ...(fleetHost ? { preferHostIds: [fleetHost] } : {}),
           }, sbx, 'start');
+          // Only the Worker's host will do; anywhere else, the booking goes back.
+          if (sched && fleetHost && sched.hostId !== fleetHost) {
+            console.warn(`[start] ${id}: no room on ${fleetHost}, where Worker ${sbx.worker}'s cells run — not re-placed on ${sched.hostId}`);
+            await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+            sched = null;
+          }
           if (!sched) {
             await dropStartClaim(id, claim);
             // Full here AND nowhere else fits: the same retryable answer as before.

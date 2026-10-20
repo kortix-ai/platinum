@@ -16,12 +16,13 @@ import { sandboxes } from './db/schema';
 const LIVE = ['provisioning', 'starting', 'running', 'resuming', 'restoring', 'migrating'];
 
 /** The host the Worker's live cells run on (the one most of them do, if a split predates this), or null. */
-export async function workerFleetHost(dbOrTx: any, orgId: string, worker: string): Promise<string | null> {
+export async function workerFleetHost(dbOrTx: any, orgId: string, worker: string, exceptSandboxId: string | null = null): Promise<string | null> {
   const rows = (await dbOrTx.execute(sql`
     SELECT host_id, count(*) AS n FROM ${sandboxes}
      WHERE org_id = ${orgId} AND worker = ${worker} AND runtime = 'cell'
        AND deleted_at IS NULL AND host_id IS NOT NULL
        AND state IN (${sql.join(LIVE.map((s) => sql`${s}`), sql`, `)})
+       ${exceptSandboxId ? sql`AND id <> ${exceptSandboxId}` : sql``}
      GROUP BY host_id ORDER BY n DESC, host_id LIMIT 1
   `)) as any[];
   return (rows[0]?.host_id as string | undefined) ?? null;
