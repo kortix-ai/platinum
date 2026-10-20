@@ -93,6 +93,25 @@ s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object wit
   } finally { srv.stop(true); }
 });
 
+s3Test('every answer is no-transform, so no proxy re-encodes it — and a stored Cache-Control survives', async () => {
+  // Caddy (encode zstd gzip) and Cloudflare both compress by default, and a
+  // stream Cloudflare decodes for the client goes out without a length. Both
+  // skip a response marked no-transform.
+  const c = cred('shop');
+  await call(c, 'PUT', '/shop/deploy/shop/v2/manifest.json', { body: '{}', headers: { 'content-type': 'application/json' } });
+  await call(c, 'PUT', '/shop/r2/b/cached', { body: 'x', headers: { 'cache-control': 'max-age=60' } });
+  for (const [what, res] of [
+    ['object GET', await call(c, 'GET', '/shop/deploy/shop/v2/manifest.json')],
+    ['HEAD', await call(c, 'HEAD', '/shop/deploy/shop/v2/manifest.json')],
+    ['listing', await call(c, 'GET', '/shop?list-type=2')],
+    ['missing key', await call(c, 'GET', '/shop/nope')],
+    ['bad signature', await handleWorkerStorage(new Request(BASE + '/shop/x'))],
+  ] as const) {
+    expect(res.headers.get('cache-control') ?? '', what).toContain('no-transform');
+  }
+  expect((await call(c, 'GET', '/shop/r2/b/cached')).headers.get('cache-control')).toBe('max-age=60, no-transform');
+});
+
 s3Test('conditional writes keep the compare-and-swap contract celld deploys with', async () => {
   const c = cred('shop');
   const ptr = JSON.stringify({ script_name: 'shop', version: '0123456789abcdef', prefix: 'deploy/shop/0123456789abcdef', rollout: { percent: 100 } });

@@ -78,7 +78,23 @@ async function readCapped(body: ReadableStream<Uint8Array> | null, max: number):
 const MANIFEST_KEY = /^deploy\/([a-z0-9][a-z0-9-]{0,62})\/([0-9a-f]{16})\/manifest\.json$/;
 const POINTER_KEY = /^deploy\/(?:[a-z0-9][a-z0-9-]{0,62}\/)?current\.json$/;
 
+// Every answer is marked no-transform. An S3 client needs the bytes, and the
+// length, exactly as they were stored, and both hops in front of this handler
+// compress by default: Caddy's `encode zstd gzip` gzips a response whenever the
+// request accepts it, and Cloudflare always asks the origin for gzip, then
+// decodes on the fly for a client that did not — a decoded stream has no
+// Content-Length, which celld refuses (dev, 2026-10-20: every redeploy, even
+// with the origin sending the length). Both honour no-transform: Caddy's
+// isEncodeAllowed, Cloudflare's compression. A Cache-Control the object was
+// stored with is kept.
 export async function handleWorkerStorage(req: Request): Promise<Response> {
+  const res = await serveWorkerStorage(req);
+  const cc = res.headers.get('cache-control');
+  if (!cc?.includes('no-transform')) res.headers.set('cache-control', cc ? `${cc}, no-transform` : 'no-transform');
+  return res;
+}
+
+async function serveWorkerStorage(req: Request): Promise<Response> {
   const verified = verifyWorkerStorageSignature(req);
   if (!verified) return denied();
   const { grant } = verified;
