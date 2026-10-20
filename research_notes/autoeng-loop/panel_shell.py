@@ -30,7 +30,7 @@ FOOTER = r"""<footer class="panel-statusbar"><span><kbd>/</kbd> Search <kbd>^K</
 STYLE = r"""<style>
 @font-face{font-family:IoskeleyMono;src:url('/assets/IoskeleyMono-Regular.woff2') format('woff2');font-style:normal;font-weight:400;font-display:swap}
 @font-face{font-family:IoskeleyMono;src:url('/assets/IoskeleyMono-SemiBold.woff2') format('woff2');font-style:normal;font-weight:600;font-display:swap}
-:root{--bg:#000;--card:#000;--line:#2c292e;--ring:#b18bdf;--fg:#efeee9;--mut:#bdb9b1;--dim:#969087;--ok:#75bf9d;--bad:#e1747d;--warn:#d6ab67;--run:#e78b47;--accent:#b18bdf;--highlight:#edaf7c;--sans:IoskeleyMono,ui-monospace,SFMono-Regular,Consolas,monospace;--mono:var(--sans);--rail:240px}
+:root{--bg:#000;--card:#000;--line:#2c292e;--ring:#b18bdf;--fg:#efeee9;--mut:#bdb9b1;--dim:#969087;--ok:#75bf9d;--bad:#e1747d;--warn:#d6ab67;--run:#e78b47;--accent:#b18bdf;--highlight:#edaf7c;--r:0;--sans:IoskeleyMono,ui-monospace,SFMono-Regular,Consolas,monospace;--mono:var(--sans);--rail:240px}
 html,body{background:#000}
 body{padding-left:var(--rail);padding-bottom:36px;color:var(--fg);font:14px/1.45 var(--mono);font-variant-ligatures:none;font-feature-settings:'liga' 0;font-variant-numeric:tabular-nums}
 html{scroll-behavior:auto}
@@ -144,7 +144,8 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .benchmark-pager>div{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--mut)}
 .benchmark-inventory>.scroll{border:1px solid var(--line);border-radius:0;max-height:62vh;overflow:auto}
 .benchmark-inventory>.scroll>table{min-width:1040px}
-.scroll>table>thead>tr>th{position:sticky;top:0;z-index:3}
+.scroll{scroll-margin-top:calc(var(--panel-sticky-top,48px) + 8px)}
+.scroll>table>thead>tr>th{position:sticky;top:var(--table-header-top,0px);z-index:3}
 .benchmark-inventory>.scroll>table>tbody>tr>td:first-child{min-width:235px;max-width:310px}
 .benchmark-inventory>.scroll>table>tbody>tr>td:nth-child(2){min-width:220px;max-width:400px}
 .benchmark-inventory>.scroll>table>tbody>tr>td:last-child{min-width:150px;max-width:320px}
@@ -216,12 +217,29 @@ window.BenchShell=(()=>{
  }
  function queryTests(query){const url=new URL('/',location.origin);if(sourceId)url.searchParams.set('source',sourceId);if(query)url.searchParams.set('test_query',query.slice(0,256));url.hash='tests';location.assign(url);}
  document.addEventListener('DOMContentLoaded',()=>{
-  const header=document.querySelector('header.panel-topbar');
+  const header=document.querySelector('header.panel-topbar'),main=document.querySelector('main');
+  let tableHeaderFrame=0;
+  function syncTableHeaders(){
+   tableHeaderFrame=0;
+   const bottom=header?.getBoundingClientRect().bottom||0;
+   document.querySelectorAll('.scroll').forEach(frame=>{
+    if(frame.firstElementChild?.tagName!=='TABLE'||!frame.checkVisibility())return;
+    const rect=frame.getBoundingClientRect();
+    frame.style.setProperty('--table-header-top',Math.max(0,rect.bottom>bottom?bottom-rect.top:0)+'px');
+   });
+  }
+  function queueTableHeaders(){if(!tableHeaderFrame)tableHeaderFrame=requestAnimationFrame(syncTableHeaders);}
   if(header){
-   const updateHeaderOffset=()=>document.documentElement.style.setProperty('--panel-sticky-top',Math.ceil(header.getBoundingClientRect().height)+'px');
+   const updateHeaderOffset=()=>{
+    document.documentElement.style.setProperty('--panel-sticky-top',Math.ceil(header.getBoundingClientRect().height)+'px');
+    queueTableHeaders();
+   };
    updateHeaderOffset();
    new ResizeObserver(updateHeaderOffset).observe(header);
   }
+  window.addEventListener('scroll',queueTableHeaders,{passive:true});
+  window.addEventListener('resize',queueTableHeaders);
+  if(main)new MutationObserver(queueTableHeaders).observe(main,{childList:true,subtree:true});
   const sidebar=document.getElementById('panel-sidebar'),toggle=document.getElementById('sidebar-toggle'),dialog=document.getElementById('panel-command'),input=document.getElementById('panel-command-query'),items=document.getElementById('panel-command-items'),test=document.getElementById('panel-command-test');
   const isLoad=location.pathname.startsWith('/loadlab');
   function crumb(){const key=isLoad?'loads':String(location.hash||'#overview').slice(1).split(':')[0];setText('panel-page-label',isLoad?'Loads':labels[key]||'Overview');if(isLoad){const link=document.getElementById('ll');link?.classList.add('on');link?.setAttribute('aria-current','page');}}

@@ -862,7 +862,7 @@ function renderLive(){
   renderBoard(t0,t1); renderEvents();}
 function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.summary; const rows=[];
   const W=420,H=12; const X=t=>((t-t0)/((t1-t0)||1)*W);
-  const svgS=s=>`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#111;border-radius:2px">${s}</svg>`;
+  const svgS=s=>`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#111">${s}</svg>`;
   for(const w of sp.workflows||[]){const pts=SER.filter(p=>p.victims&&p.victims[w]); const last=pts[pts.length-1]; const budget=catWf(w).gap_budget_ms;
     let strip=''; for(const p of pts){const v=p.victims[w]; if(v.ok==null&&v.gap_ms==null)continue; const bad=v.ok===false; const gap=budget&&v.gap_ms>budget;
       strip+=`<rect x=${X(p.t).toFixed(1)} y=${bad||gap?0:4} width=${Math.max(1.5,W/((t1-t0)||1)).toFixed(1)} height=${bad||gap?H:4} fill="${bad?ST.crit:gap?ST.warn:ST.good}" opacity=${bad||gap?1:.45} />`;}
