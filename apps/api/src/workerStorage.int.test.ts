@@ -66,6 +66,33 @@ s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through th
   expect(h.headers.get('etag')).toBeTruthy();                       // celld treats a write without one as ambiguous
 });
 
+s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object without one', async () => {
+  // Every redeploy of a script failed on dev: celld reads the previous
+  // version's manifest back, its S3 client requires Content-Length, and Bun
+  // sent the streamed body chunked. In-process a Response keeps whatever
+  // headers it was built with, so only a real server shows what goes out.
+  const srv = Bun.serve({ port: 0, fetch: (req) => handleWorkerStorage(req) });
+  try {
+    const c = cred('shop');
+    const manifest = 'm'.repeat(577);
+    const big = new Uint8Array(3 << 20).fill(7);
+    await call(c, 'PUT', '/shop/deploy/shop/v1/manifest.json', { body: manifest, headers: { 'content-type': 'application/json' } });
+    await call(c, 'PUT', '/shop/deploy-blobs/big', { body: big });
+    const aws = new AwsClient({ ...c, region: WORKER_STORAGE_REGION, service: 's3' });
+    for (const [key, n] of [['deploy/shop/v1/manifest.json', 577], ['deploy-blobs/big', 3 << 20]] as const) {
+      const res = await aws.fetch(`http://127.0.0.1:${srv.port}/v1/worker-storage/shop/${key}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-length'), `${key} went out without a length`).toBe(String(n));
+      expect((await res.arrayBuffer()).byteLength).toBe(n);
+    }
+    // A range is sized by the range.
+    const r = await aws.fetch(`http://127.0.0.1:${srv.port}/v1/worker-storage/shop/deploy-blobs/big`, { headers: { range: 'bytes=100-1048675' } });
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-length')).toBe(String(1 << 20));
+    expect((await r.arrayBuffer()).byteLength).toBe(1 << 20);
+  } finally { srv.stop(true); }
+});
+
 s3Test('conditional writes keep the compare-and-swap contract celld deploys with', async () => {
   const c = cred('shop');
   const ptr = JSON.stringify({ script_name: 'shop', version: '0123456789abcdef', prefix: 'deploy/shop/0123456789abcdef', rollout: { percent: 100 } });
