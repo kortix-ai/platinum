@@ -2159,7 +2159,7 @@ app.get('/metrics', async (c) => {
             -- the alert reported 2.
             AND started_at IS NOT NULL
             AND started_at < NOW() - INTERVAL '10 minutes'
-          GROUP BY host_id, org_id HAVING count(*) = 1
+          GROUP BY host_id, org_id, worker HAVING count(*) = 1
        ) unpaired) AS cells_unpaired,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,

@@ -270,3 +270,48 @@ s3Test('activate moves queue consumers with the version, as celld deploy does �
   expect(((await refused.json()) as any).code).toBe('queue_consumer_conflict');
   expect((await read('deploy/current.json')).version).toBe(v3);
 });
+
+// DELETE /:name — `wrangler delete`. A Worker's folder is everything its cells
+// ever wrote (Durable Objects, KV, D1, queues, R2, node logs), not only its
+// versions; without this it stayed in the bucket for good.
+const keysUnder = async (prefix: string) => {
+  const c = makeClient(s3Cfg()!);
+  return (((await c.list({ prefix })).contents ?? []) as { key: string }[]).map((o) => o.key);
+};
+
+s3Test('delete removes the whole folder — versions, pointers and what the cells wrote — and the Worker leaves the list', async () => {
+  const c = makeClient(s3Cfg()!);
+  expect((await upload(app, 'gone')).status).toBe(201);
+  const v = (await (await upload(app, 'gone')).json() as any).version;
+  expect((await app.request('/gone/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: v }) })).status).toBe(200);
+  await c.write(key('gone', 'r2/b/object'), 'r2 bytes');                 // a cell's R2 write
+  await c.write(key('gone', 'nodes/sbx-x-0.json'), '{}');                // its lease
+  await c.write(key('gone-too', 'deploy/current.json'), '{}');           // a NEIGHBOUR whose name extends this one
+  const res = await app.request('/gone', { method: 'DELETE' });
+  expect(res.status, await res.clone().text()).toBe(200);
+  expect((await res.json() as any).deleted_objects).toBeGreaterThanOrEqual(6);
+  expect(await keysUnder(key('gone', ''))).toEqual([]);
+  expect(await keysUnder(key('gone-too', ''))).toEqual([key('gone-too', 'deploy/current.json')]);
+  forgetWorkerList(orgId);
+  const list = await (await app.request('/')).json() as any;
+  expect(list.workers.map((w: any) => w.name)).not.toContain('gone');
+  expect((await app.request('/gone')).status).toBe(404);
+});
+
+s3Test('delete is refused while any cell serves the Worker, running or stopped — it would boot into an empty folder', async () => {
+  expect((await upload(app, 'kept')).status).toBe(201);
+  const stopped = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'stopped' });
+  await pg!`UPDATE sandboxes SET worker = 'kept' WHERE id = ${stopped}`;
+  const res = await app.request('/kept', { method: 'DELETE' });
+  expect(res.status).toBe(409);
+  expect(await res.json()).toMatchObject({ code: 'worker_has_cells' });
+  expect((await keysUnder(key('kept', ''))).length).toBeGreaterThan(0);
+});
+
+s3Test('delete of a Worker that does not exist is a 404, and another org cannot delete this one', async () => {
+  expect((await app.request('/never-was', { method: 'DELETE' })).status).toBe(404);
+  expect((await upload(app, 'mine')).status).toBe(201);
+  expect((await other.request('/mine', { method: 'DELETE' })).status).toBe(404);
+  expect((await keysUnder(key('mine', ''))).length).toBeGreaterThan(0);
+  expect((await app.request('/Bad..Name', { method: 'DELETE' })).status).toBe(400);
+});

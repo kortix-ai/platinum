@@ -1072,6 +1072,9 @@ export class Platinum {
       fd.append('manifest', JSON.stringify(input.manifest));
       return this.request('POST', `/v1/workers/${encodeURIComponent(name)}/versions`, undefined, { rawBody: fd });
     },
+    /** DELETE /v1/workers/:name — the whole folder: versions and everything its cells wrote. 409 while any cell serves it. */
+    delete: async (name: string): Promise<{ name: string; deleted_objects: number }> =>
+      this.request('DELETE', `/v1/workers/${encodeURIComponent(name)}`),
     /** POST /v1/workers/:name/activate — point the worker at a version; running cells adopt it in place within 30 s. */
     activate: async (name: string, version: string): Promise<WorkerActivation> =>
       this.request('POST', `/v1/workers/${encodeURIComponent(name)}/activate`, { version }),

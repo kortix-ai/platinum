@@ -5,8 +5,8 @@ import {
   CELL_UNPAIRED_SUPPRESSION_MS, CELL_UNPAIRED_AFTER_MS,
 } from './cellPairingWatch';
 
-const row = (hostId: string, orgId: string, sandboxId = 'sbx_1') =>
-  ({ hostId, orgId, sandboxId, startedAt: null });
+const row = (hostId: string, orgId: string, worker: string | null = 'w') =>
+  ({ hostId, orgId, worker, sandboxId: 'sbx_1', startedAt: null });
 
 beforeEach(() => __resetCellPairingWatchForTests());
 
@@ -27,11 +27,11 @@ describe('unpaired-cell escalation', () => {
     expect(escalateUnpairedCells([row('h1', 'o1')], t0 + 2_000)).toHaveLength(1);
   });
 
-  test('suppression is per (host, org), not global', () => {
+  test('suppression is per (host, org, Worker), not global', () => {
     const t0 = 3_000_000;
     expect(escalateUnpairedCells([row('h1', 'o1')], t0)).toHaveLength(1);
-    const second = escalateUnpairedCells([row('h1', 'o1'), row('h2', 'o1'), row('h1', 'o2')], t0 + 10);
-    expect(second.map(unpairedKey).sort()).toEqual(['h1:o2', 'h2:o1']);
+    const second = escalateUnpairedCells([row('h1', 'o1'), row('h2', 'o1'), row('h1', 'o2'), row('h1', 'o1', 'w2')], t0 + 10);
+    expect(second.map(unpairedKey).sort()).toEqual(['h1:o1:w2', 'h1:o2:w', 'h2:o1:w']);
   });
 
   test('the grace period is long enough for a partner to boot and form an ensemble', () => {
@@ -72,6 +72,6 @@ describe('cell metrics agree with the pairing watch', () => {
                         'HAVING count(*) = 1', "INTERVAL '10 minutes'"]) {
       expect(q, `cells_unpaired must filter on ${cond}`).toContain(cond);
     }
-    expect(q).toContain('GROUP BY host_id, org_id');
+    expect(q).toContain('GROUP BY host_id, org_id, worker');
   });
 });

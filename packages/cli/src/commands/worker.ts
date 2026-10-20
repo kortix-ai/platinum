@@ -159,7 +159,16 @@ const credentials = defineCommand({
   }),
 });
 
+const rm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a Worker: every version and everything its cells stored. Refused while it has cells.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', description: 'Worker name', required: true } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.del(`/v1/workers/${encodeURIComponent(String(args.name))}`) as { name: string; deleted_objects: number };
+    note(ctx, paint.green('✓') + ` deleted worker ${r.name} (${r.deleted_objects} objects)`);
+  }),
+});
+
 export const workerCommand = defineCommand({
   meta: { name: 'worker', description: 'Deploy and manage Workers (the folder a cell boots from).' },
-  subCommands: { list, ls: list, get, deploy, activate, credentials },
+  subCommands: { list, ls: list, get, deploy, activate, credentials, rm, delete: rm },
 });

@@ -21,6 +21,8 @@ beforeAll(() => {
       const p = new URL(req.url).pathname;
       calls.push(`${req.method} ${p}`);
       if (p === '/v1/workers/shop/storage-credentials' && req.method === 'POST') return Response.json(CRED, { status: 201 });
+      if (p === '/v1/workers/shop' && req.method === 'DELETE') return Response.json({ name: 'shop', deleted_objects: 42 });
+      if (p === '/v1/workers/busy' && req.method === 'DELETE') return Response.json({ error: 'worker busy still has 1 cell(s); delete them first', code: 'worker_has_cells' }, { status: 409 });
       if (p === '/v1/workers/shop' && req.method === 'GET') return Response.json({ name: 'shop', script_name: 'shop', version: '0123456789abcdef', cells: [] });
       return Response.json({ error: 'not found', code: 'not_found' }, { status: 404 });
     },
@@ -107,4 +109,15 @@ test('credentials --env sets everything celld\'s operator commands read: after t
   // refuse: "celld r2 requires --bucket s3://NAME … (or CELLD_BUCKET)".
   const sh = Bun.spawnSync(['sh', '-c', 'eval "$OUT"; echo "$CELLD_BUCKET|$S3_ENDPOINT|$AWS_REGION|$AWS_ACCESS_KEY_ID"'], { env: { OUT: r.out, PATH: process.env.PATH ?? '' } });
   expect(sh.stdout.toString().trim()).toBe(`s3://shop|http://cp.test/v1/worker-storage|platinum|${CRED.access_key_id}`);
+});
+
+test('rm deletes the Worker and says how much went; a Worker with cells is refused with the reason', async () => {
+  calls.length = 0;
+  const ok = await cli(['rm', 'shop'], {});
+  expect(ok.code, ok.err).toBe(0);
+  expect(calls).toEqual(['DELETE /v1/workers/shop']);
+  expect(ok.err).toContain('deleted worker shop (42 objects)');
+  const busy = await cli(['delete', 'busy'], {});
+  expect(busy.code).not.toBe(0);
+  expect(busy.err).toContain('delete them first');
 });

@@ -108,4 +108,12 @@ claims --run "$RUN" --only health,persist-read --marker "$MARKER"
 echo "== and the cold-booted cell still does everything"
 claims --run "${RUN}b"
 
-[ "$FAILED" -eq 0 ] && echo "== live parity: every claim passed ($W, $SB)" || { echo "== live parity: FAILED ($W, $SB)"; exit 1; }
+echo "== delete: the cell, then the Worker and everything it stored"
+pt sandbox rm "$SB" --yes >/dev/null && SB=""
+if pt worker rm "$W" -q && ! pt worker get "$W" >/dev/null 2>&1; then
+  echo "  PASS delete    the Worker's folder is gone and it no longer resolves"
+else
+  echo "  FAIL delete    pt worker rm $W did not remove it"; FAILED=1
+fi
+
+[ "$FAILED" -eq 0 ] && echo "== live parity: every claim passed ($W)" || { echo "== live parity: FAILED ($W)"; exit 1; }

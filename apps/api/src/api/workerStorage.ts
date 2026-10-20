@@ -108,6 +108,12 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
   if (!cfg) return s3Error(503, 'ServiceUnavailable', 'object storage is not configured');
 
   const q = url.searchParams;
+  // Cloudflare gunzips an answer that says gzip for a client that did not ask
+  // for gzip — celld never does — no-transform or not, and drops the length
+  // celld requires (dev, 2026-10-20: `celld r2 get` wrote an empty file, head
+  // failed). Through it, the CP decodes a stored Content-Encoding itself and
+  // sends the exact length; a direct caller gets the bytes as stored.
+  const viaCloudflare = req.headers.has('cf-ray');
   const why = operationAllowed(req.method, target.key, q);
   if (why) return s3Error(501, 'NotImplemented', why);
   const headers = forwardRequestHeaders(req.headers);
@@ -182,8 +188,9 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       upstream = await fetch(signed.url, {
         method: req.method, headers: outHeaders, body: body as any, redirect: 'manual',
         // The stored bytes, not Bun's gunzip of them: an object stored with a
-        // Content-Encoding (R2 httpMetadata.contentEncoding) is answered as stored.
-        decompress: false,
+        // Content-Encoding (R2 httpMetadata.contentEncoding) is answered as
+        // stored — except through Cloudflare, which would decode it anyway.
+        decompress: viaCloudflare,
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as RequestInit);
@@ -193,7 +200,10 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
     }
 
     let resHeaders: Headers;
-    try { resHeaders = forwardResponseHeaders(upstream.headers, root); }
+    try {
+      resHeaders = forwardResponseHeaders(upstream.headers, root);
+      if (viaCloudflare) resHeaders.delete('content-encoding');
+    }
     catch (e: any) {
       console.warn(`[worker-storage] refusing a response for ${grant.orgId}/${grant.worker}: ${e?.message}`);
       await upstream.body?.cancel().catch(() => {});
@@ -226,9 +236,10 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       const lease = await acquireBodyBudget(Math.max(declared, 1)).catch(() => null);
       if (!lease) { await upstream.body.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
       try {
-        const bytes = await readCapped(upstream.body, declared);
+        const decoded = viaCloudflare && upstream.headers.has('content-encoding');
+        const bytes = await readCapped(upstream.body, decoded ? OBJECT_BUFFER_MAX : declared);
         if (!bytes) return s3Error(502, 'InternalError', 'upstream object is larger than it declared');
-        if (bytes.byteLength !== declared) {
+        if (!decoded && bytes.byteLength !== declared) {
           return s3Error(502, 'InternalError', 'upstream object truncated');
         }
         resHeaders.set('content-length', String(bytes.byteLength));

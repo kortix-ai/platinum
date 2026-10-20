@@ -137,7 +137,9 @@ func unwind(t *testing.T, s3 *slowS3, chunks, parallel int, slowPrime time.Durat
 func TestChunkAndUpload_CancelReturnsPromptly_NewChunks(t *testing.T) {
 	d := unwind(t, &slowS3{delay: 40 * time.Millisecond}, 256, 16, 0)
 	t.Logf("unwind after cancel (new chunks, 40 ms S3): %s", d)
-	if d > 250*time.Millisecond {
+	// The bug was 2.4-3.0 s. 1 s still catches it three times over, and a
+	// loaded CI box measured 377 ms (2026-10-20) against the old 250 ms line.
+	if d > time.Second {
 		t.Fatalf("cancelled upload took %s to return; a superseding stop waits for exactly this", d)
 	}
 }
@@ -149,7 +151,7 @@ func TestChunkAndUpload_CancelReturnsPromptly_NewChunks(t *testing.T) {
 func TestChunkAndUpload_CancelDoesNotWaitForQueuedCachePrimers(t *testing.T) {
 	d := unwind(t, &slowS3{delay: 5 * time.Millisecond, exists: true}, 1024, 16, 3*time.Millisecond)
 	t.Logf("unwind after cancel (dedup hits, cache disk 3 ms/MiB): %s", d)
-	if d > 250*time.Millisecond {
+	if d > time.Second {
 		t.Fatalf("cancelled upload took %s to return, waiting on cache primers", d)
 	}
 }
