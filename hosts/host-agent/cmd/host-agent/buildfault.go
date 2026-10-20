@@ -20,7 +20,8 @@ import (
 // only the shapes that are unambiguously the tenant's — so drift can only make
 // us page MORE, never less.
 var tenantInputUnusable = regexp.MustCompile(
-	`(?i)requested access to the resource is denied|unauthorized: authentication required|` +
+	`(?i)requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|` +
+		`unauthorized: authentication required|` +
 		`manifest unknown|name unknown|invalid reference format|repository name must be lowercase|` +
 		`not found: manifest unknown|could not read username|invalid username or password|` +
 		`permission denied \(publickey\)`)
