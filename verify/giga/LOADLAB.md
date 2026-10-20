@@ -615,6 +615,11 @@ labels in their titles; missing data is never rendered as measured zero.
 The case atlas is one Tab stop, with arrow-key and Home/End navigation to every
 case; selection and focus survive evidence repaint.
 
+Default views prioritize controls, data and qualification. Method paragraphs,
+raw case IDs and historical protocols sit behind closed disclosures; IDs remain
+searchable and inspectable. The sidebar shows one source/mode row, with exact
+cohort and definition context available on demand rather than a manifest dump.
+
 - **Overview (`/#overview`):** exact cohort counts, eight load outcomes, bounded
   saved failure excerpts, individual case atlas and gated optimization readiness.
   Atlas cells link to source-aware case searches; excerpts are not a complete ledger.
@@ -639,20 +644,26 @@ case; selection and focus survive evidence repaint.
   Construction and stop controls remain unavailable on read-only datasets.
   An explicit saved-run anchor is revealed once after its measurements load.
   Background or manual evidence refresh preserves the viewport and anchor.
+  Selected-run narration and metadata are in **Run details / scope**. Failed
+  state stays visible; **Diagnostics** exposes complete recorded strings and
+  structured probe evidence in full on demand, rather than as a default text wall.
 - **Metrics (`/#eval`):** opens directly on recorded-run axis plots, not progress
   bars or synthetic history reconstructed from whole-window summaries. Select
   one of the source's recorded loads to inspect request rate, per-operation
   response latency, refusals/errors and control-plane delay; RSS and database
   connections appear only when finite samples were recorded.
-  Source, load, run, sample count and saved verdict remain visible. UTC trace,
-  run and running-measurement endpoints are available in **Time windows &
-  measurement scope**; those windows are never substituted for the ledger's
-  independent summary windows.
+  Source, selected load, sample count, UTC date and saved verdict remain visible.
+  Exact run/source IDs and UTC trace/run/running-measurement endpoints are in
+  **Run evidence** and its source-aware receipt. Those windows never substitute
+  for the ledger's independent summary windows.
   Metrics and Load Lab share `panel_charts.py`: square frames/samples, stepped
-  traces, UTC axes and raw-sample hover. Dense traces disclose their mean/max
-  display buckets; legends retain raw recorded peaks. Missing samples break
-  curves, real zero remains zero, and log-floor values are explicitly disclosed.
-  Nearby event labels use separate lanes; full marker metadata is retained.
+  traces, UTC axes and raw-sample hover. Compact log/mean/max indicators stay
+  visible; full captions, denominators, log floors and display-bucket semantics
+  are inside keyboard/touch-accessible **[?]** methods. Legends retain raw peaks.
+  Method expansion and summary focus survive redraw/resize. Hover values appear
+  only over the plot, not its legend or method controls. Missing samples break
+  curves and measured zero stays zero. Only the primary chart labels shared
+  event marks; all marker lines and full metadata remain available.
   Recorded-run GETs are source-aware and deduplicated; finished runs are cached.
   A late response cannot relabel or overwrite a newer selected run's curves.
   Timeline selection preserves the independent ledger's page and filters.
