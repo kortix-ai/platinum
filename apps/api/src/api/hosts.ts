@@ -30,7 +30,7 @@ import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
 import { LAST_START_KEY, lastStartRecord, startRestoreFromResult, type StartRestoreInfo } from '../startRestore';
 import { rateAllow } from '../rateLimit';
-import { peerGroupsForHost } from '../peerGroups';
+import { peerGroupsForHost, resetPeerGroupCache } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import {
@@ -3797,6 +3797,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     notifyCommand(body.commandId);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
+    // A cell that just came up (or went away) changes its host's peer group,
+    // and the group is read from a 10 s fleet-wide cache. Left alone, a
+    // restarted cell waits out the cache AND the next beat before its peers may
+    // reach it again — measured 10-15 s on dev, all of it with the ensemble
+    // acking through the bucket instead. Dropping the cache here makes the next
+    // beat this process answers carry the new group. Per-process, like
+    // notifySandbox: a beat that lands on another control plane still sees the
+    // change within PEER_GROUP_CACHE_MS, so this only ever shortens the wait.
+    if (appliedStateRow && lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
     // A boot op's result may carry the guest's caps (template volume support).
