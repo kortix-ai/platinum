@@ -18,7 +18,7 @@ import { sandboxesRoute } from './sandboxes';
 import { K, setConfig, loadConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', A = '', B = '', TPL = '', FIRST = '', FLEET = '';
+let ORG = '', A = '', B = '', C = '', D = '', TPL = '', FIRST = '', FLEET = '';
 let wasEnabled: unknown = false;
 const RAM_TOTAL = 32768;
 
@@ -45,7 +45,8 @@ beforeAll(async () => {
   B = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await readyHost(A); await readyHost(B);
   TPL = await makeTemplate(pg, { state: 'ready', hostId: null });
-  await pg`UPDATE templates SET name = 'pt-celld', org_id = ${ORG}, manifest_s3_key = ${`templates/${TPL}/manifest.json`} WHERE id = ${TPL}`;
+  await pg`UPDATE templates SET name = 'pt-celld', org_id = ${ORG}, manifest_s3_key = ${`templates/${TPL}/manifest.json`},
+                              rootfs_path = ${'/var/platinum/data/templates/pt-celld-colocate/rootfs.ext4'} WHERE id = ${TPL}`;
   await loadConfig();
   const [row] = await pg`SELECT value FROM app_config WHERE key = ${K.CELL_RUNTIME}`;
   wasEnabled = row?.value ?? false;
@@ -55,10 +56,10 @@ afterAll(async () => {
   if (!pg) return;
   await setConfig(K.CELL_RUNTIME, wasEnabled, 'sandboxes.worker-colocate.int.test');
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
-  await pg`DELETE FROM host_commands WHERE host_id IN (${A}, ${B})`.catch(() => {});
+  await pg`DELETE FROM host_commands WHERE host_id IN (${A}, ${B}, ${C}, ${D})`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
-  await pg`DELETE FROM hosts WHERE id IN (${A}, ${B})`.catch(() => {});
+  await pg`DELETE FROM hosts WHERE id IN (${A}, ${B}, ${C}, ${D})`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
 });
@@ -105,4 +106,22 @@ dbTest('a Worker with no live cell is placed freely again', async () => {
   const res = await create('shop');
   expect(res.status, await res.clone().text()).toBe(201);
   expect(await hostOf((await res.json() as any).id)).not.toBe(FLEET);
+});
+
+// Every later cell of a Worker joins its first one, so the first one's host is
+// the Worker's ceiling. Template locality used to outrank headroom: on dev a
+// Worker's first cell landed on a host with 93% of its RAM allocated (the
+// pt-celld rootfs was there) while a 250 GB host stood empty, and its second
+// cell was refused. A first cell is placed by room, not by template.
+dbTest("a Worker's FIRST cell goes where its fleet has room, not to the nearly full host that holds the template", async () => {
+  await pg!`UPDATE hosts SET state = 'draining' WHERE id IN (${A}, ${B})`;
+  C = await makeHost(pg!, { state: 'ready', region: 'fr-par' });
+  D = await makeHost(pg!, { state: 'ready', region: 'fr-par' });
+  await readyHost(C); await readyHost(D);
+  await pg!`UPDATE hosts SET ram_total_mb = 3072,
+              metadata = metadata || ${pg!.json({ templatePresence: { templates: [{ name: 'pt-celld-colocate', hasRootfs: true }] } })}::jsonb
+            WHERE id = ${C}`;
+  const res = await create('roomy');
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(await hostOf((await res.json() as any).id)).toBe(D);
 });
