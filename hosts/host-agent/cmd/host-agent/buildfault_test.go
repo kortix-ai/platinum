@@ -44,6 +44,21 @@ func TestTheKortixTagThatPagedUsElevenTimes(t *testing.T) {
 	}
 }
 
+// PROD 2026-10-19/20, seven pages: ghcr.io refused the anonymous pull token for
+// a tenant's private or deleted base image. podman prints only the token
+// endpoint's status, never the "requested access" body.
+func TestARegistryRefusingThePullTokenIsTheTenants(t *testing.T) {
+	logs := `STEP 1/9: FROM ghcr.io/get-convex/convex-backend@sha256:d715e9ec088784407ca4ba2d3db592702cd328d02c76cdca3852c0018f2a76b4
+Error: creating build container: initializing source docker://ghcr.io/get-convex/convex-backend@sha256:d715e9ec088784407ca4ba2d3db592702cd328d02c76cdca3852c0018f2a76b4: Requesting bearer token: invalid status code from registry 403 (Forbidden)`
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125", res(logs)) {
+		t.Fatal("a 403 from the registry's token endpoint still pages")
+	}
+	if isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125",
+		res(strings.Replace(logs, "403 (Forbidden)", "503 (Service Unavailable)", 1))) {
+		t.Fatal("a token endpoint that is down is not the tenant's input")
+	}
+}
+
 func TestOurOwnFailuresStillPage(t *testing.T) {
 	// The call site exists because real infra failures once festered invisibly
 	// (the 2026-07-21 archive storm). Narrowing it must not blind us.
