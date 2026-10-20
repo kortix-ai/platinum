@@ -508,9 +508,12 @@ class DynamicCasesTests(unittest.TestCase):
 
     def test_single_attempt_socket_deadline_is_unproven_not_wrong_bytes(self):
         self.assert_pass(self.run_one(self.case("ranges")))
-        self.platform.read_delay_s = 0.4
+        # request_timeout bounds cleanup's requests too: at 0.2 s with 1 s of
+        # cleanup, a loaded CI lane failed cleanup and filed the case as
+        # "cleanup" (main e9420f20, 2026-10-20). Same ordering, 5x the margins.
+        self.platform.read_delay_s = 1.5
         result = dynamic.run_case(self.ctx, self.case("ranges"), self.fixture,
-                                  deadline=time.monotonic() + 5, request_timeout=0.2, cleanup_s=1)
+                                  deadline=time.monotonic() + 30, request_timeout=1, cleanup_s=10)
         self.assertEqual(result["status"], "error", result)
         self.assertIn(result["failure_category"], ("timeout", "transport"))
         self.assertFalse(result["oracle_verified"])
