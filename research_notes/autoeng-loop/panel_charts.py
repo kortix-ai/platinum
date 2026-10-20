@@ -124,7 +124,7 @@ const BenchCharts=(()=>{
   function bindHover(el){
     el.addEventListener('pointermove',ev=>{
       const c=states.get(el)?.chart,svg=el.querySelector('svg'),tip=el.querySelector('.tc-tip');if(!c||!svg||!tip)return;
-      const r=svg.getBoundingClientRect();if(!r.width)return;const px=(ev.clientX-r.left)/r.width*c.W;if(px<c.L||px>c.L+c.iw){hide(el);return;}
+      const r=svg.getBoundingClientRect();if(!r.width||ev.clientY<r.top||ev.clientY>r.bottom){hide(el);return;}const px=(ev.clientX-r.left)/r.width*c.W;if(px<c.L||px>c.L+c.iw){hide(el);return;}
       const t=c.t0+(px-c.L)/c.iw*(c.t1-c.t0),rows=[];let tt=null;
       for(const sr of c.series){let best=null,bd=Infinity;for(const p of sr.pts){const d=Math.abs(p[0]-t);if(d<bd){bd=d;best=p;}}if(best&&bd<=c.gap){tt=best[0];rows.push([sr,best]);}}
       if(tt==null){hide(el);return;}
