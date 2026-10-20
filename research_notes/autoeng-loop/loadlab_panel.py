@@ -471,13 +471,13 @@ input[type=checkbox]{accent-color:#fafafa;margin:0}
 .g.ok{color:var(--ok)}.g.mid{color:var(--warn)}.g.bad{color:var(--bad)}.g.na{color:var(--dim)}
 .charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;margin-top:24px}
 #c_hosts{display:contents}
-.ch{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 12px 8px;min-width:0}
+.ch{position:relative;background:#000;border:1px solid var(--line);border-radius:0;padding:12px 12px 8px;min-width:0;font-family:var(--mono)}
 .ch .t{font-size:13px;font-weight:500;display:flex;justify-content:space-between;gap:8px;align-items:baseline}.ch .t .sub{font-weight:400}
 .leg{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--dim);margin:4px 0 6px}
 .leg span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.leg b{color:var(--mut);font-weight:500}
-.leg i{display:inline-block;width:10px;height:0;border-top:1.5px solid}.leg i.d{border-top-style:dashed}
-svg{display:block;width:100%}
-.tip{position:absolute;pointer-events:none;background:#0a0a0a;border:1px solid var(--ring);border-radius:6px;padding:6px 8px;font-size:12px;z-index:5;white-space:nowrap;display:none}
+.leg i{display:inline-block;width:10px;height:0;border-top:1px solid}.leg i.d{border-top-style:dashed}
+svg{display:block;width:100%;overflow:visible;font-family:var(--mono)}
+.tip{position:absolute;pointer-events:none;background:#000;border:1px solid var(--line);border-radius:0;padding:6px 8px;font-size:12px;z-index:5;max-width:calc(100% - 8px);overflow-wrap:anywhere;display:none}
 .tip .v{font-weight:600;color:var(--fg)}
 .tip i{display:inline-block;width:10px;height:0;border-top:1.5px solid;vertical-align:middle;margin-right:6px}
 table{width:100%;border-collapse:collapse}
@@ -554,8 +554,8 @@ __BENCHMAXXER_SIDEBAR__
 const LBL=__LABELS__;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-// Series colours are neutral; green/amber/red/blue are kept for state.
-const PAL=['#fafafa','#60a5fa','#a78bfa','#71717a'];
+// Observed series use matte orange and neutral comparison tones; state retains its own colours.
+const PAL=['#c58b58','#b0a2ba','#a1a1aa','#71717a'];
 const ST={good:'#22c55e',warn:'#f59e0b',serious:'#f59e0b',crit:'#ef4444',idle:'#52525b',run:'#3b82f6'};
 const MAXPTS=2400;
 var OPENS={};
@@ -730,7 +730,7 @@ function bucket(pts,t0,t1,n,agg){if(pts.length<=n*1.25)return pts; const w=(t1-t
   const flush=()=>{if(c){const v=vs.length?(agg==='max'?Math.max(...vs):vs.reduce((a,b)=>a+b,0)/vs.length):null; out.push([ts/c,v]);}};
   for(const [t,v] of pts){const b=Math.floor((t-t0)/w); if(b!==cur){flush(); cur=b; ts=0; vs=[]; c=0;} ts+=t; c++; if(v!=null)vs.push(v);} flush(); return out;}
 function chartHTML(el,o){ // o: {title, cap, unit, series:[{name,color,dash,pts}] (at most 4), log, max, pct, agg}
-  const W=Math.max(300,el.clientWidth||640), H=o.h||124, L=38, R=6, T=6, B=18, iw=W-L-R, ih=H-T-B;
+  const W=Math.max(300,el.clientWidth||640), H=o.h||140, L=56, R=12, T=12, B=24, iw=W-L-R, ih=H-T-B;
   const t0=o.t0, t1=Math.max(o.t1, t0+10); const X=t=>L+(t-t0)/(t1-t0)*iw; const gap=Math.max(5,2.5*(t1-t0)/(o.n||160));
   o.series=o.series.map(sr=>Object.assign({},sr,{pts:bucket(sr.pts,t0,t1,o.n||160,o.agg)}));
   let vmax=o.max!=null?o.max:niceMax(Math.max(0,...o.series.flatMap(s=>s.pts.map(p=>p[1]))));
@@ -739,13 +739,13 @@ function chartHTML(el,o){ // o: {title, cap, unit, series:[{name,color,dash,pts}
   let ticks; if(lg){const d=[];for(let e=Math.floor(lo);e<=Math.ceil(hi);e++)if(e<=hi+1e-9)d.push(Math.pow(10,e)); ticks=d.length<=3?d:[d[0],d[Math.floor(d.length/2)],d[d.length-1]];}
   else ticks=[0,vmax/2,vmax];
   const fv=v=>o.pct?Math.round(v*100)+'%':(v>=1000?(v/1000).toFixed(v>=10000?0:1)+'k':(+v).toFixed(v<10&&v%1?1:0));
-  let s=`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none>`;
-  for(const v of ticks){const y=Y(v).toFixed(1); s+=`<line x1=${L} x2=${W-R} y1=${y} y2=${y} stroke="#1a1a1a" stroke-width=1 /><text x=${L-8} y=${(+y+4).toFixed(1)} fill="#71717a" font-size=11 text-anchor=end>${fv(v)}</text>`;}
+  let s=`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none role=img aria-label="${esc(o.title+' · '+(o.unit||''))}" style="font-family:var(--mono)">`;
+  for(const v of ticks){const y=Y(v).toFixed(1); s+=`<line x1=${L} x2=${W-R} y1=${y} y2=${y} stroke="var(--line)" stroke-width=1 shape-rendering=crispEdges /><text x=${L-8} y=${(+y+4).toFixed(1)} fill="var(--mut)" font-size=11 text-anchor=end>${fv(v)}</text>`;}
   for(let i=0;i<=2;i++){const t=t0+(t1-t0)*i/2; s+=`<text x=${X(t).toFixed(1)} y=${H-3} fill="#71717a" font-size=11 text-anchor=${i===0?'start':i===2?'end':'middle'}>${fmtT(t)}</text>`;}
-  (o.marks||[]).forEach(m=>{const x=X(m.t).toFixed(1); s+=`<line x1=${x} x2=${x} y1=${T} y2=${T+ih} stroke="#3f3f46" stroke-dasharray="2 3" /><text x=${(+x+4)} y=${T+10} fill="#71717a" font-size=10>${esc(m.label)}</text>`;});
-  for(const sr of o.series){ if(!sr.pts.length)continue; let d=''; let prev=null;
-    for(const [t,v] of sr.pts){ if(v==null){prev=null;continue;} d+=(prev==null||t-prev>gap?'M':'L')+X(t).toFixed(1)+','+Y(v).toFixed(1); prev=t;}
-    s+=`<path d="${d}" fill=none stroke="${sr.color}" stroke-width=1.5 ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin=round stroke-linecap=round vector-effect=non-scaling-stroke />`;}
+  (o.marks||[]).forEach(m=>{if(m.t<t0||m.t>t1)return;const x=X(m.t).toFixed(1),right=X(m.t)>W/2; s+=`<line x1=${x} x2=${x} y1=${T} y2=${T+ih} stroke="var(--dim)" stroke-dasharray="2 3" /><text x=${(+x+(right?-4:4))} y=${T+10} text-anchor=${right?'end':'start'} fill="var(--mut)" font-size=10>${esc(m.label)}</text>`;});
+  for(const sr of o.series){ if(!sr.pts.length)continue; let d='',points=''; let prev=null;
+    for(const [t,v] of sr.pts){ if(v==null){prev=null;continue;} const x=X(t).toFixed(1),y=Y(v).toFixed(1);d+=(prev==null||t-prev>gap?'M'+x+','+y:'H'+x+'V'+y);points+=`<rect x=${(+x-1)} y=${(+y-1)} width=2 height=2 fill="${sr.color}"/>`; prev=t;}
+    s+=`<path d="${d}" fill=none stroke="${sr.color}" stroke-width=1 ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin=miter stroke-linecap=butt vector-effect=non-scaling-stroke />${points}`;}
   s+=`<line class=xh x1=0 x2=0 y1=${T} y2=${T+ih} stroke="#52525b" stroke-width=1 style="display:none" /><rect x=${L} y=${T} width=${iw} height=${ih} fill=transparent class=hit /></svg>`;
   el._chart={o,X,t0,t1,L,iw,W,fv,gap};
   const legend=`<div class=leg><span>${LEGEND==='peak'?'highest':'now'}</span>${o.series.map(sr=>{const v=LEGEND==='peak'?peakVal(sr):lastVal(sr);return `<span><i class="${sr.dash?'d':''}" style="border-top-color:${sr.color}"></i>${esc(sr.name)}${v!=null?` <b>${fv(v)}</b>`:''}</span>`;}).join('')}</div>`;
@@ -894,7 +894,7 @@ function ingestEvents(r){const ev=(r&&r.events)||(Array.isArray(r)?r:[]); for(co
 function revealSelectedRun(){
  const section=$('selected-run'),header=document.querySelector('header');
  section.style.scrollMarginTop=(header.getBoundingClientRect().height+16)+'px';
- section.scrollIntoView({block:'start'});
+ section.scrollIntoView({block:'start',behavior:'instant'});
 }
 async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem(selectionKey(),id)}catch(e){} await refreshRun(); renderHist();revealSelectedRun();}
 async function refreshRun(){if(!SEL){renderLive();return;}
@@ -975,7 +975,7 @@ async function loadSources(){
 async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null,{view:'loads'});return;}
   await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem(selectionKey())}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
-  if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();if(q)revealSelectedRun();}
+  if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}
 try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').replace(/[?&]$/,''); document.querySelectorAll('#nav a[data-h]').forEach(a=>a.setAttribute('href','/'+qs+a.getAttribute('data-h')));}catch(e){}
 $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare; $('ckq').oninput=renderChecks;
 ['label','dur','reps','warm','recovery'].forEach(id=>$(id).oninput=renderStart);

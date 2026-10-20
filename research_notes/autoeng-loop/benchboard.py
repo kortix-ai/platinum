@@ -244,7 +244,7 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .chip{font:12px var(--sans);color:var(--mut);background:transparent;border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer}
 .chip:hover{border-color:var(--ring)}.chip.on{color:var(--fg);border-color:#52525b}
 .legend{display:flex;gap:20px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:8px;align-items:center}
-svg{display:block;width:100%}
+svg{display:block;width:100%;overflow:visible;font-family:var(--mono)}
 .scroll{overflow-x:auto}
 .note{color:var(--dim);font-size:12px;padding:0 16px 16px;line-height:1.6}
 nav>details{position:relative;margin:0;border:0;background:transparent}
@@ -452,26 +452,26 @@ function gateReason(w){let m;const met=x=>({create:'create time',fetch:'download
  if((m=/^primary (\w+) not measured$/.exec(w)))return `${humanize(met(m[1]))} has not been measured yet`;
  return w;}
 
-function spark(vals,w,h,color){vals=(vals||[]).filter(v=>v!=null&&!isNaN(v));if(vals.length<2)return '';const lo=Math.min(...vals),hi=Math.max(...vals),r=(hi-lo)||1;
- const d=vals.map((v,i)=>`${i?'L':'M'}${(i/(vals.length-1)*(w-2)+1).toFixed(1)},${(h-2-(v-lo)/r*(h-4)).toFixed(1)}`).join(' ');
- return `<svg viewBox="0 0 ${w} ${h}" style="width:${w}px;max-width:100%;height:${h}px" preserveAspectRatio=none><path d="${d}" fill=none stroke="${color||'#a1a1aa'}" stroke-width=1.5 stroke-linejoin=round /></svg>`;}
-function cdf(series,w,h){const all=series.flatMap(s=>s.vals);if(!all.length)return `<text x=8 y=20 fill="#71717a" font-size=12>No test run yet.</text>`;
- const hi=Math.max(...all)*1.05||1,P=40;let out='';
- for(let k=0;k<=2;k++){const x=P+k/2*(w-P-10);out+=`<text x=${x} y=${h-6} fill="#71717a" font-size=11 text-anchor=${k===0?'start':k===2?'end':'middle'}>${Math.round(hi*k/2)} ms</text>`;}
- for(const q of [0.5,0.95]){const y=10+(1-q)*(h-34);out+=`<line x1=${P} x2=${w-10} y1=${y} y2=${y} stroke="#1f1f1f"/><text x=2 y=${y+4} fill="#71717a" font-size=11>${q===0.5?'half':'95%'}</text>`;}
- for(const s of series){if(!s.vals.length)continue;const v=[...s.vals].sort((a,b)=>a-b);
-  out+=`<path d="${v.map((x,i)=>`${i?'L':'M'}${(P+x/hi*(w-P-10)).toFixed(1)},${(10+(1-(i+1)/v.length)*(h-34)).toFixed(1)}`).join(' ')}" fill=none stroke="${s.color}" stroke-width=1.5/>`;}
- return out;}
-function kneeChart(rows,knee,w,h){if(!rows||!rows.length)return `<text x=8 y=20 fill="#71717a" font-size=12>No breaking-point test yet.</text>`;
- const P=40,ys=rows.map(r=>r.ready_p95||0),ymax=Math.max(...ys,1)*1.1;
- const X=i=>P+(rows.length<2?0.5:i/(rows.length-1))*(w-P-14),Y=v=>10+(1-v/ymax)*(h-34),S=v=>10+(1-v)*(h-34);
- let out=`<line x1=${P} x2=${w-10} y1=${Y(ymax/2)} y2=${Y(ymax/2)} stroke="#1f1f1f"/>`;
- rows.forEach((r,i)=>{out+=`<text x=${X(i)} y=${h-6} fill="#71717a" font-size=11 text-anchor=middle>${r.concurrency} at once</text>`;});
- out+=`<path d="${rows.map((r,i)=>`${i?'L':'M'}${X(i)},${Y(r.ready_p95||0)}`).join(' ')}" fill=none stroke="#fafafa" stroke-width=1.5/>`;
- out+=`<path d="${rows.map((r,i)=>`${i?'L':'M'}${X(i)},${S(r.success_rate)}`).join(' ')}" fill=none stroke="#22c55e" stroke-width=1.5 stroke-dasharray="4 3"/>`;
- rows.forEach((r,i)=>{if(r.broke)out+=`<circle cx=${X(i)} cy=${Y(r.ready_p95||0)} r=3 fill="#ef4444"/>`;
-  if(r.concurrency===knee)out+=`<line x1=${X(i)} x2=${X(i)} y1=10 y2=${h-24} stroke="#52525b" stroke-dasharray="3 3"/><text x=${X(i)+4} y=20 fill="#a1a1aa" font-size=11>limit</text>`;});
- return out+`<text x=2 y=16 fill="#71717a" font-size=11>${Math.round(ymax)} ms</text>`;}
+function spark(vals,w,h,color){vals=vals||[];const good=vals.filter(v=>v!=null&&Number.isFinite(+v));if(!good.length)return '';const lo=Math.min(...good),hi=Math.max(...good),r=(hi-lo)||1;let d='',points='',active=false;
+ vals.forEach((v,i)=>{if(v==null||!Number.isFinite(+v)){active=false;return;}const x=(2+i/Math.max(1,vals.length-1)*(w-4)).toFixed(1),y=(h-3-(v-lo)/r*(h-6)).toFixed(1);d+=active?'H'+x+'V'+y:'M'+x+','+y;active=true;points+=`<rect x=${x-1} y=${y-1} width=2 height=2/>`;});
+ return `<svg viewBox="0 0 ${w} ${h}" style="width:${w}px;max-width:100%;height:${h}px;overflow:visible;font-family:var(--mono)" role=img aria-label="Observed sequence; range ${lo} to ${hi}; gaps are unmeasured"><title>Observed sequence · min ${lo} · max ${hi} · left to right in recorded order</title><g fill="${color||'#c58b58'}"><path d="${d}" fill=none stroke="${color||'#c58b58'}" stroke-width=1 stroke-linejoin=miter stroke-linecap=butt vector-effect=non-scaling-stroke />${points}</g></svg>`;}
+function cdf(series,w,h){const all=series.flatMap(s=>s.vals);if(!all.length)return `<text x=8 y=20 fill="var(--mut)" font-size=12>No test run yet.</text>`;
+ const hi=Math.max(...all)*1.05||1,P=48;let out='<g style="font-family:var(--mono)">';
+ for(let k=0;k<=2;k++){const x=P+k/2*(w-P-16);out+=`<text x=${x} y=${h-6} fill="var(--mut)" font-size=11 text-anchor=${k===0?'start':k===2?'end':'middle'}>${Math.round(hi*k/2)} ms</text>`;}
+ for(const q of [0.5,0.95]){const y=12+(1-q)*(h-40);out+=`<line x1=${P} x2=${w-16} y1=${y} y2=${y} stroke="var(--line)" shape-rendering=crispEdges /><text x=2 y=${y+4} fill="var(--mut)" font-size=11>${q===0.5?'50%':'95%'}</text>`;}
+ for(const s of series){if(!s.vals.length)continue;const v=[...s.vals].sort((a,b)=>a-b);let d=`M${P},${h-28}`;
+  v.forEach((x,i)=>{d+=`H${(P+x/hi*(w-P-16)).toFixed(1)}V${(12+(1-(i+1)/v.length)*(h-40)).toFixed(1)}`;});
+  out+=`<path d="${d}" fill=none stroke="${s.color}" stroke-width=1 stroke-linejoin=miter stroke-linecap=butt vector-effect=non-scaling-stroke />`;}
+ return out+'</g>';}
+function kneeChart(rows,knee,w,h){if(!rows||!rows.length)return `<text x=8 y=20 fill="var(--mut)" font-size=12>No breaking-point test yet.</text>`;
+ const P=72,R=54,values=rows.map(r=>r.ready_p95).filter(v=>v!=null&&Number.isFinite(+v)),ymax=Math.max(...values,1)*1.1,cs=rows.map(r=>r.concurrency),cmin=Math.min(...cs),cmax=Math.max(...cs);
+ const X=i=>P+(cmax===cmin?0.5:(cs[i]-cmin)/(cmax-cmin))*(w-P-R),Y=v=>16+(1-v/ymax)*(h-48),S=v=>16+(1-v)*(h-48);
+ let out='<g style="font-family:var(--mono)">';
+ for(const q of [0,0.5,1]){const y=S(q);out+=`<line x1=${P} x2=${w-R} y1=${y} y2=${y} stroke="var(--line)" shape-rendering=crispEdges /><text x=${P-8} y=${y+4} text-anchor=end fill="var(--mut)" font-size=11>${Math.round(ymax*q)} ms</text><text x=${w-R+8} y=${y+4} fill="var(--mut)" font-size=11>${q*100}%</text>`;}
+ rows.forEach((r,i)=>{if(i===0||i===rows.length-1||rows.length<=5)out+=`<text x=${X(i)} y=${h-7} fill="var(--mut)" font-size=11 text-anchor=${i===0?'start':i===rows.length-1?'end':'middle'}>${r.concurrency}</text>`;});
+ for(const [key,Yv,color,dash] of [['ready_p95',Y,'#c58b58',false],['success_rate',S,'var(--mut)',true]]){let d='',active=false,points='';rows.forEach((r,i)=>{const v=r[key];if(v==null||!Number.isFinite(+v)){active=false;return;}const x=X(i),y=Yv(v);d+=active?`H${x}V${y}`:`M${x},${y}`;active=true;points+=`<rect x=${x-2} y=${y-2} width=4 height=4 fill="${r.broke?'var(--bad)':color}"><title>${r.concurrency} at once · ${key}: ${v}</title></rect>`;});out+=`<path d="${d}" fill=none stroke="${color}" stroke-width=1 stroke-linejoin=miter stroke-linecap=butt ${dash?'stroke-dasharray="4 3"':''}/>${points}`;}
+ rows.forEach((r,i)=>{if(r.concurrency===knee)out+=`<line x1=${X(i)} x2=${X(i)} y1=16 y2=${h-32} stroke="var(--warn)" stroke-dasharray="3 3"/><text x=${X(i)+(X(i)>w/2?-4:4)} y=12 text-anchor=${X(i)>w/2?'end':'start'} fill="var(--warn)" font-size=11>limit</text>`;});
+ return out+`<text x=${w/2} y=${h-21} text-anchor=middle fill="var(--mut)" font-size=11>concurrency</text></g>`;}
 
 // ---------------- overview ----------------
 function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},dr=D.devreg||{},ph=productionHealth(pw);
@@ -496,7 +496,7 @@ const SRC={pw:'Failed starts',d_syn:'Production smoke subset',d_can:'Trial',d_de
 function goTo(go){const i=go.indexOf('#'),t=i<0?go:go.slice(0,i),anchor=i<0?null:go.slice(i+1);
  if(!t){location.hash=anchor;return;}
  OPEN=t;try{history.replaceState(null,'','#operations:'+t);}catch(e){}show('operations');renderOperations();enhanceRows();
- const el=anchor?$(anchor):$(t);if(el&&el.scrollIntoView)el.scrollIntoView({block:'start',behavior:'smooth'});}
+ const el=anchor?$(anchor):$(t);if(el&&el.scrollIntoView)el.scrollIntoView({block:'start',behavior:'instant'});}
 function canary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{});
  if(wn.canary)return wn.canary;
  if(!hosts.length)return null;
@@ -753,16 +753,16 @@ function gstate(s){const o=s.outcomes||{},c=[];const fs=(o['failed-start']||0)+(
 function renderRuns(){const runs=D.runs||[],recs=D.last_records||[],kn=D.knee||{};
  $('runs_s').textContent=runs.length?`${runs.length} kept`:'';
  $('runs').innerHTML=runs.length?tbl(['When','Run',{t:'Sandboxes at once',n:1},{t:'Worked',n:1},{t:'Typical ready',d:'Half were ready sooner.',n:1},{t:'Slow end',d:'1 in 20 took longer.',n:1},'Problems'],runs.slice().reverse().slice(0,14).flatMap((s,i)=>[`<tr class=x data-x="rn${i}"><td class=dim>${new Date(s.ts*1000).toLocaleTimeString()}</td><td class=mono>${esc(s.label)}</td><td class=n>${s.concurrency}</td><td class=n>${s.verified} of ${s.n}</td><td class=n>${sec(s.ready_p50)}</td><td class=n>${sec(s.ready_p95)}</td><td>${gstate(s)}</td></tr>`,`<tr class="more ${EXP.has('rn'+i)?'on':''}" data-m="rn${i}"><td colspan=7>server side ${sec(s.srv_p95)} · first command ${sec(s.exec_p95)} · ${(s.throughput_per_s||0).toFixed(2)} tasks per second · €${s.cost_per_ktask!=null?s.cost_per_ktask.toFixed(3):'—'} per 1,000 tasks (slow end)</td></tr>`])):empty('No test runs kept yet. They appear here as soon as the test machine serves its first sandbox.');
- $('cdf').innerHTML=cdf([{vals:recs.filter(r=>r.ready_ms!=null).map(r=>r.ready_ms),color:'#fafafa'},{vals:recs.filter(r=>r.srv_ms!=null).map(r=>r.srv_ms),color:'#71717a'}],640,200);
- $('cdfleg').textContent=recs.length?'White: what the client waited. Gray: the server side only.':'';
+ $('cdf').innerHTML=cdf([{vals:recs.filter(r=>r.ready_ms!=null).map(r=>r.ready_ms),color:'#c58b58'},{vals:recs.filter(r=>r.srv_ms!=null).map(r=>r.srv_ms),color:'#a1a1aa'}],640,200);
+ $('cdfleg').textContent=recs.length?'Orange: observed client wait. Gray: observed server time only. Vertical axis: cumulative share; horizontal axis: milliseconds.':'';
  $('knee').innerHTML=kneeChart(kn.rows,kn.knee,640,200);
- $('kneetxt').textContent=kn.rows&&kn.rows.length?`White: slow-end time to ready. Green dashed: share that worked. Limit: ${kn.knee??'not reached'}${kn.done?'':' (still rising)'}.`:'';}
+ $('kneetxt').textContent=kn.rows&&kn.rows.length?`Orange: observed slow-end time to ready (left axis, ms). Gray dashed: observed share that worked (right axis), not qualified passes. Limit: ${kn.knee??'not reached'}${kn.done?'':' (still rising)'}.`:'';}
 function renderOpt(){const o=D.opt||{},c=o.counts||{},b=o.bandit||{},r=o.race,ct=o.control||{};
  const vs=ct.best_vs_prod,cv=ct.cv_cost,live=o.mode==='live';
  const vsT=vs==null?(live?'measuring':'not applicable'):(cv!=null&&Math.abs(vs)<=2*cv)?'within noise':`<span class="${vs<0?'t-ok':'t-bad'}">${vs<0?Math.abs(100*vs).toFixed(1)+'% cheaper':(100*vs).toFixed(1)+'% dearer'}</span>`;
  const names=Object.keys(b),mx=Math.max(1,...names.map(n=>b[n].pulls));
  $('opt').innerHTML=`<div class=stats>`+stat('Mode',live?'real machine':'simulation','')+stat('Tried',c.done??'—','settings tried')+stat('Stopped early',c.pruned??'—','clearly worse, cut short')+stat('Workable',o.feasible_pct!=null?o.feasible_pct.toFixed(0)+'%':'—','settings that met every limit')+stat('Best vs production settings',vsT,'cost per task')+stat('Noise',cv!=null?(100*cv).toFixed(1)+'%':'—','run-to-run variation; smaller gains are not real')+`</div>`+
-  (names.length?`<table><thead><tr><th>Search method</th><th class=n>Tries</th><th class=n>Best results</th><th>Share of tries</th></tr></thead><tbody>${names.map(n=>`<tr><td>${esc(n)}</td><td class=n>${b[n].pulls}</td><td class=n>${b[n].wins}</td><td><div style="height:4px;background:#1f1f1f;border-radius:2px;max-width:240px"><div style="height:4px;width:${(100*b[n].pulls/mx).toFixed(0)}%;background:#a1a1aa;border-radius:2px"></div></div></td></tr>`).join('')}</tbody></table>`:'')+
+  (names.length?`<table><thead><tr><th>Search method</th><th class=n>Tries</th><th class=n>Best results</th><th>Share of tries</th></tr></thead><tbody>${names.map(n=>`<tr><td>${esc(n)}</td><td class=n>${b[n].pulls}</td><td class=n>${b[n].wins}</td><td><div style="height:4px;background:var(--line);max-width:240px"><div style="height:4px;width:${(100*b[n].pulls/mx).toFixed(0)}%;background:#c58b58"></div></div></td></tr>`).join('')}</tbody></table>`:'')+
   ((o.convergence||[]).length>1?`<div class=pad><div class="sm dim">Best result so far, by try</div>${spark(o.convergence,640,60,'#fafafa')}</div>`:'');}
 function renderProps(){const pr=D.proposals||[];
  $('props').innerHTML=pr.length?`<table><thead><tr><th>When</th><th>Idea</th><th>Files changed</th><th>Checks before testing</th><th>Result</th></tr></thead><tbody>${pr.slice().reverse().map(p=>`<tr><td class=dim>${p.ts?new Date(p.ts*1000).toLocaleTimeString():'—'}</td><td>${codesH(p.hypothesis)} <span class=dim>${codesH(p.title||'')}</span></td><td class="mono dim">${esc((p.diff_stat||[]).join(' '))}</td><td>${Object.entries(p.gates||{}).map(([k,v])=>`<span title="${esc(v)}" style="margin-right:8px">${dotc(v==='ok'?'ok':'bad')} <span class=sm>${esc(humanize(k))}</span></span>`).join('')}</td><td>${badge(p.verdict==='READY_FOR_BENCH'?'ready to time':humanize(String(p.verdict||'').toLowerCase()),p.verdict==='READY_FOR_BENCH'?'ok':'')}</td></tr>`).join('')}</tbody></table>`:'<div class=empty>No AI-proposed changes yet.</div>';}

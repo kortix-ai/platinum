@@ -599,6 +599,16 @@ Font files are unmodified from the [v2.1.0 web release](https://github.com/ahate
 distributed with their SIL OFL notice in `research_notes/autoeng-loop/assets/`.
 No runtime font CDN is required.
 
+Surfaces use square terminal-style corners; selected navigation has a quiet
+background, not a colored edge rail. Refresh has a static beveled border and an
+immediate pressed state without movement. There are no animated transitions,
+smooth scrolling or scroll snapping, and evidence refresh does not jump the page.
+Overview tables grow to fit complete rows and captions rather than subtracting
+an arbitrary height. Long inventory scrollers retain their column headers.
+Coverage gauges use whole discrete blocks (never rounded up to complete);
+missing counts remain unmeasured. Time-series charts use stepped traces,
+square samples and monospace axes while preserving missing-data gaps.
+
 - **Overview (`/#overview`):** exact cohort counts, eight load outcomes, bounded
   saved failure excerpts, individual case atlas and gated optimization readiness.
   Atlas cells link to source-aware case searches; excerpts are not a complete ledger.
