@@ -315,3 +315,24 @@ s3Test('delete of a Worker that does not exist is a 404, and another org cannot 
   expect((await keysUnder(key('mine', ''))).length).toBeGreaterThan(0);
   expect((await app.request('/Bad..Name', { method: 'DELETE' })).status).toBe(400);
 });
+
+// The endpoint a credential names. Through Cloudflare a request body is capped
+// near 100 MB (a container image) and a gzip-encoded object is decoded on the
+// way out (#1802), so an environment can name a hostname that reaches this API
+// without it.
+s3Test('storage-credentials names the API origin by default, and PT_WORKER_STORAGE_URL when it is set', async () => {
+  const saved = { pub: process.env.PT_PUBLIC_API_URL, direct: process.env.PT_WORKER_STORAGE_URL, prod: process.env.PT_PRODUCTION };
+  try {
+    delete process.env.PT_PUBLIC_API_URL; delete process.env.PT_WORKER_STORAGE_URL; delete process.env.PT_PRODUCTION;
+    const endpoint = async () => (await (await app.request('http://api.test/creds/storage-credentials', { method: 'POST' })).json() as any).endpoint;
+    expect(await endpoint()).toBe('http://api.test/v1/worker-storage');
+    process.env.PT_PUBLIC_API_URL = 'https://api-dev.platinum.dev';
+    expect(await endpoint()).toBe('https://api-dev.platinum.dev/v1/worker-storage');
+    process.env.PT_WORKER_STORAGE_URL = 'https://worker-storage-dev.platinum.dev/';
+    expect(await endpoint()).toBe('https://worker-storage-dev.platinum.dev/v1/worker-storage');
+  } finally {
+    for (const [k, v] of [['PT_PUBLIC_API_URL', saved.pub], ['PT_WORKER_STORAGE_URL', saved.direct], ['PT_PRODUCTION', saved.prod]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
