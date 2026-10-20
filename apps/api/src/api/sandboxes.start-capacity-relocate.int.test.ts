@@ -41,17 +41,17 @@ const family = () => `start-cap-${process.pid}-${Date.now().toString(36)}-${seq+
 /** A 64-vCPU host. `full` gives it ONE vCPU (every box here needs 2): a capacity
  *  refusal no allocation recount can undo. A pre-booked cpu_allocated would be
  *  "fixed" by the scheduler's capacity reconcile, which recounts from real rows. */
-async function host(fam: string, o: { full?: boolean; volFp?: string } = {}): Promise<string> {
+async function host(fam: string, o: { full?: boolean; volFp?: string; ramMb?: number } = {}): Promise<string> {
   const id = await makeHost(pg!, { state: 'ready' });
   hostIds.push(id);
   await pg!`
     UPDATE hosts SET
-      state = 'ready', cpu_total = ${o.full ? 1 : 64}, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
+      state = 'ready', cpu_total = ${o.full ? 1 : 64}, ram_total_mb = ${o.ramMb ?? 262144}, disk_total_gb = 2000, gpu_total = 0,
       cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
       family = ${fam}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
       vol_v = ${o.volFp ? 1 : 0}, vol_config_fingerprint = ${o.volFp ?? null},
       metadata = jsonb_build_object(
-        'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
+        'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'runnerKinds', jsonb_build_array('microvm', 'isolate'),
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000)
       )
     WHERE id = ${id}`;
@@ -146,6 +146,72 @@ afterAll(async () => {
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
   if (ORG) await cleanupOrg(pg, ORG);
   await pg.end();
+});
+
+/** A stopped cell of a fresh Worker, and a running sibling of it on `siblingHost`. */
+async function stoppedCell(src: string, siblingHost: string): Promise<string> {
+  const worker = `shop-${seq++}`;
+  const id = await stopped(src);
+  await pg!`UPDATE sandboxes SET runtime = 'cell', worker = ${worker} WHERE id = ${id}`;
+  const sib = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: siblingHost }, { state: 'running', runtime: 'cell' });
+  sbxIds.push(sib);
+  await pg!`UPDATE sandboxes SET worker = ${worker} WHERE id = ${sib}`;
+  return id;
+}
+
+// A Worker's cells share a host (workerFleetHost.ts): a relocated cell on any
+// other host could reach none of its siblings' Durable Objects, KV or D1.
+describe('/start of a cell when the source host is full', () => {
+  dbTest('its Worker runs on the source: it waits for room there, never splits the Worker onto a host with room', async () => {
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const tgt = await host(fam);
+    const id = await stoppedCell(src, src);
+    const before = { [src]: await alloc(src), [tgt]: await alloc(tgt) };
+    const finish = fakeFetch(tgt);
+    try {
+      const res = await start(id);
+      expect(res.status, await res.clone().text()).toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'capacity', state: 'stopped' });
+      expect(await row(id)).toMatchObject({ host_id: src, state: 'stopped' });
+      for (const h of [src, tgt]) {
+        expect(await alloc(h)).toEqual(before[h]);
+        expect(await ops(h)).not.toContain('sandbox.fetch_snap');
+      }
+    } finally { await finish(); }
+  });
+
+  dbTest('its Worker runs on a third host that is full too: it waits, never lands on the host with room', async () => {
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const fleet = await host(fam, { full: true });
+    const other = await host(fam);
+    const id = await stoppedCell(src, fleet);
+    const finish = fakeFetch(other);
+    try {
+      const res = await start(id);
+      expect(res.status, await res.clone().text()).toBe(503);
+      expect(await row(id)).toMatchObject({ host_id: src, state: 'stopped' });
+      expect(await ops(other)).not.toContain('sandbox.fetch_snap');
+      expect(await alloc(other)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
+    } finally { await finish(); }
+  });
+
+  dbTest('its Worker runs on a third host: it relocates THERE, though the lottery favours another', async () => {
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const fleet = await host(fam, { ramMb: 65536 });      // a quarter of the other's free RAM: 1/16 of its lottery weight
+    const other = await host(fam);
+    const id = await stoppedCell(src, fleet);
+    const finish = fakeFetch(fleet);
+    try {
+      const res = await start(id);
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await row(id)).toMatchObject({ host_id: fleet, state: 'starting' });
+      expect(await ops(other)).not.toContain('sandbox.fetch_snap');
+      expect(await alloc(other)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
+    } finally { await finish(); }
+  });
 });
 
 describe('/start when the source host is full', () => {
