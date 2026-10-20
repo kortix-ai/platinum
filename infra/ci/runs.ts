@@ -102,20 +102,25 @@ export function dispatchCovering(runs: readonly RunReceipt[], q: { sha: string; 
 // commit triggered, silently never ran, so Dev never got that code. Same with
 // 1f80d781 → 9f72f4a4 earlier that day.
 //
-// So a push diffs against the newest push on its branch whose pipeline ran to
-// a verdict. Its changes then include every commit whose own pipeline was
-// cancelled, superseded or abandoned, and each completed pipeline covers
-// everything since the previous one.
+// So a push diffs against the newest push on its branch whose pipeline
+// SUCCEEDED. Its changes then include every commit whose own pipeline was
+// cancelled, superseded, abandoned or FAILED, and each green pipeline covers
+// everything since the previous one. A failed one deployed nothing: counting
+// it as a base dropped its work the same way (2026-10-20: e9420f20's suite
+// failed on a flaky test, "nothing deployed"; the next push, 2f8e9966, diffed
+// against it, changed only verify/giga, ran quality checks and deployed
+// nothing, so the API fix in e9420f20 never reached Dev).
 
 /**
- * The newest commit on `ref` whose push pipeline ran to a verdict (success or
- * failure). Cancelled and abandoned runs ran nothing, so they never count.
- * Dispatches never count either: they run one chosen workflow, not the push's
- * set. Undefined = no such run, and the caller must run the full pipeline.
+ * The newest commit on `ref` whose push pipeline succeeded. Cancelled and
+ * abandoned runs ran nothing, and a failed one deployed nothing, so none of
+ * them count. Dispatches never count either: they run one chosen workflow, not
+ * the push's set. Undefined = no such run, and the caller must run the full
+ * pipeline.
  */
 export function settledPushBase(runs: readonly RunReceipt[], ref: string): string | undefined {
   return runs
-    .filter(r => r.ref === ref && r.event === 'push' && r.status === 'completed' && (r.conclusion === 'success' || r.conclusion === 'failure'))
+    .filter(r => r.ref === ref && r.event === 'push' && r.status === 'completed' && r.conclusion === 'success')
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.sha;
 }
 
