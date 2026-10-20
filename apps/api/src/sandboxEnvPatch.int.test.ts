@@ -118,6 +118,32 @@ dbTest('concurrent individually valid patches cannot bypass the merged environme
   expect(Buffer.byteLength(JSON.stringify(row.env_vars), 'utf8')).toBeLessThanOrEqual(256 * 1024);
 });
 
+dbTest('env PATCH accepts the Linux per-string boundary and rejects one extra byte without changing it', async () => {
+  const initial = { KEEP: 'private-kept-fixture' };
+  const id = await fixture(initial);
+  const key = 'SINGLE';
+  const value = 'x'.repeat(128 * 1024 - Buffer.byteLength(key, 'utf8') - 2);
+  const accepted = await patch(id, { env: { [key]: value } });
+  expect(accepted.status).toBe(200);
+  expect((await stored(id)).env_vars).toEqual({ ...initial, [key]: value });
+  const rejected = await patch(id, { env: { [key]: value + 'x' } });
+  expect(rejected.status).toBe(400);
+  expect(errorSchema.parse(await rejected.json()).code).toBe('env_var_too_large');
+  expect((await stored(id)).env_vars).toEqual({ ...initial, [key]: value });
+});
+
+dbTest('create refuses an oversized merged environment value before allocating a sandbox', async () => {
+  const idsSchema = z.array(z.object({ id: z.string() }));
+  const before = idsSchema.parse(await pg`SELECT id FROM sandboxes WHERE org_id=${orgId} ORDER BY id`);
+  const response = await app.request('/v1/sandboxes', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ template_id: templateId, env: { SINGLE: 'x'.repeat(128 * 1024) }, envVars: { OTHER: 'private-other-fixture' } }),
+  });
+  expect(response.status).toBe(400);
+  expect(errorSchema.parse(await response.json()).code).toBe('env_var_too_large');
+  expect(idsSchema.parse(await pg`SELECT id FROM sandboxes WHERE org_id=${orgId} ORDER BY id`)).toEqual(before);
+});
+
 dbTest('a sandbox deleted during a slow request body cannot have its environment patched', async () => {
   const env = { KEEP: 'private-kept-fixture' };
   const id = await fixture(env);

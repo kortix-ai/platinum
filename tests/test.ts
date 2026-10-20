@@ -209,7 +209,7 @@ export const flows: Flow[] = [
     id: "sandbox-env-update",
     journey: "Update a sandbox's persisted environment through REST or the TypeScript SDK",
     surfaces: ["rest", "sdk-ts"], suites: ["sandbox-env", "sdk-ts"],
-    edgeCases: ["null removes a key", "omitted keys survive rotation", "concurrent disjoint additions and removals survive", "concurrent merged byte ceiling", "deletion while the request body is pending", "response never returns values", "invalid body or oversized merged result", "Cell-managed storage cannot be overridden"],
+    edgeCases: ["null removes a key", "omitted keys survive rotation", "concurrent disjoint additions and removals survive", "concurrent merged byte ceiling", "Linux per-string byte boundary on create and patch", "deletion while the request body is pending", "response never returns values", "invalid body or oversized merged result", "Cell-managed storage cannot be overridden"],
     gap: "Concurrent persisted updates are covered by real-Postgres route regressions; cold-boot application still lacks a live regression. Python, CLI, MCP and web have no dedicated env-update method.",
   },
   {
