@@ -27,10 +27,10 @@ func TestCloseAttachmentEndsOnlyThatSession(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the guest relay did not stop")
 	}
-	if _, err := os.ReadFile(a.path("f")); err == nil {
+	if _, err := readFile(a.path("f")); err == nil {
 		t.Fatal("a detached guest still reads the share")
 	}
-	if got, err := os.ReadFile(b.path("f")); err != nil || string(got) != "x" {
+	if got, err := readFile(b.path("f")); err != nil || string(got) != "x" {
 		t.Fatalf("the other guest: %q %v", got, err)
 	}
 	_ = root

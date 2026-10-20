@@ -27,20 +27,20 @@ func TestAFullReplicaAnswersENOSPCAndRecovers(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		f, err := os.OpenFile(a.path("big"), os.O_CREATE|os.O_WRONLY, 0o644)
+		fd, err := openFd(a.path("big"), unix.O_CREAT|unix.O_WRONLY, 0o644)
 		if err != nil {
 			done <- err
 			return
 		}
-		defer f.Close()
+		defer unix.Close(fd)
 		chunk := make([]byte, 64<<10)
 		for i := 0; i < 1024; i++ { // 64 MiB at most, far past the 4 MiB disk
-			if _, err := f.Write(chunk); err != nil {
+			if err := writeAllFd(fd, chunk); err != nil {
 				done <- err
 				return
 			}
 		}
-		done <- f.Sync()
+		done <- unix.Fsync(fd)
 	}()
 	select {
 	case err := <-done:
@@ -54,17 +54,17 @@ func TestAFullReplicaAnswersENOSPCAndRecovers(t *testing.T) {
 	if _, err := os.Stat(b.path("big")); err != nil {
 		t.Fatalf("stat on a full share: %v", err)
 	}
-	if err := os.WriteFile(b.path("small"), []byte("x"), 0o644); err != nil && !errors.Is(err, syscall.ENOSPC) {
+	if err := writeFile(b.path("small"), []byte("x"), 0o644); err != nil && !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("a small write on a full share: %v", err)
 	}
 	// Free the space: both guests write and read again.
 	if err := os.Remove(a.path("big")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(b.path("after"), []byte("ok"), 0o644); err != nil {
+	if err := writeFile(b.path("after"), []byte("ok"), 0o644); err != nil {
 		t.Fatalf("a write after freeing space: %v", err)
 	}
-	if got, err := os.ReadFile(a.path("after")); err != nil || string(got) != "ok" {
+	if got, err := readFile(a.path("after")); err != nil || string(got) != "ok" {
 		t.Fatalf("read across guests after freeing space: %q %v", got, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "after")); err != nil {

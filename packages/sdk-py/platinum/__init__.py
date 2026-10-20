@@ -2890,13 +2890,29 @@ def parse_jsonc(text: str) -> Any:
     return _json.loads(_re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
 
 
+CELLD_ONLY_KEYS = ("kv_namespaces", "r2_buckets", "queues", "workflows", "d1_databases", "assets",
+                   "triggers", "worker_loaders", "containers", "define", "rules")
+
+
 def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """The manifest fields for POST /v1/workers/{name}/versions — what celld
-    itself writes for this config (pinned by the TS SDK against a real one).
-    The module is always uploaded as ``index.js``."""
+    itself writes for this config (pinned against manifests celld 0.6.2 wrote).
+    The module is always uploaded as ``index.js``.
+
+    The one-module upload carries Durable Objects, services and string vars.
+    Anything else celld deploys (KV, R2, queues, workflows, D1, assets, crons,
+    Worker Loaders, containers, define/rules) needs ``celld deploy`` through the
+    worker's storage endpoint, and is refused here by name rather than dropped."""
     name = cfg.get("name")
     if not name:
         raise ValueError("wrangler config has no `name`")
+    celld_only = [k for k in CELLD_ONLY_KEYS if cfg.get(k) is not None and not (isinstance(cfg.get(k), list) and not cfg.get(k))]
+    if celld_only:
+        raise ValueError(f"{', '.join(celld_only)}: only `celld deploy` can deploy {'this' if len(celld_only) == 1 else 'these'} "
+                         "— use `pt worker deploy` with celld, or workers.storage_credentials()")
+    for k, v in (cfg.get("vars") or {}).items():
+        if not isinstance(v, str):
+            raise ValueError(f"var {k} must be a string, as celld requires")
     do_bindings = list((cfg.get("durable_objects") or {}).get("bindings") or [])
     sqlite: list[str] = []
     new_classes: list[str] = []
@@ -2913,9 +2929,7 @@ def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if b.get("script_name"):
             entry["script_name"] = b["script_name"]
         bindings.append(entry)
-    # celld's order: Durable Objects, then services, then vars. The Platinum build adds a
-    # `__PT_SELF` service binding so a queue can deliver back into the Worker; without it
-    # a deployed consumer never runs (measured on dev 2026-09-05).
+    # celld's order: Durable Objects, then services, then vars sorted by name.
     for sv in cfg.get("services") or []:
         s_entry: Dict[str, Any] = {"name": sv["binding"], "service": sv["service"], "type": "service"}
         if sv.get("environment"):
@@ -2923,7 +2937,7 @@ def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
         bindings.append(s_entry)
     for k in sorted((cfg.get("vars") or {}).keys()):
         v = cfg["vars"][k]
-        bindings.append({"name": k, "text": v if isinstance(v, str) else _json.dumps(v), "type": "plain_text"})
+        bindings.append({"name": k, "text": v, "type": "plain_text"})
     migrations: Dict[str, list[str]] = {}
     if sqlite:
         migrations["new_sqlite_classes"] = sqlite
@@ -2956,9 +2970,17 @@ class _Workers:
             files={"bundle": ("index.js", bundle, "application/javascript")}, data={"manifest": _json.dumps(manifest)}))
 
     def activate(self, name: str, version: str) -> dict[str, Any]:
-        """Point the worker at a version; cells in the reply need a restart on celld 0.3.0."""
+        """Point the worker at a version; running cells adopt it in place within 30 s."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
+
+    def storage_credentials(self, name: str, *, ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A short-lived S3 credential for this worker's folder, for stock celld tooling
+        (``celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>``
+        with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/storage-credentials",
+            json={"ttl_seconds": ttl_seconds} if ttl_seconds else {}))
 
     def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
         """Build the manifest from wrangler config, upload, activate."""

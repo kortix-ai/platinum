@@ -79,11 +79,12 @@ s3Test('the same bundle is the same version; a different bundle is a different o
   expect(v2).not.toBe(version);
 });
 
-s3Test('activate writes both pointers in celld\'s shape and names the cells to restart', async () => {
+s3Test('activate writes both pointers in celld\'s shape and names the cells that will adopt it', async () => {
   const res = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }) });
   expect(res.status).toBe(200);
   const body = await res.json() as any;
-  expect(body.restart_required).toBe(true);
+  // celld 0.6 polls the pointer and adopts the version in place.
+  expect(body.restart_required).toBe(false);
   expect(body.cells.map((s: any) => s.id)).toEqual([cellId]);
   const c = makeClient(s3Cfg()!);
   const want = { script_name: 'ptagent', version, prefix: `deploy/ptagent/${version}`, rollout: { percent: 100 } };

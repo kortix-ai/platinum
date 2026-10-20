@@ -121,6 +121,7 @@ import {
 } from './sandboxProxy';
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
+import { handleWorkerStorage, WORKER_STORAGE_PATH } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 
@@ -1628,6 +1629,14 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
+
+// Worker storage — an S3 endpoint over one worker's folder, so stock `celld
+// deploy` (and `celld r2`, `celld cell list`) work against Platinum. PUBLIC in
+// the sense the Stripe webhook is: registered BEFORE the bearer middleware,
+// because the caller is celld and authenticates with SigV4 against a
+// credential minted by POST /v1/workers/:name/storage-credentials. See
+// src/workerStorage.ts.
+app.all(`${WORKER_STORAGE_PATH}/*`, (c: any) => handleWorkerStorage(c.req.raw));
 
 app.use('/v1/*', authMiddleware);
 

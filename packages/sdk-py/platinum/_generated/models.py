@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, RootModel, conint
+from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 
 class Worker(BaseModel):
@@ -38,7 +38,20 @@ class WorkerActivation(BaseModel):
     script_name: str
     version: str
     cells: list[Cell]
-    restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
+    restart_required: bool = Field(..., description='Always false on celld 0.6: running cells adopt the new pointer in place within 30 s (CELLD_DEPLOY_POLL_S) — in-flight requests finish on the old version.')
+
+
+class WorkerStorageCredentials(BaseModel):
+    """
+    An S3 credential for one worker's folder, for stock celld tooling: `celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>` with AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY set. Also `celld r2 …`, `celld cell list`, `celld cell gc --dry-run`.
+    """
+    worker: str
+    access_key_id: str
+    secret_access_key: str
+    region: str
+    endpoint: str
+    bucket: str = Field(..., description='s3://<worker> — the worker is the bucket.')
+    expires_at: AwareDatetime = Field(..., description='Stateless and short-lived; it also dies with the API key that minted it.')
 
 
 class Protocol(Enum):

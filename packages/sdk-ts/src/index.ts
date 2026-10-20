@@ -1072,9 +1072,17 @@ export class Platinum {
       fd.append('manifest', JSON.stringify(input.manifest));
       return this.request('POST', `/v1/workers/${encodeURIComponent(name)}/versions`, undefined, { rawBody: fd });
     },
-    /** POST /v1/workers/:name/activate — point the worker at a version; cells named in the reply need a restart on celld 0.3.0. */
+    /** POST /v1/workers/:name/activate — point the worker at a version; running cells adopt it in place within 30 s. */
     activate: async (name: string, version: string): Promise<WorkerActivation> =>
       this.request('POST', `/v1/workers/${encodeURIComponent(name)}/activate`, { version }),
+    /**
+     * POST /v1/workers/:name/storage-credentials — a short-lived S3 credential
+     * for this worker's folder, for stock celld tooling (`celld deploy`,
+     * `celld r2`, `celld cell list`): `--bucket <bucket> --endpoint <endpoint>
+     * --region <region>` with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+     */
+    storageCredentials: async (name: string, opts: { ttlSeconds?: number } = {}): Promise<WorkerStorageCredentials> =>
+      this.request('POST', `/v1/workers/${encodeURIComponent(name)}/storage-credentials`, opts.ttlSeconds ? { ttl_seconds: opts.ttlSeconds } : {}),
     /** Build the manifest from wrangler config, upload, activate. */
     deploy: async (name: string, input: { wrangler: WranglerConfig; bundle: Uint8Array | Blob }): Promise<WorkerActivation> => {
       const v = await this.workers.deployVersion(name, { bundle: input.bundle, manifest: manifestFromWrangler(input.wrangler) });
@@ -2157,3 +2165,4 @@ export type { WranglerConfig, WorkerManifestInput } from './workers.js';
 export type Worker = { name: string; script_name: string | null; version: string | null; prefix?: string | null; cells: number | Array<{ id: string; state: string }> };
 export type WorkerVersion = { name: string; script_name: string; version: string; prefix: string; bytes: number };
 export type WorkerActivation = { name: string; script_name: string; version: string; cells: Array<{ id: string; state: string }>; restart_required: boolean };
+export type WorkerStorageCredentials = { worker: string; access_key_id: string; secret_access_key: string; region: string; endpoint: string; bucket: string; expires_at: string };

@@ -191,13 +191,26 @@ func TestOneGuestCannotTakeEveryServerThread(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Into one buffer, not readFile: 64 readers each holding a
+			// 4 MiB copy cost over a GiB under -race, enough for the OOM
+			// killer on a shared CI guest.
+			buf := make([]byte, 128<<10)
 			for {
 				select {
 				case <-stop:
 					return
 				default:
 				}
-				readFile(a.path("big"))
+				fd, err := openFd(a.path("big"), unix.O_RDONLY, 0)
+				if err != nil {
+					continue
+				}
+				for {
+					if n, err := unix.Read(fd, buf); n <= 0 && err != unix.EINTR {
+						break
+					}
+				}
+				unix.Close(fd)
 			}
 		}()
 	}

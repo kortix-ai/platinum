@@ -696,8 +696,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // would make cells creatable the moment anyone built a template named
   // pt-celld — a gate by accident rather than by design.
   //
-  // It has never run on a real Platinum host. Turn this on deliberately, per
-  // environment, after it has.
+  // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
+  // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it

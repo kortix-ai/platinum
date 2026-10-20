@@ -1060,6 +1060,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/workers/{name}/storage-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameStoragecredentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/workers/{name}/versions": {
         parameters: {
             query?: never;
@@ -1139,8 +1155,23 @@ export interface components {
                 id?: string;
                 state?: string;
             }[];
-            /** @description celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place. */
+            /** @description Always false on celld 0.6: running cells adopt the new pointer in place within 30 s (CELLD_DEPLOY_POLL_S) — in-flight requests finish on the old version. */
             restart_required: boolean;
+        };
+        /** @description An S3 credential for one worker's folder, for stock celld tooling: `celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>` with AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY set. Also `celld r2 …`, `celld cell list`, `celld cell gc --dry-run`. */
+        WorkerStorageCredentials: {
+            worker: string;
+            access_key_id: string;
+            secret_access_key: string;
+            region: string;
+            endpoint: string;
+            /** @description s3://<worker> — the worker is the bucket. */
+            bucket: string;
+            /**
+             * Format: date-time
+             * @description Stateless and short-lived; it also dies with the API key that minted it.
+             */
+            expires_at: string;
         };
         ExposedPort: {
             port: number;
@@ -5126,6 +5157,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WorkerActivation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameStoragecredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Default 3600. */
+                    ttl_seconds?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerStorageCredentials"];
                 };
             };
             /** @description Unauthorized */

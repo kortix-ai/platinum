@@ -133,7 +133,7 @@ func TestObserverHearsGuestChangesAndWritersOpen(t *testing.T) {
 
 	// No observer: nothing is called (and nothing breaks).
 	hub.SetObserver(nil)
-	if err := os.WriteFile(a.path("g"), []byte("x"), 0o644); err != nil {
+	if err := writeFile(a.path("g"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if rec.has(func(r *recorder) []string { return r.changed }, "g") {

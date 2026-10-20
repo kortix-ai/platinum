@@ -3,7 +3,7 @@
 // anyway. See infra/celld/CREDENTIALS.md.
 import { test, expect, describe } from 'bun:test';
 import {
-  rejectedCellEnvKeys, storageIsHostManaged, TEMPLATE_RECOVERABLE_RUNTIMES,
+  rejectedCellEnvKeys, celldRefusedEnvKeys, CELLD_REMOVED_ENV_KEYS, templateCelldVersion, templateRefusesRemovedCelldEnv, storageIsHostManaged, TEMPLATE_RECOVERABLE_RUNTIMES,
   CELL_MANAGED_ENV_KEYS, CELL_CREDENTIAL_ENV_KEYS, CELL_REDIRECT_ENV_KEYS, CELL_CORRECTNESS_ENV_KEYS } from './cellStorage';
 import { RUNTIMES, BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 
@@ -89,6 +89,49 @@ test('the list covers what the host-agent actually injects', () => {
   for (const k of injectedByAgent) {
     expect(managed.has(k), `${k} is injected by the host but not refused here`).toBe(true);
   }
+});
+
+// celld 0.6.2 exits at startup with any of these set — even to "" — so a cell
+// created with one boots, restarts celld every lease, and never serves. The
+// list mirrors crates/celld/env_vars.rs at the pinned tag.
+test('what celld refuses to start with is refused at create, with what to do instead', () => {
+  const got = celldRefusedEnvKeys('cell', {
+    CELLD_VAR_KORTIX_SESSION_ID: 's1', CELLD_OUTPUT_GATE: '0', CELLD_VARS_FILE: '', CELLD_IDLE_EVICT_S: '60', PLAIN: 'x',
+  });
+  expect(got.map((r) => r.key)).toEqual(['CELLD_OUTPUT_GATE', 'CELLD_VARS_FILE', 'CELLD_VAR_KORTIX_SESSION_ID']);
+  // The one users hit names the binding it would have become.
+  expect(got.find((r) => r.key === 'CELLD_VAR_KORTIX_SESSION_ID')!.instead).toContain('env.KORTIX_SESSION_ID');
+  expect(got.every((r) => r.instead.length > 0)).toBe(true);
+});
+
+test('celld\'s refusals are exact-case and cell-only, as celld itself compares them', () => {
+  expect(celldRefusedEnvKeys('cell', { celld_var_x: '1', Celld_Output_Gate: '0' })).toEqual([]);
+  expect(celldRefusedEnvKeys('microvm', { CELLD_VAR_X: '1' })).toEqual([]);
+  expect(celldRefusedEnvKeys('cell', null)).toEqual([]);
+});
+
+test('the removed list matches the pinned celld exactly', async () => {
+  // Read from the binary's source of truth would be better; the next best is
+  // pinning the count, so adding or dropping a name is a deliberate edit here
+  // and in the spec's version bump together.
+  expect(Object.keys(CELLD_REMOVED_ENV_KEYS).length).toBe(20);
+  const spec = await Bun.file(new URL('../../../infra/celld/pt-celld.spec.json', import.meta.url)).json();
+  expect(JSON.stringify(spec)).toContain('celld 0.6.2');
+});
+
+test('the refusal follows the celld the template pins: 0.3.0 still reads CELLD_VAR_*, 0.5+ stops on it', async () => {
+  const spec = await Bun.file(new URL('../../../infra/celld/pt-celld.spec.json', import.meta.url)).json();
+  expect(templateCelldVersion(spec)).toEqual([0, 6, 2]);
+  expect(templateRefusesRemovedCelldEnv(spec)).toBe(true);
+  // The v0.3.0 spec as dev's kortix-pi-cell cells were built from it.
+  const old = { steps: [{ op: 'run', cmd: 'set -eu; V=v0.3.0; SHA=25385ab5; curl …; celld --version | grep -qx "celld 0.3.0"' }] };
+  expect(templateCelldVersion(old)).toEqual([0, 3, 0]);
+  expect(templateRefusesRemovedCelldEnv(old)).toBe(false);
+  expect(templateRefusesRemovedCelldEnv({ steps: [{ op: 'run', cmd: 'V=v0.5.0;' }] })).toBe(true);
+  expect(templateRefusesRemovedCelldEnv({ steps: [{ op: 'run', cmd: 'V=v1.0.0;' }] })).toBe(true);
+  // A template that pins nothing is not one this rule knows about.
+  expect(templateRefusesRemovedCelldEnv(null)).toBe(false);
+  expect(templateRefusesRemovedCelldEnv({ steps: [{ op: 'apt', packages: ['curl'] }] })).toBe(false);
 });
 
 test('no envVars at all is not an error', () => {

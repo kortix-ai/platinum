@@ -267,10 +267,22 @@ guest                     host gateway                     provider
   which reach a different thing: who may read an object in a bucket the
   platform shares between orgs.
 
-  Refused rather than scoped, for the same reason batch `DeleteObjects` is:
-  scoping it means parsing a bucket-and-key out of a header with its own
-  encoding rules, which is a second fence in a second dialect, and celld emits
-  none of these — its client does GET, PUT, DELETE and ListObjectsV2.
+  Refused rather than scoped: scoping it means parsing a bucket-and-key out of a
+  header with its own encoding rules, which is a second fence in a second
+  dialect, and celld emits none of these (at 0.3.0 or 0.6.2).
+
+  Batch `DeleteObjects` used to be refused for the same reason — its keys are
+  in the BODY — until celld 0.6 made it unavoidable: R2 `delete()` (one key or
+  many), KV blob sweeps, facet deletes and LTX/node-log GC all send it, and
+  every native R2 delete threw "removed 0 of N keys" (dev, 2026-10-19). It is
+  now forwarded through `scopeCellS3DeleteBody`: every `<Delete><Object><Key>`
+  is fenced by `cellS3ScopeKey`, the same function as the path, so a key that a
+  DELETE in the path would refuse is refused in the body too; an element
+  outside the DeleteObjects vocabulary, a second root, a DOCTYPE or an empty
+  key aborts the request whole; `Content-MD5` is recomputed over the rewritten
+  body and the guest's checksums are dropped (they describe a body that no
+  longer exists). The `<DeleteResult>` comes back through the same response
+  rewriter as a listing.
 
   This one is worth dwelling on because of HOW it was found. The path fence had
   tests for `..`, for absolute keys, for encoded separators, for the query
@@ -360,3 +372,15 @@ A started node writes `fleet/peer-auth.json` under its prefix — celld's peers
 authenticate to each other through a bucket-stored secret. Per-org prefixes
 therefore also scope who can join whose ensemble, which is a second reason the
 prefix is the right boundary.
+
+## The same fence, for deploys: /v1/worker-storage
+
+A Worker's deployment lands in the same folder its cells read
+(`orgs/<org>/workers/<name>/`), written by stock `celld deploy` through an S3
+endpoint on the control plane (`apps/api/src/workerStorage.ts`). It is a port
+of this gateway rule for rule — the key normalisation in particular, because
+the two write keys the other reads: if they disagreed about `a//b`, a deploy
+would land where no node looks. Its credential is minted per WORKER, not per
+sandbox (`POST /v1/workers/:name/storage-credentials`): stateless, short-lived,
+naming its org, worker and expiry, and it dies with the API key that minted it.
+

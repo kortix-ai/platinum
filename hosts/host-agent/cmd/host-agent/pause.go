@@ -1135,6 +1135,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// 2026-09-05). Cold-booting the kept rootfs is the restart the activate
 	// contract promises, and it is what scale-to-zero means for a cell.
 	if stopsDiskOnly(sandboxID) {
+		stopCellGracefully(sandboxID)
 		return stopDiskOnly(sandboxID, v, "cell: state is in the bucket and the Worker version is read at boot; memory snap skipped, resume = cold boot", token)
 	}
 

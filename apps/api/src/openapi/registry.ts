@@ -62,9 +62,21 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       name: { type: 'string' }, script_name: { type: 'string' }, version: { type: 'string' },
       cells: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, state: { type: 'string' } } } },
-      restart_required: { type: 'boolean', description: 'celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.' },
+      restart_required: { type: 'boolean', description: 'Always false on celld 0.6: running cells adopt the new pointer in place within 30 s (CELLD_DEPLOY_POLL_S) — in-flight requests finish on the old version.' },
     },
     required: ['name', 'script_name', 'version', 'cells', 'restart_required'],
+  },
+  WorkerStorageCredentials: {
+    type: 'object',
+    description: 'An S3 credential for one worker\'s folder, for stock celld tooling: `celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>` with AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY set. Also `celld r2 …`, `celld cell list`, `celld cell gc --dry-run`.',
+    properties: {
+      worker: { type: 'string' },
+      access_key_id: { type: 'string' }, secret_access_key: { type: 'string' },
+      region: { type: 'string' }, endpoint: { type: 'string' },
+      bucket: { type: 'string', description: 's3://<worker> — the worker is the bucket.' },
+      expires_at: { type: 'string', format: 'date-time', description: 'Stateless and short-lived; it also dies with the API key that minted it.' },
+    },
+    required: ['worker', 'access_key_id', 'secret_access_key', 'region', 'endpoint', 'bucket', 'expires_at'],
   },
   ExposedPort: {
     type: 'object',
@@ -657,6 +669,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/workers/{name}/activate': {
     type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
   },
+  'POST /v1/workers/{name}/storage-credentials': {
+    type: 'object', properties: { ttl_seconds: { type: 'integer', minimum: 60, maximum: 43200, description: 'Default 3600.' } },
+  },
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/templates/{id}/prepare': {
     type: 'object',
@@ -930,6 +945,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/workers/{name}': { '200': ref('Worker') },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
+  'POST /v1/workers/{name}/storage-credentials': { '201': ref('WorkerStorageCredentials') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
   'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult') },

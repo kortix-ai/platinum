@@ -5,7 +5,7 @@
 // as it does for a fresh 201. Until this file nothing claimed the 200 path, and
 // before the manifest fix it was unreachable (the second deploy always 409'd).
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -37,19 +37,19 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 
+// The API upload path (no celld on the machine): one module, Durable Objects,
+// services and vars only.
 function project(): string {
   const dir = mkdtempSync(join(tmpdir(), 'pt-worker-idem-'));
-  mkdirSync(join(dir, '.platinum-build'), { recursive: true });
-  writeFileSync(join(dir, 'wrangler.jsonc'), `{ "name": "shop", "main": "src/index.js" }`);
-  writeFileSync(join(dir, '.platinum-build', 'wrangler.json'), JSON.stringify({ name: 'shop', main: 'index.js', vars: { __PLATINUM_BINDINGS: '{"kv":[]}' } }));
-  writeFileSync(join(dir, '.platinum-build', 'index.js'), 'export default { fetch() { return new Response("ok") } }\n');
+  writeFileSync(join(dir, 'wrangler.jsonc'), `{ "name": "shop", "main": "index.js", "vars": { "A": "1" } }`);
+  writeFileSync(join(dir, 'index.js'), 'export default { fetch() { return new Response("ok") } }\n');
   return dir;
 }
 
 async function deploy(dir: string): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([process.execPath, MAIN, 'worker', 'deploy', dir, '--api-url', apiUrl, '--output', 'json'], {
     stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PT_CELLD: '/nonexistent/celld' },
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err };
