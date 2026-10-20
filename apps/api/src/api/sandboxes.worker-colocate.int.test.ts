@@ -13,7 +13,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
+import { makeOrg, makeTemplate, makeHost, makeHostCommand, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { K, setConfig, loadConfig } from '../config';
 
@@ -126,6 +126,16 @@ dbTest("a Worker's FIRST cell goes where its fleet has room, not to the nearly f
               metadata = metadata || ${pg!.json({ cpu_used_pct: 80, templatePresence: { templates: [{ name: 'pt-celld-colocate', hasRootfs: true }] } })}::jsonb
             WHERE id = ${C}`;
   const res = await create('roomy');
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(await hostOf((await res.json() as any).id)).toBe(D);
+});
+
+// The scheduler's queue-depth key outranks the RAM lottery: on dev the roomy
+// host had the previous run's deletes queued, and a Worker's first cell went to
+// the nearly full one with an empty queue — twice. Room for the fleet comes first.
+dbTest("a Worker's FIRST cell goes to the roomiest host even while that host has commands queued", async () => {
+  for (let i = 0; i < 3; i++) await makeHostCommand(pg!, { hostId: D }, { op: 'sandbox.delete', status: 'pending' });
+  const res = await create('roomy-busy');
   expect(res.status, await res.clone().text()).toBe(201);
   expect(await hostOf((await res.json() as any).id)).toBe(D);
 });
