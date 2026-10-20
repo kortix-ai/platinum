@@ -72,6 +72,6 @@ describe('cell metrics agree with the pairing watch', () => {
                         'HAVING count(*) = 1', "INTERVAL '10 minutes'"]) {
       expect(q, `cells_unpaired must filter on ${cond}`).toContain(cond);
     }
-    expect(q).toContain('GROUP BY host_id, org_id');
+    expect(q).toContain('GROUP BY host_id, org_id, worker');
   });
 });
