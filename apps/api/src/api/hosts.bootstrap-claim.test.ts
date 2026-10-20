@@ -124,7 +124,9 @@ describe('the hijack', () => {
     expect(inserts).toHaveLength(0);
     // …and the token was never consumed, so a real install can still use it.
     expect(executes).toBe(0);
-  });
+    // The file's first request: it pays the route's cold imports, which passed
+    // 5 s on a loaded CI box (main, 2026-10-20).
+  }, 30_000);
 
   test('no api key is minted for a host the token could not claim', async () => {
     hostRow = { state: 'ready' };
