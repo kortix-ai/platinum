@@ -30,7 +30,9 @@ export type HintPayload = {
   iat?: number;
 };
 
-const fromB64u = (s: string): Uint8Array => {
+// Returns Uint8Array<ArrayBuffer>, not the wider Uint8Array<ArrayBufferLike>:
+// crypto.subtle wants a BufferSource, which a SharedArrayBuffer-backed view is not.
+const fromB64u = (s: string): Uint8Array<ArrayBuffer> => {
   s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
   const raw = atob(s); const u = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
