@@ -638,18 +638,7 @@ var peerReconcileWake = make(chan struct{}, 1)
 // a minute of the ensemble acking through the bucket after every quick
 // restart. It reports whether it woke the loop, for tests.
 func wakePeerReconcileIfMember(sandboxID string) bool {
-	l2Mu.Lock()
-	member := false
-	for _, g := range peerGroups {
-		for _, sid := range g.Sandboxes {
-			if sid == sandboxID {
-				member = true
-				break
-			}
-		}
-	}
-	l2Mu.Unlock()
-	if !member {
+	if !isPeerMember(sandboxID) {
 		return false
 	}
 	select {
@@ -657,6 +646,20 @@ func wakePeerReconcileIfMember(sandboxID string) bool {
 	default:
 	}
 	return true
+}
+
+// isPeerMember reports whether the CP's last answer names the sandbox.
+func isPeerMember(sandboxID string) bool {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	for _, g := range peerGroups {
+		for _, sid := range g.Sandboxes {
+			if sid == sandboxID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // peerGroupsEqual compares two wire answers exactly, including member ORDER.
