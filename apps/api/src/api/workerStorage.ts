@@ -181,6 +181,9 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
     try {
       upstream = await fetch(signed.url, {
         method: req.method, headers: outHeaders, body: body as any, redirect: 'manual',
+        // The stored bytes, not Bun's gunzip of them: an object stored with a
+        // Content-Encoding (R2 httpMetadata.contentEncoding) is answered as stored.
+        decompress: false,
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as RequestInit);
@@ -223,13 +226,9 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       const lease = await acquireBodyBudget(Math.max(declared, 1)).catch(() => null);
       if (!lease) { await upstream.body.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
       try {
-        // Capped at the buffer limit, not at `declared`: Bun's fetch decodes a
-        // stored Content-Encoding (forwardResponseHeaders drops that header), so
-        // the bytes sent can outnumber the provider's count. The length sent is
-        // the one of the bytes sent.
-        const bytes = await readCapped(upstream.body, OBJECT_BUFFER_MAX);
+        const bytes = await readCapped(upstream.body, declared);
         if (!bytes) return s3Error(502, 'InternalError', 'upstream object is larger than it declared');
-        if (!upstream.headers.has('content-encoding') && bytes.byteLength !== declared) {
+        if (bytes.byteLength !== declared) {
           return s3Error(502, 'InternalError', 'upstream object truncated');
         }
         resHeaders.set('content-length', String(bytes.byteLength));

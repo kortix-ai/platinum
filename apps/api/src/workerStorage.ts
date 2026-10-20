@@ -231,7 +231,7 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 ]);
 const STRIPPED_RESPONSE_HEADERS = new Set([
   'connection', 'transfer-encoding', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailer', 'upgrade', 'x-amz-request-id', 'x-amz-id-2', 'content-encoding',
+  'te', 'trailer', 'upgrade', 'x-amz-request-id', 'x-amz-id-2',
 ]);
 
 export function operationAllowed(method: string, key: string, q: URLSearchParams): string | null {
