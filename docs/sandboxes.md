@@ -130,6 +130,8 @@ curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Beare
 
 Query params: `state`, `limit` (default 50, max 200), `offset`, and `paginated=true`. Results are org-scoped.
 
+List and child-list responses never contain stored environment values.
+
 For `paginated=true`, each region reads its local rows and `total` from one
 database snapshot. Separate pages or regions do not share a snapshot; concurrent
 writes can still move items between successive offset pages.
