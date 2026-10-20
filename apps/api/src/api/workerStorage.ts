@@ -21,6 +21,13 @@ import { getOrgSuspension } from '../orgSuspension';
 
 const XML_RESPONSE_MAX = 8 << 20;
 const SMALL_BODY_MAX = 1 << 20;
+// Object bodies up to this size are sent whole, with their exact length.
+// celld's S3 client (object_store) refuses a GET whose response carries no
+// Content-Length, and Bun sends every streamed body chunked whatever header is
+// set (responseStream.ts) — so a streamed GET failed every `celld deploy` that
+// read back a manifest, i.e. every redeploy of a script. A ranged GET of a
+// larger object is sized by its range and fits too.
+export const OBJECT_BUFFER_MAX = 64 << 20;
 const UPSTREAM_TIMEOUT_MS = 5 * 60_000;
 const KEY_PARAMS = ['prefix', 'start-after', 'marker', 'key-marker'];
 
@@ -194,6 +201,24 @@ export async function handleWorkerStorage(req: Request): Promise<Response> {
     }
     if (!upstream.body || req.method === 'HEAD') {
       return new Response(null, { status: upstream.status, headers: resHeaders });
+    }
+    const declared = Number(upstream.headers.get('content-length') ?? NaN);
+    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= OBJECT_BUFFER_MAX) {
+      const lease = await acquireBodyBudget(Math.max(declared, 1)).catch(() => null);
+      if (!lease) { await upstream.body.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
+      try {
+        // Capped at the buffer limit, not at `declared`: Bun's fetch decodes a
+        // stored Content-Encoding (forwardResponseHeaders drops that header), so
+        // the bytes sent can outnumber the provider's count. The length sent is
+        // the one of the bytes sent.
+        const bytes = await readCapped(upstream.body, OBJECT_BUFFER_MAX);
+        if (!bytes) return s3Error(502, 'InternalError', 'upstream object is larger than it declared');
+        if (!upstream.headers.has('content-encoding') && bytes.byteLength !== declared) {
+          return s3Error(502, 'InternalError', 'upstream object truncated');
+        }
+        resHeaders.set('content-length', String(bytes.byteLength));
+        return new Response(bytes, { status: upstream.status, headers: resHeaders });
+      } finally { lease(); }
     }
     handedOff = true;
     return new Response(releaseOnSettle(upstream.body, release), { status: upstream.status, headers: resHeaders });

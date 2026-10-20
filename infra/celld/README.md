@@ -448,12 +448,16 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
 ## Known ceilings
 
 - ~~**No cross-VM fleets.**~~ **Solved.** `internal/l2iso` now carries a peer
-  allowlist the control plane fills from `src/peerGroups.ts` (same org, both
-  `runtime='cell'`, both running, same host). Proven at 1,051 writes/s with zero
+  allowlist the control plane fills from `src/peerGroups.ts` (same org, same Worker,
+  both `runtime='cell'`, both running, same host). Proven at 1,051 writes/s with zero
   ack-tier degradation and zero loss across an owner kill.
 - **Guest egress concurrency.** ~300 cells uploading LTX segments at once exhausted the
   guest's egress path (`Generic S3 error … retry_timeout:30s`). One connection is fast
-  (0.57 ms TCP); concurrency is the limit.
+  (0.57 ms TCP); concurrency is the limit. It is the host's uplink, not the gateway
+  (2026-10-20, dev, 48 x 5 MiB to Scaleway): from the host 52-62 MiB/s direct and
+  56-58 MiB/s through the gateway; from a Worker's `R2.put` in a cell 60-100 MiB/s, the
+  slowest part 4 s at 64 in flight. A 5 MiB part reaches celld's 30 s deadline only with
+  ~300 in flight (`TestCellS3LiveThroughputOverhead`, run on a host).
 - ~~**Code rollout needs a restart.**~~ **Gone with celld 0.6:** a node adopts a new
   `deploy/current.json` within `CELLD_DEPLOY_POLL_S` (30 s), in place.
 - **No per-cell values.** A fleet runs one deployment, so `vars` are per Worker. A
@@ -465,6 +469,11 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
   2026-10-19: 120 MB → 413 from Cloudflare, 90 MB passes). So `pt worker deploy` of an
   image above ~100 MB fails at the upload; the Sandbox SDK's 225 MB image is one. Under it
   (the Containers example's python:3.12-alpine) it works end to end.
+- **Reads through the endpoint are sized up to 64 MiB.** celld's S3 client refuses a GET
+  with no `Content-Length`, and Bun sends a streamed body chunked whatever header is set,
+  so the endpoint reads a body of up to 64 MiB whole and sends it with its length (every
+  `celld deploy` reads the previous manifest back; it failed before this). A larger
+  object streams without a length: read it in ranges, each sized by its range.
 
 ## The application-side trap
 
