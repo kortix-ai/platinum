@@ -48,10 +48,25 @@ its own `wrangler.jsonc`, unmodified.
 ```bash
 pt worker deploy ./my-worker            # runs `celld deploy` for you
 # or, by hand, with any celld tooling:
-eval "$(pt worker credentials my-worker --env)"
-celld deploy ./my-worker --bucket s3://my-worker --endpoint https://api.platinum.dev/v1/worker-storage --region platinum
-celld r2 list my-bucket --bucket s3://my-worker --endpoint … --region platinum
+eval "$(pt worker credentials my-worker --env)"   # exports CELLD_BUCKET and S3_ENDPOINT too
+celld deploy ./my-worker
+celld r2 list my-bucket
+celld cell list
 ```
+
+**The endpoint should not go through Cloudflare.** Cloudflare caps a request
+body near 100 MB (a container image), and it gunzips an object stored with
+`Content-Encoding: gzip` for celld, which never asks for gzip, and drops the
+length. Caddy's default `reverse_proxy` transport does the same gunzip. So an
+environment sets `PT_WORKER_STORAGE_URL` to a DNS-only hostname whose Caddy
+site serves only `/v1/worker-storage`, with no `encode` and
+`transport http { compression off }`. Dev runs
+`https://worker-storage-dev.platinum.dev`, added 2026-10-20 in the
+hand-managed `/etc/caddy/Caddyfile` (backup `Caddyfile.bak-pre-worker-storage-*`).
+Measured there: a 150 MB put took 19 s, and a gzip object came back byte for
+byte with its `contentEncoding`. Without it the endpoint is the API origin:
+through Cloudflare the CP decodes such an object itself, so the length is exact
+(`cf-ray` present, #1802), and marks answers `no-transform`.
 
 Python Workers deploy the same way (`main: src/entry.py`, the `python_workers`
 flag, packages vendored by `pywrangler sync`): `celld deploy` embeds Pyodide
