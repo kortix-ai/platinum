@@ -133,4 +133,8 @@ for i in 0 1 2; do
   node "$HERE/fleet.mjs" "${URL[$i]}" --tokens "${TOK[$i]}" --tag "$RUN-crash" --verify "$TMP/crash.json" || FAILED=1
 done
 
+echo "== delete: the cells, then the Worker"
+for s in "${SB[@]}"; do pt sandbox rm "$s" --yes >/dev/null; done; SB=()
+pt worker rm "$W" -q && ! pt worker get "$W" >/dev/null 2>&1 && pass "the Worker and everything it stored are gone" || fail "pt worker rm $W did not remove it"
+
 [ "$FAILED" -eq 0 ] && echo "== fleet: every claim passed ($W)" || { echo "== fleet: FAILED ($W)"; exit 1; }
