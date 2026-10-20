@@ -315,7 +315,11 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const ttl = body.data.ttl_seconds ?? CREDENTIAL_TTL_DEFAULT_S;
     const expiresAt = Math.floor(Date.now() / 1000) + ttl;
     const cred = mintWorkerStorageCredential({ orgId: auth.orgId, worker: name, expiresAt, apiKeyId: auth.apiKeyId ?? null, userId: auth.userId ?? null });
-    const origin = process.env.PT_PUBLIC_API_URL?.trim().replace(/\/+$/, '')
+    // PT_WORKER_STORAGE_URL names a hostname that reaches this API without
+    // Cloudflare (DNS-only, no compression): through it a body is capped near
+    // 100 MB — a container image — and a gzip-encoded object is decoded on the
+    // way out (#1802). Unset, the API origin serves the endpoint as before.
+    const origin = (process.env.PT_WORKER_STORAGE_URL?.trim() || process.env.PT_PUBLIC_API_URL?.trim())?.replace(/\/+$/, '')
       ?? (process.env.PT_PRODUCTION === '1' ? 'https://api.platinum.dev' : new URL(c.req.url).origin);
     const endpoint = `${origin}${WORKER_STORAGE_PATH}`;
     await audit(c, 'worker.storage_credentials', { resourceType: 'worker', resourceId: name, metadata: { ttl_seconds: ttl } });
