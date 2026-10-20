@@ -2,6 +2,8 @@
 
 Persisted running case banks expose execution and failures before a terminal
 summary exists. Missing summaries confer no window, authority or passing credit.
+Observer modules are part of the producer instrument fingerprint. Viewing old
+receipts never changes their identities or re-certifies them under this reader.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import benchmark_catalog
 import benchmark_plan
 import benchmark_receipts
 import dynamic_cases
+import journey_inventory
 import loadlab_metrics
 import loadlab_scenarios
 import loadlab_variations
@@ -183,6 +186,134 @@ _FAMILIES = {
 }
 
 
+def _case_observations(bank, observed, *, load_id, run_id, qualified, definitions, blockers=None, scope_reason=None):
+    """Project bounded facts, not another qualification or raw receipt payload."""
+    grouped = {}
+    for record in bank.get("results", []):
+        if not isinstance(record, dict):
+            continue
+        cid = record.get("case_id")
+        if not isinstance(cid, str) or cid not in definitions:
+            continue
+        definition = definitions[cid]
+        matched = all(record.get(key) == definition[key] for key in ("oracle_id", "definition_sha256"))
+        # Coverage conservatively retains known-ID failures even with a stale
+        # definition. Expose that fact without copying any foreign metadata.
+        if matched or cid in observed[2]:
+            grouped.setdefault(cid, []).append((record, matched))
+    result = {}
+    for cid, records in grouped.items():
+        credited = qualified and cid in observed[1]
+        if cid in observed[2]:
+            status, detail = "fail", "Recorded failure; no passing credit."
+        elif credited:
+            status, detail = "pass", "Qualified case observation in this complete load."
+        elif cid in observed[3]:
+            status, detail = "pass", "Local oracle pass only; this load lacks complete passing qualification."
+        else:
+            statuses = {record.get("status") for record, matched in records if matched and isinstance(record.get("status"), str)}
+            status = "error" if "error" in statuses else "skip" if "skip" in statuses else "unproven"
+            detail = "Recorded outcome does not establish a qualified pass; prior oracle outcome is unknown unless explicitly recorded."
+        if blockers is not None:
+            if cid in blockers["prior_pass_cleanup"]:
+                detail = "Explicit prior oracle pass; cleanup blocked passing qualification."
+            elif cid in blockers["cleanup"]:
+                detail = "Recorded cleanup blocked this observation; prior oracle outcome is " + (
+                    "unknown." if cid in blockers["prior_missing"] else "explicitly recorded.")
+        if not all(matched for _, matched in records):
+            detail = "Recorded failure references a different definition; retained conservatively without foreign details."
+        elif len(records) > 1:
+            detail = "Duplicate case records; no passing credit."
+        if scope_reason and not credited:
+            detail = scope_reason + " " + detail
+        times = [record["t"][1] for record, matched in records if matched
+                 and isinstance(record.get("t"), (list, tuple)) and len(record["t"]) == 2
+                 and all(loadlab_metrics.number(value) for value in record["t"]) and record["t"][0] < record["t"][1]]
+        result[cid] = {"load_id": load_id, "run_id": run_id, "status": status,
+                       "qualified": credited, "detail": detail[:240], "observed_at": max(times) if times else None}
+    return result
+
+
+def _case_inventory(definitions, required, coverage, sets, sources, observations):
+    complete = bool(sources) and all(source is not None and source["authoritative"] for source in sources.values())
+    available = coverage["available"]
+    rows = []
+    for definition in definitions:
+        cid, family = definition["case_id"], definition["family"]
+        observed = [lid for lid in required if cid in sets[lid][0]]
+        passed = [lid for lid in required if cid in sets[lid][1] and cid not in sets[lid][2]]
+        failed = [lid for lid in required if cid in sets[lid][2]]
+        facts = observations.get(cid, [])
+        known = available and (bool(facts or observed or passed or failed) or complete)
+        params = definition["params"]
+        inputs = "; ".join(f"{key}={format(value, '04o') if key == 'mode' else value}"
+                           for key, value in params.items())
+        rows.append({"id": cid, "name": _FAMILIES[family][0] + ": " + inputs,
+                     "family_id": family, "family_name": _FAMILIES[family][0],
+                     "feature_id": definition["feature_id"], "oracle": _FAMILIES[family][1],
+                     "inputs": inputs, "status": "FAIL" if available and failed else
+                     "PASS" if available and len(passed) == len(required) else "UNPROVEN",
+                     "execution": "observed" if observed else "unexecuted" if available and complete else
+                     "not_recorded" if available else "unavailable",
+                     "observed_loads": len(observed) if known else None,
+                     "passed_loads": len(passed) if known else None,
+                     "failed_loads": len(failed) if known else None,
+                     "required_loads": len(required), "observations": facts})
+    result = {"schema_version": 1, "availability": "available" if available and complete else
+              "partial" if available or observations else "unavailable",
+              "cohort_id": coverage["cohort_id"], "required_load_ids": list(required), "rows": rows,
+              "scope": "All canonical definitions; status and load counts project the same exact-manifest sets as coverage. FAIL takes precedence; PASS requires every required load. Local passes are not cohort passes. Sparse observations are recorded facts, not synthesized executions; absent ledgers and historical prior oracle outcomes remain unknown. Historical producer identities are never migrated or re-certified by this reader."}
+    if not available:
+        result["reason"] = coverage["unavailable_reason"]
+    elif not complete:
+        result["reason"] = "Complete authoritative case ledgers are not recorded for every required load; missing observations are unknown, not zero or never-run."
+    return result
+
+
+def _workflow_observations(spec, summary, *, load_id, run_id):
+    evidence = summary.get("evidence") or {}
+    workflows = evidence.get("workflows") or {}
+    if not isinstance(workflows, dict):
+        return {}
+    result = {}
+    for wid in spec.get("workflows", []):
+        workflow = workflows.get(wid)
+        if not isinstance(workflow, dict) or not isinstance(workflow.get("repetitions"), list):
+            continue
+        repetitions = []
+        for index, record in enumerate(workflow["repetitions"]):
+            if not isinstance(record, dict):
+                repetitions.append({"index": index, "status": "unknown", "wall_ms": None, "observed_at": None})
+                continue
+            status, wall, interval = record.get("status"), record.get("wall_ms"), record.get("t")
+            timestamp = (interval[1] if isinstance(interval, (list, tuple)) and len(interval) == 2
+                         and all(loadlab_metrics.number(value) for value in interval) and interval[0] < interval[1] else None)
+            repetitions.append({"index": index, "status": status if isinstance(status, str) and status in ("pass", "fail", "error", "skip") else "unknown",
+                                "wall_ms": wall if loadlab_metrics.number(wall) and wall >= 0 else None, "observed_at": timestamp})
+        requested = loadlab_metrics.workflow_repetitions(spec, wid)
+        result[wid] = {"load_id": load_id, "run_id": run_id,
+                       "requested_repetitions": requested if type(requested) is int and requested >= 0 else None,
+                       "repetitions": repetitions}
+    return result
+
+
+def _workflow_inventory(coverage, required, observations):
+    import checks_continuity
+    import loadlab_engine
+    rows = [{"id": wid, "name": loadlab_engine.WORKFLOW_NAMES.get(wid, wid), "kind": definition[0],
+             "description": ", ".join(definition[1]) if isinstance(definition[1], list) else definition[1],
+             "status": "UNPROVEN", "observations": observations.get(wid, [])}
+            for wid, definition in checks_continuity.ROWS.items()]
+    result = {"schema_version": 1, "availability": "partial" if observations else "unavailable",
+              "cohort_id": coverage["cohort_id"], "required_load_ids": list(required), "rows": rows,
+              "scope": "W1–W16 native workflow definitions and repetitions recorded in summaries from the exact selected manifest. Raw statuses/timings, including continuous window slices, are not product journey certification, qualified case passes or an optimization score."}
+    if not coverage["available"]:
+        result["reason"] = coverage["unavailable_reason"]
+    elif not observations:
+        result["reason"] = "No workflow repetition ledgers recorded for the selected cohort."
+    return result
+
+
 def _metrics(spec, summary):
     """Small diagnostic projections, never an optimization score or HTTP goodput."""
     evidence = summary.get("evidence") or {}
@@ -235,6 +366,7 @@ def _coverage(root, catalog, definitions):
                 "required_observations": len(ids) * len(required), "cohort_id": None, "run_ids": [], "updated_at": None,
                 "scope": "Exact latest correctness-first-tail-v1 nightly manifest; unique cases require all eight canonical loads; standalone suite refs are not live execution."}
     sets = {lid: (set(), set(), set()) for lid in required}
+    case_observations, workflow_observations = {}, {}
     try:
         unique_counts_pending = False
         store_entries = {path.name for path in root.iterdir()}
@@ -302,6 +434,16 @@ def _coverage(root, catalog, definitions):
                     qualified = checked.get("verdict") == "PASS"
                 previous = sets[lid]
                 sets[lid] = (previous[0] | observed[0], previous[1] | (observed[1] if qualified else set()), previous[2] | observed[2])
+                for cid, fact in _case_observations(
+                        bank, observed, load_id=lid, run_id=rid, qualified=qualified, definitions=by_case,
+                        blockers=blocker_sources[lid],
+                        scope_reason="Run or manifest identity differs from this required load." if not canonical else
+                        "Stored producer identity is absent or differs from this observer; historical results are not re-certified."
+                        if summary and not authority else None).items():
+                    case_observations.setdefault(cid, []).append(fact)
+                if canonical:
+                    for wid, fact in _workflow_observations(spec, summary, load_id=lid, run_id=rid).items():
+                        workflow_observations.setdefault(wid, []).append(fact)
                 for record in bank.get("results", []):
                     if not isinstance(record, dict) or record.get("status") != "fail" or record.get("case_id") not in by_case:
                         continue
@@ -356,13 +498,16 @@ def _coverage(root, catalog, definitions):
             for family in _FAMILIES}
         for lid, row in load_rows.items():
             row["case_blockers"] = _case_blockers([blocker_sources[lid]], ids)
+        details["case_inventory"] = _case_inventory(definitions, required, coverage, sets, blocker_sources, case_observations)
+        details["workflow_inventory"] = _workflow_inventory(coverage, required, workflow_observations)
 
 
 def inventory(root, registry):
     """Return the shared ``catalog.benchmark`` v1 object from real sources/disk.
 
     ``root`` is the loadlab run-store directory; ``registry`` is engine._load_all().
-    This function performs no credential/config reads, network calls or execution.
+    Reads credential-free definitions and disk receipts; the static journey registry
+    exporter may run locally, but no tests, platform requests or loads are started.
     """
     root = Path(root)
     catalog = benchmark_catalog.describe()
@@ -446,8 +591,11 @@ def inventory(root, registry):
             "load_space": loadlab_variations.catalog(), "case_set": dynamic_cases.metadata(),
             "decision": catalog["decision"], "coverage": coverage, "optimization": optimization,
             "case_blockers": details["case_blockers"],
+            "case_inventory": details["case_inventory"], "workflow_inventory": details["workflow_inventory"],
+            "journey_inventory": journey_inventory.inventory(Path(__file__).resolve().parents[2]),
             "limitations": ["10,752 executable load definitions are not 10,752 recorded runs.",
                             "528 consumed-input case definitions use five oracle families, not 528 independently authored implementations.",
                             "The shared native bank belongs to the baseline; additive features do not multiply its observations.",
                             "Standalone suite/check references do not establish live execution or full feature certification.",
+                            "Observer modules participate in instrument identity; historical producer identities are unchanged and never re-certified against this reader.",
                             "Only the exact latest benchmark manifest is counted; old or last-green per-load runs are never substituted."]}

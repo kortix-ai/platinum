@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { assertSuiteSafety, loadCatalog, parseSelection, resolveCatalog, validateCatalog } from "./catalog";
 import type { Tier } from "./catalog";
 
@@ -14,6 +15,7 @@ import type { Tier } from "./catalog";
  * Commands:
  *   bun tests/test.ts validate
  *   bun tests/test.ts list [surface]
+ *   bun tests/test.ts inventory
  *   bun tests/test.ts run offline
  *   bun tests/test.ts run <suite-id> [suite-id...]
  *   bun tests/test.ts plan baseline|<feature-id>... [--tier <tier>]
@@ -94,7 +96,7 @@ export const flows: Flow[] = [
     id: "load-correctness",
     journey: "Keep real user workflows and durable data correct while independent tenants generate mixed load",
     surfaces: ["rest", "host", "edge"], suites: ["giga-harness", "catalog-contract", "giga-load-nightly"],
-    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "catalog definitions, unique check coverage, attempts and production smoke are not added together", "duplicate receipts and stale queued passes cannot inflate coverage", "failed-response latency is not hidden by successful-only tails", "sparse percentile estimates and unavailable legacy measurements", "completion-window boundaries and client waiting versus last-attempt latency", "oracle-verified checkpoint bytes are not HTTP success goodput", "successful recovery cannot backfill failed stress observations", "generator shutdown and fresh post-load probes must be proved", "late/in-flight recovery checks and zero continuous samples remain unproven", "edited scenarios and incompatible product/instrument/baseline identities cannot imply a regression win", "verified load-transfer bytes include only complete hashed roundtrips, not partial traffic or running-window rates", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
+    edgeCases: ["generator failed or never achieved offered load", "sampler silence and missing repetitions", "wrong response or lost file bytes despite HTTP success", "slow or throttled state probes are failures, not proven state loss", "read-only evidence viewing cannot schedule or erase runs", "evidence sources do not share credentials or run selections", "catalog definitions, unique check coverage, attempts and production smoke are not added together", "canonical journey definitions and recorder mappings cannot stand in for QA/live execution receipts", "missing or malformed registry exports remain unavailable", "duplicate receipts and stale queued passes cannot inflate coverage", "failed-response latency is not hidden by successful-only tails", "sparse percentile estimates and unavailable legacy measurements", "completion-window boundaries and client waiting versus last-attempt latency", "oracle-verified checkpoint bytes are not HTTP success goodput", "successful recovery cannot backfill failed stress observations", "generator shutdown and fresh post-load probes must be proved", "late/in-flight recovery checks and zero continuous samples remain unproven", "edited scenarios and incompatible product/instrument/baseline identities cannot imply a regression win", "verified load-transfer bytes include only complete hashed roundtrips, not partial traffic or running-window rates", "skip-only checks and stale baselines", "client saturation is invalid measurement, not a platform error", "cleanup failed or cannot be verified"],
     gap: "A passing harness suite proves detection logic, not fleet reliability; each load/feature combination needs its own saved isolated-lane run, and unsupported fixtures remain unproven.",
   },
   {
@@ -373,6 +375,40 @@ async function validate() {
   console.log(`flow contract: ${flows.length} journeys, ${suites.length} suites, ${gaps} explicit gaps`);
 }
 
+function inventory() {
+  return {
+    schema_version: 1,
+    availability: "available",
+    source: {
+      path: "tests/test.ts",
+      sha256: createHash("sha256").update(readFileSync(import.meta.path)).digest("hex"),
+    },
+    scope: "Canonical product journey and suite definitions, not live certification. Recorder availability means a mapping exists, not that a recording or execution was observed.",
+    rows: flows.map((flow) => ({
+      id: flow.id,
+      journey: flow.journey,
+      surfaces: flow.surfaces,
+      suites: flow.suites,
+      edge_cases: flow.edgeCases,
+      gap: flow.gap ?? null,
+      recorder_available: flow.recorder !== undefined,
+      recorder_steps: flow.recorder ?? [],
+      status: "UNPROVEN",
+      evidence: {
+        availability: "unavailable",
+        reason: "Definition only; this export does not load QA/live execution receipts.",
+      },
+    })),
+    suites: suites.map((suite) => ({
+      id: suite.id,
+      tier: suite.tier,
+      description: suite.description,
+      command: suite.command,
+      cwd: suite.cwd ?? null,
+    })),
+  };
+}
+
 function list(surface?: string) {
   if (surface && !["all", ...new Set(flows.flatMap((flow) => flow.surfaces))].includes(surface)) {
     fail(`unknown surface ${surface}`);
@@ -436,6 +472,7 @@ if (import.meta.main) {
   const [command = "validate", ...args] = process.argv.slice(2);
   if (command === "validate") await validate();
   else if (command === "list") list(args[0]);
+  else if (command === "inventory") console.log(JSON.stringify(inventory(), null, 2));
   else if (command === "plan") {
     try {
       const selection = parseSelection("plan", args);

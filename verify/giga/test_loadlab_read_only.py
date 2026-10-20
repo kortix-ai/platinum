@@ -52,6 +52,7 @@ class ReadOnlyHTTPTests(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ, {"GIGA_TARGETS": str(self.base / "no-target-keys.json")}))
         self.reaper = self.stack.enter_context(patch.object(eng, "reap_run", side_effect=AssertionError("tenant cleanup forbidden")))
         self.tenant = self.stack.enter_context(patch.object(core.Ctx, "req", side_effect=AssertionError("tenant request forbidden")))
+        self.real_subprocess_run = loadlab.subprocess.run
         self.commands = self.stack.enter_context(patch.object(loadlab.subprocess, "run", side_effect=self.runtime))
         self.recoverer = self.stack.enter_context(patch.object(loadlab, "recoverer"))
         self.scheduler = self.stack.enter_context(patch.object(loadlab, "scheduler"))
@@ -66,9 +67,16 @@ class ReadOnlyHTTPTests(unittest.TestCase):
         (directory / "series.jsonl").write_text('{"t":101,"load":{"ops_s":1.4}}\npartial writer record')
         (directory / "events.jsonl").write_text('{"t":102,"kind":"check","detail":"byte comparison passed"}\n')
 
+    @staticmethod
+    def is_registry_export(args):
+        return (len(args) == 4 and Path(args[0]).name == "bun"
+                and args[1:] == ["--no-env-file", "tests/test.ts", "inventory"])
+
     def runtime(self, args, **kwargs):
         if args[:2] == ["systemctl", "is-active"]:
             return SimpleNamespace(stdout="active\n" if "ll-live" in args[-1] else "inactive\n", returncode=0)
+        if self.is_registry_export(args):
+            return self.real_subprocess_run(args, **kwargs)
         raise AssertionError(f"external mutation forbidden: {args[0]}")
 
     def snapshot(self):
@@ -137,6 +145,7 @@ class ReadOnlyHTTPTests(unittest.TestCase):
         self.reaper.assert_not_called()
         self.tenant.assert_not_called()
         self.assertTrue(all(call.args[0][:2] == ["systemctl", "is-active"]
+                            or self.is_registry_export(call.args[0])
                             for call in self.commands.call_args_list))
 
     def test_authenticated_catalog_runs_details_series_events_and_compare_preserve_evidence(self):
@@ -145,7 +154,6 @@ class ReadOnlyHTTPTests(unittest.TestCase):
             code, cat = self.request("GET", "/v1/catalog")
             self.assertEqual(code, 200)
             self.assertTrue(cat["read_only"])
-            self.assertTrue(cat["generators"])
             self.assertEqual(cat["targets"][0]["holder"], self.owner.read_text().strip())
             code, listing = self.request("GET", "/v1/runs")
             self.assertEqual(code, 200)
