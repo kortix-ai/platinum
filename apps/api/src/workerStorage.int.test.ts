@@ -132,23 +132,28 @@ s3Test('through Cloudflare, a gzip-encoded object is decoded HERE and sent with 
   } finally { srv.stop(true); }
 });
 
-s3Test('every answer is no-transform, so no proxy re-encodes it — and a stored Cache-Control survives', async () => {
-  // Caddy (encode zstd gzip) and Cloudflare both compress by default, and a
-  // stream Cloudflare decodes for the client goes out without a length. Both
-  // skip a response marked no-transform.
+s3Test('through Cloudflare every answer is no-transform; a direct answer keeps the Cache-Control it was stored with', async () => {
+  // Cloudflare asks the origin for gzip, so Caddy's `encode zstd gzip`
+  // compresses and Cloudflare decodes for a client that did not ask — without
+  // the length. Both skip a no-transform response. Off that path (a DNS-only
+  // PT_WORKER_STORAGE_URL) nothing re-encodes, and the header is R2 metadata:
+  // celld r2 head reported "no-transform" as an object's cacheControl.
   const c = cred('shop');
+  const CF = { 'cf-ray': 'a4d982b96a9bdfc0-BEG' };
   await call(c, 'PUT', '/shop/deploy/shop/v2/manifest.json', { body: '{}', headers: { 'content-type': 'application/json' } });
   await call(c, 'PUT', '/shop/r2/b/cached', { body: 'x', headers: { 'cache-control': 'max-age=60' } });
   for (const [what, res] of [
-    ['object GET', await call(c, 'GET', '/shop/deploy/shop/v2/manifest.json')],
-    ['HEAD', await call(c, 'HEAD', '/shop/deploy/shop/v2/manifest.json')],
-    ['listing', await call(c, 'GET', '/shop?list-type=2')],
-    ['missing key', await call(c, 'GET', '/shop/nope')],
-    ['bad signature', await handleWorkerStorage(new Request(BASE + '/shop/x'))],
+    ['object GET', await call(c, 'GET', '/shop/deploy/shop/v2/manifest.json', { headers: CF })],
+    ['HEAD', await call(c, 'HEAD', '/shop/deploy/shop/v2/manifest.json', { headers: CF })],
+    ['listing', await call(c, 'GET', '/shop?list-type=2', { headers: CF })],
+    ['missing key', await call(c, 'GET', '/shop/nope', { headers: CF })],
+    ['bad signature', await handleWorkerStorage(new Request(BASE + '/shop/x', { headers: CF }))],
   ] as const) {
     expect(res.headers.get('cache-control') ?? '', what).toContain('no-transform');
   }
-  expect((await call(c, 'GET', '/shop/r2/b/cached')).headers.get('cache-control')).toBe('max-age=60, no-transform');
+  expect((await call(c, 'GET', '/shop/r2/b/cached', { headers: CF })).headers.get('cache-control')).toBe('max-age=60, no-transform');
+  expect((await call(c, 'GET', '/shop/r2/b/cached')).headers.get('cache-control')).toBe('max-age=60');
+  expect((await call(c, 'HEAD', '/shop/deploy/shop/v2/manifest.json')).headers.get('cache-control')).toBeNull();
 });
 
 s3Test('conditional writes keep the compare-and-swap contract celld deploys with', async () => {
