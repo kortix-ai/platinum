@@ -29,7 +29,7 @@ const at = (i, path) => `${urls[i % urls.length]}${path}${path.includes("?") ? "
 
 if (opt("verify")) {
   const acked = opt("verify").split(",").flatMap((f) => JSON.parse(readFileSync(f, "utf8")));
-  let lost = 0;
+  let lost = 0, checked = 0;
   const unread = [];
   for (let o = 0; o < objects; o++) {
     let rows = null;
@@ -40,10 +40,13 @@ if (opt("verify")) {
     // An object this node cannot read is not proof of a lost write: say which.
     if (!rows) { unread.push(`${tag}-${o}`); continue; }
     const have = new Set(rows);
-    lost += acked.filter((s) => s % objects === o && !have.has(s)).length;
+    const mine = acked.filter((s) => s % objects === o);
+    checked += mine.length;
+    lost += mine.filter((s) => !have.has(s)).length;
   }
   claim(`every object answers (${objects})`, unread.length === 0, `unreadable: ${unread.join(" ")}`);
-  claim(`every acknowledged write reads back (${acked.length} writes)`, lost === 0, `${lost} lost`);
+  // Only a write that was read counts as kept: an unreadable object proves nothing either way.
+  claim(`every acknowledged write reads back (${checked} of ${acked.length} read)`, lost === 0 && checked === acked.length, `${lost} lost, ${acked.length - checked} unread`);
   process.exit(failed);
 }
 
