@@ -135,6 +135,34 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     return c.json({ name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, prefix: cur?.prefix ?? null, cells });
   })
+  // DELETE /:name — `wrangler delete`: the whole folder, which is every version
+  // and pointer plus everything its cells wrote (Durable Objects, KV, D1,
+  // queues, R2, node logs — celld keeps all of it under the fleet root).
+  // Refused while any cell, running or stopped, still serves it: it would boot
+  // into an empty folder, or write a new one behind the delete.
+  .delete('/:name', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const cells = await cellsOf(auth.orgId, name);
+    if (cells.length) return c.json({ error: `worker ${name} still has ${cells.length} cell(s); delete them first`, code: 'worker_has_cells', cells }, 409);
+    const prefix = root(auth.orgId, name);
+    let deleted = 0;
+    let token: string | undefined;
+    do {
+      const page: any = await client.list({ prefix, maxKeys: 1000, continuationToken: token });
+      const keys = ((page?.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => k.startsWith(prefix));
+      for (let i = 0; i < keys.length; i += 32) await Promise.all(keys.slice(i, i + 32).map((k) => client.delete(k)));
+      deleted += keys.length;
+      token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+    } while (token);
+    if (deleted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    forgetWorkerList(auth.orgId);
+    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted } });
+    return c.json({ name, deleted_objects: deleted });
+  })
   // GET /:name/versions — every uploaded version, newest first, with the active
   // one marked. The Workers page activates from this list; until it existed the
   // page asked for 16 hex characters typed by hand.
