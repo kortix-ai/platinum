@@ -8,6 +8,7 @@
 import postgres from 'postgres';
 import { extractPreviewToken, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
+import { decodeRouteHint } from './routeHint';
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
@@ -84,41 +85,30 @@ const cache = new Map<string, { route: Route | null; until: number }>();
 // query entirely if the hint is valid.
 const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
 
-async function verifyHintSig(payload: string, sig: string): Promise<boolean> {
-  if (!HINT_SECRET) return false;
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    'raw', enc.encode(HINT_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'],
-  );
-  // sig is base64url
-  const fromB64u = (s: string) => {
-    s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
-    const raw = atob(s); const u = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
-  };
-  try { return await crypto.subtle.verify('HMAC', key, fromB64u(sig), enc.encode(payload)); }
-  catch { return false; }
-}
+// How long a signed route hint stays usable after the CP issued it. A hint is
+// built per request and consumed on the next hop in milliseconds, so this only
+// bounds a captured/replayed one. Generous against clock skew and a slow hop;
+// it is enforced only when the hint carries an `iat` (an older CP omits it, so
+// a mixed-version fleet keeps working — see buildRouteHint on the CP side).
+const HINT_MAX_AGE_MS = Number.parseInt(process.env.EDGE_HINT_MAX_AGE_MS ?? String(5 * 60 * 1000));
 
 // Decode + verify a CP-supplied hint header. Returns null if missing or invalid.
-async function routeFromHint(hintB64: string | null, sigB64u: string | null): Promise<Route | null> {
-  if (!hintB64 || !sigB64u) return null;
-  if (!(await verifyHintSig(hintB64, sigB64u))) return null;
-  try {
-    const json = atob(hintB64);
-    const j = JSON.parse(json);
-    if (typeof j.id !== 'string' || typeof j.internalIp !== 'string') return null;
-    return {
-      fullId: j.id,
-      internalIp: j.internalIp,
-      ports: j.ports ?? [],
-      orgId: j.orgId ?? '',
-      state: j.state ?? 'running',
-      deleted: !!j.deleted,
-      exposures: j.exposures ?? {},
-      autoResume: j.autoResume !== false,
-    };
-  } catch { return null; }
+// The decode, signature, Host-binding and expiry checks live in routeHint.ts so
+// they are unit-testable; `expectShortId` is the shortId parsed from the
+// request's Host, which the hint's id must match.
+async function routeFromHint(hintB64: string | null, sigB64u: string | null, expectShortId: string): Promise<Route | null> {
+  const j = await decodeRouteHint(hintB64, sigB64u, expectShortId, { secret: HINT_SECRET, maxAgeMs: HINT_MAX_AGE_MS });
+  if (!j) return null;
+  return {
+    fullId: j.id,
+    internalIp: j.internalIp,
+    ports: j.ports ?? [],
+    orgId: j.orgId ?? '',
+    state: j.state ?? 'running',
+    deleted: !!j.deleted,
+    exposures: j.exposures ?? {},
+    autoResume: j.autoResume !== false,
+  };
 }
 
 async function lookup(shortId: string): Promise<Route | null> {
@@ -349,6 +339,7 @@ const server = Bun.serve<WSData>({
     let route = await routeFromHint(
       req.headers.get('x-pt-route'),
       req.headers.get('x-pt-route-sig'),
+      parsed.shortId,
     );
     if (!route) route = await lookup(parsed.shortId);
     if (!route || route.deleted) return notFound('no-such-sandbox');
