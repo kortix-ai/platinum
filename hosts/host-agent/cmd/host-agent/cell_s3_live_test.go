@@ -315,9 +315,9 @@ func livePurgePrefix(t *testing.T, cfg cellS3Config, prefix string) {
 			break
 		}
 		for _, o := range lr.Contents {
-			// One DELETE per key: batch DeleteObjects is a POST ?delete, which is
-			// the very shape the gateway refuses, and using it here would make the
-			// cleanup path diverge from everything else these tests do.
+			// One DELETE per key, straight at the provider: batch DeleteObjects
+			// is a rewrite the gateway does (TestCellS3LiveDeleteObjects), and the
+			// cleanup must not depend on the thing under test.
 			if code, _ := send(http.MethodDelete, "/"+o.Key, ""); code == 204 || code == 200 {
 				deleted++
 			}
@@ -334,6 +334,106 @@ func livePurgePrefix(t *testing.T, cfg cellS3Config, prefix string) {
 		var lr struct{ Contents []struct{ Key string } }
 		if xml.Unmarshal(body, &lr) == nil && len(lr.Contents) > 0 {
 			t.Errorf("live test did not clean the bucket: %s still holds %s", prefix, lr.Contents[0].Key)
+		}
+	}
+}
+
+// TestCellS3LiveDeleteObjects drives celld 0.6's batch delete — every R2
+// delete() and every GC sweep — through the gateway against the real provider.
+// The fake-provider tests pin what the gateway SENDS; only a real provider can
+// say whether it accepts it (the re-signed POST, the rewritten XML, the
+// recomputed Content-MD5) and what the answer looks like coming back.
+func TestCellS3LiveDeleteObjects(t *testing.T) {
+	if os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("live probe: set PT_CELL_LIVE=1 with PT_S3_* in the environment")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" || cfg.AccessKey == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	org := liveOrg(t, cfg, fmt.Sprintf("del_%d", time.Now().UnixNano()))
+	resetCellS3(t)
+	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 2 * time.Minute}}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	id, err := mintCellS3Identity("sbx_del", org, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+
+	// The shape a Worker folder gives the keys: workers/<name>/r2/<bucket>/...
+	keys := []string{"workers/w1/r2/parity-r2/one", "workers/w1/r2/parity-r2/two"}
+	for _, k := range keys {
+		if code, err := putThroughGateway(t, addr, id, cfg, k, []byte("x")); err != nil || code != 200 {
+			t.Fatalf("PUT %q: %d %v", k, code, err)
+		}
+	}
+
+	var body strings.Builder
+	body.WriteString(`<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>`)
+	for _, k := range keys {
+		body.WriteString("<Object><Key>")
+		_ = xml.EscapeText(&body, []byte(k))
+		body.WriteString("</Key></Object>")
+	}
+	body.WriteString("</Delete>")
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/"+cfg.Bucket+"/?delete", strings.NewReader(body.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(body.Len())
+	req.Header.Set("Content-Type", "application/xml")
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signer.SignV4(*req, id.AccessKey, id.SecretKey, "", cfg.Region)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	t.Logf("DeleteObjects through the gateway: %d\n%s", resp.StatusCode, raw)
+	if resp.StatusCode != 200 {
+		t.Fatalf("the provider refused the gateway's DeleteObjects: %d %s", resp.StatusCode, raw)
+	}
+	var res struct {
+		Deleted []struct{ Key string }
+		Error   []struct{ Key, Code, Message string }
+	}
+	if err := xml.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("unreadable DeleteResult: %v", err)
+	}
+	if len(res.Error) > 0 {
+		t.Fatalf("the provider failed keys: %+v", res.Error)
+	}
+	got := map[string]bool{}
+	for _, d := range res.Deleted {
+		got[d.Key] = true
+	}
+	for _, k := range keys {
+		if !got[k] {
+			t.Fatalf("%q is not in <Deleted> in the guest's namespace: %+v", k, res.Deleted)
+		}
+		// And it is actually gone, read straight at the provider.
+		u := strings.TrimRight(cfg.Endpoint, "/")
+		if !strings.HasPrefix(u, "http") {
+			u = "https://" + u
+		}
+		scoped, _ := cellS3ScopeKey(org, k)
+		hr, _ := http.NewRequest(http.MethodHead, u+"/"+cfg.Bucket+"/"+(&url.URL{Path: scoped}).EscapedPath(), nil)
+		hr.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+		signer.SignV4(*hr, cfg.AccessKey, cfg.SecretKey, "", cfg.Region)
+		if r, err := http.DefaultClient.Do(hr); err != nil || r.StatusCode != 404 {
+			st := 0
+			if r != nil {
+				st = r.StatusCode
+			}
+			t.Fatalf("%q still exists at the provider after a 200 delete (HEAD %d, %v)", k, st, err)
 		}
 	}
 }
