@@ -3,7 +3,9 @@ package main
 import (
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
 )
 
 // celld 0.6 sends DeleteObjects for every R2 delete() and for its GC sweeps.
@@ -148,5 +152,100 @@ func TestDeleteObjectsScopesKeysExactlyAsThePathDoes(t *testing.T) {
 		if !strings.Contains(string(got), "<Key>"+wantEsc.String()+"</Key>") {
 			t.Fatalf("%q: body scoped to %s, path to %s", key, got, want)
 		}
+	}
+}
+
+// verifyProviderSigV4 checks a request the way the PROVIDER does: over the
+// headers as they arrived on the wire, with the provider's own secret.
+func verifyProviderSigV4(r *http.Request, secret string) error {
+	_, scopeDate, region, signed, signature, err := parseCellS3Authorization(r)
+	if err != nil {
+		return err
+	}
+	headers, err := canonicalGatewayHeaders(r, signed)
+	if err != nil {
+		return err
+	}
+	canonical := strings.Join([]string{
+		r.Method, canonicalGatewayPath(r.URL), canonicalGatewayQuery(r.URL),
+		headers, signed, r.Header.Get("X-Amz-Content-Sha256"),
+	}, "\n")
+	amzDate := r.Header.Get("X-Amz-Date")
+	scope := strings.Join([]string{scopeDate, region, "s3", "aws4_request"}, "/")
+	key := hmacSHA256([]byte("AWS4"+secret), []byte(scopeDate))
+	key = hmacSHA256(key, []byte(region))
+	key = hmacSHA256(key, []byte("s3"))
+	key = hmacSHA256(key, []byte("aws4_request"))
+	want := hex.EncodeToString(hmacSHA256(key, []byte("AWS4-HMAC-SHA256\n"+amzDate+"\n"+scope+"\n"+sha256Hex([]byte(canonical)))))
+	if want != signature {
+		return fmt.Errorf("SignatureDoesNotMatch (signed %s)", signed)
+	}
+	return nil
+}
+
+// THE BUG A REAL PROVIDER FOUND (dev, 2026-10-20): every R2 delete from a cell
+// came back "removed 0 of N keys". A request that reaches the gateway through a
+// real net/http server keeps the guest's Content-Length in r.Header. The header
+// copy carried it over, the signer signed it, and the transport then sent the
+// SCOPED body's length — longer by the org prefix on every key. Scaleway
+// recomputed the signature over the length it received: SignatureDoesNotMatch.
+//
+// The other tests here call ServeHTTP with a hand-built request, which has no
+// Content-Length header at all, so they could not see it. This one is wired
+// like production on both sides: a real server in front of the gateway, and a
+// provider that verifies the signature over what arrived on the wire.
+func TestDeleteObjectsSignatureSurvivesTheBodyRewrite(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		if err := verifyProviderSigV4(r, "PROVIDERSK"); err != nil {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "<Error><Code>SignatureDoesNotMatch</Code><Message>"+err.Error()+"</Message></Error>")
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>orgs/org_1/r2/b/k</Key></Deleted></DeleteResult>`)
+	}
+	gw := httptest.NewServer(newTestCellGateway(t, fp))
+	t.Cleanup(gw.Close)
+	// Unbound: the guest is this test process, on loopback.
+	id := mustMintCellS3(t, "sbx_A", "org_1", "")
+
+	send := func(method, path, body string, hdr map[string]string) (int, string) {
+		req, err := http.NewRequest(method, gw.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.ContentLength = int64(len(body))
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+		signer.SignV4(*req, id.AccessKey, id.SecretKey, "", cellS3TestRegion)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+
+	// The control: a body the gateway forwards untouched signs fine.
+	if code, out := send("PUT", "/bkt/r2/b/k", "x", nil); code != 200 {
+		t.Fatalf("control PUT: %d %s", code, out)
+	}
+	body := `<Delete><Object><Key>r2/b/k</Key></Object></Delete>`
+	sum := md5.Sum([]byte(body))
+	code, out := send("POST", "/bkt/?delete", body, map[string]string{
+		"Content-Type": "application/xml",
+		"Content-MD5":  base64.StdEncoding.EncodeToString(sum[:]),
+	})
+	if code != 200 {
+		t.Fatalf("the provider refused the rewritten DeleteObjects: %d %s", code, out)
+	}
+	if !strings.Contains(out, "<Key>r2/b/k</Key>") {
+		t.Fatalf("result not in the guest's namespace: %s", out)
 	}
 }

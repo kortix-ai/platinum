@@ -412,6 +412,15 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 // else is forwarded, which is what carries the conditional-write headers
 // (If-Match / If-None-Match) that celld's bucket-as-coordinator design depends
 // on — they are ordinary headers and are signed again as part of our request.
+//
+// Content-Length is stripped because the header map can only ever be WRONG
+// about it: the transport writes the length from out.ContentLength and never
+// from the map, but the signer signs whatever the map holds. A request that
+// arrives through net/http keeps the guest's Content-Length in r.Header, so a
+// body the gateway rewrites (DeleteObjects: every key grows by the org prefix)
+// went out signed with the old length and sent with the new one. The provider
+// verifies over what it received — SignatureDoesNotMatch on every R2 delete
+// (dev, 2026-10-20). S3 does not require the length to be signed.
 var cellS3StrippedRequestHeaders = map[string]bool{
 	"authorization":        true,
 	"x-amz-date":           true,
@@ -420,6 +429,7 @@ var cellS3StrippedRequestHeaders = map[string]bool{
 	"connection":           true,
 	"transfer-encoding":    true,
 	"expect":               true,
+	"content-length":       true,
 }
 
 func copyCellS3RequestHeaders(src, dst http.Header) {
