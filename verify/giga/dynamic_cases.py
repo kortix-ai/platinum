@@ -220,8 +220,9 @@ def semantic_definition(descriptor):
 
 
 class Incomplete(Exception):
-    def __init__(self, category):
+    def __init__(self, category, *, evidence=None):
         self.category = category
+        self.evidence = evidence
 
 
 class Mismatch(Fail):
@@ -391,22 +392,41 @@ class OwnedFixture:
             if (code != 200 or not isinstance(page, dict) or not isinstance(page.get("rows"), list)
                     or type(page.get("has_more")) is not bool or type(page.get("total")) is not int
                     or page.get("offset") != offset or page["total"] < 0):
-                raise Incomplete("ownership_inventory")
+                raise Incomplete("ownership_inventory", evidence={
+                    "operation": "sandbox_inventory", "expected": {"paginated_rows": True, "offset": offset},
+                    "observed": {"http": code, "reason": "page_contract", "body_type": type(page).__name__,
+                                 "rows_type": type(page.get("rows")).__name__ if isinstance(page, dict) else None,
+                                 "total_type": type(page.get("total")).__name__ if isinstance(page, dict) else None,
+                                 "has_more_type": type(page.get("has_more")).__name__ if isinstance(page, dict) else None}})
             regions = page.get("regions", {})
             if not isinstance(regions, dict) or regions.get("unavailable"):
-                raise Incomplete("ownership_inventory_regions")
+                raise Incomplete("ownership_inventory_regions", evidence={
+                    "operation": "sandbox_inventory", "expected": {"all_regions_available": True},
+                    "observed": {"http": code, "reason": "unavailable_regions",
+                                 "unavailable_count": len(regions["unavailable"])
+                                     if isinstance(regions, dict) and isinstance(regions.get("unavailable"), list) else None}})
             for row in page["rows"]:
                 if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] in seen:
-                    raise Incomplete("ownership_inventory")
+                    raise Incomplete("ownership_inventory", evidence={
+                        "operation": "sandbox_inventory", "expected": {"unique_string_ids": True},
+                        "observed": {"http": code, "reason": "duplicate_id" if isinstance(row, dict)
+                                     and isinstance(row.get("id"), str) and row["id"] in seen else "row_contract",
+                                     "rows_seen": len(rows)}})
                 seen.add(row["id"])
                 rows.append(row)
             offset += len(page["rows"])
             if not page["has_more"]:
                 if offset != page["total"]:
-                    raise Incomplete("ownership_inventory")
+                    raise Incomplete("ownership_inventory", evidence={
+                        "operation": "sandbox_inventory", "expected": {"rows_seen_matches_total": True},
+                        "observed": {"http": code, "reason": "total_mismatch", "rows_seen": offset,
+                                     "reported_total": page["total"], "has_more": False}})
                 return rows
             if not page["rows"] or offset > 10000:
-                raise Incomplete("ownership_inventory")
+                raise Incomplete("ownership_inventory", evidence={
+                    "operation": "sandbox_inventory", "expected": {"bounded_progress": True},
+                    "observed": {"http": code, "reason": "nonprogressing_page" if not page["rows"] else "scan_limit",
+                                 "rows_seen": offset, "page_rows": len(page["rows"]), "has_more": True}})
 
     def snapshot_ids(self, sid):
         code, rows, _ = self.bound.req("GET", f"/v1/sandboxes/{sid}/snapshots")
@@ -1004,6 +1024,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
         status, category, detail = "skip", "prerequisite", "required target, permission or sandbox budget unavailable"
     except Incomplete as e:
         status, category, detail = "error", e.category, "case incomplete; no correctness credit"
+        failure_evidence = e.evidence
     except FileRequestFailure as e:
         status, category, detail = "error", e.request_error_kind, "file transport incomplete; no correctness credit"
     except Fail as e:
@@ -1051,7 +1072,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
             "oracle_outcome": oracle_outcome,
             "oracle_verified": status == "pass", "cleanup": cleanup,
             "evidence_sha256": _hash({"observations": fixture.events, "status": status,
-                                      "oracle_outcome": oracle_outcome,
+                                      "oracle_outcome": oracle_outcome, "failure_evidence": failure_evidence,
                                       "definition_sha256": descriptor["definition_sha256"]})}
 
 

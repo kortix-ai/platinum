@@ -561,6 +561,14 @@ remain strict: a prior oracle pass plus failed cleanup is not correctness
 credit. Identity contradictions remain failures. Older records without that
 prior outcome remain unknown, even when their cleanup failure is explicit.
 
+New incomplete sandbox inventories retain bounded `failure_evidence` describing
+the rejected page contract, regional availability, duplicate/invalid IDs, total
+mismatch or missing pagination progress. Only structural types and counts are
+recorded, never raw rows or unrelated resource metadata. That evidence is bound
+into the observation digest; the case remains an error with no passing credit.
+Older HTTP200 inventory failures without these facts cannot be retroactively
+assigned an exact pagination cause.
+
 The real loopback transport smoke observed one terminal case HTTP429 separately
 from zero load refusals, and a victim HTTP503 followed by HTTP200 as two attempts
 but one logical success, including its measured retry wait. This proves the

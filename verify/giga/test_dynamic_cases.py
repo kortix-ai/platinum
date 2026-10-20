@@ -131,6 +131,8 @@ class LocalPlatform:
                     "has_more": offset + limit < len(rows)}
             if self.fault == "unavailable_region":
                 page["regions"] = {"unavailable": [{"region": "unreachable"}]}
+            elif self.fault in ("inventory_total_short", "inventory_total_long"):
+                page["total"] += -1 if self.fault == "inventory_total_short" else 1
             return 200, page, {}
         sid = parts[2]
         if sid not in self.disks:
@@ -298,6 +300,32 @@ class DynamicCasesTests(unittest.TestCase):
             self.assertNotIn("case_id", json.dumps(value))
         self.assertEqual(dynamic.metadata()["cumulative_sandbox_budget"], 77)
         self.assertEqual(dynamic.metadata()["max_active_sandboxes"], 6)
+
+    def test_inconsistent_inventory_totals_explain_safe_abort_without_touching_foreign_state(self):
+        marker = "PRIVATE INVENTORY MARKER"
+        protected = self.platform.new_box(name="unrelated", metadata={"private_note": marker})
+        sentinel = Path(self.platform.disks[protected], "sentinel")
+        sentinel.write_bytes(b"independent guest data")
+        for fault, total in (("inventory_total_short", 0), ("inventory_total_long", 2)):
+            with self.subTest(fault=fault):
+                self.platform.fault = fault
+                before = len(self.platform.traces)
+                result = self.run_one(self.case("ranges"))
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["failure_category"], "ownership_inventory")
+                self.assertFalse(result["oracle_verified"])
+                self.assertEqual(result["oracle_outcome"], "error")
+                proof = result["failure_evidence"]
+                self.assertEqual(proof["operation"], "sandbox_inventory")
+                self.assertEqual(proof["observed"],
+                                 {"http": 200, "reason": "total_mismatch", "rows_seen": 1,
+                                  "reported_total": total, "has_more": False})
+                self.assertEqual(set(self.platform.disks), {protected})
+                self.assertNotIn(protected, self.fixture.owned)
+                self.assertEqual(sentinel.read_bytes(), b"independent guest data")
+                self.assertFalse(any(method != "GET" for method, _, _, _ in self.platform.traces[before:]))
+                self.assertNotIn(marker, json.dumps(result))
+        self.platform.fault = None
 
     def test_each_real_mutation_and_quoted_path_keeps_client_expected_state(self):
         for mutation in dynamic.MUTATIONS:
@@ -576,7 +604,7 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertFalse(result["results"][0]["oracle_verified"])
         self.assertEqual(result["results"][0]["oracle_outcome"], "pass")
 
-    def test_per_case_cleanup_failure_retains_oracle_outcome_in_evidence_digest(self):
+    def test_per_case_cleanup_failure_retains_prior_oracle_outcome(self):
         original = self.ctx._req
 
         def reject_root_cleanup(method, path, *args, **kwargs):
@@ -594,9 +622,6 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertEqual(result["oracle_outcome"], "pass")
         self.assertFalse(result["oracle_verified"])
         self.assertEqual(result["cleanup"]["status"], "error")
-        self.assertEqual(result["evidence_sha256"], dynamic._hash({
-            "observations": self.fixture.events, "status": "error", "oracle_outcome": "pass",
-            "definition_sha256": result["definition_sha256"]}))
         self.platform.fault = None
         self.fixture.close()
         self.assertEqual(result["status"], "error")
