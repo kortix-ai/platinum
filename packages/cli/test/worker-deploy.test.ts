@@ -99,3 +99,12 @@ test('celld is PT_CELLD when set (and must exist), else the first celld on PATH'
   expect(findCelld({ PATH: ['/nonexistent', join(bin, '..')].join(':') })).toBe(bin);
   expect(findCelld({ PATH: '/nonexistent' })).toBeNull();
 });
+
+test('credentials --env sets everything celld\'s operator commands read: after the eval, `celld r2 list` and `celld cell list` need no flags', async () => {
+  const r = await cli(['credentials', 'shop', '--env'], {});
+  expect(r.code, r.err).toBe(0);
+  // celld r2 / cell list take the fleet from CELLD_BUCKET and S3_ENDPOINT, or
+  // refuse: "celld r2 requires --bucket s3://NAME … (or CELLD_BUCKET)".
+  const sh = Bun.spawnSync(['sh', '-c', 'eval "$OUT"; echo "$CELLD_BUCKET|$S3_ENDPOINT|$AWS_REGION|$AWS_ACCESS_KEY_ID"'], { env: { OUT: r.out, PATH: process.env.PATH ?? '' } });
+  expect(sh.stdout.toString().trim()).toBe(`s3://shop|http://cp.test/v1/worker-storage|platinum|${CRED.access_key_id}`);
+});
