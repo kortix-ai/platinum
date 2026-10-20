@@ -78,7 +78,7 @@ async function readCapped(body: ReadableStream<Uint8Array> | null, max: number):
 const MANIFEST_KEY = /^deploy\/([a-z0-9][a-z0-9-]{0,62})\/([0-9a-f]{16})\/manifest\.json$/;
 const POINTER_KEY = /^deploy\/(?:[a-z0-9][a-z0-9-]{0,62}\/)?current\.json$/;
 
-// Every answer is marked no-transform. An S3 client needs the bytes, and the
+// Every answer through Cloudflare is marked no-transform. An S3 client needs the bytes, and the
 // length, exactly as they were stored, and both hops in front of this handler
 // compress by default: Caddy's `encode zstd gzip` gzips a response whenever the
 // request accepts it, and Cloudflare always asks the origin for gzip, then
@@ -89,6 +89,9 @@ const POINTER_KEY = /^deploy\/(?:[a-z0-9][a-z0-9-]{0,62}\/)?current\.json$/;
 // stored with is kept.
 export async function handleWorkerStorage(req: Request): Promise<Response> {
   const res = await serveWorkerStorage(req);
+  // Only Cloudflare's path re-encodes. Off it (PT_WORKER_STORAGE_URL, DNS-only)
+  // the header is the object's R2 cacheControl and goes out as stored.
+  if (!req.headers.has('cf-ray')) return res;
   const cc = res.headers.get('cache-control');
   if (!cc?.includes('no-transform')) res.headers.set('cache-control', cc ? `${cc}, no-transform` : 'no-transform');
   return res;
