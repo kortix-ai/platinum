@@ -17,6 +17,10 @@ need a migrated database, and host tests need Linux capabilities.
 6. Run live mutation only in the dedicated Development QA organization.
 7. Tag and delete every live resource. Treat cleanup proof as an assertion.
 8. Never default a mutating suite to Production.
+9. Resource-budget regressions preserve workload boundaries and memory limits;
+   fixture synthesis must not dominate the structure being measured. The GC
+   repeated-manifest regression generates distinct 64-character SHA fixtures
+   without per-byte conversion loops or a retained million-string cache.
 
 ## Running everything against a region
 

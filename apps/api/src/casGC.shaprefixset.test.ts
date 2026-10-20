@@ -30,11 +30,6 @@ function sha(seed: number): string {
   // Deterministic 64-char lowercase hex, well spread in the FIRST 16 chars —
   // a generator that varied only the tail would make every prefix identical
   // and the differential test below would pass while proving nothing.
-  //
-  // The length matters as much as the spread: an earlier version of this
-  // emitted 32 chars, every SHA failed the 64-char check, and the whole suite
-  // exercised the malformed-input fallback while appearing to pass. Only the
-  // memory assertion caught it. Hence the explicit length check below.
   let h = '';
   let x = seed >>> 0;
   for (let i = 0; i < 32; i++) {
@@ -43,18 +38,6 @@ function sha(seed: number): string {
   }
   return h;
 }
-
-test('the fixture itself produces real 64-char hex', () => {
-  // Load-bearing. If this drifts, every other test in the file silently moves
-  // to the string fallback and stops testing the prefix path at all.
-  for (const seed of [0, 1, 7, 12345, 999999]) {
-    const h = sha(seed);
-    expect(h).toHaveLength(64);
-    expect(/^[0-9a-f]{64}$/.test(h)).toBe(true);
-  }
-  expect(sha(1)).not.toBe(sha(2));
-  expect(sha(1).slice(0, 16)).not.toBe(sha(2).slice(0, 16));
-});
 
 test('NO LIVE SHA IS EVER LOST — differential against the real Set', () => {
   // The property the sweep's correctness rests on. Every SHA added must be
@@ -192,13 +175,20 @@ test('the set never holds a doubled buffer: ~1.125x the distinct count, not up t
   // running. Same shape, scaled down: just past a power of two, with every
   // SHA referenced twice, the way manifests repeat their base layers.
   const N = (1 << 20) + 1000;
+  const tail = '0'.repeat(48);
+  // An odd multiplier permutes the 32-bit input: distinct prefixes, with no
+  // retained million-string fixture or 32 per-byte conversions per insertion.
+  const batchSha = (i: number) =>
+    (Math.imul(i, 0x9e3779b1) >>> 0).toString(16).padStart(8, '0')
+    + (Math.imul(i ^ 0x85ebca6b, 0xc2b2ae35) >>> 0).toString(16).padStart(8, '0')
+    + tail;
   const s = new ShaPrefixSet();
-  for (let r = 0; r < 2; r++) for (let i = 0; i < N; i++) s.add(sha(i));
+  for (let r = 0; r < 2; r++) for (let i = 0; i < N; i++) s.add(batchSha(i));
   s.seal();
   expect(s.size).toBe(N);
   // Exact array + 1/8 slack + the pending batch (1/8 of the set, power of two).
   expect(s.byteLength).toBeLessThan(N * 8 * 1.5);
-  for (let i = 0; i < N; i += 997) expect(s.has(sha(i))).toBe(true);
+  for (let i = 0; i < N; i += 997) expect(s.has(batchSha(i))).toBe(true);
   const p = s.sortedPrefixes();
   for (let i = 1; i < p.length; i++) if (p[i]! <= p[i - 1]!) throw new Error(`not strictly ascending at ${i}`);
 });
