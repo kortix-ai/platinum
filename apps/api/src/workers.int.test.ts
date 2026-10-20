@@ -225,3 +225,48 @@ s3Test('refusals by name: a bad worker name, a manifest that is not celld\'s, a 
   const missing = await app.request('/pi-agent/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: '0000000000000000' }) });
   expect(missing.status).toBe(404);
 });
+
+// ROLLBACK OF A WORKER WITH A QUEUE CONSUMER. `celld deploy` attaches each
+// queue it consumes to the exact deployment (deploy/queues/<q>/consumer.json),
+// and celld refuses to load a deployment whose queue is attached elsewhere. An
+// activate that only moved the pointers made every node of such a Worker exit
+// at startup — live.sh on dev, 2026-10-20: deploy v1, deploy v2, activate v1.
+s3Test('activate moves queue consumers with the version, as celld deploy does — a rollback used to brick every node', async () => {
+  const c = makeClient(s3Cfg()!);
+  const w = 'queued', s = 'app';
+  const at = (rest: string) => key(w, rest);
+  const read = async (rest: string) => JSON.parse(await c.file(at(rest)).text());
+  // What `celld deploy` leaves behind for one version: its manifest, our index,
+  // its attachments and both pointers.
+  const celldDeploy = async (v: string, queues: string[], script = s) => {
+    await c.write(at(`deploy/${script}/${v}/manifest.json`), JSON.stringify({ schema_version: 2, version: v, script_name: script, queue_consumers: queues.map((queue) => ({ queue })) }));
+    await c.write(at(`versions/${v}.json`), JSON.stringify({ script_name: script, via: 'celld deploy' }));
+    for (const queue of queues) await c.write(at(`deploy/queues/${queue}/consumer.json`), JSON.stringify({ schema_version: 1, queue, consumer: { script_name: script, version: v, prefix: `deploy/${script}/${v}` } }));
+    const p = JSON.stringify({ script_name: script, version: v, prefix: `deploy/${script}/${v}`, rollout: { percent: 100 } });
+    await c.write(at(`deploy/${script}/current.json`), p);
+    await c.write(at('deploy/current.json'), p);
+  };
+  const activate = (v: string) => app.request(`/${w}/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: v }) });
+  const owner = async (queue: string) => (await read(`deploy/queues/${queue}/consumer.json`)).consumer;
+  const v1 = '1111111111111111', v2 = '2222222222222222', v3 = '3333333333333333';
+  await celldDeploy(v1, ['jobs', 'jobs-dlq']);
+  await celldDeploy(v2, ['jobs', 'jobs-dlq']);
+
+  expect((await activate(v1)).status).toBe(200);
+  for (const q of ['jobs', 'jobs-dlq']) expect(await owner(q), `${q} still attached to v2: every node refuses to load v1`).toEqual({ script_name: s, version: v1, prefix: `deploy/${s}/${v1}` });
+  expect((await read('deploy/current.json')).version).toBe(v1);
+
+  // A version that stops consuming a queue detaches it, as celld deploy does.
+  await celldDeploy(v3, ['jobs']);
+  expect((await activate(v1)).status).toBe(200);   // back on v1, which consumes both
+  expect((await activate(v3)).status).toBe(200);
+  expect(await owner('jobs')).toEqual({ script_name: s, version: v3, prefix: `deploy/${s}/${v3}` });
+  expect(await read('deploy/queues/jobs-dlq/consumer.json')).toEqual({ schema_version: 1, queue: 'jobs-dlq' });
+
+  // A queue another script consumes is refused, and nothing moves.
+  await c.write(at('deploy/queues/jobs/consumer.json'), JSON.stringify({ schema_version: 1, queue: 'jobs', consumer: { script_name: 'other', version: v2, prefix: `deploy/other/${v2}` } }));
+  const refused = await activate(v1);
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as any).code).toBe('queue_consumer_conflict');
+  expect((await read('deploy/current.json')).version).toBe(v3);
+});
