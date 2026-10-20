@@ -185,6 +185,7 @@ test('the whole point: it costs a fraction of what the Set did', () => {
   expect(s.byteLength * (5_460_000 / N)).toBeLessThan(512 * 1024 * 1024);
 });
 
+// 30 s: its 2.1 M SHA-256 fixtures take 5.9 s on the CI controller, past bun's 5 s default.
 test('the set never holds a doubled buffer: ~1.125x the distinct count, not up to 4x', () => {
   // PROD 2026-10-20: the buffer doubled whenever a compaction left it over half
   // full, so just past 2^27 distinct SHAs it asked for 4 GiB while the 2 GiB
@@ -201,7 +202,7 @@ test('the set never holds a doubled buffer: ~1.125x the distinct count, not up t
   for (let i = 0; i < N; i += 997) expect(s.has(sha(i))).toBe(true);
   const p = s.sortedPrefixes();
   for (let i = 1; i < p.length; i++) if (p[i]! <= p[i - 1]!) throw new Error(`not strictly ascending at ${i}`);
-});
+}, 30_000);
 
 test('merging into the set between seals keeps every earlier SHA', () => {
   // revalidate() adds to a sealed set and re-seals; the in-place merge from the
