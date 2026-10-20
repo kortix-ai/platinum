@@ -111,6 +111,16 @@ async function testR2(env, run) {
     check("writeHttpMetadata", hdr.get("content-type") === "text/plain");
     check("httpEtag is quoted", g.httpEtag === `"${g.etag}"`, g.httpEtag);
   });
+  await step("a stored Content-Encoding", async () => {
+    // Metadata, not a transport: R2 hands back the bytes it stored. A gateway
+    // that lets its HTTP client gunzip on the way answers with other bytes.
+    const gz = Uint8Array.from(atob("H4sIAAAAAAAC/8tIzcnJV0iv4soYOgwAi39ZYrQAAAA="), (c) => c.charCodeAt(0));
+    await env.R2.put(k("enc.gz"), gz, { httpMetadata: { contentType: "text/plain", contentEncoding: "gzip" } });
+    const g = await env.R2.get(k("enc.gz"));
+    const back = new Uint8Array(await g.arrayBuffer());
+    check("get returns the stored bytes", (await sha256(back)) === (await sha256(gz)), `${back.length} bytes back, ${gz.length} stored`);
+    check("contentEncoding round-trips", g.httpMetadata?.contentEncoding === "gzip", JSON.stringify(g.httpMetadata));
+  });
   await step("ranges", async () => {
     const r = await env.R2.get(k("hello.txt"), { range: { offset: 6, length: 3 } });
     check("offset+length", (await r.text()) === "par");
