@@ -171,7 +171,7 @@ async function testR2(env, run) {
     check("single delete", (await env.R2.head(k("a/b"))) === null);
   });
   await step("delete many", async () => {
-    await env.R2.delete([k("hello.txt"), k("mp.bin"), k("big.bin"), k("a//b"), k("trail/"), k("dir/sp ace/ü~*.txt")]);
+    await env.R2.delete([k("hello.txt"), k("enc.gz"), k("mp.bin"), k("big.bin"), k("a//b"), k("trail/"), k("dir/sp ace/ü~*.txt")]);
     const left = await env.R2.list({ prefix: k("") });
     check("batch delete empties the prefix", left.objects.length === 0, JSON.stringify(left.objects.map((o) => o.key)));
   });
