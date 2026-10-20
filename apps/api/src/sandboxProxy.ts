@@ -414,6 +414,10 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
     id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
     orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
     autoResume: row.autoResume,
+    // Issue time (seconds). The host edge refuses a hint older than its
+    // EDGE_HINT_MAX_AGE_MS, which bounds how long a captured hint can be
+    // replayed. An older edge ignores the field; a request is consumed in ms.
+    iat: Math.floor(Date.now() / 1000),
   };
   const payload = btoa(JSON.stringify(j));
   const k = await hintKey();
