@@ -241,7 +241,7 @@ function eligibleObjective(b){
   ]);
   const inventory=object(b.case_inventory),caseRows=list(inventory.rows).map(object);
   const atlas=caseRows.length?'<div class=director-atlas aria-label="Every native case; individual outcomes and execution evidence">'+caseRows.map(row=>{
-   const status=nativeStatus(row,b),tone=status==='PASS'?'mint':status==='FAIL'?'coral':row.execution==='observed'?'accent':'unknown';
+   const status=nativeStatus(row,b),tone=status==='PASS'?'mint':status==='FAIL'?'coral':row.execution==='observed'?'observed':'unknown';
    return '<a class="'+tone+'" tabindex=-1 href="'+esc(viewLink(options,'tests',{test_query:row.id}))+'" title="'+esc(row.id+' · '+status+' · '+row.execution)+'" aria-label="'+esc(row.id+' · '+status)+'"></a>';
   }).join('')+'</div>':'<p class=benchmark-empty>Individual case evidence unavailable.</p>';
   const familyRows=list(b.case_families).map(object).map(family=>'<div class=director-family><span>'+esc(family.name||family.id)+'</span>'+meter(family.executed,family.defined)+'<b>'+count(family.executed)+' / '+count(family.defined)+'</b></div>').join('');
@@ -255,7 +255,7 @@ function eligibleObjective(b){
    pane('Required loads · '+count(loads.length),table(['Load condition','State','Local pass','Failed','Unproven','Gate'],loadRows)+'<p class=director-caption>Local passes do not qualify a case across all eight loads. <a href="/loadlab'+(typeof options.sourceId==='string'?'?source='+esc(encodeURIComponent(options.sourceId)):'')+'">Open loads and full run measurements →</a></p>','director-loads')+
    pane('Saved failure excerpts · '+count(savedFailures.length),failureRows.length?table(['Case family','Load','Recorded reason'],failureRows)+'<p class=director-caption>Examples, not the complete failure ledger. <a href="'+esc(viewLink(options,'tests'))+'">Search every native definition and receipt →</a></p>':'<p class=benchmark-empty>No individual diagnostics are recorded. Missing evidence is not a pass.</p>','director-failures')+
    '</div><div class=director-bottom>'+
-   pane('Native case atlas · '+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-accent>observed / unproven</span><span>unexecuted / unknown</span></div>','director-atlas-pane')+
+   pane('Native case atlas · '+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-observed>observed / unproven</span><span>unexecuted / unknown</span></div>','director-atlas-pane')+
    pane('Oracle observation coverage',familyRows+'<p class=director-caption>Observed / defined, not passed / defined.</p>')+
    pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys, real workload repetitions and fixture gaps →</a></p>')+
    '</div></div>';

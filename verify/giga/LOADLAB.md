@@ -588,10 +588,14 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 
 ## Benchmaxxer panel
 
-The shared terminal shell uses a pure-black canvas, neutral high-contrast tables,
-vibrant semantic accents, a 240px ASCII sidebar and normal-width self-hosted
-Ioskeley Mono (regular/semibold). Readable type replaces compressed microtext. Font
-files are unmodified from the [v2.1.0 web release](https://github.com/ahatem/IoskeleyMono/releases/tag/v2.1.0),
+The shared terminal shell uses a pure-black canvas and neutral high-contrast
+tables. Matte purple identifies navigation and actions; orange identifies
+observed coverage, not qualified passes. Green, coral and amber distinguish
+qualified passes, failures and unproven results. Restrained backgrounds separate
+status labels and case identifiers without coloring entire rows. Plain 240px
+navigation replaces ASCII tree decorations. Normal-width self-hosted Ioskeley
+Mono (regular/semibold) keeps dense data readable, without gradients or color glow.
+Font files are unmodified from the [v2.1.0 web release](https://github.com/ahatem/IoskeleyMono/releases/tag/v2.1.0),
 distributed with their SIL OFL notice in `research_notes/autoeng-loop/assets/`.
 No runtime font CDN is required.
 
