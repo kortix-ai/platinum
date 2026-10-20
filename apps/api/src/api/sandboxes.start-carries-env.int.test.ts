@@ -119,3 +119,18 @@ describe('the start command a resumed sandbox is booted from', () => {
     expect(payload!.envVars).toEqual({ FOO: 'bar' });
   });
 });
+
+// POST /resume is the WAKE path: the host calls it when traffic reaches a
+// stopped sandbox. Its start named no worker, so a woken cell rooted celld at
+// the ORG ROOT — another fleet, another deployment (dev 2026-10-20, fleet.sh:
+// a cell stopped under load was woken by the next request and never answered
+// health again) — and came back with no env, the 2026-09-08 bug again.
+describe('the start command a WOKEN sandbox is booted from (/resume)', () => {
+  dbTest('carries the worker and the env, exactly as /start does', async () => {
+    const id = await stopped({ CELLD_VAR_X: '1' });
+    const res = await app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const payload = await startPayload(id);
+    expect(payload).toMatchObject({ runtime: 'cell', worker: 'pi-agent', orgId: ORG, envVars: { CELLD_VAR_X: '1' } });
+  });
+});
