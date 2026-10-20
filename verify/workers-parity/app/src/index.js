@@ -246,6 +246,26 @@ export class Probe extends DurableObject {
   async add(a, b) { return a + b; }
   async remember(v) { await this.ctx.storage.put("persist", v); return v; }
   async recall() { return (await this.ctx.storage.get("persist")) ?? null; }
+  // FLEET (../fleet.sh). One object has one writer however many nodes serve the
+  // Worker: an append answered "ok" is durable, and a tally counts deliveries.
+  async append(seq) {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY)");
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO log VALUES (?)", seq);
+    // The row count after this write: one writer never hands out a count twice.
+    return `ok ${this.ctx.storage.sql.exec("SELECT count(*) AS n FROM log").one().n}`;
+  }
+  async logged() {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY)");
+    return this.ctx.storage.sql.exec("SELECT seq FROM log ORDER BY seq").toArray().map((r) => r.seq);
+  }
+  async tally(key) {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS tally (k TEXT PRIMARY KEY, n INTEGER NOT NULL)");
+    this.ctx.storage.sql.exec("INSERT INTO tally VALUES (?, 1) ON CONFLICT (k) DO UPDATE SET n = n + 1", key);
+  }
+  async tallies() {
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS tally (k TEXT PRIMARY KEY, n INTEGER NOT NULL)");
+    return Object.fromEntries(this.ctx.storage.sql.exec("SELECT k, n FROM tally ORDER BY k").toArray().map((r) => [r.k, r.n]));
+  }
 }
 
 // Hibernatable WebSocket echo: the count lives in storage, so it survives the
@@ -537,12 +557,22 @@ export default {
       case "/t/var": return new Response(env.PARITY_VAR);
       case "/t/persist/write": return persistWrite(env, run);
       case "/t/persist/read": return persistRead(env, run, url.searchParams.get("v"));
+      case "/t/fleet/append": return new Response(await env.PROBE.getByName(`log-${url.searchParams.get("c")}`).append(Number(url.searchParams.get("seq"))));
+      case "/t/fleet/logged": return Response.json(await env.PROBE.getByName(`log-${url.searchParams.get("c")}`).logged());
+      case "/t/fleet/q/send": {
+        const from = url.searchParams.get("from"), n = Number(url.searchParams.get("n") ?? 10);
+        await env.Q.sendBatch(Array.from({ length: n }, (_, i) => ({ body: { run, i: `${from}-${i}`, fleet: true } })));
+        return Response.json({ ok: true, sent: n });
+      }
+      case "/t/fleet/q": return Response.json(await env.PROBE.getByName(`queue-${run}`).tallies());
+      case "/t/fleet/cron": return Response.json(await env.PROBE.getByName("cron").tallies());
       default: return new Response("parity: unknown route " + url.pathname, { status: 404 });
     }
   },
   async queue(batch, env) {
     for (const m of batch.messages) {
-      const { run, i, fail } = m.body;
+      const { run, i, fail, fleet } = m.body;
+      if (fleet) { await env.PROBE.getByName(`queue-${run}`).tally(i); m.ack(); continue; }
       if (batch.queue === "parity-dlq") {
         await env.KV.put(`dlq/${run}/${i}`, String(m.attempts));
         m.ack();
@@ -555,5 +585,7 @@ export default {
   },
   async scheduled(controller, env) {
     await env.KV.put("cron/last", String(controller.scheduledTime));
+    // Last: a throw above retries the occurrence, and a retry is not a duplicate.
+    await env.PROBE.getByName("cron").tally(String(controller.scheduledTime));
   },
 };
