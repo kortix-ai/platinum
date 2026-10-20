@@ -118,8 +118,12 @@ dbTest("a Worker's FIRST cell goes where its fleet has room, not to the nearly f
   C = await makeHost(pg!, { state: 'ready', region: 'fr-par' });
   D = await makeHost(pg!, { state: 'ready', region: 'fr-par' });
   await readyHost(C); await readyHost(D);
-  await pg!`UPDATE hosts SET ram_total_mb = 3072,
-              metadata = metadata || ${pg!.json({ templatePresence: { templates: [{ name: 'pt-celld-colocate', hasRootfs: true }] } })}::jsonb
+  // Like dev's: nearly full but still eligible — 25.6 of its 26.2 GB
+  // allocatable RAM promised, CPU at 80% (under the 85% refuse). The lottery
+  // weighs free RAM as a PERCENTAGE, squared, so an idle small host ties an idle
+  // big one; this one loses ~10,000:1 once locality no longer outranks it.
+  await pg!`UPDATE hosts SET ram_allocated_mb = 25600,
+              metadata = metadata || ${pg!.json({ cpu_used_pct: 80, templatePresence: { templates: [{ name: 'pt-celld-colocate', hasRootfs: true }] } })}::jsonb
             WHERE id = ${C}`;
   const res = await create('roomy');
   expect(res.status, await res.clone().text()).toBe(201);
