@@ -34,12 +34,12 @@ retry() { for i in $(seq 1 20); do "$@" 2>/dev/null && return 0; sleep 3; done; 
 if [ "$MODE" = board ]; then
   PANEL_BOARD_DIR="/root/panel-releases/$(date -u +%Y%m%dT%H%M%SZ)"
   export PANEL_BOARD_DIR
-  tar -czf "$S/benchkit.tgz" benchboard.py loadlab_panel.py panel_evidence.py panel_shell.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-SemiCondensed.woff2 assets/IoskeleyMono-SemiCondensedSemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
+  tar -czf "$S/benchkit.tgz" benchboard.py loadlab_panel.py panel_evidence.py panel_shell.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-Regular.woff2 assets/IoskeleyMono-SemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
   retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
   retry pt --profile prod sandbox exec "$SB" "set -e; mkdir -p '$PANEL_BOARD_DIR'; tar xzf /root/benchkit.tgz -C '$PANEL_BOARD_DIR'; echo 'board staged'"
 else
   tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py \
-    panel_evidence.py panel_shell.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-SemiCondensed.woff2 assets/IoskeleyMono-SemiCondensedSemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
+    panel_evidence.py panel_shell.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-Regular.woff2 assets/IoskeleyMono-SemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
   retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
   retry pt --profile prod sandbox exec "$SB" 'set -e
 pkill -f "[p]ython3 -u benchboard.py" || true; pkill -f "[p]ython3 -u benchloop.py" || true; sleep 1

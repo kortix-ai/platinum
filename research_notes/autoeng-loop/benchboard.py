@@ -886,7 +886,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate", 'Basic realm="platinum bench panel"')
             self.end_headers(); self.wfile.write(b"auth required"); return
         asset = self.path.partition("?")[0]
-        if asset in ("/assets/IoskeleyMono-SemiCondensed.woff2", "/assets/IoskeleyMono-SemiCondensedSemiBold.woff2", "/assets/IoskeleyMono-LICENSE.txt"):
+        if asset in ("/assets/IoskeleyMono-Regular.woff2", "/assets/IoskeleyMono-SemiBold.woff2", "/assets/IoskeleyMono-LICENSE.txt"):
             name = asset.rsplit("/", 1)[1]
             try:
                 with open(os.path.join(os.path.dirname(__file__), "assets", name), "rb") as f:

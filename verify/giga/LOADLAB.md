@@ -588,8 +588,9 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 
 ## Benchmaxxer panel
 
-The shared terminal shell uses pure black, vibrant status accents, compact ASCII
-navigation and self-hosted Ioskeley Mono SemiCondensed (regular/semibold). Font
+The shared terminal shell uses a pure-black canvas, neutral high-contrast tables,
+vibrant semantic accents, a 240px ASCII sidebar and normal-width self-hosted
+Ioskeley Mono (regular/semibold). Readable type replaces compressed microtext. Font
 files are unmodified from the [v2.1.0 web release](https://github.com/ahatem/IoskeleyMono/releases/tag/v2.1.0),
 distributed with their SIL OFL notice in `research_notes/autoeng-loop/assets/`.
 No runtime font CDN is required.
