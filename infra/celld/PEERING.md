@@ -70,7 +70,8 @@ add rule  inet platinum_filter pt_xtenant iifname "pt-br0" oifname "pt-br0" coun
 ```
 
 The set holds **explicit ordered TAP pairs**, both directions, and only for sandboxes that
-are cell runners belonging to the same org.
+are cell runners belonging to the same org and serving the same Worker (the same celld
+fleet — see below).
 
 ## Why this keeps the existing safety properties
 
@@ -265,9 +266,12 @@ said.
 1. ~~`peerPairs` set + `c_peer` counter in `internal/l2iso`.~~ **Done** — 717966da,
    ec42b86f: the sets, the ordered allow, the counters, `ReconcilePeers`.
 2. ~~A control-plane source of truth for which sandboxes may peer.~~ **Done** —
-   `apps/api/src/peerGroups.ts`: same org, both `runtime='cell'`, both running,
-   same host. Nothing else. Delivered on the heartbeat, one fleet-wide read
-   cached 10 s.
+   `apps/api/src/peerGroups.ts`: same org, same Worker, both `runtime='cell'`,
+   both running, same host. Nothing else. Delivered on the heartbeat, one
+   fleet-wide read cached 10 s. SAME WORKER because a celld fleet is a bucket
+   root (the org root, or `workers/<name>` under it): cells of two Workers can
+   never ensemble, and grouping them org-wide also made each one's stop a 15 s
+   handoff to nobody (`cell_stop.go` hands off whenever it has a peer).
 3. ~~Reconciliation on the 60s tick.~~ **Done**, and the tick is the BACKSTOP
    rather than the mechanism: a torn-down TAP has its peer elements withdrawn
    inline in `releaseTapBindings`, because TAP names and guest IPs are recycled
@@ -323,7 +327,7 @@ worth stating plainly:
 
 `CELLD_NODES` defaults to **1**. Two nodes in one guest peer on loopback and
 share a failure domain entirely — 37.2% of acknowledged writes lost on a
-`SIGKILL` to both. The durable arrangement is a SECOND SANDBOX in the same org:
+`SIGKILL` to both. The durable arrangement is a SECOND SANDBOX for the same Worker:
 the CP pairs them, the host opens the path, and celld finds the peer through the
 bucket. A second local node stays available as `CELLD_NODES=2` for anyone who
 wants the latency and accepts what it costs.
