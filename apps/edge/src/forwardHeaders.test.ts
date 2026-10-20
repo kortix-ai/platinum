@@ -24,7 +24,7 @@
 // change a test that states why.
 
 import { test, expect, describe } from 'bun:test';
-import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
+import { buildForwardHeaders, buildForwardHeadersWs, isInternalEdgeHeader } from './forwardHeaders';
 
 const TARGET = { port: 9099, shortId: '01kz7e5bz35hgm46b8p8sxacme' };
 const HOST = '9099-01kz7e5bz35hgm46b8p8sxacme.eu-west.sbx.platinum.dev';
@@ -116,6 +116,56 @@ describe('what must reach the app untouched', () => {
     expect(out['cookie']).toBe('sid=xyz');
     expect(out['origin']).toBe('https://app.example');
     expect(out['sec-websocket-protocol']).toBe('chat');
+  });
+});
+
+describe('platform-internal headers never reach the guest', () => {
+  // The route hint is the one that matters: it is a signed credential carrying
+  // an internal IP + org id + exposure map. A guest that could read its own copy
+  // could replay it to the host edge once that internal IP was recycled to
+  // another tenant. Measured live on dev 2026-10-20: every one of these arrived
+  // at an echo server behind a real preview URL before this strip.
+  const internal = {
+    'x-pt-route': 'eyJpZCI6InNieF94In0',
+    'x-pt-route-sig': 'c2lnbmF0dXJl',
+    'x-pt-peer-ip': '203.0.113.9',
+    'x-pt-token': 'tok.mac',
+    'x-pt-preview-token': 'tok.mac',
+    'x-pt-tcp': '1',
+    'x-pt-client': '203.0.113.9 51000',
+    'x-pt-dst': '198.51.100.1 443',
+    'x-daytona-preview-token': 'tok.mac',
+  };
+
+  test('the HTTP path strips the signed route hint and every other x-pt-* header', () => {
+    const out = buildForwardHeaders(req(internal), HOST, TARGET, IP);
+    for (const h of Object.keys(internal)) expect(out.get(h), `${h} leaked to the guest`).toBeNull();
+  });
+
+  test('a future x-pt-* header is stripped by the prefix, no edit needed here', () => {
+    const out = buildForwardHeaders(req({ 'x-pt-something-new': 'v' }), HOST, TARGET, IP);
+    expect(out.get('x-pt-something-new')).toBeNull();
+  });
+
+  test('x-forwarded-* is NOT treated as internal — it is the guest-facing contract', () => {
+    expect(isInternalEdgeHeader('x-forwarded-for')).toBe(false);
+    expect(isInternalEdgeHeader('x-forwarded-proto')).toBe(false);
+    const out = buildForwardHeaders(req({ 'x-pt-route': 'x', 'x-forwarded-proto': 'https' }), HOST, TARGET, IP);
+    expect(out.get('x-forwarded-proto')).toBe('https');
+    expect(out.get('x-forwarded-for')).toBe(IP);
+  });
+
+  test('the WebSocket path never carries an internal header, even if asked to', () => {
+    const out = buildForwardHeadersWs(req({ ...internal, cookie: 'a=1' }), HOST, IP,
+      ['cookie', 'x-pt-route', 'x-pt-token']);
+    expect(out['cookie']).toBe('a=1');
+    expect(out['x-pt-route']).toBeUndefined();
+    expect(out['x-pt-token']).toBeUndefined();
+  });
+
+  test('isInternalEdgeHeader is case-insensitive', () => {
+    expect(isInternalEdgeHeader('X-PT-Route')).toBe(true);
+    expect(isInternalEdgeHeader('X-Daytona-Preview-Token')).toBe(true);
   });
 });
 
