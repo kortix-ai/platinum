@@ -639,18 +639,29 @@ case; selection and focus survive evidence repaint.
   Construction and stop controls remain unavailable on read-only datasets.
   An explicit saved-run anchor is revealed once after its measurements load.
   Background or manual evidence refresh preserves the viewport and anchor.
-- **Metrics (`/#eval`):** the qualified worst-load candidate/reference objective
-  remains blocked without 100% required correctness. A selectable per-load chart
-  covers the recorded metric identities, units and directions; incompatible
-  units are never combined. Load/search filters apply to both chart and ledger.
-  Each bar retains its saved run, full window and qualification. Empty tracks
-  mean measured zero; dashed `n/a` tracks mean unmeasured. These independent
-  summaries are diagnostic comparisons, not a time trend or optimization win.
-  Changing the chart metric preserves the ledger page. Diagnostic rows and
-  disclosures retain full endpoints, meaning, qualification and saved run.
-  HTTP success is not verified goodput. Historical evaluator replay and paired
+- **Metrics (`/#eval`):** opens directly on recorded-run axis plots, not progress
+  bars or synthetic history reconstructed from whole-window summaries. Select
+  one of the source's recorded loads to inspect request rate, per-operation
+  response latency, refusals/errors and control-plane delay; RSS and database
+  connections appear only when finite samples were recorded.
+  Source, load, run, sample count and saved verdict remain visible. UTC trace,
+  run and running-measurement endpoints are available in **Time windows &
+  measurement scope**; those windows are never substituted for the ledger's
+  independent summary windows.
+  Metrics and Load Lab share `panel_charts.py`: square frames/samples, stepped
+  traces, UTC axes and raw-sample hover. Dense traces disclose their mean/max
+  display buckets; legends retain raw recorded peaks. Missing samples break
+  curves, real zero remains zero, and log-floor values are explicitly disclosed.
+  Nearby event labels use separate lanes; full marker metadata is retained.
+  Recorded-run GETs are source-aware and deduplicated; finished runs are cached.
+  A late response cannot relabel or overwrite a newer selected run's curves.
+  Timeline selection preserves the independent ledger's page and filters.
+  Below the graphs, the qualified worst-load candidate/reference objective
+  remains blocked without 100% required correctness. Diagnostic metric rows
+  retain unit, direction, exact window, meaning, qualification and saved receipt.
+  HTTP completion is not verified goodput. Historical evaluator replay and paired
   ratings remain separate, not native qualification or proof of live A/A
-  calibration or statistical power.
+  calibration, statistical power or an optimization win.
 
 Search/filter/page state survives catalog refresh, including focused input and
 caret. Ctrl/Meta-K opens navigation, `/` focuses the current inventory search,
