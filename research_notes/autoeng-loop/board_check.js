@@ -10,6 +10,7 @@ const mk = (id) => els[id] || (els[id] = { id, innerHTML: '', textContent: '', s
   setAttribute() {}, removeAttribute() {}, getAttribute() { return null; }, appendChild() {}, contains: () => false, querySelector: () => mk(id + '>q'), querySelectorAll: () => [], addEventListener() {} });
 global.document = { getElementById: mk, querySelector: (s) => mk(s), querySelectorAll: () => [], createElement: (t) => mk('new-' + t), addEventListener() {}, body: mk('body') };
 global.window = global; global.location = { search: '?t=x', hash: '' };
+global.addEventListener = () => {};
 global.history = { replaceState() {} };
 global.localStorage = { getItem: () => null, setItem() {} };
 global.fetch = async () => ({ json: async () => data, ok: true });

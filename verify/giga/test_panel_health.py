@@ -19,7 +19,7 @@ class OperationalHealthTests(unittest.TestCase):
             root = Path(folder)
             data, script = root / "data.json", root / "board.js"
             data.write_text("{}\n")
-            script.write_text("\n".join(re.findall(r"<script>(.*?)</script>", benchboard.HTML, re.S)))
+            script.write_text("\n".join(re.findall(r"<script\b[^>]*>(.*?)</script>", benchboard.HTML, re.S)))
             result = subprocess.run(["bun", str(PANEL / "board_check.js"), str(data), str(script)],
                                     text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

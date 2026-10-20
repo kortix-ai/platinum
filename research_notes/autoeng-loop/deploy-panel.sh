@@ -15,14 +15,14 @@ cd "$SRC"
 [ -d "$SRC/../../verify/giga" ] && python3 "$SRC/gen_check_docs.py" "$SRC/../../verify/giga" "$SRC/check_docs.json" >/dev/null
 # Never ship a board that cannot render: parse its script, then run one tick
 # against empty data and against the last real /data payload (board_check.js).
-python3 -c "import re,sys; sys.path.insert(0,'$SRC'); import benchboard; open('$S/board.js','w').write(chr(10).join(re.findall(r'<script>(.*?)</script>', benchboard.HTML, re.S)))"
+python3 -c "import re,sys; sys.path.insert(0,'$SRC'); import benchboard; open('$S/board.js','w').write(chr(10).join(re.findall(r'<script\b[^>]*>(.*?)</script>', benchboard.HTML, re.S)))"
 node --check "$S/board.js"
 echo '{}' > "$S/board-empty.json"
 node "$SRC/board_check.js" "$S/board-empty.json" "$S/board.js" >/dev/null
 [ -s "$S/panel-data.json" ] && node "$SRC/board_check.js" "$S/panel-data.json" "$S/board.js" >/dev/null
 echo "board render check ok"
 # The Load Lab page (loadlab_panel.py) gets the same treatment: parse, then render against mock fixtures.
-python3 -c "import re,sys; sys.path.insert(0,'$SRC'); import loadlab_panel; open('$S/loadlab.js','w').write(chr(10).join(re.findall(r'<script>(.*?)</script>', loadlab_panel.HTML, re.S)))"
+python3 -c "import re,sys; sys.path.insert(0,'$SRC'); import loadlab_panel; open('$S/loadlab.js','w').write(chr(10).join(re.findall(r'<script\b[^>]*>(.*?)</script>', loadlab_panel.HTML, re.S)))"
 node --check "$S/loadlab.js"
 (cd "$SRC" && python3 loadlab_fixtures.py "$S/loadlab-fixtures.json")
 node "$SRC/loadlab_check.js" "$S/loadlab-fixtures.json" "$S/loadlab.js" >/dev/null
@@ -34,18 +34,18 @@ retry() { for i in $(seq 1 20); do "$@" 2>/dev/null && return 0; sleep 3; done; 
 if [ "$MODE" = board ]; then
   PANEL_BOARD_DIR="/root/panel-releases/$(date -u +%Y%m%dT%H%M%SZ)"
   export PANEL_BOARD_DIR
-  tar -czf "$S/benchkit.tgz" benchboard.py loadlab_panel.py panel_evidence.py panel_shell.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-Regular.woff2 assets/IoskeleyMono-SemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
+  tar -czf "$S/benchkit.tgz" benchboard.py loadlab_panel.py panel_evidence.py panel_shell.py panel_charts.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-Regular.woff2 assets/IoskeleyMono-SemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
   retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
   retry pt --profile prod sandbox exec "$SB" "set -e; mkdir -p '$PANEL_BOARD_DIR'; tar xzf /root/benchkit.tgz -C '$PANEL_BOARD_DIR'; echo 'board staged'"
 else
   tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py \
-    panel_evidence.py panel_shell.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-Regular.woff2 assets/IoskeleyMono-SemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
+    panel_evidence.py panel_shell.py panel_charts.py panel_labels.py labels.json check_docs.json findings.json assets/IoskeleyMono-Regular.woff2 assets/IoskeleyMono-SemiBold.woff2 assets/IoskeleyMono-LICENSE.txt
   retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
   retry pt --profile prod sandbox exec "$SB" 'set -e
 pkill -f "[p]ython3 -u benchboard.py" || true; pkill -f "[p]ython3 -u benchloop.py" || true; sleep 1
 rm -rf /root/kit.new && mkdir -p /root/kit.new && tar xzf /root/benchkit.tgz -C /root/kit.new
 mv /root/kit.new/benchloop.py /root/kit.new/benchboard.py /root/kit.new/loadlab_panel.py /root/kit.new/stress_cp.py \
-   /root/kit.new/panel_evidence.py /root/kit.new/panel_shell.py /root/kit.new/panel_labels.py /root/kit.new/labels.json /root/kit.new/check_docs.json /root/kit.new/findings.json /root/kit.new/assets /root/kit.new/ascent/
+   /root/kit.new/panel_evidence.py /root/kit.new/panel_shell.py /root/kit.new/panel_charts.py /root/kit.new/panel_labels.py /root/kit.new/labels.json /root/kit.new/check_docs.json /root/kit.new/findings.json /root/kit.new/assets /root/kit.new/ascent/
 rm -rf /root/kit && mv /root/kit.new /root/kit && echo "kit unpacked"'
 fi
 [ -s "$S/.bench-admin-token" ] || ssh -i ~/.ssh/pt_bench_ed25519 root@78.232.61.137 'set -a; . /etc/platinum/control-plane.env; printf %s "$ADMIN_TOKEN"' > "$S/.bench-admin-token"

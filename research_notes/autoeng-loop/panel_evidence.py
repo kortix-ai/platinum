@@ -272,7 +272,7 @@ function eligibleObjective(b){
    pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys, real workload repetitions and fixture gaps →</a></p>')+
    '</div></div>';
  }
- const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',e2e_scope:'product',metric_chart:'',page:1});
+const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',trace_load:'',e2e_scope:'product',page:1});
  const codes=values=>list(values).map(value=>'<code>'+esc(value)+'</code>').join(' · ')||'unavailable';
  const matching=(row,query)=>!query||row.toLowerCase().includes(query.toLowerCase().trim());
  const selectControl=(key,label,values,value)=>'<label class=benchmark-filter><span class=benchmark-sr-label>'+esc(label)+'</span><select data-benchmark-control="'+key+'" aria-label="'+esc(label)+'" title="'+esc(label)+'">'+values.map(([id,title])=>'<option value="'+esc(id)+'"'+(value===id?' selected':'')+'>'+esc(title)+'</option>').join('')+'</select></label>';
@@ -366,43 +366,166 @@ function eligibleObjective(b){
   const renderers={native:()=>nativeInventory(b,options,state),checks:()=>checkInventory(options,state),suites:()=>suiteInventory(b,state)};
   return '<div class=benchmark-inventory>'+nav+(renderers[state.inventory]||renderers.native)()+'</div>';
  }
- function metricComparisonChart(rows,options,state){
-  const groups=new Map();
-  for(const row of rows){
-   if(typeof row.id!=='string'||!row.id||typeof row.unit!=='string'||!row.unit)continue;
-   const direction=['lower','higher'].includes(row.direction)?row.direction:'context';
-   const key=JSON.stringify([row.id,row.unit,direction]);
-   if(!groups.has(key))groups.set(key,{key,name:row.name||statusLabel(row.id),unit:row.unit,direction,rows:[]});
-   groups.get(key).rows.push(row);
+ const recordedLoads=b=>benchmarkLoads(b).filter(load=>typeof load.id==='string'&&load.id&&typeof load.run_id==='string'&&load.run_id);
+ const finishedTraces=new Map(),pendingTraces=new Map();
+ const traceKey=(sourceId,runId)=>JSON.stringify([sourceId,runId]);
+ async function recordedTrace(sourceId,runId){
+  const key=traceKey(sourceId,runId);
+  if(finishedTraces.has(key))return finishedTraces.get(key);
+  if(pendingTraces.has(key))return pendingTraces.get(key);
+  const base='/loadlab/api/source/'+encodeURIComponent(sourceId)+'/runs/'+encodeURIComponent(runId);
+  const get=async(suffix,label)=>{
+   let response;
+   try{response=await fetch(base+suffix,{method:'GET',cache:'no-store'});}
+   catch{throw new Error('Recorded '+label+' unavailable: the read-only GET could not complete.');}
+   if(!response.ok)throw new Error('Recorded '+label+' unavailable (HTTP '+response.status+').');
+   try{return await response.json();}
+   catch{throw new Error('Recorded '+label+' unavailable: invalid JSON response.');}
+  };
+  const pending=(async()=>{
+   // Wait for every GET before releasing the in-flight key, even if a required GET fails.
+   const [detail,series,events]=await Promise.allSettled([get('','run detail'),get('/series?since=0','time series'),get('/events?since=0','event marks')]);
+   if(detail.status!=='fulfilled')throw detail.reason;
+   if(series.status!=='fulfilled')throw series.reason;
+   const run=object(detail.value);
+   if(run.id!==runId)throw new Error('Recorded run identity does not match the selected source/run. No trace is shown.');
+   const raw=Array.isArray(series.value)?series.value:Array.isArray(series.value?.points)?series.value.points:series.value?.series;
+   if(!Array.isArray(raw))throw new Error('Recorded time-series response has no sample array. Missing telemetry is not zero.');
+   const points=raw.filter(point=>point&&numeric(point.t)).slice().sort((a,b)=>a.t-b.t);
+   const eventRows=events.status==='fulfilled'?(Array.isArray(events.value)?events.value:events.value?.events):null;
+   const data={run,points,invalidTimes:raw.length-points.length,events:Array.isArray(eventRows)?eventRows:[],
+    eventNote:!Array.isArray(eventRows)?'Recorded event marks unavailable; only saved run timing marks are shown.':'',
+    finished:['done','stopped','error','failed','cancelled','aborted'].includes(run.state)&&numeric(run.ended)};
+   if(data.finished)finishedTraces.set(key,data);
+   return data;
+  })();
+  pendingTraces.set(key,pending);
+  pending.then(()=>pendingTraces.delete(key),()=>pendingTraces.delete(key));
+  return pending;
+ }
+ function traceWindow(data){
+  const {run,points}=data,bounds=[];
+  if(numeric(run.started)&&(!numeric(run.ended)||run.ended>=run.started))bounds.push(run.started);
+  if(numeric(run.ended)&&(!numeric(run.started)||run.ended>=run.started))bounds.push(run.ended);
+  if(points.length)bounds.push(points[0].t,points[points.length-1].t);
+  if(bounds.length<2)return null;
+  const t0=Math.min(...bounds),t1=Math.max(...bounds);
+  return t1>t0?[t0,t1]:null;
+ }
+ function traceCharts(data,options){
+  const window=traceWindow(data);
+  if(!window)return [];
+  const {run,points}=data,[t0,t1]=window,marks=[],seen=new Set();
+  const mark=(t,label)=>{
+   if(!numeric(t)||t<t0||t>t1)return;
+   const key=JSON.stringify([t,label]);if(seen.has(key))return;seen.add(key);marks.push({t,label});
+  };
+  const running=list(run.summary?.running_window);
+  const loadStart=numeric(run.running_since)?run.running_since:numeric(run.warmup_until)?run.warmup_until:running[0];
+  mark(loadStart,'load starts');
+  mark(running[1],'running window ends');
+  for(const event of data.events){
+   const kind=event?.kind||event?.type;
+   if(kind==='fault'||kind==='inject')mark(event.t,typeof (event.name||event.gen)==='string'?(event.name||event.gen):kind);
+   if(kind==='phase'&&event.state==='recovering')mark(event.t,'pressure stopped · recovery');
   }
-  const group=groups.get(state.metric_chart)||groups.values().next().value;
-  if(!group)return '<section class=metric-plot aria-label="Per-load metric chart"><h3>Per-load metric chart</h3><p>No matching metric identity and unit are available. Missing measurements are not zero.</p></section>';
-  const values=group.rows.map(row=>row.value).filter(numeric);
-  const low=Math.min(0,...values),high=Math.max(0,...values),range=high-low;
-  if(!numeric(range))return '<section class=metric-plot><h3>Per-load metric chart</h3><p>The numeric range cannot be plotted safely. Exact recorded values remain in the ledger.</p></section>';
-  const origin=range?-low/range*100:0;
-  const scale=values.length?(range?num(low)+' → '+num(high)+' '+group.unit:'All measured values: 0 '+group.unit):'No measured values';
-  const bars=group.rows.map(row=>{
-   const measured=numeric(row.value),position=measured&&range?(row.value-low)/range*100:origin;
-   const title=(row.load_name||row.load_id)+' · '+(measured?num(row.value)+' '+group.unit:'unmeasured')+
-    ' · '+metricWindow(row)+' · '+(row.qualification||'Qualification unavailable');
-   const fill=measured?'<i class=metric-plot-fill style="left:'+Math.min(origin,position)+'%;width:'+Math.abs(position-origin)+'%"></i>':'<span class=metric-plot-missing>n/a</span>';
-   return '<div class=metric-plot-row title="'+esc(title)+'"><span class=metric-plot-load>'+runLink(row.run_id,options,row.load_name||row.load_id)+'</span>'+
-    '<span class="metric-plot-track'+(measured?'':' missing')+'" aria-hidden=true><i class=metric-plot-origin style="left:'+origin+'%"></i>'+fill+'</span>'+
-    '<span class=metric-plot-value>'+ (measured?num(row.value):'n/a')+'</span></div>';
-  }).join('');
-  return '<section class=metric-plot aria-label="'+esc(group.name+' by required load')+'"><div class=metric-plot-heading><div><h3>'+esc(group.name)+'</h3>'+
-   '<p>'+esc(group.unit)+' · '+esc(group.direction)+' · diagnostic, not an optimization score</p></div>'+
-   selectControl('metric_chart','Metric chart',[...groups.values()].map(g=>[g.key,g.name+' · '+g.unit]),group.key)+'</div>'+
-   '<div class=metric-plot-axis><span>Recorded load / run</span><span>'+esc(scale)+'</span><span>Value</span></div>'+bars+
-   '<p class=metric-plot-caption>One value per saved load/window; not pooled or a time trend. Hover for window and qualification; select a load for its receipt. Empty track = measured zero; dashed = unmeasured.</p></section>';
+  marks.sort((a,b)=>a.t-b.t);
+  const pts=read=>points.map(point=>{const value=read(point);return [point.t,numeric(value)?value:null];});
+  const keys=read=>[...new Set(points.flatMap(point=>Object.keys(object(read(point)))))].sort();
+  const volume=new Map();
+  for(const point of points)for(const [key,value] of Object.entries(object(point.load?.by_op))){
+   if(numeric(value))volume.set(key,(volume.get(key)||0)+value);
+  }
+  const byVolume=(a,b)=>(volume.get(b)||0)-(volume.get(a)||0)||a.localeCompare(b);
+  const opLabel=id=>(options.operationName?.(id)||name(id))+' ['+id+']';
+  const palette=['#b18bdf','#e78b47','#75bf9d','#65b9be'];
+  const requestOps=keys(point=>point.load?.by_op).sort(byVolume),shownOps=requestOps.slice(0,3);
+  const latencyOps=keys(point=>({...object(point.load?.p99_ms),...object(point.load?.p50_ms)})).sort(byVolume).slice(0,2);
+  const refused=keys(point=>point.load?.shed_s);
+  const refusalVolume=new Map(refused.map(key=>[key,points.reduce((sum,point)=>sum+(numeric(point.load?.shed_s?.[key])?point.load.shed_s[key]:0),0)]));
+  const shownRefused=refused.sort((a,b)=>refusalVolume.get(b)-refusalVolume.get(a)||a.localeCompare(b)).slice(0,3);
+  const common={t0,t1,marks,h:190,legend:data.finished?'peak':'now'};
+  const charts=[
+   {...common,title:'Tracked Ctx.req requests/s',unit:'requests/s',
+    cap:'Load-source logical completions, not total platform traffic or oracle-verified goodput. Total plus '+shownOps.length+' of '+requestOps.length+' recorded operation series; absent operation samples remain gaps.',
+    series:[{name:'tracked total',color:palette[0],pts:pts(point=>point.load?.ops_s)},...shownOps.map((op,index)=>({name:opLabel(op),color:palette[index+1],pts:pts(point=>point.load?.by_op?.[op])}))]},
+   {...common,title:'Per-operation response latency · log axis',unit:'ms · logarithmic',log:true,agg:'max',
+    cap:'HTTP 2xx only, preceding 10-second intervals: solid p99, dashed median. Two busiest recorded operations at most; not whole-window percentiles. Missing intervals are gaps.',
+    series:latencyOps.flatMap((op,index)=>[{name:opLabel(op)+' p99',color:palette[index],pts:pts(point=>point.load?.p99_ms?.[op])},{name:opLabel(op)+' median',color:palette[index],dash:true,pts:pts(point=>point.load?.p50_ms?.[op])}])},
+   {...common,title:'Refused / failed requests',unit:'requests/s',agg:'max',
+    cap:'Final load-source logical-call outcomes per second; not earlier retry attempts or failed user tasks. '+shownRefused.length+' of '+refused.length+' recorded refusal-code series plus failed calls.',
+    series:[...shownRefused.map((code,index)=>({name:'refused ('+code+')',color:'#d6ab67',dash:index>0,pts:pts(point=>point.load?.shed_s?.[code])})),{name:'failed',color:'#e1747d',pts:pts(point=>point.load?.err_s)}]},
+   {...common,title:'CP event-loop delay',unit:'ms',agg:'max',
+    cap:'Recorded control-plane scheduling-delay probe; not end-to-end request latency, host pressure or a correctness verdict.',
+    series:[{name:'delay',color:palette[1],pts:pts(point=>point.cp?.loop_lag_ms)}]}
+  ];
+  if(points.some(point=>numeric(point.cp?.rss_mb)))charts.push({...common,title:'CP resident memory',unit:'MB',
+   cap:'Recorded control-plane process RSS samples; not host memory utilization or proof of a bottleneck.',
+   series:[{name:'RSS',color:palette[0],pts:pts(point=>point.cp?.rss_mb)}]});
+  if(points.some(point=>numeric(point.cp?.db_conns)))charts.push({...common,title:'Database connections in use',unit:'connections',
+   cap:'Recorded connections held open by the control plane; missing samples are unavailable, not idle.',
+   series:[{name:'in use',color:palette[1],pts:pts(point=>point.cp?.db_conns)}]});
+  return charts;
+ }
+ function prepareMetricTimeline(host,record,refresh=false){
+  if(record.options.view!=='metrics')return;
+  const sourceId=typeof record.options.sourceId==='string'&&record.options.sourceId?record.options.sourceId:null;
+  const loads=recordedLoads(object(record.value));
+  if(record.traceSource!==sourceId){
+   record.traceSource=sourceId;record.controls.trace_load='';record.controls.load='all';record.controls.page=1;
+   const query=new URLSearchParams(location.search),requested=query.get('run');
+   if((!query.get('source')||query.get('source')===sourceId)&&requested)record.controls.trace_load=loads.find(load=>load.run_id===requested)?.id||'';
+  }
+  if(!loads.some(load=>load.id===record.controls.trace_load))record.controls.trace_load=loads[0]?.id||'';
+  const load=loads.find(load=>load.id===record.controls.trace_load),key=sourceId&&load?traceKey(sourceId,load.run_id):null;
+  if(!key){record.timeline={key:null,status:'unavailable',error:!sourceId?'Evidence source identity unavailable. No run is fetched without a selected source.':'No recorded load/run identity is available in this source. Definitions are not recorded runs.'};return;}
+  const current=record.timeline;
+  if(current?.key===key&&(!refresh||current.status==='loading'||current.data?.finished))return;
+  const timeline={key,sourceId,runId:load.run_id,status:'loading',data:current?.key===key?current.data:null,charts:current?.key===key?current.charts:[]};
+  record.timeline=timeline;
+  const stillSelected=()=>benchmarkMounts.get(host)===record&&record.timeline===timeline&&record.options.sourceId===sourceId&&
+   recordedLoads(object(record.value)).some(row=>row.id===record.controls.trace_load&&row.run_id===timeline.runId);
+  recordedTrace(sourceId,load.run_id).then(data=>{
+   if(!stillSelected())return;
+   timeline.status='ready';timeline.data=data;timeline.charts=traceCharts(data,record.options);paintBenchmark(host,record);
+  },error=>{
+   if(!stillSelected())return;
+   timeline.status='error';timeline.data=null;timeline.charts=[];timeline.error=error.message;paintBenchmark(host,record);
+  });
+ }
+ function metricTimeline(b,options,state){
+  const loads=recordedLoads(b),load=loads.find(row=>row.id===state.trace_load),timeline=options.timeline||{},data=timeline.data;
+  const selector='<label class="benchmark-filter metric-trace-selector"><span>Recorded load / run</span><select data-benchmark-control=trace_load aria-label="Recorded load / run"'+(!loads.length?' disabled':'')+'>'+
+   (loads.length?loads.map(row=>'<option value="'+esc(row.id)+'"'+(row.id===state.trace_load?' selected':'')+'>'+esc((row.name||row.id)+' · '+row.run_id)+'</option>').join(''):'<option>No recorded runs available</option>')+'</select></label>';
+  let html='<section class=metric-timeline aria-label="Recorded run time-series graphs"><div class=metric-screen-heading><h2 class=benchmark-section-title>Recorded run timelines</h2>'+selector+'</div>'+
+   '<p class=metric-trace-identity><strong>Source:</strong> '+esc(options.sourceLabel||options.sourceId||'unavailable')+' <code>'+esc(options.sourceId||'unavailable')+'</code> · <strong>Load:</strong> '+esc(load?.name||load?.id||'unavailable')+' · <strong>Run:</strong> '+runLink(load?.run_id,options)+'</p>';
+  if(timeline.status==='error'||timeline.status==='unavailable')return html+'<p class="benchmark-empty metric-trace-error" role=status>'+esc(timeline.error)+'</p></section>';
+  if(timeline.status!=='ready')html+='<p class=metric-trace-state role=status>'+(data?'Refreshing this run’s recorded snapshot…':'Loading selected source/run detail and recorded samples…')+'</p>';
+  if(!data)return html+'</section>';
+  const {run,points}=data,window=traceWindow(data),running=list(run.summary?.running_window),evidenceWindow=object(run.summary?.evidence?.window);
+  html+='<p class=metric-trace-window><strong>Trace axis:</strong> '+(window?stamp(window[0])+' → '+stamp(window[1]):'unavailable; no distinct recorded timestamps')+
+   ' · '+count(points.length)+' samples · '+esc(statusLabel(run.state))+' · saved verdict '+esc(run.summary?.verdict||'unavailable')+'</p>'+
+   '<p class=benchmark-note>Whole-run / sample extent, including recorded warmup and recovery; never the independent ledger’s summary window. Run timing: '+stamp(run.started)+' → '+stamp(run.ended)+
+   '. Running measurement window: '+(running.length===2?stamp(running[0])+' → '+stamp(running[1]):stamp(evidenceWindow.start)+' → '+stamp(evidenceWindow.end))+'.</p>';
+  if(data.invalidTimes)html+='<p class=benchmark-note>'+count(data.invalidTimes)+' samples have invalid/missing epoch timestamps and cannot be placed on an axis.</p>';
+  if(data.eventNote)html+='<p class=benchmark-note>'+esc(data.eventNote)+'</p>';
+  if(!points.length)html+='<p class=benchmark-empty>No recorded telemetry samples in this run. A missing series is not a healthy zero.</p>';
+  if(!window)return html+'<p class=benchmark-empty>No valid recorded time window for axis plots. Exact run and summary receipts remain available; no timeline is invented.</p></section>';
+  html+='<div class=metric-chart-grid>'+list(timeline.charts).map((chart,index)=>'<section class=metric-trace-card aria-label="'+esc(chart.title)+'"><div data-metric-chart="'+index+'"></div>'+
+   (chart.series.some(series=>series.pts.some(point=>numeric(point[1])))?'':'<p class=metric-trace-unavailable>Unavailable — no finite recorded '+esc(chart.unit)+' samples for this telemetry family.</p>')+'</section>').join('')+'</div>';
+  if(!points.some(point=>numeric(point.cp?.rss_mb)))html+='<p class=benchmark-note>CP resident memory: unavailable — no finite recorded RSS samples.</p>';
+  if(!points.some(point=>numeric(point.cp?.db_conns)))html+='<p class=benchmark-note>Database connections: unavailable — not recorded for this run. Missing is not zero connections.</p>';
+  return html+'<p class=benchmark-note>Stepped traces use recorded epoch samples; gaps / unavailable values are not zeros. Hover for recorded values and timestamps. No host-health or optimization-win claim is inferred from these diagnostic graphs.</p></section>';
  }
  function metricInventory(b,options){
   const state=options.controls||freshControls(),loads=benchmarkLoads(b),rows=loads.flatMap(load=>list(load.metrics).map(metric=>({...object(metric),load_id:load.id,load_name:load.name,run_id:load.run_id})));
   const filtered=rows.filter(row=>(state.load==='all'||row.load_id===state.load)&&matching([row.id,row.name,row.meaning,row.load_name,row.unit,row.qualification].join(' '),state.query)),page=inventoryPage(filtered,state,'recorded metrics');
-  return objective(b)+'<h2 class=benchmark-section-title>Diagnostic metrics</h2><p class=benchmark-note>'+count(rows.length)+' recorded values · separate load windows · never a correctness override</p><div class=benchmark-inventory>'+
-   inventoryToolbar(state,selectControl('load','Required load',[['all','All loads · separate rows'],...loads.map(load=>[text(load.id),typeof load.name==='string'?load.name:text(load.id)])],state.load))+
-   metricComparisonChart(filtered,options,state)+
+  const eligible=eligibleObjective(b);
+  return metricTimeline(b,options,state)+
+   disclosure('metric-score','Optimization contract · '+(eligible?'eligible':'null · blocked'),objective(b))+
+   '<div class=benchmark-inventory><h2 class=benchmark-section-title>Whole-window measurement ledger</h2>'+
+   '<p class=benchmark-note>'+count(rows.length)+' saved summary values · each keeps its own source, window, unit and qualification. These filters and pages do not change the selected trace run.</p>'+
+   inventoryToolbar(state,selectControl('load','Ledger required load',[['all','All loads · separate rows'],...loads.map(load=>[text(load.id),typeof load.name==='string'?load.name:text(load.id)])],state.load))+
    (page.rows.length?table(['Metric','Load','Value','Unit / direction','Window','Receipt'],page.rows.map(row=>{
     const window=list(row.window),duration=window.length===2&&window.every(numeric)&&window[1]>=window[0]?num(window[1]-window[0])+' s':'unavailable';
     const detail='<p>'+esc(row.meaning||'Meaning unavailable')+'</p><p>Recorded window: '+metricWindow(row)+'</p><p>Qualification: '+esc(row.qualification||'unavailable')+'</p>'+runLink(row.run_id,options,'Full run measurements');
@@ -432,9 +555,10 @@ function eligibleObjective(b){
  }
  const benchmarkMounts=new WeakMap();
  function paintBenchmark(host,record){
+  prepareMetricTimeline(host,record);
   const active=document.activeElement,inside=host.contains(active),control=inside?active.dataset?.benchmarkControl:null;
   const selection=control&&typeof active.selectionStart==='number'?[active.selectionStart,active.selectionEnd]:null;
-  const html=renderBenchmark(record.value,{...record.options,controls:record.controls});
+  const html=renderBenchmark(record.value,{...record.options,controls:record.controls,timeline:record.timeline});
   if(record.html===html)return;
   const opened=new Set([...host.querySelectorAll('details[open][data-benchmark-key]')].map(node=>node.dataset.benchmarkKey));
   const focused=inside?active.closest('details[data-benchmark-key]')?.dataset.benchmarkKey:null;
@@ -442,6 +566,9 @@ function eligibleObjective(b){
   const scrolls=[...host.querySelectorAll('.scroll')].map(node=>[node.scrollLeft,node.scrollTop]);
   const atlasSelection=host.querySelector('.director-atlas a[tabindex="0"]')?.getAttribute('href');
   host.innerHTML=html;
+  if(record.options.view==='metrics')list(record.timeline?.charts).forEach((chart,index)=>{
+   const element=host.querySelector('[data-metric-chart="'+index+'"]');if(element)BenchCharts.draw(element,chart);
+  });
   host.querySelectorAll('details[data-benchmark-key]').forEach(node=>{node.open=opened.has(node.dataset.benchmarkKey);if(!control&&!focusedHref&&focused===node.dataset.benchmarkKey)node.querySelector('summary')?.focus({preventScroll:true});});
   host.querySelectorAll('.scroll').forEach((node,index)=>{if(scrolls[index]){node.scrollLeft=scrolls[index][0];node.scrollTop=scrolls[index][1];}});
   const atlas=host.querySelector('.director-atlas');
@@ -473,7 +600,7 @@ function eligibleObjective(b){
     if(!control||!host.contains(control))return;
     const key=control.dataset.benchmarkControl;
     if(!Object.hasOwn(record.controls,key)||record.controls[key]===control.value)return;
-    record.controls[key]=control.value;if(key!=='metric_chart')record.controls.page=1;paintBenchmark(host,record);
+    record.controls[key]=control.value;if(key!=='trace_load')record.controls.page=1;paintBenchmark(host,record);
    };
    host.addEventListener('input',change);host.addEventListener('change',change);
    host.addEventListener('keydown',event=>{
@@ -495,14 +622,14 @@ function eligibleObjective(b){
      const kind=button.dataset.value;if(!['native','e2e','checks','suites'].includes(kind))return;
      record.controls={...freshControls(),inventory:kind};
     }else if(action==='reset'){
-     record.controls={...freshControls(),inventory:record.controls.inventory,e2e_scope:record.controls.e2e_scope};
+     record.controls={...freshControls(),inventory:record.controls.inventory,e2e_scope:record.controls.e2e_scope,trace_load:record.controls.trace_load};
     }else if(action==='page'){
      const page=Number(button.dataset.value);if(!Number.isSafeInteger(page)||page<1)return;record.controls.page=page;
     }else return;
     paintBenchmark(host,record);
    });
   }
-  record.value=value;record.options=options;paintBenchmark(host,record);
+  record.value=value;record.options=options;prepareMetricTimeline(host,record,true);paintBenchmark(host,record);
  }
  function render(e,options={}){
   if(e?.version!==1)return '<div class=meta>Detailed measurement evidence unavailable for this instrument. Historical outcomes remain unchanged; missing measurements are not zero or passing results.</div>';

@@ -152,23 +152,21 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .benchmark-inventory .benchmark-detail{min-width:280px;max-width:680px}
 .benchmark-inventory .benchmark-detail .scroll{max-height:420px;overflow:auto}
 .benchmark-objective>.scroll>table{min-width:700px}
-.metric-plot{border:1px solid var(--line);padding:14px;margin:0 0 16px;min-width:0}
-.metric-plot-heading{display:flex;justify-content:space-between;align-items:start;gap:16px;margin-bottom:12px}
-.benchmark-summary .metric-plot-heading h3{font-size:14px;margin:0}
-.benchmark-summary .metric-plot-heading p,.benchmark-summary .metric-plot-caption{font-size:11px;line-height:1.5;color:var(--mut);margin:4px 0 0}
-.metric-plot-heading select{max-width:340px}
-.metric-plot-row,.metric-plot-axis{display:grid;grid-template-columns:minmax(150px,1.25fr) minmax(150px,3fr) 15ch;gap:12px;align-items:center;min-width:0}
-.metric-plot-axis{font-size:10px;color:var(--dim);padding-bottom:7px;border-bottom:1px solid var(--line);margin-bottom:3px}
-.metric-plot-axis>span:last-child,.metric-plot-value{text-align:right}
-.metric-plot-row{min-height:25px;font-size:12px;line-height:18px}
-.metric-plot-load{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.metric-plot-track{display:block;height:12px;position:relative;border:1px solid var(--line);background:#050505}
-.metric-plot-fill{display:block;position:absolute;top:0;bottom:0;background:var(--run)}
-.metric-plot-origin{position:absolute;top:0;bottom:0;border-left:1px solid var(--mut)}
-.metric-plot-track.missing{border-style:dashed}
-.metric-plot-missing{display:block;text-align:center;font:10px/10px var(--mono);color:var(--dim)}
-.benchmark-summary .metric-plot-caption{margin-top:10px}
-@media(max-width:680px){.metric-plot-heading{flex-direction:column;gap:8px}.metric-plot-heading .benchmark-filter,.metric-plot-heading select{width:100%;max-width:none}.metric-plot-row,.metric-plot-axis{grid-template-columns:minmax(70px,1fr) max-content;gap:4px 8px}.metric-plot-row{padding:5px 0}.metric-plot-load{grid-column:1/-1}.metric-plot-axis>span:first-child{display:none}.metric-plot-track{grid-column:1}.metric-plot-axis{font-size:10px}}
+.metric-timeline{min-width:0;margin:0 0 16px}
+.metric-screen-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 7px}
+.benchmark-summary .metric-screen-heading h2{font:600 14px/1.4 var(--mono);margin:0}
+.metric-trace-selector{display:flex;align-items:center;gap:9px;min-width:0;max-width:100%;font-size:12px;color:var(--mut)}
+.metric-trace-selector>span{flex:none}.metric-trace-selector select{min-width:0;width:min(550px,45vw);max-width:100%;font-size:12px}
+.benchmark-summary .metric-trace-identity,.benchmark-summary .metric-trace-window{font-size:12px;line-height:1.5;margin:5px 0;overflow-wrap:anywhere}
+.metric-trace-identity strong,.metric-trace-window strong{color:var(--fg);font-weight:500}
+.metric-trace-state,.metric-trace-error{border:1px dashed var(--line);padding:12px!important;font-size:12px!important}
+.metric-trace-error{color:var(--warn)!important}
+.metric-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 7px;align-items:stretch}
+.metric-trace-card{display:flex;flex-direction:column;min-width:0;background:#000;border-radius:0}
+.metric-trace-card>.terminal-chart{flex:1}
+.benchmark-summary .metric-trace-unavailable{border:1px dashed var(--line);border-top:0;margin:0;padding:7px 10px;font-size:11px;color:var(--warn)}
+.benchmark-view-metrics>.benchmark-inventory{margin-top:18px}
+@media(max-width:680px){.metric-chart-grid{grid-template-columns:1fr}.metric-screen-heading{align-items:stretch}.metric-trace-selector{width:100%;flex-direction:column;align-items:stretch;gap:4px}.metric-trace-selector select{width:100%}}
 
 .director-overview{display:flex;flex-direction:column;gap:13px}
 .director-top{display:grid;grid-template-columns:1.15fr 1fr 1fr;gap:12px}

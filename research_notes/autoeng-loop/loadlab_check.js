@@ -11,6 +11,7 @@ const mkEl = (id) => ({ id, innerHTML: '', textContent: '', value: '', selectedO
 const byId = (id) => els[id] || (els[id] = mkEl(id));
 global.document = { getElementById: byId, querySelector: (s) => mkEl(s), querySelectorAll: () => [], createElement: (t) => mkEl('new-' + t), body: mkEl('body'), addEventListener() {} };
 global.window = global; global.location = { search: '' };
+global.addEventListener = () => {};
 global.localStorage = { getItem: () => null, setItem() {} };
 global.confirm = () => true; global.alert = () => {};
 global.setInterval = () => 0; global.setTimeout = () => 0;

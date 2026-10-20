@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import panel_labels  # plain names for every internal code (labels.json + check_docs.json)
 import loadlab_panel  # the Load Lab page + its server-side proxy to the bench-CP engine (verify/giga/LOADLAB.md)
 import panel_evidence
+import panel_charts
 
 CP = os.environ.get("CP_URL", "http://127.0.0.1:3000").rstrip("/")
 TOKEN = os.environ.get("BENCH_ADMIN_TOKEN", "")
@@ -166,7 +167,7 @@ def _ledger_tail(max_runs=40, max_bytes=4_000_000):
     return [r["summary"] for r in runs], last_recs
 
 
-HTML = panel_evidence.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+HTML = panel_evidence.inject(panel_charts.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Benchmaxxer</title>
 <style>
@@ -313,7 +314,7 @@ __BENCHMAXXER_SIDEBAR__
  <div id=benchmark-e2e>Loading end-to-end inventory…</div>
 </section>
 <section class=tab id=tab-eval aria-label="Benchmark metrics">
- <div class=page-intro><h1>Metrics and optimization</h1><p>Qualified score first. Diagnostic measurements keep their own units, source, window and qualification.</p></div>
+ <div class=page-intro><h1>Metrics and optimization</h1><p>Recorded run time-series first. Whole-window summary measurements and the blocked optimization contract remain separately auditable below.</p></div>
  <div id=benchmark-metrics>Loading recorded metrics…</div>
  <details id=evaluator-history class=section-gap><summary>Evaluator integrity and historical A/B ratings · separate protocol</summary><div class=tech-body>
  <div class=h><h2>Evaluator self-check</h2><span class=s id=meta_eval_s></span></div><div id=meta_eval></div>
@@ -798,7 +799,10 @@ document.addEventListener('keydown',ev=>{if(ev.key==='Escape'&&$('operations-nav
 $('nav').addEventListener('click',event=>{if(event.target.closest('a'))$('operations-nav').open=false;});
 window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOperations();enhanceRows();};
 OPEN=hashState().open;
+let inventoryRequest=0;
 async function loadInventory(){
+ const request=++inventoryRequest,requestedSearch=location.search;
+ const current=()=>request===inventoryRequest&&location.search===requestedSearch;
  const inventory=$('inventory'),campaign=$('campaign'),measurements=$('measurements');
  const benchmark=(data,options={})=>[['benchmark-overview','overview'],['benchmark-tests','tests'],['benchmark-e2e','e2e'],['benchmark-metrics','metrics']].forEach(([id,view])=>BenchEvidence.mountBenchmark($(id),data,{...options,view}));
  let benchmarkLoaded=false,opened=null,benchmarkOptions={};
@@ -806,13 +810,15 @@ async function loadInventory(){
   const sourceResponse=await fetch('/loadlab/api/sources',{cache:'no-store'});
   if(!sourceResponse.ok)throw new Error('Evidence sources unavailable');
   const sources=await sourceResponse.json();
-  const requested=new URLSearchParams(location.search).get('source')||sources.default;
+  if(!current())return;
+  const requested=new URLSearchParams(requestedSearch).get('source')||sources.default;
   const source=(sources.sources||[]).find(s=>s.id===requested);
   if(!source)throw new Error('No evidence source');
-  benchmarkOptions={sourceId:source.id,sourceLabel:source.label||source.id};
+  benchmarkOptions={sourceId:source.id,sourceLabel:source.label||source.id,operationName:id=>(LBL.ops||{})[id]||humanize(id)};
   const response=await fetch('/loadlab/api/source/'+encodeURIComponent(source.id)+'/catalog',{cache:'no-store'});
   if(!response.ok)throw new Error('Benchmark inventory unavailable');
   const catalog=await response.json(),inv=catalog.inventory;
+  if(!current())return;
   benchmarkOptions.checks=Array.isArray(inv?.checks)?inv.checks:catalog.checks;
   BenchShell.update(source,catalog.benchmark,catalog.read_only,catalog);
   opened=detailState();
@@ -852,8 +858,8 @@ async function loadInventory(){
    stat('Unproven checks',p.unproven_checks.length,'Queued, skipped, missing, or measured without valid load','t-warn')+`</div>`+
    `<div class=sm>${p.planned_runs} planned campaign runs · ${p.accepted_runs} accepted · ${verdicts.PASS||0} PASS · ${verdicts.FAIL||0} FAIL · ${verdicts.INVALID||0} INVALID · ${verdicts.UNPROVEN||0} unproven · ${active} active · ${states.queued||0} queued · ${p.unconfirmed_runs} unconfirmed</div>`+
    `<div class="sm dim" style="margin-top:6px">Run counts, distinct checks and repeated attempts are different units; they are not added together. Historical passes apply to their saved product/instrument, not automatically to newly changed check definitions. Source: ${esc(p.manifest)}.</div>`;
- }catch(e){if(!opened)opened=detailState();if(!benchmarkLoaded)benchmark(null,benchmarkOptions);inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
- finally{if(opened)restoreDetails(opened);enhanceRows();}
+ }catch(e){if(!current())return;if(!opened)opened=detailState();if(!benchmarkLoaded)benchmark(null,benchmarkOptions);inventory.textContent='Complete benchmark inventory is unavailable; the production smoke subset is NOT the total.';campaign.style.display='';campaign.textContent='Current campaign coverage is unproven while its evidence source is unavailable.';measurements.textContent='Measurement receipts unavailable; no healthy values inferred.';}
+ finally{if(current()){if(opened)restoreDetails(opened);enhanceRows();}}
 }
 let lastPanelFetch=null;
 async function tick(){
@@ -861,7 +867,7 @@ async function tick(){
  lastPanelFetch=new Date();$('upd').textContent='Panel fetched '+lastPanelFetch.toLocaleTimeString();$('upd').className='upd';
  D=d||{};render();show(hashState().tab);}
 show(hashState().tab);tick();loadInventory();setInterval(tick,5000);setInterval(loadInventory,15000);
-</script></body></html>"""))
+</script></body></html>""")))
 
 
 class H(BaseHTTPRequestHandler):
