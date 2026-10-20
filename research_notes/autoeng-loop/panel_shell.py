@@ -152,6 +152,23 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .benchmark-inventory .benchmark-detail{min-width:280px;max-width:680px}
 .benchmark-inventory .benchmark-detail .scroll{max-height:420px;overflow:auto}
 .benchmark-objective>.scroll>table{min-width:700px}
+.metric-plot{border:1px solid var(--line);padding:14px;margin:0 0 16px;min-width:0}
+.metric-plot-heading{display:flex;justify-content:space-between;align-items:start;gap:16px;margin-bottom:12px}
+.benchmark-summary .metric-plot-heading h3{font-size:14px;margin:0}
+.benchmark-summary .metric-plot-heading p,.benchmark-summary .metric-plot-caption{font-size:11px;line-height:1.5;color:var(--mut);margin:4px 0 0}
+.metric-plot-heading select{max-width:340px}
+.metric-plot-row,.metric-plot-axis{display:grid;grid-template-columns:minmax(150px,1.25fr) minmax(150px,3fr) 15ch;gap:12px;align-items:center;min-width:0}
+.metric-plot-axis{font-size:10px;color:var(--dim);padding-bottom:7px;border-bottom:1px solid var(--line);margin-bottom:3px}
+.metric-plot-axis>span:last-child,.metric-plot-value{text-align:right}
+.metric-plot-row{min-height:25px;font-size:12px;line-height:18px}
+.metric-plot-load{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.metric-plot-track{display:block;height:12px;position:relative;border:1px solid var(--line);background:#050505}
+.metric-plot-fill{display:block;position:absolute;top:0;bottom:0;background:var(--run)}
+.metric-plot-origin{position:absolute;top:0;bottom:0;border-left:1px solid var(--mut)}
+.metric-plot-track.missing{border-style:dashed}
+.metric-plot-missing{display:block;text-align:center;font:10px/10px var(--mono);color:var(--dim)}
+.benchmark-summary .metric-plot-caption{margin-top:10px}
+@media(max-width:680px){.metric-plot-heading{flex-direction:column;gap:8px}.metric-plot-heading .benchmark-filter,.metric-plot-heading select{width:100%;max-width:none}.metric-plot-row,.metric-plot-axis{grid-template-columns:minmax(70px,1fr) max-content;gap:4px 8px}.metric-plot-row{padding:5px 0}.metric-plot-load{grid-column:1/-1}.metric-plot-axis>span:first-child{display:none}.metric-plot-track{grid-column:1}.metric-plot-axis{font-size:10px}}
 
 .director-overview{display:flex;flex-direction:column;gap:13px}
 .director-top{display:grid;grid-template-columns:1.15fr 1fr 1fr;gap:12px}
@@ -256,7 +273,18 @@ window.BenchShell=(()=>{
   sidebar.addEventListener('click',event=>{if(event.target.closest('a')&&document.body.classList.contains('sidebar-open'))drawer(false,false);});
   matchMedia('(min-width:901px)').addEventListener('change',event=>{if(event.matches&&document.body.classList.contains('sidebar-open'))drawer(false,false);});
   function paletteRows(){const query=input.value.toLowerCase().trim();items.replaceChildren();document.querySelectorAll('#nav>a').forEach(link=>{const label=link.getAttribute('aria-label')||link.textContent;if(query&&!label.toLowerCase().includes(query))return;const copy=document.createElement('a');copy.href=link.href;copy.textContent=label;items.append(copy);});test.textContent=input.value?'Search native tests for “'+input.value+'”':'Search the complete native test inventory';}
-  function openPalette(){if(document.body.classList.contains('sidebar-open'))drawer(false,false);input.value='';paletteRows();dialog.showModal();input.focus();}
+  let paletteReturnFocus=null;
+  function openPalette(){
+   const fromDrawer=document.body.classList.contains('sidebar-open');
+   paletteReturnFocus=fromDrawer?toggle:document.activeElement;
+   if(fromDrawer)drawer(false,false);
+   input.value='';paletteRows();dialog.showModal();input.focus();
+  }
+  dialog.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();dialog.close();}});
+  dialog.addEventListener('close',()=>{
+   const target=paletteReturnFocus?.checkVisibility()?paletteReturnFocus:toggle?.checkVisibility()?toggle:document.getElementById('panel-jump');
+   target?.focus({preventScroll:true});
+  });
   document.getElementById('panel-jump')?.addEventListener('click',openPalette);document.getElementById('panel-command-close')?.addEventListener('click',()=>dialog.close());input.addEventListener('input',paletteRows);test.addEventListener('click',()=>queryTests(input.value));input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();const first=items.querySelector('a');if(first)location.assign(first.href);else queryTests(input.value);}});
   document.getElementById('panel-refresh')?.addEventListener('click',async event=>{const button=event.currentTarget;button.disabled=true;button.textContent='Refreshing…';try{if(typeof tick==='function')await tick();if(!isLoad&&typeof loadInventory==='function')await loadInventory();}finally{button.disabled=false;button.textContent='Refresh evidence';}});
   document.addEventListener('keydown',event=>{

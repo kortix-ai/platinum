@@ -272,7 +272,7 @@ function eligibleObjective(b){
    pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys, real workload repetitions and fixture gaps →</a></p>')+
    '</div></div>';
  }
- const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',e2e_scope:'product',page:1});
+ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',e2e_scope:'product',metric_chart:'',page:1});
  const codes=values=>list(values).map(value=>'<code>'+esc(value)+'</code>').join(' · ')||'unavailable';
  const matching=(row,query)=>!query||row.toLowerCase().includes(query.toLowerCase().trim());
  const selectControl=(key,label,values,value)=>'<label class=benchmark-filter><span class=benchmark-sr-label>'+esc(label)+'</span><select data-benchmark-control="'+key+'" aria-label="'+esc(label)+'" title="'+esc(label)+'">'+values.map(([id,title])=>'<option value="'+esc(id)+'"'+(value===id?' selected':'')+'>'+esc(title)+'</option>').join('')+'</select></label>';
@@ -366,11 +366,43 @@ function eligibleObjective(b){
   const renderers={native:()=>nativeInventory(b,options,state),checks:()=>checkInventory(options,state),suites:()=>suiteInventory(b,state)};
   return '<div class=benchmark-inventory>'+nav+(renderers[state.inventory]||renderers.native)()+'</div>';
  }
+ function metricComparisonChart(rows,options,state){
+  const groups=new Map();
+  for(const row of rows){
+   if(typeof row.id!=='string'||!row.id||typeof row.unit!=='string'||!row.unit)continue;
+   const direction=['lower','higher'].includes(row.direction)?row.direction:'context';
+   const key=JSON.stringify([row.id,row.unit,direction]);
+   if(!groups.has(key))groups.set(key,{key,name:row.name||statusLabel(row.id),unit:row.unit,direction,rows:[]});
+   groups.get(key).rows.push(row);
+  }
+  const group=groups.get(state.metric_chart)||groups.values().next().value;
+  if(!group)return '<section class=metric-plot aria-label="Per-load metric chart"><h3>Per-load metric chart</h3><p>No matching metric identity and unit are available. Missing measurements are not zero.</p></section>';
+  const values=group.rows.map(row=>row.value).filter(numeric);
+  const low=Math.min(0,...values),high=Math.max(0,...values),range=high-low;
+  if(!numeric(range))return '<section class=metric-plot><h3>Per-load metric chart</h3><p>The numeric range cannot be plotted safely. Exact recorded values remain in the ledger.</p></section>';
+  const origin=range?-low/range*100:0;
+  const scale=values.length?(range?num(low)+' → '+num(high)+' '+group.unit:'All measured values: 0 '+group.unit):'No measured values';
+  const bars=group.rows.map(row=>{
+   const measured=numeric(row.value),position=measured&&range?(row.value-low)/range*100:origin;
+   const title=(row.load_name||row.load_id)+' · '+(measured?num(row.value)+' '+group.unit:'unmeasured')+
+    ' · '+metricWindow(row)+' · '+(row.qualification||'Qualification unavailable');
+   const fill=measured?'<i class=metric-plot-fill style="left:'+Math.min(origin,position)+'%;width:'+Math.abs(position-origin)+'%"></i>':'<span class=metric-plot-missing>n/a</span>';
+   return '<div class=metric-plot-row title="'+esc(title)+'"><span class=metric-plot-load>'+runLink(row.run_id,options,row.load_name||row.load_id)+'</span>'+
+    '<span class="metric-plot-track'+(measured?'':' missing')+'" aria-hidden=true><i class=metric-plot-origin style="left:'+origin+'%"></i>'+fill+'</span>'+
+    '<span class=metric-plot-value>'+ (measured?num(row.value):'n/a')+'</span></div>';
+  }).join('');
+  return '<section class=metric-plot aria-label="'+esc(group.name+' by required load')+'"><div class=metric-plot-heading><div><h3>'+esc(group.name)+'</h3>'+
+   '<p>'+esc(group.unit)+' · '+esc(group.direction)+' · diagnostic, not an optimization score</p></div>'+
+   selectControl('metric_chart','Metric chart',[...groups.values()].map(g=>[g.key,g.name+' · '+g.unit]),group.key)+'</div>'+
+   '<div class=metric-plot-axis><span>Recorded load / run</span><span>'+esc(scale)+'</span><span>Value</span></div>'+bars+
+   '<p class=metric-plot-caption>One value per saved load/window; not pooled or a time trend. Hover for window and qualification; select a load for its receipt. Empty track = measured zero; dashed = unmeasured.</p></section>';
+ }
  function metricInventory(b,options){
   const state=options.controls||freshControls(),loads=benchmarkLoads(b),rows=loads.flatMap(load=>list(load.metrics).map(metric=>({...object(metric),load_id:load.id,load_name:load.name,run_id:load.run_id})));
   const filtered=rows.filter(row=>(state.load==='all'||row.load_id===state.load)&&matching([row.id,row.name,row.meaning,row.load_name,row.unit,row.qualification].join(' '),state.query)),page=inventoryPage(filtered,state,'recorded metrics');
   return objective(b)+'<h2 class=benchmark-section-title>Diagnostic metrics</h2><p class=benchmark-note>'+count(rows.length)+' recorded values · separate load windows · never a correctness override</p><div class=benchmark-inventory>'+
    inventoryToolbar(state,selectControl('load','Required load',[['all','All loads · separate rows'],...loads.map(load=>[text(load.id),typeof load.name==='string'?load.name:text(load.id)])],state.load))+
+   metricComparisonChart(filtered,options,state)+
    (page.rows.length?table(['Metric','Load','Value','Unit / direction','Window','Receipt'],page.rows.map(row=>{
     const window=list(row.window),duration=window.length===2&&window.every(numeric)&&window[1]>=window[0]?num(window[1]-window[0])+' s':'unavailable';
     const detail='<p>'+esc(row.meaning||'Meaning unavailable')+'</p><p>Recorded window: '+metricWindow(row)+'</p><p>Qualification: '+esc(row.qualification||'unavailable')+'</p>'+runLink(row.run_id,options,'Full run measurements');
@@ -441,7 +473,7 @@ function eligibleObjective(b){
     if(!control||!host.contains(control))return;
     const key=control.dataset.benchmarkControl;
     if(!Object.hasOwn(record.controls,key)||record.controls[key]===control.value)return;
-    record.controls[key]=control.value;record.controls.page=1;paintBenchmark(host,record);
+    record.controls[key]=control.value;if(key!=='metric_chart')record.controls.page=1;paintBenchmark(host,record);
    };
    host.addEventListener('input',change);host.addEventListener('change',change);
    host.addEventListener('keydown',event=>{

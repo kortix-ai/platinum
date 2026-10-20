@@ -802,7 +802,7 @@ function renderLive(){
   const planned=(+sp.warmup_s||0)+(+sp.duration_s||0)+(+sp.recovery_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
   const col=stateColor(st,sum); LEGEND=ACTIVE.includes(st)?'now':'peak';
   $('stop').style.display=ACTIVE.includes(st)&&CAT&&!CAT.read_only&&!SOURCE_READ_ONLY?'':'none';
-  try{if(history&&history.replaceState){const q=new URLSearchParams(location.search);q.set('source',SOURCE);q.set('run',RUN.id);history.replaceState(null,'','/loadlab?'+q.toString());}}catch(e){}
+  try{if(history&&history.replaceState){const q=new URLSearchParams(location.search);q.set('source',SOURCE);q.set('run',RUN.id);history.replaceState(null,'','/loadlab?'+q.toString()+location.hash);}}catch(e){}
   let h=`<div class=run-hero><div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} elapsed · ${dur(planned)} planned</span></div>`+
     `<div class=prog><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></div>`+
     `<p class=summary id=llsum>${runSummary()}</p>`+
@@ -980,5 +980,6 @@ try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').repla
 $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare; $('ckq').oninput=renderChecks;
 ['label','dur','reps','warm','recovery'].forEach(id=>$(id).oninput=renderStart);
 let n=0; setInterval(async()=>{n++; if(RUN&&ACTIVE.includes(RUN.state))await refreshRun(); if(n%3===0)await loadRuns(); if(n%8===0)await loadCatalog();},2000);
-tick();
+const requestedRunAnchor=location.hash==='#selected-run';
+tick().then(()=>{if(requestedRunAnchor&&RUN)revealSelectedRun();});
 </script></body></html>"""))

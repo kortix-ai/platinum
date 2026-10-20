@@ -637,18 +637,27 @@ case; selection and focus survive evidence repaint.
   counts are definitions, not executed workload totals. Source-aware selections
   open saved run evidence below the sticky header; refresh does not move the reader.
   Construction and stop controls remain unavailable on read-only datasets.
+  An explicit saved-run anchor is revealed once after its measurements load.
+  Background or manual evidence refresh preserves the viewport and anchor.
 - **Metrics (`/#eval`):** the qualified worst-load candidate/reference objective
-  remains blocked without 100% required correctness. Diagnostic rows retain their
-  own load, unit/direction and recorded window duration. Their evidence disclosures
-  expose full endpoints, meaning, qualification and saved run. Incompatible windows
-  are not pooled; HTTP success is not verified goodput. Historical evaluator
-  replay and paired ratings remain a separate disclosure, not native qualification
-  or proof of live A/A calibration or statistical power.
+  remains blocked without 100% required correctness. A selectable per-load chart
+  covers the recorded metric identities, units and directions; incompatible
+  units are never combined. Load/search filters apply to both chart and ledger.
+  Each bar retains its saved run, full window and qualification. Empty tracks
+  mean measured zero; dashed `n/a` tracks mean unmeasured. These independent
+  summaries are diagnostic comparisons, not a time trend or optimization win.
+  Changing the chart metric preserves the ledger page. Diagnostic rows and
+  disclosures retain full endpoints, meaning, qualification and saved run.
+  HTTP success is not verified goodput. Historical evaluator replay and paired
+  ratings remain separate, not native qualification or proof of live A/A
+  calibration or statistical power.
 
 Search/filter/page state survives catalog refresh, including focused input and
 caret. Ctrl/Meta-K opens navigation, `/` focuses the current inventory search,
-and Escape dismisses navigation. Narrow-screen navigation is an immediate,
-focus-contained drawer; closed Operations links are excluded from its tab cycle.
+and Escape dismisses navigation. Palette dismissal takes precedence over the
+Operations menu and returns focus to a visible opener. Narrow-screen navigation
+is an immediate, focus-contained drawer; closed Operations links are excluded
+from its tab cycle.
 Observer updates do not migrate, overwrite or re-certify frozen receipts.
 The fingerprint algorithm and receipt-qualification gates are unchanged. Adding
 observer modules changes the current instrument hash; it does not validate older
