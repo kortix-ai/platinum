@@ -173,7 +173,7 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .director-key-values table thead{display:none}
 .director-key-values table{table-layout:fixed}
 .director-key-values td{padding:5px 0;border:0;font-size:12.5px;line-height:20px;white-space:normal}
-.director-key-values td:first-child{color:var(--mut);padding-left:0;width:43%;white-space:normal}
+.director-key-values td:first-child{color:var(--mut);padding-left:0;width:45%;white-space:normal}
 .director-key-values td:last-child{text-align:right;padding-right:0}
 .director-key-values .scroll{overflow:visible;max-height:none}
 .director-clip{display:block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
