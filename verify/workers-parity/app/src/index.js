@@ -534,6 +534,7 @@ export default {
         }), { headers: { "content-type": "text/plain" } });
       }
       case "/t/url": return Response.json({ url: request.url, host: request.headers.get("host"), cf: request.cf ?? null });
+      case "/t/var": return new Response(env.PARITY_VAR);
       case "/t/persist/write": return persistWrite(env, run);
       case "/t/persist/read": return persistRead(env, run, url.searchParams.get("v"));
       default: return new Response("parity: unknown route " + url.pathname, { status: 404 });
