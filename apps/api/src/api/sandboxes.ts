@@ -98,6 +98,7 @@ import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
+import { workerFleetHost } from '../workerFleetHost';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -3506,7 +3507,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
       | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
-      | { kind: 'no_capacity'; pinnedHostId: string | null }
+      | { kind: 'no_capacity'; pinnedHostId: string | null; workerHost?: boolean }
       | { kind: 'policy_unsupported'; hostId: string }
       | { kind: 'secrets_unsupported'; hostId: string }
       | { kind: 'name_taken';        name: string }
@@ -3684,7 +3685,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
 
       // Cold-boot path: schedule, INSERT.
-      let pinnedHostId: string | null = null;
+      // A Worker's next cell goes where its live cells run, or nowhere: a cell
+      // on another host cannot reach them (workerFleetHost.ts).
+      let pinnedHostId: string | null = worker !== null ? await workerFleetHost(tx, auth.orgId, worker) : null;
+      const workerHost = pinnedHostId !== null;
 
       // Template host pin: legacy user-built templates store the rootfs on
       // ONE host (no cross-host replication). If the template has a host_id
@@ -3747,7 +3751,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             pool: reqPool, poolFallback: reqPoolFallback,
             deferCapacityReconcile: deferral,
           }, tx);
-      if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
+      if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId, workerHost }; return; }
 
       // The placed host's row and the name-collision check are independent, so
       // they go out together on the transaction's connection (pipelined): one
@@ -4333,7 +4337,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
       }));
       return c.json({
-        error: mountNeeds.minVolV ? 'no capacity on a host that can mount these volumes' : 'no capacity',
+        error: outcome.workerHost ? `no capacity on the host Worker ${worker}'s cells run on: a Worker's cells must reach each other, so they share one host`
+          : mountNeeds.minVolV ? 'no capacity on a host that can mount these volumes' : 'no capacity',
         region: effectiveRegion, pinned_host: outcome.pinnedHostId,
         // Which pools were tried, so a strict pooled refusal reads as "the
         // pool is full", not as "the fleet is full".
