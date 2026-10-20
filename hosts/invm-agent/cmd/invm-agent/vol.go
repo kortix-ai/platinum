@@ -337,6 +337,8 @@ func doVolMount(r req) resp {
 				out := resp{OK: true, Device: d.node()}
 				if hasView {
 					out.ViewPath = view
+				} else if !r.ReadOnly {
+					growMountedVolume(r.Serial, r.MountPath)
 				}
 				return out
 			}
@@ -399,7 +401,22 @@ func doVolMount(r req) resp {
 	if err := unix.Mount(d.node(), r.MountPath, "ext4", flags, data); err != nil {
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
+	if !r.ReadOnly {
+		growMountedVolume(r.Serial, r.MountPath)
+	}
 	return resp{OK: true, Device: d.node()}
+}
+
+// growMountedVolume grows a writable volume's ext4 to fill its disk. A fork
+// made at the org's current volume size (control plane vol/grow.ts) is a
+// bigger disk holding the source's smaller filesystem; this is where that
+// filesystem takes the new space, online, with the ioctl grow_rootfs uses.
+// A disk the filesystem already fills is a no-op. A failure keeps the mount
+// at the size it had: the volume works as it did before, only no bigger.
+func growMountedVolume(serial, mountPath string) {
+	if err := growFS(mountPath); err != nil {
+		log.Printf("[invm-agent] vol_mount: %s at %s keeps its size: %v", serial, mountPath, err)
+	}
 }
 
 // ───────────────────── read-only views ─────────────────────

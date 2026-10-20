@@ -357,7 +357,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 ```
 
 - **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts see it after their next pull.
-- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size.
+- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork of a volume made under a smaller per-volume limit gets your organization's current limit; its filesystem takes the extra space the next time it is mounted writable.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.

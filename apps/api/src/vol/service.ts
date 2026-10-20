@@ -9,14 +9,15 @@
 import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
-import { volS3, volStorageFingerprint, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
+import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tagsKey, copyObject, putObject, withS3Retry, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
-import { ensureMetaFlushed } from './meta';
+import { ensureMetaFlushed, readWithMetaFallback } from './meta';
+import { growImage } from './grow';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
 import { scheduleDriveSync } from './driveSync';
@@ -294,7 +295,20 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   // A just-made commit's image.json and index.bin may still be held in
   // Postgres (inline metadata): put them in S3 before copying them.
   await ensureMetaFlushed(at);
-  await copyCommitFiles(s3, commitDir(s3.cfg, src.orgId, src.id, at.id), commitDir(s3.cfg, src.orgId, id, commitId));
+  const srcDir = commitDir(s3.cfg, src.orgId, src.id, at.id);
+  const dstDir = commitDir(s3.cfg, src.orgId, id, commitId);
+  // Grown to the org's current per-volume size (vol/grow.ts). A root disk
+  // keeps its sandbox's size: that is /resize's to change.
+  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volMaxGiB * GIB;
+  const grown = growTo > Number(at.sizeBytes) ? await growImage({
+    image: () => readWithMetaFallback(s3, `${srcDir}image.json`, src.orgId, 'image', at.imageSha, at.id),
+    segment: (sha) => readWithMetaFallback(s3, objKey(s3.cfg, src.orgId, 'maps', sha), src.orgId, 'maps', sha),
+    putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, src.orgId, 'maps', sha), body)),
+    putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
+  }, at.imageSha, growTo) : null;
+  if (grown) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`);
+  else await copyCommitFiles(s3, srcDir, dstDir);
+  const ref = { ...refOf(at), ...(grown ?? {}) };
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
   try {
@@ -302,17 +316,17 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       // The root disk of a forked sandbox belongs to that sandbox (rootVolume.ts): not counted.
       if (!opts.root) await assertCountQuota(tx, src.orgId);
       const now = new Date();
-      const gib = Math.ceil(Number(at.sizeBytes) / GIB);
+      const gib = Math.ceil(ref.sizeBytes / GIB);
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
+        sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // A fork shares its source's blocks, recipes included: it is read,
         // and swept, as its source is (vol/sweep.ts SweepVolume.chunked).
         forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: volumeFormat(src), createdBy: author.userId ?? null, updatedAt: now,
       }).returning();
       head = await appendHead(tx, v, {
-        id: commitId, kind: 'fork', ref: { ...refOf(at), commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),
+        id: commitId, kind: 'fork', ref: { ...ref, commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),
         authorKind: author.kind, authorId: author.id, baseId: at.id,
       });
       const [fresh] = await tx.select().from(volumes).where(eq(volumes.id, id)).limit(1);
