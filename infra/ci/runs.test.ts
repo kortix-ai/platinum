@@ -140,9 +140,10 @@ test('two quick pushes: the surviving pipeline still runs what the cancelled one
   expect(triggers(history[`${A1}...${A2}`])).toEqual({ deployCp: false, quality: true });
 });
 
-test('abandoned, running and dispatched runs are not a base; a failed pipeline is', async () => {
+test('failed, abandoned, running and dispatched runs are not a base', async () => {
   const runs = [
-    push(A0, 'failure', '2026-10-02T17:00:00Z'),
+    push(A0, 'success', '2026-10-02T16:50:00Z'),
+    push(A1, 'failure', '2026-10-02T17:00:00Z'),
     push(A1, 'abandoned', '2026-10-02T17:10:00Z'),
     { ...push(A1, undefined, '2026-10-02T17:20:00Z'), status: 'running' as const },
     push(A1, 'success', '2026-10-02T17:30:00Z', { event: 'workflow_dispatch', workflows: ['.github/workflows/deploy-cp.yml'] }),
@@ -151,6 +152,16 @@ test('abandoned, running and dispatched runs are not a base; a failed pipeline i
   expect(settledPushBase(runs, 'refs/heads/main')).toBe(A0);
   expect(settledPushBase(runs, 'refs/heads/staging')).toBe(A1);
   expect(settledPushBase(runs, 'refs/heads/prod')).toBeUndefined();
+});
+
+test('a push after a FAILED pipeline still runs what the failed one would have deployed', async () => {
+  // 2026-10-20: A1 (an API change → deploy-cp) failed its suite on a flaky
+  // test, so nothing deployed. A2 only touched a test. Diffing against A1 ran
+  // quality checks and deployed nothing: Dev never got A1's API change.
+  const runs = [push(A0, 'success', '2026-10-02T17:00:00Z'), push(A1, 'failure', '2026-10-02T17:53:04Z')];
+  const r = await pushChanges(runs, 'refs/heads/main', A2, compare);
+  expect(r.base).toBe(A0);
+  expect(triggers(r.changed)).toEqual({ deployCp: true, quality: true });
 });
 
 test('no settled base, or a failed compare, runs the full pipeline: never fewer', async () => {
