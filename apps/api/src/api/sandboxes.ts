@@ -4693,7 +4693,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    * every value it did not happen to know about.
    */
   .patch('/:id/env', async (c) => {
-    const { sbx, auth, id } = await loadSbx(c);
+    const { sbx, auth, id } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
 
     let body: { env: Record<string, string | null> };
@@ -4706,67 +4706,72 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       );
     }
 
-    const next = mergeSandboxEnv((sbx.envVars ?? {}) as Record<string, string>, body.env);
+    // Parse the body before locking: a slow client must not pin a database row.
+    // Read, validate and merge the current values under the same row lock so
+    // successful concurrent patches cannot overwrite each other or evade limits.
+    const updated = await db.transaction(async (tx) => {
+      const [current] = await tx.select({
+        envVars: sandboxes.envVars, metadata: sandboxes.metadata,
+        runtime: sandboxes.runtime, templateId: sandboxes.templateId,
+        state: sandboxes.state, deletedAt: sandboxes.deletedAt,
+      }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
+      if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      const next = mergeSandboxEnv(current.envVars ?? {}, body.env);
 
-    // The SAME gates create applies. A value that could not be set at create
-    // must not become settable by patching it in afterwards.
-    const trustEnvConflicts = secretTrustEnvConflicts(next);
-    if (trustEnvConflicts.length) {
-      return c.json({
-        error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
-        code: 'secret_tls_env_conflict',
-        conflicts: trustEnvConflicts,
-      }, 409);
-    }
-    const rejectedEnv = rejectedCellEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, next);
-    if (rejectedEnv.length) {
-      return c.json({
-        error: `runtime '${sbx.runtime ?? DEFAULT_RUNTIME}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
-        code: 'runtime_manages_storage',
-        keys: rejectedEnv,
-      }, 409);
-    }
-    // Only what this patch ADDS, and only on a template whose celld refuses it:
-    // a cell on a v0.3.0 template still reads CELLD_VAR_X as env.X.
-    const added = Object.fromEntries(Object.entries(body.env ?? {}).filter(([, v]) => v !== null));
-    let celldRefused: ReturnType<typeof celldRefusedEnvKeys> = [];
-    if (storageIsHostManaged(sbx.runtime ?? DEFAULT_RUNTIME) && sbx.templateId) {
-      const [t] = await db.select({ buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-      if (templateRefusesRemovedCelldEnv(t?.buildSpec)) celldRefused = celldRefusedEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, added as Record<string, string>);
-    }
-    if (celldRefused.length) {
-      return c.json({
-        error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
-        code: 'runtime_env_removed',
-        keys: celldRefused.map((r) => r.key),
-        instead: Object.fromEntries(celldRefused.map((r) => [r.key, r.instead])),
-      }, 409);
-    }
-    // Same ceiling the create body is held to, applied to the RESULT so a
-    // sequence of small patches cannot walk past what one create could set.
-    const nextBytes = Buffer.byteLength(JSON.stringify(next), 'utf8');
-    if (nextBytes > SANDBOX_ENV_MAX_BYTES) {
-      return c.json({
-        error: `envVars would be ${nextBytes} bytes, over the ${SANDBOX_ENV_MAX_BYTES} byte limit`,
-        code: 'env_too_large',
-        bytes: nextBytes,
-        limit: SANDBOX_ENV_MAX_BYTES,
-      }, 413);
-    }
-    // A string under the total cap can still be over the per-string exec limit,
-    // and would stop this sandbox booting at its next cold start.
-    const oversizedEnv = oversizedGuestEnv(next);
-    if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
+      // Keep the create-time gates on the complete, currently stored result.
+      const trustEnvConflicts = secretTrustEnvConflicts(next);
+      if (trustEnvConflicts.length) {
+        return c.json({
+          error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
+          code: 'secret_tls_env_conflict',
+          conflicts: trustEnvConflicts,
+        }, 409);
+      }
+      const rejectedEnv = rejectedCellEnvKeys(current.runtime ?? DEFAULT_RUNTIME, next);
+      if (rejectedEnv.length) {
+        return c.json({
+          error: `runtime '${current.runtime ?? DEFAULT_RUNTIME}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
+          code: 'runtime_manages_storage',
+          keys: rejectedEnv,
+        }, 409);
+      }
+      const added = Object.fromEntries(Object.entries(body.env).filter((entry): entry is [string, string] => entry[1] !== null));
+      let refusesRemovedEnv = false;
+      if (storageIsHostManaged(current.runtime ?? DEFAULT_RUNTIME) && current.templateId) {
+        const [t] = await tx.select({ buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, current.templateId)).limit(1);
+        refusesRemovedEnv = templateRefusesRemovedCelldEnv(t?.buildSpec);
+      }
+      const celldRefused = refusesRemovedEnv ? celldRefusedEnvKeys(current.runtime ?? DEFAULT_RUNTIME, added) : [];
+      if (celldRefused.length) {
+        return c.json({
+          error: `celld refuses to start with ${celldRefused.map((r) => r.key).join(', ')}: ${celldRefused.map((r) => `${r.key} — ${r.instead}`).join('; ')}`,
+          code: 'runtime_env_removed',
+          keys: celldRefused.map((r) => r.key),
+          instead: Object.fromEntries(celldRefused.map((r) => [r.key, r.instead])),
+        }, 409);
+      }
+      const nextBytes = Buffer.byteLength(JSON.stringify(next), 'utf8');
+      if (nextBytes > SANDBOX_ENV_MAX_BYTES) {
+        return c.json({
+          error: `envVars would be ${nextBytes} bytes, over the ${SANDBOX_ENV_MAX_BYTES} byte limit`,
+          code: 'env_too_large',
+          bytes: nextBytes,
+          limit: SANDBOX_ENV_MAX_BYTES,
+        }, 413);
+      }
+      const oversizedEnv = oversizedGuestEnv(next);
+      if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
 
-    // Removals are recorded so the command paths can unset them over the guest's
-    // boot environment (sandboxEnvExec.ts); a key set again leaves the list.
-    const unset = nextEnvUnset(sbx.metadata, body.env);
-    await db.update(sandboxes).set({
-      envVars: next,
-      metadata: unset.length
-        ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
-        : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
-    }).where(eq(sandboxes.id, id));
+      const unset = nextEnvUnset(current.metadata, body.env);
+      await tx.update(sandboxes).set({
+        envVars: next,
+        metadata: unset.length
+          ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
+          : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
+      }).where(eq(sandboxes.id, id));
+      return { envKeys: Object.keys(next).sort(), state: current.state };
+    });
+    if (updated instanceof Response) return updated;
     // This node's row and env caches drop now; every other control plane sees the
     // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
     invalidateSbx(id);
@@ -4781,10 +4786,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // same shape `withPublicRegion` already exposes as `env_var_keys`.
     return c.json({
       id,
-      env_var_keys: Object.keys(next).sort(),
-      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_exec' : 'next_start',
+      env_var_keys: updated.envKeys,
+      applies: updated.state === 'running' || updated.state === 'starting' ? 'next_exec' : 'next_start',
       detail:
-        sbx.state === 'running' || sbx.state === 'starting'
+        updated.state === 'running' || updated.state === 'starting'
           ? 'new commands and processes see this now, removals included; processes already running, and anything started from the guest\'s boot environment (services started at boot, terminal shells), keep the old environment until the next cold boot'
           : 'this lands when the sandbox next starts',
     });
