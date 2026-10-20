@@ -6769,7 +6769,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const nodeAttachments = nsm ? (await nsm.nodeAttachmentsOf(id)).length : 0;
       const privateMounts = nsm ? await nsm.privateMountCount(id) : 0;
       // Never book a wedged source: the box is leaving it regardless.
-      if (!wedged && capacityRelocationEligible({
+      // A cell starts where its Worker's live cells run, or waits: on any other
+      // host it could reach none of them (workerFleetHost.ts). A disk rebalance
+      // or a drain may have moved it away while it was stopped.
+      const fleetHost = sbx.worker ? await workerFleetHost(db, sbx.orgId, sbx.worker, id) : null;
+      const awayFromFleet = fleetHost !== null && fleetHost !== sbx.hostId;
+      if (!wedged && !awayFromFleet && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
         gpus: sbx.gpus ?? 0,
@@ -6787,7 +6792,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           console.warn(`[start] ${id}: source host ${sbx.hostId} is full — re-placing from its S3 stop-snap`);
         }
       }
-      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged;
+      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged || awayFromFleet;
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -6795,12 +6800,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           code: 'relocation_snapshot_unavailable', state: 'stopped',
         }, 503);
       }
-      // A cell goes where its Worker's live cells run, or waits: on any other
-      // host it could reach none of them (workerFleetHost.ts).
-      const fleetHost = mustRelocate && sbx.worker ? await workerFleetHost(db, sbx.orgId, sbx.worker, id) : null;
-      if (fleetHost && fleetHost === sbx.hostId) {
+      if (mustRelocate && fleetHost && fleetHost === sbx.hostId) {
         await dropStartClaim(id, claim);
-        return c.json({ error: `the host Worker ${sbx.worker}'s cells run on is full, and a cell on another host could not reach them`,
+        return c.json({ error: `this cell cannot start on the host Worker ${sbx.worker}'s cells run on right now, and on another host it could not reach them`,
           code: 'capacity', state: 'stopped', retry_after: 10 }, 503, { 'Retry-After': '10' });
       }
       if (mustRelocate) {
