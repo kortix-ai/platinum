@@ -11,7 +11,6 @@ SIDEBAR = r"""
   <a href="/#e2e" data-h="#e2e" data-t="e2e" aria-label="End-to-end">End-to-end</a>
   <a href="/loadlab" id="ll" aria-label="Loads">Loads</a>
   <a href="/#eval" data-h="#eval" data-t="eval" aria-label="Metrics">Metrics</a>
-  <div class="panel-nav-label">CONTEXT</div>
   <details id="operations-nav"><summary>Operations</summary><div class="ops-menu">
    <a href="/#operations" data-h="#operations" data-t="operations">Snapshots</a>
    <a href="/#findings" data-h="#findings" data-t="findings">Findings</a>
@@ -19,7 +18,7 @@ SIDEBAR = r"""
    <a href="/#twin" data-h="#twin" data-t="twin">Test machine</a>
   </div></details>
  </nav>
- <div class="panel-source-card"><div class="panel-nav-label">EVIDENCE</div><strong id="sidebar-source">Connecting…</strong><div id="sidebar-mode">Mode unavailable</div><div id="sidebar-cohort" title="Exact saved cohort">Cohort unavailable</div><small>Definitions aren't passes.</small></div>
+ <details class="panel-source-card"><summary><strong id="sidebar-source">Connecting…</strong><span aria-hidden="true">/</span><span id="sidebar-mode">Mode unavailable</span></summary><div class="panel-source-detail"><div>Saved cohort</div><div id="panel-source-cohort">Cohort unavailable</div><p>Definitions aren't passes.</p></div></details>
 </aside>
 <button type="button" class="panel-backdrop" data-panel-close aria-label="Close navigation" tabindex="-1"></button>
 <dialog id="panel-command" aria-label="Find a page or test"><div class="panel-command-field"><input id="panel-command-query" type="search" aria-label="Find a page or test" placeholder="Find a page or search native tests…" autocomplete="off"><button type="button" id="panel-command-close" aria-label="Close search">Esc</button></div><div id="panel-command-items"></div><button type="button" id="panel-command-test">Search native test inventory</button></dialog>
@@ -56,12 +55,14 @@ html{scroll-behavior:auto}
 .panel-sidebar .ops-menu{position:static;box-shadow:none;border:0;background:none;min-width:0;padding:4px 0 0;margin-left:16px}
 .panel-sidebar .ops-menu a{display:flex;font-size:13px;padding:7px 10px;border:0;border-radius:0;color:var(--mut)}
 .panel-sidebar .ops-menu a.on{color:var(--fg);background:#17131d}
-.panel-source-card{margin-top:auto;border:1px solid var(--line);border-radius:0;padding:12px;font-size:12px;color:var(--mut);line-height:1.7;min-width:0}
-.panel-source-card .panel-nav-label{padding:0;margin:0 0 7px}
-.panel-source-card strong{font-weight:400;color:var(--fg);font-size:13px}
-.panel-source-card strong::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;background:var(--accent)}
-.panel-source-card div,.panel-source-card small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.panel-source-card small{font-size:11px;margin-top:7px;color:var(--dim)}
+.panel-source-card{margin-top:auto;border:1px solid var(--line);border-radius:0;background:#000;color:var(--mut);font:14px/1.45 var(--mono);min-width:0}
+.panel-source-card>summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 6px;padding:9px 8px;font:inherit;cursor:pointer;list-style:none}
+.panel-source-card>summary::-webkit-details-marker{display:none}
+.panel-source-card>summary::after{content:'+';margin-left:auto;color:var(--dim)}
+.panel-source-card[open]>summary::after{content:'−'}
+.panel-source-card strong{font-weight:400;color:var(--fg);overflow-wrap:anywhere}
+.panel-source-detail{padding:10px 8px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.panel-source-detail p{margin:8px 0 0}
 
 header.panel-topbar{position:sticky;top:0;z-index:20;background:#000;border-bottom:1px solid var(--line)}
 .panel-topbar .bar{display:flex;align-items:center;max-width:none;min-height:48px;padding:0 24px;gap:12px;flex-wrap:nowrap}
@@ -79,9 +80,8 @@ header.panel-topbar{position:sticky;top:0;z-index:20;background:#000;border-bott
 #sidebar-toggle{display:none;border:1px solid var(--line);background:none;border-radius:0;color:var(--fg);font:17px var(--mono);padding:3px 7px}
 body>main{max-width:1600px;margin:0 auto;padding:20px 24px 32px;min-width:0}
 .page-intro{margin:0 0 16px;max-width:none}
-.page-intro .eyebrow,.page-intro p{display:none}
 .page-intro h1{font:600 21px/1.35 var(--mono);letter-spacing:-.3px;margin:0}
-.overview-intro{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.page-intro.h{align-items:center;flex-wrap:wrap;gap:8px 16px}
 .panel-statusbar{position:fixed;bottom:0;left:var(--rail);right:0;z-index:20;background:#000;border-top:1px solid var(--line);min-height:30px;padding:5px 24px;display:flex;justify-content:space-between;gap:16px;color:var(--dim);font-size:11px;line-height:18px}
 .panel-statusbar kbd,.panel-jump kbd{background:#11100e;border:1px solid var(--line);border-radius:0;padding:1px 4px;color:var(--mut);font:11px var(--mono)}
 .panel-statusbar kbd:not(:first-child){margin-left:10px}.panel-backdrop{display:none}
@@ -155,10 +155,16 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .metric-timeline{min-width:0;margin:0 0 16px}
 .metric-screen-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 7px}
 .benchmark-summary .metric-screen-heading h2{font:600 14px/1.4 var(--mono);margin:0}
-.metric-trace-selector{display:flex;align-items:center;gap:9px;min-width:0;max-width:100%;font-size:12px;color:var(--mut)}
-.metric-trace-selector>span{flex:none}.metric-trace-selector select{min-width:0;width:min(550px,45vw);max-width:100%;font-size:12px}
+.metric-trace-selector{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%;font-size:14px;color:var(--mut)}
+.metric-trace-selector>span{flex:none}.metric-trace-selector select{min-width:0;width:min(550px,45vw);max-width:100%;min-height:33px;padding:5px 9px;font:14px/1.4 var(--mono)}
 .benchmark-summary .metric-trace-identity,.benchmark-summary .metric-trace-window{font-size:12px;line-height:1.5;margin:5px 0;overflow-wrap:anywhere}
 .metric-trace-identity strong,.metric-trace-window strong{color:var(--fg);font-weight:500}
+.metric-run-meta,.benchmark-summary .metric-run-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px;min-width:0;margin:6px 0;color:var(--mut);font:14px/1.45 var(--mono);overflow-wrap:anywhere}
+.metric-run-meta>span,.metric-run-meta>strong{min-width:0;max-width:100%}
+.metric-run-meta strong{color:var(--fg);font-weight:600}
+.metric-run-meta code{overflow-wrap:anywhere;white-space:normal}
+.benchmark-summary .metric-run-meta p{margin:0;font:inherit}
+.metric-run-meta .benchmark-verdict{font-size:inherit!important;line-height:inherit}
 .metric-trace-state,.metric-trace-error{border:1px dashed var(--line);padding:12px!important;font-size:12px!important}
 .metric-trace-error{color:var(--warn)!important}
 .metric-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 7px;align-items:stretch}
@@ -229,8 +235,10 @@ window.BenchShell=(()=>{
  function update(source,benchmark,readOnly,catalog={}){
   sourceId=source?.id||null;
   setText('sidebar-source',source?.label||source?.id||'Source unavailable');
-  setText('sidebar-mode',readOnly===true?'Read-only evidence':readOnly===false?'Interactive source':'Mode unavailable');
-  const cohort=benchmark?.coverage?.cohort_id||'Cohort unavailable';setText('sidebar-cohort',cohort);const c=document.getElementById('sidebar-cohort');if(c)c.title=cohort;
+  setText('sidebar-mode',readOnly===true?'RO':readOnly===false?'Interactive':'Mode unavailable');
+  const mode=document.getElementById('sidebar-mode');if(mode)mode.title=readOnly===true?'Read-only evidence':readOnly===false?'Interactive source':'Read-only status unavailable';
+  const selected=document.getElementById('sidebar-source');if(selected)selected.title=source?.id||'Source unavailable';
+  setText('panel-source-cohort',benchmark?.coverage?.cohort_id||'Cohort unavailable');
   const journeys=benchmark?.journey_inventory;setText('panel-definition-counts',count(benchmark?.coverage?.defined_cases)+' variants · '+(journeys?.availability==='available'?count(journeys.rows?.length):'unavailable')+' journeys · '+count(catalog?.inventory?.registered_checks)+' registry definitions');
   document.querySelectorAll('a[data-h]').forEach(link=>{link.href='/'+(sourceId?'?source='+encodeURIComponent(sourceId):'')+link.dataset.h;});
   const loads=document.getElementById('ll');if(loads)loads.href='/loadlab'+(sourceId?'?source='+encodeURIComponent(sourceId):'');

@@ -1,15 +1,23 @@
 """Shared, dependency-free terminal timelines for recorded panel telemetry."""
 
 _STYLE = r"""<style id="bench-terminal-charts">
-.terminal-chart{position:relative;min-width:0;background:#000;border:1px solid #27272a;border-radius:0;padding:12px 12px 8px;color:#fafafa;font:12px/1.5 IoskeleyMono,"Ioskeley Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;box-sizing:border-box}
-.terminal-chart .tc-title{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;font-weight:500}
-.terminal-chart .tc-title>.tc-sub{flex:none;white-space:nowrap}
-.terminal-chart .tc-sub,.terminal-chart .tc-caption,.terminal-chart .tc-note{color:#a1a1aa;font-size:12px;font-weight:400}
-.terminal-chart .tc-caption{margin:2px 0 4px;line-height:1.4}
-.terminal-chart .tc-note{margin:4px 0 0;font-size:11px}
-.terminal-chart .tc-legend{display:flex;flex-wrap:wrap;gap:2px 12px;color:#a1a1aa;margin:4px 0 6px}
-.terminal-chart .tc-legend span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
-.terminal-chart .tc-legend b{color:#fafafa;font-weight:500}
+.terminal-chart{position:relative;min-width:0;background:#000;border:1px solid #27272a;border-radius:0;padding:12px 12px 8px;color:#fafafa;font:14px/1.5 IoskeleyMono,"Ioskeley Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;box-sizing:border-box}
+.terminal-chart .tc-title{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:14px;font-weight:500}
+.terminal-chart .tc-title>span:first-child{min-width:0;overflow-wrap:anywhere}
+.terminal-chart .tc-title>.tc-sub{flex:none;max-width:50%;text-align:right}
+.terminal-chart .tc-sub{color:#a1a1aa;font-weight:400}
+.terminal-chart .tc-method{margin:0;padding:0;border:0;border-radius:0;background:none}
+.terminal-chart .tc-method>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;padding:0;border:0;color:#a1a1aa;font-size:12px;cursor:pointer;list-style:none}
+.terminal-chart .tc-method>summary::-webkit-details-marker{display:none}
+.terminal-chart .tc-method>summary::after{content:none}
+.terminal-chart .tc-method>summary:focus-visible{outline:1px solid #b0a2ba;outline-offset:2px}
+.terminal-chart .tc-method .tc-help{color:#fafafa;font-size:14px}
+.terminal-chart .tc-method-copy{padding:4px 0 8px;color:#a1a1aa;overflow-wrap:anywhere}
+.terminal-chart .tc-method-copy p{margin:0 0 8px}
+.terminal-chart .tc-method-copy p:last-child{margin-bottom:0}
+.terminal-chart .tc-legend{display:flex;flex-wrap:wrap;gap:2px 12px;color:#a1a1aa;margin:0 0 6px}
+.terminal-chart .tc-legend span{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}
+.terminal-chart .tc-legend b{color:#fafafa;font-weight:500;white-space:nowrap}
 .terminal-chart .tc-key{display:inline-block;width:10px;height:0;border-top:1px solid;flex:none}
 .terminal-chart .tc-key.tc-dash{border-top-style:dashed}
 .terminal-chart svg{display:block;width:100%;overflow:hidden;font-family:inherit}
@@ -52,6 +60,12 @@ const BenchCharts=(()=>{
     if(mode==='now')return sr.pts.length?sr.pts[sr.pts.length-1][1]:null;
     let peak=null;for(const [,v] of sr.pts)if(v!=null&&(peak==null||v>peak))peak=v;return peak;
   }
+  function replaceChart(el,state,html){
+    const method=el.querySelector('.tc-method'),focused=method?.querySelector('summary')===document.activeElement;
+    if(method)state.methodOpen=method.open;
+    el.innerHTML=html;
+    const next=el.querySelector('.tc-method');if(next){next.open=!!state.methodOpen;if(focused)next.querySelector('summary').focus({preventScroll:true});}
+  }
   function render(el,state){
     const o=state.o,W=Math.max(120,el.clientWidth-24),H=finite(o.h)?Math.max(80,o.h):140,L=Math.min(56,W/3),R=12,T=12,B=24,iw=W-L-R,ih=H-T-B;
     state.width=el.clientWidth;
@@ -59,9 +73,23 @@ const BenchCharts=(()=>{
     const number=v=>v===0?'0':Math.abs(v)<1?String(+v.toPrecision(3)):Math.abs(v)>=1000?`${(v/1000).toFixed(Math.abs(v)>=10000?0:1)}k`:String(+v.toFixed(Math.abs(v)<10?2:1));
     const fv=v=>o.pct?number(v*100)+'%':number(v);
     const title=`<div class="tc-title"><span>${esc(o.title)}</span><span class="tc-sub">${esc(o.unit||'')}</span></div>`;
+    const chrome=(reduced,hasNumbers,belowFloor)=>{
+      const aggregation=o.agg==='max'?'maximum':'mean',key='chart-method:'+(o.methodKey||el.id||o.title);
+      const indicator=[o.log?'log scale':'',hasNumbers?(reduced?(o.agg==='max'?'max':'mean')+' buckets':'raw samples'):'unavailable'].filter(Boolean).join(' · ');
+      const method=[];
+      if(o.cap)method.push(o.cap);
+      method.push(reduced?`Display trace: time-bucket ${aggregation}, targeting ${o.n} display buckets across the recorded window. Legend and hover use raw recorded samples, not display-bucket values.`:`Display trace: raw recorded samples; no display bucketing is applied at this sample count. If reduction is needed, the display targets ${o.n} time buckets with the ${aggregation} of each bucket. Legend and hover always use raw recorded samples.`);
+      method.push('Display-bucket mean is the arithmetic mean of the available samples in that bucket; maximum is their largest value. Missing samples, real zeroes and long gaps interrupt bucket groups and remain explicit.');
+      method.push(o.legend==='now'?'Latest: the last raw recorded sample in each series; an unavailable last sample stays unavailable. Hover shows the nearest raw sample and its UTC timestamp.':'Peak: the highest available raw recorded value across each supplied series, not a display-bucket peak. Hover shows the nearest raw sample and its UTC timestamp.');
+      if(o.log)method.push(`Log scale: values below 1 ${o.unit||''} are shown at the floor${belowFloor?' (present in this recording)':''}; the actual recorded values remain in the legend and hover.`);
+      method.push('Missing or unavailable samples remain gaps, not zeroes. Real zeroes are retained. Gaps between samples are not interpolated into evidence of health; these diagnostic traces do not establish a pass or an optimization win.');
+      const events=(o.marks||[]).filter(m=>finite(m.t)&&m.t>=t0&&m.t<=t1);
+      if(events.length)method.push('Event markers (UTC): '+events.map(m=>fmtT(m.t)+' · '+(m.label||'recorded event')).join('; ')+'.');
+      return title+`<details class="tc-method" data-benchmark-key="${esc(key)}" data-disclosure="${esc(key)}"><summary aria-label="${esc('Chart method: '+o.title+' · '+indicator)}"><span>${esc(indicator)}</span><span class="tc-help" aria-hidden="true">[?]</span></summary><div class="tc-method-copy">${method.map(text=>`<p>${esc(text)}</p>`).join('')}</div></details>`;
+    };
     let low=0,high=0,any=false,belowLogFloor=false;
     for(const sr of o.series)for(const [,v] of sr.pts)if(v!=null){any=true;low=Math.min(low,v);high=Math.max(high,v);if(v<1)belowLogFloor=true;}
-    if(!any){state.chart=null;el.innerHTML=title+(o.cap?`<div class="tc-caption">${esc(o.cap)}</div>`:'')+'<div class="tc-empty">No recorded numbers available. Missing evidence is not zero.</div>';return;}
+    if(!any){state.chart=null;replaceChart(el,state,chrome(false,false,belowLogFloor)+'<div class="tc-empty">No recorded numbers available. Missing evidence is not zero.</div>');return;}
     const vmax=finite(o.max)&&o.max>0?o.max:niceMax(high),vmin=low<0?-niceMax(-low):0,lg=!!o.log,lo=lg?0:vmin,hi=lg?Math.log10(Math.max(10,vmax)):vmax;
     const Y=v=>{const y=lg?Math.log10(Math.max(1,v)):v;return T+ih-(Math.max(lo,Math.min(hi,y))-lo)/(hi-lo||1)*ih;};
     let ticks;
@@ -80,7 +108,7 @@ const BenchCharts=(()=>{
       const width=Math.min(iw,label.length*6),left=Math.max(L,Math.min(W-R-width,x>W/2?x-4-width:x+4)),end=left+width;
       const lane=markerLanes.findIndex(boxes=>boxes.every(([a,b])=>end+8<a||left>b+8));
       svg+=`<g class="tc-event"><title>${esc(raw+' · '+fmtT(m.t))}</title><line x1="${x}" x2="${x}" y1="${T}" y2="${T+ih}" stroke="#71717a" stroke-dasharray="2 3"/>`;
-      if(lane>=0){markerLanes[lane].push([left,end]);svg+=`<text class="tc-event-label" x="${left}" y="${T+10+lane*12}" fill="#a1a1aa" font-size="10">${esc(label)}</text>`;}
+      if(o.markLabels!==false&&lane>=0){markerLanes[lane].push([left,end]);svg+=`<text class="tc-event-label" x="${left}" y="${T+10+lane*12}" fill="#a1a1aa" font-size="10">${esc(label)}</text>`;}
       svg+='</g>';
     }
     for(const sr of series){let d='',points='',prev=null;
@@ -88,10 +116,9 @@ const BenchCharts=(()=>{
       svg+=`<path d="${d}" fill="none" stroke="${esc(sr.color)}" stroke-width="1" ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin="miter" stroke-linecap="butt" vector-effect="non-scaling-stroke"/>${points}`;
     }
     svg+=`<line class="tc-crosshair" x1="0" x2="0" y1="${T}" y2="${T+ih}" stroke="#71717a" style="display:none"/><rect x="${L}" y="${T}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
-    const legend=`<div class="tc-legend"><span>${o.legend==='now'?'latest recorded':'highest recorded'}</span>${o.series.map(sr=>{const v=recordedValue(sr,o.legend);return `<span><i class="tc-key ${sr.dash?'tc-dash':''}" style="border-top-color:${esc(sr.color)}"></i>${esc(sr.name)} <b>${v==null?'—':fv(v)}</b></span>`;}).join('')}</div>`;
-    const notes=[];if(reduced)notes.push(`Trace: time-bucket ${o.agg==='max'?'maximum':'mean'}; legend and hover: raw recorded samples.`);if(lg&&belowLogFloor)notes.push(`Log scale: values below 1 ${o.unit||''} are shown at the floor; recorded values remain in the legend and hover.`);
+    const legend=`<div class="tc-legend"><span title="${o.legend==='now'?'Last raw recorded sample in each series':'Highest available raw recorded value in each series'}">${o.legend==='now'?'latest':'peak'}</span>${o.series.map(sr=>{const v=recordedValue(sr,o.legend);return `<span><i class="tc-key ${sr.dash?'tc-dash':''}" style="border-top-color:${esc(sr.color)}"></i>${esc(sr.name)} <b>${v==null?'—':fv(v)}</b></span>`;}).join('')}</div>`;
     state.chart={series:o.series,X,t0,t1,L,iw,W,fv,gap};
-    el.innerHTML=title+(o.cap?`<div class="tc-caption">${esc(o.cap)}</div>`:'')+legend+svg+(notes.length?`<div class="tc-note">${esc(notes.join(' '))}</div>`:'')+'<div class="tc-tip"></div>';
+    replaceChart(el,state,chrome(reduced,true,belowLogFloor)+legend+svg+'<div class="tc-tip"></div>');
   }
   function hide(el){const tip=el.querySelector('.tc-tip'),line=el.querySelector('.tc-crosshair');if(tip)tip.style.display='none';if(line)line.style.display='none';}
   function bindHover(el){

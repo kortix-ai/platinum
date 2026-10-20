@@ -203,7 +203,6 @@ h2{font-size:14px;font-weight:600;margin:0}
 .kpi .kb{margin-left:auto;font-size:12px;white-space:nowrap}
 .kpi .v{font-size:28px;font-weight:600;letter-spacing:-.02em;margin:8px 0 4px;line-height:1.1}
 .kpi .c{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kpi .x{font-size:12px;color:var(--dim);margin-top:8px;line-height:1.45}
 .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3f3f46;flex:none}
 .dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}.dot.run{background:var(--run)}
 .t-ok{color:var(--ok)}.t-bad{color:var(--bad)}.t-warn{color:var(--warn)}.t-run{color:var(--run)}
@@ -254,9 +253,9 @@ nav>details>summary::after{content:"⌄";margin-left:8px;float:none}
 nav>details[open]>summary{border-bottom:2px solid var(--line)}
 .ops-menu{position:absolute;right:0;top:100%;min-width:200px;padding:6px;background:var(--card);border:1px solid var(--ring);border-radius:var(--r);box-shadow:0 12px 30px #0009}
 .ops-menu a{display:block;border:0;border-radius:4px;padding:10px 12px}.ops-menu a.on{background:#18181b}
-.page-intro{margin:0 0 24px;max-width:780px}.eyebrow{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px}
+.page-intro{margin:0 0 24px;max-width:780px}
 h1{font-size:clamp(26px,4vw,34px);font-weight:600;letter-spacing:-.035em;line-height:1.2;margin:0 0 10px}
-.page-intro p{color:var(--mut);margin:0;line-height:1.65}.section-gap{margin-top:28px}
+.section-gap{margin-top:28px}
 .evidence-status{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:18px;margin-bottom:16px}.evidence-status p{margin:6px 0 0;color:var(--mut)}
 .tech-body{padding:16px}.tech-body>details:first-child{margin-top:0}.tech-body pre{overflow-wrap:anywhere;white-space:pre-wrap;font:12px/1.6 var(--mono)}
 a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-visible{outline:2px solid var(--run);outline-offset:3px}
@@ -265,37 +264,43 @@ a:focus-visible,button:focus-visible,summary:focus-visible,tr[tabindex]:focus-vi
 @media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}nav{padding:0 8px}.trunc{max-width:180px}}
 </style></head><body>
 __BENCHMAXXER_SIDEBAR__
-<header class=panel-topbar><div class=bar><button type=button id=sidebar-toggle aria-controls=panel-sidebar aria-expanded=false aria-label="Open navigation">☰</button><span class=panel-crumb>BENCHMARK / <b id=panel-page-label>Overview</b></span><span class=env id=env>Saved evidence</span><span class=upd id=upd role=status>Fetching panel data…</span><div class=panel-header-actions><a href="/#overview" data-h="#overview">Cohort</a><button type=button id=panel-refresh>Refresh evidence</button></div></div></header>
+<header class=panel-topbar><div class=bar><button type=button id=sidebar-toggle aria-controls=panel-sidebar aria-expanded=false aria-label="Open navigation">☰</button><span class=panel-crumb>BENCHMARK / <b id=panel-page-label>Overview</b></span><span class=upd id=upd role=status>Fetching panel data…</span><div class=panel-header-actions><a href="/#overview" data-h="#overview">Cohort</a><button type=button id=panel-refresh>Refresh evidence</button></div></div></header>
 <main>
 <section class=tab id=tab-overview aria-label="Benchmark overview">
- <div class="page-intro overview-intro"><h1>Benchmark overview</h1><p>Exact recorded evidence, correctness gates and comparison readiness.</p></div>
+ <div class=page-intro><h1>Overview</h1></div>
  <div id=benchmark-overview>Loading benchmark evidence…</div>
 </section>
 <section class=tab id=tab-operations aria-label="Production operations">
- <div class=page-intro><div class=eyebrow>Operations / separate evidence</div><h1>Production health.</h1><p>Production smoke, rollout and machine telemetry are operational context. They do not certify the native benchmark bank or its correctness gate.</p></div>
- <div class=h><h2>Live health and rollout</h2><span class=s>Each source keeps its own measurement time</span></div>
+ <div class=page-intro><h1>Production snapshots</h1></div>
  <div class=kpis>
-  <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div>
-   <div class=x>Recorded failure rate in the snapshot's own window. Current evidence below 0.5% is within the observed target; stale, missing or empty samples are not a health pass.</div></button>
-  <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Production smoke subset</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div>
-   <div class=x>A small safety subset on production every 15 min. These smoke probes are NOT the total benchmark catalog or the deep-load campaign.</div></button>
-  <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span><span id=kl_can>New host version on trial</span><span class=kb id=kb_can></span></div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div>
-   <div class=x id=kx_can>One production host runs the new version for 24 h before the rest get it.</div></button>
-  <button class=kpi data-d=d_twin><div class=l><span class=dot id=kd_twin></span>Test machine</div><div class=v id=k_twin>—</div><div class=c id=kc_twin>&nbsp;</div>
-   <div class=x>A copy of a production host where every change is timed against production's version before it ships.</div></button>
-  <button class=kpi data-d=d_dev><div class=l><span class=dot id=kd_dev></span>Broken by the latest development deploy</div><div class=v id=k_dev>—</div><div class=c id=kc_dev>&nbsp;</div>
-   <div class=x>Checks that passed before the newest Development deploy and fail after it. Healthy: 0.</div></button>
-  <button class=kpi data-d=d_alerts><div class=l><span class=dot id=kd_alerts></span>Needs attention</div><div class=v id=k_alerts>—</div><div class=c id=kc_alerts>&nbsp;</div>
-   <div class=x>Problems a person should look at now, each linked to where it comes from. Healthy: 0.</div></button>
+  <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Failed sandbox starts</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div></button>
+  <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Production smoke subset</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div></button>
+  <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span><span id=kl_can>New host version on trial</span><span class=kb id=kb_can></span></div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div></button>
+  <button class=kpi data-d=d_twin><div class=l><span class=dot id=kd_twin></span>Test machine</div><div class=v id=k_twin>—</div><div class=c id=kc_twin>&nbsp;</div></button>
+  <button class=kpi data-d=d_dev><div class=l><span class=dot id=kd_dev></span>Development regressions</div><div class=v id=k_dev>—</div><div class=c id=kc_dev>&nbsp;</div></button>
+  <button class=kpi data-d=d_alerts><div class=l><span class=dot id=kd_alerts></span>Needs attention</div><div class=v id=k_alerts>—</div><div class=c id=kc_alerts>&nbsp;</div></button>
  </div>
  <div class="sm dim" id=hint style="margin-top:12px">Select a card to see what is behind the number.</div>
  <div class=detail id=detail><div id=pw></div><div id=d_syn></div><div id=d_can></div><div id=d_twin></div><div id=d_dev></div><div id=d_alerts></div></div>
+ <details id=operations-method><summary>Snapshot scope and thresholds</summary><div class=tech-body>
+  <p>Production smoke, rollout and machine telemetry are operational context, not certification of the native benchmark bank or its correctness gate. Each source keeps its own measurement time.</p>
+  <ul>
+   <li>Failed starts: the snapshot's own observation window; below 0.5% is within the observed target. Stale, missing or empty samples are not a health pass.</li>
+   <li>Production smoke: a small safety subset every 15 min, not the full benchmark catalog or deep-load campaign.</li>
+   <li>Host trial: one production host runs the new version for 24 h before rollout to the others.</li>
+   <li>Test machine: a copy of a production host where changes are timed against production's version before shipping.</li>
+   <li>Development regressions: checks that passed before the latest deploy and fail after it. Needs attention links to problems in the available sources. The observed target for both counts is 0.</li>
+  </ul>
+ </div></details>
 </section>
-<section class=tab id=tab-findings><div class=h><h2>Findings</h2><span class=s id=fd_s></span></div><p class=lead id=fd_about></p><div class=legend id=fd_leg></div><div id=fd_chips class=chips></div><div id=findlist></div></section>
-<section class=tab id=tab-wins><div class=h><h2>Changes on their way to users</h2><span class=s id=wins_s></span></div>
- <p class=lead>Every change that made Platinum faster or fixed a problem, from its speed test to production. A change ships in steps: merged, then <span class=term title="A copy of production used to try a release before customers get it.">staging</span>, then production; host changes then go through a 24-hour <span class=term id=t_canary>trial on one host</span>.</p><div id=winlist></div></section>
+<section class=tab id=tab-findings><div class="page-intro h"><h1>Findings</h1><span class=s id=fd_s></span></div><div id=fd_chips class=chips></div><div id=findlist></div>
+ <details id=findings-method><summary>About findings and statuses</summary><div class=tech-body><p id=fd_about></p><div class=legend id=fd_leg></div></div></details>
+</section>
+<section class=tab id=tab-wins><div class="page-intro h"><h1>Changes</h1><span class=s id=wins_s></span></div><div id=winlist></div>
+ <details id=shipping-method><summary>Shipping stages</summary><div class=tech-body><p>Changes progress from merged to <span class=term title="A copy of production used to try a release before customers get it.">staging</span> to production. Host changes also require a 24-hour <span class=term id=t_canary>trial on one host</span>. Open a change for its complete next step and blockers.</p></div></details>
+</section>
 <section class=tab id=tab-tests aria-label="Benchmark tests">
- <div class=page-intro><h1>Test inventory</h1><p>Every native variant, standalone check and suite command. Definitions, recorded observations and qualified passes remain separate.</p></div>
+ <div class=page-intro><h1>Tests</h1></div>
  <div id=benchmark-tests>Loading test evidence…</div>
  <details id=other-protocols class=benchmark-summary><summary>Other protocols and historical receipts</summary><div class=tech-body>
  <details id=scheduled-tests class=section-gap><summary>Scheduled and production smoke checks · separate from native benchmark coverage <span class=dim id=giga_s></span></summary><div class=tech-body>
@@ -310,13 +315,13 @@ __BENCHMAXXER_SIDEBAR__
  </div></details>
 </section>
 <section class=tab id=tab-e2e aria-label="End-to-end evidence">
- <div class=page-intro><h1>End-to-end evidence</h1><p>Canonical product journeys and actual under-load workflow repetitions. Neither borrows certification from a unit test or a native case count.</p></div>
+ <div class=page-intro><h1>End-to-end</h1></div>
  <div id=benchmark-e2e>Loading end-to-end inventory…</div>
 </section>
 <section class=tab id=tab-eval aria-label="Benchmark metrics">
- <div class=page-intro><h1>Metrics and optimization</h1><p>Recorded run time-series first. Whole-window summary measurements and the blocked optimization contract remain separately auditable below.</p></div>
+ <div class=page-intro><h1>Metrics</h1></div>
  <div id=benchmark-metrics>Loading recorded metrics…</div>
- <details id=evaluator-history class=section-gap><summary>Evaluator integrity and historical A/B ratings · separate protocol</summary><div class=tech-body>
+ <details id=evaluator-history class=section-gap><summary>Historical evaluator and ratings</summary><div class=tech-body>
  <div class=h><h2>Evaluator self-check</h2><span class=s id=meta_eval_s></span></div><div id=meta_eval></div>
  <div class=h><h2>Paired candidate ratings</h2><span class=s id=lb_s></span></div>
  <p class=lead>Historical alternating candidate/reference rounds. The <span class=term id=t_score>user-weighted speed score</span> is not the native bank's gated worst-load objective.</p><div id=lb></div>
@@ -324,12 +329,17 @@ __BENCHMAXXER_SIDEBAR__
  </div></details>
 </section>
 <section class=tab id=tab-twin>
+ <div class=page-intro><h1>Test machine</h1></div>
  <div class=h><h2>Timing production's own code</h2><span class=s id=suite_s></span></div>
- <p class=lead>Every 3 h the test machine times the code production runs today. A jump here means the platform or the machine changed, not a candidate.</p><div id=suite></div>
+ <div id=suite></div>
  <div class=h><h2>Test machine's control plane, live</h2><span class=s>updated every 2 s</span></div><div id=sut class=card></div>
  <div class=h><h2>Does the test machine predict production?</h2></div>
- <p class=lead>Each step of a create, timed on the test machine and projected to production's 48 cores, next to what production measures.</p><div id=fidelity></div>
+ <div id=fidelity></div>
  <div class=h><h2>Test runs</h2><span class=s id=runs_s></span></div><div id=runs></div>
+ <details id=test-machine-method><summary>Timing and projection methods</summary><div class=tech-body>
+  <p>Every 3 h the test machine times production's current code. A jump means the platform or machine changed, not a candidate.</p>
+  <p>Each create step is timed on the test machine and projected to production's 48 cores, alongside production measurements where available. Select a row for ranges and recorded comparisons.</p>
+ </div></details>
  <details><summary>Start-time spread and breaking point</summary><div class="grid2 pad"><div><div class="sm muted">How long sandboxes took to be ready, latest run</div><svg id=cdf viewBox="0 0 640 200"></svg><div class="sm dim" id=cdfleg></div></div><div><div class="sm muted">More sandboxes at once, until it breaks</div><svg id=knee viewBox="0 0 640 200"></svg><div class="sm dim" id=kneetxt></div></div></div></details>
  <details><summary>Automatic tuning (simulation)</summary><div id=opt></div></details>
  <details><summary>Code changes proposed by the AI</summary><div id=props></div></details>
@@ -522,7 +532,6 @@ function renderOperations(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.gi
    `${sha(c.build)} · ${hs} · ${c.since?utc(c.since).slice(0,-4):'since unknown'} → ${c.gate_ts?utc(c.gate_ts):'result time unknown'}`;
   setK('can',{soaking:c.gate_ts?left(c.gate_ts)+' left':'on trial',pass:'Cleared',rolled:'Rolled out',blocked:'Not cleared',measure:'Result due',none:'No trial'}[st]||st,cap,{soaking:'run',pass:'ok',rolled:'ok',blocked:'warn',measure:'warn'}[st]||'');
   $('kl_can').textContent='New host version on trial';
-  $('kx_can').textContent=st==='soaking'||st==='measure'||st==='blocked'||st==='pass'?`One production host runs the new version for 24 h before the rest get it; result at ${c.gate_ts?utc(c.gate_ts).slice(6):'—'}.`:'One production host runs a new version for 24 h before the rest get it. No trial is running.';
   const kb=$('kb_can');kb.textContent=c.verdict==='BLOCKED'?'release check: not passed yet':c.verdict==='PASS'?'release check: passed':'';kb.className='kb '+(c.verdict==='BLOCKED'?'t-warn':c.verdict==='PASS'?'t-ok':'');
   kb.setAttribute('title',c.verdict==='BLOCKED'?(c.why||[]).map(gateReason).join('\n'):(LBL.terms||{})['release check']||'');}
  else setK('can','—','No rollout data yet (refreshed hourly).','');
@@ -783,7 +792,6 @@ function detailState(){const state=new Map();document.querySelectorAll('main det
 function restoreDetails(state){state.forEach((open,id)=>{const el=$(id);if(el)el.open=open;});if(state.focusId&&state.focusNode.isConnected===false){const summary=$(state.focusId)?.querySelector('summary');if(summary)summary.focus({preventScroll:true});}}
 function enhanceRows(){document.querySelectorAll('tr[data-x]').forEach(row=>{row.tabIndex=0;row.setAttribute('role','button');row.setAttribute('aria-expanded',String(EXP.has(row.getAttribute('data-x'))));row.setAttribute('aria-label','Show or hide details: '+row.textContent.trim());});}
 function render(){const opened=detailState(),focused=document.activeElement,key=focused&&focused.getAttribute&&focused.getAttribute('data-x');
- $('env').textContent='Benchmark evidence';
  const tc=$('t_canary');if(tc)tc.setAttribute('title',(LBL.terms||{}).canary||'');
  const ll=$('ll');if(ll&&location.search)ll.setAttribute('href','/loadlab'+location.search);
  renderOperations(); renderFindings(); renderWins(); renderGiga(); renderMetaEval(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();
