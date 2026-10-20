@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -436,4 +437,89 @@ func TestCellS3LiveDeleteObjects(t *testing.T) {
 			t.Fatalf("%q still exists at the provider after a 200 delete (HEAD %d, %v)", k, st, err)
 		}
 	}
+}
+
+// TestCellS3LiveThroughputOverhead measures the gateway under the load a
+// takeover puts on it: celld re-uploading a paged database as many concurrent
+// 5 MiB parts. One such part once took over celld's 30 s client deadline on a
+// dev host. The question this answers is whether the gateway costs throughput
+// at that concurrency, or whether the host's own uplink was simply full —
+// direct and gateway runs go back to back, same host, same provider.
+//
+// Run it ON A HOST: from a laptop it measures the laptop's uplink.
+func TestCellS3LiveThroughputOverhead(t *testing.T) {
+	if os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("live probe: set PT_CELL_LIVE=1 with PT_S3_* in the environment")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" || cfg.AccessKey == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	conc, parts := 16, 48
+	if v := os.Getenv("PT_CELL_LIVE_CONC"); v != "" {
+		fmt.Sscanf(v, "%d", &conc)
+	}
+	if v := os.Getenv("PT_CELL_LIVE_PARTS"); v != "" {
+		fmt.Sscanf(v, "%d", &parts)
+	}
+	org := liveOrg(t, cfg, fmt.Sprintf("thr_%d", time.Now().UnixNano()))
+	resetCellS3(t)
+	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 5 * time.Minute, Transport: cellS3Transport()}}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	id, err := mintCellS3Identity("sbx_thr", org, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := make([]byte, 5<<20)
+	for i := range part {
+		part[i] = byte(i * 7)
+	}
+
+	run := func(label string, put func(i int) (int, error)) {
+		start := time.Now()
+		sem := make(chan struct{}, conc)
+		var mu sync.Mutex
+		var worst time.Duration
+		failed := 0
+		var wg sync.WaitGroup
+		for i := 0; i < parts; i++ {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				t0 := time.Now()
+				code, err := put(i)
+				el := time.Since(t0)
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil || code != 200 {
+					failed++
+				}
+				if el > worst {
+					worst = el
+				}
+			}(i)
+		}
+		wg.Wait()
+		el := time.Since(start)
+		mb := float64(parts*len(part)) / (1 << 20)
+		t.Logf("%-8s %d x 5 MiB at concurrency %d: %.1fs, %.1f MiB/s, slowest part %.1fs, failed %d",
+			label, parts, conc, el.Seconds(), mb/el.Seconds(), worst.Seconds(), failed)
+		if failed > 0 {
+			t.Errorf("%s: %d part(s) failed", label, failed)
+		}
+	}
+	run("direct", func(i int) (int, error) {
+		return putDirectToProvider(cfg, fmt.Sprintf("%sthr/direct-%d", cellS3Prefix(org), i), part)
+	})
+	run("gateway", func(i int) (int, error) {
+		return putThroughGateway(t, ln.Addr().String(), id, cfg, fmt.Sprintf("thr/gw-%d", i), part)
+	})
 }
