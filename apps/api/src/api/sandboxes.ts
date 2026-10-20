@@ -3740,8 +3740,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-            gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
-            preferTemplateId: tpl.id,
+            gpus: body.gpus, region: effectiveRegion,
+            // A Worker's first cell (a later one is pinned above) sets the host
+            // every later one joins: it goes where there is room, by the RAM
+            // lottery, not where the template already is (dev 2026-10-20: a
+            // 93%-allocated host beside a 250 GB empty one).
+            preferTemplateDir: worker !== null ? null : preferTemplateDir,
+            preferTemplateId: worker !== null ? null : tpl.id,
             // Only hosts that boot the guest kernel this template was built
             // with (guestKernel.ts). Null for templates from before it was
             // recorded: no constraint.
