@@ -566,6 +566,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		cpu: snapCpu, ramMb: snapRamMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
+	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 
 	// Wait for apiSock so we can talk to CH.
@@ -1106,6 +1107,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
+	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 

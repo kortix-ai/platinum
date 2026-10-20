@@ -622,6 +622,43 @@ func setPeerGroups(groups []peerGroupWire) (changed bool) {
 	return true
 }
 
+// peerReconcileWake coalesces "a peer member just booted on this host" into
+// one reconcile. Buffered 1 with a non-blocking send: any number of wakes
+// before the loop runs cost one pass, and a pass reads the vms map fresh.
+var peerReconcileWake = make(chan struct{}, 1)
+
+// wakePeerReconcileIfMember is the GRANT counterpart of releaseTapBindings.
+// Call it once a booting VM is in the vms map.
+//
+// A cell that restarts on this host comes back under the same sandbox id but
+// on a new TAP, and releaseTapBindings withdrew its pairs at the stop. The
+// heartbeat only reconciles when the CP's answer CHANGES, and a stop and a
+// start that both complete between two beats leave the answer exactly as it
+// was. Without this the new TAP has no peer elements until the 60 s tick:
+// a minute of the ensemble acking through the bucket after every quick
+// restart. It reports whether it woke the loop, for tests.
+func wakePeerReconcileIfMember(sandboxID string) bool {
+	l2Mu.Lock()
+	member := false
+	for _, g := range peerGroups {
+		for _, sid := range g.Sandboxes {
+			if sid == sandboxID {
+				member = true
+				break
+			}
+		}
+	}
+	l2Mu.Unlock()
+	if !member {
+		return false
+	}
+	select {
+	case peerReconcileWake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
 // peerGroupsEqual compares two wire answers exactly, including member ORDER.
 // The CP sorts before sending precisely so this comparison is stable; treating
 // a reordering as a change would rewrite nft elements on a beat that decided

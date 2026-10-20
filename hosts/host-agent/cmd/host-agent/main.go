@@ -1042,6 +1042,14 @@ func main() {
 			reconcilePeerSets()
 		}
 	}()
+	// A peer member that just booted gets its pairs now, not on the tick above
+	// (wakePeerReconcileIfMember).
+	go func() {
+		defer guard("peerReconcileWake")
+		for range peerReconcileWake {
+			reconcilePeerSets()
+		}
+	}()
 	// 1.53. Org-secrets: prove the process is safe to hold plaintext in, publish
 	// the sealing identity, take one lease pass for the recovered sandboxes, and
 	// start the renewal loop.
@@ -5806,6 +5814,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
+	wakePeerReconcileIfMember(sandboxID)
 	// Coalesced and non-blocking. For an ordinary sandbox secretSweep returns
 	// an empty set and makes no CP call; for a placeholder policy this starts
 	// the first sealed lease while the guest is booting instead of up to 15 s
