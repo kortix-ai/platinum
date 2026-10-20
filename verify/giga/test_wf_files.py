@@ -485,7 +485,7 @@ class AtomicHTTPFixture:
 
     def workers(self, **kwargs):
         return files._atomic_workers(self.ctx, "source", str(self.path), self.patterns,
-                                     write_limit=8, reads_per_reader=24, duration=2,
+                                     write_limit=8, reads_per_reader=24, duration=kwargs.pop("duration", 2),
                                      request_timeout=kwargs.pop("request_timeout", 0.8), **kwargs)
 
     def manifest(self):
@@ -496,7 +496,10 @@ class AtomicHTTPFixture:
 class AtomicVisibilityTests(unittest.TestCase):
     def test_real_loopback_replacements_require_positive_overlap_and_both_patterns(self):
         with AtomicHTTPFixture(coordinate=True) as fixture:
-            files._atomic_evaluate(fixture.ctx, "source", *fixture.workers())
+            # Every write here must succeed, and each is an fsync plus a wait of up
+            # to 0.5 s for readers: 0.8 s per request timed out on a loaded CI
+            # lane (main 40a7425f, 2026-10-20). The client's own bounds are 8/30 s.
+            files._atomic_evaluate(fixture.ctx, "source", *fixture.workers(request_timeout=5, duration=20))
             metrics = fixture.ctx.metrics
             self.assertEqual(metrics["atomic_write_successes"], 8)
             self.assertGreaterEqual(metrics["atomic_overlap_writes"], 4)
