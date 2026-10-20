@@ -367,6 +367,7 @@ class AtomicHTTPFixture:
         self.read_calls = 0
         self.write_calls = 0
         self.closed = threading.Event()
+        self.write_committed = threading.Event()
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -401,6 +402,7 @@ class AtomicHTTPFixture:
                         os.fchmod(output.fileno(), 0o640)
                         os.fsync(output.fileno())
                     os.replace(tmp, fixture.path)
+                    fixture.write_committed.set()
                 finally:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -622,6 +624,9 @@ class AtomicVisibilityTests(unittest.TestCase):
                              "error_type": error.request_error_type, "detail": str(error)}
                 else:
                     self.fail("the real committed write must have an unavailable acknowledgement")
+                # The client deadline can expire before the fixture finishes fsync.
+                # Observe the injected commit before testing its lost acknowledgement.
+                self.assertTrue(fixture.write_committed.wait(5.0), "fault fixture did not commit its replacement")
                 read_start = time.monotonic()
                 _, data, _, _ = files._get(fixture.ctx, "source", str(fixture.path), attempts=1, raise_transport=True)
                 kind, pattern = files._atomic_read_kind(data, fixture.patterns)

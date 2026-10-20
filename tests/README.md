@@ -21,6 +21,10 @@ need a migrated database, and host tests need Linux capabilities.
    fixture synthesis must not dominate the structure being measured. The GC
    repeated-manifest regression generates distinct 64-character SHA fixtures
    without per-byte conversion loops or a retained million-string cache.
+10. Lost-acknowledgement fixtures synchronize storage commit separately from HTTP
+    completion. A client deadline does not prove the remote commit happened.
+    Use a bounded commit barrier; preserve the request deadline, single-attempt
+    semantics and byte-exact failure assertions.
 
 ## Running everything against a region
 
