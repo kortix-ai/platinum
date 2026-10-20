@@ -29,6 +29,7 @@ import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION = /^[0-9a-f]{16}$/;
+const QUEUE = /^[A-Za-z0-9_.:$-]{1,255}$/; // celld_logic::valid_cell_scope
 const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 
@@ -231,9 +232,32 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const idx = await readJson(client, root(auth.orgId, name) + `versions/${version}.json`);
     if (!idx?.script_name) return c.json({ error: `no such version ${version} for worker ${name}`, code: 'not_found' }, 404);
     const script = String(idx.script_name);
-    if (!(await client.file(root(auth.orgId, name) + `deploy/${script}/${version}/manifest.json`).exists())) {
-      return c.json({ error: `version ${version} has no manifest`, code: 'not_found' }, 404);
+    const target = await readJson(client, root(auth.orgId, name) + `deploy/${script}/${version}/manifest.json`);
+    if (!target) return c.json({ error: `version ${version} has no manifest`, code: 'not_found' }, 404);
+    // QUEUE CONSUMERS MOVE WITH THE VERSION. celld refuses to load a deployment
+    // whose queue is attached to another one ("queue … is attached to deployment
+    // … re-run `celld deploy`"), so moving only the pointers left every node of
+    // a Worker with a consumer exiting at startup (live.sh on dev, 2026-10-20).
+    // This is `celld deploy`'s own step (deploy.rs, prepare/publish_queue_
+    // attachments): attach what the target consumes, detach what only the
+    // outgoing deployment of this script consumed, refuse a queue another
+    // script consumes; the pointers move last.
+    const consumes = (m: any): string[] => (m?.queue_consumers ?? []).map((q: any) => String(q?.queue));
+    const current = await readJson(client, root(auth.orgId, name) + `deploy/${script}/current.json`);
+    const outgoing = current?.prefix ? await readJson(client, root(auth.orgId, name) + `${current.prefix}/manifest.json`) : null;
+    const wanted = new Set(consumes(target));
+    const attachments: [string, object][] = [];
+    for (const queue of new Set([...wanted, ...consumes(outgoing)])) {
+      if (!QUEUE.test(queue) || queue === '.' || queue === '..') return c.json({ error: `queue name ${JSON.stringify(queue)} is not one celld accepts`, code: 'bad_request' }, 400);
+      const k = root(auth.orgId, name) + `deploy/queues/${queue}/consumer.json`;
+      const owner = (await readJson(client, k))?.consumer;
+      if (wanted.has(queue) && owner && owner.script_name !== script) {
+        return c.json({ error: `queue ${queue} is consumed by script ${owner.script_name}; remove that consumer before activating ${script}`, code: 'queue_consumer_conflict' }, 409);
+      }
+      if (wanted.has(queue)) attachments.push([k, { schema_version: 1, queue, consumer: { script_name: script, version, prefix: `deploy/${script}/${version}` } }]);
+      else if (owner?.script_name === script) attachments.push([k, { schema_version: 1, queue }]);
     }
+    for (const [k, body] of attachments) await client.write(k, JSON.stringify(body, null, 2));
     await client.write(root(auth.orgId, name) + `deploy/${script}/current.json`, pointer(script, version));
     await client.write(root(auth.orgId, name) + 'deploy/current.json', pointer(script, version));
     forgetWorkerList(auth.orgId);
