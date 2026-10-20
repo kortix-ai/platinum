@@ -103,6 +103,13 @@ guest for the lanes: each lane is a full job (the Go race suite alone wants
 several cores), so raise `CI_CPU` with `CI_LANES`. Individual test cases never allocate VMs. Build the shared template once with
 `template.ts`; runs never build or save templates.
 
+The Go correctness command streams newline-delimited JSON test events into its
+log. Case starts and terminal outcomes remain observable before a package
+finishes; package-buffered output alone cannot identify a stalled test.
+This changes diagnostics only: package/job deadlines, every package and the race
+detector remain in force. An interrupted command without a terminal result is
+still incomplete evidence, never a pass.
+
 The template is warm. Every executor HOME the controller uses (`/root` and
 `/work/ci/lanes/0..15/home`) has the exact Go and Python builds that
 `actions/setup-go` and `actions/setup-python` resolve in its act tool cache,

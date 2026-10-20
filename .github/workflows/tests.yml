@@ -486,9 +486,11 @@ jobs:
           # 5.6 GB: vold's block tests set it whatever the package count). Above
           # 4 is unmeasured, so it stays capped there.
           p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
+          # Stream case starts and outcomes: package-buffered output hid the
+          # stalled package when the outer CI deadline interrupted this job.
           # Bound each package below the 25-minute job limit. Timeouts are failures;
           # a stalled guest /proc inventory must be fixed, not given more time.
-          GOMAXPROCS=$p go test -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
