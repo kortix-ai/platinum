@@ -214,6 +214,27 @@ describe('/start of a cell when the source host is full', () => {
   });
 });
 
+// A disk rebalance or a drain moves STOPPED sandboxes between hosts with no
+// thought for Workers. A cell it moved away starts back where its Worker runs.
+describe('/start of a cell that was moved off its Worker\'s host', () => {
+  dbTest('its own host has room, but the Worker runs elsewhere: it starts THERE, and books nothing on its own', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const fleet = await host(fam);
+    const id = await stoppedCell(src, fleet);
+    const srcBefore = await alloc(src);
+    const finish = fakeFetch(fleet);
+    try {
+      const res = await start(id);
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await row(id)).toMatchObject({ host_id: fleet, state: 'starting' });
+      expect(await ops(fleet)).toEqual(expect.arrayContaining(['sandbox.fetch_snap', 'sandbox.start']));
+      expect(await ops(src)).not.toContain('sandbox.start');
+      expect(await alloc(src)).toEqual(srcBefore);
+    } finally { await finish(); }
+  });
+});
+
 describe('/start when the source host is full', () => {
   dbTest('relocates through the S3 stop-snap; the source books nothing, the target exactly once', async () => {
     const fam = family();
