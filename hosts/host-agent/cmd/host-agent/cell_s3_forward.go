@@ -938,6 +938,10 @@ func cellS3Transport() *http.Transport {
 	// enough that an idle host is not holding connections open to the provider
 	// indefinitely.
 	t.IdleConnTimeout = 90 * time.Second
+	// The guest gets the bytes the provider stored. Left on, the transport asks
+	// for gzip and gunzips any answer that says gzip — an R2 object stored with
+	// contentEncoding "gzip" came back decoded, without its headers.
+	t.DisableCompression = true
 	return t
 }
 
