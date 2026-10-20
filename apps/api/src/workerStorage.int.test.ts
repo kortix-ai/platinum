@@ -93,6 +93,25 @@ s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object wit
   } finally { srv.stop(true); }
 });
 
+s3Test('an object stored gzip-encoded goes out as stored: its bytes, its Content-Encoding, its length', async () => {
+  // R2's httpMetadata.contentEncoding is S3's Content-Encoding. Bun's fetch
+  // gunzips an answer that says gzip unless told not to, so `celld r2 get` of
+  // such an object returned other bytes (dev, 2026-10-20: 9 for the 29 stored).
+  const srv = Bun.serve({ port: 0, fetch: (req) => handleWorkerStorage(req) });
+  try {
+    const c = cred('shop');
+    const gz = Bun.gzipSync(new TextEncoder().encode('hello gz\n'.repeat(20)));
+    await call(c, 'PUT', '/shop/r2/b/enc.gz', { body: gz, headers: { 'content-encoding': 'gzip', 'content-type': 'text/plain' } });
+    const aws = new AwsClient({ ...c, region: WORKER_STORAGE_REGION, service: 's3' });
+    const signed = await aws.sign(`http://127.0.0.1:${srv.port}/v1/worker-storage/shop/r2/b/enc.gz`);
+    const res = await fetch(signed, { decompress: false } as RequestInit);   // celld's client never decodes
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-encoding')).toBe('gzip');
+    expect(res.headers.get('content-length')).toBe(String(gz.byteLength));
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(gz);
+  } finally { srv.stop(true); }
+});
+
 s3Test('every answer is no-transform, so no proxy re-encodes it — and a stored Cache-Control survives', async () => {
   // Caddy (encode zstd gzip) and Cloudflare both compress by default, and a
   // stream Cloudflare decodes for the client goes out without a length. Both
