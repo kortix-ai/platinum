@@ -9,7 +9,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
-import { hostHealthGate, ramAllocRatio } from './scheduler';
+import { hostHealthGate, ramAllocRatioSql } from './scheduler';
 
 export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
@@ -60,7 +60,7 @@ export async function computeComponents(): Promise<Component[]> {
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
                               AND (cpu_total - cpu_allocated) > 0
-                              AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) > 0
+                              AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) > 0
                               AND (disk_total_gb - disk_allocated_gb) > 0
                               AND ${hostHealthGate()}) AS placeable
       FROM hosts

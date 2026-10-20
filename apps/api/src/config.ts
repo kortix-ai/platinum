@@ -269,6 +269,40 @@ export function validateOrgOverrides(v: unknown): string | null {
   return null;
 }
 
+/**
+ * overcommit.ram_alloc_ratio_by_pool — a RAM allocation ratio per DEDICATED host
+ * pool ({"fast": 2.5}). A pool with an entry has its hosts' allocatable RAM for
+ * new placement computed as ram_total_mb × that ratio instead of the global
+ * overcommit.ram_alloc_ratio; every pool without one keeps the global.
+ *
+ * Why the bounds differ from the global key (max 1.5): a dedicated pool runs one
+ * known workload. CI runner VMs promise a large guest RAM and touch little of it,
+ * so the accounting ceiling is far more pessimistic there than on the shared
+ * fleet. The measured refuse (overcommit.host_ram_refuse_pct, applied to every
+ * host) is what keeps a higher ratio safe: past it, placement stops whatever the
+ * ratio says. 'general' is refused as a key on purpose — the shared fleet has one
+ * knob, overcommit.ram_alloc_ratio, and a second one would only drift from it.
+ */
+export const POOL_RAM_RATIO_MIN = 0.5;
+export const POOL_RAM_RATIO_MAX = 4.0;
+export function validatePoolRamRatios(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an OBJECT keyed by pool name, got ${j(v)}`;
+  }
+  for (const [pool, ratio] of Object.entries(v as Record<string, unknown>)) {
+    const at = `ram_alloc_ratio_by_pool[${JSON.stringify(pool)}]`;
+    if (pool === 'general') return `${at}: the general fleet uses overcommit.ram_alloc_ratio; it cannot be overridden here`;
+    // Same rule as hostPools.ts POOL_NAME_RE (not imported: config.ts sits under
+    // everything, and a pool name the scheduler can never match is a typo).
+    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(pool)) return `${at}: a pool name is 1-32 of [a-z0-9-], starting with a letter or digit`;
+    if (!isFinNum(ratio)) return `${at} must be a finite number, got ${j(ratio)}`;
+    if (ratio < POOL_RAM_RATIO_MIN || ratio > POOL_RAM_RATIO_MAX) {
+      return `${at} must be in [${POOL_RAM_RATIO_MIN}, ${POOL_RAM_RATIO_MAX}], got ${ratio}`;
+    }
+  }
+  return null;
+}
+
 export function validateTierLadder(v: unknown): string | null {
   if (!Array.isArray(v)) return `must be an ARRAY of rungs [{"tier":"t1","rank":1,"requires":{...}}], got ${j(v)}`;
   const tiers = new Set<string>();
@@ -604,6 +638,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // self-relieves as work completes and memory pressure does not (SwapTotal=0
   // fleet-wide, and shared=on guest RAM is Shmem, which the kernel cannot reclaim).
   'overcommit.ram_alloc_ratio': { type: 'number', default: 0.8, min: 0.5, max: 1.5, category: 'overcommit', description: 'RAM allocation ratio: a host is only offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × this. Below 1.0 it RESERVES headroom for the kernel, host-agent, virtiofsd, CH RSS and page tables that pt-vms.slice charges but ram_allocated_mb does not count; above 1.0 it OVERCOMMITS (measured: cold guests are 16.7% resident, restored guests 100.1%, so the safe value is a function of the cold/restore mix). Only safe because host_ram_refuse_pct measures real pressure and refuses placement.' },
+  // Per-pool override of the line above, for DEDICATED pools only (see
+  // validatePoolRamRatios). {} (the default) = every host uses the global ratio,
+  // byte-for-byte today's placement SQL (scheduler.ts ramAllocRatioSql).
+  'overcommit.ram_alloc_ratio_by_pool': { type: 'json', default: {}, validate: validatePoolRamRatios, category: 'overcommit', description: 'RAM allocation ratio per dedicated host pool, e.g. {"fast": 2.5}: hosts in a listed pool are offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × that ratio instead of overcommit.ram_alloc_ratio. Each value 0.5-4.0; "general" is not allowed (it uses overcommit.ram_alloc_ratio). Pools not listed use the global ratio. Meant for pools whose guests promise far more RAM than they touch (CI runners); host_ram_refuse_pct still refuses placement on any host whose MEASURED memory use is high, which is what makes a ratio above 1 safe.' },
   'overcommit.template_hot_hours': { type: 'number', default: 48, min: 1, max: 168, category: 'overcommit', description: 'How many hours a template keeps its CAS chunks pinned on every host after last use or build (also the warmer prefetch window). Lower = less idle-template chunk cache per host. A 72h window pinned multi-TB during the 2026-10-11 libremax ENOSPC (CI floods ~50-90 templates/day). The template rootfs is kept independently by the host, so unpinning chunks earlier only costs a cold-start S3 refetch for a template reused after both its rootfs and chunks are gone (measured: only 5 of 11,680 weekly creates used a template idle over 72h). Read per-call so an operator can retune it live like ram_alloc_ratio.' },
   // Full peer stop-snapshot replicas contain materialized rootfs + memory, not
   // only deduplicated chunks. Creation stays disabled by default until these
@@ -1036,6 +1074,7 @@ export const K = {
   VM_SLICE_REFUSE_PCT: 'overcommit.vm_slice_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
+  RAM_ALLOC_RATIO_BY_POOL: 'overcommit.ram_alloc_ratio_by_pool',
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
   STOP_SNAP_LOCAL_TTL_MIN: 'stopsnap.local_ttl_min',

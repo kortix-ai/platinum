@@ -2,7 +2,7 @@
 //
 // The old answer summed ram_total_mb - ram_allocated_mb over every host row,
 // and took maxOneHost from the same raw difference. The scheduler admits
-// against ram_total_mb × ramAllocRatio() (and cpu × cpuAllocRatio()), only on
+// against ram_total_mb × its pool ratio (ramAllocRatioSql) (and cpu × cpuAllocRatio()), only on
 // fresh, healthy, uncordoned general-pool hosts. So on dev (2026-10-16) the
 // endpoint said maxOneHost 6967 MB while a 1 GB create was refused on both
 // hosts for ram_allocation_limit — agents sizing work from it were told it
@@ -17,7 +17,7 @@
 // knowable without a request, so this is an upper bound for a plain create.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { cpuAllocRatio, hostHealthGate, hostRunnerKindGate, ramAllocRatio } from './scheduler';
+import { cpuAllocRatio, hostHealthGate, hostRunnerKindGate, ramAllocRatioSql } from './scheduler';
 import { GENERAL_POOL } from './hostPools';
 import { DEFAULT_RUNTIME } from './runtimes';
 
@@ -29,11 +29,11 @@ export async function publicCapacity(dbOrTx: { execute: (q: any) => Promise<any>
     WITH h AS (
       SELECT
         cpu_total * ${cpuAllocRatio()}::float8    AS cpu_cap,
-        ram_total_mb * ${ramAllocRatio()}::float8 AS ram_cap,
+        ram_total_mb * ${ramAllocRatioSql()} AS ram_cap,
         disk_total_gb::float8                     AS disk_cap,
         gpu_total::float8                         AS gpu_cap,
         GREATEST(cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated, 0)       AS cpu_room,
-        GREATEST(ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb, 0) AS ram_room,
+        GREATEST(ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb, 0) AS ram_room,
         GREATEST(disk_total_gb - disk_allocated_gb, 0)::float8                    AS disk_room,
         GREATEST(gpu_total - gpu_allocated, 0)::float8                            AS gpu_room,
         (extract(epoch from now() - last_heartbeat) < 30

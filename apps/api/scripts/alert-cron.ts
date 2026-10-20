@@ -683,13 +683,26 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // operator who widens the reserve must not have to remember a second knob
     // in a second process, because the cost of forgetting is a page that says
     // "add a host NOW" about a fleet that is placing fine.
+    //
+    // A host in a DEDICATED pool with an entry in
+    // overcommit.ram_alloc_ratio_by_pool is judged at that ratio instead, as
+    // the scheduler does (scheduler.ts ramAllocRatioSql). Read from the row the
+    // same way, and only an entry the config registry would accept (a number in
+    // [0.5, 4], never 'general') counts: anything else falls back to the global.
     ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(
-            GREATEST(ram_total_mb::float8 * (
-              SELECT COALESCE(
+            GREATEST(ram_total_mb::float8 * COALESCE(
+              (SELECT r FROM (
+                 SELECT CASE WHEN jsonb_typeof(value) = 'object'
+                              AND jsonb_typeof(value -> hosts.pool) = 'number'
+                             THEN (value ->> hosts.pool)::float8 END AS r
+                   FROM app_config
+                  WHERE key = 'overcommit.ram_alloc_ratio_by_pool') pr
+                WHERE hosts.pool <> 'general' AND r BETWEEN 0.5 AND 4.0),
+              (SELECT COALESCE(
                 (SELECT (value #>> '{}')::float8 FROM app_config
                   WHERE key = 'overcommit.ram_alloc_ratio'
                     AND jsonb_typeof(value) = 'number'),
-                ${cfg.ramAllocRatio}::float8)
+                ${cfg.ramAllocRatio}::float8))
             ) - ram_allocated_mb::float8, 0)
             / ${cfg.ramTightFreeMb}::float8)), 0)::int AS n
         FROM hosts

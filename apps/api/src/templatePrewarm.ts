@@ -37,7 +37,7 @@ import {
   diskOverProvisionGate,
   hostHealthGate,
   incomingRootfsCeiling,
-  ramAllocRatio,
+  ramAllocRatioSql,
   recentTemplateMaterialization,
 } from './scheduler';
 import { residencySql, onResidencyArrival } from './templateResidency';
@@ -190,7 +190,7 @@ export async function requestTemplateMaterialization(
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
            AND (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) >= ${cpu}
-           AND (${hosts.ramTotalMb} * ${ramAllocRatio()}::float8 - ${hosts.ramAllocatedMb}) >= ${ramMb}
+           AND (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.ramAllocatedMb}) >= ${ramMb}
            AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}
            AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
            AND ${hostHealthGate()}
@@ -801,7 +801,7 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
     ready_hosts AS MATERIALIZED (
       SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
              (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) AS cpu_free,
-             (${hosts.ramTotalMb} * ${ramAllocRatio()}::float8 - ${hosts.ramAllocatedMb}) AS ram_free,
+             (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
              (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) AS disk_free
         FROM ${hosts}
        WHERE ${hosts.state} = 'ready'

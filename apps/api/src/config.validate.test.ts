@@ -298,6 +298,10 @@ describe('the validation hook itself', () => {
       // one, a typo fell through to the defaults and looked applied.
       'limits.org_overrides',
       'limits.tiers',
+      // Per-pool RAM allocation ratio. Interpolated into the placement SQL of
+      // every host in the pool, so a non-number, an out-of-range ratio or a
+      // 'general' entry (which would fork the shared fleet's knob) is refused.
+      'overcommit.ram_alloc_ratio_by_pool',
       // A placement predicate input: the kernel an unreported host or unstamped
       // template is taken to stage. Anything that is not a kernel version would
       // fence every host off from every legacy template.

@@ -31,7 +31,7 @@ const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 test('scheduler candidate gate keeps every load-bearing exclusion', () => {
   const need: [RegExp, string][] = [
     [/state = 'ready'/, 'only place on ready hosts'],
-    [/\(ram_total_mb \* \$\{ramAllocRatio\(\)\}(::float8)? - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio (new placement only)'],
+    [/\(ram_total_mb \* \$\{ramAllocRatioSql\(\)\} - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio, per host pool (new placement only)'],
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],

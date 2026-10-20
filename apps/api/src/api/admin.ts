@@ -30,7 +30,7 @@ import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
-import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
+import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
@@ -1144,6 +1144,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COUNT(*) FILTER (WHERE COALESCE(price_per_hour_cents,0) = 0)::int AS hosts_unpriced,
              COALESCE(SUM(cpu_total),0)::bigint AS cpu_total,
              COALESCE(SUM(ram_total_mb),0)::bigint AS ram_total_mb,
+             -- RAM offered to new placement, each host at its own pool's ratio
+             -- (overcommit.ram_alloc_ratio_by_pool, else the global).
+             COALESCE(SUM(ram_total_mb * ${ramAllocRatioSql()}),0)::float8 AS ram_sellable_mb,
              COALESCE(SUM(disk_total_gb),0)::bigint AS disk_total_gb,
              COALESCE(SUM(price_per_hour_cents),0)::bigint AS priced_cents_hr
         FROM hosts WHERE state NOT IN ('lost','gone')
@@ -1167,7 +1170,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // numbers are reported — nominal for continuity, effective for decisions —
     // because the gap between them is the whole point: it is the fraction of the
     // machine the current host shape wastes on this workload.
-    const ramRatio = cfgNumber(K.RAM_ALLOC_RATIO);
+    // The fleet's EFFECTIVE ratio: sellable RAM over raw RAM, so a dedicated pool
+    // with its own ratio (overcommit.ram_alloc_ratio_by_pool) is weighted in by
+    // its size. With no per-pool entries this is exactly overcommit.ram_alloc_ratio.
+    const ramRatio = Number(cap.ram_total_mb ?? 0) > 0
+      ? Number(cap.ram_sellable_mb) / Number(cap.ram_total_mb)
+      : cfgNumber(K.RAM_ALLOC_RATIO);
     const [dem] = (await db.execute(sql`
       SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
              COUNT(*)::int AS n
@@ -1359,7 +1367,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // window matches the host-lost threshold — anything older is either
       // stale or already actioned by the failover path.
       db.execute(sql`
-        SELECT h.id, h.region, h.zone, h.family, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
+        SELECT h.id, h.region, h.zone, h.family, h.pool, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
                 h.disk_total_gb, h.disk_allocated_gb,
                 (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
@@ -1425,7 +1433,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
     const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
     const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
-    const allowance = allocationHeadroom(hostRows as any[], ramAllocRatio(), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
+    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
     const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);

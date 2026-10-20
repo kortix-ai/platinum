@@ -3,8 +3,8 @@
 
 import { db } from './db/client';
 import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
-import { and, eq, isNull, sql } from 'drizzle-orm';
-import { cfgNumber, cfgBool, K } from './config';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { cfgNumber, cfgBool, cfgJson, K, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
@@ -235,7 +235,7 @@ export async function placementExclusions(
   const tierArr = sql`ARRAY[${sql.join(tiers.map((t) => sql`${t}`), sql`, `)}]::text[]`;
   const rows = await dbOrTx.execute(sql`
     SELECT id AS host_id, ram_allocated_mb, pool,
-           ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 AS ram_limit_mb,
+           ram_total_mb * ${pinned ? sql`1::float8` : ramAllocRatioSql()} AS ram_limit_mb,
            CASE
              WHEN NOT (pool = ANY(${tierArr}))
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
@@ -253,7 +253,7 @@ export async function placementExclusions(
              WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
              ${req ? sql`
              WHEN cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
-             WHEN ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
+             WHEN ram_total_mb * ${pinned ? sql`1::float8` : ramAllocRatioSql()} - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
              WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
              WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
              WHEN ${!pinned} AND NOT (${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}) THEN 'disk_commitment_limit'
@@ -542,6 +542,52 @@ export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 // so on such hosts this reserve is the only memory defence and stands alone.
 export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 
+// PER-POOL RAM ratio (overcommit.ram_alloc_ratio_by_pool). A dedicated pool may
+// carry its own ratio; every other host — the general fleet always — uses the
+// global ramAllocRatio() above. EVERY place that computes a host's RAM
+// allocation ceiling (ram_total_mb × ratio) must go through ramAllocRatioSql()
+// in SQL or ramAllocRatioFor() in TS: placement, the atomic re-check,
+// reserveCapacity, residentStartFits, the exclusion report and the capacity
+// views all have to agree, or a host is offered work its own admission check
+// then refuses. scheduler.poolRamRatio.int.test.ts holds them to it.
+//
+// The map is re-read and re-checked per call (live-tunable like the global), and
+// an entry that is not a finite number in the registry bounds, or that names
+// 'general', is ignored rather than trusted: config validation refuses such a
+// write, this only keeps a hand-edited row from leaking into SQL.
+export function poolRamRatios(): Record<string, number> {
+  const raw = cfgJson<Record<string, unknown>>(K.RAM_ALLOC_RATIO_BY_POOL);
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [pool, v] of Object.entries(raw)) {
+    if (pool === GENERAL_POOL) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (v < POOL_RAM_RATIO_MIN || v > POOL_RAM_RATIO_MAX) continue;
+    out[pool] = v;
+  }
+  return out;
+}
+
+/** The RAM allocation ratio for a host in `pool` (TS twin of ramAllocRatioSql). */
+export function ramAllocRatioFor(pool: string | null | undefined): number {
+  const r = pool ? poolRamRatios()[pool] : undefined;
+  return r ?? ramAllocRatio();
+}
+
+/**
+ * SQL fragment: the effective RAM allocation ratio of the host row in scope, as
+ * float8. `pool` is that row's pool column (default: unqualified `pool`, for
+ * queries reading hosts unaliased). With no per-pool entries it renders exactly
+ * `<global>::float8`, so an empty map is today's SQL.
+ */
+export function ramAllocRatioSql(pool: SQL = sql`pool`): SQL {
+  const global = ramAllocRatio();
+  const entries = Object.entries(poolRamRatios());
+  if (!entries.length) return sql`${global}::float8`;
+  const whens = entries.map(([p, r]) => sql`WHEN ${p} THEN ${r}::float8`);
+  return sql`(CASE ${pool} ${sql.join(whens, sql` `)} ELSE ${global}::float8 END)`;
+}
+
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
 // more likely to win than a 10 GB-free host, but both get traffic. A pure
@@ -607,7 +653,7 @@ async function tryAllocateOnAnyHost(
         -- also carries CH RSS (~30-50 MiB/VM), page tables (~0.2%), virtiofsd and
         -- its virtio-fs page cache, so the real slice footprint runs above the
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
-        AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+        AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -823,8 +869,8 @@ async function tryAllocateOnAnyHost(
         ${hostInFlightDepth()} ASC,
         (
             power(GREATEST(
-              (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
-                / GREATEST(ram_total_mb * ${ramAllocRatio()}::float8, 1),
+              (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) * 100.0
+                / GREATEST(ram_total_mb * ${ramAllocRatioSql()}, 1),
               1)::float, 2)
           * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
           -- I/O-idle de-rating. A host stalled on disk I/O (high PSI io_pressure_pct —
@@ -857,7 +903,7 @@ async function tryAllocateOnAnyHost(
        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
-       AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+       AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -1260,7 +1306,7 @@ export async function reserveCapacity(
        -- saturated" at 63.5 of 63.6 GB raw, on a host a create would have filled
        -- to 82.7 GB (ram_alloc_ratio 1.3); measured memory peaked at 61%.
        AND ((ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
-            OR ((ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+            OR ((ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
                 AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()}))
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
@@ -1352,14 +1398,14 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
  */
 export function residentStartFits(
   h: { cpuTotal: number; cpuAllocated: number; ramTotalMb: number; ramAllocatedMb: number;
-       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown },
+       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown; pool?: string | null },
   box: { cpu: number; ramMb: number; diskGb: number },
 ): boolean {
   const memUsed = (h.metadata as any)?.mem_used_pct;
   const memUsedPct = memUsed == null ? 100 : Number(memUsed);   // missing reads as full, like the SQL
   const cpuOk = h.cpuTotal * cpuAllocRatio() - h.cpuAllocated >= box.cpu;
   const ramOk = h.ramTotalMb - h.ramAllocatedMb >= box.ramMb
-    || (h.ramTotalMb * ramAllocRatio() - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
+    || (h.ramTotalMb * ramAllocRatioFor(h.pool) - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
   const diskOk = h.diskTotalGb - h.diskAllocatedGb >= box.diskGb;
   return cpuOk && ramOk && diskOk;
 }

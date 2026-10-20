@@ -11,7 +11,7 @@
 // where the others run; a full host refuses the create rather than split it.
 import { sql } from 'drizzle-orm';
 import { hosts, sandboxes } from './db/schema';
-import { hostRunnerKindGate, ramAllocRatio } from './scheduler';
+import { hostRunnerKindGate, ramAllocRatioSql } from './scheduler';
 
 /** States in which a cell's celld runs, or is about to. A stopped cell holds no lease. */
 const LIVE = ['provisioning', 'starting', 'running', 'resuming', 'restoring', 'migrating'];
@@ -40,7 +40,7 @@ export async function roomiestCellHost(dbOrTx: any): Promise<string | null> {
     SELECT id FROM ${hosts}
      WHERE state = 'ready' AND extract(epoch from now() - last_heartbeat) < 60
        AND ${hostRunnerKindGate('cell')}
-     ORDER BY ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb DESC, id
+     ORDER BY ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb DESC, id
      LIMIT 1
   `)) as any[];
   return (rows[0]?.id as string | undefined) ?? null;
