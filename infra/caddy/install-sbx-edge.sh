@@ -163,6 +163,11 @@ mkdir -p "$CONF"
 	reverse_proxy 127.0.0.1:3000 {
 		header_up X-Real-IP {remote_host}
 		header_up Host      {host}
+		# Defence in depth: the CP→host-edge route hint is a signed credential
+		# the CP builds itself; a client must never supply one. The CP strips and
+		# re-signs it (sandboxProxy.ts), but drop it at the front door too.
+		header_up -X-Pt-Route
+		header_up -X-Pt-Route-Sig
 		transport http {
 			versions                1.1
 			dial_timeout            5s
