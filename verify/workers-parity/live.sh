@@ -55,6 +55,17 @@ claims --run "$RUN"
 MARKER=$(node "$HERE/run.mjs" "$URL" --token "$TOKEN" --run "$RUN" --only persist-write | sed -n 's/^ *marker: //p')
 [ -n "$MARKER" ] || { echo "  FAIL no durability marker was written"; FAILED=1; }
 
+echo "== redeploy: celld reads the active version's manifest back through the endpoint"
+# Every first deploy of a script writes and never reads; a redeploy is the
+# first GET of an object through /v1/worker-storage. It failed on dev for two
+# reasons the first deploy could not show (no Content-Length from a streamed
+# body; Caddy and Cloudflare re-encoding the answer).
+if pt worker deploy "$HERE/app" --name "$W" -q; then
+  echo "  PASS redeploy  a second deploy of the same script read its manifest back"
+else
+  echo "  FAIL redeploy  pt worker deploy of an existing script failed"; FAILED=1
+fi
+
 echo "== stop + start: the host hands off first, then a cold boot reads the cell back"
 pt sandbox stop "$SB" -q
 wait_state stopped 120
