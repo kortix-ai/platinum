@@ -58,7 +58,7 @@ export async function decodeRouteHint(
   hintB64: string | null,
   sigB64u: string | null,
   expectShortId: string,
-  opts: { secret: string; nowMs?: number; maxAgeMs: number },
+  opts: { secret: string; nowMs?: number; maxAgeMs: number; requireIat?: boolean },
 ): Promise<HintPayload | null> {
   if (!hintB64 || !sigB64u) return null;
   if (!(await verifyHintSig(hintB64, sigB64u, opts.secret))) return null;
@@ -69,5 +69,13 @@ export async function decodeRouteHint(
   if (j.id.replace(/^sbx_/i, '').toLowerCase() !== expectShortId) return null;
   // 2. expiry (only when stamped; see module note on mixed-version rollout)
   if (typeof j.iat === 'number' && (opts.nowMs ?? Date.now()) - j.iat * 1000 > opts.maxAgeMs) return null;
+  // 3. strict mode: refuse an unstamped hint. A hint issued before the CP
+  //    stamped iat can never expire, and host binding alone does not stop it
+  //    being replayed against its own Host after that sandbox's internal IP has
+  //    been recycled. Off by default so an edge never runs ahead of its CP into
+  //    an outage; turn it on (EDGE_HINT_REQUIRE_IAT=1) once both are on a
+  //    stamping build. Rotating EDGE_HINT_SECRET kills the same hints, at the
+  //    cost of a coordinated CP + host change.
+  if (opts.requireIat && typeof j.iat !== 'number') return null;
   return j;
 }

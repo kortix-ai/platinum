@@ -28,7 +28,7 @@ const base = (over: Partial<HintPayload> = {}): Partial<HintPayload> => ({
   iat: Math.floor(Date.now() / 1000), ...over,
 });
 
-const decode = (b64: string | null, sig: string | null, shortId: string, over: { nowMs?: number; maxAgeMs?: number } = {}) =>
+const decode = (b64: string | null, sig: string | null, shortId: string, over: { nowMs?: number; maxAgeMs?: number; requireIat?: boolean } = {}) =>
   decodeRouteHint(b64, sig, shortId, { secret: SECRET, maxAgeMs: 5 * 60 * 1000, ...over });
 
 describe('a well-formed, current hint for the right Host', () => {
@@ -79,6 +79,27 @@ describe('the hint expires', () => {
     expect(await decode(b, s, SHORT)).not.toBeNull();
   });
   test('ROLLOUT: a hint with no iat (older CP) is still accepted — only the signature and Host bind it', async () => {
+    const p = base(); delete p.iat;
+    const [b, s] = await sign(p);
+    expect(await decode(b, s, SHORT)).not.toBeNull();
+  });
+});
+
+describe('strict mode (EDGE_HINT_REQUIRE_IAT=1)', () => {
+  // A hint issued before the CP stamped iat never expires, and host binding
+  // does not stop a replay against its OWN Host once that sandbox's internal IP
+  // is recycled. Strict mode is the switch that retires those hints without
+  // rotating EDGE_HINT_SECRET.
+  test('an unstamped hint is refused', async () => {
+    const p = base(); delete p.iat;
+    const [b, s] = await sign(p);
+    expect(await decode(b, s, SHORT, { requireIat: true })).toBeNull();
+  });
+  test('a stamped, current hint is still accepted', async () => {
+    const [b, s] = await sign(base());
+    expect(await decode(b, s, SHORT, { requireIat: true })).not.toBeNull();
+  });
+  test('it is off by default, so an edge ahead of its CP keeps serving', async () => {
     const p = base(); delete p.iat;
     const [b, s] = await sign(p);
     expect(await decode(b, s, SHORT)).not.toBeNull();

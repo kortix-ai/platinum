@@ -91,13 +91,18 @@ const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
 // it is enforced only when the hint carries an `iat` (an older CP omits it, so
 // a mixed-version fleet keeps working — see buildRouteHint on the CP side).
 const HINT_MAX_AGE_MS = Number.parseInt(process.env.EDGE_HINT_MAX_AGE_MS ?? String(5 * 60 * 1000));
+// Refuse hints with no issue time (routeHint.ts, check 3). Only once the CP that
+// signs this host's hints stamps iat — otherwise every preview here would 404.
+const HINT_REQUIRE_IAT = process.env.EDGE_HINT_REQUIRE_IAT === '1';
 
 // Decode + verify a CP-supplied hint header. Returns null if missing or invalid.
 // The decode, signature, Host-binding and expiry checks live in routeHint.ts so
 // they are unit-testable; `expectShortId` is the shortId parsed from the
 // request's Host, which the hint's id must match.
 async function routeFromHint(hintB64: string | null, sigB64u: string | null, expectShortId: string): Promise<Route | null> {
-  const j = await decodeRouteHint(hintB64, sigB64u, expectShortId, { secret: HINT_SECRET, maxAgeMs: HINT_MAX_AGE_MS });
+  const j = await decodeRouteHint(hintB64, sigB64u, expectShortId, {
+    secret: HINT_SECRET, maxAgeMs: HINT_MAX_AGE_MS, requireIat: HINT_REQUIRE_IAT,
+  });
   if (!j) return null;
   return {
     fullId: j.id,
