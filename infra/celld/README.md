@@ -481,11 +481,14 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
   value that differs per cell — a session id, a token — needs its own Worker, or the
   request.
 - **Container images ride the deploy, whole.** `celld deploy` uploads each image as one
-  `deploy/images/<key>.tar` PUT, and the control plane's endpoint sits behind Cloudflare,
-  which refuses a large request body before it reaches the origin (measured on api-dev,
-  2026-10-19: 120 MB → 413 from Cloudflare, 90 MB passes). So `pt worker deploy` of an
-  image above ~100 MB fails at the upload; the Sandbox SDK's 225 MB image is one. Under it
-  (the Containers example's python:3.12-alpine) it works end to end.
+  `deploy/images/<key>.tar` PUT. Cloudflare refuses a request body over ~100 MB (api-dev,
+  2026-10-19: 120 MB → 413, 90 MB passes), and the API listener one over 128 MiB, so an
+  image deploys only through `PT_WORKER_STORAGE_URL` and its own listener
+  (`PT_WORKER_STORAGE_PORT`, up to 5 GiB). Through them on dev (2026-10-21) the Sandbox
+  SDK example's image (`cloudflare/sandbox:0.12.9`, a 593 MB tar) uploaded in 18 s with the
+  CP's memory flat. A cell's first `exec` took 28 s, loading the image and starting the
+  container, then 0.3 s; files, a background server and a second sandbox all worked.
+  An environment without the two still fails above ~100 MB at the upload.
 - **Reads through the endpoint carry their length.** celld's S3 client refuses a GET
   with no `Content-Length`, and Bun sends a streamed body chunked whatever header is set.
   So the endpoint reads a body of up to 64 MiB whole (every `celld deploy` reads the
