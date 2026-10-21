@@ -40,7 +40,7 @@ is used only from that date: the end of its subprocessor notice.
 
 ## Price and metering
 
-- One fixed price per model in µ$ per 1M tokens (`price`: input, cached input, output), whichever upstream serves: the most expensive step of its chain, so no failover path loses money. DeepSeek V4.1 Flash $0.20 / $0.03 / $0.65; GLM 5.3 Flash $0.15 / $0.05 / $0.50 (2026-10-21). The caller never sees which upstream served or where.
+- One fixed price per model in µ$ per 1M tokens (`price`: input, cached input, output), whichever upstream serves: the model maker's standard list price, one price at all hours, zero data retention guaranteed. DeepSeek V4.1 Flash $0.30 / $0.006 / $1.20; GLM 5.3 Flash $0.15 / $0.03 / $0.50 (2026-10-21; market reference: Together, Fireworks, Cloudflare, Azure, Zen, Z.ai). No fp4 or promotional endpoints in any pool. The caller never sees which upstream served or where.
 - `billing_events` rows: `event_type 'inference.tokens'`, size classes
   `input_mtok`, `cached_input_mtok`, `output_mtok` (divisor 1M in
   `USAGE_DIVISORS`), `storage_tier` = public model id.

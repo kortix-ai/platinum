@@ -120,8 +120,8 @@ dbTest('a named model meters per-1M-token rows at its own price', async () => {
   expect(res.status).toBe(200);
   const body = await res.json() as any;
   expect(body.model).toBe('deepseek-v4.1-flash');
-  // 11 in at $0.20/M + 7 out at $0.65/M.
-  expect(body.usage.cost).toBeCloseTo((11 * 0.2 + 7 * 0.65) / 1e6, 12);
+  // 11 in at $0.30/M + 7 out at $1.20/M.
+  expect(body.usage.cost).toBeCloseTo((11 * 0.3 + 7 * 1.2) / 1e6, 12);
   let be: Record<string, { units?: number }> = {};
   for (let i = 0; i < 50 && !be['inference.tokens/input_mtok']; i++) {
     be = (await getOrgUsage(org, 0)).by_event as any;
@@ -132,17 +132,17 @@ dbTest('a named model meters per-1M-token rows at its own price', async () => {
   const rows = await pg!`SELECT size_class, quantity::int AS q, unit_price_micros::int AS p, storage_tier FROM billing_events
     WHERE org_id = ${org} AND size_class LIKE '%_mtok' ORDER BY size_class`;
   expect(rows.map((r: any) => [r.size_class, r.q, r.p, r.storage_tier])).toEqual([
-    ['input_mtok', 11, 200_000, 'deepseek-v4.1-flash'],
-    ['output_mtok', 7, 650_000, 'deepseek-v4.1-flash'],
+    ['input_mtok', 11, 300_000, 'deepseek-v4.1-flash'],
+    ['output_mtok', 7, 1_200_000, 'deepseek-v4.1-flash'],
   ]);
-  // round(11 * 200_000 / 1e6) + round(7 * 650_000 / 1e6) = 2 + 5 µ$.
+  // round(11 * 300_000 / 1e6) + round(7 * 1_200_000 / 1e6) = 3 + 8 µ$.
   for (let i = 0; i < 50; i++) {
     const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
     if (Number(p?.accrued_micros) !== Number(before?.accrued_micros ?? 0)) break;
     await Bun.sleep(50);
   }
   const [after] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
-  expect(Number(after?.accrued_micros) - Number(before?.accrued_micros ?? 0)).toBe(7);
+  expect(Number(after?.accrued_micros) - Number(before?.accrued_micros ?? 0)).toBe(11);
 });
 
 // The dashboard's per-model usage reads the same rows the meter just wrote.
@@ -152,9 +152,9 @@ dbTest('GET /usage reports per-model tokens, requests and cost', async () => {
   const body = await res.json() as any;
   expect(body.days).toBe(7);
   const ds = body.models.find((m: any) => m.model === 'deepseek-v4.1-flash');
-  // One named-model request above: 11 in at $0.15/M, 7 out at $0.60/M.
+  // One named-model request above: 11 in at $0.30/M, 7 out at $1.20/M.
   expect(ds).toMatchObject({ requests: 1, input_tokens: 11, cached_input_tokens: 0, output_tokens: 7 });
-  expect(ds.cost_usd).toBeCloseTo((11 * 0.15 + 7 * 0.6) / 1e6, 9);
+  expect(ds.cost_usd).toBeCloseTo((11 * 0.3 + 7 * 1.2) / 1e6, 9);
   // GPU-box tokens (per-token classes) are reported under their model too.
   expect(body.models.find((m: any) => m.model === 'm')?.input_tokens).toBeGreaterThan(0);
 });
