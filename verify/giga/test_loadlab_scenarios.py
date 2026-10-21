@@ -223,6 +223,49 @@ class ComparisonEligibilityTests(unittest.TestCase):
                 self.assertFalse(result["eligible"], result)
                 self.assertTrue(result["side_by_side"])
 
+    def test_claimed_duration_cannot_hide_short_or_inconsistent_stress_timestamps(self):
+        for end in (110, 450):
+            with self.subTest(end=end):
+                run = passing_receipt("bad-window")
+                run["summary"]["evidence"]["window"]["end"] = end
+                result = scenarios.comparison_eligibility([passing_receipt(), run])
+                self.assertFalse(result["eligible"], result)
+                self.assertIn("incomplete_evidence", self.codes(result))
+                self.assertEqual(result["run_ids"], ["a", "bad-window"])
+
+    def test_recovery_inside_stress_cannot_be_qualified_as_post_load(self):
+        run = passing_receipt("overlapping")
+        run["summary"]["evidence"]["recovery"]["window"] = [110, 230]
+        run["summary"]["recovery"]["window"] = [110, 230]
+        result = scenarios.comparison_eligibility([passing_receipt(), run])
+        self.assertFalse(result["eligible"], result)
+        self.assertIn("incomplete_evidence", self.codes(result))
+        self.assertFalse(result["statistical_performance_win"])
+
+    def test_nonfinite_running_or_recovery_time_does_not_bypass_completeness(self):
+        for field in ("running", "recovery_end"):
+            with self.subTest(field=field):
+                run = passing_receipt("nonfinite")
+                if field == "running":
+                    run["summary"]["running_s"] = float("nan")
+                else:
+                    run["summary"]["evidence"]["recovery"]["window"][1] = float("nan")
+                    run["summary"]["recovery"]["window"][1] = float("nan")
+                result = scenarios.comparison_eligibility([passing_receipt(), run])
+                self.assertFalse(result["eligible"], result)
+                self.assertIn("incomplete_evidence", self.codes(result))
+
+    def test_recovery_can_start_at_the_stress_end_without_an_invented_idle_gap(self):
+        run = passing_receipt("handoff")
+        start = run["summary"]["evidence"]["window"]["end"]
+        window = [start, start + run["spec"]["recovery_s"]]
+        run["summary"]["recovery"]["window"] = window
+        run["summary"]["evidence"]["recovery"]["window"] = window
+        result = scenarios.comparison_eligibility([passing_receipt(), run])
+        self.assertTrue(result["eligible"], result["reasons"])
+        self.assertFalse(result["statistical_performance_win"])
+        self.assertFalse(result["causal_performance_win"])
+
     def test_missing_actual_spec_is_not_inferred_from_a_known_scenario(self):
         b = passing_receipt("b")
         b.pop("spec")

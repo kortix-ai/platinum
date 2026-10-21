@@ -201,6 +201,13 @@ def _positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
+def _interval_seconds(start, end):
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+               and math.isfinite(value) and value >= 0 for value in (start, end)):
+        return None
+    return end - start if end > start else None
+
+
 def _workflow_proven(wf, grades, required):
     outcomes = wf.get("outcomes") or {}
     repetitions = wf.get("repetitions") or []
@@ -232,12 +239,18 @@ def _complete_reasons(run):
         problems.append("partial, interrupted, confounded or incomplete run")
     if summary.get("verdict_reasons"):
         problems.append("recorded verdict reasons are not empty")
-    if summary.get("running_s", 0) + .5 < spec.get("duration_s", 0):
+    running_s = summary.get("running_s")
+    if not _positive(running_s) or running_s + .5 < spec.get("duration_s", 0):
         problems.append("requested running window is incomplete")
     if evidence.get("version") != 1:
         problems.append("missing or unsupported versioned evidence")
     window = evidence.get("window") or {}
-    if not _positive(window.get("duration_s")) or window["duration_s"] + .5 < spec.get("duration_s", 0):
+    measured_s = _interval_seconds(window.get("start"), window.get("end"))
+    declared_s = window.get("duration_s")
+    if (measured_s is None or not _positive(declared_s)
+            or measured_s + .5 < spec.get("duration_s", 0)
+            or declared_s + .5 < spec.get("duration_s", 0)
+            or abs(measured_s - declared_s) > .5):
         problems.append("missing or incomplete measured running window")
     cleanup = summary.get("after_exit") or summary.get("cleanup") or {}
     sweeps = [summary.get("cleanup") or {}, summary.get("after_exit") or {}]
@@ -292,12 +305,14 @@ def _complete_reasons(run):
                 or recorded_recovery.get("worker_errors") or not recorded_recovery.get("shutdown_verified")):
             problems.append("saved recovery outcome is missing/nonpassing despite any passing evidence snapshot")
         recovery_window = recovery.get("window") or []
+        recovery_s = (_interval_seconds(*recovery_window)
+                      if isinstance(recovery_window, (list, tuple)) and len(recovery_window) == 2 else None)
         if (recovery.get("requested_s") != spec["recovery_s"]
                 or recovery.get("availability") != "observed" or recovery.get("verdict") != "PASS"
                 or not recovery.get("shutdown_verified") or recovery.get("verdict_reasons")
                 or recovery.get("worker_errors")
-                or len(recovery_window) != 2
-                or recovery_window[1] - recovery_window[0] + .5 < spec["recovery_s"]):
+                or recovery_s is None or recovery_s + .5 < spec["recovery_s"]
+                or measured_s is None or recovery_window[0] < window["end"]):
             problems.append("recovery evidence is missing/incomplete/nonpassing or generators did not stop")
         for cid in spec.get("checks", []):
             check = (recovery.get("checks") or {}).get(cid) or {}
