@@ -63,9 +63,10 @@ function notOperatorKey(key: string): string {
   return `unknown config key: ${key}`;
 }
 
-// The event types of the egress, template build and snapshot meters: priced
-// at the rate each settlement stamped, so the P&L sums them as they are.
-const meterEventTypes = () => sql.raw(`'sandbox.egress','template.build','sandbox.snapshot'`);
+// The event types of the egress, template build, snapshot and inference
+// meters: priced at the rate each settlement stamped, so the P&L sums them as
+// they are. Inference was missing: its revenue never reached the P&L.
+const meterEventTypes = () => sql.raw(`'sandbox.egress','template.build','sandbox.snapshot','inference.tokens'`);
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and

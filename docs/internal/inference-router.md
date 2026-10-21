@@ -47,6 +47,17 @@ is used only from that date: the end of its subprocessor notice.
 - The debit's settlement metadata carries `upstream`, `attempts` and
   `upstreamCostMicros`. Every served request also logs one line:
   `[inference] served org=… model=… upstream=… charge_micros=… upstream_cost_micros=…`.
+- A served response that never reported usage (a caller aborting a stream
+  before the final usage chunk, an upstream error mid-stream, an upstream that
+  omits usage) is billed once from an estimate: about 4 characters per token,
+  input from the request, output from what was actually delivered. The
+  settlement metadata and the log carry `estimated: true`.
+- Billing works like every other meter once an org is enforced: credits are
+  debited the exact µ$ once (credit_ledger key `inference:<row id>`), the
+  period accruals feed org and per-member spend limits (an API key bills its
+  creator), auto-topup and the trial credit apply, `/v1/billing/usage` and the
+  billing page list input / cached / output tokens, and the admin P&L counts the
+  revenue. Internal orgs (`metadata.internal`) are never debited.
 - The spend gate (402 on an empty wallet in an enforced org) runs before any
   upstream call. Inference POSTs are exempt from the org write rate limit and
   from the audit safety net.

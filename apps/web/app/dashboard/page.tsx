@@ -6945,6 +6945,12 @@ const USAGE_RESOURCES = [
   { match: k => k === 'template.build/build_seconds', label: 'Template builds', unit: 'minutes', qty: u => u / 60 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
+  // Inference: tokens against a per-1M price (named models), or per token (the GPU box).
+  { match: k => k === 'inference.tokens/input_mtok',        label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'Inference · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_mtok',       label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_tokens',      label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_tokens',     label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
   // Volume lines already carry GiB-hours.
   { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
   { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },

@@ -316,7 +316,31 @@ const STREAM_PEEK_MAX_CHARS = 64 * 1024;
 type Reader = ReadableStreamDefaultReader<Uint8Array>;
 type ReadResult = Awaited<ReturnType<Reader['read']>>;
 
-type Settled = { tokens: TokenCounts; chargeMicros: number; upstreamCostMicros: number };
+type Settled = { tokens: TokenCounts; chargeMicros: number; upstreamCostMicros: number; estimated?: boolean };
+
+// A served response that never reported usage (the caller aborted a stream
+// before the final usage chunk, an upstream error mid-stream, an upstream that
+// omits usage) still cost tokens. It is billed once from an estimate: about 4
+// characters per token, input from the request, output from what was actually
+// delivered. Flagged `estimated` in the settlement metadata and the log.
+const CHARS_PER_TOKEN = 4;
+export const promptChars = (body: Record<string, any>) =>
+  JSON.stringify(body.messages ?? '').length + (body.tools ? JSON.stringify(body.tools).length : 0);
+/** Characters of model output in one choice delta or message. */
+function outputChars(part: any): number {
+  if (!part || typeof part !== 'object') return 0;
+  let n = 0;
+  for (const k of ['content', 'reasoning_content', 'reasoning']) if (typeof part[k] === 'string') n += part[k].length;
+  if (Array.isArray(part.tool_calls)) for (const t of part.tool_calls) n += String(t?.function?.name ?? '').length + String(t?.function?.arguments ?? '').length;
+  return n;
+}
+function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: number, outChars: number): Settled | null {
+  const s = settleUsage({
+    prompt_tokens: Math.ceil(inChars / CHARS_PER_TOKEN),
+    completion_tokens: Math.ceil(outChars / CHARS_PER_TOKEN),
+  }, model, req);
+  return s && { ...s, estimated: true };
+}
 
 /** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
 function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
@@ -365,10 +389,12 @@ function meterRouted(orgId: string, userId: string | null, model: InferenceModel
   ], {
     upstream: req.upstream, attempts, inputTokens: s.tokens.input, cachedInputTokens: s.tokens.cachedInput,
     outputTokens: s.tokens.output, upstreamCostMicros: Math.round(s.upstreamCostMicros),
+    ...(s.estimated ? { estimated: true } : {}),
   }).catch((e) => console.error(`[inference] token metering failed org=${orgId}: ${(e as Error)?.message ?? e}`));
   console.log(`[inference] served org=${orgId} model=${model.id} upstream=${req.upstream} attempts=${attempts} `
     + `in=${s.tokens.input} cached=${s.tokens.cachedInput} out=${s.tokens.output} `
-    + `charge_micros=${s.chargeMicros.toFixed(3)} upstream_cost_micros=${s.upstreamCostMicros.toFixed(3)}`);
+    + `charge_micros=${s.chargeMicros.toFixed(3)} upstream_cost_micros=${s.upstreamCostMicros.toFixed(3)}`
+    + (s.estimated ? ' estimated=true' : ''));
 }
 
 /**
@@ -418,17 +444,20 @@ async function peekFirstFrame(reader: Reader, signal: AbortSignal):
  */
 function relayStream(reader: Reader, peeked: Uint8Array[],
   pending: Promise<ReadResult> | null, stripUsage: boolean,
-  model: InferenceModel, req: UpstreamRequest, responseId: string, onSettled: (s: Settled) => void): ReadableStream<Uint8Array> {
+  model: InferenceModel, req: UpstreamRequest, responseId: string, inChars: number,
+  onSettled: (s: Settled) => void): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   const SEP = /\r?\n\r?\n/;
   let tail = '';
   let settled: Settled | null = null;
+  let outChars = 0;
   let reported = false;
   const report = () => {
     if (reported) return;
     reported = true;
-    if (settled) onSettled(settled);
+    const s = settled ?? estimatedSettle(model, req, inChars, outChars);
+    if (s) onSettled(s);
   };
   const queue = [...peeked];
   // One SSE event → the text to forward, or null to drop it.
@@ -443,6 +472,7 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
     try { j = JSON.parse(data); } catch { return event; }
     const s = rewriteObject(j, model, req, responseId);
     if (s) settled = s;
+    if (Array.isArray(j?.choices)) for (const choice of j.choices) outChars += outputChars(choice?.delta);
     if (stripUsage && j?.usage && Array.isArray(j.choices) && j.choices.length === 0) return null;
     return `data: ${JSON.stringify(j)}`;
   };
@@ -581,7 +611,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
         console.warn(`[inference] ${model.id} upstream=${req.upstream} error frame ${peek.error.status}, failing over`);
         continue;
       }
-      const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req, responseId,
+      const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req, responseId, promptChars(body),
         (s) => meterRouted(orgId, userId, model, req, s, attempts));
       return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
     }
@@ -595,7 +625,9 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       last = { status: Number(j.error.code) >= 400 ? Number(j.error.code) : 502, body: text };
       continue;
     }
-    const s = rewriteObject(j, model, req, responseId);
+    const s = rewriteObject(j, model, req, responseId)
+      ?? estimatedSettle(model, req, promptChars(body),
+        (Array.isArray(j?.choices) ? j.choices : []).reduce((n: number, c: any) => n + outputChars(c?.message), 0));
     if (s) meterRouted(orgId, userId, model, req, s, attempts);
     return c.json(j, 200);
   }
