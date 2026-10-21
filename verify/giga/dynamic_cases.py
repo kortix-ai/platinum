@@ -40,6 +40,8 @@ MUTATIONS = ("append", "shrink", "overwrite_middle", "sparse_extend", "rename", 
 JOURNEYS = ("stop_start", "fork", "restore", "clone", "restore_cycle", "clone_cycle")
 RESPONSE_WINDOWS = {"create": 180, "snapshot": 240, "fork": 240, "clone": 240,
                     "restore": 240, "stop": 180, "start": 180}
+_MUTATION_PAYLOAD = b"\x00append\r\n" + "雪".encode()
+_CLONE_DIVERGENCE_PAYLOAD = b"\xffsnapshot\r\n\x00"
 
 
 def _hash(value):
@@ -199,13 +201,16 @@ def _semantic_inputs(family, params):
                     "delete_recreate": [_mutation_spec("delete_recreate")]}[params["sequence"]]
         value["operations"] = ["write_0600", "verify", *sequence, {"chmod": params["mode"]}, "verify"]
     else:
-        value["operations"] = ["write", "verify", params["journey"],
+        prefix = ["write", "verify"]
+        if params["journey"] in ("clone", "clone_cycle"):
+            prefix += ["snapshot", _mutation_spec("overwrite_middle", payload=_CLONE_DIVERGENCE_PAYLOAD)]
+        value["operations"] = [*prefix, params["journey"],
                                _mutation_spec(params["mutation"]), "verify_isolation"]
     return value
 
 
-def _mutation_spec(mutation):
-    suffix = (b"\x00append\r\n" + "雪".encode()).hex()
+def _mutation_spec(mutation, *, payload=_MUTATION_PAYLOAD):
+    suffix = payload.hex()
     return {"append": {"append_hex": suffix}, "shrink": {"truncate": 0},
             "overwrite_middle": {"offset": 3, "write_hex": suffix},
             "sparse_extend": {"gap_zeros": 4097, "write_hex": "5a"},
@@ -555,6 +560,12 @@ class OwnedFixture:
             self.identity_failure = "ownership_response_identity"
             self.quarantined = True
             raise Mismatch(self.identity_failure)
+        if pending["kind"] in ("fork", "clone") and (
+                not isinstance(pending.get("known_snapshot"), str)
+                or not pending["known_snapshot"].startswith("snap_")):
+            self.identity_failure = "snapshot_response_identity"
+            self.quarantined = True
+            raise Mismatch(self.identity_failure)
         while True:
             actual = self.recover_operation(pending)
             if actual is not None:
@@ -842,12 +853,12 @@ def _seed(fixture, sid, encoding, path="plain.bin", size=4097, mode=0o640):
     return manifest
 
 
-def _mutate(fixture, sid, manifest, mutation):
+def _mutate(fixture, sid, manifest, mutation, *, payload=_MUTATION_PAYLOAD):
     expected = copy.deepcopy(manifest)
     rel = next(p for p, e in expected.items() if e["kind"] == "file")
     old = expected[rel]["data"]
     path = fixture.root + "/" + rel
-    suffix = b"\x00append\r\n" + "雪".encode()
+    suffix = payload
     prefix = "import json,os\n" + f"path={path!r}\n"
     if mutation == "append":
         source = f"with open(path,'ab',buffering=0) as f: f.write({suffix!r}); os.fsync(f.fileno())\n"
@@ -897,6 +908,12 @@ def _ranges(fixture, sid, params):
                        expected={"http": 206, "offset": offset, "limit": limit, "body": _content_summary(expected),
                                  "x-total-bytes": str(n), "x-pt-eof": str(offset + len(expected) >= n).lower()},
                        observed={"http": code, "body": _content_summary(body), "headers": _header_summary(headers)})
+    if code == 206 and (headers.get("content-length") not in (None, str(len(expected)))
+                       or headers.get("x-pt-mode") != f"{manifest['plain.bin']['mode']:o}"):
+        raise Mismatch("range_headers", operation="range",
+                       expected={"content-length_if_present": str(len(expected)),
+                                 "x-pt-mode": f"{manifest['plain.bin']['mode']:o}"},
+                       observed={"http": code, "headers": _header_summary(headers)})
     fixture.metrics["verified_checkpoints"] += 1
     fixture.metrics["verified_bytes"] += len(expected)
 
@@ -925,10 +942,11 @@ def _execution(fixture, sid, params):
     command = "GIGA_DYNAMIC_VALUE=" + shlex.quote(env) + " python3 -c " + shlex.quote(source)
     code, body, _ = fixture.bound.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": command, "timeout_ms": 10000})
     value = (body.get("result") or body) if isinstance(body, dict) else {}
-    if code != 200 or value.get("exit_code", value.get("exitCode")) != params["exit_code"]:
+    exit_code = value.get("exit_code", value.get("exitCode"))
+    if code != 200 or type(exit_code) is not int or exit_code != params["exit_code"]:
         raise Mismatch("exec_exit", operation="exec", expected={"http": 200, "exit_code": params["exit_code"]},
                        observed={"http": code, "code": _error_code(body) if code >= 400 else None,
-                                 "exit_code": _exit_summary(value.get("exit_code", value.get("exitCode")))})
+                                 "exit_code": _exit_summary(exit_code)})
     # invm-agent's resp uses omitempty for stdout/stderr, not for exit_code.
     # Default only absent fields: null, wrong types and any lost nonempty bytes fail.
     actual_stdout, actual_stderr = value.get("stdout", ""), value.get("stderr", "")
@@ -961,9 +979,14 @@ def _snapshots(fixture, sid, params):
             fixture.cycle(sid)
             fixture.verify(sid, original)
         return
+    # A named clone must prove historical bytes, not merely copy the live head.
+    # Use distinct same-size bytes so even a later overwrite_middle changes the
+    # parent again, exercising both post-clone isolation directions.
+    parent_before_branch = _mutate(fixture, sid, original, "overwrite_middle",
+                                  payload=_CLONE_DIVERGENCE_PAYLOAD) if snap else original
     child = fixture.branch(sid, "fork" if journey == "fork" else "clone", snap)
     fixture.verify(child, original)
-    changed_parent = _mutate(fixture, sid, original, params["mutation"])
+    changed_parent = _mutate(fixture, sid, parent_before_branch, params["mutation"])
     fixture.verify(child, original)  # Parent writes must not leak into the branch.
     changed_child = _mutate(fixture, child, original, "append" if params["mutation"] != "append" else "shrink")
     fixture.verify(sid, changed_parent)  # Child writes must not leak into the parent.

@@ -178,6 +178,10 @@ class LocalPlatform:
                     output["stdout"] = None
                 elif self.fault == "missing_exit":
                     output.pop("exit_code")
+                elif self.fault == "boolean_exit":
+                    output["exit_code"] = bool(result.returncode)
+                elif self.fault == "float_exit":
+                    output["exit_code"] = float(result.returncode)
             return 200, {"result": output}, {}
         if operation in ("stop", "start"):
             self.states[sid] = "stopped" if operation == "stop" else "running"
@@ -194,7 +198,8 @@ class LocalPlatform:
         if operation == "snapshots":
             if method == "DELETE":
                 self.deleted_snapshots.append((sid, parts[4]))
-                self.snaps.pop((sid, parts[4]), None)
+                if self.fault != "snapshot_delete_noop":
+                    self.snaps.pop((sid, parts[4]), None)
                 return 204, b"", {}
             return 200, [{"id": snap, "sandboxId": box} for box, snap in self.snaps if box == sid], {}
         if operation == "restore":
@@ -213,12 +218,17 @@ class LocalPlatform:
                 shutil.copytree(self.disks[sid], destination)
                 self.snaps[(sid, snap)] = destination
             source = self.snaps[(sid, snap)] if snap else self.disks[sid]
+            if operation == "clone" and self.fault == "clone_live_head":
+                source = self.disks[sid]
             child = self.new_box(self.disks[sid] if self.fault == "alias" else source,
                                  alias=self.fault == "alias",
                                  metadata={"forkedFrom" if operation == "fork" else "clonedFrom": sid,
                                            "snapshotId": snap})
-            return 201, {"id": self.wrong_ids.get(operation, child),
-                         "snapshot_id": self.wrong_ids.get(operation + "_snapshot", snap)}, {}
+            value = {"id": self.wrong_ids.get(operation, child),
+                     "snapshot_id": self.wrong_ids.get(operation + "_snapshot", snap)}
+            if operation == "fork" and self.fault == "missing_fork_snapshot":
+                value.pop("snapshot_id")
+            return 201, value, {}
         if operation == "files":
             path = self.path(sid, query["path"][0])
             if method == "PUT":
@@ -249,6 +259,10 @@ class LocalPlatform:
                 headers.update({"x-total-bytes": str(total), "x-pt-eof": str(offset + len(value) >= total).lower()})
                 if self.fault in ("eof", "chunked_eof"):
                     headers["x-pt-eof"] = "false" if headers["x-pt-eof"] == "true" else "true"
+                if self.fault == "range_mode":
+                    headers["x-pt-mode"] = "777"
+                elif self.fault == "range_missing_mode":
+                    headers.pop("x-pt-mode")
                 return 206, value, headers
             if self.fault in ("bytes", "chunked_bytes") and value:
                 value = bytes([value[0] ^ 255]) + value[1:]
@@ -382,6 +396,20 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertEqual(result["failure_evidence"]["operation"], "exec")
                 self.assertNotIn("verified_checkpoints", result["metrics"])
 
+    def test_exec_exit_requires_an_integer_not_equal_boolean_or_float(self):
+        for fault, exit_code, observed_type in (("boolean_exit", 0, "bool"), ("float_exit", 42, "float")):
+            with self.subTest(fault=fault):
+                self.platform.fault = fault
+                result = self.run_one(self.case("execution", io="empty", env="empty", exit_code=exit_code))
+                self.assertEqual(result["status"], "fail", result)
+                self.assertEqual(result["failure_category"], "exec_exit")
+                self.assertEqual(result["failure_evidence"]["expected"]["exit_code"], exit_code)
+                self.assertEqual(result["failure_evidence"]["observed"]["exit_code"], {"type": observed_type})
+                self.assertFalse(result["oracle_verified"])
+                self.assertEqual(result["oracle_outcome"], "fail")
+                self.assertEqual(result["cleanup"]["status"], "pass")
+                self.assertNotIn("verified_checkpoints", result["metrics"])
+
     def test_http_refusals_remain_failed_single_attempt_with_safe_operation_proof(self):
         for fault, family, operation, category in (("write_refusal", "ranges", "write", "file_write_contract"),
                                                    ("exec_refusal", "execution", "exec", "exec_contract")):
@@ -462,6 +490,25 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertIsNone(result["failure_evidence"]["observed"]["headers"]["content-length"])
                 self.assertEqual(result["failure_evidence"]["observed"]["headers"]["transfer-encoding"], "chunked")
 
+    def test_range_metadata_cannot_borrow_mode_credit_from_the_full_read(self):
+        for fault, observed_mode in (("range_mode", "777"), ("range_missing_mode", None)):
+            with self.subTest(fault=fault):
+                self.platform.fault = fault
+                result = self.run_one(self.case("ranges", size=4097, window="middle"))
+                self.assertEqual(result["status"], "fail", result)
+                self.assertEqual(result["failure_category"], "range_headers")
+                self.assertFalse(result["oracle_verified"])
+                self.assertEqual(result["failure_evidence"]["operation"], "range")
+                self.assertEqual(result["failure_evidence"]["expected"],
+                                 {"content-length_if_present": "3", "x-pt-mode": "640"})
+                reads = [event for event in result["request_evidence"] if event["kind"] == "files"
+                         and event["method"] == "GET"]
+                self.assertEqual([event["status"] for event in reads], [200, 206])
+                self.assertEqual(reads[0]["headers"]["x-pt-mode"], "640")
+                self.assertEqual(reads[1]["headers"]["x-pt-mode"], observed_mode)
+                self.assertEqual(result["metrics"]["verified_checkpoints"], 1)
+                self.assertEqual(result["cleanup"]["status"], "pass")
+
     def test_lifecycle_local_copy_detectors_and_family_sandboxes_are_isolated(self):
         for journey in dynamic.JOURNEYS:
             self.assert_pass(self.run_one(self.case("snapshots", encoding="lines", mutation="rename", journey=journey)))
@@ -477,6 +524,81 @@ class DynamicCasesTests(unittest.TestCase):
                 result = self.run_one(self.case("snapshots", journey=journey, mutation="append"))
                 self.assertEqual(result["status"], "fail", result)
                 self.assertFalse(result["oracle_verified"])
+
+    def test_named_clone_must_copy_snapshot_bytes_after_parent_head_diverges(self):
+        descriptor = self.case("snapshots", journey="clone", mutation="append")
+        self.assert_pass(self.run_one(descriptor))
+        self.platform.fault = "clone_live_head"
+        result = self.run_one(descriptor)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertEqual(result["failure_category"], "file_bytes")
+        self.assertFalse(result["oracle_verified"])
+        self.assertEqual(result["oracle_outcome"], "fail")
+        proof = result["failure_evidence"]
+        self.assertEqual(proof["expected"]["body"]["bytes"], 4097)
+        self.assertEqual(proof["observed"]["body"]["bytes"], 4097)
+        self.assertNotEqual(proof["expected"]["body"]["sha256"], proof["observed"]["body"]["sha256"])
+        self.assertEqual(result["cleanup"]["status"], "pass")
+        self.assertFalse(self.fixture.snapshots)
+        self.assertEqual(set(self.platform.disks), {self.fixture.slots["snapshots"]})
+
+    def test_named_clone_preserves_three_distinct_same_size_generations(self):
+        dispatch = self.platform.dispatch
+        generations = {}
+        identities = {}
+
+        def observe_generations(method, url, data):
+            code, value, headers = dispatch(method, url, data)
+            parts = urlsplit(url).path.strip("/").split("/")
+            if method == "POST" and parts[-1] == "clone" and code == 201:
+                source, child, snap = parts[2], value["id"], value["snapshot_id"]
+                identities.update(source=source, child=child, snapshot=snap)
+                generations["snapshot"] = (self.platform.snaps[(source, snap)] / "plain.bin").read_bytes()
+                generations["before_clone"] = (self.platform.disks[source] / "plain.bin").read_bytes()
+                generations["initial_child"] = (self.platform.disks[child] / "plain.bin").read_bytes()
+            elif (method == "POST" and parts[-1] == "exec" and parts[2] == identities.get("source")
+                  and "after_write" not in generations):
+                source, child, snap = identities["source"], identities["child"], identities["snapshot"]
+                generations["after_write"] = (self.platform.disks[source] / "plain.bin").read_bytes()
+                generations["child_after_write"] = (self.platform.disks[child] / "plain.bin").read_bytes()
+                generations["snapshot_after_write"] = (self.platform.snaps[(source, snap)] / "plain.bin").read_bytes()
+            return code, value, headers
+
+        with patch.object(self.platform, "dispatch", side_effect=observe_generations):
+            result = self.run_one(self.case("snapshots", journey="clone", mutation="overwrite_middle"))
+        self.assert_pass(result)
+        snapshot = generations["snapshot"]
+        self.assertEqual(snapshot, generations["initial_child"])
+        self.assertEqual(snapshot, generations["child_after_write"])
+        self.assertEqual(snapshot, generations["snapshot_after_write"])
+        self.assertEqual(len(snapshot), len(generations["before_clone"]))
+        self.assertEqual(len(snapshot), len(generations["after_write"]))
+        self.assertNotEqual(snapshot, generations["before_clone"])
+        self.assertNotEqual(snapshot, generations["after_write"])
+        self.assertNotEqual(generations["before_clone"], generations["after_write"])
+
+    def test_committed_fork_without_snapshot_identity_fails_and_cleans_discovered_ownership(self):
+        protected = self.platform.new_box(name="partial-response-protected")
+        sentinel = Path(self.platform.disks[protected], "sentinel")
+        sentinel.write_bytes(b"unrelated consumer state")
+        self.platform.fault = "missing_fork_snapshot"
+        ids = [self.case("snapshots", journey="fork")["case_id"], self.case("execution")["case_id"]]
+        result = dynamic.run_cases(self.ctx, ids, fixture=self.fixture, per_case_s=15, cleanup_s=2)
+        row = result["results"][0]
+        self.assertEqual(row["status"], "fail", result)
+        self.assertEqual(row["failure_category"], "snapshot_response_identity")
+        self.assertFalse(row["oracle_verified"])
+        self.assertEqual(row["oracle_outcome"], "fail")
+        self.assertEqual(result["coverage"]["missing_case_ids"], ids[1:])
+        self.assertEqual(result["coverage"]["stop_reason"], "fixture_quarantined")
+        self.assertEqual(result["cleanup"]["status"], "pass")
+        self.assertFalse(self.fixture.pending)
+        self.assertFalse(self.fixture.owned)
+        self.assertFalse(self.fixture.snapshots)
+        self.assertEqual(set(self.platform.disks), {protected})
+        self.assertFalse(self.platform.snaps)
+        self.assertNotIn(protected, self.platform.deleted)
+        self.assertEqual(sentinel.read_bytes(), b"unrelated consumer state")
 
     def test_precancelled_and_expired_runs_leave_unstarted_results_missing(self):
         ids = [r["case_id"] for r in dynamic.catalog()[:2]]
@@ -628,6 +750,25 @@ class DynamicCasesTests(unittest.TestCase):
         self.platform.fault = None
         self.fixture.close()
         self.assertEqual(result["status"], "error")
+
+    def test_acknowledged_snapshot_delete_with_inventory_residue_revokes_passing_credit(self):
+        self.platform.fault = "snapshot_delete_noop"
+        result = dynamic.run_case(self.ctx, self.case("snapshots", journey="restore"), self.fixture,
+                                  deadline=time.monotonic() + 15, cleanup_s=0.3)
+        self.assertEqual(result["status"], "error", result)
+        self.assertEqual(result["failure_category"], "cleanup")
+        self.assertEqual(result["oracle_outcome"], "pass")
+        self.assertFalse(result["oracle_verified"])
+        self.assertIn("snapshot", result["cleanup"]["failure_categories"])
+        self.assertEqual(result["cleanup"]["remaining_snapshots"], 1)
+        self.assertTrue(self.platform.deleted_snapshots)
+        self.assertEqual(set(self.fixture.snapshots), set(self.platform.snaps))
+        self.platform.fault = None
+        self.assertEqual(self.fixture.close()["status"], "pass")
+        self.assertFalse(self.fixture.owned)
+        self.assertFalse(self.fixture.snapshots)
+        self.assertFalse(self.platform.disks)
+        self.assertFalse(self.platform.snaps)
 
     def test_oracle_failure_is_not_reclassified_as_prior_pass_by_failed_final_cleanup(self):
         original = self.platform.dispatch
