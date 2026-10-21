@@ -11,6 +11,7 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeCreditAccount, makeOrg } from '../test/factories';
 import { inferenceRoute } from './inference';
 import { adminRoute } from './admin';
+import { inferenceMetrics } from './adminInference';
 import { _resetAnalyticsCache } from '../analyticsCache';
 import { monthStartMs, orgPeriodSpendMicros } from '../spendLimits';
 import { userPeriodSpendMicros } from '../userSpendLimits';
@@ -159,4 +160,25 @@ dbTest('the admin P&L counts inference revenue at the price each event froze', a
   expect(micros).toBeGreaterThan(2 * MICROS);
   // External revenue in the window includes all of it (before: inference was not counted at all).
   expect(pnl.pnl.current.revenue_usd).toBeGreaterThanOrEqual((micros - 1) / 1e6);   // the P&L sums whole µ$
+});
+
+// The P&L's cost side carries what the upstreams charged us for inference
+// (inference_requests.upstream_cost_micros, same window, external orgs), so
+// inference margin is visible next to inference revenue; the /admin Inference
+// panel reports the same line.
+dbTest('the admin P&L subtracts inference upstream cost; the Inference panel shows the same margin', async () => {
+  _resetAnalyticsCache();
+  const [{ cost }] = await pg!`SELECT COALESCE(SUM(upstream_cost_micros), 0)::float8 AS cost FROM inference_requests WHERE org_id = ${ORG}`;
+  expect(cost).toBeGreaterThan(0);
+  const body = await (await admin.request('/internal/admin/profitability.json?hours=1')).json() as any;
+  const cur = body.pnl.current;
+  expect(cur.inference_upstream_cost_usd).toBeGreaterThanOrEqual(cost / 1e6 - 1e-12);
+  expect(cur.cost_usd).toBeCloseTo(cur.infra_cost_usd + cur.inference_upstream_cost_usd, 9);
+  expect(cur.profit_usd).toBeCloseTo(cur.revenue_usd - cur.cost_usd, 9);
+  expect(body.inference.upstream_cost_usd).toBeCloseTo(cur.inference_upstream_cost_usd, 12);
+  expect(body.inference.margin_usd).toBeCloseTo(body.inference.revenue_usd - body.inference.upstream_cost_usd, 12);
+  const panel = await inferenceMetrics(1);
+  expect(panel.pnl.revenue_usd).toBeCloseTo(body.inference.revenue_usd, 12);
+  expect(panel.pnl.upstream_cost_usd).toBeCloseTo(body.inference.upstream_cost_usd, 12);
+  expect(panel.pnl.margin_pct).toBeCloseTo(body.inference.margin_pct, 9);
 });

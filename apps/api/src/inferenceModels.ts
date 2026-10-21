@@ -24,7 +24,18 @@ export type TokenPrice = { input: number; cachedInput: number; output: number };
 
 export type UpstreamName = 'morph' | 'zen' | 'openrouter';
 
+/**
+ * Our own inference (a GPU box serving an OpenAI-compatible API), configured,
+ * not coded: PT_INFERENCE_SELF_UPSTREAMS (see selfUpstreams). `capacity` is the
+ * concurrent requests ONE control-plane node may send it; `cost` is what a
+ * token costs us there (amortized GPU cost, USD per 1M; default 0).
+ */
+export type SelfStep = {
+  upstream: 'self'; name: string; url: string; key: string; model: string; capacity: number; cost: TokenPrice;
+};
+
 export type ChainStep =
+  | SelfStep
   /** Morph direct. `cost` is what Morph charges; it bills from this table. */
   | { upstream: 'morph'; model: string; cost: TokenPrice }
   /** OpenCode Zen. Serves the public id unchanged; reports no cost. */
@@ -151,7 +162,112 @@ export function toStrictChat(body: Record<string, any>): Record<string, unknown>
   return out;
 }
 
-export type UpstreamRequest = { upstream: UpstreamName; url: string; headers: Record<string, string>; body: Record<string, unknown> };
+/**
+ * `upstream` is the label metrics and logs use: 'morph' | 'zen' | 'openrouter'
+ * | 'self:<name>'. Internal only: no caller ever sees it.
+ */
+export type UpstreamRequest = {
+  upstream: string; step: ChainStep; capacity?: number;
+  url: string; headers: Record<string, string>; body: Record<string, unknown>;
+};
+
+export const stepLabel = (step: ChainStep) => (step.upstream === 'self' ? `self:${step.name}` : step.upstream);
+
+type SelfConfig = {
+  name: string; url: string; key?: string; capacity: number;
+  /** Public model id → the id the box serves it under. */
+  models: Record<string, string>;
+  /** Public model id → USD per 1M tokens it costs us on this box. */
+  cost?: Record<string, { input?: number; cachedInput?: number; output?: number }>;
+};
+
+let selfCache: { raw: string; parsed: SelfConfig[] } | null = null;
+/**
+ * Our own GPU boxes, from PT_INFERENCE_SELF_UPSTREAMS (a JSON array of
+ * SelfConfig; the dotenvx profile holds it, keys included). Re-read when the
+ * value changes. A malformed value serves nothing from our boxes (logged) and
+ * the vendor chain carries everything.
+ */
+export function selfUpstreams(): SelfConfig[] {
+  const raw = process.env.PT_INFERENCE_SELF_UPSTREAMS ?? '';
+  if (selfCache?.raw === raw) return selfCache.parsed;
+  let parsed: SelfConfig[] = [];
+  if (raw.trim()) {
+    try {
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) throw new Error('not an array');
+      parsed = list.filter((b: any) => b && typeof b.name === 'string' && typeof b.url === 'string'
+        && Number(b.capacity) > 0 && b.models && typeof b.models === 'object');
+    } catch (e) {
+      console.error(`[inference] PT_INFERENCE_SELF_UPSTREAMS is not valid (${(e as Error).message}); own GPUs serve nothing`);
+    }
+  }
+  selfCache = { raw, parsed };
+  return parsed;
+}
+
+/** The own-GPU steps that serve `modelId`. */
+export function selfSteps(modelId: string): SelfStep[] {
+  return selfUpstreams().filter((b) => typeof b.models[modelId] === 'string').map((b) => {
+    const c = b.cost?.[modelId] ?? {};
+    return {
+      upstream: 'self', name: b.name, url: b.url.replace(/\/+$/, ''), key: b.key ?? '', model: b.models[modelId]!,
+      capacity: Math.floor(Number(b.capacity)), cost: price(c.input ?? 0, c.cachedInput ?? 0, c.output ?? 0),
+    };
+  });
+}
+
+// ── Capacity: in-flight requests per upstream, on THIS control-plane node ──
+// Every node keeps its own count; capacity is configured per node, so a box
+// serving N nodes sees at most N × capacity concurrent requests. Peak is kept
+// since process start for the admin capacity panel.
+type Load = { inFlight: number; peak: number; capacity: number | null };
+const loads = new Map<string, Load>();
+const load = (label: string) => {
+  let l = loads.get(label);
+  if (!l) { l = { inFlight: 0, peak: 0, capacity: null }; loads.set(label, l); }
+  return l;
+};
+/**
+ * Take one in-flight slot on `label`. Returns the release function, or null
+ * when the upstream is at its capacity (the request spills to the next step).
+ */
+export function acquireSlot(label: string, capacity?: number): (() => void) | null {
+  const l = load(label);
+  if (capacity !== undefined) l.capacity = capacity;
+  if (capacity !== undefined && l.inFlight >= capacity) return null;
+  l.inFlight += 1;
+  l.peak = Math.max(l.peak, l.inFlight);
+  let released = false;
+  return () => { if (!released) { released = true; l.inFlight = Math.max(0, l.inFlight - 1); } };
+}
+export function capacitySnapshot(): Array<{ upstream: string } & Load> {
+  return [...loads].map(([upstream, l]) => ({ upstream, ...l }));
+}
+export function __resetCapacityForTest(): void { loads.clear(); selfCache = null; }
+
+/** Rendezvous hash: a stable preference of `session` over upstream names. */
+function affinity(session: string, name: string): number {
+  let h = 2166136261;
+  for (const ch of `${session}|${name}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+/**
+ * The order a request tries its upstreams in. "Fill first": our own GPUs with
+ * a free slot on this node come first — so they run full whenever there is
+ * traffic — ordered by the conversation's affinity (one conversation keeps
+ * landing on the same box, which keeps its prompt cache warm). A full box is
+ * skipped and the request starts at the vendor chain. Every request keeps the
+ * whole vendor chain behind it as fallback. With no own GPU configured the
+ * order is exactly the model's chain.
+ */
+export function routeOrder(model: InferenceModel, session: string): ChainStep[] {
+  const free = selfSteps(model.id)
+    .filter((s) => load(stepLabel(s)).inFlight < s.capacity)
+    .sort((a, b) => affinity(session, b.name) - affinity(session, a.name));
+  return [...free, ...model.chain];
+}
 
 /**
  * The request one chain step sends, or null when the step cannot serve now (no
@@ -161,16 +277,21 @@ export type UpstreamRequest = { upstream: UpstreamName; url: string; headers: Re
 export function upstreamRequest(
   step: ChainStep, body: Record<string, unknown>, session: string, today: string,
 ): UpstreamRequest | null {
+  if (step.upstream === 'self') {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (step.key) headers.authorization = `Bearer ${step.key}`;
+    return { upstream: stepLabel(step), step, capacity: step.capacity, url: `${step.url}/chat/completions`, headers, body: { ...body, model: step.model } };
+  }
   const access = upstreamAccess(step.upstream);
   if (!access) return null;
   const headers: Record<string, string> = { 'content-type': 'application/json', authorization: `Bearer ${access.key}` };
   const url = `${access.url}/chat/completions`;
   switch (step.upstream) {
     case 'morph':
-      return { upstream: 'morph', url, headers, body: { ...body, model: step.model } };
+      return { upstream: 'morph', step, url, headers, body: { ...body, model: step.model } };
     case 'zen':
       return {
-        upstream: 'zen', url,
+        upstream: 'zen', step, url,
         headers: { ...headers, 'x-opencode-session': session, 'user-agent': 'Platinum (https://platinum.dev)' },
         body: toStrictChat(body),
       };
@@ -178,7 +299,7 @@ export function upstreamRequest(
       const only = step.pool.filter((p) => !p.from || p.from <= today).map((p) => p.tag);
       if (!only.length) return null;
       return {
-        upstream: 'openrouter', url,
+        upstream: 'openrouter', step, url,
         headers: { ...headers, 'x-title': 'Platinum', 'http-referer': 'https://platinum.dev' },
         body: {
           ...body,

@@ -76,23 +76,77 @@ Edit `INFERENCE_MODELS`: id, limits, `price`, chain. A price change is a
 deploy. Keep `price` equal to what the Kortix catalog bills
 (`packages/llm-catalog` `MANAGED_MODELS[].pricing` in kortix-ai/suna).
 
-## Next: own GPUs in the mix
+## Own GPUs: fill first, overflow to the vendors
 
-Today every named model runs on the third-party chain (Morph direct → OpenCode
-Zen → OpenRouter). The GPU box path (`PT_INFERENCE_UPSTREAM_URL`) serves only
-models outside the registry.
+The goal is to keep our own GPUs at 100% utilization around the clock and buy
+only the overflow from the vendor chain. The router does this by capacity, not
+by a fixed percentage: a fixed 20% split leaves a GPU idle at night and
+saturated at peak.
 
-To move a share of traffic (for example 20%) onto our own GPUs:
+How a request is routed (`routeOrder`, `acquireSlot` in
+`apps/api/src/inferenceModels.ts`):
 
-1. Add an upstream kind for our own endpoints to `ChainStep`, with the box's
-   model id and a `cost` table at the GPU's real cost.
-2. Give the model a weighted first step: our GPUs take the first attempt for
-   the configured share of requests. Every other request starts at Morph.
-   Every request keeps the full chain behind its first step, so a GPU failure
-   fails over to the vendors.
-3. Pin a conversation (`x-platinum-session`) to one first step, so prompt
-   caches stay warm.
+1. Our GPU boxes that serve the model and have a free slot on this control-plane
+   node come first. Among them, a conversation (`x-platinum-session`) prefers
+   the same box every time (rendezvous hash), so its prompt cache stays warm.
+2. A box at capacity is skipped: the request starts at the vendor chain
+   (Morph direct → OpenCode Zen → OpenRouter).
+3. Every request keeps the whole vendor chain behind it. A GPU that errors,
+   times out or answers 429 fails over to the vendors like any upstream.
+4. With no box configured, the order is exactly the vendor chain.
 
-Callers change nothing: the model id, price and `usage.cost` stay the same.
-The settlement metadata (`upstream`, `upstreamCostMicros`) shows the margin
-per upstream.
+A slot is held from the first byte sent until the response ends (stream end,
+client abort or error), so `capacity` is the box's concurrent-request budget.
+
+### Add a GPU box
+
+Serve the model behind an OpenAI-compatible endpoint (vLLM or SGLang), then set
+`PT_INFERENCE_SELF_UPSTREAMS` in the lane's dotenvx profile and deploy:
+
+```json
+[{
+  "name": "gpu-fr-1",
+  "url": "https://gpu-fr-1.internal.example/v1",
+  "key": "<bearer the box expects, optional>",
+  "capacity": 32,
+  "models": { "deepseek-v4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash" },
+  "cost": { "deepseek-v4.1-flash": { "input": 0.03, "cachedInput": 0.003, "output": 0.12 } }
+}]
+```
+
+- `models` maps Platinum's public model id to the id the box serves. A box
+  serves only the models it lists.
+- `capacity` is **per control-plane node**. The control plane runs at least
+  2 nodes behind the load balancer, so a box with room for 64 concurrent
+  requests gets `capacity: 32` on a 2-node fleet.
+- `cost` is what a token costs us on that box (amortized GPU cost, USD per
+  1M tokens). It feeds the upstream-cost and margin figures; default 0.
+- A malformed value is logged and ignored: the vendor chain serves everything.
+- The value is read per request, so a profile change and redeploy is the whole
+  rollout. No code change, and the price callers pay does not change.
+
+## Metrics: every request is recorded
+
+`inference_requests` (regional, 90 days) has one row per named-model request:
+org, user, API key, model, stream, status (`served` / `request_error` /
+`failed` / `aborted` / `unavailable`), HTTP status, the serving upstream, the
+attempt trail (`[{upstream, outcome, status, ms}]`), time to first token, total
+time, input / cached / output tokens, whether the tokens were estimated,
+Platinum's charge, the upstream's cost, region, a session hash and an error
+class. No prompt or response content. It is written off the response path and
+never blocks or fails a request.
+
+`/admin` → **inference** (`GET /internal/admin/inference.json?hours=`) shows,
+for 1h / 24h / 7d / 30d:
+
+- revenue, upstream cost and margin (all orgs), and the P&L's inference line
+  (external orgs, the same figures `/admin` → finance shows);
+- requests, error rate, failover rate, tokens, time to first token;
+- requests per upstream over time;
+- per upstream: share, tokens, revenue, cost, margin, latency p50 / p95;
+- per model: requests, failures, failovers, tokens, revenue, margin, latency;
+- capacity: in-flight now and peak per upstream on this node, and
+  utilization over the window (busy time / window, all nodes);
+- failover reasons, error classes, top orgs.
+
+Upstream names appear only here. No caller-facing response ever carries them.

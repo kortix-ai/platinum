@@ -10,6 +10,7 @@ import { getOrgUsage } from '../billing';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeCreditAccount, makeOrg } from '../test/factories';
 import { inferenceRoute } from './inference';
+import { inferenceMetrics } from './adminInference';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let org = '';
@@ -146,6 +147,53 @@ dbTest('a named model meters per-1M-token rows at its own price', async () => {
 });
 
 // The dashboard's per-model usage reads the same rows the meter just wrote.
+// Every named-model request leaves one internal record: which upstream served
+// it, the attempt trail, latency, tokens, Platinum's charge and the upstream cost.
+dbTest('a named-model request is recorded once in inference_requests', async () => {
+  const before = Number((await pg!`SELECT count(*)::int AS n FROM inference_requests WHERE org_id = ${org}`)[0].n);
+  const res = await post({ model: 'glm-5.3-flash', messages: [{ role: 'user', content: 'hi' }] });
+  expect(res.status).toBe(200);
+  let rows: any[] = [];
+  for (let i = 0; i < 50; i++) {
+    rows = await pg!`SELECT * FROM inference_requests WHERE org_id = ${org} AND model = 'glm-5.3-flash' ORDER BY ts DESC`;
+    if (rows.length) break;
+    await Bun.sleep(50);
+  }
+  expect(Number((await pg!`SELECT count(*)::int AS n FROM inference_requests WHERE org_id = ${org}`)[0].n)).toBe(before + 1);
+  const r = rows[0];
+  expect(r).toMatchObject({ status: 'served', http_status: 200, upstream: 'morph', attempts: 1, stream: false,
+    estimated: false, error_class: null });
+  expect([Number(r.input_tokens), Number(r.cached_input_tokens), Number(r.output_tokens)]).toEqual([11, 0, 7]);
+  expect(r.trail).toEqual([{ upstream: 'morph', outcome: 'served', ms: expect.any(Number) }]);
+  // GLM: Platinum $0.15 / $0.50, Morph cost $0.10 / $0.35 per 1M.
+  expect(Number(r.charge_micros)).toBeCloseTo(11 * 0.15 + 7 * 0.5, 9);
+  expect(Number(r.upstream_cost_micros)).toBeCloseTo(11 * 0.1 + 7 * 0.35, 9);
+  expect(r.total_ms).toBeGreaterThanOrEqual(0);
+  expect(r.session_hash).toMatch(/^[0-9a-f]{16}$/);
+});
+
+// The /admin inference panel reads the same rows: totals, margin, the share per
+// upstream, per-model latency, failover reasons and the series.
+dbTest('admin inference metrics aggregate the recorded requests', async () => {
+  // A failed chain (every upstream refuses) next to the served requests above.
+  await pg!`INSERT INTO inference_requests (id, ts, org_id, model, stream, status, http_status, upstream, attempts, trail, total_ms, error_class)
+            VALUES (${'ir_test_failed_' + org}, now(), ${org}, 'glm-5.3-flash', false, 'failed', 429, NULL, 2,
+                    ${pg!.json([{ upstream: 'morph', outcome: 'status', status: 429, ms: 5 }, { upstream: 'zen', outcome: 'status', status: 429, ms: 4 }] as any)}, 9, 'rate_limited')`;
+  const m = await inferenceMetrics(24);
+  expect(m.totals.requests).toBeGreaterThanOrEqual(2);
+  expect(m.totals.failed).toBeGreaterThanOrEqual(1);
+  expect(m.totals.charge_usd).toBeGreaterThan(m.totals.upstream_cost_usd);
+  const morph = m.upstreams.find((u: any) => u.upstream === 'morph')!;
+  expect(morph.requests).toBeGreaterThanOrEqual(1);
+  expect(morph.share).toBeGreaterThan(0);
+  expect(m.models.map((x: any) => x.model)).toContain('glm-5.3-flash');
+  expect(m.failovers).toContainEqual(expect.objectContaining({ upstream: 'zen', outcome: 'status', status: 429 }));
+  expect(m.errors).toContainEqual(expect.objectContaining({ error_class: 'rate_limited', http_status: 429 }));
+  expect(m.series.length).toBeGreaterThanOrEqual(24);
+  expect(m.series.reduce((n: number, p: any) => n + p.requests, 0)).toBe(m.totals.requests);
+  expect(m.orgs.map((o: any) => o.org_id)).toContain(org);
+});
+
 dbTest('GET /usage reports per-model tokens, requests and cost', async () => {
   const res = await app.request('/v1/inference/usage?days=7');
   expect(res.status).toBe(200);

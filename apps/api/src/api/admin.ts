@@ -40,6 +40,7 @@ import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
 import { usageWindow, usageSeries, usageMicros } from '../usageSource';
+import { inferencePnl } from './adminInference';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
@@ -1286,7 +1287,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .map((r: any) => ({ org_id: r.org_id, name: intName.get(r.org_id) ?? null, spend_usd: costOf(useOf(r), cur) }))
       .sort((a, b) => b.spend_usd - a.spend_usd);
     const infraCost = burnUsdHr * hours;   // approx: current fleet burn × window
-    const pnl = (rev: number) => ({ revenue_usd: rev, infra_cost_usd: infraCost, profit_usd: rev - infraCost, margin_pct: rev > 0 ? ((rev - infraCost) / rev) * 100 : 0 });
+    // Inference revenue is already in revenue (meterMicros, external orgs); its
+    // cost is what the upstreams charged us, per request (inference_requests),
+    // over the same window and the same external orgs.
+    const inference = await inferencePnl(fromMs);
+    const pnl = (rev: number) => {
+      const cost = infraCost + inference.upstream_cost_usd;
+      return { revenue_usd: rev, infra_cost_usd: infraCost, inference_upstream_cost_usd: inference.upstream_cost_usd,
+        cost_usd: cost, profit_usd: rev - cost, margin_pct: rev > 0 ? ((rev - cost) / rev) * 100 : 0 };
+    };
     const perHr = (p: { cpu: number; ram: number; storage: number }) => ({ cpu: (p.cpu * 3600) / 1e6, ram: (p.ram * 3600) / 1e6, storage: p.storage / 1e6 });
     // per-bucket revenue for the chart (historical, cluster-wide, using the price
     // frozen on each event) + the live per-host cost list for the inline editor.
@@ -1330,8 +1339,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
       usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
                requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
+      // Inference on its own: metered revenue vs upstream cost, external orgs.
+      inference,
       internal: {
         spend_usd: internalSpendUsd,
+        inference_upstream_cost_usd: inference.internal_upstream_cost_usd,
         org_count: internalRows.length,
         orgs: internalOrgs,
       },

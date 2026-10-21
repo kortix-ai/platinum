@@ -39,6 +39,7 @@ export const HOT_TABLES = new Set([
   'billing_usage_period_org',
   'billing_usage_period_user',
   'bauth_session', // written on every sign-in and session refresh
+  'inference_requests', // one row per inference request
 ]);
 
 // Files that predate this lint. They are merged and immutable (the immutability

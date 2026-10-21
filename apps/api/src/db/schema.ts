@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, doublePrecision, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -4693,4 +4693,47 @@ export const volumeBillingUsage = pgTable('volume_billing_usage', {
   pk:     primaryKey({ columns: [t.orgId, t.resourceKind, t.resourceId, t.usageDay] }),
   orgDay: index('volume_billing_usage_org_day_idx').on(t.orgId, t.usageDay),
   dayIdx: index('volume_billing_usage_day_idx').on(t.usageDay),
+}));
+
+// One row per named-model inference request (api/inference.ts routeModel):
+// which upstream served it, every attempt on the way (failover trail), latency,
+// tokens, what Platinum charged and what the upstream cost. Internal only — the
+// /admin inference panel and capacity planning for our own GPUs read it; no
+// caller ever sees the upstream. No prompt or response content is stored.
+// Regional (written by the serving region's control plane, like billing_events),
+// written once per request off the response path, kept 90 days
+// (inferenceRequests.ts INFERENCE_REQUEST_RETENTION_DAYS).
+export const inferenceRequests = pgTable('inference_requests', {
+  id: text('id').primaryKey(),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+  orgId: text('org_id').notNull(),
+  userId: text('user_id'),
+  apiKeyId: text('api_key_id'),
+  model: text('model').notNull(),
+  stream: boolean('stream').notNull(),
+  // served | request_error | failed | aborted | unavailable
+  status: text('status').notNull(),
+  httpStatus: integer('http_status').notNull(),
+  // The upstream that served it ('morph' | 'zen' | 'openrouter' | 'self:<name>'); null when none did.
+  upstream: text('upstream'),
+  attempts: integer('attempts').notNull(),
+  // [{ upstream, outcome, status?, ms }] in order.
+  trail: jsonb('trail').notNull(),
+  ttftMs: integer('ttft_ms'),
+  totalMs: integer('total_ms'),
+  inputTokens: bigint('input_tokens', { mode: 'number' }).notNull().default(0),
+  cachedInputTokens: bigint('cached_input_tokens', { mode: 'number' }).notNull().default(0),
+  outputTokens: bigint('output_tokens', { mode: 'number' }).notNull().default(0),
+  // Token counts estimated (no usage reported: abort or upstream error mid-stream).
+  estimated: boolean('estimated').notNull().default(false),
+  chargeMicros: doublePrecision('charge_micros').notNull().default(0),
+  upstreamCostMicros: doublePrecision('upstream_cost_micros').notNull().default(0),
+  region: text('region'),
+  // sha256 of the caller's session affinity key, truncated: groups a
+  // conversation's requests without storing the key.
+  sessionHash: text('session_hash'),
+  errorClass: text('error_class'),
+}, (t) => ({
+  tsIdx: index('inference_requests_ts_idx').on(t.ts),
+  orgTsIdx: index('inference_requests_org_ts_idx').on(t.orgId, t.ts),
 }));

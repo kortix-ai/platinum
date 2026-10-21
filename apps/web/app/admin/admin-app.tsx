@@ -6185,6 +6185,7 @@ const ProfitabilityView = ({ token }) => {
       <div class="space-y-2.5 text-[13px]">
         <div class="flex justify-between"><span class="text-zinc-500">revenue</span><span class="tabular-nums">${usd(d.revenue_usd)}</span></div>
         <div class="flex justify-between"><span class="text-zinc-500">infra cost</span><span class="tabular-nums text-zinc-400">−${usd(d.infra_cost_usd)}</span></div>
+        ${d.inference_upstream_cost_usd ? html`<div class="flex justify-between"><span class="text-zinc-500">inference upstream cost</span><span class="tabular-nums text-zinc-400">−${usd(d.inference_upstream_cost_usd, 4)}</span></div>` : ''}
         <div class="flex justify-between pt-2.5 border-t border-zinc-800">
           <span class="text-zinc-200">profit</span>
           <span class=${'tabular-nums font-semibold text-[15px] ' + mColor(d.margin_pct)}>${usd(d.profit_usd)}</span>
@@ -6242,6 +6243,14 @@ const ProfitabilityView = ({ token }) => {
             <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
           </div>`)}
       </div>
+
+      ${data.inference ? html`
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-2">
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 basis-full">inference · ${winLabel} · external orgs</div>
+        <div><div class="text-[10px] text-zinc-600">revenue</div><div class="text-xl tabular-nums">${usd(data.inference.revenue_usd, 4)}</div></div>
+        <div><div class="text-[10px] text-zinc-600">upstream cost</div><div class="text-xl tabular-nums text-zinc-400">−${usd(data.inference.upstream_cost_usd, 4)}</div></div>
+        <div><div class="text-[10px] text-zinc-600">margin</div><div class=${'text-xl tabular-nums ' + mColor(data.inference.margin_pct)}>${usd(data.inference.margin_usd, 4)} <span class="text-[13px]">${data.inference.revenue_usd > 0 ? num(data.inference.margin_pct, 1) + '%' : '—'}</span></div></div>
+      </div>` : ''}
 
       ${intl.orgs && intl.orgs.length ? html`
       <div class="frame bg-zinc-950/40 p-4 sm:p-5">
@@ -6702,6 +6711,185 @@ const MetricsView = ({ token }) => {
     </div>`;
 };
 
+// ── INFERENCE · every named-model request, by upstream ─────────────────────
+// Reads /internal/admin/inference.json (api/adminInference.ts): one row per
+// request in inference_requests. Upstream identity is internal — it is shown
+// here and nowhere a customer can see. The capacity panel is THIS node's
+// live in-flight count; utilization is busy time / window, all nodes.
+const InferenceAdminView = ({ token }) => {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
+  const [hours, setHours] = useState(24);
+  const { data, err, loading } = useFetch('/internal/admin/inference.json?hours=' + hours, token, 15000);
+  const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const num = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
+  const pct = (n, d = 1) => ((Number(n) || 0) * 100).toFixed(d) + '%';
+  const ms = (n) => (n == null ? '—' : Number(n) >= 1000 ? (Number(n) / 1000).toFixed(2) + ' s' : Math.round(Number(n)) + ' ms');
+  const mColor = (m) => (m >= 30 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
+  const seg = (opts, val, on) => html`
+    <div class="inline-flex frame bg-black/40 overflow-hidden">
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+    </div>`;
+  if (loading && !data) return html`<div class="fade-in space-y-3"><${SkelChart} height=${220} /><${SkelStatRow} n=${6} cols=${6} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data) return null;
+  const t = data.totals;
+  // The window the server SERVED (it clamps to 1–720 h), never the one requested.
+  const served = data?.hours ?? hours;
+  const winLabel = served === 1 ? '1h' : served % 24 === 0 ? `${served === 24 ? '24h' : served / 24 + 'd'}` : `${served}h`;
+  const ups = [...new Set((data.series || []).flatMap((p) => Object.keys(p.by_upstream || {})))].sort();
+  const palette = ['#7c3aed', '#0ea5e9', '#f59e0b', '#10b981', '#ef4444', '#a1a1aa', '#ec4899'];
+  const chart = (data.series || []).map((p) => ({
+    label: data.bucket === 'hour' ? new Date(p.start).toISOString().slice(11, 16) + 'Z' : new Date(p.start).toISOString().slice(5, 10),
+    ...Object.fromEntries(ups.map((u) => [u, (p.by_upstream || {})[u] || 0])),
+    failed: p.not_served || 0,
+  }));
+  const th = 'px-3 py-2 text-left text-[10px] uppercase tracking-wider text-zinc-500 font-normal';
+  const thr = th + ' text-right';
+  const td = 'px-3 py-2 text-[12px] text-zinc-300';
+  const tdr = td + ' text-right tabular-nums';
+  const table = (heads, rows, empty) => html`
+    <div class="overflow-x-auto">
+      <table class="w-full">
+        <thead><tr class="border-b border-zinc-800">${heads.map((h, i) => html`<th key=${h} class=${i ? thr : th}>${h}</th>`)}</tr></thead>
+        <tbody>${rows.length ? rows : html`<tr><td colspan=${heads.length} class="px-3 py-6 text-center text-[12px] text-zinc-600">${empty}</td></tr>`}</tbody>
+      </table>
+    </div>`;
+  const margin = (r) => (r.charge_usd > 0 ? ((r.charge_usd - r.upstream_cost_usd) / r.charge_usd) * 100 : 0);
+  const tiles = [
+    ['requests · ' + winLabel, num(t.requests), `${num(t.served)} served · ${num(t.aborted)} aborted`],
+    ['error rate', pct(t.error_rate), `${num(t.failed)} failed · ${num(t.request_errors)} bad requests`],
+    ['failover rate', pct(t.failover_rate), `${num(t.failed_over)} served after a failover`],
+    ['tokens', num(t.input_tokens + t.cached_input_tokens + t.output_tokens), `in ${num(t.input_tokens)} · cached ${num(t.cached_input_tokens)} · out ${num(t.output_tokens)}`],
+    ['time to first token', ms(t.ttft_p50_ms), `p95 ${ms(t.ttft_p95_ms)}`],
+    ['upstream cost', usd(t.upstream_cost_usd, 4), 'what the upstreams cost us'],
+  ];
+  const cap = data.capacity || { live: [], configured: [] };
+  const live = new Map((cap.live || []).map((l) => [l.upstream, l]));
+  const capRows = [...new Set([...(cap.configured || []).map((c) => c.upstream), ...(cap.live || []).map((l) => l.upstream)])].map((u) => {
+    const l = live.get(u) || { inFlight: 0, peak: 0, capacity: null };
+    const conf = (cap.configured || []).find((c) => c.upstream === u);
+    const capacity = conf ? conf.capacity : l.capacity;
+    const used = capacity ? Math.min(100, (l.inFlight / capacity) * 100) : null;
+    const hist = (data.upstreams || []).find((x) => x.upstream === u);
+    return html`<tr key=${u} class="border-b border-zinc-900">
+      <td class=${td}><span class="font-mono">${u}</span>${conf ? html`<span class="ml-1.5 text-zinc-600 text-[11px]">${conf.models.join(', ')}</span>` : ''}</td>
+      <td class=${tdr}>${num(l.inFlight)}</td>
+      <td class=${tdr}>${num(l.peak)}</td>
+      <td class=${tdr}>${capacity ?? '∞'}</td>
+      <td class=${tdr}>${used == null ? '—' : html`<div class="flex items-center justify-end gap-2"><div class="w-20 h-1.5 bg-zinc-800 overflow-hidden"><div class=${'h-full ' + (used >= 90 ? 'bg-emerald-500' : 'bg-violet-500')} style=${{ width: used + '%' }}></div></div>${num(used)}%</div>`}</td>
+      <td class=${tdr}>${hist ? num(hist.avg_concurrency, 3) : '—'}</td>
+      <td class=${tdr}>${hist ? num(hist.peak_minute_concurrency, 1) : '—'}</td>
+    </tr>`;
+  });
+  return html`
+    <div class="space-y-6">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+        ${seg([[1, '1h'], [24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
+        <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">internal · upstreams are never shown to customers</span>
+      </div>
+
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-3">
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">revenue · ${winLabel}</div>
+          <div class="text-4xl tabular-nums text-zinc-100">${usd(t.charge_usd, t.charge_usd < 10 ? 4 : 2)}</div>
+        </div>
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin</div>
+          <div class=${'text-2xl tabular-nums ' + mColor(t.margin_pct)}>${usd(t.margin_usd, t.margin_usd < 10 ? 4 : 2)} <span class="text-[14px]">${t.charge_usd > 0 ? num(t.margin_pct, 1) + '%' : '—'}</span></div>
+        </div>
+        ${data.pnl ? html`<div class="sm:ml-auto text-right">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">P&L · external orgs</div>
+          <div class="text-[13px] tabular-nums text-zinc-300">${usd(data.pnl.revenue_usd, 4)} revenue · −${usd(data.pnl.upstream_cost_usd, 4)} cost</div>
+          <div class=${'text-[13px] tabular-nums ' + mColor(data.pnl.margin_pct)}>${usd(data.pnl.margin_usd, 4)} · ${data.pnl.revenue_usd > 0 ? num(data.pnl.margin_pct, 1) + '%' : '—'}</div>
+        </div>` : ''}
+      </div>
+
+      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-zinc-900 frame">
+        ${tiles.map(([label, big, sub]) => html`
+          <div key=${label} class="bg-black px-4 py-3.5">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-500">${label}</div>
+            <div class="text-2xl text-zinc-100 mt-1 tabular-nums">${big}</div>
+            <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
+          </div>`)}
+      </div>
+
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-5">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">requests by upstream</div>
+          <div class="text-[10px] text-zinc-600">per ${data.bucket} · <span class="text-red-400/80">red = not served</span></div>
+        </div>
+        <div style=${{ width: '100%', height: 220 }}>
+          ${t.requests ? html`
+            <${ResponsiveContainer} width="100%" height="100%">
+              <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
+                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
+                <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${40} allowDecimals=${false} />
+                <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: ct.ttLabel }} />
+                ${ups.map((u, i) => html`<${Bar} key=${u} dataKey=${u} stackId="r" fill=${palette[i % palette.length]} maxBarSize=${44} />`)}
+                <${Bar} dataKey="failed" stackId="r" fill="#dc2626" maxBarSize=${44} />
+              <//>
+            <//>` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no inference requests in this window</div>`}
+        </div>
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">upstreams · ${winLabel}</div>
+        ${table(['upstream', 'share', 'requests', 'tokens', 'revenue', 'cost', 'margin', 'ttft p50 / p95', 'total p50 / p95'],
+          (data.upstreams || []).map((u) => html`<tr key=${u.upstream} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${u.upstream}</span></td>
+            <td class=${tdr}>${pct(u.share)}</td><td class=${tdr}>${num(u.requests)}</td><td class=${tdr}>${num(u.tokens)}</td>
+            <td class=${tdr}>${usd(u.charge_usd, 4)}</td><td class=${tdr}>${usd(u.upstream_cost_usd, 4)}</td>
+            <td class=${tdr + ' ' + mColor(margin(u))}>${num(margin(u), 1)}%</td>
+            <td class=${tdr}>${ms(u.ttft_p50)} / ${ms(u.ttft_p95)}</td><td class=${tdr}>${ms(u.total_p50)} / ${ms(u.total_p95)}</td>
+          </tr>`), 'no served requests')}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">models · ${winLabel}</div>
+        ${table(['model', 'requests', 'not served', 'failed over', 'input', 'cached', 'output', 'revenue', 'margin', 'ttft p50 / p95'],
+          (data.models || []).map((m) => html`<tr key=${m.model} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${m.model}</span></td>
+            <td class=${tdr}>${num(m.requests)}</td><td class=${tdr}>${num(m.not_served)}</td><td class=${tdr}>${num(m.failed_over)}</td>
+            <td class=${tdr}>${num(m.input_tokens)}</td><td class=${tdr}>${num(m.cached_input_tokens)}</td><td class=${tdr}>${num(m.output_tokens)}</td>
+            <td class=${tdr}>${usd(m.charge_usd, 4)}</td><td class=${tdr + ' ' + mColor(margin(m))}>${num(margin(m), 1)}%</td>
+            <td class=${tdr}>${ms(m.ttft_p50)} / ${ms(m.ttft_p95)}</td>
+          </tr>`), 'no requests')}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">capacity · own GPUs fill first, overflow to the vendor chain</span>
+          <span class="text-[10px] text-zinc-600">in-flight + peak: node ${cap.node} · utilization: busy time over ${winLabel}, all nodes</span>
+        </div>
+        ${table(['upstream', 'in flight', 'peak', 'capacity / node', 'used now', 'avg concurrency', 'peak minute'], capRows,
+          'no upstream has served on this node yet')}
+        ${(cap.configured || []).length ? '' : html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-600">no own GPUs configured — add one with PT_INFERENCE_SELF_UPSTREAMS (docs/internal/inference-router.md)</div>`}
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="frame">
+          <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">failover reasons · attempts that did not serve</div>
+          ${table(['upstream', 'outcome', 'status', 'count'], (data.failovers || []).map((f, i) => html`<tr key=${i} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${f.upstream}</span></td><td class=${tdr}>${f.outcome.replace('_', ' ')}</td>
+            <td class=${tdr}>${f.status ?? '—'}</td><td class=${tdr}>${num(f.n)}</td></tr>`), 'no failovers')}
+        </div>
+        <div class="frame">
+          <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">errors · requests not served</div>
+          ${table(['class', 'http', 'count'], (data.errors || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
+            <td class=${td}>${(e.error_class || '—').replace('_', ' ')}</td><td class=${tdr}>${e.http_status}</td><td class=${tdr}>${num(e.n)}</td></tr>`), 'no errors')}
+        </div>
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">top orgs · ${winLabel}</div>
+        ${table(['org', 'requests', 'tokens', 'revenue', 'cost'], (data.orgs || []).map((o) => html`<tr key=${o.org_id} class="border-b border-zinc-900">
+          <td class=${td}>${o.name || html`<span class="font-mono">${o.org_id}</span>`}</td><td class=${tdr}>${num(o.requests)}</td>
+          <td class=${tdr}>${num(o.tokens)}</td><td class=${tdr}>${usd(o.charge_usd, 4)}</td><td class=${tdr}>${usd(o.upstream_cost_usd, 4)}</td></tr>`), 'no requests')}
+      </div>
+    </div>`;
+};
+
 const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
 ];
@@ -6715,6 +6903,7 @@ const NAV = [
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'metrics',       label: 'metrics',       icon: Activity },
+  { id: 'inference',     label: 'inference',     icon: Cpu },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
     { id: 'activity',    label: 'activity' },
     { id: 'invites',     label: 'invites' },
@@ -6873,6 +7062,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
+      case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;
       case 'settings': {
         // One page, one section per sub, reachable horizontally. The sidebar and the
         // mobile strip already route these (NAV.settings.subs); this strip is

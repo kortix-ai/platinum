@@ -114,6 +114,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // per-region scratch state (the sampler cursor)
   'region_state',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
+  // one row per named-model inference request, written by the serving region
+  'inference_requests',
   // coordination among this region's control planes
   // Volume metering. Written by triggers on volumes / volume_snapshots
   // (migration 0108), which are regional, so a trigger cannot place them

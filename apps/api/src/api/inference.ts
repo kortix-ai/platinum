@@ -42,7 +42,9 @@ import { captureMessage } from '../observability';
 import { sql } from 'drizzle-orm';
 import { usageMicros, usageWindow } from '../usageSource';
 import { chargeMicros } from '../meterCharge';
+import { recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
 import {
+  acquireSlot, routeOrder, selfSteps,
   costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest,
   type InferenceModel, type TokenCounts, type UpstreamRequest,
 } from '../inferenceModels';
@@ -345,7 +347,7 @@ function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: n
 /** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
 function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
   const tokens = tokenCounts(usage);
-  const step = model.chain.find((s) => s.upstream === req.upstream)!;
+  const step = req.step;
   const reported = typeof usage.cost === 'number' ? usage.cost * 1_000_000 : null;
   delete usage.cost; delete usage.cost_details; delete usage.is_byok;
   if (!tokens) return null;
@@ -445,7 +447,7 @@ async function peekFirstFrame(reader: Reader, signal: AbortSignal):
 function relayStream(reader: Reader, peeked: Uint8Array[],
   pending: Promise<ReadResult> | null, stripUsage: boolean,
   model: InferenceModel, req: UpstreamRequest, responseId: string, inChars: number,
-  onSettled: (s: Settled) => void): ReadableStream<Uint8Array> {
+  onEnd: (s: Settled | null, how: 'done' | 'error' | 'cancel') => void): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   const SEP = /\r?\n\r?\n/;
@@ -453,11 +455,10 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
   let settled: Settled | null = null;
   let outChars = 0;
   let reported = false;
-  const report = () => {
+  const report = (how: 'done' | 'error' | 'cancel') => {
     if (reported) return;
     reported = true;
-    const s = settled ?? estimatedSettle(model, req, inChars, outChars);
-    if (s) onSettled(s);
+    onEnd(settled ?? estimatedSettle(model, req, inChars, outChars), how);
   };
   const queue = [...peeked];
   // One SSE event → the text to forward, or null to drop it.
@@ -511,13 +512,13 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
           r = await (pending ?? reader.read());
           pending = null;
         } catch (e) {
-          report();
+          report('error');
           ctrl.error(e);
           return;
         }
         if (r.done) {
           push(ctrl, dec.decode(), true);
-          report();
+          report('done');
           ctrl.close();
           return;
         }
@@ -525,7 +526,7 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
       }
     },
     cancel(reason) {
-      report();
+      report('cancel');
       return reader.cancel(reason).catch(() => {});
     },
   });
@@ -554,6 +555,7 @@ function errorBody(status: number, raw: string, requestError = false): string {
 }
 
 async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Record<string, any>): Promise<Response> {
+  const t0 = Date.now();
   const stream = body.stream === true;
   const responseId = `chatcmpl-${ulid().toLowerCase()}`;
   const stripUsage = stream && body.stream_options?.include_usage !== true;
@@ -561,17 +563,44 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
   const session = c.req.header('x-platinum-session') || `${auth.orgId}:${auth.userId ?? 'key'}`;
   const today = new Date().toISOString().slice(0, 10);
   const signal: AbortSignal = c.req.raw.signal;
-  const requests = model.chain.map((step) => upstreamRequest(step, payload, session, today))
-    .filter((r): r is UpstreamRequest => r !== null);
-  if (!requests.length) {
-    return c.json({ error: { message: `${model.id} is not available right now`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
-  }
   const orgId = auth.orgId;
   const userId = auth.userId ?? null;
+  // The internal record of this request (inferenceRequests.ts), finished once.
+  const trail: Attempt[] = [];
+  const record = (status: RequestStatus, httpStatus: number, extra: Partial<InferenceRequestRecord> = {}) =>
+    recordInferenceRequest({
+      orgId, userId, apiKeyId: auth.apiKeyId ?? null, model: model.id, stream, status, httpStatus, upstream: null, trail,
+      ttftMs: null, totalMs: Date.now() - t0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, estimated: false,
+      chargeMicros: 0, upstreamCostMicros: 0, session, errorClass: null, ...extra,
+    });
+  const served = (req: UpstreamRequest, s: Settled | null, attempts: number, ttftMs: number, how: 'done' | 'error' | 'cancel' = 'done') => {
+    if (s) meterRouted(orgId, userId, model, req, s, attempts);
+    record(how === 'done' ? 'served' : how === 'cancel' ? 'aborted' : 'failed', 200, {
+      upstream: req.upstream, ttftMs, errorClass: how === 'error' ? 'stream_error' : null,
+      inputTokens: s?.tokens.input ?? 0, cachedInputTokens: s?.tokens.cachedInput ?? 0, outputTokens: s?.tokens.output ?? 0,
+      estimated: Boolean(s?.estimated), chargeMicros: s?.chargeMicros ?? 0, upstreamCostMicros: s?.upstreamCostMicros ?? 0,
+    });
+  };
+
+  const requests = routeOrder(model, session).map((step) => upstreamRequest(step, payload, session, today))
+    .filter((r): r is UpstreamRequest => r !== null);
+  if (!requests.length) {
+    record('unavailable', 503);
+    return c.json({ error: { message: `${model.id} is not available right now`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
+  }
   let last = { status: 502, body: '' };
+  let attempts = 0;
   for (let i = 0; i < requests.length; i++) {
     const req = requests[i]!;
-    const attempts = i + 1;
+    // Own GPUs are capacity-limited: a full box is skipped (spill to the next step).
+    const release = acquireSlot(req.upstream, req.capacity);
+    if (!release) { trail.push({ upstream: req.upstream, outcome: 'full', ms: 0 }); continue; }
+    attempts += 1;
+    const ta = Date.now();
+    const fail = (outcome: AttemptOutcome, status?: number) => {
+      release();
+      trail.push({ upstream: req.upstream, outcome, ...(status ? { status } : {}), ms: Date.now() - ta });
+    };
     let res: Response;
     const lastStep = i === requests.length - 1;
     const headerTimer = stream && !lastStep ? new AbortController() : null;
@@ -580,12 +609,18 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body),
         signal: headerTimer ? AbortSignal.any([signal, headerTimer.signal]) : signal });
     } catch (e) {
-      if (signal.aborted) return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+      if (signal.aborted) {
+        fail('unreachable');
+        record('aborted', 499);
+        return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+      }
       if (headerTimer?.signal.aborted) {
+        fail('header_timeout');
         last = { status: 504, body: `no response headers in ${streamHeaderTimeoutMs()} ms` };
         console.warn(`[inference] ${model.id} upstream=${req.upstream} header timeout, failing over`);
         continue;
       }
+      fail('unreachable');
       last = { status: 502, body: `upstream unreachable: ${(e as Error)?.message ?? e}` };
       console.warn(`[inference] ${model.id} upstream=${req.upstream} unreachable, failing over: ${last.body}`);
       continue;
@@ -594,7 +629,9 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      fail('status', res.status);
       if (!FAILOVER_STATUS(res.status)) {
+        record('request_error', res.status);
         return new Response(errorBody(res.status, text, true), { status: res.status, headers: { 'content-type': 'application/json' } });
       }
       last = { status: res.status, body: text };
@@ -607,33 +644,42 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       const peek = await peekFirstFrame(reader, signal);
       if (peek.error) {
         await reader.cancel().catch(() => {});
+        fail('error_frame', peek.error.status);
         last = peek.error;
         console.warn(`[inference] ${model.id} upstream=${req.upstream} error frame ${peek.error.status}, failing over`);
         continue;
       }
+      const ttftMs = Date.now() - t0;
+      trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
       const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req, responseId, promptChars(body),
-        (s) => meterRouted(orgId, userId, model, req, s, attempts));
+        (s, how) => { release(); served(req, s, attempts, ttftMs, how); });
       return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
     }
-    const text = await res.text();
+    const text = await res.text().catch(() => '');
     let j: any;
     try { j = JSON.parse(text); } catch {
+      fail('bad_body');
       last = { status: 502, body: text };
       continue;
     }
     if (j?.error && !j?.choices) {
-      last = { status: Number(j.error.code) >= 400 ? Number(j.error.code) : 502, body: text };
+      const status = Number(j.error.code) >= 400 ? Number(j.error.code) : 502;
+      fail('status', status);
+      last = { status, body: text };
       continue;
     }
+    release();
+    trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
     const s = rewriteObject(j, model, req, responseId)
       ?? estimatedSettle(model, req, promptChars(body),
         (Array.isArray(j?.choices) ? j.choices : []).reduce((n: number, c: any) => n + outputChars(c?.message), 0));
-    if (s) meterRouted(orgId, userId, model, req, s, attempts);
+    served(req, s, attempts, Date.now() - t0);
     return c.json(j, 200);
   }
   // 401/402/403/404 from an upstream are Platinum's own credential or balance
   // problems, never the caller's: they surface as 503.
   const status = last.status === 429 ? 429 : last.status >= 500 ? last.status : 503;
+  record('failed', status);
   return new Response(errorBody(status, last.body), { status, headers: { 'content-type': 'application/json' } });
 }
 
@@ -641,7 +687,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
 async function listModels(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
   const named = (auth.role === 'admin' || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
-    .filter((m) => m.chain.some((s) => upstreamAccess(s.upstream)))
+    .filter((m) => selfSteps(m.id).length > 0 || m.chain.some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
     .map((m) => ({
       id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
       context_length: m.contextLength, max_output_tokens: m.maxOutputTokens,
