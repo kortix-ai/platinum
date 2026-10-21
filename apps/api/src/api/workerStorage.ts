@@ -16,6 +16,7 @@ import { acquireBodyTransfer, acquireBodyBudget, BodyBudgetExhausted } from '../
 import { releaseOnSettle } from '../responseStream';
 import { spoolFileUpload, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
 import { auditRaw } from '../audit';
+import { SERVER_IDLE_TIMEOUT_S } from '../limits';
 import { forgetWorkerList } from './workers';
 import { isOrgTombstoned } from '../orgTombstone';
 import { getOrgSuspension } from '../orgSuspension';
@@ -312,6 +313,27 @@ async function onDeployWrite(grant: WorkerStorageGrant, key: string, body: Uint8
     // line must not turn that into a failure the caller would retry.
     console.warn(`[worker-storage] post-write bookkeeping for ${grant.orgId}/${grant.worker} ${key} failed: ${e?.message}`);
   }
+}
+
+// `celld deploy` PUTs a container image as ONE object (the Sandbox SDK's is a
+// 593 MB tar), and the API listener's transport cap, MAX_REQUEST_BODY_BYTES
+// (128 MiB), answers 413 before any handler runs (dev, 2026-10-21, through the
+// DNS-only endpoint). Bun.serve has one cap per listener, and that one guards
+// every route that buffers a body; this handler never buffers one (a PUT
+// streams to the provider), so it gets a listener of its own (server.ts,
+// PT_WORKER_STORAGE_PORT) that takes S3's single-PUT limit and serves nothing
+// else. It runs the app, so the request log and the drain gate still apply.
+export const WORKER_STORAGE_BODY_MAX = 5 * 1024 ** 3;
+export function workerStorageServeOptions(app: { fetch(req: Request): Response | Promise<Response> }) {
+  return {
+    hostname: '127.0.0.1',
+    reusePort: true,
+    idleTimeout: SERVER_IDLE_TIMEOUT_S,
+    maxRequestBodySize: WORKER_STORAGE_BODY_MAX,
+    fetch: (req: Request) => new URL(req.url).pathname.startsWith(`${WORKER_STORAGE_PATH}/`)
+      ? app.fetch(req)
+      : new Response('not found', { status: 404 }),
+  };
 }
 
 export { WORKER_STORAGE_PATH };

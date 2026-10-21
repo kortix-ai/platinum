@@ -22,7 +22,8 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { handleWorkerStorage, _setKeyStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX } = await import('./api/workerStorage');
+const { handleWorkerStorage, _setKeyStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
+const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
@@ -138,6 +139,26 @@ s3Test('an object over OBJECT_BUFFER_MAX goes out whole WITH its length, from a 
     _setSpoolHoldForTests(60_000);
     rmSync(dir, { recursive: true, force: true });
   }
+}, 60_000);
+
+s3Test('a body past the API listener cap (a container image) PUTs through the worker-storage listener', async () => {
+  // `celld deploy` PUTs an image whole; the Sandbox SDK's is a 593 MB tar, and
+  // the API listener answered it 413 on dev (2026-10-21).
+  const own = Bun.serve({ port: 0, ...workerStorageServeOptions({ fetch: handleWorkerStorage }) });
+  const api = Bun.serve({ port: 0, maxRequestBodySize: MAX_REQUEST_BODY_BYTES, fetch: handleWorkerStorage });
+  try {
+    const c = cred('shop');
+    const n = MAX_REQUEST_BODY_BYTES + 4096;
+    const body = new Uint8Array(n).fill(9);
+    const aws = new AwsClient({ ...c, region: WORKER_STORAGE_REGION, service: 's3', retries: 0 });
+    const put = (port: number) => aws.fetch(`http://127.0.0.1:${port}/v1/worker-storage/shop/deploy/images/big.tar`,
+      { method: 'PUT', body, headers: { 'content-length': String(n) } });
+    expect((await put(api.port!)).status).toBe(413);
+    expect((await put(own.port!)).status).toBe(200);
+    expect((await call(c, 'HEAD', '/shop/deploy/images/big.tar')).headers.get('content-length')).toBe(String(n));
+    // It serves worker storage and nothing else.
+    expect((await fetch(`http://127.0.0.1:${own.port}/v1/sandboxes`)).status).toBe(404);
+  } finally { own.stop(true); api.stop(true); }
 }, 60_000);
 
 s3Test('an object stored gzip-encoded goes out as stored: its bytes, its Content-Encoding, its length', async () => {

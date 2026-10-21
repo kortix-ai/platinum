@@ -121,7 +121,7 @@ import {
 } from './sandboxProxy';
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
-import { handleWorkerStorage, WORKER_STORAGE_PATH } from './api/workerStorage';
+import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 
@@ -3614,6 +3614,11 @@ const server = Bun.serve({
   },
 });
 
+// Worker storage on its own listener, for bodies past the cap above (see
+// workerStorageServeOptions). The DNS-only PT_WORKER_STORAGE_URL site proxies here.
+const workerStoragePort = parseInt(process.env.PT_WORKER_STORAGE_PORT ?? '0') || 0;
+const workerStorageServer = workerStoragePort ? Bun.serve({ port: workerStoragePort, ...workerStorageServeOptions(app) }) : null;
+
 // Generate + write the OpenAPI spec once at boot (i.e. on every deploy), so
 // GET /openapi.json serves a static, always-fresh file instead of computing it
 // per request. All routes are registered by this point.
@@ -3769,6 +3774,7 @@ async function gracefulShutdown(signal: string) {
   // established keep-alive socket — which the gate above now serves rather
   // than rejecting.
   try { (server as any).stop?.(); } catch {}
+  try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
   shuttingDown = true;
