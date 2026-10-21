@@ -56,6 +56,11 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
   - `scenario:<id>`: any `load.*` check run as a generator.
 
   Several generators run **at the same time**: that is how a mixed load is made.
+- **Pressure inputs:** `rate_x` and `intensity` must be finite numbers; numeric
+  form strings remain accepted, booleans and nonfinite values are rejected.
+  Numeric and string zero rates both clamp to `0.1`, never default to full-rate
+  load. The pressure tier uses the published rounded intensity, so revalidating
+  a saved payload preserves its executable identity and resource tier.
 - **`workflows`:** victims W1–W16, graded ✓ / ~ / ✗ / ? against a healthy no-load baseline. `?` is unproven, never a pass. A cell needs at least three completed repetitions (or all requested repetitions if more), with no skipped/missing evidence; a proven ✗ still dominates missing evidence.
 - **Baseline cache:** reused for at most 2 h only with the same effective API, template ready-row identity, shape, target metadata/config, observed CP version, configured host kernels/boot IDs, host-agent service generations and executable digests, and exact instrument source/data fingerprint. Unknown or changed runtime/fixture/instrument identity disables reuse. C0 itself needs at least three healthy repetitions; W16 measures its own no-load resume fixture. A fresh measurement remains usable in its own run even if cache identity cannot be established.
 - **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Every requested id appears in the result even if never reached. Zero passing observations, skip-only execution or runner exceptions cannot produce PASS.
@@ -424,6 +429,17 @@ file mutation boundaries (96), file metadata (48), execution (144), and snapshot
 lineage/isolation (144). Other feature entries expose their existing executable
 references; zero native definitions never means that feature is certified.
 
+The 2026-10-21 oracle hardening requires native integer execution exits and
+independent mode/optional-length validation on successful range responses.
+Committed fork/clone responses need their snapshot identity; missing identity
+quarantines further work while reconciliation still discovers owned cleanup.
+Named clones now prove historical selection after a same-size parent overwrite,
+then independently changing post-clone writes. Distinct deterministic bytes
+separate those three generations. This changes the semantic identities of the
+48 clone/clone-cycle definitions and the current bank SHA, not the 528-case
+count. Historical receipts keep their original identities and instrument;
+neither this cutover nor its loopback detector tests recertifies frozen C8.
+
 The optimization cohort is separate from the larger discovery domain: all eight
 canonical nominal loads, each with a fixed 1,800-second running window, the
 complete bank, and twenty scheduled W1 journeys. Ordinary C0 and independent
@@ -445,6 +461,13 @@ at least twenty homogeneous, oracle-verified, client end-to-end samples;
 scheduled dispatch wait, retries and backoff remain in the journey latency.
 No C0 renormalization, missing-load reweighting, pooled heterogeneous requests,
 or statistically certified WIN is inferred from this scalar.
+
+Cleanup qualification requires explicit list-shaped `left` and `unverified`
+inventories for every recorded `cleanup`/`after_exit` sweep, plus final dynamic
+ownership counts, failure/pending-operation lists and `quarantined: false`.
+Absent or malformed authority never means an empty inventory. A later clean
+sweep cannot erase earlier unqualified proof; both pinned arms need complete
+cleanup authority. Even a faster candidate remains unscored when it is missing.
 
 For live work, the nightly runner first reads `/benchmark/runtime` and binds its
 actual source/archive and configured CP/host identity. Reference cohorts omit
