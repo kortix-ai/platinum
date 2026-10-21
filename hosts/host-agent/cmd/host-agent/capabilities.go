@@ -132,6 +132,21 @@ var coreCharNodes = []struct {
 // Fail-CLOSED: any check that errors returns an error → caller refuses ready /
 // self-quarantines. We never swallow a failure into a pass.
 func verifyRuntimeCapabilities() error {
+	// 0. Core /dev char nodes (null/zero/random/urandom). Heal-and-warn only —
+	//    these vanished in the .119 incident too, but they self-heal each cycle,
+	//    so a failed heal here WARNS + surfaces to Better Stack but does NOT
+	//    quarantine (quarantining would flap the host on a self-repairing
+	//    condition). Only kvm/tun (spawn-gating) hard-fail this function.
+	//
+	//    It runs FIRST because every check below shells out, and os/exec opens
+	//    /dev/null for any stdin it is not given. With /dev/null gone, `ip tuntap
+	//    add` failed with "open /dev/null: no such file or directory" before the
+	//    ip binary even ran, the TAP check returned early, and the heal that
+	//    would have fixed it was never reached: the host stayed quarantined.
+	//    The heal itself is pure syscalls (stat/mknod), so it cannot depend on
+	//    the node it is repairing.
+	ensureCoreCharNodes()
+
 	// 1. /dev/kvm — heal (modprobe kvm + the vendor module + backfill the node)
 	//    then require it. Without it cloud-hypervisor can't start any VM.
 	if err := ensureKVM(); err != nil {
@@ -168,13 +183,6 @@ func verifyRuntimeCapabilities() error {
 		return fmt.Errorf("guest-to-host isolation: %w — nft could not install chain inet platinum_filter pt_guest_in; "+
 			"check `nft list ruleset`. PT_GUEST_INPUT=audit does NOT bypass this gate: it only downgrades the drop to a counter", err)
 	}
-
-	// 2b. Core /dev char nodes (null/zero/random/urandom). Heal-and-warn only —
-	//     these vanished in the .119 incident too, but they self-heal each cycle,
-	//     so a failed heal here WARNS + surfaces to Better Stack but does NOT
-	//     quarantine (quarantining would flap the host on a self-repairing
-	//     condition). Only kvm/tun (spawn-gating) hard-fail this function.
-	ensureCoreCharNodes()
 
 	// 2c. /dev must actually BE a devtmpfs mount — not shadowed by a leaked bind
 	//     or replaced by another filesystem. The template builder (template-from-
@@ -527,12 +535,16 @@ func capabilityWatcher(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		// verifyRuntimeCapabilities heals the core /dev nodes before anything
+		// execs, so it goes first: probing systemctl with /dev/null missing read
+		// as "slice not loaded" and flipped new launches to uncapped.
+		capErr := verifyRuntimeCapabilities()
 		// Cheap re-probe of the cgroup launch mode on the SAME ticker: a deploy that
 		// installs pt-vms.slice takes effect within 30s without restarting an agent
 		// that is carrying live VMs. Deliberately does not self-quarantine on loss
 		// (see refreshLaunchMode) — the control plane owns that policy.
 		refreshLaunchMode()
-		if err := verifyRuntimeCapabilities(); err != nil {
+		if err := capErr; err != nil {
 			log.Printf("[host-agent] cap-watch: host capability LOST at runtime and self-heal failed: %v — self-quarantining", err)
 			captureErr(err, "cap-watch", map[string]string{"host": hostID})
 			capQuarMu.Lock()

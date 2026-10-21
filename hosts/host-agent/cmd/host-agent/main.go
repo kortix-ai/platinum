@@ -781,6 +781,9 @@ func main() {
 		log.Printf("[heartbeat] disabled (PT_HEARTBEAT_URL not set)")
 	}
 
+	// Before the first exec: os/exec needs /dev/null, and a launch-mode probe
+	// that cannot run systemctl records the host as having no VM slice.
+	ensureCoreCharNodes()
 	tuneKSM()
 	initLaunchMode()
 	var err error
