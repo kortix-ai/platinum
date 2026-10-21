@@ -452,11 +452,24 @@ python3 verify/giga/deploy/loadlab_nightly.py \
 ```
 
 The bounded discovery domain defines **10,752 distinct executable payloads**.
-These are configurations, not completed runs. The native bank defines **528
-consumed-input oracle cases** across five implementations: byte ranges (96),
-file mutation boundaries (96), file metadata (48), execution (144), and snapshot
-lineage/isolation (144). Other feature entries expose their existing executable
-references; zero native definitions never means that feature is certified.
+These are configurations, not completed runs. The current native bank defines
+**549 consumed-input oracle cases**: the original 528 boundary cases plus
+**21 curated multi-step recipes**, not another Cartesian grid. Six publication
+recipes cover pinned old descriptors, atomic visibility, rollback and deletion;
+nine process pipelines cover partial failure, last-good artifact preservation,
+new input consumption and complete recovery; six checkpoint histories cover
+old/middle snapshot selection, divergent branches, rollback and resume.
+Other feature entries expose their existing executable references; zero native
+definitions never means that feature is certified.
+
+All recipes reuse the existing byte/metadata oracle, owned lifecycle and cleanup
+contracts. Related recipes run serially through the existing mutations,
+execution and snapshot fixture workers: no extra scheduler, daemon or active
+guest allowance. Catalog construction describes patterns/operations without
+materializing payload bodies. A real local worker smoke executed all 21 recipes
+and 216 checkpoints while independent API-read and fsync pressure continued.
+That proves detector/workload execution, not live Platinum lifecycle behavior,
+full-bank qualification or a performance win.
 
 The 2026-10-21 oracle hardening requires native integer execution exits and
 independent mode/optional-length validation on successful range responses.
@@ -474,11 +487,13 @@ canonical nominal loads, each with a fixed 1,800-second running window, the
 complete bank, and twenty scheduled W1 journeys. Ordinary C0 and independent
 recovery retain their original repetition counts. Native admission requires an
 explicitly isolated, heavy-enabled, non-Production lane and its configured
-resource allowance. The bank has a shared cumulative budget of 77 creates and
-at most six active owned sandboxes, with five independent oracle families.
-Planning never increases permissions or target budgets.
+resource allowance. The bank declares a shared cumulative budget of **83 creates**
+and at most **six active owned sandboxes**, using five fixture groups for eight
+oracle families. The six additional creates are the historical clones; file and
+process recipes reuse existing guests. Planning never increases permissions or
+target budgets.
 
-Every required case must pass under every fixed load: **4,224 case/load
+Every required case must pass under every fixed load: **4,392 case/load
 observations per arm**. Fail, skip, error, duplicate, missing, out-of-window,
 unknown identity or unverified cleanup cannot earn a metric. Independent
 generator progress must cover the measured window; C11 credits verified file
@@ -512,9 +527,10 @@ Authenticated `/benchmark/plan`, `/benchmark/variations`, `/benchmark/cases`,
 `/benchmark/pins/{id}`, `/benchmark/decisions/{id}` and `/runs/{id}/cases`
 expose definitions or actual stored evidence. Definition pages are capped at
 100 rows. The read-only viewer refuses runtime probes and every POST; its
-catalog only reads disk. An API/CLI plan smoke observed all definitions, zero
-recorded new-bank cases, 528 unproven cases, and a null objective. Those zeros
-are not a claim that the native bank has passed.
+catalog only reads disk. Before this expansion, an API/CLI plan smoke observed
+all then-current definitions, zero recorded new-bank cases, 528 unproven cases,
+and a null objective. That historical observation is not a pass for the expanded
+bank. Frozen C8 keeps its original bank, source identities and receipts.
 
 ### Native C7 diagnostic evidence (2026-10-19)
 
