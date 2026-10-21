@@ -25,7 +25,9 @@ the next upstream on:
 
 - a network error;
 - HTTP 401, 402, 403, 404, 408, 409, 425, 429 or any 5xx;
-- an error object as the first SSE `data:` frame (read for at most 10 s).
+- an error object as the first SSE `data:` frame (read for at most 10 s);
+- a streamed request with no response headers in 30 s
+  (`PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS`), on every step but the last.
 
 Other 4xx (400 `context_length_exceeded`, 413, 422) return to the caller at
 once. When every upstream fails, the caller gets the last status with

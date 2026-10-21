@@ -299,6 +299,14 @@ const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409
  * first `data:` frame; an error there served nothing, so it fails over.
  */
 export const STREAM_COMMIT_MS = 10_000;
+
+/**
+ * How long a streamed request waits for an upstream's response headers before
+ * trying the next upstream. Streams answer headers before the prefill, so a
+ * silent upstream is a hung one. The last upstream has no limit: the caller's
+ * own timeout governs it (the Kortix gateway waits 90 s for headers).
+ */
+const streamHeaderTimeoutMs = () => Number(process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS) || 30_000;
 const STREAM_PEEK_MAX_CHARS = 64 * 1024;
 
 // Bun's reader type, whatever the body's element type is declared as.
@@ -491,13 +499,24 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     const req = requests[i]!;
     const attempts = i + 1;
     let res: Response;
+    const lastStep = i === requests.length - 1;
+    const headerTimer = stream && !lastStep ? new AbortController() : null;
+    const timer = headerTimer ? setTimeout(() => headerTimer.abort(), streamHeaderTimeoutMs()) : undefined;
     try {
-      res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal });
+      res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body),
+        signal: headerTimer ? AbortSignal.any([signal, headerTimer.signal]) : signal });
     } catch (e) {
       if (signal.aborted) return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+      if (headerTimer?.signal.aborted) {
+        last = { status: 504, body: `no response headers in ${streamHeaderTimeoutMs()} ms` };
+        console.warn(`[inference] ${model.id} upstream=${req.upstream} header timeout, failing over`);
+        continue;
+      }
       last = { status: 502, body: `upstream unreachable: ${(e as Error)?.message ?? e}` };
       console.warn(`[inference] ${model.id} upstream=${req.upstream} unreachable, failing over: ${last.body}`);
       continue;
+    } finally {
+      clearTimeout(timer);
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');

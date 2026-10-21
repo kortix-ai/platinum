@@ -9,7 +9,7 @@ type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
 // Per upstream: what to answer next. 'ok' serves; a number answers that status;
 // 'frame429' answers 200 with an error as the first SSE data frame.
-let plan: Record<string, 'ok' | number | 'frame429'> = {};
+let plan: Record<string, 'ok' | number | 'frame429' | 'hang'> = {};
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const usage = { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200, prompt_tokens_details: { cached_tokens: 400 } };
 
@@ -18,6 +18,7 @@ function fakeUpstream(name: string) {
     const body = await req.json() as any;
     hits.push({ upstream: name, headers: req.headers, body });
     const mode = plan[name] ?? 'ok';
+    if (mode === 'hang') { await Bun.sleep(1_000); return new Response('late', { headers: { 'content-type': 'text/event-stream' } }); }
     if (typeof mode === 'number') return Response.json({ error: { message: `${name} says ${mode}`, code: mode } }, { status: mode });
     if (mode === 'frame429') {
       return new Response(`: keepalive\n\ndata: ${JSON.stringify({ error: { message: 'busy', code: 429 } })}\n\n`,
@@ -168,4 +169,17 @@ test('a model outside the registry still goes to the self-hosted box', async () 
   expect(res.status).toBe(503);
   expect(((await res.json()) as any).code).toBe('not_configured');
   expect(hits).toEqual([]);
+});
+
+test('a streamed upstream that sends no headers in time is skipped; the last upstream has no such limit', async () => {
+  process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS = '200';
+  try {
+    plan.morph = 'hang';
+    const res = await chat({ model: 'deepseek-v4.1-flash', stream: true });
+    expect(res.status).toBe(200);
+    expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+    expect(await res.text()).toContain('"model":"deepseek-v4.1-flash"');
+  } finally {
+    delete process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS;
+  }
 });
