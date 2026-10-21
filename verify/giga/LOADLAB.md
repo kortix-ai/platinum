@@ -174,8 +174,33 @@ not pooled into a fleet-wide percentile.
 | Sparse tails | Sample p50/p95/p99/max always carry sample counts. p95 below 20 observations and p99 below 100 are marked sparse. These are rank-resolution labels, not confidence intervals or SLA certification. |
 | Open-loop load | Configured nominal arrivals/s, achieved arrivals/s, sent/admitted/completed counts and rates, and driver saturation. Rates use the generator's scored arrival-cohort span, not the engine completion window. Harness share includes warmup; scored harness count has a different denominator. |
 | Closed-loop load | Configured intensity, actual completed rounds/operations and generator state. Independently scheduled offered RPS is unavailable, never inferred from completions. |
-| Workflows | Actual pass/fail/skip/error/unknown repetitions, missing required repetitions, and per-step sample distributions. Some steps are repetition medians, not underlying request samples; continuous window slices are not completed transactions. |
+| Workflows | All observed pass/fail/skip/error/unknown repetitions and step distributions remain recorded. `timing_cohorts` separates before, enclosed, crossing, after, bracketed-dormancy and unavailable observations; continuous slices are not completed transactions. |
 | File verification | Fully successful checkpoint counts, logical bytes/read/path/absence comparisons, and distinct verification/read/mismatch failures emitted by the independent oracle. Earlier successful checkpoints remain measured if a later checkpoint fails. |
+
+Qualified W1 journeys require the emitted `actual_completed_at`, enclosed by
+the actual load window and consistent with mapped timing. A late completion
+cannot qualify just because its mapped endpoint appears inside. Native bank
+rows also require their pinned feature identity and explicit passing prior
+oracle outcome; contradictory oracle failures remain failures.
+
+Achieved-load progress uses distinct actual checkpoint timestamps. An increment
+visible only between duplicate timestamps cannot prove progress over time.
+Long-running worker plateaus remain recorded; this does not invent per-checkpoint
+throughput requirements or certify continuous physical resource pressure.
+
+Declared checks and ordinary workflow successes need authoritative in-window
+observations before the run or exported Giga row can pass. Untimed aggregate
+counts and drain completions remain diagnostics, not stress correctness credit.
+Live startup/stress threads prevent both recovery and verified-shutdown claims.
+
+W16 retains its declared before/after dormant journey rather than receiving
+invented stress timestamps. `dormant_window` observations record stop-state
+confirmation, resume initiation and actual state-verification completion.
+Only declared window workflows can qualify a bracket enclosing stress with
+resume initiated after load ends. The `brackets_window` cohort is distinct from
+ordinary enclosed samples; a post-load idle cycle can have known enclosed timing
+without proving the stress bracket. This is endpoint-bracketed dormancy
+observation, not continuous VM-stop attestation.
 
 File checkpoint and logical-byte rates use the complete recorded check-observation
 envelope, including drain/cleanup outside the running window. Repeated comparisons
@@ -220,6 +245,10 @@ executable stat and SHA256; generation/stat matches avoid rehashing unchanged
 binaries. Collection intervals must enclose the actual measurement/recovery
 window. Raw snapshots are recomputed: claimed stability flags cannot override
 changes, errors, missing hosts or collection times.
+The saved stress interval must be finite, satisfy the requested duration and
+agree with its declared elapsed time. Recovery must be a finite distinct later
+interval; a stale PASS, overlapping recovery or NaN duration cannot substitute
+for those clocks. An exact stress-end/recovery-start handoff needs no idle gap.
 
 This is endpoint observation of configured machines, not continuous, fleet-wide
 or cryptographic attestation. Missing legacy identity or any failed/incomplete
