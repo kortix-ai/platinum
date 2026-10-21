@@ -167,7 +167,7 @@ jobs:
     # Explicit because a skipped `needs` would skip this job by default. Red or
     # cancelled tests still stop the roll; skipped tests need a receipt.
     if: ${{ !cancelled() && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
     # A host may deliberately drain a long backup/archive before restart. Keep
     # this above the worst-case per-host drain so a serial rollout cannot be

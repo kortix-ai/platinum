@@ -62,7 +62,7 @@ concurrency:
 
 jobs:
   resolve:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
     outputs:
       dir: ${{ steps.r.outputs.dir }}
       registry: ${{ steps.r.outputs.registry }}
@@ -107,7 +107,7 @@ jobs:
   npm:
     needs: resolve
     if: needs.resolve.outputs.registry == 'npm'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write   # provenance attestation
@@ -189,7 +189,7 @@ jobs:
   pypi:
     needs: resolve
     if: needs.resolve.outputs.registry == 'pypi'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_RELEASE || 'ubuntu-latest' }}
     # No GitHub environment — private repos need admin (and a paid plan) to
     # create one. Configure the PyPI trusted publisher with a BLANK environment.
     permissions:

@@ -47,7 +47,7 @@ concurrency:
 
 jobs:
   bench:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: Development
     # Below the CI guest age cap (infra/ci/expire.py refuses < 250 min).
     timeout-minutes: 230
