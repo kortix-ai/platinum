@@ -79,7 +79,7 @@ class ProjectionBoundaryTests(unittest.TestCase):
         self.assertEqual(blockers['availability'], 'available')
         self.assertEqual(blockers['error_cases'], 91)
         self.assertEqual(blockers['cleanup_blocked_cases'], 89)
-        self.assertEqual(blockers['unexecuted_cases'], 425)
+        self.assertEqual(blockers['unexecuted_cases'], len(self.definitions) - len(rows))
         self.assertEqual(blockers['skipped_cases'], 0)
         self.assertEqual(blockers['prior_oracle_availability'], 'unavailable')
         self.assertIsNone(blockers['oracle_passed_cleanup_blocked_cases'])
@@ -117,7 +117,7 @@ class ProjectionBoundaryTests(unittest.TestCase):
         self.assertEqual(blockers['error_cases'], 3)
         self.assertEqual(blockers['skipped_cases'], 2)
         self.assertEqual(blockers['cleanup_blocked_cases'], 2)
-        self.assertEqual(blockers['unexecuted_cases'], 525)
+        self.assertEqual(blockers['unexecuted_cases'], len(self.definitions) - 3)
         self.assertEqual(blockers['oracle_passed_cleanup_blocked_cases'], 1)
         self.assertEqual(blockers['prior_oracle_availability'], 'partial')
         # A case skipped on one load and errored on another belongs to both

@@ -31,6 +31,9 @@ import gutil as g
 from checks_deep_files import FileRequestFailure, _http
 from checks_wf_files import _metadata_differences, _preflight
 from core import Ctx, Fail, Skip, note_born
+import dynamic_history
+import dynamic_pipeline
+import dynamic_transactions
 
 CASE_SET_ID = "underload-500-v1"
 ORACLE_VERSION = "dynamic-client-state-v1"
@@ -42,6 +45,14 @@ RESPONSE_WINDOWS = {"create": 180, "snapshot": 240, "fork": 240, "clone": 240,
                     "restore": 240, "stop": 180, "start": 180}
 _MUTATION_PAYLOAD = b"\x00append\r\n" + "雪".encode()
 _CLONE_DIVERGENCE_PAYLOAD = b"\xffsnapshot\r\n\x00"
+WORKFLOWS = {"transactions": dynamic_transactions, "pipeline": dynamic_pipeline, "history": dynamic_history}
+_FIXTURE_FAMILIES = {"transactions": "mutations", "pipeline": "execution", "history": "snapshots"}
+
+
+def fixture_family(family):
+    """Serialize related recipes through existing owned workload-group guests."""
+    return _FIXTURE_FAMILIES.get(family, family)
+
 
 
 def _hash(value):
@@ -84,18 +95,20 @@ def _error_code(value):
 
 
 def _descriptor(family, params):
+    slot = fixture_family(family)
     oracle = ORACLE_VERSION + "/" + family
     digest = _hash({"oracle_id": oracle, "consumed": _semantic_inputs(family, params)})
     cid = "dynamic." + family + "." + digest[7:27]
-    return {"id": cid, "case_id": cid, "feature_id": "execution" if family == "execution" else
-            "snapshots" if family == "snapshots" else "files", "family": family,
+    return {"id": cid, "case_id": cid, "feature_id": "execution" if slot == "execution" else
+            "snapshots" if slot == "snapshots" else "files", "family": family,
             "oracle_id": oracle, "definition_sha256": digest, "params": params,
             "cost": "heavy", "prerequisites": ["qa_or_isolated_target", "python3", "native_files"] +
-            (["stop_start", "fork", "snapshot_restore_clone"] if family == "snapshots" else [])}
+            (["stop_start", "fork", "snapshot_restore_clone"] if slot == "snapshots" else
+             ["stop_start"] if family == "pipeline" and params["cycle"] else [])}
 
 
 def catalog():
-    """528 stable definitions, not 528 independently written implementations."""
+    """Consumed-input definitions; related recipes share an oracle implementation."""
     rows = []
     for encoding in ENCODINGS:
         for size in (7, 255, 4095, 4097):
@@ -114,6 +127,8 @@ def catalog():
         for env in ("empty", "spaces", "unicode", "shell_literal"):
             for exit_code in (0, 1, 2, 42, 126, 255):
                 rows.append(_descriptor("execution", dict(io=io, env=env, exit_code=exit_code)))
+    for family, module in WORKFLOWS.items():
+        rows.extend(_descriptor(family, params) for params in module.parameters())
     return rows
 
 
@@ -122,9 +137,14 @@ def bank_sha256():
 
 
 def metadata():
-    return {"id": CASE_SET_ID, "case_set_sha256": bank_sha256(), "required_cases": 528,
-            "families": dict(Counter(r["family"] for r in catalog())),
-            "cumulative_sandbox_budget": 77, "max_active_sandboxes": 6,
+    rows = catalog()
+    groups = {fixture_family(row["family"]) for row in rows}
+    branches = sum(row["family"] == "history" or
+                   (row["family"] == "snapshots" and row["params"]["journey"] in ("fork", "clone", "clone_cycle"))
+                   for row in rows)
+    return {"id": CASE_SET_ID, "case_set_sha256": bank_sha256(), "required_cases": len(rows),
+            "families": dict(Counter(row["family"] for row in rows)), "fixture_family_count": len(groups),
+            "cumulative_sandbox_budget": len(groups) + branches, "max_active_sandboxes": len(groups) + 1,
             "max_case_logical_bytes": 32768, "max_case_entries": 4,
             "request_timeout_s": 300, "ordinary_request_timeout_s": 30,
             "response_windows_s": dict(RESPONSE_WINDOWS), "per_case_s": 600, "cleanup_s": 120,
@@ -179,6 +199,8 @@ def _window(size, window):
 
 def _semantic_inputs(family, params):
     """Runtime-consumed bytes/boundaries/operations, not IDs, labels or seeds."""
+    if family in WORKFLOWS:
+        return WORKFLOWS[family].semantic_inputs(params)
     if family == "execution":
         stdout, out_count, stderr, err_count, env = _io_spec(params)
         out_size, err_size = len(stdout.encode()) * out_count, len(stderr.encode()) * err_count
@@ -354,10 +376,10 @@ class _BoundCtx:
 
 
 class OwnedFixture:
-    """At most five reusable family guests and one temporary branch; no borrowed IDs.
+    """At most five reusable workload-group guests and one temporary branch.
 
-    A complete bank consumes 77 sandbox creations, never silently raises target
-    budgets, and requires heavy permission. close() must be called even on errors.
+    Full-bank create cost is declared by metadata(); target budgets are never
+    silently raised. close() must be called even on errors.
     """
     def __init__(self, ctx, *, request_timeout=300, cleanup_s=120):
         self.ctx = ctx
@@ -1028,7 +1050,7 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
     try:
         fixture.guard.check()
         fixture.preflight()
-        sid = fixture.slot(descriptor["family"])
+        sid = fixture.slot(fixture_family(descriptor["family"]))
         fixture.reset(sid)
         params, family = descriptor["params"], descriptor["family"]
         if family == "ranges":
@@ -1040,6 +1062,8 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
             _metadata_case(fixture, sid, params)
         elif family == "execution":
             _execution(fixture, sid, params)
+        elif family in WORKFLOWS:
+            WORKFLOWS[family].run(fixture, sid, params)
         else:
             _snapshots(fixture, sid, params)
         fixture.guard.check()

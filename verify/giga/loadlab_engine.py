@@ -1962,7 +1962,7 @@ class Run:
             families = {}
             for definition in definitions:
                 if definition["case_id"] in selected:
-                    families.setdefault(definition["family"], []).append(definition["case_id"])
+                    families.setdefault(dynamic_cases.fixture_family(definition["family"]), []).append(definition["case_id"])
             completed = []
 
             def run_family(case_ids):

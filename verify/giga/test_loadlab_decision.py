@@ -105,9 +105,10 @@ class CorrectnessFirstDecisionTests(unittest.TestCase):
         self.assertEqual(result["status"], "PASS", result["reasons"])
         self.assertEqual(result["metric"], 1)
         self.assertEqual(result["coverage"]["planned_loads"], len(benchmark_catalog.describe()["decision"]["required_load_ids"]))
-        self.assertEqual(result["coverage"]["required_cases_per_load"], 528)
+        self.assertEqual(result["coverage"]["required_cases_per_load"], len(manifest["required_cases"]))
         for arm in ("reference", "candidate"):
-            self.assertEqual(result["coverage"]["arms"][arm]["valid_case_passes"], 8 * 528)
+            self.assertEqual(result["coverage"]["arms"][arm]["valid_case_passes"],
+                             len(manifest["loads"]) * len(manifest["required_cases"]))
             self.assertEqual(result["p95_ms_by_arm"][arm],
                              {row["load_id"]: 100 if index == 0 else 1000 for index, row in enumerate(manifest["loads"])})
         self.assertFalse(result["statistical_performance_win"])
@@ -337,7 +338,7 @@ class CorrectnessFirstDecisionTests(unittest.TestCase):
         self.assertEqual(result["p95_ms_by_arm"]["candidate"]["api-read-pressure"], 19)
         self.assertEqual(result["metric"], 1)
 
-    def test_native_product_failure_cannot_be_hidden_by_all_528_passing_dynamic_cases(self):
+    def test_native_product_failure_cannot_be_hidden_by_passing_dynamic_cases(self):
         for arm in ("reference", "candidate"):
             for verdict in ("FAIL", "INVALID", "UNPROVEN", None):
                 manifest, reference, candidate = experiment()
@@ -467,7 +468,7 @@ class CorrectnessFirstDecisionTests(unittest.TestCase):
 
     def test_all_real_case_tuples_and_actual_catalog_hash_are_required_even_after_repinning(self):
         mutations = {
-            "500_of_528": lambda manifest: manifest.update(required_cases=manifest["required_cases"][:500]),
+            "only_minimum_cases": lambda manifest: manifest.update(required_cases=manifest["required_cases"][:500]),
             "invented_case": lambda manifest: manifest["required_cases"][0].update(case_id="invented-but-pinned"),
             "different_oracle": lambda manifest: manifest["required_cases"][0].update(oracle_id="trivial-http-oracle"),
             "different_definition": lambda manifest: manifest["required_cases"][0].update(definition_sha256=digest("easier input")),

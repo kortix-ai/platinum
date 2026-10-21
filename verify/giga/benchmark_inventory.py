@@ -183,6 +183,9 @@ _FAMILIES = {
     "metadata": ("File metadata", "Contents, permissions, hard links and symbolic links."),
     "execution": ("Command execution", "Exit codes, separate output streams and environment isolation."),
     "snapshots": ("Snapshots and clones", "Named rollback generations and independently verified parent/clone contents."),
+    "transactions": ("File publication", "Concurrent old/new visibility, rollback and byte-exact committed generations."),
+    "pipeline": ("Process pipelines", "Failed jobs preserve the last good artifact; repaired jobs publish complete bytes."),
+    "history": ("Checkpoint histories", "Historical selection, divergent branches and rollback without cross-branch state loss."),
 }
 
 
@@ -594,7 +597,7 @@ def inventory(root, registry):
             "case_inventory": details["case_inventory"], "workflow_inventory": details["workflow_inventory"],
             "journey_inventory": journey_inventory.inventory(Path(__file__).resolve().parents[2]),
             "limitations": ["10,752 executable load definitions are not 10,752 recorded runs.",
-                            "528 consumed-input case definitions use five oracle families, not 528 independently authored implementations.",
+                            "Consumed-input definitions share oracle implementations; definitions are not executions or independently authored tests.",
                             "The shared native bank belongs to the baseline; additive features do not multiply its observations.",
                             "Standalone suite/check references do not establish live execution or full feature certification.",
                             "Observer modules participate in instrument identity; historical producer identities are unchanged and never re-certified against this reader.",

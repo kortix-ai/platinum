@@ -63,9 +63,9 @@ def normalize_run(spec, *, target, config, workflows, has_load, planning=False):
     if mode not in ("all", "explicit"):
         raise ValueError("dynamic case selection must be all or explicit")
     case_policy = {"case_set_id": bank["id"], "case_set_sha256": bank["case_set_sha256"], "selection": mode}
-    concurrency = requested.get("family_concurrency", len(bank["families"]))
-    if type(concurrency) is not int or not 1 <= concurrency <= len(bank["families"]):
-        raise ValueError("family_concurrency must be an integer between one and the oracle family count")
+    concurrency = requested.get("family_concurrency", bank["fixture_family_count"])
+    if type(concurrency) is not int or not 1 <= concurrency <= bank["fixture_family_count"]:
+        raise ValueError("family_concurrency must be an integer between one and the owned fixture group count")
     case_policy["family_concurrency"] = concurrency
     if mode == "all":
         if "case_ids" in requested:
@@ -155,7 +155,7 @@ def fixed_load_payloads(feature_ids=()):
                      "journey_reps": {policy["journey_id"]: policy["minimum_samples_per_load"]},
                      "case_sandbox_budget": bank["cumulative_sandbox_budget"],
                      "dynamic_cases": {"case_set_id": bank["id"], "case_set_sha256": bank["case_set_sha256"],
-                                       "selection": "all", "family_concurrency": len(bank["families"]), "per_case_s": bank["per_case_s"],
+                                       "selection": "all", "family_concurrency": bank["fixture_family_count"], "per_case_s": bank["per_case_s"],
                                        "cleanup_s": bank["cleanup_s"], "request_timeout_s": bank["request_timeout_s"]}}
         clean, warnings = engine.validate(requested, planning=True)
         if warnings:

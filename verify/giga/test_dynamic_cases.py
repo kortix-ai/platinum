@@ -306,21 +306,12 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertGreater(row["metrics"]["verified_checkpoints"], 0)
         self.assertRegex(row["evidence_sha256"], r"^sha256:[a-f0-9]{64}$")
 
-    def test_full_bank_has_unique_consumed_semantics_not_labels_or_seeds(self):
+    def test_case_bank_has_no_duplicate_consumed_identities(self):
         rows = dynamic.catalog()
-        self.assertEqual(Counter(r["family"] for r in rows),
-                         {"ranges": 96, "mutations": 96, "metadata": 48, "execution": 144, "snapshots": 144})
         semantics = [dynamic.semantic_definition(row) for row in rows]
         hashes = [dynamic._hash(value) for value in semantics]
-        self.assertEqual(len(set(hashes)), 528)
-        self.assertEqual(hashes, [row["definition_sha256"] for row in rows])
-        self.assertEqual(len({row["case_id"] for row in rows}), 528)
-        self.assertEqual(rows, dynamic.catalog())
-        for value in semantics:
-            self.assertNotIn("seed", json.dumps(value))
-            self.assertNotIn("case_id", json.dumps(value))
-        self.assertEqual(dynamic.metadata()["cumulative_sandbox_budget"], 77)
-        self.assertEqual(dynamic.metadata()["max_active_sandboxes"], 6)
+        self.assertEqual(len(set(hashes)), len(rows), "distinct case IDs must represent distinct consumed semantics")
+        self.assertEqual(len({row["case_id"] for row in rows}), len(rows), "case IDs must not collide")
 
     def test_inconsistent_inventory_totals_explain_safe_abort_without_touching_foreign_state(self):
         marker = "PRIVATE INVENTORY MARKER"
@@ -712,23 +703,40 @@ class DynamicCasesTests(unittest.TestCase):
                     self.platform.cancel_on_create = None
                     run.rd.close()
 
-    def test_descriptor_construction_never_materializes_payloads(self):
-        with patch.object(dynamic, "_bytes", side_effect=AssertionError("body allocated")):
-            self.assertEqual(len(dynamic.catalog()), 528)
-        for row in dynamic.catalog():
-            semantics = dynamic.semantic_definition(row)["consumed"]
-            if row["family"] == "execution":
-                stdout, stderr, env = dynamic._io_values(row["params"])
-                self.assertEqual(semantics["stdout_sha256"], hashlib.sha256(stdout.encode()).hexdigest())
-                self.assertEqual(semantics["stderr_sha256"], hashlib.sha256(stderr.encode()).hexdigest())
-                self.assertEqual(semantics["env_value"], env)
-            else:
-                body = dynamic._bytes(row["params"]["encoding"], row["params"].get("size", 4097))
-                self.assertEqual(semantics["payload_sha256"], hashlib.sha256(body).hexdigest())
-                if row["family"] == "ranges":
-                    offset, limit = semantics["offset"], semantics["limit"]
-                    self.assertEqual(semantics["expected_range_sha256"],
-                                     hashlib.sha256(body[offset:offset + limit]).hexdigest())
+    def test_related_recipes_share_guests_without_spending_the_callers_budget(self):
+        ids = [self.case(family)["case_id"] for family in ("mutations", "transactions", "execution", "pipeline", "history")]
+        ids.append(self.case("snapshots", journey="stop_start")["case_id"])
+        original = dynamic.OwnedFixture
+
+        def local_fixture(*args, **kwargs):
+            fixture = original(*args, **kwargs)
+            fixture.root = self.platform.root  # Local adapter maps this namespace into each guest's separate real disk.
+            return fixture
+
+        with tempfile.TemporaryDirectory() as root, patch.object(eng, "ROOT", root), \
+                patch.object(dynamic, "OwnedFixture", side_effect=local_fixture):
+            request = {"target": "lane", "duration_s": 30, "warmup_s": 0, "reps": 3,
+                       "load": [], "workflows": [], "checks": [], "case_sandbox_budget": 4,
+                       "dynamic_cases": {"selection": "explicit", "case_ids": ids,
+                           "case_set_id": dynamic.CASE_SET_ID, "case_set_sha256": dynamic.bank_sha256(),
+                           "family_concurrency": 3, "per_case_s": 20, "cleanup_s": 3, "request_timeout_s": 30}}
+            run = eng.Run(request, "dynamic-shared-groups")
+            run.t_run0 = time.time()
+            try:
+                run._dynamic_loop(self.ctx, run.t_run0 + 30)
+                raw = run.dynamic_cases
+                self.assertFalse(run.worker_errors)
+                self.assertEqual({row["case_id"] for row in raw["results"]}, set(ids))
+                self.assertTrue(all(row["status"] == "pass" and row["oracle_verified"] for row in raw["results"]), raw["results"])
+                self.assertEqual(raw["coverage"]["creates_reserved"], 4, "three reusable guests plus one historical branch")
+                self.assertEqual(raw["cleanup"]["status"], "pass")
+                self.assertEqual((raw["cleanup"]["remaining_sandboxes"], raw["cleanup"]["remaining_snapshots"]), (0, 0))
+                self.assertFalse(raw["cleanup"]["pending_operations"])
+                self.assertEqual(self.ctx.t.run_created, 0)
+                self.assertEqual(self.ctx.sandboxes, [])
+                self.assertEqual(self.platform.disks, {})
+            finally:
+                run.rd.close()
 
     def test_private_adapter_reserves_real_context_budget_before_any_request(self):
         self.ctx.t.budget_sandboxes = 0

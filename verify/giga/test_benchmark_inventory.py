@@ -54,18 +54,17 @@ class PartialBankInventoryTests(unittest.TestCase):
             self.assertEqual(coverage["failed_cases"], 70)
             self.assertEqual(coverage["passed_cases"], 0)
             self.assertEqual(coverage["passed_observations"], 0)
-            # The 32 local passes still lack all-eight-load terminal authority:
-            # cohort unproven is 458, not the raw bank's 426 unobserved cases.
-            self.assertEqual(coverage["unproven_cases"], 458)
+            # Local passes cannot qualify a case across all eight required loads.
+            self.assertEqual(coverage["unproven_cases"], len(definitions) - 70)
             self.assertEqual(tuple(map(len, measured)), (102, 0, 70))
             observed_load = next(row for row in details["loads"] if row["run_id"] == "ll-partial-0")
             self.assertFalse(observed_load["qualified"])
             self.assertEqual(observed_load["failed_cases"], 70)
             self.assertEqual(observed_load["passed_cases"], 32)
-            self.assertEqual(observed_load["unproven_cases"], 426)
+            self.assertEqual(observed_load["unproven_cases"], len(definitions) - 102)
             self.assertTrue(details["failures"])
             cases = details["case_inventory"]
-            self.assertEqual(len(cases["rows"]), 528)
+            self.assertEqual({row["id"] for row in cases["rows"]}, {row["case_id"] for row in definitions})
             self.assertEqual(sum(row["status"] == "FAIL" for row in cases["rows"]), coverage["failed_cases"])
             self.assertEqual(sum(row["status"] == "PASS" for row in cases["rows"]), coverage["passed_cases"])
             self.assertEqual(sum(row["status"] == "UNPROVEN" for row in cases["rows"]), coverage["unproven_cases"])
@@ -91,7 +90,8 @@ class PartialBankInventoryTests(unittest.TestCase):
             for key in ("executed_cases", "passed_cases", "failed_cases", "unproven_cases",
                         "executed_observations", "passed_observations"):
                 self.assertIsNone(unavailable[key])
-            self.assertEqual(len(_details["case_inventory"]["rows"]), 528)
+            self.assertEqual({row["id"] for row in _details["case_inventory"]["rows"]},
+                             {row["case_id"] for row in definitions})
             for row in _details["case_inventory"]["rows"]:
                 self.assertEqual(row["status"], "UNPROVEN")
                 self.assertEqual(row["execution"], "unavailable")
@@ -106,7 +106,7 @@ class PartialBankInventoryTests(unittest.TestCase):
         self.assertEqual(coverage["executed_cases"], 0)
         self.assertEqual(len(measured[0]), 0)
         cases = details["case_inventory"]
-        self.assertEqual(len({row["id"] for row in cases["rows"]}), 528)
+        self.assertEqual({row["id"] for row in cases["rows"]}, {row["case_id"] for row in dynamic_cases.catalog()})
         self.assertIsNone(cases["cohort_id"])
         self.assertEqual(cases["availability"], "partial")
         for row in cases["rows"]:
@@ -191,7 +191,7 @@ class PartialBankInventoryTests(unittest.TestCase):
         definitions = dynamic_cases.catalog()
         records = [self._record(row, status="skip", executed=False, oracle_verified=False) for row in definitions]
         bank = self._bank(records)
-        bank["coverage"] = {"selected": 528, "completed": 528}
+        bank["coverage"] = {"selected": len(definitions), "completed": len(definitions)}
         spec = {"dynamic_cases": {"case_set_sha256": dynamic_cases.bank_sha256()}}
         complete = benchmark_inventory._blocker_sets(spec, bank, canonical=True, terminal=True)
         running = benchmark_inventory._blocker_sets(spec, bank, canonical=True, terminal=False)
@@ -205,8 +205,8 @@ class PartialBankInventoryTests(unittest.TestCase):
         self.assertTrue(all(row["execution"] == "unexecuted" and row["observed_loads"] == 0
                             and row["status"] == "UNPROVEN" for row in cases["rows"]))
         bank["results"].pop()
-        bank["coverage"]["completed"] = 527
-        bank["coverage"]["selected"] = 527
+        bank["coverage"]["completed"] = len(bank["results"])
+        bank["coverage"]["selected"] = len(bank["results"])
         partial = benchmark_inventory._blocker_sets(spec, bank, canonical=True, terminal=True)
         self.assertFalse(partial["authoritative"])
         cases = benchmark_inventory._case_inventory(
