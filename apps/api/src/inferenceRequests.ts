@@ -21,6 +21,8 @@ export type InferenceRequestRecord = {
   ttftMs: number | null; totalMs: number | null;
   inputTokens: number; cachedInputTokens: number; outputTokens: number; estimated: boolean;
   chargeMicros: number; upstreamCostMicros: number; session: string; errorClass: string | null;
+  /** Hot-path timings in ms from arrival (api/inference.ts Phases). */
+  phases?: Record<string, number | undefined>;
 };
 
 export const sessionHash = (session: string) => createHash('sha256').update(session).digest('hex').slice(0, 16);
@@ -62,6 +64,7 @@ export function recordInferenceRequest(r: InferenceRequestRecord, ts = new Date(
     chargeMicros: r.chargeMicros, upstreamCostMicros: r.upstreamCostMicros,
     region: process.env.PT_REGION ?? null, sessionHash: sessionHash(r.session),
     errorClass: r.errorClass ?? errorClassOf(r.trail, r.status),
+    phases: r.phases ?? null,
   };
   void (async () => {
     for (let attempt = 1; ; attempt++) {

@@ -4733,6 +4733,9 @@ export const inferenceRequests = pgTable('inference_requests', {
   // conversation's requests without storing the key.
   sessionHash: text('session_hash'),
   errorClass: text('error_class'),
+  // Hot-path timings in ms from arrival: { middleware, parse, gate, prep,
+  // upstreamHeaders, peek, ttft } (api/inference.ts Phases). Internal only.
+  phases: jsonb('phases'),
 }, (t) => ({
   tsIdx: index('inference_requests_ts_idx').on(t.ts),
   orgTsIdx: index('inference_requests_org_ts_idx').on(t.orgId, t.ts),

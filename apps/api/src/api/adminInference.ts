@@ -100,6 +100,17 @@ export async function inferenceMetrics(hours: number) {
      WHERE ${W} AND a->>'outcome' <> 'served'
      GROUP BY 1, 2, 3 ORDER BY n DESC LIMIT 50`);
 
+  // Where time-to-first-token goes, per upstream: the proxy's own phases
+  // (middleware, parse, gate, prep) against the upstream's (headers, peek).
+  const phaseKeys = ['middleware', 'parse', 'gate', 'prep', 'upstreamHeaders', 'peek', 'ttft'] as const;
+  const phases = await q(sql.raw(`
+    SELECT upstream, count(*)::int AS n, ${phaseKeys.map((k) =>
+      `percentile_cont(0.5) WITHIN GROUP (ORDER BY (phases->>'${k}')::float8) AS "${k}_p50",
+       percentile_cont(0.9) WITHIN GROUP (ORDER BY (phases->>'${k}')::float8) AS "${k}_p90"`).join(',\n')}
+      FROM inference_requests
+     WHERE ts >= '${since}'::timestamptz AND status = 'served' AND phases IS NOT NULL
+     GROUP BY upstream ORDER BY n DESC`));
+
   const errors = await q(sql`
     SELECT error_class, http_status, count(*)::int AS n FROM inference_requests
      WHERE ${W} AND status <> 'served' GROUP BY 1, 2 ORDER BY n DESC LIMIT 20`);
@@ -152,6 +163,10 @@ export async function inferenceMetrics(hours: number) {
     upstreams: upstreams.map((u) => ({ ...usd(u), share: num(t.served) ? num(u.requests) / num(t.served) : 0 })),
     models: models.map(usd),
     failovers,
+    // ms from arrival, p50/p90 per upstream (served requests that recorded phases).
+    phases: phases.map((r) => ({ upstream: r.upstream, n: num(r.n),
+      ...Object.fromEntries(phaseKeys.flatMap((k) => [[`${k}_p50`, r[`${k}_p50`] == null ? null : num(r[`${k}_p50`])],
+        [`${k}_p90`, r[`${k}_p90`] == null ? null : num(r[`${k}_p90`])]])) })),
     errors,
     orgs: orgs.map(usd),
     series: [...byBucket.values()],

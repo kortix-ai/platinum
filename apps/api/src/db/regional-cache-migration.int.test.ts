@@ -637,9 +637,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0145 (inference_requests, one row per named-model inference
   // request): 1792618408825.
   //
+  // Moved for 0146 (inference_requests.phases, the hot-path timings of each
+  // named-model request): 1792622314707.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792618408825);
+  expect(finalMigration.folderMillis).toBe(1792622314707);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -158,6 +158,8 @@ const app = new Hono<{ Variables: Variables }>();
 const REQLOG_SKIP = /^\/(health|metrics)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
+  // Request arrival, for the inference hot-path phase timings (api/inference.ts).
+  c.set('reqStart', started);
   try {
     await next();
   } finally {
