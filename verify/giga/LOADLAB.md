@@ -606,6 +606,8 @@ smooth scrolling or scroll snapping, and evidence refresh does not jump the page
 Overview tables grow to fit complete rows and captions rather than subtracting
 an arbitrary height. Table headers remain below the fixed topbar during both
 page and inner-table scrolling. Numeric rails and card rows align across panes.
+Failure-excerpt columns stay bounded by their card; family labels can wrap
+without widening the page or discarding receipt data.
 Coverage gauges use whole discrete blocks and one-decimal percentages, both
 truncated rather than rounded up to complete; exact counts remain authoritative.
 Missing counts remain unmeasured. Time-series charts use stepped traces,
@@ -661,7 +663,8 @@ cohort and definition context available on demand rather than a manifest dump.
   visible; full captions, denominators, log floors and display-bucket semantics
   are inside keyboard/touch-accessible **[?]** methods. Legends retain raw peaks.
   Method expansion and summary focus survive redraw/resize. Hover values appear
-  only over the plot, not its legend or method controls. Missing samples break
+  only inside the data rectangle, never over axes, plot padding, legends or
+  method controls. Missing samples break
   curves and measured zero stays zero. Only the primary chart labels shared
   event marks; all marker lines and full metadata remain available.
   Recorded-run GETs are source-aware and deduplicated; finished runs are cached.
@@ -675,8 +678,9 @@ cohort and definition context available on demand rather than a manifest dump.
   calibration, statistical power or an optimization win.
 
 Search/filter/page state survives catalog refresh, including focused input and
-caret. Ctrl/Meta-K opens navigation, `/` focuses the current inventory search,
-and Escape dismisses navigation. Palette dismissal takes precedence over the
+caret. Ctrl/Meta-K opens navigation. `/` closes the mobile drawer before focusing
+the current inventory search, or refocuses the query in an open palette without
+clearing it. Escape dismisses navigation. Palette dismissal takes precedence over the
 Operations menu and returns focus to a visible opener. Narrow-screen navigation
 is an immediate, focus-contained drawer; closed Operations links are excluded
 from its tab cycle.
