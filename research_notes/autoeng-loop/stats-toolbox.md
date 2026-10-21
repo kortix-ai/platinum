@@ -151,23 +151,32 @@ P marks a practitioner source.
 
 ## 2. Inventory: what exists today
 
+Current source uses `exam-v7`; the dated simulations elsewhere retain their original
+exam semantics. V7 uses disjoint identified A/A records and complete paired-block
+client bootstrap. No fresh live calibration is implied, and estimated noise does not
+authorize a Gaussian e-value or online-FDR discovery.
+
+
 | Role | Method | Status | Where |
 |---|---|---|---|
 | a | MWU (normal approximation, tie correction) | yes | `evalspec.mwu`; `ab_analyze.mwu` (used by `suite.regressions`) |
 | a | ratio of medians, weighted geo-mean, p90 tail ratio | yes, no CI | `evalspec.score`, `evalspec.q` |
-| a | iid percentile bootstrap on a difference of medians | partial: the exam does not use it | `ab_analyze.boot_ci` |
+| a | percentile bootstrap on a difference of medians | unit-aware: burst medians in the analyzer; paired blocks for v7 client confirmation | `ab_analyze.analyze`; `evalspec._boot_block_median_diff` |
 | a | bootstrap interval for core-count extrapolation, LOO choice of form | yes | `twin.fit`, `twin._loo` |
-| a | HL, quantile treatment effects, block CI, hierarchical model | no | none |
+| a | HL log shift and paired-block CI | yes; A/A and candidate variance estimates, not a fixed null variance bound | `evalspec.score_hl` |
+| a | quantile treatment effects, hierarchical model | not implemented | none |
 | b | ABBA order, warm-ups, fresh template per block | yes | `rate.rate`, `rate.fresh_template` |
 | b | Gaussian e-value (fixed λ), `SequentialABTest` | partial: not wired in | `ascent/decision.py` `evalue_mean_positive`, `SequentialABTest` |
-| b | group-sequential tests, confidence sequences, CUPED, power planner | no | none |
+| b | group-sequential looks | implemented; a nonwinning card cannot stop as WIN, and v7 needs both block positions | `evalspec.interim`; `rate.rate` |
+| b | confidence sequences, CUPED, power planner | not established by these changes | — |
 | c | FIFO queue that waits for the suite slot | yes, no priority | `rate.queue_once`, `rate.next_suite_slot` |
 | c | empirical-Bernstein racing + CRN + δ_t union bound | yes, knob loop only | `ascent/selection.race`; `benchloop.run_race` |
 | c | median pruner (a light successive halving) | partial: no η, no brackets | `ascent/pruner.MedianPruner` |
 | c | TS, KG, cost-aware acquisition | no (`Result.cost` is recorded but unused) | `ascent/types.Result` |
-| d | leaderboard sorted by (verdict, score) | yes, no uncertainty | `rate.rebuild` |
+| d | versioned leaderboard with uncertainty and immutable trial authority | yes; same-candidate correctness failures survive retry/rescore | `rate.publish`, `rate.rebuild`, `rate._qualify_publication` |
 | d | e-BH | partial: offline, not wired in | `ascent/decision.ebh` |
-| d | online FDR, rank CIs, BT/TrueSkill, shrinkage, re-verify | no | none |
+| d | online FDR | historical e-LOND implementation; v7 e-value unavailable without a justified null bound | `evalspec.elond`, `evalspec.score_hl` |
+| d | rank CIs, BT/TrueSkill, shrinkage | not implemented | none |
 | e | median of last 5 valid runs, 5×MAD gate clamped to 5–15 %, MWU | yes | `suite.regressions` |
 | e | preflight with healing, INVALID runs excluded | yes | `suite.preflight`, `suite._failures` |
 | e | burst-mean statistic | yes, suite only | `suite.burst_stat` |

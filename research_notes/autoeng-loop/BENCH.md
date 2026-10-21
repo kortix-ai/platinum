@@ -34,6 +34,19 @@ Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its o
 | **Candidates** (the contestants) | Anything that makes a change: an agent swarm, the Codex proposer, a human PR, a branch, a config. Each one is a host-agent binary plus env flags plus CP config, rated against a baseline. | `submit.sh`, `propose.py`, `swarm.py` |
 | **Runner + leaderboard** | Interleaves ABBA blocks of baseline vs candidate on the twin, scores them with the exam, and publishes `leaderboard.json`. The panel shows it as the EVAL LEADERBOARD card. | `rate.py`, `benchboard.py` |
 
+### Current source contract: exam-v7
+
+The objective and fixed exam-v5 weights are unchanged. Evidence admission is stricter:
+
+- A/A calibration uses identified, timestamped, same-build/same-kernel records in disjoint pairs. Replayed records and source runs used by the scored trial cannot supply calibration degrees of freedom.
+- A trial starts at block zero, follows ABBA or BAAB, and carries one trial identity plus paired correctness evidence. Both arms must occupy both positions before a WIN. Client confirmation resamples complete block pairs, not correlated requests within a burst.
+- Every rating owns exclusive arm outputs, a unique ledger and a frozen calibration snapshot. Publication checks their SHA256 digests, fingerprints and stopping decision. Rescore reads that evidence, never a later successful arm file or the current quarantine.
+- An observed correctness failure stays FAIL even when timing or other evidence is invalid. Rerating identical captured code/configuration cannot erase a known correctness failure; changing a display name, ref or path is not a new candidate. Captured binary fingerprints remain the existing truncated MD5, not cryptographic attestation.
+- `evalue` is unavailable: variance estimated from A/A and candidate observations is not a justified fixed Gaussian null bound. No current online-FDR discovery is authorized by those estimates; a replicated WIN is not an FDR-significant discovery.
+
+These are repository contracts, not new live A/A calibration or a bench-service deployment. Record identities reject known reuse; they cannot prove unforgeable provenance or arbitrary serial independence. The dated results below retain their original exam semantics.
+
+
 **The statistics base layer (exam-v3, 2026-10-15).** See [stats-toolbox.md](stats-toolbox.md) for the cited research and an A/A replay of 126 prod-vs-prod ratings.
 
 | layer | method | measured |
@@ -318,6 +331,14 @@ source-guard test enforces; `clonegate_test.go` passes) → burst spawn latency 
 **Method.** `ab_hostagent.py`: counterbalanced ABBA×2 on the one host, same restart before every
 run, 32-sandbox burst at prod config with client retries, 128 sandboxes per arm.
 `ab_analyze.py`: Mann-Whitney U + bootstrap 95% CI on the median difference.
+
+**Current analyzer limit.** That dated table used per-sandbox inference. The current
+`ab_analyze.py` retains raw timings descriptively, but estimates uncertainty from one
+median per complete, verified, ledger-linked burst. Host phases include only that
+burst's owned sandbox IDs; missing phases, contradictory ownership or replayed runs
+cannot add independent observations. A single burst per arm produces no CI or p-value.
+Multiple bursts still do not establish a causal WIN or fresh live A/A calibration.
+
 
 | per-sandbox | A (prod) | B (H1) | Δ median | 95% CI | p |
 | --- | --- | --- | --- | --- | --- |
