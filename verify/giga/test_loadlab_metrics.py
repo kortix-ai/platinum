@@ -150,6 +150,92 @@ class WorkflowAndFileEvidenceTests(unittest.TestCase):
         self.assertEqual(empty["missing_repetitions"], 3)
         self.assertEqual(empty["steps"], {})
 
+    def test_timing_cohorts_keep_setup_drain_unknown_and_late_actual_steps_out_of_stress(self):
+        reps = [
+            {"status": "pass", "steps": {"exec": 100}, "t": [98, 99]},
+            {"status": "pass", "steps": {"exec": 0}, "t": [101, 102]},
+            {"status": "fail", "steps": {"exec": 90}, "t": [103, 104]},
+            {"status": "pass", "steps": {"exec": 1000}, "t": [99, 101]},
+            {"status": "pass", "steps": {"exec": 9000}, "t": [109, 111]},
+            {"status": "fail", "steps": {"exec": 12000}, "t": [111, 112]},
+            {"status": "error", "steps": {"exec": 20000}},
+            {"status": "pass", "steps": {"exec": 30000}, "t": [109.899, 109.999],
+             "actual_completed_at": 110.005},
+            {"status": "pass", "steps": {"exec": 40000}, "t": [105, 106],
+             "actual_completed_at": 108},
+        ]
+        grades = ["✓", "~", "✗", "✓", "✓", "✗", "?", "✓", "✓"]
+        workflow = metrics.workflow_evidence(
+            spec(reps=9), {"W1": reps}, {"W1": grades}, {"W1": "episodic"}, 100, 110)["W1"]
+        cohorts = workflow["timing_cohorts"]
+        self.assertEqual({key: value["observed_repetitions"] for key, value in cohorts.items()},
+                         {"before_window": 1, "in_window": 2, "crosses_window": 3,
+                          "after_window": 1, "brackets_window": 0, "unavailable": 2})
+        self.assertEqual(cohorts["in_window"]["steps"]["exec"]["all"]["p50_ms"], 45)
+        self.assertEqual(cohorts["in_window"]["steps"]["exec"]["success"]["p50_ms"], 0)
+        self.assertEqual(cohorts["in_window"]["steps"]["exec"]["failed"]["p50_ms"], 90)
+        self.assertEqual(cohorts["in_window"]["outcomes"],
+                         {"pass": 1, "fail": 1, "skip": 0, "error": 0, "unknown": 0})
+        self.assertEqual(cohorts["in_window"]["grade_counts"], {"~": 1, "✗": 1})
+        self.assertEqual(cohorts["crosses_window"]["steps"]["exec"]["all"]["max_ms"], 30000)
+        self.assertEqual(cohorts["after_window"]["outcomes"]["fail"], 1)
+        self.assertEqual(cohorts["unavailable"]["outcomes"]["error"], 1)
+        self.assertEqual(workflow["steps"]["exec"]["all"]["max_ms"], 40000)
+        self.assertEqual(workflow["outcomes"]["fail"], 2)
+        self.assertEqual(workflow["repetitions"][-2]["actual_completed_at"], 110.005)
+
+    def test_unknown_window_does_not_turn_measured_workflow_zero_into_stress_evidence(self):
+        reps = [{"status": "pass", "steps": {"exec": 0}, "t": [101, 102]}]
+        workflow = metrics.workflow_evidence(
+            spec(), {"W1": reps}, {"W1": ["✓"]}, {"W1": "episodic"}, None, None)["W1"]
+        self.assertEqual(workflow["timing_cohorts"]["unavailable"]["steps"]["exec"]["all"]["p50_ms"], 0)
+        self.assertEqual(workflow["timing_cohorts"]["in_window"]["observed_repetitions"], 0)
+        self.assertEqual(workflow["timing_cohorts"]["in_window"]["steps"], {})
+        self.assertEqual(workflow["steps"]["exec"]["all"]["p50_ms"], 0)
+
+    def test_dormant_window_statistics_require_real_stop_and_post_load_resume_bounds(self):
+        reps = [
+            {"status": "pass", "steps": {"resume": 20}, "t": [90, 111],
+             "observation_scope": "dormant_window", "resume_started_at": 110, "actual_completed_at": 111},
+            {"status": "pass", "steps": {"resume": 40}, "t": [95, 113],
+             "observation_scope": "dormant_window", "resume_started_at": 112, "actual_completed_at": 113},
+            {"status": "pass", "steps": {"resume": 10000}, "t": [90, 112],
+             "observation_scope": "dormant_window", "resume_started_at": 109, "actual_completed_at": 112},
+            {"status": "error", "steps": {"resume": 20000}, "t": [90, 114]},
+        ]
+        workflow = metrics.workflow_evidence(
+            spec(workflows=["W16"], reps=4), {"W16": reps}, {"W16": ["✓", "~", "?", "?"]},
+            {"W16": "window"}, 100, 110)["W16"]
+        cohorts = workflow["timing_cohorts"]
+        self.assertEqual(cohorts["brackets_window"]["observed_repetitions"], 2)
+        self.assertEqual(cohorts["brackets_window"]["steps"]["resume"]["all"]["p50_ms"], 30)
+        self.assertEqual(cohorts["crosses_window"]["observed_repetitions"], 2)
+        self.assertEqual(cohorts["crosses_window"]["outcomes"]["error"], 1)
+        self.assertEqual(cohorts["in_window"]["observed_repetitions"], 0)
+        self.assertEqual(workflow["steps"]["resume"]["all"]["p50_ms"], 5020)
+        self.assertTrue(metrics.dormant_window_encloses(workflow["repetitions"][0], [100, 110]))
+        self.assertFalse(metrics.dormant_window_encloses(workflow["repetitions"][2], [100, 110]))
+        episodic = metrics.workflow_evidence(
+            spec(reps=4), {"W1": reps}, {"W1": ["✓", "~", "?", "?"]},
+            {"W1": "episodic"}, 100, 110)["W1"]
+        self.assertEqual(episodic["timing_cohorts"]["brackets_window"]["observed_repetitions"], 0)
+        self.assertEqual(episodic["timing_cohorts"]["crosses_window"]["observed_repetitions"], 4)
+
+    def test_post_load_idle_cycle_keeps_known_timing_without_stress_bracket_credit(self):
+        reps = [
+            {"status": "pass", "steps": {"resume": 20}, "t": [101, 102],
+             "observation_scope": "dormant_window", "resume_started_at": 101.5, "actual_completed_at": 102},
+            {"status": "pass", "steps": {"resume": 40}, "t": [103, 104],
+             "observation_scope": "dormant_window", "resume_started_at": 103.5, "actual_completed_at": 104},
+        ]
+        workflow = metrics.workflow_evidence(
+            spec(workflows=["W16"], reps=2), {"W16": reps}, {"W16": ["✓", "~"]},
+            {"W16": "window"}, 100, 110)["W16"]
+        self.assertEqual(workflow["timing_cohorts"]["in_window"]["observed_repetitions"], 2)
+        self.assertEqual(workflow["timing_cohorts"]["in_window"]["steps"]["resume"]["all"]["p50_ms"], 30)
+        self.assertEqual(workflow["timing_cohorts"]["brackets_window"]["observed_repetitions"], 0)
+        self.assertFalse(metrics.dormant_window_encloses(workflow["repetitions"][0], [100, 110]))
+
     def test_failed_checkpoint_cannot_turn_fixture_bytes_into_verified_coverage(self):
         check = {"observations": [{"status": "fail", "t": [100, 120],
                                    "metrics": {"verified_checkpoints": 0, "verified_logical_bytes": 0,

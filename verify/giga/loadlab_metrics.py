@@ -26,6 +26,22 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
+def dormant_window_encloses(observation, window):
+    """Bracketed stop/resume timing, not continuous physical dormancy attestation."""
+    if not isinstance(observation, dict):
+        return False
+    interval = observation.get("t")
+    resume, completed = observation.get("resume_started_at"), observation.get("actual_completed_at")
+    return (observation.get("observation_scope") == "dormant_window"
+            and isinstance(window, (list, tuple)) and len(window) == 2
+            and all(number(value) for value in window)
+            and isinstance(interval, (list, tuple)) and len(interval) == 2
+            and all(number(value) for value in interval) and number(resume) and number(completed)
+            and interval[0] <= window[0] < window[1] <= resume <= completed
+            and resume <= interval[1]
+            and math.isclose(completed, interval[1], rel_tol=0, abs_tol=.01))
+
+
 def qualified_journeys(spec, evidence, window, definition, scope):
     """Every declared homogeneous journey must be timed and enclosed, not merely graded."""
     wid = definition["journey_id"]
@@ -39,6 +55,7 @@ def qualified_journeys(spec, evidence, window, definition, scope):
         if not isinstance(row, dict):
             return False
         sid, interval, wall = row.get("sample_id"), row.get("t"), row.get("wall_ms")
+        completed = row.get("actual_completed_at")
         if (not isinstance(sid, str) or not sid or sid in ids or row.get("status") != "pass"
                 or row.get("grade") not in ("✓", "~") or row.get("executed") is not True
                 or row.get("oracle_verified") is not True or row.get("timing_verified") is not True
@@ -47,6 +64,8 @@ def qualified_journeys(spec, evidence, window, definition, scope):
                 or not number(wall) or wall <= 0 or not isinstance(interval, (list, tuple))
                 or len(interval) != 2 or not all(number(t) for t in interval)
                 or not window[0] <= interval[0] < interval[1] <= window[1]
+                or not number(completed) or not interval[0] < completed <= window[1]
+                or not math.isclose(completed, interval[1], rel_tol=0, abs_tol=.01)
                 or tuple(interval) in intervals
                 or not math.isclose((interval[1] - interval[0]) * 1000, wall, rel_tol=1e-6, abs_tol=.001)):
             return False
@@ -201,6 +220,8 @@ def load_window_evidence(spec, points, start, end, generators):
         reasons.append("missing running window or configured independent load")
     if len(snapshots) < 2:
         reasons.append("at least two actual in-window progress observations are required")
+    elif any(a["observed_at"] == b["observed_at"] for a, b in zip(snapshots, snapshots[1:])):
+        reasons.append("generator progress observations must have distinct actual timestamps")
     elif (snapshots[0]["observed_at"] - start > 2.5 or end - snapshots[-1]["observed_at"] > 2.5
           or any(b["observed_at"] - a["observed_at"] > 2.5 for a, b in zip(snapshots, snapshots[1:]))):
         reasons.append("generator observation coverage has an unproven boundary or gap")
@@ -262,18 +283,18 @@ def dynamic_case_evidence(spec, recorded, start, end):
             continue
         status = row.get("status")
         counts[status if isinstance(status, str) and status in counts else "unknown"] += 1
-        observed_failures += status == "fail"
+        observed_failures += status == "fail" or row.get("oracle_outcome") == "fail"
         cid = row.get("case_id")
         if not isinstance(cid, str):
             invalid += 1
             continue
         definition = definitions.get(cid)
-        if status == "fail" and definition:
+        if (status == "fail" or row.get("oracle_outcome") == "fail") and definition:
             failed.add(cid)
         if cid in seen:
             duplicate.add(cid)
         seen.add(cid)
-        if not definition or any(row.get(key) != definition[key] for key in ("oracle_id", "definition_sha256")):
+        if not definition or any(row.get(key) != definition[key] for key in ("feature_id", "oracle_id", "definition_sha256")):
             invalid += 1
             continue
         if row.get("executed") is True:
@@ -284,6 +305,7 @@ def dynamic_case_evidence(spec, recorded, start, end):
         cleanup = row.get("cleanup")
         cleanup = cleanup if isinstance(cleanup, dict) else {}
         if (status == "pass" and row.get("executed") is True and row.get("oracle_verified") is True
+                and row.get("oracle_outcome") == "pass"
                 and type(row.get("rep")) is int and row["rep"] == 0 and inside
                 and isinstance(row.get("evidence_sha256"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["evidence_sha256"])
                 and cleanup.get("status") == "pass" and not cleanup.get("pending_operations")
@@ -314,37 +336,74 @@ def workflow_repetitions(spec, row):
     return overrides.get(row, spec.get("reps", 3)) if isinstance(overrides, dict) else spec.get("reps", 3)
 
 
+def _workflow_timing_cohort(rep, start, end, kind):
+    if kind == "window" and dormant_window_encloses(rep, [start, end]):
+        return "brackets_window"
+    interval = rep.get("t")
+    if (not number(start) or not number(end) or start >= end
+            or not isinstance(interval, (list, tuple)) or len(interval) != 2
+            or not all(number(t) for t in interval) or interval[0] > interval[1]):
+        return "unavailable"
+    finish = interval[1]
+    if "actual_completed_at" in rep:
+        completed = rep["actual_completed_at"]
+        if (not number(completed) or completed < interval[0]
+                or not math.isclose(completed, finish, rel_tol=0, abs_tol=.01)):
+            return "unavailable"
+        finish = max(finish, completed)
+    if finish <= start:
+        return "before_window"
+    if interval[0] >= end:
+        return "after_window"
+    if start <= interval[0] and finish <= end:
+        return "in_window"
+    return "crosses_window"
+
+
+def _workflow_samples(reps, grades):
+    statuses = dict.fromkeys(("pass", "fail", "skip", "error", "unknown"), 0)
+    grade_counts, steps = {}, {}
+    for rep in reps:
+        status = rep.get("status")
+        statuses[status if status in statuses else "unknown"] += 1
+        for step, value in (rep.get("steps") or {}).items():
+            if number(value):
+                samples = steps.setdefault(step, {"all": [], "success": [], "failed": []})
+                samples["all"].append(value)
+                samples["success" if status == "pass" else "failed"].append(value)
+    for grade in grades:
+        grade_counts[grade] = grade_counts.get(grade, 0) + 1
+    return {"observed_repetitions": len(reps), "outcomes": statuses, "grade_counts": grade_counts,
+            "steps": {step: {cohort: distribution(values) for cohort, values in samples.items()}
+                      for step, samples in sorted(steps.items())}}
+
+
 def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
     result = {}
     for row in spec.get("workflows", []):
+        kind = kinds.get(row, "unknown")
         reps = repetitions.get(row) or []
         grades = rep_grades.get(row) or []
-        statuses = dict.fromkeys(("pass", "fail", "skip", "error", "unknown"), 0)
-        grade_counts, steps = {}, {}
-        for rep in reps:
-            status = rep.get("status")
-            statuses[status if status in statuses else "unknown"] += 1
-            for step, value in (rep.get("steps") or {}).items():
-                if number(value):
-                    samples = steps.setdefault(step, {"all": [], "success": [], "failed": []})
-                    samples["all"].append(value)
-                    samples["success" if status == "pass" else "failed"].append(value)
-        for grade in grades:
-            grade_counts[grade] = grade_counts.get(grade, 0) + 1
+        cohorts = {key: [] for key in ("before_window", "in_window", "crosses_window", "after_window", "brackets_window", "unavailable")}
+        for index, rep in enumerate(reps):
+            cohorts[_workflow_timing_cohort(rep, start, end, kind)].append(index)
         result[row] = {
-            "kind": kinds.get(row, "unknown"), "requested_repetitions": workflow_repetitions(spec, row),
-            "required_repetitions": max(3, workflow_repetitions(spec, row)), "observed_repetitions": len(reps),
+            "kind": kind, "requested_repetitions": workflow_repetitions(spec, row),
+            "required_repetitions": max(3, workflow_repetitions(spec, row)),
             "missing_repetitions": max(0, max(3, workflow_repetitions(spec, row)) - len(reps)),
-            "outcomes": statuses, "grade_counts": grade_counts, "window": [start, end],
+            **_workflow_samples(reps, grades), "window": [start, end],
             "repetitions": [{"status": rep.get("status", "unknown"),
                              "grade": grades[i] if i < len(grades) else None, "t": rep.get("t"),
                              **{key: rep[key] for key in ("wall_ms", "scheduled_at", "dispatch_lag_ms", "sample_id",
                                                          "oracle_id", "definition_sha256", "oracle_verified",
                                                          "includes_retries_and_waits", "executed", "journey_id", "scope",
-                                                         "timing_verified", "actual_completed_at") if key in rep}}
+                                                         "timing_verified", "actual_completed_at", "observation_scope",
+                                                         "resume_started_at") if key in rep}}
                             for i, rep in enumerate(reps)],
-            "steps": {step: {cohort: distribution(values) for cohort, values in samples.items()}
-                      for step, samples in sorted(steps.items())},
+            "timing_cohorts": {
+                key: _workflow_samples([reps[i] for i in indexes], [grades[i] for i in indexes if i < len(grades)])
+                for key, indexes in cohorts.items()},
+            "timing_cohort_scope": "fully enclosed observations only in in_window; declared window workflows use actual bracketed stop/resume proof in brackets_window, not continuous attestation; before/after/crossing or missing/inconsistent timing remain separate; actual completion must agree within 10ms; timing cohorts are not correctness qualification",
             "step_scope": "one recorded step value per repetition (check timing medians where provided), not pooled underlying request timings; all observed reps including drain after running window; continuous rows are window slices, not completed transactions; success means rep status pass, not a proven grade; missing steps are not zero",
             "correctness_goodput_per_s": None,
             "correctness_goodput_unavailable_reason": "no explicit whole-workflow oracle count recorded; statuses, timing and continuous slices cannot establish transaction goodput"}

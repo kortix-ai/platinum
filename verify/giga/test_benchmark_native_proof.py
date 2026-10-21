@@ -17,9 +17,9 @@ def bank_fixture():
     rows = []
     for definition in definitions:
         cid = definition["case_id"]
-        rows.append({"case_id": cid, "oracle_id": definition["oracle_id"],
+        rows.append({"case_id": cid, "feature_id": definition["feature_id"], "oracle_id": definition["oracle_id"],
                      "definition_sha256": definition["definition_sha256"],
-                     "status": "pass", "executed": True, "oracle_verified": True,
+                     "status": "pass", "oracle_outcome": "pass", "executed": True, "oracle_verified": True,
                      "rep": 0, "t": [101.0, 109.0],
                      "evidence_sha256": "sha256:" + hashlib.sha256(cid.encode()).hexdigest(),
                      "cleanup": {"status": "pass", "pending_operations": [], "quarantined": []}})
@@ -73,6 +73,10 @@ class NativeBankEvidenceTests(unittest.TestCase):
     def test_unqualified_case_never_gets_passing_credit(self):
         changes = {
             "wrong definition": {"definition_sha256": "sha256:" + "0" * 64},
+            "wrong feature": {"feature_id": "not-the-pinned-feature"},
+            "missing feature": {"feature_id": None},
+            "incomplete oracle": {"oracle_outcome": "error"},
+            "missing oracle outcome": {"oracle_outcome": None},
             "unknown case": {"case_id": "not-in-the-bank"},
             "skip": {"status": "skip", "executed": False},
             "unknown outcome": {"status": "unrecognized"},
@@ -108,6 +112,17 @@ class NativeBankEvidenceTests(unittest.TestCase):
         result = metrics.dynamic_case_evidence(spec, recorded, START, END)
         self.assertFalse(result["identity_matches"])
         self.assertFalse(result["complete"])
+
+    def test_explicit_oracle_failure_survives_a_contradictory_passing_status(self):
+        spec, recorded = bank_fixture()
+        recorded["results"][0]["oracle_outcome"] = "fail"
+        result = metrics.dynamic_case_evidence(spec, recorded, START, END)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["observed_failures"], 1)
+        self.assertEqual(result["passed"], result["defined"] - 1)
+        self.assertEqual(result["unproven"], 0)
+        self.assertEqual(result["outcomes"]["pass"], result["defined"])
 
 
 class NativeLoadEvidenceTests(unittest.TestCase):
@@ -170,6 +185,24 @@ class NativeLoadEvidenceTests(unittest.TestCase):
                 selected = [points[i] for i in indexes]
                 self.assertFalse(self.evidence(spec, selected, generators)["verified"])
 
+    def test_conflicting_same_timestamp_counters_are_not_independent_progress(self):
+        spec, points, generators = load_fixture()
+        for point in points:
+            point["generator_progress"]["generators"]["C11"]["counters"]["verified_file_roundtrips"] = 50
+        conflicting = copy.deepcopy(points[-1])
+        conflicting["generator_progress"]["generators"]["C11"]["counters"]["verified_file_roundtrips"] = 51
+        result = self.evidence(spec, [*points, conflicting], generators)
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["generators"]["C11"]["counter_delta"], 1)
+
+    def test_slow_workers_can_plateau_without_fabricating_a_duty_cycle_requirement(self):
+        spec, points, generators = load_fixture()
+        for i, point in enumerate(points):
+            point["generator_progress"]["generators"]["C11"]["counters"]["verified_file_roundtrips"] = 50 + (i == len(points) - 1)
+        result = self.evidence(spec, points, generators)
+        self.assertTrue(result["verified"], result["reasons"])
+        self.assertEqual(result["generators"]["C11"]["counter_delta"], 1)
+
 
 class QualifiedJourneyTests(unittest.TestCase):
     def fixture(self):
@@ -180,7 +213,8 @@ class QualifiedJourneyTests(unittest.TestCase):
         rows = [{**definition, "sample_id": f"journey-{i}", "status": "pass", "grade": "~",
                  "executed": True, "oracle_verified": True, "timing_verified": True,
                  "scope": loadlab_decision.JOURNEY_SCOPE, "includes_retries_and_waits": True,
-                 "wall_ms": 100, "t": [START + i * .4, START + i * .4 + .1]} for i in range(20)]
+                 "wall_ms": 100, "t": [START + i * .4, START + i * .4 + .1],
+                 "actual_completed_at": START + i * .4 + .1} for i in range(20)]
         evidence = {"workflows": {"W1": {"repetitions": rows}}}
         return spec, evidence, definition, loadlab_decision.JOURNEY_SCOPE
 
@@ -198,6 +232,26 @@ class QualifiedJourneyTests(unittest.TestCase):
         spec, evidence, definition, scope = self.fixture()
         evidence["workflows"]["W1"]["repetitions"].pop()
         self.assertFalse(metrics.qualified_journeys(spec, evidence, [START, END], definition, scope))
+
+    def test_actual_completion_must_be_known_consistent_and_enclosed_even_with_verified_mapping(self):
+        for label, change in (
+            ("missing", {"actual_completed_at": None}),
+            ("nonfinite", {"actual_completed_at": float("nan")}),
+            ("inconsistent", {"actual_completed_at": 109.5}),
+            ("late within mapping tolerance", {
+                "t": [109.899, 109.999], "actual_completed_at": 110.005}),
+            ("wrong journey", {"journey_id": "W2"}),
+        ):
+            with self.subTest(label=label):
+                spec, evidence, definition, scope = self.fixture()
+                evidence["workflows"]["W1"]["repetitions"][-1].update(change)
+                self.assertFalse(metrics.qualified_journeys(spec, evidence, [START, END], definition, scope))
+
+    def test_complete_actual_observation_can_end_exactly_at_window_boundary(self):
+        spec, evidence, definition, scope = self.fixture()
+        evidence["workflows"]["W1"]["repetitions"][-1].update(
+            t=[109.9, 110.0], actual_completed_at=110.0)
+        self.assertTrue(metrics.qualified_journeys(spec, evidence, [START, END], definition, scope))
 
 
 if __name__ == "__main__":
