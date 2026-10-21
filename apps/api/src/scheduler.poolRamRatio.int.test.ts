@@ -153,20 +153,32 @@ describe('resident start (reserveCapacity / residentStartFits) agrees with place
   });
 });
 
-describe('alert-cron fleetSlots reads the per-pool ratio from app_config', () => {
-  dbTest('a fast host counts its 2.5x slots, and drops back when the map is cleared', async () => {
+describe('alert-cron fleetSlots counts only the general pool', () => {
+  dbTest('a dedicated host adds no slots, with or without its per-pool ratio', async () => {
     // Earlier cases' fast hosts would count too: take them out of the fleet.
     if (hostIds.length) await pg!`UPDATE hosts SET state = 'draining' WHERE id = ANY(${hostIds})`;
     freshFleet();
-    await host({ pool: FAST });
     const cfg = { ...readConfig({}), ramTightFreeMb: 1024 };
     const before = (await gather(pg!, cfg)).metrics.fleetSlots as number;
+    await host({ pool: FAST });
+    expect((await gather(pg!, cfg)).metrics.fleetSlots).toBe(before);
     await setPoolRatio();
     const g = await gather(pg!, cfg);
     expect(g.failed).not.toContain('fleetSlots');
-    // 8192 × 0.8 → 6 slots of 1 GiB; 8192 × 2.5 → 20.
-    expect((g.metrics.fleetSlots as number) - before).toBe(20 - 6);
+    // A packed general fleet must still page, however much room the fast host has.
+    expect(g.metrics.fleetSlots).toBe(before);
     await clearPoolRatio();
-    expect((await gather(pg!, cfg)).metrics.fleetSlots).toBe(before);
+  });
+
+  dbTest('a general host counts at the global ratio, whatever the per-pool map says', async () => {
+    if (hostIds.length) await pg!`UPDATE hosts SET state = 'draining' WHERE id = ANY(${hostIds})`;
+    freshFleet();
+    const cfg = { ...readConfig({}), ramTightFreeMb: 1024 };
+    const before = (await gather(pg!, cfg)).metrics.fleetSlots as number;
+    await host({});
+    await setPoolRatio();
+    // 8192 × 0.8 → 6 slots of 1 GiB, map or no map.
+    expect((await gather(pg!, cfg)).metrics.fleetSlots as number).toBe(before + 6);
+    await clearPoolRatio();
   });
 });
