@@ -199,7 +199,10 @@ main th,.benchmark-summary th,.evidence-metrics th{padding:4px 10px;color:#d7d1c
 .director-clip{display:block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .director-key-values code.director-clip{max-width:200px;font-size:12px;white-space:nowrap}
 .director-diagnostic{display:block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mut)}
-.director-failures td:nth-child(2){max-width:90px}.director-failures .director-clip{max-width:95px}
+.director-failures>.scroll>table{table-layout:fixed}
+.director-failures :is(th,td){white-space:normal;overflow-wrap:anywhere}
+.director-failures th:first-child{width:30%}.director-failures th:nth-child(2){width:22%}
+.director-failures :is(.director-clip,.director-diagnostic){max-width:100%}
 .director-gauge,.director-family{display:grid;grid-template-columns:minmax(140px,1.2fr) minmax(80px,1fr) 8ch;gap:9px;align-items:center;min-height:30px;font-size:13px;line-height:20px;color:var(--mut)}
 .director-gauge b,.director-family b{font-weight:400;color:var(--fg);white-space:nowrap;text-align:right}
 .director-meter-wrap{display:grid;min-width:0;gap:3px;font-family:var(--mono);font-variant-numeric:tabular-nums}
@@ -296,7 +299,12 @@ window.BenchShell=(()=>{
    if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();if(!dialog.open)openPalette();return;}
    if(event.key==='Escape'&&document.body.classList.contains('sidebar-open')){event.preventDefault();drawer(false);return;}
    if(event.key==='Tab'&&document.body.classList.contains('sidebar-open')){const nodes=[...sidebar.querySelectorAll('a,button,summary')].filter(node=>node.checkVisibility());const first=nodes[0],last=nodes[nodes.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus();}}
-   if(event.key==='/'&&!event.metaKey&&!event.ctrlKey&&!event.target.closest('input,textarea,select,[contenteditable]')){event.preventDefault();const query=document.querySelector('section.tab.on [data-benchmark-control=query]');if(query)query.focus();else openPalette();}
+   if(event.key==='/'&&!event.metaKey&&!event.ctrlKey&&!event.target.closest('input,textarea,select,[contenteditable]')){
+    event.preventDefault();
+    if(dialog.open){input.focus();return;}
+    const query=document.querySelector('section.tab.on [data-benchmark-control=query]');
+    if(query){if(document.body.classList.contains('sidebar-open'))drawer(false,false);query.focus();}else openPalette();
+   }
   });
  });
  return {update};

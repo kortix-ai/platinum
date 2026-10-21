@@ -117,14 +117,14 @@ const BenchCharts=(()=>{
     }
     svg+=`<line class="tc-crosshair" x1="0" x2="0" y1="${T}" y2="${T+ih}" stroke="#71717a" style="display:none"/><rect x="${L}" y="${T}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
     const legend=`<div class="tc-legend"><span title="${o.legend==='now'?'Last raw recorded sample in each series':'Highest available raw recorded value in each series'}">${o.legend==='now'?'latest':'peak'}</span>${o.series.map(sr=>{const v=recordedValue(sr,o.legend);return `<span><i class="tc-key ${sr.dash?'tc-dash':''}" style="border-top-color:${esc(sr.color)}"></i>${esc(sr.name)} <b>${v==null?'—':fv(v)}</b></span>`;}).join('')}</div>`;
-    state.chart={series:o.series,X,t0,t1,L,iw,W,fv,gap};
+    state.chart={series:o.series,X,t0,t1,L,iw,W,H,T,ih,fv,gap};
     replaceChart(el,state,chrome(reduced,true,belowLogFloor)+legend+svg+'<div class="tc-tip"></div>');
   }
   function hide(el){const tip=el.querySelector('.tc-tip'),line=el.querySelector('.tc-crosshair');if(tip)tip.style.display='none';if(line)line.style.display='none';}
   function bindHover(el){
     el.addEventListener('pointermove',ev=>{
       const c=states.get(el)?.chart,svg=el.querySelector('svg'),tip=el.querySelector('.tc-tip');if(!c||!svg||!tip)return;
-      const r=svg.getBoundingClientRect();if(!r.width||ev.clientY<r.top||ev.clientY>r.bottom){hide(el);return;}const px=(ev.clientX-r.left)/r.width*c.W;if(px<c.L||px>c.L+c.iw){hide(el);return;}
+      const r=svg.getBoundingClientRect();if(!r.width||!r.height){hide(el);return;}const px=(ev.clientX-r.left)/r.width*c.W,py=(ev.clientY-r.top)/r.height*c.H;if(px<c.L||px>c.L+c.iw||py<c.T||py>c.T+c.ih){hide(el);return;}
       const t=c.t0+(px-c.L)/c.iw*(c.t1-c.t0),rows=[];let tt=null;
       for(const sr of c.series){let best=null,bd=Infinity;for(const p of sr.pts){const d=Math.abs(p[0]-t);if(d<bd){bd=d;best=p;}}if(best&&bd<=c.gap){tt=best[0];rows.push([sr,best]);}}
       if(tt==null){hide(el);return;}
