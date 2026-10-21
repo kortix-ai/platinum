@@ -91,7 +91,7 @@ def main():
                   extra={"arm": arm, "ab_index": i, "host": a.host})
         time.sleep(2)
         perf = host_perf(since)
-        rec = {"arm": arm, "i": i, "ready_after_install": ok, "summary": {k: s[k] for k in (
+        rec = {"run": s["run"], "arm": arm, "i": i, "ready_after_install": ok, "summary": {k: s[k] for k in (
             "n", "verified", "outcomes", "ready_p50", "ready_p95", "srv_p50", "srv_p95", "wall_s",
             "cost_per_ktask", "retried_tasks", "leaks", "cp_ok")}, "perf": perf}
         with open(a.out, "a") as f:
