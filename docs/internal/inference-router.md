@@ -10,7 +10,7 @@ the Kortix API sends every managed-model request here with one `pt_live_` key.
 |---|---|
 | `POST /v1/inference/chat/completions`, `model` in the registry | routed through the model's chain |
 | `POST /v1/inference/chat/completions`, any other `model` | proxied to the GPU box (`PT_INFERENCE_UPSTREAM_URL`) |
-| `GET /v1/inference/models` | GPU-box models, then named models with `context_length`, `max_output_tokens`, `pricing` (USD per 1M) |
+| `GET /v1/inference/models` | GPU-box models, then named models in order of preference, with `name`, `context_length`, `max_output_tokens`, `pricing` (USD per 1M), `modalities`, `capabilities`, `reasoning_efforts`. The Kortix API builds its managed-model lineup from this list. |
 
 - Auth: API key with `inference:write` (`inference:read` for `/models`).
 - Optional header `x-platinum-session`: the caller's conversation id. Zen

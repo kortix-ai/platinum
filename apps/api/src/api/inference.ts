@@ -565,6 +565,9 @@ async function listModels(c: any): Promise<Response> {
     .map((m) => ({
       id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
       context_length: m.contextLength, max_output_tokens: m.maxOutputTokens,
+      modalities: { input: m.vision ? ['text', 'image'] : ['text'], output: ['text'] },
+      capabilities: { tools: true, reasoning: m.reasoningEfforts.length > 0 },
+      reasoning_efforts: m.reasoningEfforts,
       // USD per 1M tokens.
       pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
     }));

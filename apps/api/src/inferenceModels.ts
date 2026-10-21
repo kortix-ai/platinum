@@ -39,6 +39,10 @@ export type InferenceModel = {
   name: string;
   contextLength: number;
   maxOutputTokens: number;
+  /** Reads images in user messages. */
+  vision: boolean;
+  /** `reasoning_effort` values the model accepts, in order. Empty: no effort control. */
+  reasoningEfforts: readonly string[];
   price: TokenPrice;
   chain: readonly ChainStep[];
 };
@@ -51,12 +55,15 @@ const price = (input: number, cachedInput: number, output: number): TokenPrice =
 // Parasail, Modal): 2026-10-18 + 30 + 7 days.
 const NOTICE_2026_10_18 = '2026-11-24';
 
+// Listed in order of preference: a caller with no default takes the first.
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
   {
     id: 'deepseek-v4.1-flash',
     name: 'DeepSeek V4.1 Flash',
     contextLength: 1_000_000,
     maxOutputTokens: 65_536,
+    vision: true,
+    reasoningEfforts: ['none', 'low', 'high', 'max'],
     price: price(0.15, 0.003, 0.6),
     chain: [
       { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6) },
@@ -77,6 +84,9 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     name: 'GLM 5.3 Flash',
     contextLength: 1_000_000,
     maxOutputTokens: 65_536,
+    vision: true,
+    // `none` returns 400 upstream, so GLM has no off switch.
+    reasoningEfforts: ['low', 'high', 'max'],
     price: price(0.1, 0.02, 0.35),
     chain: [
       { upstream: 'morph', model: 'morph-glm53flash', cost: price(0.1, 0.02, 0.35) },
