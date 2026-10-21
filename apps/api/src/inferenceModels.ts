@@ -103,19 +103,26 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     // `none` returns 400 upstream, so GLM has no off switch.
     reasoningEfforts: ['low', 'high', 'max'],
     price: price(0.15, 0.03, 0.5),
+    // Zen first (benchmark 2026-10-22, docs/internal/inference-benchmarks-2026-10-22.md):
+    // Morph's GLM spent the whole 1,000-token budget reasoning on a short task
+    // (0/6 answered) and fell to 27 tok/s at 32 concurrent; Zen held 154 tok/s.
+    // Zen's price equals ours, so Zen-served GLM is margin-neutral by design.
     chain: [
-      { upstream: 'morph', model: 'morph-glm53flash', cost: price(0.1, 0.02, 0.35) },
       // Zen's public price (opencode.ai/docs/zen, 2026-10-21).
       { upstream: 'zen', cost: price(0.15, 0.03, 0.5) },
+      { upstream: 'morph', model: 'morph-glm53flash', cost: price(0.1, 0.02, 0.35) },
       {
         upstream: 'openrouter',
         model: 'z-ai/glm-5.3-flash',
         pool: [
-          // Full-precision endpoints only: no fp4 quantization.
-          { tag: 'fireworks' },
+          // Full-precision endpoints only: no fp4 quantization. `fireworks`
+          // (global) answered 429 to 8/8 on 2026-10-22; `fireworks/us` held.
+          { tag: 'fireworks/us' },
           { tag: 'together', from: NOTICE_2026_10_18 },
         ],
-        maxPrice: { prompt: 0.15, completion: 0.5 },
+        // fireworks/us lists 0.225 / 0.75: the last fallback may cost more than
+        // the sell price, so availability beats margin on this step.
+        maxPrice: { prompt: 0.25, completion: 0.8 },
       },
     ],
   },

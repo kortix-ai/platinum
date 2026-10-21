@@ -20,7 +20,7 @@ the Kortix API sends every managed-model request here with one `pt_live_` key.
 
 ## Chain and failover (`apps/api/src/inferenceModels.ts`)
 
-Each model lists Morph direct → OpenCode Zen → OpenRouter. The router moves to
+DeepSeek V4.1 Flash: Morph direct → OpenCode Zen → OpenRouter. GLM 5.3 Flash: OpenCode Zen → Morph direct → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s). The router moves to
 the next upstream on:
 
 - a network error;
