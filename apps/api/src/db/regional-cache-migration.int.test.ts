@@ -634,9 +634,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   //
   // Moved for 0144 (volume_chunks, the format-2 chunk catalog): 1792340481875.
   //
+  // Moved for 0145 (inference_requests, one row per named-model inference
+  // request): 1792618408825.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792340481875);
+  expect(finalMigration.folderMillis).toBe(1792618408825);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
