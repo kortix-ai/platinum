@@ -64,3 +64,24 @@ is used only from that date: the end of its subprocessor notice.
 Edit `INFERENCE_MODELS`: id, limits, `price`, chain. A price change is a
 deploy. Keep `price` equal to what the Kortix catalog bills
 (`packages/llm-catalog` `MANAGED_MODELS[].pricing` in kortix-ai/suna).
+
+## Next: own GPUs in the mix
+
+Today every named model runs on the third-party chain (Morph direct → OpenCode
+Zen → OpenRouter). The GPU box path (`PT_INFERENCE_UPSTREAM_URL`) serves only
+models outside the registry.
+
+To move a share of traffic (for example 20%) onto our own GPUs:
+
+1. Add an upstream kind for our own endpoints to `ChainStep`, with the box's
+   model id and a `cost` table at the GPU's real cost.
+2. Give the model a weighted first step: our GPUs take the first attempt for
+   the configured share of requests. Every other request starts at Morph.
+   Every request keeps the full chain behind its first step, so a GPU failure
+   fails over to the vendors.
+3. Pin a conversation (`x-platinum-session`) to one first step, so prompt
+   caches stay warm.
+
+Callers change nothing: the model id, price and `usage.cost` stay the same.
+The settlement metadata (`upstream`, `upstreamCostMicros`) shows the margin
+per upstream.
