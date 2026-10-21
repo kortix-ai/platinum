@@ -38,6 +38,46 @@ OpenRouter is confined to a zero-data-retention endpoint pool (`only`,
 `zdr: true`, `data_collection: 'deny'`, `max_price`). A pool member with `from`
 is used only from that date: the end of its subprocessor notice.
 
+### Circuit breakers (`apps/api/src/inferenceBreaker.ts`)
+
+One breaker per (upstream, model), in each control-plane process.
+
+- **Opens** after 5 consecutive failures, or when ≥50% of ≥10 requests in the
+  last 30 s failed. A failure is a network error, header timeout, first-frame
+  error, unreadable body or a failover status. 400/413/422 are the caller's and
+  count as healthy answers.
+- **Open:** the step is skipped (`skipped_open` in the attempt trail) until the
+  cooldown ends: 30 s, doubled on each re-open up to 5 min.
+- **Half-open:** exactly one request probes it; concurrent requests still skip
+  it. Success closes the breaker, failure re-opens it with the longer cooldown.
+- **All open:** the request tries every step in order anyway. The breaker
+  reorders work; it never refuses it.
+- State and the last 50 transitions: `/admin` → inference (`breakers` in
+  `/internal/admin/inference.json`), per node.
+
+## Hot path and latency
+
+Every named-model request records where its time to first token goes
+(`inference_requests.phases`, ms from arrival; p50/p90 per upstream in
+`/admin` → inference):
+
+| Phase | What it covers |
+|---|---|
+| `middleware` | auth and every /v1 gate (cached org state) |
+| `parse` | reading the request body |
+| `gate` | the credit check: no database round trip unless billing is enforced for the org; one query (tombstone, suspension, balance, internal flag) when it is |
+| `prep` | building the upstream requests |
+| `upstreamHeaders` | the upstream's time to response headers (its TTFT plus the network from fr-par) |
+| `peek` | reading the first SSE frame (error frames fail over) |
+| `ttft` | arrival to the caller's first byte |
+
+Measured on dev 2026-10-22: the proxy's own phases (middleware + parse + gate
++ prep) are ~2.5 ms p50; everything else is the upstream and the network.
+`apps/api/src/inferenceWarm.ts` keeps one TLS connection per upstream open
+(an idle connection was gone after 90 s; a fresh one cost 500–770 ms against
+140–250 ms warm): every 20 s it sends one cheap authenticated GET to each
+upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
+
 ## Price and metering
 
 - One fixed price per model in µ$ per 1M tokens (`price`: input, cached input, output), whichever upstream serves: the model maker's standard list price, one price at all hours, zero data retention guaranteed. DeepSeek V4.1 Flash $0.30 / $0.006 / $1.20; GLM 5.3 Flash $0.15 / $0.03 / $0.50 (2026-10-21; market reference: Together, Fireworks, Cloudflare, Azure, Zen, Z.ai). No fp4 or promotional endpoints in any pool. The caller never sees which upstream served or where.

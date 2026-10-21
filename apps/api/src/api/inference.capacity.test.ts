@@ -5,6 +5,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
+import { __resetBreakersForTest } from '../inferenceBreaker';
 import { __resetCapacityForTest, capacitySnapshot, INFERENCE_MODELS, routeOrder } from '../inferenceModels';
 
 type Hit = { server: string; model: string };
@@ -55,6 +56,7 @@ afterAll(() => {
   for (const k of ['PT_INFERENCE_MORPH_URL', 'PT_INFERENCE_MORPH_API_KEY', 'PT_INFERENCE_SELF_UPSTREAMS']) delete process.env[k];
 });
 beforeEach(() => {
+  __resetBreakersForTest();
   hits = []; failSelf = 0; gate = Promise.resolve();
   delete process.env.PT_INFERENCE_SELF_UPSTREAMS;
   __resetCapacityForTest();

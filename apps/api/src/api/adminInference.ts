@@ -4,6 +4,7 @@
 // /internal/admin/*). Upstream identity appears here and nowhere a caller sees.
 import { hostname } from 'node:os';
 import { Hono } from 'hono';
+import { breakerSnapshot } from '../inferenceBreaker';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 import { db } from '../db/client';
@@ -172,6 +173,8 @@ export async function inferenceMetrics(hours: number) {
     series: [...byBucket.values()],
     // This node only: in-flight now and peak since process start, per upstream.
     capacity: { node: hostname(), live: capacitySnapshot(), configured },
+    // This node only: circuit breaker per (upstream, model) and recent transitions.
+    breakers: { node: hostname(), ...breakerSnapshot() },
     // External orgs only, exactly the inference line of the admin P&L.
     pnl: await inferencePnl(Date.now() - windowMs),
   };

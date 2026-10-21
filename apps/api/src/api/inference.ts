@@ -35,8 +35,10 @@ import { billingSinks, cfgNumber, configLoaded, K } from '../config';
 import { debitEnabledFor } from '../billingFinalize';
 import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
-import { creditGateBlockReason } from '../billingGate';
+import { creditGateBlockReason, liveFlags } from '../billingGate';
 import { namedInferenceAllowed } from '../config';
+import { noteUpstreamUse } from '../inferenceWarm';
+import { breakerAllows, breakerRecord, breakerRelease, breakerState } from '../inferenceBreaker';
 import { suspendedResponse } from '../orgSuspension';
 import { captureMessage } from '../observability';
 import { sql } from 'drizzle-orm';
@@ -180,7 +182,12 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
   if (!priced) return null;
-  const reason = await creditGateBlockReason(auth.orgId);
+  // No database round trip when billing cannot refuse this org (enforcement
+  // off, or the org outside the enforcement allowlist): a deleted or suspended
+  // org was already refused by the /v1 write gate in server.ts.
+  const flags = liveFlags();
+  if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
+  const reason = await creditGateBlockReason(auth.orgId, undefined, flags);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
   if (reason === 'insufficient_credits') {
@@ -603,16 +610,31 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     return c.json({ error: { message: `${model.id} is not available right now`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
   }
   phases.prep = round1(performance.now() - tPrep);
+  // Circuit breakers (inferenceBreaker.ts): a step whose breaker is open is
+  // skipped. When every step is open the breakers are ignored for this
+  // request — they reorder work, they never refuse it.
+  const breakersOn = requests.some((r) => breakerState(r.upstream, model.id) !== 'open');
   let last = { status: 502, body: '' };
   let attempts = 0;
   for (let i = 0; i < requests.length; i++) {
     const req = requests[i]!;
     // Own GPUs are capacity-limited: a full box is skipped (spill to the next step).
-    const release = acquireSlot(req.upstream, req.capacity);
-    if (!release) { trail.push({ upstream: req.upstream, outcome: 'full', ms: 0 }); continue; }
+    const slot = acquireSlot(req.upstream, req.capacity);
+    if (!slot) { trail.push({ upstream: req.upstream, outcome: 'full', ms: 0 }); continue; }
+    if (breakersOn && !breakerAllows(req.upstream, model.id)) {
+      slot();
+      trail.push({ upstream: req.upstream, outcome: 'skipped_open', ms: 0 });
+      continue;
+    }
+    let settled = false;
+    const release = () => { slot(); if (!settled) { settled = true; breakerRelease(req.upstream, model.id); } };
+    const health = (ok: boolean, reason?: string) => { settled = true; breakerRecord(req.upstream, model.id, ok, reason); };
     attempts += 1;
     const ta = Date.now();
     const fail = (outcome: AttemptOutcome, status?: number) => {
+      // A request error (400/413/422) is the caller's: the upstream answered.
+      if (outcome === 'status' && status && !FAILOVER_STATUS(status)) health(true);
+      else if (!signal.aborted) health(false, status ? `${outcome} ${status}` : outcome);
       release();
       trail.push({ upstream: req.upstream, outcome, ...(status ? { status } : {}), ms: Date.now() - ta });
     };
@@ -625,6 +647,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body),
         signal: headerTimer ? AbortSignal.any([signal, headerTimer.signal]) : signal });
       phases.upstreamHeaders = round1(performance.now() - tFetch);
+      noteUpstreamUse(req.upstream);
     } catch (e) {
       if (signal.aborted) {
         fail('unreachable');
@@ -669,6 +692,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
         continue;
       }
       const ttftMs = Date.now() - t0;
+      health(true);
       phases.ttft = round1(performance.now() - reqStart);
       logPhases(model.id, req.upstream, phases);
       trail.push({ upstream: req.upstream, outcome: 'served', ms: Date.now() - ta });
@@ -689,6 +713,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       last = { status, body: text };
       continue;
     }
+    health(true);
     release();
     phases.ttft = round1(performance.now() - reqStart);
     logPhases(model.id, req.upstream, phases);

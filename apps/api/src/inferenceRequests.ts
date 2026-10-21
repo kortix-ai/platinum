@@ -11,7 +11,7 @@ import { inferenceRequests } from './db/schema';
 export const INFERENCE_REQUEST_RETENTION_DAYS = 90;
 
 export type AttemptOutcome =
-  | 'served' | 'status' | 'error_frame' | 'header_timeout' | 'unreachable' | 'bad_body' | 'full';
+  | 'served' | 'status' | 'error_frame' | 'header_timeout' | 'unreachable' | 'bad_body' | 'full' | 'skipped_open';
 export type Attempt = { upstream: string; outcome: AttemptOutcome; status?: number; ms: number };
 export type RequestStatus = 'served' | 'request_error' | 'failed' | 'aborted' | 'unavailable';
 
@@ -58,7 +58,7 @@ async function prune(): Promise<void> {
 export function recordInferenceRequest(r: InferenceRequestRecord, ts = new Date()): void {
   const row = {
     id: `ir_${ulid()}`, ts, orgId: r.orgId, userId: r.userId, apiKeyId: r.apiKeyId, model: r.model, stream: r.stream,
-    status: r.status, httpStatus: r.httpStatus, upstream: r.upstream, attempts: r.trail.filter((a) => a.outcome !== 'full').length,
+    status: r.status, httpStatus: r.httpStatus, upstream: r.upstream, attempts: r.trail.filter((a) => a.outcome !== 'full' && a.outcome !== 'skipped_open').length,
     trail: r.trail, ttftMs: r.ttftMs, totalMs: r.totalMs,
     inputTokens: r.inputTokens, cachedInputTokens: r.cachedInputTokens, outputTokens: r.outputTokens, estimated: r.estimated,
     chargeMicros: r.chargeMicros, upstreamCostMicros: r.upstreamCostMicros,

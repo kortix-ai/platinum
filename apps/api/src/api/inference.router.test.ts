@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
+import { __resetBreakersForTest } from '../inferenceBreaker';
 
 type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
@@ -67,7 +68,7 @@ afterAll(() => {
   for (const s of servers) s.stop(true);
   for (const n of ['MORPH', 'ZEN', 'OPENROUTER']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
 });
-beforeEach(() => { hits = []; plan = {}; });
+beforeEach(() => { hits = []; plan = {}; __resetBreakersForTest(); });
 
 // deepseek-v4.1-flash at µ$/1M 300_000 in, 6_000 cached, 1_200_000 out:
 // 600 uncached + 400 cached + 200 out = (600*0.3 + 400*0.006 + 200*1.2) / 1e6 USD.
@@ -247,6 +248,7 @@ test('no upstream identity reaches the caller: ids, fingerprints, provider field
   for (const [route, setup] of [['zen', {}], ['morph', { zen: 429 }], ['openrouter', { zen: 503, morph: 402 }]] as const) {
     for (const stream of [false, true]) {
       plan = { ...setup } as any;
+      __resetBreakersForTest(); // this test is about identity, not the breaker
       const res = await chat({ model: 'glm-5.3-flash', stream, stream_options: stream ? { include_usage: true } : undefined });
       const text = await res.text();
       expect(res.status).toBe(200);
@@ -256,10 +258,12 @@ test('no upstream identity reaches the caller: ids, fingerprints, provider field
     }
   }
   plan = { zen: 503, morph: 402, openrouter: 403 };
+  __resetBreakersForTest();
   const failed = await chat({ model: 'glm-5.3-flash' });
   expect(failed.status).toBe(503);
   expect(await failed.text()).not.toMatch(VENDOR_TRACE);
   plan = { zen: 400 };
+  __resetBreakersForTest();
   const bad = await chat({ model: 'glm-5.3-flash' });
   expect(bad.status).toBe(400);
   const badText = await bad.text();

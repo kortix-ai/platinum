@@ -36,7 +36,7 @@ type Executor = { execute: (q: any) => Promise<any> };
 // rows without mutating the process-global config cache (same reasoning as
 // billingGuard's getFlag param).
 export type GateFlags = { enforced: boolean; allowlist: string[] | null };
-function liveFlags(): GateFlags {
+export function liveFlags(): GateFlags {
   const allow = cfgJson<string[]>(K.ENFORCE_ORG_ALLOWLIST);
   return { enforced: cfgBool(K.BILLING_ENFORCED), allowlist: Array.isArray(allow) ? allow : null };
 }
@@ -99,6 +99,7 @@ export async function creditGateBlockReason(
   let tombstoned = false;
   let suspended = false;
   let balance = 0;
+  let internal = false;
   try {
     // One round trip for all three checks. The tombstone and suspension halves
     // must fire even when the org isn't otherwise enforced (flag off, or
@@ -107,15 +108,19 @@ export async function creditGateBlockReason(
     // already exists here rather than paying for a query of their own.
     // The suspension half carries expires_at > now() so a lapsed suspension
     // stops blocking without anyone having to clear the row.
+    // The internal-org flag rides along too, so an enforced org costs one
+    // round trip, not two (billingEnforcedFor would query it again).
     const rows = await ex.execute(sql`
       SELECT
         EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ${orgId}) AS tombstoned,
         EXISTS (SELECT 1 FROM org_suspensions s WHERE s.org_id = ${orgId} AND s.expires_at > now()) AS suspended,
-        COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance
+        COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance,
+        COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal
     `) as any[];
     tombstoned = rows[0]?.tombstoned === true;
     suspended = rows[0]?.suspended === true;
     balance = Number(rows[0]?.balance ?? 0);
+    internal = rows[0]?.internal === 'true';
   } catch (e: any) {
     // Fail-open, matching billingEnforcedFor's posture above: a transient DB
     // blip on this lookup must not turn into a platform-wide 402, and a
@@ -133,7 +138,10 @@ export async function creditGateBlockReason(
   // Same absolute-override placement as the tombstone: a suspended org starts no
   // new compute regardless of flag, allowlist, internal bypass, or balance.
   if (suspended) return 'org_suspended';
-  if (!(await billingEnforcedFor(orgId, ex, flags))) return null;
+  // billingEnforcedFor, answered from the row above.
+  if (!flags.enforced) return null;
+  if (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId)) return null;
+  if (internal) return null;
   return balance <= 0 ? 'insufficient_credits' : null;
 }
 

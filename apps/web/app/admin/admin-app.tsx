@@ -6867,6 +6867,35 @@ const InferenceAdminView = ({ token }) => {
         ${(cap.configured || []).length ? '' : html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-600">no own GPUs configured — add one with PT_INFERENCE_SELF_UPSTREAMS (docs/internal/inference-router.md)</div>`}
       </div>
 
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">circuit breakers · a failing upstream is skipped, then probed</span>
+          <span class="text-[10px] text-zinc-600">node ${(data.breakers || {}).node || '—'} · opens after 5 consecutive or ≥50% of ≥10 failures in 30 s · cooldown 30 s → 5 min</span>
+        </div>
+        ${table(['upstream', 'model', 'state', 'since', 'reopens', 'consecutive', 'last 30 s', 'last failure'],
+          ((data.breakers || {}).breakers || []).map((b) => html`<tr key=${b.upstream + b.model} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${b.upstream}</span></td><td class=${td}><span class="font-mono">${b.model}</span></td>
+            <td class=${td + ' ' + (b.state === 'closed' ? 'text-emerald-400' : b.state === 'open' ? 'text-red-400' : 'text-amber-400')}>${b.state.replace('_', '-')}</td>
+            <td class=${tdr}>${new Date(b.since).toLocaleTimeString()}</td><td class=${tdr}>${b.reopens_at ? new Date(b.reopens_at).toLocaleTimeString() : '—'}</td>
+            <td class=${tdr}>${num(b.consecutive_failures)}</td><td class=${tdr}>${num(b.window_failures)} / ${num(b.window_requests)}</td>
+            <td class=${td}>${b.last_failure || '—'}</td></tr>`), 'no upstream has served on this node yet')}
+        ${((data.breakers || {}).transitions || []).length ? html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-500 space-y-0.5">
+          ${(data.breakers.transitions || []).slice(0, 10).map((t, i) => html`<div key=${i}><span class="tabular-nums text-zinc-600">${new Date(t.at).toLocaleTimeString()}</span> <span class="font-mono">${t.key}</span> ${t.from} → ${t.to} <span class="text-zinc-600">${t.reason}</span></div>`)}
+        </div>` : ''}
+      </div>
+
+      <div class="frame">
+        <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">where time to first token goes · ms from arrival, p50 / p90</span>
+          <span class="text-[10px] text-zinc-600">proxy = middleware + parse + gate + prep · upstream = headers + peek</span>
+        </div>
+        ${table(['upstream', 'requests', 'proxy middleware', 'parse', 'gate', 'prep', 'upstream headers', 'first frame', 'ttft'],
+          (data.phases || []).map((p) => html`<tr key=${p.upstream} class="border-b border-zinc-900">
+            <td class=${td}><span class="font-mono">${p.upstream}</span></td><td class=${tdr}>${num(p.n)}</td>
+            ${['middleware', 'parse', 'gate', 'prep', 'upstreamHeaders', 'peek', 'ttft'].map((k) => html`<td key=${k} class=${tdr}>${num(p[k + '_p50'], 1)} / ${num(p[k + '_p90'], 1)}</td>`)}
+          </tr>`), 'no timed requests in this window')}
+      </div>
+
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div class="frame">
           <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">failover reasons · attempts that did not serve</div>
