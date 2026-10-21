@@ -47,28 +47,44 @@ def _ids(run_ids):
 
 
 def _cleanup(summary, bank):
-    sweeps = [summary.get("cleanup"), summary.get("after_exit")]
-    sweeps = [s for s in sweeps if isinstance(s, dict)]
+    """Qualify every recorded sweep and final ownership report without empty defaults."""
+    recorded = [(key, summary[key]) for key in ("cleanup", "after_exit") if key in summary]
+    sweeps = [sweep for _, sweep in recorded if isinstance(sweep, dict)]
+    errors = [key + ": recorded cleanup proof is malformed" for key, sweep in recorded if not isinstance(sweep, dict)]
     owned = bank.get("cleanup") if isinstance(bank, dict) else None
     values = [s.get("leaked") for s in sweeps]
     if isinstance(owned, dict):
         values.extend((owned.get("remaining_sandboxes"), owned.get("remaining_snapshots")))
     complete = bool(sweeps) and isinstance(owned, dict) and owned.get("status") == "pass"
     complete = complete and all(type(value) is int and value == 0 for value in values)
-    unverified = [item for s in sweeps for item in (s.get("unverified") or [])]
-    errors = [s.get("error") for s in sweeps if s.get("error")]
+    unverified, left = [], []
+    for key, sweep in recorded:
+        if not isinstance(sweep, dict):
+            continue
+        for field, output in (("unverified", unverified), ("left", left)):
+            value = sweep.get(field)
+            if isinstance(value, list):
+                output.extend(value)
+            else:
+                errors.append(key + ": " + field + " cleanup inventory unavailable")
+        if sweep.get("error"):
+            errors.append(sweep["error"])
     if not isinstance(owned, dict):
         errors.append("dynamic final cleanup proof unavailable")
     else:
-        errors.extend(owned.get("failure_categories") or [])
-        unverified.extend(owned.get("pending_operations") or [])
-        if owned.get("quarantined"):
-            errors.append("dynamic fixture quarantined after an unknown mutation")
+        for field, output in (("failure_categories", errors), ("pending_operations", unverified)):
+            value = owned.get(field)
+            if isinstance(value, list):
+                output.extend(value)
+            else:
+                errors.append("dynamic final " + field + " cleanup proof unavailable")
+        if owned.get("quarantined") is not False:
+            errors.append("dynamic fixture quarantine state is not explicitly clear")
     # Max is a known residue lower bound, not a sum double-counting the same VM.
     known = [value for value in values if type(value) is int and value >= 0]
     leaked = max(known) if known and max(known) else 0 if complete else None
-    return {"verified": bool(complete and not errors and not unverified), "leaked": leaked,
-            "unverified": unverified, "left": [sid for s in sweeps for sid in (s.get("left") or [])],
+    return {"verified": bool(complete and not errors and not unverified and not left), "leaked": leaked,
+            "unverified": unverified, "left": left,
             "errors": errors, "scope": "all recorded sandbox sweeps plus final dynamic sandbox/snapshot ownership proof; positive residue is a lower bound"}
 
 

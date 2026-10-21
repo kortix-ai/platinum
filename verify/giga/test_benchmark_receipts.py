@@ -12,6 +12,7 @@ import benchmark_plan
 import benchmark_receipts as receipts
 import loadlab_decision as decision
 import loadlab_variations as variations
+from test_loadlab_decision import experiment, set_tail
 
 
 class ImmutableCandidateAdmissionTests(unittest.TestCase):
@@ -110,6 +111,95 @@ class ImmutableCandidateAdmissionTests(unittest.TestCase):
         self.assertEqual(latest['id'], pending_id)
         self.assertFalse(latest['result']['eligible'])
         self.assertIsNone(latest['result']['metric'])
+
+
+class CleanupAuthorityTests(unittest.TestCase):
+    """Offline projection-to-decision checks; no fixture is a native platform pass."""
+
+    def artifacts(self):
+        return ({"cleanup": {"leaked": 0, "left": [], "unverified": []}},
+                {"cleanup": {"status": "pass", "remaining_sandboxes": 0, "remaining_snapshots": 0,
+                             "failure_categories": [], "pending_operations": [], "quarantined": False}})
+
+    def score_cleanup(self, summary, bank, arm="candidate"):
+        manifest, reference, candidate = experiment()
+        for index in range(len(candidate["loads"])):
+            set_tail(candidate, index, 1)
+        projected = receipts._cleanup(summary, bank)
+        receipt = reference if arm == "reference" else candidate
+        # The final load must not disappear behind faster, complete earlier loads.
+        receipt["loads"][-1]["cleanup"] = projected
+        if arm == "reference":
+            # A trusted commitment to incomplete evidence still cannot qualify it.
+            manifest["arms"]["reference"]["receipt_sha256"] = decision.content_sha256(reference)
+        result = decision.evaluate(manifest, reference, candidate,
+                                   manifest_sha256=decision.content_sha256(manifest))
+        return projected, result
+
+    def assert_unscored(self, projected, result):
+        self.assertFalse(projected["verified"])
+        self.assertEqual(result["status"], "INVALID", result["reasons"])
+        self.assertFalse(result["eligible"])
+        self.assertIsNone(result["metric"])
+        self.assertEqual(result["ratios_by_load"], {})
+        self.assertIn("cleanup_unproven", {row["code"] for row in result["reasons"]})
+
+    def test_complete_sweep_and_final_ownership_keep_the_descriptive_score(self):
+        summary, bank = self.artifacts()
+        summary["after_exit"] = copy.deepcopy(summary["cleanup"])
+        projected, result = self.score_cleanup(summary, bank)
+        self.assertTrue(projected["verified"])
+        self.assertEqual(projected["leaked"], 0)
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        self.assertEqual(result["metric"], .01)
+        self.assertFalse(result["statistical_performance_win"])
+        self.assertFalse(result["causal_performance_win"])
+
+    def test_absent_or_falsey_malformed_cleanup_authority_is_not_an_empty_inventory(self):
+        # Each field answers a different cleanup obligation: reachable-org scope,
+        # listed residue, final failures, outstanding mutations, or quarantine.
+        boundaries = (("sweep", "unverified", None), ("sweep", "left", False),
+                      ("owned", "failure_categories", ""), ("owned", "pending_operations", {}),
+                      ("owned", "quarantined", 0))
+        for owner, field, malformed in boundaries:
+            for missing in (True, False):
+                summary, bank = self.artifacts()
+                report = summary["cleanup"] if owner == "sweep" else bank["cleanup"]
+                if missing:
+                    report.pop(field)
+                else:
+                    report[field] = malformed
+                with self.subTest(owner=owner, field=field, missing=missing):
+                    self.assert_unscored(*self.score_cleanup(summary, bank))
+
+    def test_a_later_clean_sweep_cannot_erase_an_unqualified_recorded_sweep(self):
+        for earlier in (None, [], {"leaked": 0, "left": []}):
+            summary, bank = self.artifacts()
+            summary["after_exit"] = summary["cleanup"]
+            summary["cleanup"] = earlier
+            with self.subTest(earlier=earlier):
+                projected, result = self.score_cleanup(summary, bank)
+                self.assert_unscored(projected, result)
+
+    def test_pinned_reference_requires_the_same_final_mutation_authority_as_candidate(self):
+        summary, bank = self.artifacts()
+        bank["cleanup"].pop("pending_operations")
+        projected, result = self.score_cleanup(summary, bank, arm="reference")
+        self.assert_unscored(projected, result)
+        self.assertNotIn("reference_receipt_mismatch", {row["code"] for row in result["reasons"]})
+
+    def test_known_leaks_and_unresolved_mutations_survive_cleanup_projection(self):
+        summary, bank = self.artifacts()
+        summary["cleanup"].update(leaked=2, left=["org-a:sandbox-a", "org-a:sandbox-b"])
+        summary["after_exit"] = {"leaked": 0, "left": [], "unverified": ["org-b"]}
+        bank["cleanup"].update(remaining_snapshots=1, quarantined=True,
+                               pending_operations=[{"kind": "snapshot", "response_code": 0}])
+        projected, result = self.score_cleanup(summary, bank)
+        self.assert_unscored(projected, result)
+        self.assertEqual(projected["leaked"], 2)  # A lower bound, not double-counted inventories.
+        self.assertEqual(projected["left"], ["org-a:sandbox-a", "org-a:sandbox-b"])
+        self.assertIn("org-b", projected["unverified"])
+        self.assertIn({"kind": "snapshot", "response_code": 0}, projected["unverified"])
 
 
 if __name__ == '__main__':
