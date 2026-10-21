@@ -643,12 +643,21 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { body, stripUsage } = requestStreamUsage(
       method === 'GET' || method === 'HEAD' ? undefined : await c.req.raw.arrayBuffer());
 
+    // The box must answer with headers in 30 s; a dead box used to hold the
+    // caller's request open forever. The timer stops once headers arrive.
+    const headerTimer = new AbortController();
+    const timer = setTimeout(() => headerTimer.abort(), 30_000);
     let upstream: Response;
     try {
-      upstream = await fetch(target, { method, headers, body });
+      upstream = await fetch(target, { method, headers, body, signal: AbortSignal.any([c.req.raw.signal, headerTimer.signal]) });
     } catch (e) {
+      if (headerTimer.signal.aborted) {
+        return c.json({ error: 'inference upstream did not answer in 30 s', code: 'gateway_timeout' }, 504);
+      }
       return c.json({ error: 'inference upstream unreachable', code: 'bad_gateway',
         detail: String((e as Error)?.message ?? e) }, 502);
+    } finally {
+      clearTimeout(timer);
     }
 
     const orgId = auth.orgId;
