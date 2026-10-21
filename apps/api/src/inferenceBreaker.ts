@@ -10,8 +10,13 @@
 //                closes the breaker; failure re-opens it with a doubled
 //                cooldown (30 s → 5 min).
 //
-// Opens after OPEN_CONSECUTIVE consecutive failures, or when at least half of
-// at least WINDOW_MIN requests in the last WINDOW_MS failed. A failure is a
+// Opens after OPEN_CONSECUTIVE consecutive failures while at least a quarter
+// of the window failed, or when at least half of at least WINDOW_MIN requests
+// in the last WINDOW_MS failed. (Consecutive alone opened at 1% under a burst:
+// 5 of 481 concurrent requests met a 429, the whole chain moved to the next
+// step and overloaded it — stress test 2026-10-22.) Only the half-open probe
+// closes a breaker: requests already in flight when it opened that succeed
+// afterwards say nothing about the next minute. A failure is a
 // network error, a header timeout, a first-frame error, an unreadable body or a
 // failover status (429, 5xx, 401/402/403/404/408/409/425). A request error
 // (400/413/422) is the caller's, so it counts as a healthy answer.
@@ -102,7 +107,7 @@ export function breakerRecord(upstream: string, model: string, ok: boolean, reas
   while (b.outcomes.length && b.outcomes[0]!.t < now - WINDOW_MS) b.outcomes.shift();
   if (ok) {
     b.consecutive = 0;
-    if (b.state !== 'closed') {
+    if (b.state === 'half_open') {
       b.probing = false;
       b.cooldownMs = cooldownMin();
       b.outcomes = [{ t: now, ok: true }];
@@ -122,8 +127,9 @@ export function breakerRecord(upstream: string, model: string, ok: boolean, reas
   }
   if (b.state === 'open') return;
   const failed = b.outcomes.filter((o) => !o.ok).length;
-  const tripped = b.consecutive >= OPEN_CONSECUTIVE
-    || (b.outcomes.length >= WINDOW_MIN && failed / b.outcomes.length >= 0.5);
+  const rate = failed / b.outcomes.length;
+  const tripped = (b.consecutive >= OPEN_CONSECUTIVE && rate >= 0.25)
+    || (b.outcomes.length >= WINDOW_MIN && rate >= 0.5);
   if (tripped) {
     b.until = now + b.cooldownMs;
     move(key, b, 'open', now, `${b.consecutive} consecutive / ${failed} of ${b.outcomes.length} in 30 s failed (${reason})`);

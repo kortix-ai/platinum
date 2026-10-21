@@ -42,8 +42,10 @@ is used only from that date: the end of its subprocessor notice.
 
 One breaker per (upstream, model), in each control-plane process.
 
-- **Opens** after 5 consecutive failures, or when ≥50% of ≥10 requests in the
-  last 30 s failed. A failure is a network error, header timeout, first-frame
+- **Opens** after 5 consecutive failures while ≥25% of the last 30 s failed,
+  or when ≥50% of ≥10 requests in the last 30 s failed. (Consecutive alone
+  opened at a 1% failure rate under a 100-concurrent burst and pushed the whole
+  load onto the next step.) Only the half-open probe closes it. A failure is a network error, header timeout, first-frame
   error, unreadable body or a failover status. 400/413/422 are the caller's and
   count as healthy answers.
 - **Open:** the step is skipped (`skipped_open` in the attempt trail) until the

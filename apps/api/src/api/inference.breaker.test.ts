@@ -116,3 +116,16 @@ test('half of at least ten requests in the window failing opens it too', () => {
   expect(breakerState('zen', M)).toBe('open');
   expect(breakerAllows('zen', M)).toBe(false);
 });
+
+test('a burst with a few 429s among many successes does not open the breaker', () => {
+  for (let i = 0; i < 480; i++) breakerRecord('morph', M, true);
+  for (let i = 0; i < 6; i++) breakerRecord('morph', M, false, 'status 429');
+  expect(breakerState('morph', M)).toBe('closed');
+});
+
+test('a request that was already in flight succeeding after the breaker opened does not close it', () => {
+  for (let i = 0; i < 5; i++) breakerRecord('morph', M, false, 'status 503');
+  expect(breakerState('morph', M)).toBe('open');
+  breakerRecord('morph', M, true);
+  expect(breakerState('morph', M)).toBe('open');
+});

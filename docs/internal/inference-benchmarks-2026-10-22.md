@@ -258,3 +258,69 @@ TTFT = first token of any kind (reasoning or answer). Decode = output tokens/s f
 
 1452 requests, 1395 successful, estimated spend $1.47 (reported usage.cost where the upstream returns it, else the price table; failed requests are not counted).
 
+
+
+## Proxy latency loop and stress test (2026-10-22, PRs #1851, #1852, this PR)
+
+### Where time to first token goes (dev, `inference_requests.phases`, p50)
+
+| Iteration | middleware | gate | parse+prep+peek | upstream headers | server-side TTFT |
+|---|---|---|---|---|---|
+| 1 measured (#1851), Morph | 0.5 ms | 1.1 ms | 0.4 ms | 234 ms | 237 ms |
+| 2 gate without DB round trip (#1852), Morph | 0.2 ms | 0.0 ms | 0.3 ms | 243 ms | 244 ms |
+| 2, Zen (GLM) | 0.2 ms | 0.0 ms | 0.3 ms | 785 ms | 797 ms |
+
+The proxy's own share is now ~0.5 ms p50: everything else is the upstream's
+time to headers from fr-par. The benchmark's +250 ms came from the client's
+network path: the runner was ~200 ms from fr-par (warm round trip to dev
+215 ms, ping 208 ms) and ~190 ms from Morph, so a request through Platinum
+pays caller → fr-par → vendor where a direct call pays caller → vendor.
+Idle TLS connections to the vendors last 30 s and are gone at 90 s; a fresh
+one costs 500–770 ms vs 140–250 ms warm, so `inferenceWarm.ts` keeps one warm.
+
+Network options (recommendations, not built): serve inference ingress in the
+region of the caller's traffic (the Kortix API runs in eu-west-2; a London or
+US ingress next to the Kortix API and the vendors' US POPs removes the
+Atlantic crossing for US callers), or let the Kortix gateway call Platinum
+over a kept-alive connection (it already reuses connections).
+
+### Stress through Platinum dev (100% of traffic, one CP node, 2026-10-22 23:19–23:22 UTC)
+
+| Model | Concurrency × 30 s | Requests | 200 | 429 | TTFT p50 / p90 / p99 | 30k-prompt TTFT p50 / p90 |
+|---|---|---|---|---|---|---|
+| DeepSeek | 50 | 915 | 882 | 33 | 831 / 1702 / 2566 ms | 1633 / 2885 ms |
+| DeepSeek | 100 | 2042 | 2042 | 0 | 1265 / 2126 / 3733 ms | 1927 / 2857 ms |
+| GLM | 50 | 756 | 756 | 0 | 1070 / 1620 / 5182 ms | 2001 / 2878 ms |
+| GLM | 100 | 897 | 897 | 0 | 914 / 1297 / 2964 ms | 2182 / 2916 ms |
+
+Served by: Morph 3,703 (77%), Zen 1,088 (23%). The 33 refusals were all
+three steps answering 429 for the same request, with the first breaker rule
+(below) moving the whole burst between Morph and Zen.
+
+### Direct to the vendors (25 concurrent × 20 s, same client)
+
+| Upstream / model | Requests | 200 | TTFT p50 / p90 / p99 | 30k TTFT p50 / p90 |
+|---|---|---|---|---|
+| Morph DeepSeek | 904 | 904 | 296 / 474 / 1307 ms | 738 / 1183 ms |
+| Morph GLM | 69 | 69 | 2483 / 12611 / 24374 ms | 9564 / 30475 ms |
+| Zen DeepSeek | 363 | 363 | 726 / 1348 / 2171 ms | 1448 / 2279 ms |
+| Zen GLM | 440 | 440 | 804 / 1097 / 1577 ms | 1504 / 2037 ms |
+
+Morph's GLM collapses under concurrency; GLM's Zen-first order (#1849) is right.
+
+### Breaker under the burst — fixed in this PR
+
+The first rule (open after 5 consecutive failures) opened Morph for DeepSeek at
+5 failures out of 307 requests, then Zen at 15 of 503: every request then
+started at the other vendor, overloaded it, and the breakers flapped (requests
+in flight succeeding after the breaker opened closed it again). Now a breaker
+opens only when ≥25% of the window failed (or ≥50% of ≥10), and only the
+half-open probe closes it.
+
+### No request lost or double-billed
+
+Dev admin org, before → after the stress run:
+`inference_requests` 240 → 4,850 requests (+4,610: 4,577 served, 33 failed),
+and the stress client counted 4,610 responses (4,577 × 200, 33 × 429).
+Billing usage rows grew by the same served set (381 → 4,958 requests:
++4,577 metered). The 33 refused requests were never metered.
