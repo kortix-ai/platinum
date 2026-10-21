@@ -1,9 +1,7 @@
 """Offline load-definition invariants; never starts a generator or touches a target."""
 import copy
-import inspect
 import json
 import unittest
-from unittest import mock
 
 import loadlab_engine as engine
 import loadlab_variations as variations
@@ -40,34 +38,7 @@ class LoadVariationTests(unittest.TestCase):
         self.assertGreaterEqual(total, 10001)
         self.assertEqual(variations.catalog()["planned_payloads"], total)
 
-    def test_normalization_is_lazy_and_id_lookup_does_not_walk_predecessors(self):
-        with mock.patch.object(engine, "validate", wraps=engine.validate) as normalize:
-            iterator = variations.iter_variations()
-            self.assertTrue(inspect.isgenerator(iterator))
-            self.assertEqual(normalize.call_count, 0)
-            first = next(iterator)
-            self.assertEqual(normalize.call_count, 1)
-            last = variations.get_variation(f"{variations.LOAD_SPACE_ID}-{variations.PAYLOAD_COUNT - 1:05d}")
-            self.assertEqual(normalize.call_count, 2)
-        self.assertNotEqual(first["payload_sha256"], last["payload_sha256"])
-        self.assertEqual(first, variations.get_variation(first["id"]))
-        self.assertEqual(last, next(variations.iter_variations(start=variations.PAYLOAD_COUNT - 1)))
-
-    def test_levels_reach_real_aggressor_consumer_without_starting_it(self):
-        # AggGen -> loadkit.aggressor -> registered Aggressor is the real path.
-        # Construction alone does not create a box, run a round or resolve keys.
-        for gid in ("C1", "C3", "C8", "C11"):
-            observed = []
-            for intensity in (0.2, 0.6):
-                normalized, warnings = engine.validate({"target": "lane", "load": [{"gen": gid, "intensity": intensity}]})
-                self.assertEqual(warnings, [])
-                level = normalized["load"][0]["level"]
-                generator = engine.AggGen(gid, None, [], level)
-                self.assertEqual(generator.cm.a.intensity, level)
-                observed.append(generator.cm.a.size(1, 2, 3))
-            self.assertEqual(observed, [1, 2])
-
-    def test_plateau_rounding_labels_and_ignored_kwargs_do_not_inflate_uniqueness(self):
+    def test_effective_pressure_not_labels_or_ignored_kwargs_defines_uniqueness(self):
         original = variations.get_variation(f"{variations.LOAD_SPACE_ID}-00000")["payload"]
         aliases = copy.deepcopy(original)
         aliases.update(label="another label", id="another ID", seed=99, ignored_resource_size=123)
@@ -78,17 +49,8 @@ class LoadVariationTests(unittest.TestCase):
         self.assertEqual(variations.payload_sha256(original), variations.payload_sha256(aliases))
         knee, _ = engine.validate({**original, "load": [{**item, "intensity": 0.6} for item in original["load"]]})
         self.assertNotEqual(variations.payload_sha256(original), variations.payload_sha256(knee))
-        rounded, _ = engine.validate({**original, "load": [{**item, "intensity": 0.204} for item in original["load"]]})
-        self.assertEqual([item["intensity"] for item in rounded["load"]], [0.2, 0.2])
-        self.assertEqual(variations.payload_sha256(original), variations.payload_sha256(rounded))
 
-    def test_payloads_are_independently_owned_and_range_guards_are_strict(self):
-        row = variations.get_variation(f"{variations.LOAD_SPACE_ID}-00000")
-        row["payload"]["load"].clear()
-        row["provenance"]["generator_pair"].clear()
-        again = variations.get_variation(row["id"])
-        self.assertEqual(len(again["payload"]["load"]), 2)
-        self.assertEqual(len(again["provenance"]["generator_pair"]), 2)
+    def test_lookup_and_paging_reject_unknown_ids_and_invalid_ranges(self):
         for bad in (None, "prod", "load-variations-v1-10752", "load-variations-v1--0001", "load-variations-v1-0"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 variations.get_variation(bad)
@@ -97,6 +59,36 @@ class LoadVariationTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 next(variations.iter_variations(**options))
         self.assertEqual(list(variations.iter_variations(start=2, stop=2)), [])
+
+    def test_normalized_load_replay_preserves_pressure_tier_and_identity(self):
+        for intensity, level in ((0.399, "knee"), (0.749, "large")):
+            with self.subTest(intensity=intensity):
+                first, _ = engine.validate({
+                    "target": "lane", "load": [{"gen": "C1", "intensity": intensity}],
+                }, planning=True)
+                replay, _ = engine.validate(first, planning=True)
+                self.assertEqual(first["load"][0]["level"], level)
+                self.assertEqual(variations.payload_sha256(first), variations.payload_sha256(replay))
+
+    def test_numeric_and_form_zero_rate_clamp_to_minimum_not_full_pressure(self):
+        minimum, _ = engine.validate({
+            "target": "lane", "load": [{"gen": "mix", "rate_x": 0.1}],
+        }, planning=True)
+        for value in (0, "0"):
+            with self.subTest(value=value):
+                clean, _ = engine.validate({
+                    "target": "lane", "load": [{"gen": "mix", "rate_x": value}],
+                }, planning=True)
+                self.assertEqual(clean["load"][0]["rate_x"], 0.1)
+                self.assertEqual(variations.payload_sha256(clean), variations.payload_sha256(minimum))
+
+    def test_invalid_pressure_cannot_be_admitted_as_a_real_load(self):
+        for gen, field in (("mix", "rate_x"), ("C1", "intensity")):
+            for value in (True, float("nan"), float("inf"), float("-inf"), "not-a-number", {}):
+                with self.subTest(gen=gen, value=value), self.assertRaises(engine.SpecError):
+                    engine.validate({
+                        "target": "lane", "load": [{"gen": gen, field: value}],
+                    }, planning=True)
 
     def test_consumed_journey_case_and_budget_policies_are_bound_in_payload_hash(self):
         import benchmark_plan

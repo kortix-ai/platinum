@@ -27,6 +27,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -120,6 +121,18 @@ def _gen_allowed(gid, target):
     return True, ""
 
 
+def _pressure_number(value, field):
+    if isinstance(value, bool):
+        raise SpecError(f"{field} must be a finite number")
+    try:
+        number = float(1.0 if value is None else value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SpecError(f"{field} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise SpecError(f"{field} must be a finite number")
+    return number
+
+
 def validate(spec, *, planning=False):
     """Normalize a run; credential-free planning never bypasses real start preflight."""
     if not isinstance(spec, dict):
@@ -177,18 +190,19 @@ def validate(spec, *, planning=False):
             raise SpecError(f"{gid} pushes a host to its memory/disk guard: set \"dangerous\": true to allow it")
         e = {"gen": gid}
         if gid == "mix":
-            rx = float(item.get("rate_x", 1.0) or 1.0)
+            rx = _pressure_number(item.get("rate_x"), "rate_x")
             cap = TARGETS[target][4]
-            if rx > cap:
-                warn.append(f"mix rate_x {rx} clamped to {cap} on {target}")
-            e["rate_x"] = round(max(0.1, min(rx, cap)), 2)
+            clamped = max(0.1, min(rx, cap))
+            if rx != clamped:
+                warn.append(f"mix rate_x {rx} clamped to {clamped} on {target}")
+            e["rate_x"] = round(clamped, 2)
         else:
-            it = float(item.get("intensity", 1.0) if item.get("intensity") is not None else 1.0)
+            it = _pressure_number(item.get("intensity"), "intensity")
             if it > 1.0 or it < 0.1:
                 warn.append(f"{gid} intensity {it} clamped to [0.1, 1.0]")
             it = max(0.1, min(it, 1.0))
             e["intensity"] = round(it, 2)
-            e["level"] = level_for(target, it) if not gid.startswith("scenario:") else TARGETS[target][3]
+            e["level"] = level_for(target, e["intensity"]) if not gid.startswith("scenario:") else TARGETS[target][3]
         load.append(e)
     if len({e["gen"] for e in load}) != len(load):
         raise SpecError("a generator may appear once per run")
