@@ -639,13 +639,14 @@ def long_lived_agent(ctx, cycles=3):
 
 
 class IdleBoxes:
-    """W16: n boxes with RAM state + a process, stopped BEFORE the aggressor starts and left
-    alone; resumed after it ends. Each box is one repetition."""
+    """W16: stopped before load, verified after load. The observed endpoints bracket
+    dormancy; they are not continuous attestation of the guest's stopped state."""
     row = "W16"
 
     def __init__(self, ctx, n):
         self.ctx, self.c, self.n = ctx, _vctx(ctx), n
         self.armed = {}
+        self.stopped_at = {}
 
     def setup(self):
         import checks_flows as fl
@@ -653,21 +654,27 @@ class IdleBoxes:
             sid = fl.make(self.c)
             self.armed[sid] = lk.arm_state(self.c, sid, 64)
             g.stop(self.c, sid)
+            self.stopped_at[sid] = time.time()
 
     def finish(self):
         out = []
         for sid, (sha, pid) in self.armed.items():
+            resume_started = time.time()
             t = clock()
             try:
                 g.start(self.c, sid)
                 self.c.exec(sid, "true")
                 ms = (clock() - t) * 1000
                 lk.verify_state(self.c, sid, sha, pid, "W16 idle box resume")
-                out.append({"status": "pass", "steps": {"resume": round(ms, 1)}, "detail": ""})
+                rep = {"status": "pass", "steps": {"resume": round(ms, 1)}, "detail": ""}
             except Fail as e:
-                out.append({"status": "fail", "steps": {}, "detail": str(e)[:300],
-                            "failure_category": e.category,
-                            "severity": "SEVERITY-1" if isinstance(e, StateLoss) else None})
+                rep = {"status": "fail", "steps": {}, "detail": str(e)[:300],
+                       "failure_category": e.category,
+                       "severity": "SEVERITY-1" if isinstance(e, StateLoss) else None}
+            completed = time.time()
+            rep.update(t=[self.stopped_at.get(sid), completed], observation_scope="dormant_window",
+                       resume_started_at=resume_started, actual_completed_at=completed)
+            out.append(rep)
         return out
 
     def teardown(self):

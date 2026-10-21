@@ -21,6 +21,8 @@ from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 import dynamic_cases as dynamic
+import loadlab_engine as eng
+import loadlab_metrics as metrics
 from core import Ctx, Skip, Target
 
 
@@ -36,6 +38,7 @@ class LocalPlatform:
         self.wrong_ids = {}
         self.traces = []
         self.cancel_on_read = None
+        self.cancel_on_create = None
         self.read_delay_s = 0
         self.restored_snapshots = []
         self.deleted_snapshots = []
@@ -121,6 +124,10 @@ class LocalPlatform:
         body = json.loads(data) if data and method == "POST" else {}
         self.traces.append((method, parsed.path, parsed.query, hashlib.sha256(data).hexdigest()))
         if parts == ["v1", "sandboxes"] and method == "POST":
+            if self.fault == "create_refusal":
+                if self.cancel_on_create is not None:
+                    self.cancel_on_create.set()
+                return 429, {"code": "rate_limited"}, {}
             actual = self.new_box(name=body.get("name"), metadata=body.get("metadata"))
             return 201, {"id": self.wrong_ids.get("create", actual), "state": "running"}, {}
         if parts == ["v1", "sandboxes"] and method == "GET":
@@ -640,6 +647,70 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertIn(result["failure_category"], ("timeout", "transport"))
         self.assertFalse(result["oracle_verified"])
         self.assertEqual(result["cleanup"]["status"], "pass")
+
+    def test_family_workers_share_cumulative_budget_and_keep_cancelled_bank_unproven(self):
+        ids = [self.case(family)["case_id"] for family in ("ranges", "mutations", "execution")]
+        protected = self.platform.new_box(name="family-worker-protected")
+        sentinel = Path(self.platform.disks[protected], "sentinel")
+        sentinel.write_bytes(b"unrelated family consumer state")
+        self.platform.fault = "create_refusal"
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled), tempfile.TemporaryDirectory() as root, \
+                 patch.object(eng, "ROOT", root):
+                request = {"target": "lane", "duration_s": 20, "warmup_s": 0, "reps": 3,
+                           "load": [], "workflows": [], "checks": [], "case_sandbox_budget": 1,
+                           "dynamic_cases": {"selection": "explicit", "case_ids": ids,
+                               "case_set_id": dynamic.CASE_SET_ID, "case_set_sha256": dynamic.bank_sha256(),
+                               "family_concurrency": 1 if cancelled else 3, "per_case_s": 15,
+                               "cleanup_s": 3, "request_timeout_s": 1}}
+                run = eng.Run(request, "dynamic-family-workers")
+                run.t_run0 = time.time()
+                self.platform.cancel_on_create = run.stop if cancelled else None
+                before = len(self.platform.traces)
+                try:
+                    run._dynamic_loop(self.ctx, run.t_run0 + 20)
+                    raw = run.dynamic_cases
+                    rows = raw["results"]
+                    evidence = metrics.dynamic_case_evidence(request, raw, run.t_run0, run.t_run0 + 20)
+                    creates = [trace for trace in self.platform.traces[before:]
+                               if trace[:2] == ("POST", "/v1/sandboxes")]
+                    self.assertEqual(len(creates), 1, "refused creation still consumes the one shared reservation")
+                    self.assertEqual(raw["coverage"]["creates_reserved"], 1)
+                    self.assertEqual(raw["coverage"]["shared_create_budget"], 1)
+                    self.assertEqual(raw["coverage"]["selected"], 3)
+                    self.assertEqual(raw["cleanup"]["status"], "pass")
+                    self.assertEqual(raw["cleanup"]["remaining_sandboxes"], 0)
+                    self.assertEqual(raw["cleanup"]["remaining_snapshots"], 0)
+                    self.assertFalse(raw["cleanup"]["pending_operations"])
+                    self.assertEqual(self.ctx.t.run_created, 0, "family bank cannot consume its caller's budget")
+                    self.assertEqual(self.ctx.sandboxes, [])
+                    self.assertEqual(set(self.platform.disks), {protected})
+                    self.assertNotIn(protected, self.platform.deleted)
+                    self.assertEqual(sentinel.read_bytes(), b"unrelated family consumer state")
+                    self.assertEqual(evidence["passed"], 0)
+                    self.assertFalse(evidence["complete"])
+                    self.assertTrue(evidence["cleanup_verified"])
+                    self.assertFalse(run.worker_errors)
+                    if cancelled:
+                        self.assertEqual([(row["case_id"], row["status"], row["failure_category"]) for row in rows],
+                                         [(ids[0], "error", "cancelled")])
+                        self.assertEqual(raw["coverage"]["completed"], 1)
+                        self.assertEqual(evidence["observed"], 1)
+                        self.assertEqual(evidence["unproven"], evidence["defined"])
+                        self.assertTrue(run.stop.is_set())
+                    else:
+                        self.assertEqual({row["case_id"] for row in rows}, set(ids))
+                        self.assertEqual(Counter(row["status"] for row in rows), {"fail": 1, "skip": 2})
+                        self.assertEqual({row["failure_category"] for row in rows}, {"create_contract", "prerequisite"})
+                        self.assertEqual(raw["coverage"]["completed"], 3)
+                        self.assertEqual(evidence["failed"], 1)
+                        self.assertEqual(evidence["unproven"], evidence["defined"] - 1)
+                    persisted = json.loads(Path(run.rd.path("dynamic-cases.json")).read_text())
+                    self.assertEqual(persisted["results"], rows)
+                    self.assertEqual(persisted["cleanup"], raw["cleanup"])
+                finally:
+                    self.platform.cancel_on_create = None
+                    run.rd.close()
 
     def test_descriptor_construction_never_materializes_payloads(self):
         with patch.object(dynamic, "_bytes", side_effect=AssertionError("body allocated")):

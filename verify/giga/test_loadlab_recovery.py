@@ -40,6 +40,44 @@ def log_victim():
     return victim
 
 
+class GatedProbeServer:
+    """Hold one real response until the caller advances its phase clock."""
+    def __init__(self, gate_request=1, corrupt=False):
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.requests = 0
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                owner.requests += 1
+                gated = owner.requests == gate_request
+                if gated:
+                    owner.entered.set()
+                    if not owner.release.wait(3):
+                        raise RuntimeError("offline response gate was not released")
+                payload = json.dumps({"value": "corrupt" if gated and corrupt else "expected"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.serving = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.serving.start()
+
+    def target(self):
+        return core.Target("loopback", f"http://127.0.0.1:{self.server.server_port}", "fixture-only")
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.serving.join(3)
+
+
 class RecoveryEvidenceTests(unittest.TestCase):
     def result(self, raw=None, request=None, baseline=None):
         return metrics.recovery_evidence(request or spec(), raw if raw is not None else raw_recovery(),
@@ -198,12 +236,38 @@ class RecoveryRunnerTests(unittest.TestCase):
             self.assertEqual(recovery["verdict"], "INVALID")
             self.assertEqual(recovery["window"], [None, None])
 
-    def test_still_running_stress_worker_blocks_recovery(self):
-        self.run._stress_workers = [SimpleNamespace(is_alive=lambda: True)]
-        with patch.object(self.run, "_recovery_checks") as probe:
-            self.run._recover(SimpleNamespace(t=None), cc, self.run.base, {})
-        probe.assert_not_called()
-        self.assertEqual(self.run._recovery_evidence()["verdict"], "INVALID")
+    def test_live_stress_or_startup_worker_blocks_recovery_and_shutdown_proof(self):
+        for collection in ("_startup_workers", "_stress_workers"):
+            with self.subTest(collection=collection):
+                entered, release = threading.Event(), threading.Event()
+
+                def work():
+                    entered.set()
+                    release.wait(3)
+
+                worker = threading.Thread(target=work, name="blocked-pre-recovery-worker", daemon=True)
+                self.run._startup_workers, self.run._stress_workers = [], []
+                setattr(self.run, collection, [worker])
+                victim = log_victim()
+                self.run.victims = {"W7": victim}
+                try:
+                    worker.start()
+                    self.assertTrue(entered.wait(3), "real worker did not enter its phase gate")
+                    with patch.object(self.run, "_recovery_checks") as probe:
+                        self.run._recover(SimpleNamespace(t=None), cc, self.run.base, {})
+                    probe.assert_not_called()
+                    recovery = self.run._recovery_evidence()
+                    self.assertTrue(worker.is_alive())
+                    self.assertFalse(recovery["shutdown_verified"])
+                    self.assertEqual(recovery["verdict"], "INVALID")
+                    self.assertEqual(recovery["window"], [None, None])
+                    self.assertIs(self.run.victims["W7"], victim)
+                    self.assertFalse(victim.stop.is_set())
+                finally:
+                    release.set()
+                    worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertFalse(self.run.recovery["shutdown_verified"], "late termination cannot rewrite the failed phase transition")
 
     def test_recovery_probe_still_in_flight_at_deadline_is_invalid_even_if_it_later_passes(self):
         self.run.spec = spec(recovery_s=1, workflows=[])
@@ -312,6 +376,139 @@ class RecoveryRunnerTests(unittest.TestCase):
             serving.join()
 
 
+    def test_real_late_check_retains_outcome_but_cannot_supply_stress_success(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                server = GatedProbeServer(corrupt=corrupt)
+                self.run.spec = spec(workflows=[], recovery_s=0)
+                self.run.checks = {}
+                clock = [129.0]
+
+                def check(ctx):
+                    code, body, _ = ctx.req("GET", "/value", retry_429=False, retry_503=False)
+                    if code != 200 or body != {"value": "expected"}:
+                        raise core.Fail("oracle observed wrong bytes")
+                    ctx.metric("verified_checkpoints", 1)
+                    ctx.metric("verified_logical_bytes", 8)
+
+                registry = {"files.probe": core.Check("files.probe", check, "files", "correctness", "light")}
+                worker = threading.Thread(target=self.run._checks_loop,
+                                          args=(SimpleNamespace(t=server.target()), 130), daemon=True)
+                try:
+                    with patch.object(core, "REGISTRY", registry), \
+                         patch.object(eng.time, "time", side_effect=lambda: clock[0]):
+                        worker.start()
+                        self.assertTrue(server.entered.wait(3), "check did not reach the real response gate")
+                        clock[0] = 131.0
+                        server.release.set()
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive(), "late check worker did not terminate")
+                        result = self.summary()
+                    check_result = result["checks"]["files.probe"]
+                    self.assertEqual(check_result["pass"], int(not corrupt))
+                    self.assertEqual(check_result["fail"], int(corrupt))
+                    self.assertEqual(check_result["observations"][0]["t"], [129, 131])
+                    self.assertEqual(check_result["observations"][0]["status"], "fail" if corrupt else "pass")
+                    self.assertEqual(result["verdict"], "FAIL" if corrupt else "INVALID")
+                    self.assertIn("check_unproven", {reason["code"] for reason in result["verdict_reasons"]})
+                    self.run._giga_rows(result)
+                    with open(self.run.rd.path("giga.jsonl")) as source:
+                        receipt = next(row for row in map(json.loads, source) if row.get("check") == "files.probe")
+                    self.assertEqual(receipt["status"], "fail" if corrupt else "skip")
+                    self.assertEqual(receipt["metrics"]["pass"], int(not corrupt))
+                    if corrupt:
+                        self.assertIn("oracle observed wrong bytes", check_result["observations"][0]["detail"])
+                    else:
+                        self.assertEqual(check_result["observations"][0]["metrics"]["verified_logical_bytes"], 8)
+                finally:
+                    server.release.set()
+                    worker.join(3)
+                    server.close()
+
+    def test_real_late_workflow_retains_failure_without_backfilling_required_repetition(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                server = GatedProbeServer(gate_request=3, corrupt=corrupt)
+                self.run.spec = spec(checks=[], recovery_s=0)
+                self.run.ep_reps = {}
+                self.run.checks = {}
+                clock = [129.0]
+                ctx = core.Ctx(server.target(), self.run.id)
+
+                def workflow(ctx, _row):
+                    code, body, _ = ctx.req("GET", "/value", retry_429=False, retry_503=False)
+                    if code != 200 or body != {"value": "expected"}:
+                        return {"status": "fail", "steps": {}, "detail": "oracle observed wrong bytes"}
+                    return {"status": "pass", "steps": {"create": 10}}
+
+                worker = threading.Thread(target=self.run._episodic_loop, args=(ctx, ["W1"], 130), daemon=True)
+                try:
+                    with patch.object(cc, "run_episodic", side_effect=workflow), \
+                         patch.object(eng.time, "time", side_effect=lambda: clock[0]):
+                        worker.start()
+                        self.assertTrue(server.entered.wait(3), "third workflow did not reach the real response gate")
+                        clock[0] = 131.0
+                        server.release.set()
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive(), "late workflow worker did not terminate")
+                        result = self.summary()
+                    self.assertEqual(server.requests, 3)
+                    self.assertEqual(result["rep_grades"]["W1"], ["✓", "✓", "✗" if corrupt else "?"])
+                    self.assertEqual(result["grades"]["W1"], "✗" if corrupt else "?")
+                    self.assertEqual(result["verdict"], "FAIL" if corrupt else "INVALID")
+                    self.assertEqual(self.run.ep_reps["W1"][-1]["t"], [129, 131])
+                    self.assertEqual(self.run.ep_reps["W1"][-1]["status"], "fail" if corrupt else "pass")
+                    self.assertIn("repetition did not complete inside the running window", result["why"]["W1"])
+                    self.run._giga_rows(result)
+                    with open(self.run.rd.path("giga.jsonl")) as source:
+                        receipt = next(row for row in map(json.loads, source) if row.get("check") == "loadlab.workflow.W1")
+                    self.assertEqual(receipt["status"], "fail" if corrupt else "skip")
+                finally:
+                    server.release.set()
+                    worker.join(3)
+                    server.close()
+
+    def test_warmup_and_recovery_observations_cannot_supply_stress_check_success(self):
+        self.run.spec = spec(workflows=[], recovery_s=0)
+        for start, end in ((99, 100), (99, 101), (129, 131), (131, 132)):
+            with self.subTest(t=[start, end]):
+                self.run.checks["files.probe"]["observations"] = [observation(start=start, end=end)]
+                result = self.summary()
+                self.assertEqual(result["checks"]["files.probe"]["pass"], 1)
+                self.assertEqual(result["verdict"], "INVALID")
+                self.assertIn("check_unproven", {reason["code"] for reason in result["verdict_reasons"]})
+
+
+    def test_missing_authoritative_timing_never_upgrades_raw_success_to_current_pass(self):
+        self.run.spec = spec(recovery_s=0)
+        healthy = self.summary()
+        self.assertEqual(healthy["verdict"], "PASS")
+        for scope in ("check_observations", "check_timing", "workflow_timing"):
+            with self.subTest(scope=scope):
+                result = copy.deepcopy(healthy)
+                if scope == "check_observations":
+                    result["checks"]["files.probe"].pop("observations")
+                elif scope == "check_timing":
+                    result["checks"]["files.probe"]["observations"][0].pop("t")
+                else:
+                    result["evidence"]["workflows"]["W1"]["repetitions"][0].pop("t")
+                eng.apply_verdict(result, self.run.spec, "done")
+                self.assertEqual(result["checks"]["files.probe"]["pass"], 1)
+                self.assertEqual(result["grades"]["W1"], "✓")
+                self.assertEqual(result["verdict"], "INVALID")
+                self.assertIn("workflow_timing_unproven" if scope == "workflow_timing" else "check_unproven",
+                              {reason["code"] for reason in result["verdict_reasons"]})
+                self.run._giga_rows(result)
+                with open(self.run.rd.path("giga.jsonl")) as source:
+                    receipts = {row["check"]: row for row in map(json.loads, source) if row.get("check")}
+                self.assertEqual(receipts["loadlab.workflow.W1" if scope == "workflow_timing" else "files.probe"]["status"],
+                                 "skip")
+        self.run.ep_reps["W1"][0].pop("t")
+        result = self.summary()
+        self.assertEqual(result["rep_grades"]["W1"], ["?", "✓", "✓"])
+        self.assertEqual(result["verdict"], "INVALID")
+
+
 class RecoveryValidationTests(unittest.TestCase):
     def test_recovery_bounds_are_validated_without_coercing_invalid_requests(self):
         with patch.object(eng, "_load_all", return_value={}), patch.object(eng, "generators", return_value=[]):
@@ -335,7 +532,8 @@ class RecoveryValidationTests(unittest.TestCase):
             run = eng.Run(request, "old-spec")
             try:
                 run.t_run0, run.t_run1 = 100, 130
-                run.ep_reps = {"W1": [{"status": "pass", "steps": {"create": 10}}] * 3}
+                run.ep_reps = {"W1": [{"status": "pass", "steps": {"create": 10}, "t": [101 + i, 102 + i]}
+                                     for i in range(3)]}
                 result = run._summary(cc, {"W1": {"_reps": 3, "create": 10}}, {}, {}, {"leaked": 0}, None)
                 eng.apply_verdict(result, request, "done")
                 self.assertEqual(result["verdict"], "PASS")

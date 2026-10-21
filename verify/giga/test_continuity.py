@@ -4,16 +4,21 @@ Run from verify/giga: python3 -m unittest test_continuity
 """
 import copy
 import importlib
+import hashlib
 import io
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import checks_continuity as cc
 import core
+import loadlab_engine as eng
 import report
 
 
@@ -64,6 +69,181 @@ def stdout(text, offset, dropped=0):
 def feed(victim, data, t=10.2):
     with patch.object(cc.time, "time", return_value=t):
         victim.follow._read_response(io.BytesIO(data))
+
+
+class DormantWindowServer:
+    """Loopback protocol fixture, not proof that a real VM remains frozen."""
+    def __init__(self, clock):
+        self.clock, self.payload = clock, b"owned idle state marker"
+        self.states, self.trace = {}, []
+        self.stop_requested, self.confirm_stop = threading.Event(), threading.Event()
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_request(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                owner.trace.append((self.command, self.path, owner.clock[0]))
+                parts = self.path.strip("/").split("/")
+                sid = parts[2]
+                if self.command == "GET":
+                    if owner.states[sid] == "stopping":
+                        owner.stop_requested.set()
+                        if not owner.confirm_stop.wait(3):
+                            raise RuntimeError("offline stopped-state confirmation gate was not released")
+                        owner.states[sid] = "stopped"
+                    value = {"id": sid, "state": owner.states[sid]}
+                elif self.command == "DELETE":
+                    owner.states.pop(sid, None)
+                    value = {}
+                elif parts[-1] in ("stop", "start"):
+                    owner.states[sid] = "stopping" if parts[-1] == "stop" else "running"
+                    value = {"id": sid, "state": owner.states[sid]}
+                else:
+                    command = body["cmd"]
+                    stdout = (hashlib.sha256(owner.payload).hexdigest() + "  /dev/shm/giga\n"
+                              if "sha256sum" in command else "alive\n" if "kill -0" in command
+                              else f"{owner.clock[0]}\n" if command == "date +%s.%N" else "")
+                    value = {"result": {"stdout": stdout, "exit_code": 0}}
+                payload = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = do_DELETE = handle_request
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.serving = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.serving.start()
+
+    def context(self):
+        target = core.Target("loopback", f"http://127.0.0.1:{self.server.server_port}", "fixture-only")
+        return core.Ctx(target, "dormant-window")
+
+    def make(self, ctx):
+        ctx.reserve()
+        sid = f"sbx_idle_{len(self.states)}"
+        self.states[sid] = "running"
+        ctx.adopt(sid)
+        return sid
+
+    def arm(self, _ctx, _sid, _mb):
+        return hashlib.sha256(self.payload).hexdigest(), "123"
+
+    def close(self):
+        self.confirm_stop.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.serving.join(3)
+
+
+class DormantWindowOracle(unittest.TestCase):
+    def test_actual_stop_confirmation_and_post_load_state_oracle_bracket_stress(self):
+        import checks_flows as fl
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as root, patch.object(eng, "ROOT", root):
+                clock = [90.0]
+                server = DormantWindowServer(clock)
+                idle = cc.IdleBoxes(server.context(), 1 if corrupt else 3)
+                request = {"target": "lane", "duration_s": 30, "warmup_s": 0, "reps": 3,
+                           "workflows": ["W16"], "checks": [], "load": [], "recovery_s": 0}
+                run = eng.Run(request, "dormant-window")
+                run.t_run0, run.t_run1 = 100, 130
+                errors = []
+
+                def setup():
+                    try:
+                        idle.setup()
+                    except Exception as exc:
+                        errors.append(exc)
+
+                worker = threading.Thread(target=setup, daemon=True)
+                try:
+                    with patch.object(fl, "make", side_effect=server.make), \
+                         patch.object(cc.lk, "arm_state", side_effect=server.arm), \
+                         patch.object(cc.time, "time", side_effect=lambda: clock[0]):
+                        worker.start()
+                        self.assertTrue(server.stop_requested.wait(3), "stop never reached real state confirmation")
+                        self.assertFalse(idle.stopped_at, "stop initiation is not stopped-state confirmation")
+                        clock[0] = 95.0
+                        server.confirm_stop.set()
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(errors, [])
+                        self.assertEqual(set(idle.stopped_at.values()), {95})
+                        self.assertEqual(set(server.states.values()), {"stopped"})
+                        if corrupt:
+                            server.payload = b"changed idle state marker"
+                        clock[0] = 135.0
+                        run.ep_reps = {"W16": idle.finish()}
+                        summary = run._summary(cc, {"W16": {"_reps": 3, "resume": 1000}},
+                                               {}, {}, {"leaked": 0}, None)
+                        eng.apply_verdict(summary, request, "done")
+                        run._giga_rows(summary)
+                    for observation in run.ep_reps["W16"]:
+                        self.assertEqual(observation["t"], [95, 135])
+                        self.assertEqual(observation["resume_started_at"], 135)
+                        self.assertEqual(observation["actual_completed_at"], 135)
+                        self.assertEqual(observation["observation_scope"], "dormant_window")
+                        self.assertEqual(observation["status"], "fail" if corrupt else "pass")
+                    self.assertEqual(summary["grades"]["W16"], BROKE if corrupt else OK)
+                    self.assertEqual(summary["verdict"], "FAIL" if corrupt else "PASS")
+                    starts = [timestamp for method, path, timestamp in server.trace if path.endswith("/start")]
+                    self.assertEqual(starts, [135] * (1 if corrupt else 3))
+                    if corrupt:
+                        self.assertTrue(core.is_state_loss(run.ep_reps["W16"][0]))
+                        self.assertEqual(summary["state_loss"], 1)
+                    else:
+                        measured = summary["evidence"]["workflows"]["W16"]["repetitions"]
+                        self.assertEqual([row["observation_scope"] for row in measured], ["dormant_window"] * 3)
+                        with open(run.rd.path("giga.jsonl")) as source:
+                            receipt = next(row for row in map(json.loads, source) if row.get("check") == "loadlab.workflow.W16")
+                        self.assertEqual(receipt["status"], "pass")
+                finally:
+                    server.confirm_stop.set()
+                    worker.join(3)
+                    idle.teardown()
+                    server.close()
+                    run.rd.close()
+
+
+    def test_missing_misordered_or_wrong_kind_dormancy_stays_unqualified(self):
+        request = {"duration_s": 30, "reps": 3, "workflows": ["W16"], "checks": [], "load": []}
+        observation = {"status": "pass", "grade": OK, "observation_scope": "dormant_window",
+                       "t": [95, 135], "resume_started_at": 135, "actual_completed_at": 135}
+        healthy = {"grades": {"W16": OK}, "why": {}, "rep_grades": {"W16": [OK] * 3},
+                   "baselines": {"W16": {"_reps": 3, "resume": 1000}}, "checks": {},
+                   "load": {"generators": {}}, "cleanup": {"leaked": 0},
+                   "running_s": 30, "running_window": [100, 130],
+                   "evidence": {"workflows": {"W16": {"kind": "window",
+                       "repetitions": [copy.deepcopy(observation) for _ in range(3)]}}}}
+        changes = ({"observation_scope": None}, {"t": None}, {"t": [101, 135]},
+                   {"t": [95, float("nan")]}, {"resume_started_at": None}, {"resume_started_at": True},
+                   {"resume_started_at": 129}, {"actual_completed_at": None},
+                   {"actual_completed_at": "135"}, {"actual_completed_at": 134}, {"t": [95, 136]})
+        for change in changes:
+            with self.subTest(change=change):
+                summary = copy.deepcopy(healthy)
+                summary["evidence"]["workflows"]["W16"]["repetitions"][0].update(change)
+                eng.apply_verdict(summary, request, "done")
+                self.assertEqual(summary["grades"]["W16"], OK)
+                self.assertEqual(summary["verdict"], "INVALID")
+                self.assertIn("workflow_timing_unproven", {reason["code"] for reason in summary["verdict_reasons"]})
+        forged = copy.deepcopy(healthy)
+        for key in ("grades", "rep_grades", "baselines"):
+            forged[key]["W1"] = forged[key].pop("W16")
+        forged["evidence"]["workflows"]["W1"] = forged["evidence"]["workflows"].pop("W16")
+        eng.apply_verdict(forged, {**request, "workflows": ["W1"]}, "done")
+        self.assertEqual(forged["verdict"], "INVALID", "the evidence's claimed kind cannot override ROWS")
+        failed = copy.deepcopy(healthy)
+        failed.update(grades={"W16": BROKE}, baselines={})
+        failed["evidence"]["workflows"]["W16"]["repetitions"][0].update(
+            status="fail", grade=BROKE, observation_scope=None, t=None)
+        eng.apply_verdict(failed, request, "done")
+        self.assertEqual(failed["verdict"], "FAIL", "historical or untimed observed failure remains a failure")
 
 
 class Grading(unittest.TestCase):

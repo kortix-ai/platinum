@@ -1034,6 +1034,38 @@ def save_baseline(target, base, identity=None):
     _jwrite(p, cur)
 
 
+def _inside_running_window(observation, window):
+    timing = observation.get("t")
+    return (isinstance(window, (list, tuple)) and len(window) == 2
+            and all(lm_metrics.number(value) for value in window) and window[0] < window[1]
+            and isinstance(timing, (list, tuple)) and len(timing) == 2
+            and all(lm_metrics.number(value) for value in timing)
+            and window[0] <= timing[0] <= timing[1] <= window[1]
+            and ("actual_completed_at" not in observation
+                 or (lm_metrics.number(observation["actual_completed_at"])
+                     and timing[0] <= observation["actual_completed_at"] <= window[1]
+                     and math.isclose(timing[1], observation["actual_completed_at"], rel_tol=0, abs_tol=.01))))
+
+
+def _qualified_check_success(check, window):
+    return any(observation.get("status") == "pass" and _inside_running_window(observation, window)
+               for observation in check.get("observations") or [])
+
+
+def _qualified_workflow_timing(observation, row, window):
+    import checks_continuity as cc
+    if cc.ROWS[row][0] == "window":
+        return lm_metrics.dormant_window_encloses(observation, window)
+    return _inside_running_window(observation, window)
+
+
+def _qualified_workflow_count(summary, row):
+    observations = ((((summary.get("evidence") or {}).get("workflows") or {}).get(row) or {}).get("repetitions") or [])
+    return sum(observation.get("status") == "pass" and observation.get("grade") in ("✓", "~")
+               and _qualified_workflow_timing(observation, row, summary.get("running_window"))
+               for observation in observations)
+
+
 def apply_verdict(summary, spec, state, error=None):
     """Recompute validity without letting missing evidence erase a demonstrated failure."""
     reasons = [r for r in summary.get("verdict_reasons") or [] if r.get("outcome") == "FAIL"]
@@ -1065,6 +1097,9 @@ def apply_verdict(summary, spec, state, error=None):
             add("INVALID", "workflow_unproven", row, "; ".join((summary.get("why") or {}).get(row) or ["no proven workflow grade"]))
         if len((summary.get("rep_grades") or {}).get(row) or []) < stress_required:
             add("INVALID", "missing_repetitions", row, f"need {stress_required} completed repetitions")
+        if _qualified_workflow_count(summary, row) < stress_required:
+            add("INVALID", "workflow_timing_unproven", row,
+                f"need {stress_required} passing graded repetitions with qualified workflow timing")
         baseline = (summary.get("baselines") or {}).get(row) or {}
         if baseline.get("_reps", 0) < required:
             add("INVALID", "missing_baseline", row, "no healthy same-identity C0 with enough repetitions")
@@ -1072,8 +1107,8 @@ def apply_verdict(summary, spec, state, error=None):
         check = summary.setdefault("checks", {}).setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0})
         if check.get("fail", 0):
             add("FAIL", "check_failure", cid, check.get("last_fail") or f"{check['fail']} failed check(s)")
-        if not check.get("pass", 0):
-            add("INVALID", "check_unproven", cid, "requested check has no passing observation")
+        if not _qualified_check_success(check, summary.get("running_window")):
+            add("INVALID", "check_unproven", cid, "requested check has no passing observation inside the running window")
         if check.get("error", 0):
             add("INVALID", "check_error", cid, check.get("last_error") or "check runner failed")
     gens = summary.setdefault("load", {}).setdefault("generators", {})
@@ -1738,10 +1773,11 @@ class Run:
                                   "stop_error": (generators.get(entry["gen"]) or {}).get("stop_error"),
                                   "teardown_error": (generators.get(entry["gen"]) or {}).get("teardown_error")}
                     for entry in self.spec["load"]}
+        workers_alive = any(th.is_alive() for th in self._startup_workers + self._stress_workers)
         raw = self.recovery = {"window": [None, None], "deadline": None, "generators": shutdown,
-                               "shutdown_verified": all(g["verified"] for g in shutdown.values()),
+                               "shutdown_verified": all(g["verified"] for g in shutdown.values()) and not workers_alive,
                                "checks": {}, "repetitions": {}, "worker_errors": []}
-        if any(th.is_alive() for th in self._startup_workers + self._stress_workers) or self.worker_errors:
+        if workers_alive or self.worker_errors:
             raw["worker_errors"].append("stress/startup workers did not complete cleanly")
         if not raw["shutdown_verified"] or raw["worker_errors"] or self.stop.is_set() or self.t_run0 is None:
             return
@@ -1824,7 +1860,7 @@ class Run:
                 reps = idle.finish()
                 ended = time.time()
                 for rep in reps:
-                    rep["t"] = [started, ended]
+                    rep.setdefault("t", [started, ended])
                 with self._recovery_lock:
                     self.recovery["repetitions"][row] = reps
                 return
@@ -1869,10 +1905,13 @@ class Run:
                                                          "wall_ms": None, "metrics": {}})
                 self.worker_errors.append(f"check {cid}: {st['last_error']}")
                 return
+            ended = time.time()
             key = r["status"] if r["status"] in ("pass", "skip", "fail") else "error"
             st[key] += 1
-            st.setdefault("observations", []).append({"status": key, "t": [started, time.time()],
-                                                     "wall_ms": r.get("wall_ms"), "metrics": r.get("metrics") or {}})
+            st.setdefault("observations", []).append({"status": key, "t": [started, ended],
+                                                     "wall_ms": r.get("wall_ms"), "metrics": r.get("metrics") or {},
+                                                     "detail": r.get("detail", ""),
+                                                     "failure_category": r.get("failure_category")})
             if key == "fail":
                 st["last_fail"] = r["detail"][:300]
             if key == "error":
@@ -2063,6 +2102,11 @@ class Run:
             graded = []
             for rep in reps:
                 gr, w, sev = cc.grade_rep(r, rep, base.get(r) or {})
+                if not _qualified_workflow_timing(rep, r, [self.t_run0, self.t_run1]):
+                    w = [*w, ("dormant observation did not bracket the running window"
+                              if cc.ROWS[r][0] == "window" else "repetition did not complete inside the running window")]
+                    if gr != "✗":
+                        gr = "?"
                 graded.append({"grade": gr, "why": w})
                 if sev and not any(x.startswith(r) for x in self.state_loss):
                     self.state_loss.append(f"{r}: {(w or [''])[0]}")
@@ -2156,13 +2200,15 @@ class Run:
         rows = [{"run": self.id, "target": self.spec["target"], "header": True,
                  "checks": [f"loadlab.workflow.{r}" for r in summary["grades"]] + list(summary["checks"]) + ["loadlab.run"], "ts": time.time()}]
         for r, g in summary["grades"].items():
+            qualified = _qualified_workflow_count(summary, r) >= max(3, lm_metrics.workflow_repetitions(self.spec, r))
             rows.append({"run": self.id, "target": self.spec["target"], "check": f"loadlab.workflow.{r}", "category": "loadlab",
-                         "kind": "perf", "cost": "heavy", "status": "fail" if g == "✗" else ("pass" if g in ("✓", "~") else "skip"),
+                         "kind": "perf", "cost": "heavy", "status": "fail" if g == "✗" else ("pass" if g in ("✓", "~") and qualified else "skip"),
                          "detail": "; ".join(summary["why"].get(r, []))[:600], "wall_ms": 0, "timings": {}, "metrics": {"grade": g},
                          "notes": [], "sandboxes": 0, "calls": [], "ts": time.time()})
         for cid, st in summary["checks"].items():
+            qualified = _qualified_check_success(st, summary.get("running_window"))
             rows.append({"run": self.id, "target": self.spec["target"], "check": cid, "category": "loadlab-check",
-                         "kind": "correctness", "cost": "light", "status": "fail" if st["fail"] else ("pass" if st["pass"] and not st.get("error") else "skip"),
+                         "kind": "correctness", "cost": "light", "status": "fail" if st["fail"] else ("pass" if qualified and not st.get("error") else "skip"),
                          "detail": st.get("last_fail") or st.get("last_error") or "", "wall_ms": 0, "timings": {}, "metrics": st,
                          "notes": [], "sandboxes": 0, "calls": [], "ts": time.time()})
         rows.append({"run": self.id, "target": self.spec["target"], "check": "loadlab.run", "category": "loadlab",

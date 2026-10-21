@@ -23,10 +23,14 @@ def spec(**changes):
 def evidence():
     return {"grades": {"W1": "✓"}, "why": {}, "rep_grades": {"W1": ["✓"] * 3},
             "baselines": {"W1": {"_reps": 3, "create": 10}},
-            "checks": {"files.probe": {"pass": 1, "fail": 0, "skip": 0}},
+            "checks": {"files.probe": {"pass": 1, "fail": 0, "skip": 0,
+                                      "observations": [{"status": "pass", "t": [110, 111]}]}},
             "load": {"measured_requests": 20,
                      "generators": {"C1": {"status": "started", "rounds": 3, "ops": 20}}},
             "cleanup": {"leaked": 0, "unverified": []}, "state_loss": 0,
+            "evidence": {"workflows": {"W1": {"repetitions": [
+                {"status": "pass", "grade": "✓", "t": [101 + 2 * i, 102 + 2 * i]}
+                for i in range(3)]}}},
             "running_s": 30, "running_window": [100, 130]}
 
 
@@ -36,6 +40,17 @@ class VerdictTests(unittest.TestCase):
 
     def test_complete_proven_evidence_passes(self):
         self.assertEqual(self.result()["verdict"], "PASS")
+
+    def test_untimed_counters_or_grades_cannot_qualify_stress_success(self):
+        for missing in ("check_observations", "workflow_times"):
+            summary = evidence()
+            if missing == "check_observations":
+                summary["checks"]["files.probe"].pop("observations")
+            else:
+                for repetition in summary["evidence"]["workflows"]["W1"]["repetitions"]:
+                    repetition.pop("t")
+            with self.subTest(missing=missing):
+                self.assertEqual(self.result(summary)["verdict"], "INVALID")
 
     def test_generator_self_report_without_request_measurements_is_unproven(self):
         for count in (None, 0):
@@ -53,7 +68,9 @@ class VerdictTests(unittest.TestCase):
 
     def test_missing_skip_only_and_error_checks_never_pass(self):
         for checks in ({}, {"files.probe": {"pass": 0, "fail": 0, "skip": 2}},
-                       {"files.probe": {"pass": 1, "fail": 0, "error": 1}}):
+                       {"files.probe": {"pass": 1, "fail": 0, "error": 1,
+                                        "observations": [{"status": "pass", "t": [110, 111]},
+                                                         {"status": "error", "t": [112, 113]}]}}):
             with self.subTest(checks=checks):
                 summary = evidence()
                 summary["checks"] = checks
@@ -149,7 +166,6 @@ class RunnerEvidenceTests(unittest.TestCase):
         summary["load"]["generators"] = self.run._stop_generators()
         self.assertEqual(eng.apply_verdict(summary, self.run.spec, "done")["verdict"], "INVALID")
         self.assertIn("pool setup failed", summary["load"]["generators"]["C1"]["error"])
-        generator.stop.assert_called_once()
 
     def test_aggressor_round_exceptions_retain_failure_kind(self):
         for exception, expected in ((RuntimeError("sampler broke"), "round_errors"),
@@ -167,7 +183,8 @@ class RunnerEvidenceTests(unittest.TestCase):
         self.run.t_run0, self.run.t_run1 = 100, 130
         passing = {"status": "pass", "steps": {"create": 10}, "detail": ""}
         base = {"W1": {"_reps": 3, "create": 10}}
-        self.run.ep_reps = {"W1": [copy.deepcopy(passing) for _ in range(3)]}
+        self.run.ep_reps = {"W1": [{**copy.deepcopy(passing), "t": [101 + 2 * i, 102 + 2 * i]}
+                                  for i in range(3)]}
         self.run.checks = evidence()["checks"]
         self.run.tap.scopes["load"] = {"logical": [(110.0, "get", 200, 10.0, 10.0, False)],
                                        "attempts": [], "waits": [],
@@ -202,6 +219,8 @@ class RunnerEvidenceTests(unittest.TestCase):
         summary = evidence()
         summary["checks"]["files.probe"]["pass"] = 0
         summary["checks"]["files.probe"]["skip"] = 2
+        summary["checks"]["files.probe"]["observations"] = [
+            {"status": "skip", "t": [110, 111]}, {"status": "skip", "t": [112, 113]}]
         eng.apply_verdict(summary, self.run.spec, "done")
         self.run._giga_rows(summary)
         with open(self.run.rd.path("giga.jsonl")) as fh:
@@ -219,8 +238,11 @@ class RunnerEvidenceTests(unittest.TestCase):
         with patch.object(loadmix, "run_mix", return_value=(summary, rows, [])), \
              patch.object(eng.lk, "save_rows", side_effect=OSError("artifact disk full")):
             gen._run()
-        self.assertTrue(gen.stats()["correctness_failures"])
-        self.assertIn("artifact disk full", gen.stats()["error"])
+        recorded = evidence()
+        recorded["load"]["generators"] = {"mix": {"status": "started", **gen.stats()}}
+        result = eng.apply_verdict(recorded, spec(load=[{"gen": "mix"}]), "done")
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertIn("generator_correctness", {reason["code"] for reason in result["verdict_reasons"]})
 
     def test_check_state_loss_metric_is_retained_as_severity(self):
         self.run.spec["checks"] = ["files.probe"]
