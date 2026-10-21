@@ -6,7 +6,8 @@
 
 Replay compares ordered same-fingerprint suite runs, leaving both out of the
 noise pool. These are simulated scorer inputs, NOT fresh live A/A block pairs.
-Results go to stdout only; no historical receipts or leaderboards are rewritten.
+One-pair replays lack position balance and paired correctness: v7 cannot certify
+them as WINs. Results go to stdout only; no historical artifacts are rewritten.
 """
 import argparse
 import collections
@@ -44,7 +45,8 @@ def rows_of(run, block, arm):
             r["stat"] = v["stat"].get("value") if isinstance(v["stat"], dict) else v["stat"]
         fp = run.get("fingerprint") or {}
         out.append({"block": block, "arm": arm, "scenario": s,
-                    "md5": fp.get("agent_md5"), "kernel": fp.get("kernel"), **r})
+                    "md5": fp.get("agent_md5"), "kernel": fp.get("kernel"),
+                    "trial_id": "offline-simulation", "source_run_id": run.get("id"), **r})
     return out
 
 
@@ -117,13 +119,20 @@ def smoke_cases():
     scenarios = {s: {"n": 4, "verified": 4, "units": [1000.0] * 4,
                      "samples": [1000.0] * 4, "client_samples": [1100.0] * 4}
                  for s in weights}
-    control = {"fingerprint": fp, "scenarios": scenarios}
-    pool = [copy.deepcopy(control) for _ in range(6)]
-    rows = [row for p in range(8)
-            for arm, block in (("A", 2 * p), ("B", 2 * p + 1))
+    control = {"id": "offline-fixture", "ts": 1.0, "fingerprint": fp, "scenarios": scenarios}
+    # Distinct synthetic run inputs, never a claim of measured independent A/A.
+    pool = []
+    for i, value in enumerate((990.0, 1005.0, 1015.0, 995.0, 1002.0, 1010.0, 985.0, 1000.0)):
+        run_ = copy.deepcopy(control)
+        run_.update(id=f"offline-noise-{i}", ts=10.0 + i)
+        for sc in run_["scenarios"].values():
+            sc.update(units=[value] * 4, samples=[value] * 4, client_samples=[value + 100.0] * 4)
+        pool.append(run_)
+    rows = [row for block, arm in enumerate("ABBA" * 4)
             for row in rows_of(control, block, arm)]
     pass_ = {"files.binary": {"status": "pass", "detail": "bytes match"}}
     rows.append(rate.giga_row(1, pass_, pass_, flaky=set()))
+    rows[-1]["trial_id"] = "offline-simulation"
 
     def candidate(change):
         out = copy.deepcopy(rows)
@@ -139,6 +148,9 @@ def smoke_cases():
         "clearly-slow": (candidate(lambda r: (scale(r, 1.5), r.update(client_samples=[1600.0] * 4))), "FAIL"),
         "gamed-host-timer": (candidate(lambda r: scale(r, 0.5)), "INVALID"),
         "correctness-broken": (copy.deepcopy(fast), "FAIL"),
+        "missing-giga-row": ([r for r in fast if r["scenario"] != "giga"], "INVALID"),
+        "missing-entire-pair": ([r for r in fast if r["block"] >= 2 or r["scenario"] == "giga"], "INVALID"),
+        "position-confounded-pair": ([r for r in fast if r["block"] < 2], "NEUTRAL"),
         "flaky-verification": (candidate(lambda r: r.update(verified=3)), "FAIL"),
         "missing-required-metric": ([r for r in fast if r["scenario"] != "resume_remote"], "INVALID"),
         "mismatched-metric-cohort": ([r for r in fast if not (r["scenario"] == "resume" and r["block"] == 0)], "INVALID"),
@@ -152,6 +164,17 @@ def smoke_cases():
     }
     cases["correctness-broken"][0][-1] = rate.giga_row(
         1, pass_, {"files.binary": {"status": "fail", "detail": "wrong bytes"}}, flaky=set())
+    cases["correctness-broken"][0][-1]["trial_id"] = "offline-simulation"
+    for name, source in (
+        ("gamed-with-correctness-failure", cases["gamed-host-timer"][0]),
+        ("partial-with-correctness-failure", cases["missing-required-metric"][0]),
+    ):
+        mixed = copy.deepcopy(source)
+        mixed[-1] = copy.deepcopy(cases["correctness-broken"][0][-1])
+        cases[name] = (mixed, "FAIL")
+    malformed = copy.deepcopy(cases["gamed-host-timer"][0])
+    next(r for r in malformed if r["arm"] == "B")["verified"] = -1
+    cases["malformed-count-is-not-failure-proof"] = (malformed, "INVALID")
     for r in cases["missing-client-cohort"][0]:
         r.pop("client_samples", None)
     for name, a, b in (
@@ -163,6 +186,15 @@ def smoke_cases():
         out = copy.deepcopy(fast)
         out[-1] = rate.giga_row(1, a, b, flaky=set())
         cases[name] = (out, "INVALID")
+        out[-1]["trial_id"] = "offline-simulation"
+    correlated = copy.deepcopy(fast)
+    for r in correlated:
+        if r["scenario"] in weights:
+            r.update(n=100, verified=100, units=[1000.0 if r["arm"] == "A" else 800.0] * 100,
+                     samples=[1000.0 if r["arm"] == "A" else 800.0] * 100,
+                     client_samples=[1100.0 if r["arm"] == "A"
+                                     else (900.0 if r["block"] // 2 < 5 else 1500.0)] * 100)
+    cases["correlated-client-trials"] = (correlated, "NEUTRAL")
     return cases, pool
 
 

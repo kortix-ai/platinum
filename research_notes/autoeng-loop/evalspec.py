@@ -91,7 +91,8 @@ EXAMS = {
 # Same objective, stricter evidence contract. Keep v1-v5 available for historical
 # ledgers; never silently re-label a published score under changed gates.
 EXAMS["exam-v6"] = {**EXAMS["exam-v5"], "strict_evidence": True}
-EXAM_VERSION = "exam-v6"
+EXAMS["exam-v7"] = {**EXAMS["exam-v6"], "independent_evidence": True}
+EXAM_VERSION = "exam-v7"
 PROFILES = EXAMS[EXAM_VERSION]["profiles"]
 WEIGHTS = EXAMS[EXAM_VERSION]["weights"]
 
@@ -295,12 +296,43 @@ def cohort_errors(rows, required):
     return errors
 
 
+def _independent_cohort_errors(rows, required):
+    """v7: block labels, trial identity and correctness are part of the evidence."""
+    timed = [r for r in rows if r.get("scenario") in required]
+    errors = []
+    blocks = sorted({r["block"] for r in timed if type(r.get("block")) is int})
+    if blocks != list(range(len(blocks))):
+        errors.append("timed blocks are not a contiguous trial starting at block 0")
+    arm = {r["block"]: r.get("arm") for r in timed if type(r.get("block")) is int}
+    order = "".join(arm[b] if arm[b] in ("A", "B") else "?" for b in blocks)
+    if not any(order == (pattern * ((len(order) + 3) // 4))[:len(order)]
+               for pattern in ("ABBA", "BAAB")):
+        errors.append("timed blocks do not follow ABBA or BAAB order")
+    evidence = [r for r in rows if r.get("scenario") in required
+                or r.get("scenario") in ("giga", "giga_continuity")]
+    trial_ids = {r.get("trial_id") for r in evidence}
+    if len(trial_ids) != 1 or any(not isinstance(t, str) or not t for t in trial_ids):
+        errors.append("missing or mixed trial identity")
+    correctness = [r for r in rows if r.get("scenario") == "giga"]
+    if not correctness:
+        errors.append("missing paired giga correctness evidence")
+    for r in correctness:
+        if type(r.get("n")) is not int or r["n"] <= 0 or type(r.get("verified")) is not int:
+            errors.append("missing or invalid paired giga correctness counts")
+    return errors
+
+
 def aa_pool(suite_rows, weights, strict=False):
     """The suite's own A/A history as a noise reference: consecutive valid runs of
     prod code with one fingerprint, scored against each other the way a rating
     scores a block pair. Returns sigma0/nu0 for the weighted log score, the same per
     scenario, and the weighted scenarios with no history (whose variance must come
     from the rating itself)."""
+    return _aa_pool(suite_rows, weights, strict)
+
+
+def _aa_pool(suite_rows, weights, strict=False, independent=False):
+    """Historical sliding pairs, or v7 disjoint runs with auditable identities."""
     runs = [r for r in suite_rows if not r.get("invalid")]
     if strict:
         runs = [r for r in runs if all((r.get("fingerprint") or {}).get(k)
@@ -309,9 +341,22 @@ def aa_pool(suite_rows, weights, strict=False):
         fp = lambda r: ((r.get("fingerprint") or {}).get("agent_md5"), (r.get("fingerprint") or {}).get("kernel"))
         last = fp(runs[-1])
         runs = [r for r in runs if fp(r) == last]
+    if independent:
+        ids, timestamps = {}, {}
+        for r in runs:
+            rid, ts = r.get("id"), r.get("ts")
+            if (not isinstance(rid, str) or not rid or isinstance(ts, bool)
+                    or not isinstance(ts, (int, float)) or not math.isfinite(ts) or ts <= 0):
+                continue
+            ids[rid] = ids.get(rid, 0) + 1
+            timestamps[ts] = timestamps.get(ts, 0) + 1
+        runs = [r for r in runs if ids.get(r.get("id")) == 1
+                and timestamps.get(r.get("ts")) == 1]
+        runs.sort(key=lambda r: r["ts"])
     W = sum(weights.values())
     pooled, per = [], {s: [] for s in weights}
-    for a, b in zip(runs, runs[1:]):
+    pairs = zip(runs[::2], runs[1::2]) if independent else zip(runs, runs[1:])
+    for a, b in pairs:
         tot, n_s = 0.0, 0
         for s, w in weights.items():
             ra, rb = (a.get("scenarios") or {}).get(s), (b.get("scenarios") or {}).get(s)
@@ -324,6 +369,14 @@ def aa_pool(suite_rows, weights, strict=False):
                        for k in ("units", "samples", "client_samples"))
                 or (sc.get("stat") is not None and not positive_values([
                     sc["stat"].get("value") if isinstance(sc["stat"], dict) else sc["stat"]]))
+                for sc in (ra, rb)
+            ):
+                continue
+            if independent and any(
+                type(sc.get("verified")) is not int
+                or not isinstance(sc.get("samples"), (list, tuple))
+                or len(sc["samples"]) != sc["n"]
+                or (sc.get("client_samples") and len(sc["client_samples"]) != sc["n"])
                 for sc in (ra, rb)
             ):
                 continue
@@ -350,6 +403,20 @@ def aa_pool(suite_rows, weights, strict=False):
             "missing": missing}
 
 
+def _boot_block_median_diff(pairs, draws=2000, seed=7):
+    """The same median difference, resampling paired blocks, not correlated trials."""
+    import random
+    rnd = random.Random(seed)
+    diffs = []
+    for _ in range(draws):
+        sampled = rnd.choices(pairs, k=len(pairs))
+        a = [x for ra, _ in sampled for x in ra]
+        b = [x for _, rb in sampled for x in rb]
+        diffs.append(statistics.median(a) - statistics.median(b))
+    diffs.sort()
+    return diffs[int(0.025 * draws)], diffs[int(0.975 * draws) - 1]
+
+
 
 def _boot_median_diff(a, b, draws=2000, seed=7):
     """95% bootstrap CI of median(a) - median(b), resampling each arm on its own."""
@@ -362,6 +429,7 @@ def _boot_median_diff(a, b, draws=2000, seed=7):
 def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     w_all = EXAMS[exam]["weights"][profile]
     strict = EXAMS[exam].get("strict_evidence", False)
+    independent = EXAMS[exam].get("independent_evidence", False)
     present = {r["scenario"] for r in rows}
     screening = sorted(s for s, v in w_all.items() if not v and s in present)
     w = {s: v for s, v in w_all.items() if v and (strict or s in present)}
@@ -376,11 +444,16 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
         pool = [r for r in pool if ((r.get("fingerprint") or {}).get("agent_md5"),
                                    (r.get("fingerprint") or {}).get("kernel")) in bases
                 and all((r.get("fingerprint") or {}).get(k) for k in ("agent_md5", "kernel"))]
-    aa = aa_pool(pool, w, strict=strict)
+    if independent:
+        held_out = {r.get("source_run_id") for r in rows if r.get("source_run_id")}
+        pool = [r for r in pool if r.get("id") not in held_out]
+    aa = _aa_pool(pool, w, strict=strict, independent=independent)
     gates = []
     invalid = sorted({r["invalid"] for r in rows if r.get("invalid")})
     if strict:
         invalid.extend(cohort_errors(rows, w))
+    if independent:
+        invalid.extend(_independent_cohort_errors(rows, w))
     for r in rows:
         if r.get("scenario") == "giga":
             # Release gate (verify/giga): checks that pass on the baseline arm and fail on the
@@ -402,11 +475,15 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             continue
         if strict and (type(r.get("n")) is not int or type(r.get("verified")) is not int):
             continue  # cohort_errors already records malformed/missing counts
+        if independent and not (r["n"] > 0 and 0 <= r["verified"] <= r["n"]):
+            continue  # Malformed counts are missing authority, not an observed failure.
         if r.get("n") is not None and r.get("verified") is not None and r["verified"] < r["n"]:
             msg = f"{r['scenario']} block {r['block']} arm {r['arm']}: {r['verified']}/{r['n']} verified"
             (invalid if r["arm"] == "A" else gates).append(msg)
+    correctness_failed = bool(gates)
     if invalid:
-        return {"exam": exam, "profile": profile, "verdict": "INVALID", "invalid": invalid, "gates": gates, "per_scenario": {}}
+        return {"exam": exam, "profile": profile, "verdict": "FAIL" if independent and correctness_failed else "INVALID",
+                "invalid": invalid, "gates": gates, "per_scenario": {}}
     by = {(r["block"], r["scenario"]): r for r in rows}
     # Only the timed scenarios say which arm a block ran. The giga correctness and continuity rows
     # always say arm B (they test the candidate) and carry the block they ran after: in a BAAB
@@ -497,11 +574,25 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             continue
         host_impr = statistics.median(hA) - statistics.median(hB)
         client_impr = statistics.median(cA) - statistics.median(cB)
-        lo, hi = _boot_median_diff(cA, cB)
+        if independent:
+            client_pairs = []
+            for b0, b1 in pairs:
+                ba, bb = (b0, b1) if arm[b0] == "A" else (b1, b0)
+                ra, rb = by[(ba, s_)], by[(bb, s_)]
+                if not ra.get("client_samples") or not rb.get("client_samples"):
+                    client_pairs = []
+                    break
+                client_pairs.append((ra["client_samples"], rb["client_samples"]))
+            if len(client_pairs) != len(pairs):
+                continue  # A measured subset cannot confirm the full host cohort.
+            lo, hi = _boot_block_median_diff(client_pairs)
+        else:
+            lo, hi = _boot_median_diff(cA, cB)
         timing[s_] = {"host_impr_ms": round(host_impr, 1), "client_impr_ms": round(client_impr, 1),
                       "client_impr_ci_ms": [round(lo, 1), round(hi, 1)]}
         if host_impr >= 25.0 and hi < 0.5 * host_impr:
-            return {"exam": exam, "profile": profile, "verdict": "INVALID", "gates": gates, "per_scenario": {},
+            return {"exam": exam, "profile": profile, "verdict": "FAIL" if independent and correctness_failed else "INVALID",
+                    "gates": gates, "per_scenario": {},
                     "invalid": [f"{s_}: the host reports {host_impr:.0f} ms better, the client sees {client_impr:.0f} ms "
                                 f"(95% CI {lo:.0f}..{hi:.0f}): work moved past the host's own timing?"], "timing": timing}
         if host_impr >= 25.0 and w[s_] >= 0.05 and lo <= 0:
@@ -529,6 +620,8 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
         tm = timing.get(s_)
         if x < 0 and not (tm and tm["client_impr_ci_ms"][0] > 0):
             L_conf -= (w[s_] / W) * x
+    if independent and n_p < 2:
+        unconfirmed.append("both arms must run in both block positions before a WIN")
     if gates:
         verdict = "FAIL"
     elif S_hi < 1 and S <= win_score and not unconfirmed and math.exp(L_conf) <= win_score:
@@ -538,7 +631,10 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     # What this rating could certify (80 % power, one-sided 5 %): the MDE above the bar.
     mde = 100 * ((1 - WIN_SCORE) + (NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.80)) * se)
     return {"exam": exam, "profile": profile, "verdict": verdict, "score": S, "log_score": L, "se": se,
-            "pair_log_scores": [round(x, 6) for x in d], "sigma_pair": math.sqrt(var), "evalue": evalue(d, math.sqrt(var)),
+            "pair_log_scores": [round(x, 6) for x in d], "sigma_pair": math.sqrt(var),
+            "evalue": None if independent else evalue(d, math.sqrt(var)),
+            **({"evalue_unavailable": "estimated A/A and candidate variance is not a fixed Gaussian null bound"}
+               if independent else {}),
             "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
             "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
             "scenarios_not_measured": dropped, "screening_only": screening, "timing": timing, "unconfirmed": unconfirmed,
