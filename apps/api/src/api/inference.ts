@@ -580,6 +580,10 @@ async function listModels(c: any): Promise<Response> {
       modalities: { input: m.vision ? ['text', 'image'] : ['text'], output: ['text'] },
       capabilities: { tools: true, reasoning: m.reasoningEfforts.length > 0 },
       reasoning_efforts: m.reasoningEfforts,
+      // Every upstream in every chain is zero-data-retention (inferenceModels.ts):
+      // Morph and Zen by contract, OpenRouter by its ZDR-only pool.
+      zdr: true,
+      data_collection: 'deny',
       // USD per 1M tokens.
       pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
     }));

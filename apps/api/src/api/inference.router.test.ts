@@ -157,7 +157,7 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
   expect(ds).toMatchObject({ object: 'model', owned_by: 'platinum', context_length: 1_000_000, max_output_tokens: 65_536,
     pricing: { input: 0.15, cached_input: 0.003, output: 0.6 },
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
-    reasoning_efforts: ['none', 'low', 'high', 'max'] });
+    reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
   expect(j.data.map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
 });
