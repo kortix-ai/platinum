@@ -484,11 +484,14 @@ Fixing the Caddy vhost would let the harness use the public URL unchanged.
   2026-10-19: 120 MB → 413 from Cloudflare, 90 MB passes). So `pt worker deploy` of an
   image above ~100 MB fails at the upload; the Sandbox SDK's 225 MB image is one. Under it
   (the Containers example's python:3.12-alpine) it works end to end.
-- **Reads through the endpoint are sized up to 64 MiB.** celld's S3 client refuses a GET
-  with no `Content-Length`, and Bun sends a streamed body chunked whatever header is set,
-  so the endpoint reads a body of up to 64 MiB whole and sends it with its length (every
-  `celld deploy` reads the previous manifest back; it failed before this). A larger
-  object streams without a length: read it in ranges, each sized by its range.
+- **Reads through the endpoint carry their length.** celld's S3 client refuses a GET
+  with no `Content-Length`, and Bun sends a streamed body chunked whatever header is set.
+  So the endpoint reads a body of up to 64 MiB whole (every `celld deploy` reads the
+  previous manifest back) and a larger one into the `PUT /files` spool on the CP's disk
+  (`PT_FILE_UPLOAD_SPOOL_DIR`, at most `PT_FILE_UPLOAD_SPOOL_BYTES`, 4 GiB, at once), and
+  sends it from there with its length; a full spool answers `SlowDown`, which celld
+  retries. Only an object larger than the whole spool streams without a length: read it
+  in ranges, each sized by its range.
 
 ## The application-side trap
 
