@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { s3Cfg } from '../s3';
 import { acquireBodyTransfer, acquireBodyBudget, BodyBudgetExhausted } from '../bodyBudget';
 import { releaseOnSettle } from '../responseStream';
+import { spoolFileUpload, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
 import { auditRaw } from '../audit';
 import { forgetWorkerList } from './workers';
 import { isOrgTombstoned } from '../orgTombstone';
@@ -28,6 +29,14 @@ const SMALL_BODY_MAX = 1 << 20;
 // read back a manifest, i.e. every redeploy of a script. A ranged GET of a
 // larger object is sized by its range and fits too.
 export const OBJECT_BUFFER_MAX = 64 << 20;
+// A larger object goes through the PUT /files spool (its disk floor, slots and
+// orphan sweep) and out from the file: a file is the one large body Bun sends
+// with its length, so `celld r2 get` of anything over OBJECT_BUFFER_MAX failed
+// (dev, 2026-10-21: a 100 MB object). Bun opens the file as the response
+// starts and an open file outlives its name, so the spool is disposed this
+// long after. Only an object past the spool's capacity still streams.
+let spoolHoldMs = 60_000;
+export function _setSpoolHoldForTests(ms: number) { spoolHoldMs = ms; }
 const UPSTREAM_TIMEOUT_MS = 5 * 60_000;
 const KEY_PARAMS = ['prefix', 'start-after', 'marker', 'key-marker'];
 
@@ -235,11 +244,11 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       return new Response(null, { status: upstream.status, headers: resHeaders });
     }
     const declared = Number(upstream.headers.get('content-length') ?? NaN);
+    const decoded = viaCloudflare && upstream.headers.has('content-encoding');
     if (Number.isSafeInteger(declared) && declared >= 0 && declared <= OBJECT_BUFFER_MAX) {
       const lease = await acquireBodyBudget(Math.max(declared, 1)).catch(() => null);
       if (!lease) { await upstream.body.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
       try {
-        const decoded = viaCloudflare && upstream.headers.has('content-encoding');
         const bytes = await readCapped(upstream.body, decoded ? OBJECT_BUFFER_MAX : declared);
         if (!bytes) return s3Error(502, 'InternalError', 'upstream object is larger than it declared');
         if (!decoded && bytes.byteLength !== declared) {
@@ -248,6 +257,23 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
         resHeaders.set('content-length', String(bytes.byteLength));
         return new Response(bytes, { status: upstream.status, headers: resHeaders });
       } finally { lease(); }
+    }
+    if (Number.isSafeInteger(declared) && declared <= FILE_UPLOAD_SPOOL_BYTES) {
+      // The spool takes its own transfer slot.
+      handedOff = true;
+      release();
+      let spool: FileUploadSpool;
+      try {
+        spool = await spoolFileUpload(upstream.body, decoded ? null : declared, req.signal, { orgId: grant.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
+      } catch (e: any) {
+        await upstream.body.cancel().catch(() => {});
+        if (e instanceof FileUploadSpoolExhausted) return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' });
+        console.warn(`[worker-storage] spooling ${scopedKey} for ${grant.orgId}/${grant.worker} failed: ${e?.message}`);
+        return s3Error(502, 'InternalError', 'upstream object could not be read whole');
+      }
+      setTimeout(() => void spool.dispose(), spoolHoldMs).unref?.();
+      resHeaders.set('content-length', String(spool.size));
+      return new Response(Bun.file(spool.path), { status: upstream.status, headers: resHeaders });
     }
     handedOff = true;
     return new Response(releaseOnSettle(upstream.body, release), { status: upstream.status, headers: resHeaders });

@@ -1,6 +1,9 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { AwsClient } from 'aws4fetch';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
 
@@ -19,7 +22,8 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { handleWorkerStorage, _setKeyStatusForTests } = await import('./api/workerStorage');
+const { handleWorkerStorage, _setKeyStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX } = await import('./api/workerStorage');
+const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
@@ -92,6 +96,49 @@ s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object wit
     expect((await r.arrayBuffer()).byteLength).toBe(1 << 20);
   } finally { srv.stop(true); }
 });
+
+s3Test('an object over OBJECT_BUFFER_MAX goes out whole WITH its length, from a spool that is then removed', async () => {
+  // Bun sends any streamed body chunked and celld refuses a GET without a
+  // length: `celld r2 get` of a 100 MB object failed on dev (2026-10-21).
+  const dir = mkdtempSync(join(tmpdir(), 'ws-spool-'));
+  _setFileUploadSpoolDirForTests(dir);
+  _setSpoolHoldForTests(200);
+  const srv = Bun.serve({ port: 0, fetch: (req) => handleWorkerStorage(req) });
+  try {
+    const c = cred('shop');
+    const n = OBJECT_BUFFER_MAX + 70_001;
+    const obj = new Uint8Array(n);
+    for (let i = 0; i < n; i++) obj[i] = i % 251;
+    expect((await call(c, 'PUT', '/shop/r2/b/huge.bin', { body: obj })).status).toBe(200);
+    const aws = new AwsClient({ ...c, region: WORKER_STORAGE_REGION, service: 's3', retries: 0 });
+    const url = `http://127.0.0.1:${srv.port}/v1/worker-storage/shop/r2/b/huge.bin`;
+    const res = await aws.fetch(url);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-length')).toBe(String(n));
+    expect(Bun.hash(await res.arrayBuffer())).toBe(Bun.hash(obj));
+    // A range is sent as the provider cut it: Bun cuts a file body by the
+    // request's Range itself, unless the answer already says 206.
+    const from = 1_000_003;
+    const r = await aws.fetch(url, { headers: { range: `bytes=${from}-` } });
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe(`bytes ${from}-${n - 1}/${n}`);
+    expect(r.headers.get('content-length')).toBe(String(n - from));
+    expect(Bun.hash(await r.arrayBuffer())).toBe(Bun.hash(obj.subarray(from)));
+    await Bun.sleep(1000);
+    expect(readdirSync(dir, { recursive: true }).filter((f) => String(f).endsWith('.upload'))).toEqual([]);
+    // A full spool is a SlowDown celld retries, never a chunked body it refuses.
+    _setFileUploadSpoolLimitsForTests({ capacityBytes: 1 });
+    const full = await aws.fetch(url);
+    expect(full.status).toBe(503);
+    expect(await full.text()).toContain('SlowDown');
+  } finally {
+    srv.stop(true);
+    _resetFileUploadSpoolForTests();
+    _setFileUploadSpoolDirForTests(FILE_UPLOAD_SPOOL_DIR);
+    _setSpoolHoldForTests(60_000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
 
 s3Test('an object stored gzip-encoded goes out as stored: its bytes, its Content-Encoding, its length', async () => {
   // R2's httpMetadata.contentEncoding is S3's Content-Encoding. Bun's fetch
