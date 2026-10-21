@@ -1,7 +1,16 @@
-// /v1/inference — OpenAI-compatible reverse proxy to a self-hosted GPU host
-// (TabbyAPI / ExLlamaV3 serving a quantized model). Minimal v0:
+// /v1/inference — OpenAI-compatible inference.
 //
-//   * The namespace is gated by flags.inference_enabled (server.ts): OFF ⇒ 404,
+// Two paths:
+//
+//   * NAMED MODELS (inferenceModels.ts): POST /chat/completions whose `model` is
+//     in the registry goes through that model's upstream chain (routeModel
+//     below). The caller sees the public model id and Platinum's price as
+//     `usage.cost` (USD), never the upstream's.
+//   * The self-hosted GPU box (TabbyAPI / ExLlamaV3): every other request is
+//     proxied to PT_INFERENCE_UPSTREAM_URL as before.
+//
+//   * The namespace is gated by inferenceEnabled(org) (server.ts): the global
+//     flags.inference_enabled, or a per-org `inference` override. OFF ⇒ 404,
 //     hidden from the SDK/OpenAPI and the dashboard, no code path runs.
 //   * The `inference` scope is enforced by the generic /v1 gate in server.ts
 //     (inference:read on GET, inference:write on POST) — no per-handler check.
@@ -29,6 +38,11 @@ import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSe
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { captureMessage } from '../observability';
+import { chargeMicros } from '../meterCharge';
+import {
+  costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest,
+  type InferenceModel, type TokenCounts, type UpstreamRequest,
+} from '../inferenceModels';
 
 const upstreamBase = () => (process.env.PT_INFERENCE_UPSTREAM_URL ?? '').replace(/\/+$/, '');
 const upstreamToken = () => process.env.PT_INFERENCE_UPSTREAM_TOKEN ?? '';
@@ -66,7 +80,26 @@ const price = (key: string): number => Math.max(0, Math.round(cfgNumber(key)));
 // is the usage given up on, loudly.
 const METER_ATTEMPTS = 4;
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
+export type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
+
 export async function meterTokens(orgId: string, userId: string | null, model: string | null, usage: unknown): Promise<void> {
+  const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | null | undefined;
+  const inTok = Math.max(0, Math.floor(Number(u?.prompt_tokens ?? 0)) || 0);
+  const outTok = Math.max(0, Math.floor(Number(u?.completion_tokens ?? 0)) || 0);
+  await meterLines(orgId, userId, model, () => [
+    { sizeClass: 'input_tokens', quantity: inTok, unitPriceMicros: price(K.INPUT_TOKENS_PRICE) },
+    { sizeClass: 'output_tokens', quantity: outTok, unitPriceMicros: price(K.OUTPUT_TOKENS_PRICE) },
+  ], { inputTokens: inTok, outputTokens: outTok });
+}
+
+/**
+ * Meter one request: a billing_events row per non-zero line, and the settlement
+ * rows its µ$ owe. `lines` is called only once config is loaded (a price read
+ * before then would freeze the shipped defaults). A line's µ$ use the same
+ * size_class divisor every usage reader uses (chargeMicros).
+ */
+export async function meterLines(orgId: string, userId: string | null, model: string | null,
+  lines: () => MeterLine[], metadata: Record<string, unknown>): Promise<void> {
   // Same rule as reserveRequest: never freeze the shipped defaults as a price.
   if (!configLoaded()) {
     console.error(`[inference] config not loaded yet; tokens not metered org=${orgId}`);
@@ -74,19 +107,15 @@ export async function meterTokens(orgId: string, userId: string | null, model: s
   }
   const sinks = billingSinks();
   if (!sinks.metering) return;
-  const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | null | undefined;
-  const inTok = Math.max(0, Math.floor(Number(u?.prompt_tokens ?? 0)) || 0);
-  const outTok = Math.max(0, Math.floor(Number(u?.completion_tokens ?? 0)) || 0);
-  if (!inTok && !outTok) return;
-  const inPrice = price(K.INPUT_TOKENS_PRICE), outPrice = price(K.OUTPUT_TOKENS_PRICE);
-  const micros = inTok * inPrice + outTok * outPrice;
+  const priced = lines().filter((l) => l.quantity > 0);
+  if (!priced.length) return;
+  let micros = 0;
+  for (const l of priced) micros += chargeMicros(l.quantity, l.unitPriceMicros, l.sizeClass);
   if (!Number.isSafeInteger(micros)) throw new Error('inference charge exceeds safe integer range');
   const ts = new Date();
   const period = new Date(Date.UTC(ts.getUTCFullYear(), ts.getUTCMonth(), 1)).toISOString();
   const base = { orgId, sandboxId: null, userId, eventType: 'inference.tokens', storageTier: model, ts };
-  const rows: Array<typeof base & { id: string; sizeClass: string; quantity: number; unitPriceMicros: number }> = [];
-  if (inTok) rows.push({ ...base, id: `bill_${ulid()}`, sizeClass: 'input_tokens', quantity: inTok, unitPriceMicros: inPrice });
-  if (outTok) rows.push({ ...base, id: `bill_${ulid()}`, sizeClass: 'output_tokens', quantity: outTok, unitPriceMicros: outPrice });
+  const rows = priced.map((l) => ({ ...base, id: `bill_${ulid()}`, sizeClass: l.sizeClass, quantity: l.quantity, unitPriceMicros: l.unitPriceMicros }));
   const key = `inference:${rows[0].id}`;
   let keys: string[] = [];
   for (let attempt = 1; ; attempt++) {
@@ -106,7 +135,7 @@ export async function meterTokens(orgId: string, userId: string | null, model: s
       }
       if (enforced) {
         owed.push({ key, kind: 'inference', target: 'debit', orgId, periodStart: period, micros,
-          bumpDebited: sinks.accumulators, metadata: { model, inputTokens: inTok, outputTokens: outTok, period } });
+          bumpDebited: sinks.accumulators, metadata: { model, ...metadata, period } });
       }
       keys = await db.transaction(async (tx) => {
         await tx.insert(billingEvents).values(rows);
@@ -119,9 +148,9 @@ export async function meterTokens(orgId: string, userId: string | null, model: s
       if (attempt > 1 && (e?.code === '23505' || e?.cause?.code === '23505')) return;
       if (attempt >= METER_ATTEMPTS) {
         const msg = `inference usage LOST after ${attempt} attempts: tokens served but not metered`;
-        console.error(`[inference] ${msg} org=${orgId} model=${model ?? '-'} in=${inTok} out=${outTok} `
+        console.error(`[inference] ${msg} org=${orgId} model=${model ?? '-'} lines=${JSON.stringify(priced)} `
           + `micros=${micros}: ${e?.message ?? e}`);
-        captureMessage(msg, 'error', { alertKey: 'inference.metering_lost', orgId, model, inTok, outTok, micros });
+        captureMessage(msg, 'error', { alertKey: 'inference.metering_lost', orgId, model, lines: priced, micros });
         return;
       }
       console.warn(`[inference] metering attempt ${attempt} failed org=${orgId}, retrying: ${e?.message ?? e}`);
@@ -143,9 +172,9 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 // at the shipped price of 0 a request costs nothing, and nothing changes. With a
 // price, an empty wallet in an enforced org used to be served and then debited
 // below zero, one request at a time. Same answers and shapes as the sandbox path.
-async function inferenceSpendGate(c: any, auth: AuthCtx): Promise<Response | null> {
+async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
-  if (price(K.INPUT_TOKENS_PRICE) <= 0 && price(K.OUTPUT_TOKENS_PRICE) <= 0) return null;
+  if (!priced) return null;
   const reason = await creditGateBlockReason(auth.orgId);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
@@ -256,12 +285,300 @@ function sniffUsageStream(body: ReadableStream<Uint8Array>, stripUsage: boolean,
   });
 }
 
+
+// ── Named models ────────────────────────────────────────────────────────────
+
+// Statuses that say "this upstream cannot serve now", so the next one may.
+// Anything else in 4xx (400 context_length_exceeded, 413, 422) is about the
+// request and would repeat on every upstream: it goes straight to the caller.
+const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409, 425, 429].includes(s);
+
+/**
+ * How long a stream may send only SSE comments before it is committed anyway.
+ * OpenRouter answers 200 at once and reports an endpoint's rejection as the
+ * first `data:` frame; an error there served nothing, so it fails over.
+ */
+export const STREAM_COMMIT_MS = 10_000;
+const STREAM_PEEK_MAX_CHARS = 64 * 1024;
+
+// Bun's reader type, whatever the body's element type is declared as.
+type Reader = ReadableStreamDefaultReader<Uint8Array>;
+type ReadResult = Awaited<ReturnType<Reader['read']>>;
+
+type Settled = { tokens: TokenCounts; chargeMicros: number; upstreamCostMicros: number };
+
+/** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
+function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
+  const tokens = tokenCounts(usage);
+  const step = model.chain.find((s) => s.upstream === req.upstream)!;
+  const reported = typeof usage.cost === 'number' ? usage.cost * 1_000_000 : null;
+  delete usage.cost; delete usage.cost_details; delete usage.is_byok;
+  if (!tokens) return null;
+  const charge = costMicros(tokens, model.price);
+  usage.cost = Number((charge / 1_000_000).toFixed(9));
+  const upstreamCostMicros = 'cost' in step ? costMicros(tokens, step.cost) : reported ?? 0;
+  return { tokens, chargeMicros: charge, upstreamCostMicros };
+}
+
+/** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
+function rewriteObject(j: any, model: InferenceModel, req: UpstreamRequest): Settled | null {
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+  if ('model' in j) j.model = model.id;
+  delete j.provider;
+  return j.usage && typeof j.usage === 'object' ? settleUsage(j.usage, model, req) : null;
+}
+
+function meterRouted(orgId: string, userId: string | null, model: InferenceModel, req: UpstreamRequest,
+  s: Settled, attempts: number): void {
+  const p = model.price;
+  void meterLines(orgId, userId, model.id, () => [
+    { sizeClass: 'input_mtok', quantity: s.tokens.input, unitPriceMicros: p.input },
+    { sizeClass: 'cached_input_mtok', quantity: s.tokens.cachedInput, unitPriceMicros: p.cachedInput },
+    { sizeClass: 'output_mtok', quantity: s.tokens.output, unitPriceMicros: p.output },
+  ], {
+    upstream: req.upstream, attempts, inputTokens: s.tokens.input, cachedInputTokens: s.tokens.cachedInput,
+    outputTokens: s.tokens.output, upstreamCostMicros: Math.round(s.upstreamCostMicros),
+  }).catch((e) => console.error(`[inference] token metering failed org=${orgId}: ${(e as Error)?.message ?? e}`));
+  console.log(`[inference] served org=${orgId} model=${model.id} upstream=${req.upstream} attempts=${attempts} `
+    + `in=${s.tokens.input} cached=${s.tokens.cachedInput} out=${s.tokens.output} `
+    + `charge_micros=${s.chargeMicros.toFixed(3)} upstream_cost_micros=${s.upstreamCostMicros.toFixed(3)}`);
+}
+
+/**
+ * Reads a stream up to its first `data:` frame, for at most STREAM_COMMIT_MS.
+ * Returns the bytes read (to replay) and whether that frame was an error.
+ */
+async function peekFirstFrame(reader: Reader, signal: AbortSignal):
+  Promise<{ read: Uint8Array[]; error: { status: number; body: string } | null; pending: Promise<ReadResult> | null }> {
+  const dec = new TextDecoder();
+  const read: Uint8Array[] = [];
+  let text = '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const commit = new Promise<'commit'>((resolve) => {
+    timer = setTimeout(() => resolve('commit'), signal.aborted ? 0 : STREAM_COMMIT_MS);
+    signal.addEventListener('abort', () => resolve('commit'), { once: true });
+  });
+  try {
+    while (text.length <= STREAM_PEEK_MAX_CHARS) {
+      const reading = reader.read();
+      const next = await Promise.race([reading, commit]);
+      if (next === 'commit') return { read, error: null, pending: reading };
+      if (next.done) break;
+      read.push(next.value);
+      text += dec.decode(next.value, { stream: true });
+      const line = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').find((l) => l.startsWith('data:'));
+      if (!line) continue;
+      const payload = line.slice(5).trim();
+      let error: { code?: unknown } | undefined;
+      try { error = (JSON.parse(payload) as { error?: { code?: unknown } }).error; } catch { /* [DONE] or not JSON */ }
+      if (error && typeof error === 'object') {
+        const code = Number(error.code);
+        return { read, error: { status: code >= 400 && code <= 599 ? code : 502, body: payload }, pending: null };
+      }
+      break;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  return { read, error: null, pending: null };
+}
+
+/**
+ * The caller's stream: the peeked bytes, then the rest, one SSE event at a time
+ * with the public model id and Platinum's `usage.cost`. With `stripUsage` the
+ * usage-only event (added by our include_usage) is dropped. The usage is
+ * metered exactly once however the stream ends.
+ */
+function relayStream(reader: Reader, peeked: Uint8Array[],
+  pending: Promise<ReadResult> | null, stripUsage: boolean,
+  model: InferenceModel, req: UpstreamRequest, onSettled: (s: Settled) => void): ReadableStream<Uint8Array> {
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  const SEP = /\r?\n\r?\n/;
+  let tail = '';
+  let settled: Settled | null = null;
+  let reported = false;
+  const report = () => {
+    if (reported) return;
+    reported = true;
+    if (settled) onSettled(settled);
+  };
+  const queue = [...peeked];
+  // One SSE event → the text to forward, or null to drop it.
+  const rewrite = (event: string): string | null => {
+    const lines = event.split(/\r?\n/);
+    const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+    if (!data || data === '[DONE]') return event;
+    let j: any;
+    try { j = JSON.parse(data); } catch { return event; }
+    const s = rewriteObject(j, model, req);
+    if (s) settled = s;
+    if (stripUsage && j?.usage && Array.isArray(j.choices) && j.choices.length === 0) return null;
+    return [...lines.filter((l) => !l.startsWith('data:')), `data: ${JSON.stringify(j)}`].join('\n');
+  };
+  const push = (ctrl: ReadableStreamDefaultController<Uint8Array>, chunk: string, final: boolean) => {
+    tail += chunk;
+    let m: RegExpExecArray | null;
+    let out = '';
+    while ((m = SEP.exec(tail))) {
+      const event = tail.slice(0, m.index);
+      tail = tail.slice(m.index + m[0].length);
+      const kept = rewrite(event);
+      if (kept !== null) out += `${kept}\n\n`;
+    }
+    if (final && tail.trim()) {
+      const kept = rewrite(tail);
+      if (kept !== null) out += kept;
+      tail = '';
+    }
+    if (out) ctrl.enqueue(enc.encode(out));
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      const first = queue.shift();
+      if (first) { push(ctrl, dec.decode(first, { stream: true }), false); return; }
+      let r: ReadResult;
+      try {
+        r = await (pending ?? reader.read());
+        pending = null;
+      } catch (e) {
+        report();
+        ctrl.error(e);
+        return;
+      }
+      if (r.done) {
+        push(ctrl, dec.decode(), true);
+        report();
+        ctrl.close();
+        return;
+      }
+      push(ctrl, dec.decode(r.value, { stream: true }), false);
+    },
+    cancel(reason) {
+      report();
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+/** The upstream's error message without its identity, in the OpenAI error shape. */
+function errorBody(status: number, raw: string): string {
+  let message = raw.slice(0, 2_000);
+  try {
+    const j = JSON.parse(raw) as any;
+    const m = j?.error?.message ?? j?.message ?? j?.error;
+    if (typeof m === 'string') message = m;
+  } catch { /* not JSON: keep the text */ }
+  return JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : 'upstream_error', code: status } });
+}
+
+async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Record<string, any>): Promise<Response> {
+  const stream = body.stream === true;
+  const stripUsage = stream && body.stream_options?.include_usage !== true;
+  const payload = stream ? { ...body, stream_options: { ...(body.stream_options ?? {}), include_usage: true } } : body;
+  const session = c.req.header('x-platinum-session') || `${auth.orgId}:${auth.userId ?? 'key'}`;
+  const today = new Date().toISOString().slice(0, 10);
+  const signal: AbortSignal = c.req.raw.signal;
+  const requests = model.chain.map((step) => upstreamRequest(step, payload, session, today))
+    .filter((r): r is UpstreamRequest => r !== null);
+  if (!requests.length) {
+    return c.json({ error: { message: `${model.id} is not available right now`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
+  }
+  const orgId = auth.orgId;
+  const userId = auth.userId ?? null;
+  let last = { status: 502, body: '' };
+  for (let i = 0; i < requests.length; i++) {
+    const req = requests[i]!;
+    const attempts = i + 1;
+    let res: Response;
+    try {
+      res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal });
+    } catch (e) {
+      if (signal.aborted) return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+      last = { status: 502, body: `upstream unreachable: ${(e as Error)?.message ?? e}` };
+      console.warn(`[inference] ${model.id} upstream=${req.upstream} unreachable, failing over: ${last.body}`);
+      continue;
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      if (!FAILOVER_STATUS(res.status)) {
+        return new Response(errorBody(res.status, text), { status: res.status, headers: { 'content-type': 'application/json' } });
+      }
+      last = { status: res.status, body: text };
+      console.warn(`[inference] ${model.id} upstream=${req.upstream} status=${res.status}, failing over`);
+      continue;
+    }
+    const ct = res.headers.get('content-type') ?? '';
+    if (stream && ct.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader() as unknown as Reader;
+      const peek = await peekFirstFrame(reader, signal);
+      if (peek.error) {
+        await reader.cancel().catch(() => {});
+        last = peek.error;
+        console.warn(`[inference] ${model.id} upstream=${req.upstream} error frame ${peek.error.status}, failing over`);
+        continue;
+      }
+      const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req,
+        (s) => meterRouted(orgId, userId, model, req, s, attempts));
+      return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
+    }
+    const text = await res.text();
+    let j: any;
+    try { j = JSON.parse(text); } catch {
+      last = { status: 502, body: text };
+      continue;
+    }
+    if (j?.error && !j?.choices) {
+      last = { status: Number(j.error.code) >= 400 ? Number(j.error.code) : 502, body: text };
+      continue;
+    }
+    const s = rewriteObject(j, model, req);
+    if (s) meterRouted(orgId, userId, model, req, s, attempts);
+    return c.json(j, 200);
+  }
+  return new Response(errorBody(last.status, last.body), { status: last.status, headers: { 'content-type': 'application/json' } });
+}
+
+/** OpenAI's model list: the named models, then whatever the GPU box serves. */
+async function listModels(c: any): Promise<Response> {
+  const named = INFERENCE_MODELS
+    .filter((m) => m.chain.some((s) => upstreamAccess(s.upstream)))
+    .map((m) => ({
+      id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
+      context_length: m.contextLength, max_output_tokens: m.maxOutputTokens,
+      // USD per 1M tokens.
+      pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
+    }));
+  let box: unknown[] = [];
+  const base = upstreamBase();
+  if (base) {
+    try {
+      const r = await fetch(`${base}/v1/models`, { headers: upstreamToken() ? { authorization: `Bearer ${upstreamToken()}` } : {} });
+      const j = await r.json() as { data?: unknown[] };
+      if (Array.isArray(j?.data)) box = j.data;
+    } catch { /* the box is down: list the named models */ }
+  }
+  return c.json({ object: 'list', data: [...box, ...named] });
+}
+
 export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/models', (c) => listModels(c))
   .all('/*', async (c) => {
+    const auth = c.get('auth');
+    if (c.req.method === 'POST' && c.req.path.endsWith('/chat/completions')) {
+      let parsed: any = null;
+      try { parsed = await c.req.raw.clone().json(); } catch { /* not JSON: the box answers it */ }
+      const model = inferenceModel(parsed?.model);
+      if (model) {
+        const blocked = await inferenceSpendGate(c, auth, true);
+        if (blocked) return blocked;
+        return routeModel(c, auth, model, parsed);
+      }
+    }
+
     const base = upstreamBase();
     if (!base) return c.json({ error: 'inference upstream not configured', code: 'not_configured' }, 503);
 
-    const auth = c.get('auth');
     const url = new URL(c.req.url);
     // Mounted at /v1/inference; forward the remainder under the upstream's /v1
     // (TabbyAPI serves /v1/chat/completions, /v1/completions, /v1/models, …).
@@ -274,7 +591,8 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const method = c.req.method;
     if (method !== 'GET' && method !== 'HEAD') {
-      const blocked = await inferenceSpendGate(c, auth);
+      const blocked = await inferenceSpendGate(c, auth,
+        price(K.INPUT_TOKENS_PRICE) > 0 || price(K.OUTPUT_TOKENS_PRICE) > 0);
       if (blocked) return blocked;
     }
     const { body, stripUsage } = requestStreamUsage(

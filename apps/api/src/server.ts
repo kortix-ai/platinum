@@ -91,7 +91,7 @@ import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startStorageReclaimLoop } from './storageReclaim';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
@@ -1693,8 +1693,12 @@ app.use('/v1/*', async (c: any, next: any) => {
   // Process I/O on a sandbox the caller owns (stdin, resize, signal) draws from its
   // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
   // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
+  //
+  // Inference requests are exempt too: each is a priced, metered model call
+  // behind the spend gate, and one agent fleet sends far more than 20/s.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
-    && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))) {
+    && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
+    && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
     if (!d.ok) {
       await brakeShed('ratelimit');
@@ -1911,8 +1915,10 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
-app.use('/v1/inference', (c: any, next: any) => cfgBool(K.INFERENCE_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
-app.use('/v1/inference/*', (c: any, next: any) => cfgBool(K.INFERENCE_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
+const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
+app.use('/v1/inference', inferenceGate);
+app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up

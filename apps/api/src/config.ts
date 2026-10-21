@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -172,6 +172,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // reason: a reserved pool any org can name is not reserved.
   'pools',
   'apps',
+  // Named-model inference for one org while flags.inference_enabled is off.
+  'inference',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
@@ -1668,6 +1670,21 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.apps !== false;
   } catch { return true; }
+}
+
+/**
+ * /v1/inference gate: the org's explicit `inference` override, else
+ * flags.inference_enabled. `true` enables one org while the flag is off (the
+ * first customers of named-model inference); `false` disables one org while it
+ * is on. The route and the dashboard tab both read this.
+ */
+export function inferenceEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.INFERENCE_ENABLED);
 }
 
 // Volumes namespace gate — same shape as appsEnabled(): master off → nobody,

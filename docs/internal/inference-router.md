@@ -1,0 +1,64 @@
+# Inference router (internal)
+
+`/v1/inference` serves named models through an ordered upstream chain. Kortix
+managed models (`deepseek-v4.1-flash`, `glm-5.3-flash`) are the first customers:
+the Kortix API sends every managed-model request here with one `pt_live_` key.
+
+## Surface
+
+| Request | Result |
+|---|---|
+| `POST /v1/inference/chat/completions`, `model` in the registry | routed through the model's chain |
+| `POST /v1/inference/chat/completions`, any other `model` | proxied to the GPU box (`PT_INFERENCE_UPSTREAM_URL`) |
+| `GET /v1/inference/models` | GPU-box models, then named models with `context_length`, `max_output_tokens`, `pricing` (USD per 1M) |
+
+- Auth: API key with `inference:write` (`inference:read` for `/models`).
+- Optional header `x-platinum-session`: the caller's conversation id. Zen
+  requires one and caches prompts by it. Default: `<org>:<user|key>`.
+- The response always carries the public model id and `usage.cost` (USD,
+  Platinum's price). Upstream identity (`provider`, upstream `cost`) is removed.
+
+## Chain and failover (`apps/api/src/inferenceModels.ts`)
+
+Each model lists Morph direct → OpenCode Zen → OpenRouter. The router moves to
+the next upstream on:
+
+- a network error;
+- HTTP 401, 402, 403, 404, 408, 409, 425, 429 or any 5xx;
+- an error object as the first SSE `data:` frame (read for at most 10 s).
+
+Other 4xx (400 `context_length_exceeded`, 413, 422) return to the caller at
+once. When every upstream fails, the caller gets the last status with
+`{error:{message,type,code}}`. A step without its key is skipped; a model with
+no usable step answers `503 model_unavailable`.
+
+OpenRouter is confined to a zero-data-retention endpoint pool (`only`,
+`zdr: true`, `data_collection: 'deny'`, `max_price`). A pool member with `from`
+is used only from that date: the end of its subprocessor notice.
+
+## Price and metering
+
+- Price per model in µ$ per 1M tokens (`price`): input, cached input, output.
+- `billing_events` rows: `event_type 'inference.tokens'`, size classes
+  `input_mtok`, `cached_input_mtok`, `output_mtok` (divisor 1M in
+  `USAGE_DIVISORS`), `storage_tier` = public model id.
+- The debit's settlement metadata carries `upstream`, `attempts` and
+  `upstreamCostMicros`. Every served request also logs one line:
+  `[inference] served org=… model=… upstream=… charge_micros=… upstream_cost_micros=…`.
+- The spend gate (402 on an empty wallet in an enforced org) runs before any
+  upstream call. Inference POSTs are exempt from the org write rate limit and
+  from the audit safety net.
+
+## Enable
+
+- Global: `flags.inference_enabled`.
+- One org: `PATCH /internal/admin/org-overrides/:orgId` with `{"inference": true}`
+  (`false` turns one org off while the flag is on).
+- Keys: `PT_INFERENCE_MORPH_API_KEY`, `PT_INFERENCE_ZEN_API_KEY`,
+  `PT_INFERENCE_OPENROUTER_API_KEY` in the lane's dotenvx profile.
+
+## Add or change a model
+
+Edit `INFERENCE_MODELS`: id, limits, `price`, chain. A price change is a
+deploy. Keep `price` equal to what the Kortix catalog bills
+(`packages/llm-catalog` `MANAGED_MODELS[].pricing` in kortix-ai/suna).

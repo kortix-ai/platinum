@@ -300,7 +300,8 @@ const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 // unaudited_mutation. At kortix's rate that was ~88% of the audit log and
 // crushed real retention to ~90 min. Skipping the net here keeps every genuine
 // lifecycle/expose event (handler-audited) and drops only the duplicate no-ops.
-const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|watch|fs|expose|start|stop|pause|resume)\b/;
+// /v1/inference: one row per model call would drown the log; usage is in billing_events.
+const NET_SKIP = /^\/v1\/(sandboxes\/[^/]+\/(files|watch|fs|expose|start|stop|pause|resume)\b|inference\/)/;
 
 /**
  * Safety net: any mutating /v1/* request that completes without an audit()

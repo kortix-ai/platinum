@@ -22,7 +22,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -221,7 +221,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // LLM inference proxy (flags.inference_enabled) — gates the dashboard
       // Inference tab. Same cfgBool the /v1/inference namespace 404s behind, so
       // the tab and the route cannot disagree.
-      inferenceEnabled: cfgBool(K.INFERENCE_ENABLED),
+      inferenceEnabled: inferenceEnabled(auth.orgId),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a

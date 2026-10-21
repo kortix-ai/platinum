@@ -53,10 +53,15 @@ beforeAll(async () => {
     return new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
   } });
   process.env.PT_INFERENCE_UPSTREAM_URL = `http://127.0.0.1:${upstream.port}`;
+  // The same fake stands in for Morph, the first upstream of every named model.
+  process.env.PT_INFERENCE_MORPH_URL = `http://127.0.0.1:${upstream.port}`;
+  process.env.PT_INFERENCE_MORPH_API_KEY = 'morph-key';
 });
 afterAll(async () => {
   upstream?.stop(true);
   delete process.env.PT_INFERENCE_UPSTREAM_URL;
+  delete process.env.PT_INFERENCE_MORPH_URL;
+  delete process.env.PT_INFERENCE_MORPH_API_KEY;
   if (!pg) return;
   __resetPolicyForTest();
   await cleanupOrg(pg, org);
@@ -101,6 +106,39 @@ dbTest('accumulators mode records, reports and accrues tokens; a stream is meter
   // Priced: accrued into the period total the spend limits read.
   const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
   expect(Number(p?.accrued_micros)).toBe(2 * (11 * 3 + 7 * 5));
+});
+
+// A named model is priced per 1M tokens: rows under the *_mtok classes, read
+// back by the usage reader and accrued with the same 1M divisor.
+dbTest('a named model meters per-1M-token rows at its own price', async () => {
+  const [before] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
+  const res = await post({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] });
+  expect(res.status).toBe(200);
+  const body = await res.json() as any;
+  expect(body.model).toBe('deepseek-v4.1-flash');
+  // 11 in at $0.15/M + 7 out at $0.60/M.
+  expect(body.usage.cost).toBeCloseTo((11 * 0.15 + 7 * 0.6) / 1e6, 12);
+  let be: Record<string, { units?: number }> = {};
+  for (let i = 0; i < 50 && !be['inference.tokens/input_mtok']; i++) {
+    be = (await getOrgUsage(org, 0)).by_event as any;
+    if (!be['inference.tokens/input_mtok']) await Bun.sleep(50);
+  }
+  expect(be['inference.tokens/input_mtok']?.units).toBe(11);
+  expect(be['inference.tokens/output_mtok']?.units).toBe(7);
+  const rows = await pg!`SELECT size_class, quantity::int AS q, unit_price_micros::int AS p, storage_tier FROM billing_events
+    WHERE org_id = ${org} AND size_class LIKE '%_mtok' ORDER BY size_class`;
+  expect(rows.map((r: any) => [r.size_class, r.q, r.p, r.storage_tier])).toEqual([
+    ['input_mtok', 11, 150_000, 'deepseek-v4.1-flash'],
+    ['output_mtok', 7, 600_000, 'deepseek-v4.1-flash'],
+  ]);
+  // round(11 * 150_000 / 1e6) + round(7 * 600_000 / 1e6) = 2 + 4 µ$.
+  for (let i = 0; i < 50; i++) {
+    const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
+    if (Number(p?.accrued_micros) !== Number(before?.accrued_micros ?? 0)) break;
+    await Bun.sleep(50);
+  }
+  const [after] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
+  expect(Number(after?.accrued_micros) - Number(before?.accrued_micros ?? 0)).toBe(6);
 });
 
 // Priced tokens and an empty wallet in an enforced org: refused before the
