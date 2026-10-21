@@ -34,6 +34,7 @@ import calendar
 import datetime as dt
 import fcntl
 import glob
+import hashlib
 import json
 import math
 import os
@@ -42,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "ascent"))
@@ -58,7 +60,8 @@ SUITE_LEDGER = os.environ.get("SUITE_LEDGER", f"{STATE}/suite.jsonl")
 
 def suite_rows():
     try:
-        return [json.loads(x) for x in open(SUITE_LEDGER) if x.strip()]
+        with open(SUITE_LEDGER) as source:
+            return [json.loads(line) for line in source if line.strip()]
     except OSError:
         return []
 QUEUE = f"{STATE}/queue"
@@ -227,61 +230,92 @@ GIGA = os.environ.get("GIGA_PY", "/opt/giga/giga.py")
 GIGA_MIN = 10.0  # minutes per giga correctness pass (light + heavy), counted once per arm in estimate_min
 
 
+def _reserve_arm_file(path):
+    """Each invocation owns new evidence; a retry cannot replace an observation."""
+    os.makedirs(STATE, exist_ok=True)
+    try:
+        with open(path, "x"):
+            pass
+    except FileExistsError:
+        return "arm evidence already exists; refusing to reuse or overwrite it"
+    return None
+
+
+def _arm_results(path):
+    """Read one declared run, retaining failures even in incomplete/duplicate output."""
+    records, errors = [], []
+    try:
+        with open(path) as source:
+            for line in source:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("record is not an object")
+                    records.append(row)
+                except ValueError as e:
+                    errors.append(f"malformed arm record: {e}")
+    except OSError as e:
+        return {}, [f"arm results unavailable: {e}"]
+    headers = [r for r in records if r.get("header")]
+    if len(headers) != 1:
+        errors.append("arm output must contain exactly one run header")
+    header = headers[0] if headers else {}
+    checks = header.get("checks")
+    if (not header.get("run") or header.get("target") != "bench"
+            or not isinstance(checks, list) or not checks
+            or any(not isinstance(c, str) or not c for c in checks)
+            or len(set(checks)) != len(checks)):
+        errors.append("missing or invalid bench run/check identity")
+        checks = []
+    results = {}
+    for row in records:
+        if row.get("header"):
+            continue
+        check = row.get("check")
+        if not isinstance(check, str) or not check:
+            errors.append("arm result has no check identity")
+            continue
+        if row.get("run") != header.get("run") or check not in checks:
+            errors.append(f"unexpected run/check identity: {check}")
+            continue
+        if row.get("status") not in ("pass", "fail", "error", "skip"):
+            errors.append(f"invalid check status: {check}")
+        if check in results:
+            errors.append(f"duplicate check result: {check}")
+            if results[check].get("status") in ("fail", "error"):
+                continue
+        results[check] = row
+    missing = set(checks) - results.keys()
+    if missing:
+        errors.append("missing declared checks: " + ", ".join(sorted(missing)))
+    return results, errors
+
+
 def giga_correctness(label, checks=None):
-    """giga eval correctness (verify/giga) against the twin AS IT IS NOW, i.e. the arm
-    just installed. Returns {check: {status, detail}} or {"_error": ...}.
-    Runs inside the rating, which already holds the twin lock."""
+    """Run once against the installed arm; incomplete evidence never clears a gate."""
     if not os.path.exists(GIGA):
         return {"_error": "giga correctness runner is not installed"}
     out = f"{STATE}/giga-{label}.jsonl"
+    error = _reserve_arm_file(out)
+    if error:
+        return {"_error": error}
     try:
         sel = ["--check", ",".join(checks)] if checks else []
-        # --parallel 2: every bench create is kortix-twin 4 vCPU; 4 checks at once oversubscribed the
-        # 8-CPU twin and the gate charged the resulting capacity sheds to candidates (#1649, #1651).
-        subprocess.run(["python3", GIGA, "run", "--target", "bench", "--only", "correctness", "--cost", "light,heavy",
-                        "--parallel", "2", *sel, "--out", out], timeout=2400, capture_output=True, text=True)
+        completed = subprocess.run(
+            ["python3", GIGA, "run", "--target", "bench", "--only", "correctness", "--cost", "light,heavy",
+             "--parallel", "2", *sel, "--out", out], timeout=2400, capture_output=True, text=True)
+        if completed.returncode:
+            error = f"giga correctness runner exited {completed.returncode}"
     except subprocess.TimeoutExpired:
-        return {"_error": "giga correctness timed out (30 min)"}
-    try:
-        rows = [json.loads(x) for x in open(out) if x.strip()]
-        run = [r for r in rows if r.get("header")][-1]["run"]
-    except (OSError, IndexError, ValueError) as e:
-        return {"_error": f"giga produced no results: {e}"}
-    return {r["check"]: {"status": r["status"], "detail": _clip(r.get("detail") or "")}
-            for r in rows if r.get("run") == run and not r.get("header")}
-
-
-GIGA_CACHE_DIR = f"{STATE}/giga-cache"
-GIGA_CACHE_H = 8  # a baseline's giga results are reused this long; any change to them misses
-
-
-def giga_baseline_key(agent_md5):
-    """Everything arm A's giga results depend on that can differ between ratings: the
-    host-agent binary, the template's guest init, and the giga code itself."""
-    import hashlib
-    ptinit = sh(f"sudo -n debugfs -R 'cat /sbin/pt-init' {TPL_FILE} 2>/dev/null | sha256sum | cut -c1-16").strip()
-    gv = int(os.path.getmtime(GIGA)) if os.path.exists(GIGA) else 0
-    return hashlib.sha1(f"{agent_md5}|{ptinit}|{gv}".encode()).hexdigest()[:16]
-
-
-def giga_baseline_cached(key, label):
-    """A fresh cached baseline, copied to this rating's own arm file (rescore reads it by label)."""
-    try:
-        c = json.load(open(f"{GIGA_CACHE_DIR}/{key}.json"))
-    except (OSError, ValueError):
-        return None
-    if time.time() - c.get("ts", 0) > GIGA_CACHE_H * 3600 or not os.path.exists(c.get("file", "")):
-        return None
-    shutil.copy(c["file"], f"{STATE}/giga-{label}.jsonl")
-    return giga_arm_file(label)
-
-
-def giga_baseline_store(key, label, res):
-    if not res or "_error" in res:
-        return
-    os.makedirs(GIGA_CACHE_DIR, exist_ok=True)
-    with open(f"{GIGA_CACHE_DIR}/{key}.json", "w") as f:
-        json.dump({"ts": time.time(), "file": f"{STATE}/giga-{label}.jsonl", "label": label}, f)
+        error = "giga correctness timed out (40 min)"
+    except OSError as e:
+        error = f"giga correctness runner unavailable: {e}"
+    result = giga_arm_file(label)
+    if error:
+        result["_error"] = "; ".join(filter(None, (result.get("_error"), error)))
+    return result
 
 
 def _clip(d, head=140, tail=200):
@@ -291,15 +325,15 @@ def _clip(d, head=140, tail=200):
 
 
 def giga_arm_file(label):
-    """{check: {status, detail}} from a finished rating's stored giga arm file (latest run in it)."""
-    path = f"{STATE}/giga-{label}.jsonl"
-    try:
-        rows = [json.loads(x) for x in open(path) if x.strip()]
-        run = [r for r in rows if r.get("header")][-1]["run"]
-    except (OSError, IndexError, ValueError):
-        return None
-    return {r["check"]: {"status": r["status"], "detail": _clip(r.get("detail") or "")}
-            for r in rows if r.get("run") == run and not r.get("header")}
+    """Read a single immutable arm observation, never select a later successful run."""
+    rows, errors = _arm_results(f"{STATE}/giga-{label}.jsonl")
+    result = {check: {"status": row.get("status"), "detail": _clip(str(row.get("detail") or ""))}
+              for check, row in rows.items()}
+    if errors:
+        result["_error"] = "; ".join(errors)
+    return result
+
+
 
 
 # Continuity release gate (verify/giga/CONTINUITY.md): the release subset of the workflow × load
@@ -322,6 +356,10 @@ def giga_continuity(label):
     if not os.path.exists(GIGA):
         return {"_error": "continuity gate requested but giga is not installed"}
     out = f"{STATE}/giga-cont-{label}.jsonl"
+    error = _reserve_arm_file(out)
+    if error:
+        return {"_error": error}
+    completed = None
     env = dict(os.environ, GIGA_CONTINUITY="1", GIGA_CONT_ROWS=CONT_ROWS, GIGA_CONT_COLS=CONT_COLS,
                GIGA_CONT_REPS=os.environ.get("GIGA_CONT_GATE_REPS", "3"),
                GIGA_CONT_SLICE_S=os.environ.get("GIGA_CONT_GATE_SLICE_S", "30"))
@@ -329,23 +367,26 @@ def giga_continuity(label):
         completed = subprocess.run(["python3", GIGA, "run", "--target", "bench", "--check", "continuity.matrix", "--cost", "heavy",
                                    "--out", out], timeout=CONT_MIN * 60 * 1.5, capture_output=True, text=True, env=env)
     except subprocess.TimeoutExpired:
-        return {"_error": f"continuity matrix timed out ({CONT_MIN * 1.5:.0f} min)"}
+        error = f"continuity matrix timed out ({CONT_MIN * 1.5:.0f} min)"
     except OSError as e:
-        return {"_error": f"continuity runner unavailable: {e}"}
+        error = f"continuity runner unavailable: {e}"
+    results, errors = _arm_results(out)
     try:
-        rows = [json.loads(x) for x in open(out) if x.strip()]
-        run = [r for r in rows if r.get("header")][-1]["run"]
-        result = next(r for r in rows if r.get("run") == run and r.get("check") == "continuity.matrix")
+        result = results["continuity.matrix"]
         m = result["metrics"]["continuity"]
         got = {k: v.get("grade", "?") for k, v in m["cells"].items()}
-    except (OSError, IndexError, ValueError, StopIteration, KeyError, TypeError, AttributeError) as e:
+    except (KeyError, TypeError, AttributeError) as e:
         return {"_error": f"continuity produced no valid matrix: {e}"}
     for cell in _continuity_cells():
         got.setdefault(cell, "?")
     got["_severity1"] = m.get("severity1") or []
     got["_reasons"] = {k: (v.get("reasons") or [])[:2] for k, v in m["cells"].items()}
-    if (completed.returncode or result.get("status") != "pass") and not any(v == "✗" for k, v in got.items() if not k.startswith("_")):
-        got["_error"] = f"continuity runner/check did not pass (exit {completed.returncode}, status {result.get('status')})"
+    if not completed or completed.returncode or result.get("status") != "pass":
+        errors.append(f"continuity runner/check did not pass (exit {getattr(completed, 'returncode', None)}, status {result.get('status')})")
+    if error:
+        errors.append(error)
+    if errors:
+        got["_error"] = "; ".join(errors)
     return got
 
 
@@ -443,25 +484,6 @@ def giga_row(i, a, b, flaky=None, strict=True):
             "invalid": ("giga correctness: " + "; ".join(errors)) if strict and errors and not new else None}
 
 
-def regate(row):
-    """Re-apply today's gate rules to a stored giga row (rescore): move not-gated and
-    quarantined checks out of giga_failed. Never adds a failure the row didn't have."""
-    if row.get("scenario") != "giga":
-        return row
-    keep, ng, fl = [], list(row.get("giga_not_gated") or []), list(row.get("giga_flaky") or [])
-    tr = list(row.get("giga_transient") or [])
-    for f in row.get("giga_failed") or []:
-        if transient(f.get("detail")):
-            tr.append(f)
-            continue
-        if f["check"] in GIGA_NOT_GATED:
-            ng.append({**f, "why": GIGA_NOT_GATED[f["check"]]})
-        elif f["check"] in GIGA_QUARANTINE:
-            fl.append({**f, "why": GIGA_QUARANTINE[f["check"]]})
-        else:
-            keep.append(f)
-    return {**row, "giga_failed": keep, "giga_flaky": fl, "giga_not_gated": ng, "giga_transient": tr,
-            "verified": row["n"] - len(keep)}
 
 
 def run_scenario(t, name):
@@ -508,8 +530,40 @@ def status(**kw):
         pass  # status is a convenience; a rating never fails on it
 
 
+def _digest(path):
+    with open(path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _store_calibration(path, calibration):
+    with open(path, "x") as destination:
+        json.dump(calibration, destination)
+    return _digest(path)
+
+
+def _candidate_config(spec):
+    config = {key: spec.get(key) or {} for key in ("env", "app_config")}
+    try:
+        config["template_overlay_sha256"] = {dst: _digest(src) for dst, src in (spec.get("template_overlay") or {}).items()}
+    except OSError:
+        pass  # Unavailable content cannot prove that a candidate is different.
+    return config
+
+
 def rate(t, spec, profile="default", blocks=4, ledger=None):
     check_spec(spec)
+    if type(blocks) is not int or blocks not in (2, 4, 6, 8):
+        raise ValueError("blocks must be an even number from 2 through 8")
+    trial_id = uuid.uuid4().hex
+    exam = evalspec.EXAM_VERSION
+    calibration = suite_rows()
+    candidate_config = _candidate_config(spec)
+    os.makedirs(STATE, exist_ok=True)
+    ledger = os.fspath(ledger or f"{STATE}/rate-{spec['id']}-{trial_id}.jsonl")
+    with open(ledger, "x"):
+        pass
+    calibration_file = ledger + ".calibration.json"
+    calibration_sha256 = _store_calibration(calibration_file, calibration)
     t0 = time.time()
     est = estimate_min(profile, blocks)
     status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
@@ -524,7 +578,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         live = read_app_config(t)
         # Restore to the live value, or the registry default when the key was never set.
         saved_cfg = {k: (live.get(k) or {}).get("value", (live.get(k) or {}).get("default")) for k in spec["app_config"]}
-    ledger = ledger or f"{STATE}/rate-{spec['id']}.jsonl"
+    label = f"{spec['id']}-{trial_id}"
     rows, md5s, looks, giga, cont = [], {}, [], {}, {}
     order = (("B", "A", "A", "B", "B", "A", "A", "B") if spec.get("order") == "BAAB"
              else ("A", "B", "B", "A", "A", "B", "B", "A"))[:blocks]
@@ -533,6 +587,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         with open(ledger, "a") as led:
             if spec.get("no_giga"):
                 row = giga_row(0, {}, {"_error": "correctness disabled by no_giga"}, flaky=set())
+                row["trial_id"] = trial_id
                 rows.append(row)
                 led.write(json.dumps(row) + "\n")
                 led.flush()
@@ -557,7 +612,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                             res["invalid"] = f"baseline arm: {name} raised {e!r}"[:200]
                     inv = res.get("invalid") or ("; ".join(pf["invalid"]) if pf.get("invalid") else None)
                     row = {"block": i, "arm": arm, "md5": md5s[arm], "scenario": name, "warm": warm,
-                           "kernel": pf["probe"].get("kernel"),
+                           "kernel": pf["probe"].get("kernel"), "trial_id": trial_id,
                            "n": res.get("n"), "verified": res.get("verified"), "samples": res.get("samples") or [],
                            "units": res.get("units"), "client_samples": res.get("client_samples"),
                            "stat": (res.get("stat") or {}).get("value") or res["phases"]["total"]["p50"],
@@ -573,20 +628,12 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                 if arm not in giga and not spec.get("no_giga"):
                     status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
                            block=i + 1, arm=arm, scenario="giga", started=t0, eta=t0 + est * 60)
-                    if arm == "A":
-                        # The baseline is usually the same build rating after rating (prod head, or one
-                        # main): reuse its giga results instead of spending ~25 min re-running them.
-                        gkey = giga_baseline_key(md5s["A"])
-                        giga["A"] = giga_baseline_cached(gkey, f"{spec['id']}-A")
-                        if giga["A"] is not None:
-                            print(f"[rate {spec['id']}] giga baseline reused from cache {gkey}", flush=True)
-                        else:
-                            giga["A"] = giga_correctness(f"{spec['id']}-A")
-                            giga_baseline_store(gkey, f"{spec['id']}-A", giga["A"])
-                    else:
-                        giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
+                    # A control is an observation from THIS trial, never a previous candidate's
+                    # cached baseline with an incomplete environment/template fingerprint.
+                    giga[arm] = giga_correctness(f"{label}-{arm}")
                     if "A" in giga and "B" in giga:
                         row = giga_row(i, giga["A"], giga["B"])
+                        row.update(trial_id=trial_id, controls={"A": giga["A"], "B": giga["B"]})
                         rows.append(row)
                         led.write(json.dumps(row) + "\n")
                         led.flush()
@@ -597,9 +644,10 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                 if GIGA_CONT and arm not in cont and not spec.get("no_giga"):
                     status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
                            block=i + 1, arm=arm, scenario="giga_continuity", started=t0, eta=t0 + est * 60)
-                    cont[arm] = giga_continuity(f"{spec['id']}-{arm}")
+                    cont[arm] = giga_continuity(f"{label}-{arm}")
                     if "A" in cont and "B" in cont:
                         row = continuity_row(i, cont["A"], cont["B"])
+                        row.update(trial_id=trial_id, controls={"A": cont["A"], "B": cont["B"]})
                         rows.append(row)
                         led.write(json.dumps(row) + "\n")
                         led.flush()
@@ -607,8 +655,9 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                               f"{' NEWLY INTERRUPTED ' + ','.join(f['cell'] for f in row['continuity_broken']) if row['continuity_broken'] else ''}"
                               f"{' SEVERITY-1 ' + '; '.join(row['continuity_severity1']) if row['continuity_severity1'] else ''}"
                               f"{' UNPROVEN ' + row['invalid'] if row['invalid'] else ''}", flush=True)
-                if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
-                    look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
+                if i % 2 == 1 and evalspec.EXAMS[exam].get("method") == "hl" and not spec.get("no_early_stop"):
+                    card = evalspec.score(rows, profile, exam, calibration)
+                    look = {**evalspec.interim(card, (i + 1) // 2, K), "verdict": card["verdict"]}
                     looks.append(look)
                     print(f"[rate {spec['id']}] look {look}", flush=True)
                     if look["decision"].startswith("STOP"):
@@ -617,12 +666,19 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         arm_on(t, "A", spec, saved_cfg)
         fresh_template(t, "restore")
         sh(f"sudo -n rm -f {CAND_BIN} {BASE_BIN}")
-    card = evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows())
+    # A stopping decision owns its exact card; do not rescore it against a newer A/A pool.
+    if not looks or not looks[-1]["decision"].startswith("STOP"):
+        card = evalspec.score(rows, profile, exam, calibration)
     if looks:
         card["sequential"] = {"looks": looks, "planned_pairs": K, "pairs_run": len({r["block"] for r in rows}) // 2,
                               "stopped": looks[-1]["decision"] if looks[-1]["decision"].startswith("STOP") else None}
+    card["authority"] = {"trial_id": trial_id, "id": spec["id"], "exam": exam, "profile": profile,
+                         "verdict": card["verdict"], "ledger": os.path.abspath(ledger),
+                         "ledger_sha256": _digest(ledger), "calibration": os.path.abspath(calibration_file),
+                         "calibration_sha256": calibration_sha256, "continuity_required": GIGA_CONT,
+                         "planned_blocks": blocks, "md5": dict(md5s), "candidate_config": candidate_config}
     entry = publish(spec, card, md5s, len({r["block"] for r in rows}), time.time() - t0)
-    status(state="idle", last=spec["id"], last_verdict=card["verdict"])
+    status(state="idle", last=spec["id"], last_verdict=entry["verdict"])
     return entry
 
 
@@ -637,24 +693,121 @@ def queue_confirmation(spec):
     conf.update(id=f"{spec['id'][:56]}-confirm", confirm_of=spec["id"], order="BAAB", not_before=time.time() + CONFIRM_AFTER_S)
     os.makedirs(QUEUE, exist_ok=True)
     path = f"{QUEUE}/{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S}-{conf['id']}.json"
-    json.dump(conf, open(path, "w"))
+    with open(path, "w") as destination:
+        json.dump(conf, destination)
     return conf["id"]
 
 
+def _stored_evidence(authority):
+    for field in ("ledger", "calibration"):
+        path = authority[field]
+        if _digest(path) != authority[field + "_sha256"]:
+            raise ValueError(f"stored {field} digest does not match rating authority")
+    with open(authority["ledger"]) as source:
+        rows = [json.loads(line) for line in source if line.strip()]
+    with open(authority["calibration"]) as source:
+        calibration = json.load(source)
+    return rows, calibration
+
+
+def _qualify_publication(spec, card, md5s, blocks):
+    """A WIN must be the exact qualified verdict of the pinned, complete trial."""
+    if not evalspec.EXAMS[card["exam"]].get("independent_evidence") or card.get("verdict") != "WIN":
+        return card
+    authority = card.get("authority") or {}
+    try:
+        rows, calibration = _stored_evidence(authority)
+        if any(authority.get(k) != v for k, v in
+               (("id", spec["id"]), ("exam", card["exam"]), ("profile", card["profile"]), ("md5", md5s))):
+            raise ValueError("rating identity/fingerprints differ from stored authority")
+        if not authority.get("trial_id") or any(r.get("trial_id") != authority["trial_id"] for r in rows):
+            raise ValueError("rating rows do not belong to one stored trial")
+        timed = [r for r in rows if r.get("scenario") in evalspec.EXAMS[card["exam"]]["profiles"][card["profile"]]]
+        if len({r["block"] for r in timed}) != blocks or any(r.get("md5") != md5s.get(r.get("arm")) for r in timed):
+            raise ValueError("published blocks/fingerprints differ from the stored trial")
+        if authority.get("continuity_required") and not any(r.get("scenario") == "giga_continuity" for r in rows):
+            raise ValueError("required continuity gate has no stored observation")
+        sequential = card.get("sequential") or {}
+        stopped = sequential.get("stopped")
+        if stopped and (stopped != "STOP_WIN" or not sequential.get("looks")
+                        or sequential["looks"][-1].get("verdict") != "WIN"):
+            raise ValueError("nonwinning stopping decision cannot publish a WIN")
+        if blocks < authority["planned_blocks"] and stopped != "STOP_WIN":
+            raise ValueError("unfinished planned trial cannot publish a WIN")
+        scored = evalspec.score(rows, card["profile"], card["exam"], calibration)
+        if scored["verdict"] != "WIN":
+            return {**scored, "authority": authority, **({"sequential": sequential} if sequential else {})}
+        if authority.get("verdict") != "WIN":
+            return {**card, "verdict": authority.get("verdict") if authority.get("verdict") in
+                    ("FAIL", "INVALID", "NEUTRAL") else "INVALID",
+                    "publication_invalid": ["stored nonwinning verdict cannot be promoted to a WIN"]}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return {**card, "verdict": "INVALID", "invalid": [f"publication authority: {e}"]}
+    return card
+
+
+def _candidate_fingerprint(entry):
+    """Only captured code/config values distinguish candidates, never IDs or paths."""
+    authority = entry.get("authority") or {}
+    config = authority.get("candidate_config") or {}
+    fingerprint = {key: config[key] if key in config else entry[key]
+                   for key in ("env", "app_config") if key in config or key in entry}
+    agent = (authority.get("md5") or entry.get("md5") or {}).get("B")
+    if agent:
+        fingerprint["agent_md5"] = agent
+    if "template_overlay_sha256" in config:
+        fingerprint["template_overlay_sha256"] = config["template_overlay_sha256"]
+    return fingerprint
+
+
+def _correctness_gates(entry):
+    return [gate for gate in entry.get("gates") or [] if isinstance(gate, str)
+            and (gate.startswith(("giga correctness:", "giga continuity"))
+                 or re.search(r"\bblock \d+ arm B: \d+/\d+ verified\b", gate))]
+
+
+def _preserve_correctness(entry, history):
+    """A fresh trial cannot erase a known break in the same immutable candidate."""
+    if entry.get("verdict") != "WIN":
+        return entry
+    fingerprint = _candidate_fingerprint(entry)
+    for prior in history:
+        gates = _correctness_gates(prior)
+        if prior.get("exam") != entry.get("exam") or not gates:
+            continue
+        previous = _candidate_fingerprint(prior)
+        # Missing identity is not evidence of a new candidate. A captured code or
+        # config change is; performance-only failures never enter this authority.
+        if any(previous[key] != fingerprint[key] for key in previous.keys() & fingerprint.keys()):
+            continue
+        authority = {"id": prior.get("id"), "trial_id": (prior.get("authority") or {}).get("trial_id"),
+                     "exam": prior.get("exam"), "ts": prior.get("ts"), "fingerprint": previous, "gates": gates}
+        return {**entry, "verdict": "FAIL", "gates": list(entry.get("gates") or []) + gates, "evalue": None,
+                "correctness_authority": authority}
+    return entry
+
+
 def publish(spec, card, md5s, blocks, secs):
-    if card.get("verdict") == "WIN" and not spec.get("confirm_of") and spec.get("binary"):
-        card["confirmation"] = queue_confirmation(spec)
+    card = _qualify_publication(spec, dict(card), md5s, blocks)
+    history = []
+    if os.path.exists(LB_JSONL):
+        with open(LB_JSONL) as source:
+            history = [json.loads(line) for line in source if line.strip()]
     entry = {"id": spec["id"], "ts": time.time(), "producer": spec.get("producer"), "ref": spec.get("ref"),
              "confirm_of": spec.get("confirm_of"),
              "sha": spec.get("sha"), "pr": spec.get("pr"), "env": spec.get("env") or {},
              "app_config": spec.get("app_config") or {}, "note": spec.get("note"),
              "md5": md5s, "blocks": blocks, "duration_min": round(secs / 60, 1), **card}
+    entry["candidate_fingerprint"] = _candidate_fingerprint(entry)
+    entry = _preserve_correctness(entry, history)
+    if entry.get("verdict") == "WIN" and not spec.get("confirm_of") and spec.get("binary"):
+        entry["confirmation"] = queue_confirmation(spec)
     os.makedirs(STATE, exist_ok=True)
     with open(LB_JSONL, "a") as f:
         f.write(json.dumps(entry) + "\n")
     rebuild()
-    print(f"[rate {spec['id']}] {card['verdict']} prod-weighted speedup {card.get('speedup_pct')}% "
-          f"CI {card.get('ci_pct')} certifies {card.get('certifies_pct')}% gates {card.get('gates')}", flush=True)
+    print(f"[rate {spec['id']}] {entry['verdict']} prod-weighted speedup {entry.get('speedup_pct')}% "
+          f"CI {entry.get('ci_pct')} certifies {entry.get('certifies_pct')}% gates {entry.get('gates')}", flush=True)
     return entry
 
 
@@ -666,11 +819,15 @@ def _power():
 
 
 def rebuild():
-    rows = [json.loads(x) for x in open(LB_JSONL)] if os.path.exists(LB_JSONL) else []
+    rows = []
+    if os.path.exists(LB_JSONL):
+        with open(LB_JSONL) as source:
+            rows = [json.loads(line) for line in source if line.strip()]
+    history = rows
     latest = {}
     for r in rows:  # a re-score under the same exam replaces the older row
         latest[(r.get("id"), r.get("exam"))] = r
-    rows = list(latest.values())
+    rows = [_preserve_correctness(r, history) for r in latest.values()]
     conf = {r["confirm_of"]: r for r in rows if r.get("confirm_of")}
     for r in rows:
         c = conf.get(r.get("id"))
@@ -702,10 +859,14 @@ def rebuild():
     rows = [r for r in rows if not r.get("confirm_of")] + [r for r in rows if r.get("confirm_of")]
     rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
     rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))
-    queued = sorted((json.load(open(p)) | {"_f": os.path.basename(p)} for p in glob.glob(f"{QUEUE}/*.json")),
-                    key=lambda q: (q.get("priority", 5), q["_f"]))
+    queued = []
+    for path in glob.glob(f"{QUEUE}/*.json"):
+        with open(path) as source:
+            queued.append(json.load(source) | {"_f": os.path.basename(path)})
+    queued.sort(key=lambda q: (q.get("priority", 5), q["_f"]))
     try:
-        now_status = json.load(open(STATUS))
+        with open(STATUS) as source:
+            now_status = json.load(source)
     except Exception:
         now_status = {"state": "idle"}
     now = dt.datetime.now(dt.timezone.utc)
@@ -733,7 +894,8 @@ def rebuild():
                                       if not (now_status.get("state") == "rating" and q.get("id") == now_status.get("id"))],
            "updated": time.time()}
     tmp = LB_JSON + ".tmp"
-    json.dump(out, open(tmp, "w"))
+    with open(tmp, "w") as destination:
+        json.dump(out, destination)
     os.replace(tmp, LB_JSON)
 
 
@@ -830,33 +992,66 @@ def main():
     im.add_argument("--profile", default="default")
     im.add_argument("--exam", default=evalspec.EXAM_VERSION, choices=sorted(evalspec.EXAMS))
     sub.add_parser("rebuild")
-    rs = sub.add_parser("rescore", help="re-score a finished rating from its ledger under today's gate rules")
+    rs = sub.add_parser("rescore", help="re-score original stored observations under their original exam")
     rs.add_argument("--id", required=True)
-    rs.add_argument("--why", required=True, help="the rule change that justifies the re-score (kept on the card)")
+    rs.add_argument("--why", required=True, help="the reason for replaying the stored rating (kept on the card)")
     a = ap.parse_args()
     if a.cmd == "rebuild":
         return rebuild()
     if a.cmd == "rescore":
-        old = [json.loads(x) for x in open(LB_JSONL) if x.strip() and json.loads(x).get("id") == a.id]
+        old = []
+        with open(LB_JSONL) as source:
+            for line in source:
+                if line.strip():
+                    entry = json.loads(line)
+                    if entry.get("id") == a.id:
+                        old.append(entry)
         if not old:
             raise SystemExit(f"no card for {a.id}")
         prev = old[-1]
-        rows = [regate(json.loads(x)) for x in open(f"{STATE}/rate-{a.id}.jsonl") if x.strip()]
-        gi = [k for k, r in enumerate(rows) if r.get("scenario") == "giga"]
-        rows = [r for k, r in enumerate(rows) if r.get("scenario") != "giga" or k == (gi[-1] if gi else -1)]
-        ga, gb = giga_arm_file(f"{a.id}-A"), giga_arm_file(f"{a.id}-B")
-        if ga and gb:  # rebuild the gate from the full stored arm results (details head+tail)
-            strict = evalspec.EXAMS[prev.get("exam") or evalspec.EXAM_VERSION].get("strict_evidence", False)
-            rows = [giga_row(r["block"], ga, gb, strict=strict) if r.get("scenario") == "giga" else r for r in rows]
-        card = evalspec.score(rows, prev.get("profile") or "default", prev.get("exam") or evalspec.EXAM_VERSION, suite_rows())
+        authority = prev.get("authority")
+        if authority:
+            rows, calibration = _stored_evidence(authority)
+        else:
+            if evalspec.EXAMS[prev["exam"]].get("independent_evidence"):
+                raise SystemExit("rating has no immutable evidence authority")
+            # Historical exams retain their original scorer and every observed gate row.
+            # Old ledgers did not freeze calibration; never claim otherwise.
+            with open(f"{STATE}/rate-{a.id}.jsonl") as source:
+                rows = [json.loads(line) for line in source if line.strip()]
+            calibration = suite_rows()
+        card = evalspec.score(rows, prev.get("profile") or "default", prev["exam"], calibration)
+        if authority:
+            card["authority"] = authority
+        if prev.get("sequential"):
+            card["sequential"] = prev["sequential"]
         card["rescored"] = {"why": a.why, "ts": time.time(), "previous_verdict": prev.get("verdict"), "previous_gates": prev.get("gates")}
         spec = {k: prev.get(k) for k in ("id", "producer", "ref", "confirm_of", "sha", "pr", "env", "app_config", "note")}
         return publish(spec, card, prev.get("md5") or {}, prev.get("blocks") or len({r["block"] for r in rows}), (prev.get("duration_min") or 0) * 60)
     if a.cmd == "import-ab":
         spec = json.load(open(a.spec))
         rows = [json.loads(x) for x in open(a.ledger)]
-        md5s = {r["arm"]: r.get("md5") for r in rows}
-        return publish(spec, evalspec.score(rows, a.profile, a.exam, suite_rows()), md5s, len({r["block"] for r in rows}), 0)
+        calibration = suite_rows()
+        timed = [r for r in rows if r.get("scenario") in evalspec.EXAMS[a.exam]["profiles"][a.profile]]
+        md5s = {r["arm"]: r.get("md5") for r in timed}
+        blocks = len({r["block"] for r in timed})
+        card = evalspec.score(rows, a.profile, a.exam, calibration)
+        if evalspec.EXAMS[a.exam].get("independent_evidence"):
+            os.makedirs(STATE, exist_ok=True)
+            ledger = f"{STATE}/rate-{spec['id']}-import-{uuid.uuid4().hex}.jsonl"
+            with open(ledger, "x") as destination:
+                for row in rows:
+                    destination.write(json.dumps(row) + "\n")
+            calibration_file = ledger + ".calibration.json"
+            calibration_sha256 = _store_calibration(calibration_file, calibration)
+            trial_ids = {r.get("trial_id") for r in rows}
+            card["authority"] = {"trial_id": next(iter(trial_ids)) if len(trial_ids) == 1 else None,
+                                 "id": spec["id"], "exam": a.exam, "profile": a.profile, "verdict": card["verdict"],
+                                 "ledger": os.path.abspath(ledger), "ledger_sha256": _digest(ledger),
+                                 "calibration": os.path.abspath(calibration_file), "calibration_sha256": calibration_sha256,
+                                 "continuity_required": GIGA_CONT, "planned_blocks": blocks, "md5": dict(md5s),
+                                 "candidate_config": _candidate_config(spec)}
+        return publish(spec, card, md5s, blocks, 0)
     t = BenchTarget()
     if a.cmd == "rate":
         with open(LOCK, "w") as lock:
