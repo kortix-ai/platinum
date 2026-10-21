@@ -40,7 +40,7 @@ import { namedInferenceAllowed } from '../config';
 import { suspendedResponse } from '../orgSuspension';
 import { captureMessage } from '../observability';
 import { sql } from 'drizzle-orm';
-import { usageMicros } from '../usageSource';
+import { usageMicros, usageWindow } from '../usageSource';
 import { chargeMicros } from '../meterCharge';
 import {
   costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest,
@@ -659,8 +659,8 @@ export async function inferenceUsage(orgId: string, hours: number): Promise<{
     SELECT COALESCE(storage_tier, 'unknown') AS model, size_class,
            date_trunc(${bucket}, ts AT TIME ZONE 'UTC') AS b,
            SUM(quantity)::float8 AS q, SUM(${usageMicros()})::float8 AS micros, COUNT(*)::int AS n
-      FROM billing_events
-     WHERE org_id = ${orgId} AND event_type = 'inference.tokens' AND ts >= ${since}::timestamptz
+      FROM ${usageWindow(new Date(since))} usage_events
+     WHERE org_id = ${orgId} AND event_type = 'inference.tokens'
      GROUP BY 1, 2, 3`) as unknown as Array<{ model: string; size_class: string; b: string | Date; q: number; micros: number; n: number }>;
   type Acc = UsageTotals & { inRows: number; outRows: number };
   const blank = (): Acc => ({ requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0, inRows: 0, outRows: 0 });
