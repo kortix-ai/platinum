@@ -9,7 +9,7 @@ type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
 // Per upstream: what to answer next. 'ok' serves; a number answers that status;
 // 'frame429' answers 200 with an error as the first SSE data frame.
-let plan: Record<string, 'ok' | number | 'frame429' | 'hang'> = {};
+let plan: Record<string, 'ok' | number | 'frame429' | 'hang' | 'split'> = {};
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const usage = { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200, prompt_tokens_details: { cached_tokens: 400 } };
 
@@ -33,6 +33,14 @@ function fakeUpstream(name: string) {
       `data: ${JSON.stringify({ model: body.model, choices: [], usage: upstreamUsage })}\n\n`,
       'data: [DONE]\n\n',
     ];
+    if (mode === 'split') {
+      // Real upstreams split events across TCP chunks: send 7 bytes at a time.
+      const bytes = new TextEncoder().encode(frames.join(''));
+      return new Response(new ReadableStream({ async start(c) {
+        for (let i = 0; i < bytes.length; i += 7) { c.enqueue(bytes.slice(i, i + 7)); await Bun.sleep(1); }
+        c.close();
+      } }), { headers: { 'content-type': 'text/event-stream' } });
+    }
     return new Response(frames.join(''), { headers: { 'content-type': 'text/event-stream' } });
   } });
   servers.push(server);
@@ -201,3 +209,12 @@ test('/models answers within the box timeout when the GPU box never responds', a
     hung.stop(true);
   }
 }, 10_000);
+
+test('a stream whose events arrive split across many small chunks is relayed whole, to [DONE]', async () => {
+  plan.morph = 'split';
+  const res = await chat({ model: 'deepseek-v4.1-flash', stream: true, stream_options: { include_usage: true } });
+  const frames = (await res.text()).split('\n\n').filter(Boolean);
+  expect(frames.at(-1)).toBe('data: [DONE]');
+  expect(frames).toHaveLength(3);
+  expect(JSON.parse(frames[1]!.slice(6)).usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
+}, 5_000);

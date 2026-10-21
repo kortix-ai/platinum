@@ -424,7 +424,8 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
     if (stripUsage && j?.usage && Array.isArray(j.choices) && j.choices.length === 0) return null;
     return [...lines.filter((l) => !l.startsWith('data:')), `data: ${JSON.stringify(j)}`].join('\n');
   };
-  const push = (ctrl: ReadableStreamDefaultController<Uint8Array>, chunk: string, final: boolean) => {
+  // Returns whether anything was enqueued.
+  const push = (ctrl: ReadableStreamDefaultController<Uint8Array>, chunk: string, final: boolean): boolean => {
     tail += chunk;
     let m: RegExpExecArray | null;
     let out = '';
@@ -440,27 +441,36 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
       tail = '';
     }
     if (out) ctrl.enqueue(enc.encode(out));
+    return out !== '';
   };
   return new ReadableStream<Uint8Array>({
+    // Reads until something is enqueued or the stream ends. A pull that
+    // returns having enqueued nothing (a chunk that ends mid-event) is never
+    // called again, and the stream stalls until the load balancer cuts it.
     async pull(ctrl) {
-      const first = queue.shift();
-      if (first) { push(ctrl, dec.decode(first, { stream: true }), false); return; }
-      let r: ReadResult;
-      try {
-        r = await (pending ?? reader.read());
-        pending = null;
-      } catch (e) {
-        report();
-        ctrl.error(e);
-        return;
+      for (;;) {
+        const first = queue.shift();
+        if (first) {
+          if (push(ctrl, dec.decode(first, { stream: true }), false)) return;
+          continue;
+        }
+        let r: ReadResult;
+        try {
+          r = await (pending ?? reader.read());
+          pending = null;
+        } catch (e) {
+          report();
+          ctrl.error(e);
+          return;
+        }
+        if (r.done) {
+          push(ctrl, dec.decode(), true);
+          report();
+          ctrl.close();
+          return;
+        }
+        if (push(ctrl, dec.decode(r.value, { stream: true }), false)) return;
       }
-      if (r.done) {
-        push(ctrl, dec.decode(), true);
-        report();
-        ctrl.close();
-        return;
-      }
-      push(ctrl, dec.decode(r.value, { stream: true }), false);
     },
     cancel(reason) {
       report();
