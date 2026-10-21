@@ -65,9 +65,9 @@ afterAll(() => {
 });
 beforeEach(() => { hits = []; plan = {}; });
 
-// deepseek-v4.1-flash at µ$/1M 150_000 in, 3_000 cached, 600_000 out:
-// 600 uncached + 400 cached + 200 out = (600*0.15 + 400*0.003 + 200*0.6) / 1e6 USD.
-const DEEPSEEK_COST = (600 * 0.15 + 400 * 0.003 + 200 * 0.6) / 1e6;
+// deepseek-v4.1-flash at µ$/1M 200_000 in, 30_000 cached, 650_000 out:
+// 600 uncached + 400 cached + 200 out = (600*0.2 + 400*0.03 + 200*0.65) / 1e6 USD.
+const DEEPSEEK_COST = (600 * 0.2 + 400 * 0.03 + 200 * 0.65) / 1e6;
 
 test('the first upstream (Morph) serves under its own model id; the caller sees the public id and Platinum price', async () => {
   const res = await chat({ model: 'deepseek-v4.1-flash' });
@@ -108,7 +108,7 @@ test('GLM reaches OpenRouter last, confined to the cleared ZDR pool; OpenRouter 
   expect(or.body.provider.only).toEqual(today >= '2026-11-24'
     ? ['fireworks', 'deepinfra/fp4', 'together', 'parasail/fp4', 'modal/nvfp4'] : ['fireworks']);
   const j = await res.json() as any;
-  expect(j.usage.cost).toBeCloseTo((600 * 0.1 + 400 * 0.02 + 200 * 0.35) / 1e6, 12);
+  expect(j.usage.cost).toBeCloseTo((600 * 0.15 + 400 * 0.05 + 200 * 0.5) / 1e6, 12);
   expect(j.usage.is_byok).toBeUndefined();
 });
 
@@ -155,7 +155,7 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
   const j = await res.json() as any;
   const ds = j.data.find((m: any) => m.id === 'deepseek-v4.1-flash');
   expect(ds).toMatchObject({ object: 'model', owned_by: 'platinum', context_length: 1_000_000, max_output_tokens: 65_536,
-    pricing: { input: 0.15, cached_input: 0.003, output: 0.6 },
+    pricing: { input: 0.2, cached_input: 0.03, output: 0.65 },
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
     reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
   expect(j.data.map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);

@@ -6,7 +6,10 @@
 // HTTP status, or an error frame before the first token. The caller always sees
 // the public model id and Platinum's own price, never the upstream's.
 //
-// Prices are µ$ per 1M tokens (whole numbers, so $0.003/M is exact). Billing
+// One fixed price per model, whichever upstream serves the request: the most
+// expensive step of its chain, so no failover path loses money (owner's call,
+// 2026-10-21). What each upstream actually cost is recorded per request
+// (upstreamCostMicros). Prices are µ$ per 1M tokens (whole numbers). Billing
 // rows carry them under the *_mtok size classes, whose divisor is 1M
 // (usageSource.ts USAGE_DIVISORS).
 //
@@ -64,7 +67,7 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     maxOutputTokens: 65_536,
     vision: true,
     reasoningEfforts: ['none', 'low', 'high', 'max'],
-    price: price(0.15, 0.003, 0.6),
+    price: price(0.2, 0.03, 0.65),
     chain: [
       { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6) },
       { upstream: 'zen', cost: price(0.2, 0.03, 0.65) },
@@ -87,7 +90,7 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     vision: true,
     // `none` returns 400 upstream, so GLM has no off switch.
     reasoningEfforts: ['low', 'high', 'max'],
-    price: price(0.1, 0.02, 0.35),
+    price: price(0.15, 0.05, 0.5),
     chain: [
       { upstream: 'morph', model: 'morph-glm53flash', cost: price(0.1, 0.02, 0.35) },
       { upstream: 'zen', cost: price(0.15, 0.05, 0.5) },
