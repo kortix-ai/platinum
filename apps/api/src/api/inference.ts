@@ -575,7 +575,11 @@ async function listModels(c: any): Promise<Response> {
   const base = upstreamBase();
   if (base) {
     try {
-      const r = await fetch(`${base}/v1/models`, { headers: upstreamToken() ? { authorization: `Bearer ${upstreamToken()}` } : {} });
+      // Bounded: a box that does not answer must not hold the named models hostage.
+      const r = await fetch(`${base}/v1/models`, {
+        headers: upstreamToken() ? { authorization: `Bearer ${upstreamToken()}` } : {},
+        signal: AbortSignal.timeout(3_000),
+      });
       const j = await r.json() as { data?: unknown[] };
       if (Array.isArray(j?.data)) box = j.data;
     } catch { /* the box is down: list the named models */ }
