@@ -605,42 +605,65 @@ async function listModels(c: any): Promise<Response> {
   return c.json({ object: 'list', data: [...box, ...named] });
 }
 
-type ModelUsage = { model: string; requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
+type UsageTotals = { requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
+type ModelUsage = UsageTotals & { model: string };
+type BucketUsage = UsageTotals & { start: string };
 
 /**
- * The org's inference usage per model over the last `days` (1–90, default 30):
- * tokens, requests and cost, from the same billing_events rows and µ$
- * expression every usage reader sums. One request writes one row per token
- * class, so requests = the larger of its input and output row counts.
+ * The org's inference usage over the last `hours` (1–2160): totals, per model,
+ * and a series in hourly (≤ 48 h) or daily buckets, from the same
+ * billing_events rows and µ$ expression every usage reader sums. One request
+ * writes one row per token class, so requests = the larger of its input and
+ * output row counts.
  */
-export async function inferenceUsage(orgId: string, days: number): Promise<{ days: number; models: ModelUsage[] }> {
-  const since = new Date(Date.now() - days * 86_400_000).toISOString();
+export async function inferenceUsage(orgId: string, hours: number): Promise<{
+  hours: number; days: number; bucket: 'hour' | 'day'; totals: UsageTotals; models: ModelUsage[]; series: BucketUsage[];
+}> {
+  const bucket: 'hour' | 'day' = hours <= 48 ? 'hour' : 'day';
+  const since = new Date(Date.now() - hours * 3_600_000).toISOString();
   const rows = await db.execute(sql`
     SELECT COALESCE(storage_tier, 'unknown') AS model, size_class,
+           date_trunc(${bucket}, ts AT TIME ZONE 'UTC') AS b,
            SUM(quantity)::float8 AS q, SUM(${usageMicros()})::float8 AS micros, COUNT(*)::int AS n
       FROM billing_events
      WHERE org_id = ${orgId} AND event_type = 'inference.tokens' AND ts >= ${since}::timestamptz
-     GROUP BY 1, 2`) as unknown as Array<{ model: string; size_class: string; q: number; micros: number; n: number }>;
-  const by = new Map<string, ModelUsage & { inRows: number; outRows: number }>();
+     GROUP BY 1, 2, 3`) as unknown as Array<{ model: string; size_class: string; b: string | Date; q: number; micros: number; n: number }>;
+  type Acc = UsageTotals & { inRows: number; outRows: number };
+  const blank = (): Acc => ({ requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0, inRows: 0, outRows: 0 });
+  const add = (a: Acc, cls: string, q: number, micros: number, n: number) => {
+    if (cls === 'input_tokens') { a.input_tokens += q; a.inRows += n; }
+    else if (cls === 'cached_input_tokens') a.cached_input_tokens += q;
+    else if (cls === 'output_tokens') { a.output_tokens += q; a.outRows += n; }
+    a.cost_usd += micros / 1e6;
+  };
+  const done = ({ inRows, outRows, ...a }: Acc): UsageTotals => ({ ...a, requests: Math.max(inRows, outRows), cost_usd: Number(a.cost_usd.toFixed(9)) });
+  const byModel = new Map<string, Acc>(), byBucket = new Map<string, Acc>(), total = blank();
   for (const r of rows) {
-    const m = by.get(r.model) ?? { model: r.model, requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0, inRows: 0, outRows: 0 };
     const cls = r.size_class.replace(/_mtok$/, '_tokens');
-    if (cls === 'input_tokens') { m.input_tokens += Number(r.q); m.inRows += r.n; }
-    else if (cls === 'cached_input_tokens') m.cached_input_tokens += Number(r.q);
-    else if (cls === 'output_tokens') { m.output_tokens += Number(r.q); m.outRows += r.n; }
-    m.cost_usd += Number(r.micros) / 1e6;
-    by.set(r.model, m);
+    const key = new Date(typeof r.b === 'string' ? r.b + 'Z' : r.b).toISOString();
+    for (const [map, k] of [[byModel, r.model], [byBucket, key]] as const) {
+      const a = map.get(k) ?? blank(); add(a, cls, Number(r.q), Number(r.micros), r.n); map.set(k, a);
+    }
+    add(total, cls, Number(r.q), Number(r.micros), r.n);
   }
-  const models = [...by.values()].map(({ inRows, outRows, ...m }) => ({ ...m, requests: Math.max(inRows, outRows), cost_usd: Number(m.cost_usd.toFixed(9)) }))
-    .sort((a, b) => b.cost_usd - a.cost_usd);
-  return { days, models };
+  // Every bucket in the window, empty ones included, so a chart has no gaps.
+  const step = bucket === 'hour' ? 3_600_000 : 86_400_000;
+  const first = new Date(since); bucket === 'hour' ? first.setUTCMinutes(0, 0, 0) : first.setUTCHours(0, 0, 0, 0);
+  const series: BucketUsage[] = [];
+  for (let t = first.getTime(); t <= Date.now(); t += step) {
+    const k = new Date(t).toISOString();
+    series.push({ start: k, ...done(byBucket.get(k) ?? blank()) });
+  }
+  const models = [...byModel].map(([model, a]) => ({ model, ...done(a) })).sort((a, b) => b.cost_usd - a.cost_usd);
+  return { hours, days: Math.round(hours / 24), bucket, totals: done(total), models, series };
 }
 
 export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/models', (c) => listModels(c))
   .get('/usage', async (c) => {
-    const days = Math.min(90, Math.max(1, Math.floor(Number(c.req.query('days'))) || 30));
-    return c.json(await inferenceUsage(c.get('auth').orgId, days));
+    // ?hours=24 or ?days=30 (legacy); 1 h to 90 days.
+    const hours = Number(c.req.query('hours')) || (Number(c.req.query('days')) || 30) * 24;
+    return c.json(await inferenceUsage(c.get('auth').orgId, Math.min(2160, Math.max(1, Math.floor(hours)))));
   })
   .all('/*', async (c) => {
     const auth = c.get('auth');

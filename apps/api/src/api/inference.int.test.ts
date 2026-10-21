@@ -157,6 +157,16 @@ dbTest('GET /usage reports per-model tokens, requests and cost', async () => {
   expect(ds.cost_usd).toBeCloseTo((11 * 0.3 + 7 * 1.2) / 1e6, 9);
   // GPU-box tokens (per-token classes) are reported under their model too.
   expect(body.models.find((m: any) => m.model === 'm')?.input_tokens).toBeGreaterThan(0);
+  // Totals and the daily series add up to the per-model rows.
+  const sum = (k: string) => body.models.reduce((a: number, m: any) => a + m[k], 0);
+  expect(body.bucket).toBe('day');
+  expect(body.totals.output_tokens).toBe(sum('output_tokens'));
+  expect(body.series.length).toBeGreaterThanOrEqual(7);
+  expect(body.series.reduce((a: number, d: any) => a + d.output_tokens, 0)).toBe(sum('output_tokens'));
+  // 24 h → hourly buckets.
+  const day = await (await app.request('/v1/inference/usage?hours=24')).json() as any;
+  expect(day.bucket).toBe('hour');
+  expect(day.totals.output_tokens).toBe(body.totals.output_tokens);
 });
 
 // Priced tokens and an empty wallet in an enforced org: refused before the

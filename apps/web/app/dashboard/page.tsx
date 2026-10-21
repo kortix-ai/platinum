@@ -560,11 +560,11 @@ function CodeBlock({ code, lang }) {
   );
 }
 
-// Inference tab. Named models (DeepSeek, GLM, …) over an OpenAI-compatible API,
-// one Platinum price per model, zero data retention on every request. The
+// Inference tab: open models over an OpenAI-compatible API, one Platinum price
+// per model, zero data retention on every request. The
 // catalog is GET /v1/inference/models; nothing here names an upstream vendor,
 // a region or the failover chain — that is Platinum's business, not the
-// caller's. Orgs without the named-model override see the early-access state.
+// caller's. Orgs without the inference override see the early-access state.
 
 // Session handoff to the API Keys tab: open its create drawer with only the
 // inference scope selected. One-shot; read and cleared by ApiKeys.
@@ -593,13 +593,14 @@ function Inference({ api, authedAt }) {
   const [selected, setSelected] = useState('');
   const [example, setExample] = useState('py');     // py | ts | curl
   const [usageTick, setUsageTick] = useState(0);    // bumped after a playground run
+  const [period, setPeriod] = useState(24 * 7);     // hours: 24 | 168 | 720
   useEffect(() => {
     let live = true;
-    api.get('/v1/inference/usage?days=30', { quiet: true })
+    api.get(`/v1/inference/usage?hours=${period}`, { quiet: true })
       .then(u => { if (live) setUsage(u); })
-      .catch(() => { if (live) setUsage(x => x || { models: [] }); });
+      .catch(() => { if (live) setUsage(x => x || { models: [], series: [], totals: null }); });
     return () => { live = false; };
-  }, [authedAt, usageTick]);
+  }, [authedAt, usageTick, period]);
   useEffect(() => {
     let live = true;
     api.get('/v1/inference/models', { quiet: true })
@@ -609,10 +610,7 @@ function Inference({ api, authedAt }) {
   }, [authedAt]);
 
   const id = selected || 'deepseek-v4.1-flash';
-  const totals = (usage?.models || []).reduce((a, m) => ({
-    requests: a.requests + m.requests, input: a.input + m.input_tokens + m.cached_input_tokens,
-    output: a.output + m.output_tokens, cost: a.cost + m.cost_usd,
-  }), { requests: 0, input: 0, output: 0, cost: 0 });
+  const t = usage?.totals || { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0 };
   const nameOf = (mid) => models?.find(m => m.id === mid)?.name || mid;
 
   const py = `from openai import OpenAI
@@ -654,31 +652,48 @@ console.log(r.choices[0].message.content);`;
     value: id, onChange: e => setSelected(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Model',
   }, models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)));
 
+  const periodBtn = (hrs, label) => h('button', {
+    key: hrs, onClick: () => setPeriod(hrs),
+    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
+      (period === hrs ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+  }, label);
+  const n = (v) => usage ? v.toLocaleString() : null;
   return h('div', { className: 'max-w-5xl space-y-6' },
+    // Usage at a glance
+    h('div', null,
+      h('div', { className: 'flex items-center justify-between gap-3 mb-2 flex-wrap' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Usage'),
+        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
+          periodBtn(24, '24h'), periodBtn(24 * 7, '7d'), periodBtn(24 * 30, '30d'))),
+      h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame' },
+        h(BillingStat, { label: 'Requests', value: n(t.requests) }),
+        h(BillingStat, { label: 'Input tokens', value: n(t.input_tokens) }),
+        h(BillingStat, { label: 'Cached tokens', value: n(t.cached_input_tokens) }),
+        h(BillingStat, { label: 'Output tokens', value: n(t.output_tokens) }),
+        h(BillingStat, { label: 'Cost', value: usage ? fmtCost(t.cost_usd) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' })),
+      h(InferenceUsageChart, { usage }),
+      usage?.models?.length > 0 && h('div', { className: 'frame mt-2 overflow-x-auto' },
+        h('table', { className: 'data-table w-full text-[12px]' },
+          h('thead', null, h('tr', null,
+            h('th', null, 'Model'), h('th', { className: 'text-right' }, 'Requests'), h('th', { className: 'text-right hidden sm:table-cell' }, 'Input'),
+            h('th', { className: 'text-right hidden sm:table-cell' }, 'Cached'), h('th', { className: 'text-right' }, 'Output'), h('th', { className: 'text-right' }, 'Cost'))),
+          h('tbody', null, usage.models.map(u => h('tr', { key: u.model },
+            h('td', { className: 'text-zinc-200' }, nameOf(u.model)),
+            h('td', { className: 'text-right tabular-nums' }, u.requests.toLocaleString()),
+            h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.input_tokens.toLocaleString()),
+            h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.cached_input_tokens.toLocaleString()),
+            h('td', { className: 'text-right tabular-nums' }, u.output_tokens.toLocaleString()),
+            h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtCost(u.cost_usd)))))))),
     // Models
     h('div', null,
       h('div', { className: 'flex items-baseline justify-between gap-3 mb-2 flex-wrap' },
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Models'),
-        h('div', { className: 'text-[11px] text-zinc-500' }, 'Zero data retention on every request · price per 1M tokens')),
+        h('div', { className: 'text-[11px] text-zinc-500' }, 'Zero data retention on every request · one price at all hours, per 1M tokens')),
       models == null
         ? h('div', { className: 'frame divide-y divide-zinc-900' }, [0, 1].map(i => h('div', { key: i, className: 'px-4 py-4 fade-in' }, SkelLine(i ? 180 : 240))))
         : models.length === 0
           ? h('div', { className: 'frame p-4 text-[13px] text-zinc-500' }, 'No models are available right now.')
           : h('div', { className: 'frame divide-y divide-zinc-900' }, models.map(m => h(InferenceModelRow, { key: m.id, m })))),
-    // Usage
-    h('div', null,
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Usage · last 30 days'),
-      h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame' },
-        h(BillingStat, { label: 'Requests', value: usage ? totals.requests.toLocaleString() : null }),
-        h(BillingStat, { label: 'Input tokens', value: usage ? totals.input.toLocaleString() : null }),
-        h(BillingStat, { label: 'Output tokens', value: usage ? totals.output.toLocaleString() : null }),
-        h(BillingStat, { label: 'Cost', value: usage ? fmtCost(totals.cost) : null, tone: 'text-brand-400' })),
-      usage?.models?.length > 1 && h('div', { className: 'frame mt-2 divide-y divide-zinc-900' },
-        usage.models.map(u => h('div', { key: u.model, className: 'flex items-center justify-between gap-3 px-4 py-2 text-[12px]' },
-          h('span', { className: 'text-zinc-300 truncate' }, nameOf(u.model)),
-          h('span', { className: 'text-zinc-500 tabular-nums shrink-0' },
-            `${u.requests.toLocaleString()} req · ${(u.input_tokens + u.cached_input_tokens + u.output_tokens).toLocaleString()} tok · `,
-            h('span', { className: 'text-zinc-300' }, fmtCost(u.cost_usd))))))),
     // Quickstart
     h('div', { className: 'frame p-4' },
       h('div', { className: 'flex items-center justify-between gap-3 mb-3 flex-wrap' },
@@ -697,6 +712,30 @@ console.log(r.choices[0].message.content);`;
     // Metering is written just after the response ends: refetch a moment later.
     models && models.length > 0 && h(InferencePlayground, { models, model: id, onModel: setSelected, onRan: () => setTimeout(() => setUsageTick(t => t + 1), 1500) }),
   );
+}
+
+// Requests per bucket (hour for 24h, day otherwise) as bars; hover shows the
+// bucket's requests, tokens and cost. Plain divs: the dashboard has no chart lib.
+function InferenceUsageChart({ usage }) {
+  const series = usage?.series || [];
+  if (!usage) return h('div', { className: 'frame mt-2 h-28 fade-in' });
+  const max = Math.max(1, ...series.map(d => d.requests));
+  const label = (iso) => usage.bucket === 'hour'
+    ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return h('div', { className: 'frame mt-2 px-4 pt-3 pb-2' },
+    h('div', { className: 'flex items-end gap-px h-24', role: 'img', 'aria-label': `Requests per ${usage.bucket}` },
+      series.map(d => h('div', {
+        key: d.start, className: 'flex-1 min-w-0 h-full flex items-end group relative',
+        title: `${label(d.start)} · ${d.requests} req · ${(d.input_tokens + d.cached_input_tokens + d.output_tokens).toLocaleString()} tok · ${fmtCost(d.cost_usd)}`,
+      }, h('div', {
+        className: (d.requests ? 'bg-brand-500/70 group-hover:bg-brand-400' : 'bg-zinc-800') + ' w-full',
+        style: { height: d.requests ? `${Math.max(4, (d.requests / max) * 100)}%` : '2px' },
+      })))),
+    h('div', { className: 'flex justify-between text-[10px] text-zinc-600 mt-1.5 tabular-nums' },
+      h('span', null, series[0] ? label(series[0].start) : ''),
+      h('span', null, `requests per ${usage.bucket} · max ${max.toLocaleString()}`),
+      h('span', null, series.length ? label(series[series.length - 1].start) : '')));
 }
 
 function InferenceModelRow({ m }) {
