@@ -1726,6 +1726,18 @@ export function inferenceEnabled(orgId: string): boolean {
   return cfgBool(K.INFERENCE_ENABLED);
 }
 
+/**
+ * Named models (inferenceModels.ts) spend Platinum's own upstream keys, so an
+ * org may call them only with its explicit `inference: true` override. The
+ * global flag opens the namespace (and the GPU box), never the vendor chain:
+ * with billing in shadow mode nothing is debited, and an open chain is free
+ * inference on our accounts.
+ */
+export function namedInferenceAllowed(orgId: string): boolean {
+  try { return (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference === true; }
+  catch { return false; }
+}
+
 // Volumes namespace gate — same shape as appsEnabled(): master off → nobody,
 // admin bypasses when on, otherwise an explicit per-org `volumes: false` opts out.
 export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {

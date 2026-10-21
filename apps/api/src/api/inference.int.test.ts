@@ -27,7 +27,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config
-                       WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})`;
+                       WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED}, ${K.ORG_OVERRIDES})`;
   org = await makeOrg(pg);
   await makeCreditAccount(pg, org, 1_000_000);
   await setConfig(K.BILLING_ENFORCED, false, 'inference.int');
@@ -35,6 +35,10 @@ beforeAll(async () => {
   // way a fleet already on that mode has it.
   await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
            VALUES (${K.BILLING_WRITE_MODE}, ${pg.json('accumulators' as any)}, 'inference.int', now())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  // Named models need the org's explicit inference override.
+  await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+           VALUES (${K.ORG_OVERRIDES}, ${pg.json({ [org]: { inference: true } } as any)}, 'inference.int', now())
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   await loadConfig();
   __setPolicyForTest(K.INPUT_TOKENS_PRICE, 3);
@@ -65,7 +69,7 @@ afterAll(async () => {
   if (!pg) return;
   __resetPolicyForTest();
   await cleanupOrg(pg, org);
-  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})`;
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED}, ${K.ORG_OVERRIDES})`;
   for (const row of snapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;

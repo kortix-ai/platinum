@@ -218,3 +218,18 @@ test('a stream whose events arrive split across many small chunks is relayed who
   expect(frames).toHaveLength(3);
   expect(JSON.parse(frames[1]!.slice(6)).usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
 }, 5_000);
+
+test('an org without the inference override cannot reach the named models (no free vendor inference)', async () => {
+  const member = new Hono<{ Variables: { auth: any } }>()
+    .use('*', async (c, next) => { c.set('auth', { orgId: 'org_other', userId: 'u2', role: 'org' }); await next(); })
+    .route('/v1/inference', inferenceRoute);
+  const res = await member.request('/v1/inference/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  expect(res.status).toBe(403);
+  expect(((await res.json()) as any).error.code).toBe('inference_not_enabled');
+  expect(hits).toEqual([]);
+  const models = await (await member.request('/v1/inference/models')).json() as any;
+  expect(models.data.map((m: any) => m.id)).not.toContain('deepseek-v4.1-flash');
+});

@@ -36,6 +36,7 @@ import { debitEnabledFor } from '../billingFinalize';
 import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
 import { creditGateBlockReason } from '../billingGate';
+import { namedInferenceAllowed } from '../config';
 import { suspendedResponse } from '../orgSuspension';
 import { captureMessage } from '../observability';
 import { chargeMicros } from '../meterCharge';
@@ -570,7 +571,8 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
 
 /** OpenAI's model list: the named models, then whatever the GPU box serves. */
 async function listModels(c: any): Promise<Response> {
-  const named = INFERENCE_MODELS
+  const auth = c.get('auth') as AuthCtx;
+  const named = (auth.role === 'admin' || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
     .filter((m) => m.chain.some((s) => upstreamAccess(s.upstream)))
     .map((m) => ({
       id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
@@ -606,6 +608,9 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try { parsed = await c.req.raw.clone().json(); } catch { /* not JSON: the box answers it */ }
       const model = inferenceModel(parsed?.model);
       if (model) {
+        if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
+          return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);
+        }
         const blocked = await inferenceSpendGate(c, auth, true);
         if (blocked) return blocked;
         return routeModel(c, auth, model, parsed);
