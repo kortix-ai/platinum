@@ -36,6 +36,132 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  // ── Inference (OpenAI-compatible, /v1/inference) ──
+  InferenceModel: {
+    type: 'object',
+    description: 'A model Inference serves. One fixed price per model at all hours; zero data retention.',
+    properties: {
+      id: { type: 'string', description: 'Pass as `model` in chat completions.' },
+      object: { type: 'string', enum: ['model'] },
+      owned_by: { type: 'string', enum: ['platinum'] },
+      name: { type: 'string' },
+      context_length: { type: 'integer', description: 'Maximum prompt + output tokens.' },
+      max_output_tokens: { type: 'integer' },
+      modalities: {
+        type: 'object',
+        properties: { input: { type: 'array', items: { type: 'string', enum: ['text', 'image'] } }, output: { type: 'array', items: { type: 'string' } } },
+      },
+      capabilities: { type: 'object', properties: { tools: { type: 'boolean' }, reasoning: { type: 'boolean' } } },
+      reasoning_efforts: { type: 'array', items: { type: 'string' }, description: 'Accepted `reasoning_effort` values, in order. Empty: no effort control.' },
+      zdr: { type: 'boolean', description: 'Zero data retention: prompts and outputs are never stored or used for training.' },
+      data_collection: { type: 'string', enum: ['deny'] },
+      pricing: {
+        type: 'object',
+        description: 'USD per 1M tokens.',
+        properties: { input: { type: 'number' }, cached_input: { type: 'number' }, output: { type: 'number' } },
+        required: ['input', 'cached_input', 'output'],
+      },
+    },
+    required: ['id', 'object', 'owned_by', 'pricing'],
+  },
+  ChatRole: { type: 'string', enum: ['system', 'user', 'assistant', 'tool'] },
+  ChatMessage: {
+    type: 'object',
+    properties: {
+      role: ref('ChatRole'),
+      content: {
+        description: 'A string, or an array of content parts (`{type: "text", text}` and `{type: "image_url", image_url: {url}}` on vision models).',
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'object', additionalProperties: true } }, { type: 'null' }],
+      },
+      tool_calls: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      tool_call_id: { type: 'string' },
+      name: { type: 'string' },
+    },
+    required: ['role'],
+  },
+  ChatCompletionRequest: {
+    type: 'object',
+    description: 'The OpenAI chat completions request. Fields not listed are passed through to the model.',
+    properties: {
+      model: { type: 'string', description: 'A model id from GET /v1/inference/models.' },
+      messages: { type: 'array', items: ref('ChatMessage') },
+      stream: { type: 'boolean', description: 'Server-sent events, ending with `data: [DONE]`.' },
+      stream_options: { type: 'object', properties: { include_usage: { type: 'boolean', description: 'Send a final chunk with `usage` (including `cost`).' } } },
+      max_tokens: { type: 'integer' },
+      temperature: { type: 'number' },
+      top_p: { type: 'number' },
+      stop: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      tools: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      tool_choice: { oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] },
+      response_format: { type: 'object', additionalProperties: true },
+      reasoning_effort: { type: 'string', description: "One of the model's `reasoning_efforts`." },
+    },
+    required: ['model', 'messages'],
+  },
+  InferenceUsageCounts: {
+    type: 'object',
+    properties: {
+      prompt_tokens: { type: 'integer' },
+      completion_tokens: { type: 'integer' },
+      total_tokens: { type: 'integer' },
+      prompt_tokens_details: { type: 'object', properties: { cached_tokens: { type: 'integer' } } },
+      completion_tokens_details: { type: 'object', properties: { reasoning_tokens: { type: 'integer' } } },
+      cost: { type: 'number', description: 'What this request costs, in USD, at the listed price.' },
+    },
+  },
+  ChatCompletion: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      object: { type: 'string', enum: ['chat.completion'] },
+      created: { type: 'integer' },
+      model: { type: 'string' },
+      choices: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            index: { type: 'integer' },
+            message: { type: 'object', properties: { role: { type: 'string' }, content: { type: ['string', 'null'] }, reasoning_content: { type: ['string', 'null'] }, tool_calls: { type: 'array', items: { type: 'object', additionalProperties: true } } } },
+            finish_reason: { type: ['string', 'null'] },
+          },
+        },
+      },
+      usage: ref('InferenceUsageCounts'),
+    },
+    required: ['id', 'object', 'model', 'choices'],
+  },
+  InferenceUsageTotals: {
+    type: 'object',
+    properties: {
+      requests: { type: 'integer' }, input_tokens: { type: 'number' }, cached_input_tokens: { type: 'number' },
+      output_tokens: { type: 'number' }, cost_usd: { type: 'number' },
+    },
+    required: ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'cost_usd'],
+  },
+  InferenceUsage: {
+    type: 'object',
+    properties: {
+      hours: { type: 'integer' }, days: { type: 'integer' },
+      bucket: { type: 'string', enum: ['hour', 'day'], description: 'Hourly up to 48 h, daily beyond.' },
+      totals: ref('InferenceUsageTotals'),
+      models: { type: 'array', items: { allOf: [ref('InferenceUsageTotals'), { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] }] } },
+      series: { type: 'array', items: { allOf: [ref('InferenceUsageTotals'), { type: 'object', properties: { start: { type: 'string', format: 'date-time' } }, required: ['start'] }] } },
+    },
+    required: ['hours', 'bucket', 'totals', 'models', 'series'],
+  },
+  InferenceError: {
+    type: 'object',
+    description: 'OpenAI error shape.',
+    properties: {
+      error: {
+        type: 'object',
+        properties: { message: { type: 'string' }, type: { type: 'string' }, code: { oneOf: [{ type: 'integer' }, { type: 'string' }] } },
+        required: ['message'],
+      },
+    },
+    required: ['error'],
+  },
   Worker: {
     type: 'object',
     description: "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
@@ -657,6 +783,7 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
   'POST /v1/workers/{name}/versions': {
     type: 'object',
     description: 'multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.',
@@ -941,6 +1068,16 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'POST /v1/inference/chat/completions': {
+    '200': ref('ChatCompletion'),
+    '400': ref('InferenceError'),
+    '402': ref('InferenceError'),
+    '403': ref('InferenceError'),
+    '429': ref('InferenceError'),
+    '503': ref('InferenceError'),
+  },
+  'GET /v1/inference/models': { '200': { type: 'object', properties: { object: { type: 'string', enum: ['list'] }, data: { type: 'array', items: ref('InferenceModel') } }, required: ['object', 'data'] } },
+  'GET /v1/inference/usage': { '200': ref('InferenceUsage') },
   'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
   'GET /v1/workers/{name}': { '200': ref('Worker') },
   'DELETE /v1/workers/{name}': {
@@ -1319,6 +1456,7 @@ const q = (name: string, type = 'string', required = false, extra: JSON = {}): J
   ({ name, in: 'query', required, schema: { type, ...extra } });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'POST /v1/sandboxes': [
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
   ],
@@ -1370,4 +1508,12 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
+};
+
+// Operations served by a wildcard handler (`router.all('/*')`), which the live
+// route table cannot name. Keyed by the wildcard's OpenAPI path; an entry is
+// emitted only while that wildcard route is live, so it degrades like the
+// maps above.
+export const WILDCARD_OPERATIONS: Record<string, string[]> = {
+  '/v1/inference/{path}': ['POST /v1/inference/chat/completions'],
 };

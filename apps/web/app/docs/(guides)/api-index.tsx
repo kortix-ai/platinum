@@ -10,6 +10,7 @@ const GROUP_TITLES: Record<string, string> = {
   files: 'Files',
   templates: 'Templates',
   webhooks: 'Webhooks',
+  inference: 'Inference',
   platform: 'Platform',
 };
 

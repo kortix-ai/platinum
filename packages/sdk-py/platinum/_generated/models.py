@@ -9,6 +9,186 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 
+class Object(Enum):
+    model = 'model'
+
+
+class OwnedBy(Enum):
+    platinum = 'platinum'
+
+
+class InputEnum(Enum):
+    text = 'text'
+    image = 'image'
+
+
+class Modalities(BaseModel):
+    input: list[InputEnum] | None = None
+    output: list[str] | None = None
+
+
+class Capabilities(BaseModel):
+    tools: bool | None = None
+    reasoning: bool | None = None
+
+
+class DataCollection(Enum):
+    deny = 'deny'
+
+
+class Pricing(BaseModel):
+    """
+    USD per 1M tokens.
+    """
+    input: float
+    cached_input: float
+    output: float
+
+
+class InferenceModel(BaseModel):
+    """
+    A model Inference serves. One fixed price per model at all hours; zero data retention.
+    """
+    id: str = Field(..., description='Pass as `model` in chat completions.')
+    object: Object
+    owned_by: OwnedBy
+    name: str | None = None
+    context_length: int | None = Field(None, description='Maximum prompt + output tokens.')
+    max_output_tokens: int | None = None
+    modalities: Modalities | None = None
+    capabilities: Capabilities | None = None
+    reasoning_efforts: list[str] | None = Field(None, description='Accepted `reasoning_effort` values, in order. Empty: no effort control.')
+    zdr: bool | None = Field(None, description='Zero data retention: prompts and outputs are never stored or used for training.')
+    data_collection: DataCollection | None = None
+    pricing: Pricing = Field(..., description='USD per 1M tokens.')
+
+
+class ChatRole(Enum):
+    system = 'system'
+    user = 'user'
+    assistant = 'assistant'
+    tool = 'tool'
+
+
+class ChatMessage(BaseModel):
+    role: ChatRole
+    content: str | list[dict[str, Any]] | None = Field(None, description='A string, or an array of content parts (`{type: "text", text}` and `{type: "image_url", image_url: {url}}` on vision models).')
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool | None = Field(None, description='Send a final chunk with `usage` (including `cost`).')
+
+
+class ChatCompletionRequest(BaseModel):
+    """
+    The OpenAI chat completions request. Fields not listed are passed through to the model.
+    """
+    model: str = Field(..., description='A model id from GET /v1/inference/models.')
+    messages: list[ChatMessage]
+    stream: bool | None = Field(None, description='Server-sent events, ending with `data: [DONE]`.')
+    stream_options: StreamOptions | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    stop: str | list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
+    reasoning_effort: str | None = Field(None, description="One of the model's `reasoning_efforts`.")
+
+
+class PromptTokensDetails(BaseModel):
+    cached_tokens: int | None = None
+
+
+class CompletionTokensDetails(BaseModel):
+    reasoning_tokens: int | None = None
+
+
+class InferenceUsageCounts(BaseModel):
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    prompt_tokens_details: PromptTokensDetails | None = None
+    completion_tokens_details: CompletionTokensDetails | None = None
+    cost: float | None = Field(None, description='What this request costs, in USD, at the listed price.')
+
+
+class Object1(Enum):
+    chat_completion = 'chat.completion'
+
+
+class Message(BaseModel):
+    role: str | None = None
+    content: str | None = None
+    reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+
+class Choice(BaseModel):
+    index: int | None = None
+    message: Message | None = None
+    finish_reason: str | None = None
+
+
+class ChatCompletion(BaseModel):
+    id: str
+    object: Object1
+    created: int | None = None
+    model: str
+    choices: list[Choice]
+    usage: InferenceUsageCounts | None = None
+
+
+class InferenceUsageTotals(BaseModel):
+    requests: int
+    input_tokens: float
+    cached_input_tokens: float
+    output_tokens: float
+    cost_usd: float
+
+
+class Bucket(Enum):
+    """
+    Hourly up to 48 h, daily beyond.
+    """
+    hour = 'hour'
+    day = 'day'
+
+
+class Model(InferenceUsageTotals):
+    model: str
+
+
+class Series(InferenceUsageTotals):
+    start: AwareDatetime
+
+
+class InferenceUsage(BaseModel):
+    hours: int
+    days: int | None = None
+    bucket: Bucket = Field(..., description='Hourly up to 48 h, daily beyond.')
+    totals: InferenceUsageTotals
+    models: list[Model]
+    series: list[Series]
+
+
+class Error(BaseModel):
+    message: str
+    type: str | None = None
+    code: int | str | None = None
+
+
+class InferenceError(BaseModel):
+    """
+    OpenAI error shape.
+    """
+    error: Error
+
+
 class Worker(BaseModel):
     """
     A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.

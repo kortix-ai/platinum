@@ -14,6 +14,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#gpu-sandboxes-preview">GPU</a> ·
+  <a href="docs/inference.md">Inference</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="DEPLOY.md">Deploy</a> ·
   <a href="SECURITY.md">Security</a> ·

@@ -23,3 +23,5 @@ billing-request-meter-internal.md
 billing-accounting-internal.md
 billing-compact-usage-internal.md
 billing-rollout-internal.md
+# Internal runbooks, plans and vendor detail: never published on the docs site.
+internal/

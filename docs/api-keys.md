@@ -86,7 +86,7 @@ For local dev, `pt login` mints a key and stores it in your OS keychain. In CI, 
 
 ## Scope a key
 
-Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Five resources are scopeable, each matching its `/v1/<resource>` route group:
+Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Six resources are scopeable, each matching its `/v1/<resource>` route group:
 
 | Resource | Covers | Actions |
 |---|---|---|
@@ -95,6 +95,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `volumes` | Persistent disks to mount — [volumes](volumes.md) | `read`, `write` |
 | `apps` | Long-running deployments | `read`, `write` |
 | `secrets` | Organization secrets the egress proxy injects — [secrets](secrets.md) | `read`, `write`, `use` |
+| `inference` | Model inference — [inference](inference.md). `read` lists models and usage; `write` sends completions | `read`, `write` |
 
 | Scope token | Grants |
 |---|---|

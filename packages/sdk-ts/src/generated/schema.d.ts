@@ -212,6 +212,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inference/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1InferenceModels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1InferenceUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me": {
         parameters: {
             query?: never;
@@ -676,6 +708,22 @@ export interface paths {
         patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
+    "/v1/inference/chat/completions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1InferenceChatCompletions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/clone": {
         parameters: {
             query?: never;
@@ -1128,6 +1176,145 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
+        InferenceModel: {
+            /** @description Pass as `model` in chat completions. */
+            id: string;
+            /** @enum {string} */
+            object: "model";
+            /** @enum {string} */
+            owned_by: "platinum";
+            name?: string;
+            /** @description Maximum prompt + output tokens. */
+            context_length?: number;
+            max_output_tokens?: number;
+            modalities?: {
+                input?: ("text" | "image")[];
+                output?: string[];
+            };
+            capabilities?: {
+                tools?: boolean;
+                reasoning?: boolean;
+            };
+            /** @description Accepted `reasoning_effort` values, in order. Empty: no effort control. */
+            reasoning_efforts?: string[];
+            /** @description Zero data retention: prompts and outputs are never stored or used for training. */
+            zdr?: boolean;
+            /** @enum {string} */
+            data_collection?: "deny";
+            /** @description USD per 1M tokens. */
+            pricing: {
+                input: number;
+                cached_input: number;
+                output: number;
+            };
+        };
+        /** @enum {string} */
+        ChatRole: "system" | "user" | "assistant" | "tool";
+        ChatMessage: {
+            role: components["schemas"]["ChatRole"];
+            /** @description A string, or an array of content parts (`{type: "text", text}` and `{type: "image_url", image_url: {url}}` on vision models). */
+            content?: string | {
+                [key: string]: unknown;
+            }[] | null;
+            tool_calls?: {
+                [key: string]: unknown;
+            }[];
+            tool_call_id?: string;
+            name?: string;
+        };
+        /** @description The OpenAI chat completions request. Fields not listed are passed through to the model. */
+        ChatCompletionRequest: {
+            /** @description A model id from GET /v1/inference/models. */
+            model: string;
+            messages: components["schemas"]["ChatMessage"][];
+            /** @description Server-sent events, ending with `data: [DONE]`. */
+            stream?: boolean;
+            stream_options?: {
+                /** @description Send a final chunk with `usage` (including `cost`). */
+                include_usage?: boolean;
+            };
+            max_tokens?: number;
+            temperature?: number;
+            top_p?: number;
+            stop?: string | string[];
+            tools?: {
+                [key: string]: unknown;
+            }[];
+            tool_choice?: string | {
+                [key: string]: unknown;
+            };
+            response_format?: {
+                [key: string]: unknown;
+            };
+            /** @description One of the model's `reasoning_efforts`. */
+            reasoning_effort?: string;
+        };
+        InferenceUsageCounts: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            total_tokens?: number;
+            prompt_tokens_details?: {
+                cached_tokens?: number;
+            };
+            completion_tokens_details?: {
+                reasoning_tokens?: number;
+            };
+            /** @description What this request costs, in USD, at the listed price. */
+            cost?: number;
+        };
+        ChatCompletion: {
+            id: string;
+            /** @enum {string} */
+            object: "chat.completion";
+            created?: number;
+            model: string;
+            choices: {
+                index?: number;
+                message?: {
+                    role?: string;
+                    content?: string | null;
+                    reasoning_content?: string | null;
+                    tool_calls?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+                finish_reason?: string | null;
+            }[];
+            usage?: components["schemas"]["InferenceUsageCounts"];
+        };
+        InferenceUsageTotals: {
+            requests: number;
+            input_tokens: number;
+            cached_input_tokens: number;
+            output_tokens: number;
+            cost_usd: number;
+        };
+        InferenceUsage: {
+            hours: number;
+            days?: number;
+            /**
+             * @description Hourly up to 48 h, daily beyond.
+             * @enum {string}
+             */
+            bucket: "hour" | "day";
+            totals: components["schemas"]["InferenceUsageTotals"];
+            models: (components["schemas"]["InferenceUsageTotals"] & {
+                model: string;
+            })[];
+            series: (components["schemas"]["InferenceUsageTotals"] & {
+                /** Format: date-time */
+                start: string;
+            })[];
+        };
+        /** @description OpenAI error shape. */
+        InferenceError: {
+            error: {
+                message: string;
+                type?: string;
+                code?: number | string;
+            };
+        };
         /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
         Worker: {
             name: string;
@@ -2701,6 +2888,66 @@ export interface operations {
             };
         };
     };
+    getV1InferenceModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        object: "list";
+                        data: components["schemas"]["InferenceModel"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1InferenceUsage: {
+        parameters: {
+            query?: {
+                hours?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1Me: {
         parameters: {
             query?: never;
@@ -4162,6 +4409,82 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1InferenceChatCompletions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ChatCompletionRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatCompletion"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
             };
         };
     };

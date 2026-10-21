@@ -21,6 +21,7 @@ const TAG_TITLES: Record<string, string> = {
   files: 'Files',
   templates: 'Templates',
   webhooks: 'Webhooks',
+  inference: 'Inference',
   ops: 'Platform',
   regions: 'Platform',
   me: 'Platform',

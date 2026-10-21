@@ -23,6 +23,8 @@
     "billing",
     "audit",
     "api-keys",
+    "---Inference---",
+    "inference",
     "---Clients---",
     "sdk",
     "cli",
