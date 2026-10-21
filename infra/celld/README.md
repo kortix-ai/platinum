@@ -60,7 +60,9 @@ body near 100 MB (a container image), and it gunzips an object stored with
 length. Caddy's default `reverse_proxy` transport does the same gunzip. So an
 environment sets `PT_WORKER_STORAGE_URL` to a DNS-only hostname whose Caddy
 site serves only `/v1/worker-storage`, with no `encode` and
-`transport http { compression off }`. Dev runs
+`transport http { compression off }`, proxying to `PT_WORKER_STORAGE_PORT`:
+a listener for worker storage alone, because the API listener refuses any body
+over 128 MiB and `celld deploy` PUTs a container image whole. Dev runs
 `https://worker-storage-dev.platinum.dev`, added 2026-10-20 in the
 hand-managed `/etc/caddy/Caddyfile` (backup `Caddyfile.bak-pre-worker-storage-*`).
 Measured there: a 150 MB put took 19 s, and a gzip object came back byte for
