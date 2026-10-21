@@ -560,101 +560,253 @@ function CodeBlock({ code, lang }) {
   );
 }
 
-// Inference tab — flag-gated (flags.inference_enabled → me.features.inferenceEnabled).
-// Minimal: live status for the one served model, a 30-day token-usage row, and an
-// OpenAI-compatible quickstart. The endpoint IS the product; the page shows how to
-// reach it and what it has cost.
+// Inference tab. Named models (DeepSeek, GLM, …) over an OpenAI-compatible API,
+// one Platinum price per model, zero data retention on every request. The
+// catalog is GET /v1/inference/models; nothing here names an upstream vendor,
+// a region or the failover chain — that is Platinum's business, not the
+// caller's. Orgs without the named-model override see the early-access state.
+
+// Session handoff to the API Keys tab: open its create drawer with only the
+// inference scope selected. One-shot; read and cleared by ApiKeys.
+const KEY_PRESET = 'pt.apikeys.preset';
+
+const fmtTokens = (n) => n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0)}M` : `${Math.round(n / 1024)}k`;
+// At least 2 decimals, up to 4 when the price needs them: $0.60, $0.003, $0.15.
+const fmtPrice = (usd) => { const t = usd.toFixed(4).replace(/0+$/, ''); const d = t.split('.')[1] || ''; return '$' + (d.length < 2 ? usd.toFixed(2) : t); };
+const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).replace(/0+$/, '') : '$' + usd.toFixed(2);
+
+function InferenceEarlyAccess() {
+  return h('div', { className: 'max-w-3xl frame p-6' },
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Early access'),
+    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is in early access'),
+    h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
+      'Open models like DeepSeek V4.1 Flash and GLM 5.3 Flash behind one OpenAI-compatible API, with zero data retention ' +
+      'and one price per model. Tell us what you want to run and we will turn it on for your organization.'),
+    h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Request access'),
+  );
+}
+
 function Inference({ api, authedAt }) {
   const apiUrl = publicApiUrl();
-  const [model, setModel] = useState(null);
-  const [status, setStatus] = useState('loading');   // loading | online | offline
+  const [models, setModels] = useState(null);       // null = loading
   const [usage, setUsage] = useState(null);
-  const [example, setExample] = useState('py');       // py | js | curl
+  const [selected, setSelected] = useState('');
+  const [example, setExample] = useState('py');     // py | ts | curl
+  const [usageTick, setUsageTick] = useState(0);    // bumped after a playground run
   useEffect(() => {
     let live = true;
-    api.get('/v1/inference/models')
-      .then(r => { if (!live) return; const m = r?.data?.[0]; setModel(m || null); setStatus(m ? 'online' : 'offline'); })
-      .catch(() => { if (live) setStatus('offline'); });
-    api.get('/v1/billing/usage')
+    api.get('/v1/inference/usage?days=30', { quiet: true })
       .then(u => { if (live) setUsage(u); })
-      .catch(() => { if (live) setUsage({}); });
+      .catch(() => { if (live) setUsage(x => x || { models: [] }); });
+    return () => { live = false; };
+  }, [authedAt, usageTick]);
+  useEffect(() => {
+    let live = true;
+    api.get('/v1/inference/models', { quiet: true })
+      .then(r => { if (!live) return; const named = (r?.data || []).filter(m => m.owned_by === 'platinum'); setModels(named); setSelected(s => s || named[0]?.id || ''); })
+      .catch(() => { if (live) setModels([]); });
     return () => { live = false; };
   }, [authedAt]);
-  const id = model?.id || 'glm53-exl3-4bpw';
-  const ctx = Number(model?.meta?.n_ctx) || 0;
-  // Token usage (last 30 days) from the same /v1/billing/usage roll-up the Billing
-  // tab uses: inference.tokens events, split input/output by size_class.
-  const be = (usage && (usage.by_event || usage.byEvent)) || {};
-  const inTok = be['inference.tokens/input_tokens']?.units || 0;
-  const outTok = be['inference.tokens/output_tokens']?.units || 0;
-  const costUsd = ((be['inference.tokens/input_tokens']?.micros || 0) + (be['inference.tokens/output_tokens']?.micros || 0)) / 1e6;
-  const uReady = usage != null;
+
+  const id = selected || 'deepseek-v4.1-flash';
+  const totals = (usage?.models || []).reduce((a, m) => ({
+    requests: a.requests + m.requests, input: a.input + m.input_tokens + m.cached_input_tokens,
+    output: a.output + m.output_tokens, cost: a.cost + m.cost_usd,
+  }), { requests: 0, input: 0, output: 0, cost: 0 });
+  const nameOf = (mid) => models?.find(m => m.id === mid)?.name || mid;
+
   const py = `from openai import OpenAI
 
 client = OpenAI(
     base_url="${apiUrl}/v1/inference",
-    api_key="pt_live_...",            # a key with the "inference" scope
+    api_key="pt_live_...",  # a key with the "inference" scope
 )
 r = client.chat.completions.create(
     model="${id}",
     messages=[{"role": "user", "content": "Hello"}],
-    max_tokens=512,
 )
 print(r.choices[0].message.content)`;
-  const js = `import OpenAI from "openai";
+  const ts = `import OpenAI from "openai";
 
 const client = new OpenAI({
   baseURL: "${apiUrl}/v1/inference",
-  apiKey: "pt_live_...",            // a key with the "inference" scope
+  apiKey: process.env.PT_API_KEY, // a key with the "inference" scope
 });
 const r = await client.chat.completions.create({
   model: "${id}",
   messages: [{ role: "user", content: "Hello" }],
-  max_tokens: 512,
 });
 console.log(r.choices[0].message.content);`;
   const curl = `curl ${apiUrl}/v1/inference/chat/completions \\
   -H "Authorization: Bearer $PT_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"${id}","messages":[{"role":"user","content":"Hello"}],"max_tokens":512}'`;
-  const dot = status === 'online' ? 'bg-emerald-500' : status === 'offline' ? 'bg-red-500' : 'bg-zinc-600';
+  -d '{"model":"${id}","messages":[{"role":"user","content":"Hello"}]}'`;
   const tab = (k, label) => h('button', {
-    onClick: () => setExample(k),
+    key: k, onClick: () => setExample(k),
     className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
       (example === k ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
   }, label);
-  return h('div', { className: 'max-w-3xl space-y-4' },
-    h('div', { className: 'frame p-4 flex items-center justify-between' },
-      h('div', { className: 'flex items-center gap-2.5 min-w-0' },
-        h('span', { className: 'w-2 h-2 rounded-full shrink-0 ' + dot }),
-        h('span', { className: 'text-[14px] text-zinc-100' }, 'GLM-5.3-Flash'),
-        h('code', { className: 'text-[11px] text-zinc-500 truncate' }, id),
-      ),
-      h('div', { className: 'text-[11px] text-zinc-500 shrink-0' },
-        status === 'online' ? ((ctx ? Math.round(ctx / 1024) + 'k context · ' : '') + 'OpenAI-compatible') : status),
-    ),
+  const createKey = () => {
+    try { sessionStorage.setItem(KEY_PRESET, 'inference'); } catch {}
+    window.location.hash = 'apikeys';
+  };
+  const modelSelect = models && models.length > 0 && h(PlatinumSelect, {
+    value: id, onChange: e => setSelected(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Model',
+  }, models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)));
+
+  return h('div', { className: 'max-w-5xl space-y-6' },
+    // Models
+    h('div', null,
+      h('div', { className: 'flex items-baseline justify-between gap-3 mb-2 flex-wrap' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Models'),
+        h('div', { className: 'text-[11px] text-zinc-500' }, 'Zero data retention on every request · price per 1M tokens')),
+      models == null
+        ? h('div', { className: 'frame divide-y divide-zinc-900' }, [0, 1].map(i => h('div', { key: i, className: 'px-4 py-4 fade-in' }, SkelLine(i ? 180 : 240))))
+        : models.length === 0
+          ? h('div', { className: 'frame p-4 text-[13px] text-zinc-500' }, 'No models are available right now.')
+          : h('div', { className: 'frame divide-y divide-zinc-900' }, models.map(m => h(InferenceModelRow, { key: m.id, m })))),
+    // Usage
     h('div', null,
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Usage · last 30 days'),
       h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame' },
-        h(BillingStat, { label: 'Input tokens',  value: uReady ? inTok.toLocaleString() : null }),
-        h(BillingStat, { label: 'Output tokens', value: uReady ? outTok.toLocaleString() : null }),
-        h(BillingStat, { label: 'Total tokens',  value: uReady ? (inTok + outTok).toLocaleString() : null }),
-        h(BillingStat, { label: 'Cost',          value: uReady ? '$' + costUsd.toFixed(4) : null, tone: 'text-brand-400' }),
-      ),
-    ),
+        h(BillingStat, { label: 'Requests', value: usage ? totals.requests.toLocaleString() : null }),
+        h(BillingStat, { label: 'Input tokens', value: usage ? totals.input.toLocaleString() : null }),
+        h(BillingStat, { label: 'Output tokens', value: usage ? totals.output.toLocaleString() : null }),
+        h(BillingStat, { label: 'Cost', value: usage ? fmtCost(totals.cost) : null, tone: 'text-brand-400' })),
+      usage?.models?.length > 1 && h('div', { className: 'frame mt-2 divide-y divide-zinc-900' },
+        usage.models.map(u => h('div', { key: u.model, className: 'flex items-center justify-between gap-3 px-4 py-2 text-[12px]' },
+          h('span', { className: 'text-zinc-300 truncate' }, nameOf(u.model)),
+          h('span', { className: 'text-zinc-500 tabular-nums shrink-0' },
+            `${u.requests.toLocaleString()} req · ${(u.input_tokens + u.cached_input_tokens + u.output_tokens).toLocaleString()} tok · `,
+            h('span', { className: 'text-zinc-300' }, fmtCost(u.cost_usd))))))),
+    // Quickstart
     h('div', { className: 'frame p-4' },
-      h('div', { className: 'flex items-center justify-between mb-2' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Quickstart'),
+      h('div', { className: 'flex items-center justify-between gap-3 mb-3 flex-wrap' },
+        h('div', { className: 'flex items-center gap-3 flex-wrap' },
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Quickstart'),
+          modelSelect),
         h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
-          tab('py', 'python'), tab('js', 'js / ts'), tab('curl', 'curl')),
-      ),
-      h(CodeBlock, { code: example === 'py' ? py : example === 'js' ? js : curl, lang: example === 'py' ? 'python' : example }),
-      h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
-        'Needs a key with the ', h('code', { className: 'text-zinc-400' }, 'inference'), ' scope — create one in ',
-        h('a', { href: '#apikeys', className: 'text-zinc-400 hover:text-zinc-200' }, 'API Keys'),
-        '. Token usage shows in ',
-        h('a', { href: '#billing', className: 'text-zinc-400 hover:text-zinc-200' }, 'Billing'), '.'),
-    ),
+          tab('py', 'python'), tab('ts', 'typescript'), tab('curl', 'curl'))),
+      h(CodeBlock, { code: example === 'py' ? py : example === 'ts' ? ts : curl, lang: example === 'py' ? 'python' : example === 'ts' ? 'ts' : 'bash' }),
+      h('div', { className: 'flex items-center justify-between gap-3 mt-3 flex-wrap' },
+        h('div', { className: 'text-[11px] text-zinc-500' },
+          'OpenAI-compatible: any OpenAI SDK works with this base URL. Needs a key with the ',
+          h('code', { className: 'text-zinc-400' }, 'inference'), ' scope.'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: createKey }, 'Create an inference key'))),
+    // Playground
+    // Metering is written just after the response ends: refetch a moment later.
+    models && models.length > 0 && h(InferencePlayground, { models, model: id, onModel: setSelected, onRan: () => setTimeout(() => setUsageTick(t => t + 1), 1500) }),
+  );
+}
+
+function InferenceModelRow({ m }) {
+  const p = m.pricing || {};
+  const efforts = m.reasoning_efforts || [];
+  const vision = (m.modalities?.input || []).includes('image');
+  const chip = (text, title) => h('span', { title, className: 'text-[10px] uppercase tracking-wider text-zinc-400 border border-zinc-800 px-1.5 py-0.5' }, text);
+  // Label above value, fixed columns: the five numbers line up row to row.
+  const cell = (label, value) => h('div', { className: 'min-w-0' },
+    h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap' }, label),
+    h('div', { className: 'text-[13px] text-zinc-200 tabular-nums mt-0.5' }, value));
+  return h('div', { className: 'px-4 py-3.5 grid gap-3 lg:grid-cols-[minmax(0,15rem)_1fr_auto] lg:items-center' },
+    h('div', { className: 'min-w-0' },
+      h('div', { className: 'text-[14px] text-zinc-100 truncate' }, m.name || m.id),
+      h('div', { className: 'flex items-center gap-1.5 min-w-0' },
+        h('code', { className: 'text-[11px] text-zinc-500 truncate' }, m.id),
+        h(CopyButton, { value: m.id, label: 'copy' }))),
+    h('div', { className: 'grid grid-cols-3 sm:grid-cols-5 gap-x-4 gap-y-2' },
+      cell('Context', fmtTokens(m.context_length || 0)),
+      cell('Max out', fmtTokens(m.max_output_tokens || 0)),
+      cell('Input', fmtPrice(p.input || 0)),
+      cell('Cached', fmtPrice(p.cached_input || 0)),
+      cell('Output', fmtPrice(p.output || 0))),
+    h('div', { className: 'flex flex-wrap items-center gap-1.5 lg:justify-end' },
+      m.zdr && chip('ZDR', 'Zero data retention: prompts and outputs are never stored or used for training'),
+      chip('Tools'),
+      vision && chip('Vision'),
+      efforts.length > 0 && chip('Reasoning', 'reasoning_effort: ' + efforts.join(', '))),
+  );
+}
+
+// Try a model in the browser. Same-origin /v1 with the session cookie, streamed;
+// the usage chunk carries Platinum's price for the request (usage.cost, USD).
+function InferencePlayground({ models, model, onModel, onRan }) {
+  const [prompt, setPrompt] = useState('Explain what a microVM is in two sentences.');
+  const [out, setOut] = useState('');
+  const [reasoning, setReasoning] = useState('');
+  const [stats, setStats] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const ctl = useRef(null);
+  const run = async () => {
+    if (busy || !prompt.trim()) return;
+    setBusy(true); setOut(''); setReasoning(''); setStats(null); setErr('');
+    const started = performance.now();
+    let first = null;
+    ctl.current = new AbortController();
+    try {
+      const r = await fetch(API + '/v1/inference/chat/completions', {
+        method: 'POST', credentials: 'include', signal: ctl.current.signal,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: prompt }] }),
+      });
+      if (!r.ok || !r.body) {
+        const t = await r.text().catch(() => '');
+        let msg = t; try { const j = JSON.parse(t); msg = j?.error?.message || j?.error || t; } catch {}
+        throw new Error(msg || `HTTP ${r.status}`);
+      }
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+          const data = ev.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('');
+          if (!data || data === '[DONE]') continue;
+          let j; try { j = JSON.parse(data); } catch { continue; }
+          const d = j.choices?.[0]?.delta || {};
+          if (d.reasoning_content || d.reasoning) setReasoning(x => x + (d.reasoning_content || d.reasoning));
+          if (d.content) { if (first == null) first = performance.now(); setOut(x => x + d.content); }
+          if (j.usage) setStats({ usage: j.usage, ttft: first == null ? null : first - started, total: performance.now() - started });
+        }
+      }
+    } catch (e) {
+      if (e?.name !== 'AbortError') setErr(String(e?.message || e));
+    } finally { setBusy(false); ctl.current = null; onRan?.(); }
+  };
+  const u = stats?.usage;
+  return h('div', { className: 'frame p-4' },
+    h('div', { className: 'flex items-center justify-between gap-3 mb-3 flex-wrap' },
+      h('div', { className: 'flex items-center gap-3 flex-wrap' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Playground'),
+        h(PlatinumSelect, { value: model, onChange: e => onModel(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Playground model' },
+          models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)))),
+      h('div', { className: 'text-[11px] text-zinc-500' }, 'Billed to this organization at the model price.')),
+    h('textarea', {
+      value: prompt, onChange: e => setPrompt(e.target.value), rows: 3, 'aria-label': 'Prompt',
+      onKeyDown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) run(); },
+      className: 'input', style: { resize: 'vertical' },
+    }),
+    h('div', { className: 'flex items-center justify-between gap-3 mt-2 flex-wrap' },
+      h('div', { className: 'text-[11px] text-zinc-600' }, '⌘/Ctrl + Enter to send'),
+      busy
+        ? h('button', { className: 'btn-ghost text-[12px]', onClick: () => ctl.current?.abort() }, 'Stop')
+        : h('button', { className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
+    err && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err),
+    reasoning && h('details', { className: 'mt-3' },
+      h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
+      h('pre', { className: 'mt-2 text-[12px] text-zinc-500 whitespace-pre-wrap' }, reasoning)),
+    (out || busy) && h('pre', { className: 'mt-3 frame bg-black text-[13px] text-zinc-200 px-3 py-2 whitespace-pre-wrap min-h-[3rem]', 'aria-live': 'polite' },
+      out || h('span', { className: 'text-zinc-600' }, busy ? 'Thinking…' : '')),
+    u && h('div', { className: 'mt-2 text-[11px] text-zinc-500 tabular-nums' },
+      `${u.prompt_tokens?.toLocaleString?.() ?? 0} in · ${u.completion_tokens?.toLocaleString?.() ?? 0} out`,
+      stats.ttft != null ? ` · first token ${(stats.ttft / 1000).toFixed(1)} s` : '',
+      ` · ${(stats.total / 1000).toFixed(1)} s`,
+      typeof u.cost === 'number' ? ' · ' : '', typeof u.cost === 'number' && h('span', { className: 'text-zinc-300' }, fmtCost(u.cost))),
   );
 }
 
@@ -1775,9 +1927,10 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // a deployment with the runtime off still advertised the tab and every
     // create behind it answered 501 runtime_not_enabled.
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
-    // LLM inference (flags.inference_enabled → me.features.inferenceEnabled). Its
-    // own section so it reads as a distinct capability; hidden entirely when off.
-    ...(me?.features?.inferenceEnabled ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
+    // LLM inference. Its own section so it reads as a distinct capability.
+    // Shown to every org: one without access (me.features.namedInferenceEnabled)
+    // gets the early-access state, so the product is discoverable.
+    ...(me ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -7926,11 +8079,12 @@ function fmtRel(x) {
 
 // Create-API-Key flow — a right Drawer with Name / Expires / Permissions, then a
 // one-time token reveal. Composes Drawer + Field + Segmented + Callout + Badge.
-function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
-  const [name, setName] = useState('');
+function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
+  // `preset` ('inference'): one resource at read + write, named after it.
+  const [name, setName] = useState(preset || '');
   const [expires, setExpires] = useState('');
-  const [mode, setMode] = useState('full');    // 'full' | 'read' | 'custom'
-  const [matrix, setMatrix] = useState({});      // { [resKey]: 'none' | 'read' | 'write' }
+  const [mode, setMode] = useState(preset ? 'custom' : 'full');    // 'full' | 'read' | 'custom'
+  const [matrix, setMatrix] = useState(preset ? { [preset]: 'write' } : {});      // { [resKey]: 'none' | 'read' | 'write' }
   const [extra, setExtra] = useState({});        // { [resKey]: { use: bool } } — actions off the ladder
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -8087,6 +8241,13 @@ function ApiKeys({ api, me, authedAt }) {
   const [orgs, setOrgs] = useState([]);
   const [resources, setResources] = useState(DEFAULT_SCOPE_RESOURCES);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [keyPreset, setKeyPreset] = useState(null);
+  // A handoff from another tab (Inference → "Create an inference key").
+  useEffect(() => {
+    let preset = null;
+    try { preset = sessionStorage.getItem(KEY_PRESET); sessionStorage.removeItem(KEY_PRESET); } catch {}
+    if (preset) { setKeyPreset(preset); setDrawerOpen(true); }
+  }, []);
   const [tab, setTab] = useState('active');   // 'active' | 'revoked'
 
   const refreshKeys = useCallback(() => {
@@ -8145,7 +8306,7 @@ function ApiKeys({ api, me, authedAt }) {
       keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
     ),
 
-    drawerOpen && h(CreateKeyDrawer, { api, resources, onClose: () => setDrawerOpen(false), onCreated: refreshKeys }),
+    drawerOpen && h(CreateKeyDrawer, { api, resources, preset: keyPreset, onClose: () => { setDrawerOpen(false); setKeyPreset(null); }, onCreated: refreshKeys }),
   );
 }
 
@@ -9143,7 +9304,7 @@ const TAB_META = {
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
-  inference:    ['Inference',    'Run GLM-5.3 over an OpenAI-compatible API.'],
+  inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -9744,12 +9905,11 @@ function App() {
     }
   }
   else if (tab === 'inference') {
-    // Flag-gated like #apps/#workers/#volumes, same pre-probe `!me` guard.
+    // Same pre-probe `!me` guard as #apps/#workers/#volumes.
     if (!me) {
       body = null;
-    } else if (!me.features?.inferenceEnabled) {
-      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
-      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Inference is not enabled for this organization.');
+    } else if (!me.features?.namedInferenceEnabled) {
+      body = h(InferenceEarlyAccess);
     } else {
       body = h(Inference, { api, authedAt });
     }

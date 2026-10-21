@@ -145,6 +145,20 @@ dbTest('a named model meters per-1M-token rows at its own price', async () => {
   expect(Number(after?.accrued_micros) - Number(before?.accrued_micros ?? 0)).toBe(6);
 });
 
+// The dashboard's per-model usage reads the same rows the meter just wrote.
+dbTest('GET /usage reports per-model tokens, requests and cost', async () => {
+  const res = await app.request('/v1/inference/usage?days=7');
+  expect(res.status).toBe(200);
+  const body = await res.json() as any;
+  expect(body.days).toBe(7);
+  const ds = body.models.find((m: any) => m.model === 'deepseek-v4.1-flash');
+  // One named-model request above: 11 in at $0.15/M, 7 out at $0.60/M.
+  expect(ds).toMatchObject({ requests: 1, input_tokens: 11, cached_input_tokens: 0, output_tokens: 7 });
+  expect(ds.cost_usd).toBeCloseTo((11 * 0.15 + 7 * 0.6) / 1e6, 9);
+  // GPU-box tokens (per-token classes) are reported under their model too.
+  expect(body.models.find((m: any) => m.model === 'm')?.input_tokens).toBeGreaterThan(0);
+});
+
 // Priced tokens and an empty wallet in an enforced org: refused before the
 // provider is asked, with the same 402 the sandbox create path returns. It used
 // to be served and debited below zero.

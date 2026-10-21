@@ -39,6 +39,8 @@ import { creditGateBlockReason } from '../billingGate';
 import { namedInferenceAllowed } from '../config';
 import { suspendedResponse } from '../orgSuspension';
 import { captureMessage } from '../observability';
+import { sql } from 'drizzle-orm';
+import { usageMicros } from '../usageSource';
 import { chargeMicros } from '../meterCharge';
 import {
   costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest,
@@ -603,8 +605,43 @@ async function listModels(c: any): Promise<Response> {
   return c.json({ object: 'list', data: [...box, ...named] });
 }
 
+type ModelUsage = { model: string; requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
+
+/**
+ * The org's inference usage per model over the last `days` (1–90, default 30):
+ * tokens, requests and cost, from the same billing_events rows and µ$
+ * expression every usage reader sums. One request writes one row per token
+ * class, so requests = the larger of its input and output row counts.
+ */
+export async function inferenceUsage(orgId: string, days: number): Promise<{ days: number; models: ModelUsage[] }> {
+  const since = new Date(Date.now() - days * 86_400_000).toISOString();
+  const rows = await db.execute(sql`
+    SELECT COALESCE(storage_tier, 'unknown') AS model, size_class,
+           SUM(quantity)::float8 AS q, SUM(${usageMicros()})::float8 AS micros, COUNT(*)::int AS n
+      FROM billing_events
+     WHERE org_id = ${orgId} AND event_type = 'inference.tokens' AND ts >= ${since}::timestamptz
+     GROUP BY 1, 2`) as unknown as Array<{ model: string; size_class: string; q: number; micros: number; n: number }>;
+  const by = new Map<string, ModelUsage & { inRows: number; outRows: number }>();
+  for (const r of rows) {
+    const m = by.get(r.model) ?? { model: r.model, requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0, inRows: 0, outRows: 0 };
+    const cls = r.size_class.replace(/_mtok$/, '_tokens');
+    if (cls === 'input_tokens') { m.input_tokens += Number(r.q); m.inRows += r.n; }
+    else if (cls === 'cached_input_tokens') m.cached_input_tokens += Number(r.q);
+    else if (cls === 'output_tokens') { m.output_tokens += Number(r.q); m.outRows += r.n; }
+    m.cost_usd += Number(r.micros) / 1e6;
+    by.set(r.model, m);
+  }
+  const models = [...by.values()].map(({ inRows, outRows, ...m }) => ({ ...m, requests: Math.max(inRows, outRows), cost_usd: Number(m.cost_usd.toFixed(9)) }))
+    .sort((a, b) => b.cost_usd - a.cost_usd);
+  return { days, models };
+}
+
 export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/models', (c) => listModels(c))
+  .get('/usage', async (c) => {
+    const days = Math.min(90, Math.max(1, Math.floor(Number(c.req.query('days'))) || 30));
+    return c.json(await inferenceUsage(c.get('auth').orgId, days));
+  })
   .all('/*', async (c) => {
     const auth = c.get('auth');
     if (c.req.method === 'POST' && c.req.path.endsWith('/chat/completions')) {
