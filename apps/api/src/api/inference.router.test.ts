@@ -19,18 +19,22 @@ function fakeUpstream(name: string) {
     hits.push({ upstream: name, headers: req.headers, body });
     const mode = plan[name] ?? 'ok';
     if (mode === 'hang') { await Bun.sleep(1_000); return new Response('late', { headers: { 'content-type': 'text/event-stream' } }); }
-    if (typeof mode === 'number') return Response.json({ error: { message: `${name} says ${mode}`, code: mode } }, { status: mode });
+    if (typeof mode === 'number') return Response.json({ error: { message: `${name} says ${mode}`, code: mode, metadata: { provider_name: 'SomeHost' } } }, { status: mode });
     if (mode === 'frame429') {
       return new Response(`: keepalive\n\ndata: ${JSON.stringify({ error: { message: 'busy', code: 429 } })}\n\n`,
         { headers: { 'content-type': 'text/event-stream' } });
     }
     const upstreamUsage = name === 'openrouter' ? { ...usage, cost: 0.123, is_byok: false } : usage;
+    // What real upstreams add: their own ids, fingerprints, provider fields,
+    // native finish reasons, and (OpenRouter) a processing comment.
+    const tag = { id: `gen-${name}-1`, system_fingerprint: `fp_${name}`, provider: 'SomeHost' };
     if (!body.stream) {
-      return Response.json({ id: 'x', model: body.model, provider: 'SomeHost', choices: [{ message: { content: 'hi' } }], usage: upstreamUsage });
+      return Response.json({ ...tag, model: body.model, choices: [{ message: { content: 'hi' }, native_finish_reason: 'stop' }], usage: upstreamUsage });
     }
     const frames = [
-      `data: ${JSON.stringify({ model: body.model, provider: 'SomeHost', choices: [{ delta: { content: 'hi' } }] })}\n\n`,
-      `data: ${JSON.stringify({ model: body.model, choices: [], usage: upstreamUsage })}\n\n`,
+      ...(name === 'openrouter' ? [': OPENROUTER PROCESSING\n\n'] : []),
+      `data: ${JSON.stringify({ ...tag, model: body.model, choices: [{ delta: { content: 'hi' } }] })}\n\n`,
+      `data: ${JSON.stringify({ ...tag, model: body.model, choices: [], usage: upstreamUsage })}\n\n`,
       'data: [DONE]\n\n',
     ];
     if (mode === 'split') {
@@ -118,7 +122,7 @@ test('every upstream failing returns the last status in the OpenAI error shape',
   expect(res.status).toBe(429);
   const j = await res.json() as any;
   expect(j.error.type).toBe('rate_limit_error');
-  expect(j.error.message).toBe('openrouter says 429');
+  expect(j.error.message).toBe('The model is busy. Retry shortly.');
 });
 
 test('a 400 is about the request: it reaches the caller without trying another upstream', async () => {
@@ -136,10 +140,11 @@ test('an error as the first stream frame fails over; the relayed stream carries 
   expect(hits[1]!.body.stream_options).toEqual({ include_usage: true });
   const text = await res.text();
   const frames = text.split('\n\n').filter(Boolean);
-  expect(frames).toEqual([
-    `data: ${JSON.stringify({ model: 'deepseek-v4.1-flash', choices: [{ delta: { content: 'hi' } }] })}`,
-    'data: [DONE]',
-  ]);
+  expect(frames).toHaveLength(2);
+  const first = JSON.parse(frames[0]!.slice(6));
+  expect(first).toMatchObject({ model: 'deepseek-v4.1-flash', choices: [{ delta: { content: 'hi' } }] });
+  expect(first.id).toMatch(/^chatcmpl-/);
+  expect(frames[1]).toBe('data: [DONE]');
 });
 
 test('a stream that asked for usage gets it, priced by Platinum', async () => {
@@ -232,4 +237,31 @@ test('an org without the inference override cannot reach the named models (no fr
   expect(hits).toEqual([]);
   const models = await (await member.request('/v1/inference/models')).json() as any;
   expect(models.data.map((m: any) => m.id)).not.toContain('deepseek-v4.1-flash');
+});
+
+// Nothing a caller receives may name or fingerprint the upstream.
+const VENDOR_TRACE = /openrouter|morph|zen|somehost|gen-|fp_|native_finish_reason|"provider"/i;
+
+test('no upstream identity reaches the caller: ids, fingerprints, provider fields, comments, error metadata', async () => {
+  for (const [route, setup] of [['morph', {}], ['zen', { morph: 429 }], ['openrouter', { morph: 503, zen: 402 }]] as const) {
+    for (const stream of [false, true]) {
+      plan = { ...setup } as any;
+      const res = await chat({ model: 'glm-5.3-flash', stream, stream_options: stream ? { include_usage: true } : undefined });
+      const text = await res.text();
+      expect(res.status).toBe(200);
+      expect(text).not.toMatch(VENDOR_TRACE);
+      expect(text).toContain('chatcmpl-');
+      if (stream && route === 'openrouter') expect(text).toContain(': keepalive');
+    }
+  }
+  plan = { morph: 503, zen: 402, openrouter: 403 };
+  const failed = await chat({ model: 'glm-5.3-flash' });
+  expect(failed.status).toBe(503);
+  expect(await failed.text()).not.toMatch(VENDOR_TRACE);
+  plan = { morph: 400 };
+  const bad = await chat({ model: 'glm-5.3-flash' });
+  expect(bad.status).toBe(400);
+  const badText = await bad.text();
+  expect(badText).not.toMatch(VENDOR_TRACE);
+  expect(JSON.parse(badText).error.message).toBe('the provider says 400');
 });

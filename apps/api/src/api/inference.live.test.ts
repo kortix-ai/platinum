@@ -14,6 +14,8 @@ const KEY = process.env.PT_INFERENCE_LIVE_KEY ?? '';
 const live = Boolean(URL_ && KEY);
 const auth = { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' };
 const T = 180_000;
+// Nothing a caller receives may name or fingerprint an upstream.
+const VENDOR_TRACE = /openrouter|morph|opencode|\bzen\b|deepinfra|fireworks|together|\bgen-|native_finish_reason|"provider"/i;
 
 const post = (body: Record<string, unknown>, signal?: AbortSignal) =>
   fetch(`${URL_}/chat/completions`, { method: 'POST', headers: auth, body: JSON.stringify(body), signal });
@@ -27,6 +29,7 @@ function expectedCost(modelId: string, usage: any): number {
 
 async function sse(res: Response): Promise<any[]> {
   const text = await res.text();
+  expect(text).not.toMatch(VENDOR_TRACE);
   const events = text.split(/\r?\n\r?\n/).filter((e) => e.startsWith('data:'));
   expect(events.at(-1)?.trim()).toBe('data: [DONE]');
   return events.slice(0, -1).map((e) => JSON.parse(e.slice(5)));
@@ -70,7 +73,8 @@ describe.skipIf(!live)('Platinum inference, live', () => {
         expect(res.status).toBe(200);
         const j = await res.json() as any;
         expect(j.model).toBe(model.id);
-        expect(j.provider).toBeUndefined();
+        expect(j.id).toMatch(/^chatcmpl-/);
+        expect(JSON.stringify(j)).not.toMatch(VENDOR_TRACE);
         expect(j.choices[0].message.content).toContain('4');
         expect(j.usage.cost).toBeCloseTo(expectedCost(model.id, j.usage), 10);
       }, T);

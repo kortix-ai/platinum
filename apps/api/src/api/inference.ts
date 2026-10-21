@@ -332,10 +332,26 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 }
 
 /** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
-function rewriteObject(j: any, model: InferenceModel, req: UpstreamRequest): Settled | null {
+// Upstream names that must never reach a caller. Platinum Inference is the
+// provider; which vendor served a request is internal (logged, never returned).
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform)\b/gi;
+export const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
+
+/**
+ * One response object as the caller sees it: Platinum's response id, the
+ * public model id, Platinum's price, and nothing that names the upstream
+ * (provider fields, upstream ids and fingerprints, error metadata).
+ */
+function rewriteObject(j: any, model: InferenceModel, req: UpstreamRequest, responseId: string): Settled | null {
   if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
   if ('model' in j) j.model = model.id;
-  delete j.provider;
+  if ('id' in j) j.id = responseId;
+  delete j.provider; delete j.system_fingerprint;
+  if (Array.isArray(j.choices)) for (const choice of j.choices) if (choice && typeof choice === 'object') delete choice.native_finish_reason;
+  if (j.error && typeof j.error === 'object') {
+    delete j.error.metadata;
+    if (typeof j.error.message === 'string') j.error.message = scrubUpstreamNames(j.error.message);
+  }
   return j.usage && typeof j.usage === 'object' ? settleUsage(j.usage, model, req) : null;
 }
 
@@ -402,7 +418,7 @@ async function peekFirstFrame(reader: Reader, signal: AbortSignal):
  */
 function relayStream(reader: Reader, peeked: Uint8Array[],
   pending: Promise<ReadResult> | null, stripUsage: boolean,
-  model: InferenceModel, req: UpstreamRequest, onSettled: (s: Settled) => void): ReadableStream<Uint8Array> {
+  model: InferenceModel, req: UpstreamRequest, responseId: string, onSettled: (s: Settled) => void): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   const SEP = /\r?\n\r?\n/;
@@ -419,13 +435,16 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
   const rewrite = (event: string): string | null => {
     const lines = event.split(/\r?\n/);
     const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
-    if (!data || data === '[DONE]') return event;
+    // Upstream SSE comments can name the upstream (": OPENROUTER PROCESSING"):
+    // a comment-only event becomes a neutral keepalive.
+    if (!data) return ': keepalive';
+    if (data === '[DONE]') return 'data: [DONE]';
     let j: any;
     try { j = JSON.parse(data); } catch { return event; }
-    const s = rewriteObject(j, model, req);
+    const s = rewriteObject(j, model, req, responseId);
     if (s) settled = s;
     if (stripUsage && j?.usage && Array.isArray(j.choices) && j.choices.length === 0) return null;
-    return [...lines.filter((l) => !l.startsWith('data:')), `data: ${JSON.stringify(j)}`].join('\n');
+    return `data: ${JSON.stringify(j)}`;
   };
   // Returns whether anything was enqueued.
   const push = (ctrl: ReadableStreamDefaultController<Uint8Array>, chunk: string, final: boolean): boolean => {
@@ -483,18 +502,30 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
 }
 
 /** The upstream's error message without its identity, in the OpenAI error shape. */
-function errorBody(status: number, raw: string): string {
-  let message = raw.slice(0, 2_000);
-  try {
-    const j = JSON.parse(raw) as any;
-    const m = j?.error?.message ?? j?.message ?? j?.error;
-    if (typeof m === 'string') message = m;
-  } catch { /* not JSON: keep the text */ }
-  return JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : 'upstream_error', code: status } });
+/**
+ * The caller's error, in the OpenAI shape. A request error (400/413/422) keeps
+ * the upstream's explanation — the caller needs it (e.g. context_length_exceeded)
+ * — with upstream names scrubbed. Anything else is Platinum's own message.
+ */
+function errorBody(status: number, raw: string, requestError = false): string {
+  let message: string;
+  if (requestError) {
+    message = raw.slice(0, 2_000);
+    try {
+      const j = JSON.parse(raw) as any;
+      const m = j?.error?.message ?? j?.message ?? j?.error;
+      if (typeof m === 'string') message = m;
+    } catch { /* not JSON: keep the text */ }
+    message = scrubUpstreamNames(message);
+  } else {
+    message = status === 429 ? 'The model is busy. Retry shortly.' : 'The model is temporarily unavailable. Retry shortly.';
+  }
+  return JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : requestError ? 'invalid_request_error' : 'upstream_error', code: status } });
 }
 
 async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Record<string, any>): Promise<Response> {
   const stream = body.stream === true;
+  const responseId = `chatcmpl-${ulid().toLowerCase()}`;
   const stripUsage = stream && body.stream_options?.include_usage !== true;
   const payload = stream ? { ...body, stream_options: { ...(body.stream_options ?? {}), include_usage: true } } : body;
   const session = c.req.header('x-platinum-session') || `${auth.orgId}:${auth.userId ?? 'key'}`;
@@ -534,7 +565,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       if (!FAILOVER_STATUS(res.status)) {
-        return new Response(errorBody(res.status, text), { status: res.status, headers: { 'content-type': 'application/json' } });
+        return new Response(errorBody(res.status, text, true), { status: res.status, headers: { 'content-type': 'application/json' } });
       }
       last = { status: res.status, body: text };
       console.warn(`[inference] ${model.id} upstream=${req.upstream} status=${res.status}, failing over`);
@@ -550,7 +581,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
         console.warn(`[inference] ${model.id} upstream=${req.upstream} error frame ${peek.error.status}, failing over`);
         continue;
       }
-      const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req,
+      const out = relayStream(reader, peek.read, peek.pending, stripUsage, model, req, responseId,
         (s) => meterRouted(orgId, userId, model, req, s, attempts));
       return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
     }
@@ -564,11 +595,14 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       last = { status: Number(j.error.code) >= 400 ? Number(j.error.code) : 502, body: text };
       continue;
     }
-    const s = rewriteObject(j, model, req);
+    const s = rewriteObject(j, model, req, responseId);
     if (s) meterRouted(orgId, userId, model, req, s, attempts);
     return c.json(j, 200);
   }
-  return new Response(errorBody(last.status, last.body), { status: last.status, headers: { 'content-type': 'application/json' } });
+  // 401/402/403/404 from an upstream are Platinum's own credential or balance
+  // problems, never the caller's: they surface as 503.
+  const status = last.status === 429 ? 429 : last.status >= 500 ? last.status : 503;
+  return new Response(errorBody(status, last.body), { status, headers: { 'content-type': 'application/json' } });
 }
 
 /** OpenAI's model list: the named models, then whatever the GPU box serves. */
