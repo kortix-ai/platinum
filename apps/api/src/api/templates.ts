@@ -25,6 +25,7 @@ import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
+import { buildPathError } from '../buildPaths';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
 import { GENERAL_POOL } from '../hostPools';
@@ -1100,7 +1101,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
-      dockerfile:      z.string().min(1).max(256).default('Dockerfile'),
+      // Inside the uploaded context, never a ../ or absolute path (LM1, buildPaths.ts).
+      dockerfile:      z.string().min(1).max(256).default('Dockerfile').superRefine((v, ctx) => {
+        const e = buildPathError(v);
+        if (e) ctx.addIssue({ code: z.ZodIssueCode.custom, message: e });
+      }),
       // Auto-size (omit → host sizes from the built image) is paired with the
       // host-agent that understands --size-mb auto; until that host roll ships,
       // keep the safe default so an omitted size never reaches an old host as 0.
@@ -1196,6 +1201,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
       region:          z.string().min(1).max(64).optional(),
+    }).superRefine((b, ctx) => {
+      // LM1 (buildPaths.ts): the subdir, and the dockerfile RELATIVE TO it, must
+      // stay inside the clone. `../../Dockerfile` from a monorepo package is fine.
+      const sub = b.subdir ? buildPathError(b.subdir) : null;
+      if (sub) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['subdir'], message: sub });
+      const df = b.dockerfile ? buildPathError(b.dockerfile, sub ? '' : b.subdir ?? '') : null;
+      if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
 
     const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);

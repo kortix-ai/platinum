@@ -184,6 +184,19 @@ func verifyRuntimeCapabilities() error {
 			"check `nft list ruleset`. PT_GUEST_INPUT=audit does NOT bypass this gate: it only downgrades the drop to a counter", err)
 	}
 
+	// 2a''. Template-build egress isolation (H4). A build runs podman with
+	//       --network=host (to dodge the netavark bridge race), so a RUN step
+	//       could reach cloud metadata, the agent's own ports, a private
+	//       database and co-resident guests. pt_build_out drops build-cgroup-
+	//       originated traffic to anything internal while keeping public egress
+	//       + DNS. NOT schedulability-gating and a no-op without pt-builds.slice:
+	//       a build already ran with full host egress before this chain existed,
+	//       so a failure here is no worse than yesterday and must not quarantine
+	//       the host. See buildguard.go.
+	if err := ensureBuildGuard(); err != nil {
+		log.Printf("[host-agent] WARN build egress guard not installed (builds keep host-netns egress): %v", err)
+	}
+
 	// 2c. /dev must actually BE a devtmpfs mount — not shadowed by a leaked bind
 	//     or replaced by another filesystem. The template builder (template-from-
 	//     docker.sh) `mount --bind /dev "$rfs/dev"` inside the host root mount

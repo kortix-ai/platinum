@@ -668,6 +668,18 @@ func parseElem(raw json.RawMessage) (Elem, bool) {
 	return Elem{}, false
 }
 
+// HasChain reports whether a chain of this name exists in the document, base
+// chain or not. Used by the build-egress glue to tear down a stale chain on a
+// host that no longer has the build slice.
+func (d *Doc) HasChain(name string) bool {
+	for _, it := range d.Nftables {
+		if it.Chain != nil && it.Chain.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // chainSpec reports a base chain's hook and priority.
 func (d *Doc) chainSpec(name string) (hook string, prio int, exists, isBase bool) {
 	for _, it := range d.Nftables {

@@ -638,11 +638,17 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if df == "" {
 		df = "Dockerfile"
 	}
+	// LM1: the Dockerfile must be a file INSIDE the extracted context — not a
+	// `..` escape, not a symlink the tarball carries to a host path (buildpath.go).
+	dfPath, err := resolveBuildPath(ctxDir, df, "dockerfile")
+	if err != nil {
+		return err.Error(), err
+	}
 
 	// buildah 1.33 (podman 4.9.3, newest on noble) cannot parse Dockerfile
 	// heredocs; expand them into real context files first. No-op when the
 	// Dockerfile has none. See heredoc.go.
-	if n, e := expandHeredocs(filepath.Join(ctxDir, df), ctxDir); e != nil {
+	if n, e := expandHeredocs(dfPath, ctxDir); e != nil {
 		return "", fmt.Errorf("dockerfile heredoc: %w", e)
 	} else if n {
 		log.Printf("[host-agent] context-build: expanded Dockerfile heredocs for %s", templateID)
@@ -655,7 +661,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, ctxDir)...))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
@@ -770,12 +776,14 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		_, _ = runLowPrioBuild(lowPrioBuildCommand("git", "-C", repoDir, "remote", "set-url", "origin", repo))
 	}
 
-	// Build context = repo root, or a subdir for monorepos. Guard against ../ escape.
+	// Build context = repo root, or a subdir for monorepos. Guard against an
+	// escape, lexical (../) or through a symlink the repo itself ships
+	// (buildpath.go): the lexical check alone let a committed symlink through.
 	appDir := repoDir
 	if subdir != "" {
-		appDir = filepath.Join(repoDir, subdir)
-		if rel, rerr := filepath.Rel(repoDir, appDir); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return logs, fmt.Errorf("subdir escapes repo: %s", subdir)
+		var rerr error
+		if appDir, rerr = resolveBuildPath(repoDir, subdir, "subdir"); rerr != nil {
+			return logs, fmt.Errorf("subdir escapes repo: %w", rerr)
 		}
 		if st, serr := os.Stat(appDir); serr != nil || !st.IsDir() {
 			return logs, fmt.Errorf("subdir not found in repo: %s", subdir)
@@ -788,7 +796,13 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if df == "" {
 		df = "Dockerfile"
 	}
-	dfPath := filepath.Join(appDir, df)
+	// LM1: relative to the subdir as before (so `../../Dockerfile` from a
+	// monorepo package still reaches the repo root), but it must land inside
+	// the clone, and not through a symlink to a host path.
+	dfPath, derr := resolveBuildPath(repoDir, filepath.Join(subdir, df), "dockerfile")
+	if derr != nil {
+		return logs, derr
+	}
 	// A repo-provided Dockerfile in a monorepo SUBDIR almost always references
 	// paths from the REPO ROOT (e.g. `COPY apps/web/.next/standalone ./`, `COPY
 	// LICENSE /`), the way `docker build -f apps/web/Dockerfile .` works. So a

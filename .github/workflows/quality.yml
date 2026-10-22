@@ -325,6 +325,14 @@ jobs:
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/l2iso.nft
       - name: check the agent-generated guest-to-host input ruleset
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/guestinput.nft
+      - name: check the agent-generated template-build egress ruleset
+        # pt_build_out matches `socket cgroupv2 ... "pt-builds.slice"`, which nft
+        # resolves to a cgroup id even under --check, so the slice cgroup has to
+        # exist on the runner. On a live host it is the systemd-managed build
+        # slice (infra/systemd/pt-builds.slice); here we just make the directory.
+        run: |
+          sudo mkdir -p /sys/fs/cgroup/pt-builds.slice
+          sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/buildguard.nft
       - name: check the /etc/nftables.conf template from 01-bootstrap.sh
         run: |
           awk "/^cat > \/etc\/nftables.conf << 'EOF'\$/{flag=1;next} /^EOF\$/{flag=0} flag" \
