@@ -366,18 +366,27 @@ fi
 # branch did to node-2 (pt-host-ams-2). Never skip it: install bun on every host.
 log "11/11 install Bun (control-plane + per-host edge-proxy runtime)"
 if ! command -v bun >/dev/null 2>&1; then
+  # The pinned, checksum-verified Bun from scripts/install-host-bun.sh — the same
+  # one every host roll and CP deploy installs. This used to be
+  # `curl -fsSL https://bun.sh/install | bash`: an unverified script run as root
+  # that installs whatever Bun is newest (it installed 1.4.4 on 2026-10-22, while
+  # the fleet, deploy-bundle.sh and tests.yml all pin 1.4.2).
   # Three attempts, and the failure is shown, not swallowed: the first US node
-  # hit a transient bun.sh error here, saw only this one line, and the stage
+  # hit a transient download error here, saw only this one line, and the stage
   # exited 4 — which the wrapping installer did not surface as a failed install.
+  BUN_INSTALLER="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/scripts/install-host-bun.sh"
   bun_ok=0
   for attempt in 1 2 3; do
-    if curl -fsSL https://bun.sh/install | bash > /tmp/bun-install.log 2>&1; then bun_ok=1; break; fi
+    if bash "$BUN_INSTALLER" > /tmp/bun-install.log 2>&1; then bun_ok=1; break; fi
     echo "[!] Bun install attempt $attempt/3 failed:"; tail -5 /tmp/bun-install.log | sed 's/^/    bun-install: /'; sleep 5
   done
-  if [ "$bun_ok" != 1 ] || [ ! -x ~/.bun/bin/bun ]; then
-    echo "[!] Bun install failed three times — install manually: https://bun.sh/install (curl -fsSL https://bun.sh/install | bash; install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun)"; exit 4;
+  if [ "$bun_ok" != 1 ] || [ ! -x /usr/local/bin/bun ]; then
+    echo "[!] Bun install failed three times — re-run: sudo bash $BUN_INSTALLER"; exit 4;
   fi
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+  # The control-plane units run /root/.bun/bin/bun, the path the bun.sh
+  # installer used to leave behind; keep it (deploy-bundle.sh re-pins it).
+  install -d -m 0755 "$HOME/.bun/bin"
+  install -m 0755 /usr/local/bin/bun "$HOME/.bun/bin/bun"
   ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
 else
   ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true

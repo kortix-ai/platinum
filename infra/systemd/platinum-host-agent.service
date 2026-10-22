@@ -58,10 +58,9 @@ KillMode=process
 #   PT_VSOCK_RPC_TLS_CERT=/etc/platinum/host-vsock.crt
 #   PT_VSOCK_RPC_TLS_KEY=/etc/platinum/host-vsock.key
 #
-# Path uses `/etc/platinum/host.env` (matches the rebrand). Old hosts may
-# still have /etc/platinum/host.env from before the rename — both are loaded
-# (the second one wins if both exist).
-EnvironmentFile=-/etc/platinum/host.env
+# Path uses `/etc/platinum/host.env` (matches the rebrand). This used to be
+# listed twice: the second line loaded the pre-rename path until the rename
+# rewrote it to the same file, so it only re-read host.env.
 EnvironmentFile=-/etc/platinum/host.env
 
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────

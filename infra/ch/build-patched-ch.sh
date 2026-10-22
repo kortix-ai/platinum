@@ -21,20 +21,33 @@
 #
 # Output: ./cloud-hypervisor (patched, glibc, x86_64). Run as: bash build-patched-ch.sh
 set -euo pipefail
-# Build from the Platinum CH FORK (fixes committed on a branch) — the authoritative
-# source. kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix = upstream v52.0 + the
-# net.rs RX-stall fix + the tsc/prefault/UFFD-resnap migration fixes. This supersedes
-# the old clone-upstream-then-apply-patches/ flow (patches/ is kept as the
-# human-readable record of what the branch carries). Override CH_REPO/CH_REF to pin
-# a different ref.
+# Build from the Platinum CH FORK — the authoritative source.
+# kortix-ai/cloud-hypervisor branch v52.0-uffd-resnap-fix = upstream v52.0 + the
+# background-prefault commit; patches/ adds the rest (see RECONCILE below).
+#
+# PINNED, not followed: the fork is checked out at one exact commit and built in
+# one exact image, both by digest. A branch name and `rust:latest` let whoever
+# can push to the fork, or the next Docker Hub rebuild, change the VMM every host
+# runs as root with CAP_NET_ADMIN, with no change in this repo. The pins are the
+# inputs of the binary the whole fleet runs today: every Dev and Prod host's
+# /usr/local/bin/cloud-hypervisor is sha256 34667cc23b8a8d9e… (rolled 2026-10-18),
+# built from fork commit ae713bde (the branch head; it has not moved since it was
+# created 2026-05-28) + patches/0001-0006 with rustc 1.99.1 / Debian GCC 14.2.0-19,
+# i.e. rust:latest = rust:1.99.1-trixie as Docker Hub served it 2026-10-16..21
+# (index digest e259494b…). Rebuilding these pins reproduced that binary
+# bit-for-bit on 2026-10-22. To move either pin: change it here, rebuild, and
+# say in the commit what the new sha256 is and why.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
-CH_REF="${CH_REF:-v52.0-uffd-resnap-fix}"
+# A full 40-hex commit. A branch or tag name is refused (it can move).
+CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="$HERE/patches"
 WORK="${WORK:-/var/tmp/ch-patched-build}"
 # Container runtime: podman OR docker (CI hosts have docker; dev laptops podman).
 RUNTIME="${RUNTIME:-}"
-RUST_IMAGE="${RUST_IMAGE:-docker.io/library/rust:latest}"
+# rust:1.99.1-trixie, pinned by index digest (podman and docker both pull a
+# digest-only reference; tag@digest is not portable across podman versions).
+RUST_IMAGE="${RUST_IMAGE:-docker.io/library/rust@sha256:e259494b14672950a909b4c54527e19d29cae6ebf980672114c8bb85e5594e4a}"
 
 log() { printf "\n\033[36m▶ %s\033[0m\n" "$*"; }
 # RUNTIME=native builds with the host's own cargo (no container) — use on an
@@ -49,9 +62,26 @@ if [ -z "$RUNTIME" ]; then
   else echo "[!] need podman, docker, or a native cargo to build CH"; exit 2; fi
 fi
 
-log "Cloning Platinum CH fork ${CH_REPO}@${CH_REF}"
-rm -rf "$WORK"; git clone --depth 1 --branch "$CH_REF" "$CH_REPO" "$WORK" \
-  || { echo "[!] clone failed — is $CH_REPO@$CH_REF reachable?"; exit 2; }
+printf '%s' "$CH_REF" | grep -Eqx '[0-9a-f]{40}' \
+  || { echo "[!] CH_REF must be a full 40-hex commit sha, not a branch or tag (got: $CH_REF)"; exit 2; }
+if [ "$RUNTIME" != native ]; then
+  case "$RUST_IMAGE" in
+    *@sha256:*) ;;
+    *) echo "[!] RUST_IMAGE must be pinned by digest (…@sha256:<64 hex>), not a tag (got: $RUST_IMAGE)"; exit 2 ;;
+  esac
+fi
+
+log "Fetching Platinum CH fork ${CH_REPO}@${CH_REF}"
+# Fetch the one commit by sha (GitHub serves any reachable commit) and check
+# that HEAD is exactly it. --no-tags keeps `git describe` failing as it did for
+# the fleet build, so the binary still reports v52.0.0 and stays reproducible.
+rm -rf "$WORK"; mkdir -p "$WORK"
+{ git -C "$WORK" init -q \
+  && git -C "$WORK" fetch -q --depth 1 --no-tags "$CH_REPO" "$CH_REF" \
+  && git -C "$WORK" checkout -q FETCH_HEAD; } \
+  || { echo "[!] fetch failed — is commit $CH_REF reachable in $CH_REPO?"; exit 2; }
+[ "$(git -C "$WORK" rev-parse HEAD)" = "$CH_REF" ] \
+  || { echo "[!] checked out $(git -C "$WORK" rev-parse HEAD), expected $CH_REF"; exit 2; }
 
 # RECONCILE: the fork branch carries the UFFD/tsc/prefault fixes but may NOT carry
 # every Platinum patch (the v52.0-uffd-resnap-fix branch is missing the net.rs
@@ -101,14 +131,15 @@ sed -i 's/^resolver = "3"/resolver = "2"/' "$WORK/Cargo.toml" 2>/dev/null || tru
 log "Building (${RUNTIME}; glibc; ~5-10 min)"
 if [ "$RUNTIME" = native ]; then
   # nice'd so a build on a (drained but live) host doesn't starve any VMs.
-  ( cd "$WORK" && nice -n 19 cargo build --release --bin cloud-hypervisor )
+  # Uses the host's own toolchain, so it does not reproduce the pinned binary.
+  ( cd "$WORK" && nice -n 19 cargo build --locked --release --bin cloud-hypervisor )
 else
   # --network host: a CI guest runs with IPv4 forwarding off, so a bridged
   # container has no network ("IPv4 forwarding is disabled") and cargo cannot
   # fetch the git dependencies (micro_http). deploy-hosts ch=patched failed
   # exactly so on 2026-10-18.
   "$RUNTIME" run --rm --network host -v "$WORK:/src" -w /src "$RUST_IMAGE" \
-    cargo build --release --bin cloud-hypervisor
+    cargo build --locked --release --bin cloud-hypervisor
 fi
 
 BIN="$WORK/target/release/cloud-hypervisor"
