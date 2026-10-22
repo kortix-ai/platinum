@@ -693,14 +693,19 @@ cohort and definition context available on demand rather than a manifest dump.
 - **Overview (`/#overview`):** exact cohort counts, eight load outcomes, bounded
   saved failure excerpts, individual case atlas and gated optimization readiness.
   Atlas cells link to source-aware case searches; excerpts are not a complete ledger.
-- **Tests (`/#tests`):** opens on **All areas**, showing every available native
-  family with separate defined/observed/failed/qualified counts and the complete
-  standalone registry grouped by product area. Selecting an area drills into
-  its searchable, filterable, paginated definitions; canonical suite commands
-  remain separate. Exact `test_query` evidence links open the matching native
-  variants directly. Narrow screens retain all family counts without clipping.
-  `catalog.checks` is only the advanced-builder feature/API subset, not the full
-  standalone inventory. Suite commands retain POSIX argument quoting.
+- **Tests (`/#tests`):** opens **By feature**, with one expandable row per
+  product area: what it checks, available load cases and feature checks, and the
+  selected saved load result. Different catalogs are not added into a test total.
+  Failed cases take precedence; passed means every required load, not merely an
+  observed attempt. Feature checks without linked receipts say **No run results**,
+  never borrow native passing credit, and are not claimed to have run.
+  Expanding a feature exposes direct family/category links; ungrouped additions
+  remain visible. Search includes underlying test IDs and behavior.
+  **Individual load cases**, **Feature checks** and **Run commands** retain
+  searchable, filterable, paginated technical inventories. Exact `test_query`
+  links open matching load cases directly. Narrow screens retain descriptions,
+  counts and result labels. `catalog.checks` is only the advanced-builder subset,
+  not the full feature-check registry. Commands retain POSIX argument quoting.
   `case_inventory` uses the same exact-manifest sets as aggregate coverage:
   failures dominate, missing historical outcomes remain unknown, and a local
   pass cannot qualify a case across all required loads. Missing ledgers do not

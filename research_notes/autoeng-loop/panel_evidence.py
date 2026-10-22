@@ -288,23 +288,58 @@ const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',sur
  }
  function noMatches(){return '<p class=benchmark-empty>No matches in this inventory. Clear the filters to see all definitions.</p>';}
  function inventoryOverview(b,options,state){
-  const rows=list(object(b.case_inventory).rows).map(object),families=list(b.case_families).map(object);
-  const browse=(kind,id,label,title='')=>'<button type=button class="benchmark-button benchmark-area-link" data-benchmark-action=family data-inventory="'+kind+'" data-value="'+esc(id)+'" title="'+esc(title)+'">'+esc(label)+'</button>';
-  const native=families.filter(f=>matching([f.name,f.description].join(' '),state.query)||rows.some(row=>row.family_id===f.id&&matching([row.id,row.inputs,row.oracle].join(' '),state.query))).map(f=>[
-   browse('native',text(f.id),text(f.name),text(f.description)),count(f.defined),count(f.executed),
-   '<span class="'+(f.failed>0?'director-coral':'dim')+'">'+count(f.failed)+'</span>',count(f.passed)
-  ]);
-  const checks=list(options.checks).map(object),areas=new Map();
-  checks.forEach(row=>{if(typeof row.category==='string')areas.set(row.category,(areas.get(row.category)||0)+1);});
-  const areaNames={compat:'SDK compatibility',env:'Environment',exec:'Execution',flow:'Workflows',integrity:'Durability',isolation:'Tenant isolation',meta:'Control plane',oauth:'OAuth',startkind:'Start / resume',surface:'API surfaces',volume:'Volumes'};
-  const labels=id=>areaNames[id]||name(id).replace(/^./,c=>c.toUpperCase());
-  const categories=[...areas].sort(([a],[c])=>labels(a).localeCompare(labels(c))).filter(([id])=>matching(labels(id),state.query)||checks.some(row=>row.category===id&&matching([row.id,row.what].join(' '),state.query)));
-  const tiles=categories.map(([id,n])=>'<button type=button class=benchmark-test-area data-benchmark-action=family data-inventory=checks data-value="'+esc(id)+'"><span>'+esc(labels(id))+'</span><b>'+count(n)+'</b></button>').join('');
-  return inventoryToolbar(state)+
-   '<div class=benchmark-test-section><h3>Native correctness <span class=dim>· '+count(object(b.case_set).required_cases)+' variants</span></h3>'+
-   (native.length?'<div class="benchmark-card-table benchmark-native-families">'+table(['Native family','Variants','Observed','Failed','Qualified'],native)+'</div>':families.length?noMatches():'<p class=benchmark-empty>Native family inventory unavailable.</p>')+'</div>'+
-   '<div class=benchmark-test-section><h3>Standalone checks <span class=dim>· '+(Array.isArray(options.checks)?count(checks.length):'unavailable')+' definitions</span></h3>'+
-   (tiles?'<div class=benchmark-test-areas>'+tiles+'</div>':Array.isArray(options.checks)?noMatches():'<p class=benchmark-empty>Standalone registry unavailable.</p>')+'</div>';
+  const rows=list(object(b.case_inventory).rows).map(object),families=list(b.case_families).map(object),checks=list(options.checks).map(object),c=object(b.coverage);
+  const groups=[
+   ['files','Files','Exact bytes, partial reads, edits, names and permissions.',['ranges','mutations','metadata','transactions'],['files']],
+   ['execution','Commands & agent jobs','Correct output, exit codes, environments and job artifacts.',['execution','pipeline'],['exec','env','workers','flow','journey']],
+   ['snapshots','Snapshots & clones','Restore saved files and keep parent/child changes isolated.',['snapshots','history'],['snapshot']],
+   ['lifecycle','Start, stop & archive','Preserve state through restarts, idle wake and archival.',[],['lifecycle','startkind','archive','integrity']],
+   ['network','Networking & previews','HTTP, WebSockets, ports, DNS and preview routing.',[],['network']],
+   ['security','Auth & isolation','Reject unauthorized access and protect each tenant’s data.',[],['auth','oauth','isolation','secrets']],
+   ['templates','Templates','Template builds, versions and sandbox boots.',[],['template']],
+   ['volumes','Volumes','Volume creation, attachments and persistent files.',[],['volume']],
+   ['accounts','Accounts & integrations','Account, billing and webhook contracts.',[],['account','billing','webhooks']],
+   ['api','APIs & SDKs','Client compatibility, API errors and control-plane contracts.',[],['compat','surface','errors','meta']],
+   ['load','Load & recovery','Concurrent work stays correct and recovers after pressure.',[],['load','continuity','concurrency']]
+  ];
+  const knownFamilies=new Set(groups.flatMap(group=>group[3])),knownAreas=new Set(groups.flatMap(group=>group[4]));
+  for(const f of families)if(!knownFamilies.has(f.id))groups.push(['family-'+f.id,text(f.name),text(f.description),[f.id],[]]);
+  for(const area of new Set(checks.map(row=>row.category).filter(value=>typeof value==='string')))
+   if(!knownAreas.has(area))groups.push(['area-'+area,name(area), 'Additional platform checks.',[],[area]]);
+  const valid=x=>Number.isSafeInteger(x)&&x>=0;
+  const measured=items=>c.available===true&&items.length>0&&items.every(f=>['defined','passed','failed','unproven'].every(key=>valid(f[key]))&&f.passed+f.failed+f.unproven===f.defined);
+  const sum=(items,key)=>items.reduce((n,item)=>n+item[key],0);
+  const familyLabels={ranges:'Partial-file reads',mutations:'Edits & renames',metadata:'Names & permissions',execution:'Command output & exit codes',snapshots:'Restore, restart & clone',transactions:'Atomic file publication',pipeline:'Multi-step jobs',history:'Historical file versions'};
+  const areaLabels={compat:'SDK compatibility',env:'Environment',exec:'Execution',flow:'Workflows',integrity:'Durability',isolation:'Tenant isolation',meta:'Control plane',oauth:'OAuth',startkind:'Start / resume',surface:'API surfaces',volume:'Volumes'};
+  const browse=(kind,id,label,n)=>'<button type=button class=benchmark-test-link data-benchmark-action=family data-inventory="'+kind+'" data-value="'+esc(id)+'"><span>'+esc(label)+'</span><span>'+count(n)+'</span></button>';
+  const features=groups.map(([id,title,goal,nativeIds,areas])=>{
+   const fs=families.filter(f=>nativeIds.includes(f.id)),cs=checks.filter(row=>areas.includes(row.category));
+   if(!fs.length&&!cs.length)return '';
+   const matches=matching(title+' '+goal,state.query)||fs.some(f=>matching(f.name+' '+f.description,state.query))||
+    rows.some(row=>nativeIds.includes(row.family_id)&&matching([row.id,row.inputs,row.oracle].join(' '),state.query))||
+    cs.some(row=>matching([row.id,row.what,row.category].join(' '),state.query));
+   if(!matches)return '';
+   const defined=fs.every(f=>valid(f.defined))?sum(fs,'defined'):null;
+   const counts=[fs.length?count(defined)+' load cases':'',cs.length?count(cs.length)+' feature checks':''].filter(Boolean).join(' · ');
+   let result='<span class=dim>No run results</span>';
+   if(fs.length){
+    if(measured(fs)){
+     const passed=sum(fs,'passed'),failed=sum(fs,'failed'),unproven=sum(fs,'unproven');
+     const detail=failed?count(passed)+' passed · '+count(unproven)+' not proven':unproven?count(unproven)+' not proven':'Every required load';
+     result='<span><strong class="'+(failed?'director-coral':passed===defined?'director-mint':'director-amber')+'">'+(failed?count(failed)+' failed':count(passed)+' / '+count(defined)+' passed')+'</strong><small>'+detail+'</small></span>';
+    }else result='<span class=dim>Results unavailable</span>';
+   }
+   const loadLinks=fs.map(f=>browse('native',text(f.id),familyLabels[f.id]||text(f.name),f.defined)).join('');
+   const checkLinks=areas.map(area=>{const n=cs.filter(row=>row.category===area).length;return n?browse('checks',area,areaLabels[area]||name(area).replace(/^./,ch=>ch.toUpperCase()),n):'';}).join('');
+   return '<details class=benchmark-feature data-benchmark-key="feature-'+esc(id)+'" data-feature="'+esc(id)+'"><summary><span class=benchmark-feature-name><strong>'+esc(title)+'</strong><small>'+esc(counts)+'</small></span><span class=benchmark-feature-goal>'+esc(goal)+'</span><span class=benchmark-feature-result>'+result+'</span></summary>'+
+    '<div class=benchmark-feature-tests>'+(loadLinks?'<section><h3>Under-load cases</h3>'+loadLinks+'</section>':'')+(checkLinks?'<section><h3>Feature checks</h3>'+checkLinks+'</section>':'')+'</div></details>';
+  }).filter(Boolean);
+  const coherent=c.available===true&&['defined_cases','passed_cases','failed_cases','unproven_cases','required_loads'].every(key=>valid(c[key]))&&c.defined_cases>0&&c.required_loads>0&&c.passed_cases+c.failed_cases+c.unproven_cases===c.defined_cases;
+  const verdict=coherent?'<strong class="'+(c.failed_cases?'director-coral':completeCoverage(b)?'director-mint':'director-amber')+'">'+(c.failed_cases?count(c.failed_cases)+' failed':completeCoverage(b)?'All load cases passed':'Not yet proven')+'</strong><span>'+count(c.passed_cases)+' / '+count(c.defined_cases)+' passed every required load ('+count(c.required_loads)+').</span>':'<strong class=director-amber>No complete load result available</strong>';
+  return '<div class=benchmark-tests-verdict><span class=benchmark-tests-label>Saved load run</span>'+verdict+'</div>'+
+   '<p class=benchmark-note>'+(Array.isArray(options.checks)?'Load cases use different inputs. Feature checks have no linked run results here.':'Feature-check catalog unavailable.')+'</p>'+
+   inventoryToolbar(state)+'<div class=benchmark-feature-head aria-hidden=true><span>Feature / available tests</span><span>What it checks</span><span>Saved load result</span></div>'+
+   (features.length?features.join(''):families.length||checks.length?noMatches():'<p class=benchmark-empty>Test inventory unavailable from this source.</p>');
  }
  function nativeInventory(b,options,state){
   const inventory=object(b.case_inventory),rows=list(inventory.rows).map(object);
@@ -381,7 +416,7 @@ const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',sur
    (registry.availability!=='available'?'<p class=benchmark-empty>Canonical suite export unavailable; no execution is inferred.</p>':page.rows.length?table(['Suite','Tier','What it proves','Directory','Canonical command'],page.rows.map(row=>['<code>'+esc(text(row.id))+'</code>',esc(text(row.tier)),esc(text(row.description)),'<code>'+esc(row.cwd||'.')+'</code>','<code class=benchmark-command title="'+esc(shellCommand(row.command))+'">'+esc(shellCommand(row.command))+'</code>'])):noMatches())+page.footer;
  }
  function testInventory(b,options){
-  const state=options.controls||freshControls(),tabs=[['all','All areas'],['native','Native variants'],['checks','Standalone checks'],['suites','Suite commands']];
+  const state=options.controls||freshControls(),tabs=[['all','By feature'],['native','Individual load cases'],['checks','Feature checks'],['suites','Run commands']];
   const nav='<div class=benchmark-inventory-tabs role=group aria-label="Test inventory kind">'+tabs.map(([id,label])=>'<button type=button class="benchmark-button'+(state.inventory===id?' selected':'')+'" data-benchmark-action=inventory data-value="'+id+'" aria-pressed="'+(state.inventory===id)+'">'+label+'</button>').join('')+'</div>';
   const renderers={all:()=>inventoryOverview(b,options,state),native:()=>nativeInventory(b,options,state),checks:()=>checkInventory(options,state),suites:()=>suiteInventory(b,state)};
   return '<div class=benchmark-inventory>'+nav+(renderers[state.inventory]||renderers.all)()+'</div>';
@@ -787,14 +822,21 @@ def inject(html):
 .benchmark-blocker-table>.scroll>table>tbody>tr>td:nth-child(3){grid-column:1/-1;grid-row:2;color:var(--mut)}
 .benchmark-blocker-table>.scroll>table>tbody>tr>td::before{display:none}
 }
-.benchmark-summary .benchmark-test-section{margin-top:18px}.benchmark-summary .benchmark-test-section h3{margin:0 0 8px;font-size:13px}
-.benchmark-summary .benchmark-test-section td{padding-top:8px;padding-bottom:8px}.benchmark-summary .benchmark-test-section th{padding-top:6px;padding-bottom:6px}
-.benchmark-summary .benchmark-area-link{border:0;background:transparent;padding:0;color:var(--fg);font:inherit;cursor:pointer;text-align:left;box-shadow:none}
-.benchmark-summary .benchmark-area-link:hover{color:var(--accent)}.benchmark-summary .benchmark-area-link:focus-visible{outline:1px solid var(--accent);outline-offset:4px}
-.benchmark-test-areas{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
-.benchmark-test-area{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;border:1px solid var(--line);border-radius:0;background:var(--card);padding:8px 10px;color:var(--fg);font:12px/1.5 var(--mono);text-align:left;cursor:pointer}
-.benchmark-test-area b{color:var(--accent);font-weight:400;font-variant-numeric:tabular-nums}.benchmark-test-area:hover{border-color:var(--accent)}.benchmark-test-area:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
-@media(max-width:900px){.benchmark-test-areas{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media(max-width:640px){.benchmark-test-areas{grid-template-columns:repeat(2,minmax(0,1fr))}.benchmark-summary .benchmark-native-families>.scroll>table>tbody>tr{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:12px 0}.benchmark-summary .benchmark-native-families>.scroll>table>tbody>tr>td:first-child{grid-column:1/-1}}
+.benchmark-summary .benchmark-tests-verdict{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 20px;margin:16px 0 4px;padding:12px 0;border-block:1px solid var(--line);font-size:13px}
+.benchmark-tests-label{color:var(--mut)}.benchmark-tests-verdict strong{font-weight:500}.benchmark-tests-verdict>span:last-child{color:var(--mut)}
+.benchmark-feature-head,.benchmark-summary .benchmark-feature>summary{display:grid;grid-template-columns:250px minmax(0,1fr) 230px 12px;gap:20px;align-items:center}
+.benchmark-feature-head{padding:8px 0;font-size:11px;color:var(--mut)}
+.benchmark-summary details.benchmark-feature{margin:0;border:0;border-bottom:1px solid var(--line);border-radius:0}
+.benchmark-summary .benchmark-feature>summary{padding:10px 0;color:var(--fg);font-size:13px}
+.benchmark-summary .benchmark-feature>summary::after{margin:0;justify-self:end}
+.benchmark-feature-name strong,.benchmark-feature-result strong{font-weight:500}
+.benchmark-feature-name small,.benchmark-feature-result small{display:block;margin-top:3px;color:var(--mut);font-size:11px;line-height:1.5}
+.benchmark-feature-goal{color:var(--mut)}.benchmark-feature-result{font-size:12px}
+.benchmark-feature-tests{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;padding:14px 0 18px}
+.benchmark-summary .benchmark-feature-tests h3{font-size:12px;font-weight:500;margin:0 0 6px}
+.benchmark-test-link{display:flex;width:100%;align-items:baseline;justify-content:space-between;gap:12px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;color:var(--fg);font:12px/1.5 var(--mono);text-align:left;padding:8px 0;cursor:pointer}
+.benchmark-test-link>span:last-child{color:var(--mut)}.benchmark-test-link:hover{color:var(--accent)}.benchmark-test-link:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
+@media(max-width:1100px){.benchmark-feature-head,.benchmark-summary .benchmark-feature>summary{grid-template-columns:200px minmax(0,1fr) 180px 12px;gap:14px}}
+@media(max-width:800px){.benchmark-feature-head{display:none}.benchmark-summary .benchmark-feature>summary{grid-template-columns:minmax(0,1fr) minmax(120px,.7fr) 12px;gap:8px 14px}.benchmark-feature-name{grid-column:1}.benchmark-feature-goal{grid-column:1/3;grid-row:2;font-size:12px}.benchmark-feature-result{grid-column:2;grid-row:1}.benchmark-summary .benchmark-feature>summary::after{grid-column:3;grid-row:1}.benchmark-feature-tests{grid-template-columns:1fr;gap:18px}}
 </style>"""
     return panel_shell.inject(html.replace("</head>", style + "<script>" + SCRIPT + "</script></head>", 1))
