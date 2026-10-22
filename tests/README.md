@@ -41,6 +41,16 @@ need a migrated database, and host tests need Linux capabilities.
     Healthy buffered drains retain their long timeout; failed bodies get a
     short finite teardown timeout. Neither these checks nor local runtime
     preflights certify a live fleet.
+14. A runtime floor is a prerequisite, not qualification. The native chunked
+    response control runs two competing processes, four concurrent 64 MiB
+    downloads per wave, and requires every wave to complete. Local Darwin arm64
+    wire captures found malformed chunks on Bun 1.4.3 and 1.4.4; retain the
+    existing CI 1.4.2 pin rather than assuming a newer release fixes them.
+    A later green sample does not erase a captured correctness failure.
+15. Healthy rate-limited fixtures need a finite no-demand budget longer than
+    their complete planned drain: native/socket buffering can hide application
+    pulls while the reader progresses. Failure routes retain their accelerated
+    deadlines; calibrating a fixture must not change the production timeout.
 
 ## Running everything against a region
 

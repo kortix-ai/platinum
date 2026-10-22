@@ -42,15 +42,15 @@ function indexOfCRLF(buf: Uint8Array): number {
 /**
  * Bun.serve's idleTimeout counts only the server's own reads and writes, so a
  * response write-blocked on a slow but progressing reader looks idle: with the
- * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
- * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
- * closed the download silently. A forward given `idle` holds the server timer
+ * kernel and client buffers full, Bun neither writes nor pulls until the
+ * reader drains most of them. That can exceed the server timer even for a
+ * progressing download. A forward given `idle` holds the server timer
  * at EDGE_DRAIN_IDLE_TIMEOUT_S (never off) while its body is open and bounds
  * the body itself:
  *  - paused (EDGE_RESPONSE_HIGH_WATER_BYTES queued, guest paused): the client
  *    must pull within `clientStallMs`. A live reader pulls each time it has
- *    drained its buffers, so this is the slowest reader served
- *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
+ *    drained its buffers. The allowed minimum rate depends on those buffers,
+ *    which may span several MiB; a stalled pull is not proof of zero wire reads.
  *  - otherwise: guest bytes or a pull within `upstreamIdleMs`, the bound the
  *    server timer gave a silent guest before.
  * Once the body completes the server timer is re-armed for a healthy drain.

@@ -149,10 +149,12 @@ test('a guest stalling streams on its own sandbox cannot exhaust admission for t
     const wire = responses.map(({ sandbox, sent, headBytes, headWrites, shortWrites, ended, closeCount, error }) => ({
       sandbox, acceptedBodyBytes: sent, acceptedHeadBytes: headBytes, headWrites, shortWrites, ended, closeCount, error,
     }));
-    throw new AggregateError(failures, JSON.stringify({
+    const diagnostics = JSON.stringify({
       clients, wire, expectedBodyBytes: RESPONSE_BYTES, expectedHeadBytes: responseHead.length,
       admission: edgeTransportDiagnostics(), forward: rawHttpForwardDiagnostics(),
-    }));
+    });
+    console.error(`[edge admission wire failure] ${diagnostics}`);
+    throw new AggregateError(failures, diagnostics);
   }
   expect(victims).toEqual([0, 1, 2].map(() => ({ status: 200, bytes: 64 * MiB })));
 

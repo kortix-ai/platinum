@@ -23,9 +23,14 @@ test.skipIf(!bunAtLeast())('gateway failures close downstream transport without 
     expect(result.stalled.beforeDeadline.bytes).toBeGreaterThan(0);
     expect(result.stalled).toMatchObject({ settled: 1, restored: 1, clientClosed: true });
     expect(result.aborted).toMatchObject({ settled: 1, restored: 1, clientClosed: true });
-    expect(result.healthy).toMatchObject({ exit: 0, bytes: result.slowBytes, settled: 1, restored: 1 });
+    expect(result.healthy, JSON.stringify(result.events)).toMatchObject({ exit: 0, bytes: result.slowBytes, settled: 1, restored: 1 });
+    expect(result.events).toContainEqual(expect.objectContaining({ name: 'slow', event: 'restore', failed: false }));
+    expect(result.events).toContainEqual(expect.objectContaining({ name: 'slow', event: 'upstream-end', bytes: result.slowBytes }));
     for (const name of ['truncated', 'chunked', 'silent', 'stalled', 'aborted', 'slow']) {
       expect(result.upstreamClosed[name]).toBe(1);
+      if (name !== 'slow') {
+        expect(result.events).toContainEqual(expect.objectContaining({ name, event: 'restore', failed: true }));
+      }
     }
     expect(result.admission).toMatchObject({ active: 0, sandboxes: 0 });
     expect(result.diagnostics).toMatchObject({ activeTcpForwards: 0, pausedTcpForwards: 0 });

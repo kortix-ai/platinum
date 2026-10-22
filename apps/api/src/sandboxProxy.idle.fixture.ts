@@ -8,12 +8,16 @@ const MiB = 1024 * 1024;
 const SLOW_BYTES = 2 * MiB;
 const block = Buffer.alloc(64 * 1024, 7);
 const upstreamClosed: Record<string, number> = {};
+const startedAt = performance.now();
+const events: Array<{ name: string; event: string; at: number; bytes?: number; failed?: boolean }> = [];
+const record = (name: string, event: string, detail = {}) => events.push({ name, event, at: Math.round(performance.now() - startedAt), ...detail });
 const upstream = net.createServer((socket) => {
   let name = '';
   socket.on('error', () => {});
-  socket.on('close', () => { upstreamClosed[name] = (upstreamClosed[name] ?? 0) + 1; });
+  socket.on('close', () => { upstreamClosed[name] = (upstreamClosed[name] ?? 0) + 1; record(name, 'upstream-close', { bytes: socket.bytesWritten }); });
   socket.once('data', (request) => {
     name = request.toString('latin1').split(' ')[1].slice(1);
+    record(name, 'upstream-request');
     if (name === 'truncated' || name === 'chunked' || name === 'silent') {
       const framing = name === 'chunked' ? 'transfer-encoding: chunked' : 'content-length: 100';
       socket.write(`HTTP/1.1 200 OK\r\n${framing}\r\nx-pt-edge-served: 1\r\n\r\n${name === 'chunked' ? '7\r\npartial\r\n' : 'partial'}`);
@@ -28,7 +32,7 @@ const upstream = net.createServer((socket) => {
         sent += block.length;
         if (!socket.write(block)) return;
       }
-      if (sent === total) socket.end();
+      if (sent === total) { record(name, 'upstream-end', { bytes: sent }); socket.end(); }
     };
     socket.on('drain', pump);
     pump();
@@ -44,17 +48,23 @@ const proxy = Bun.serve({
   fetch(req, server) {
     const name = new URL(req.url).pathname.slice(1);
     const release = acquireProxyResponse(name);
+    req.signal.addEventListener('abort', () => record(name, 'downstream-abort'), { once: true });
     return forwardOverTcp({
       hostname: '127.0.0.1', port: address.port,
       reqBytes: new TextEncoder().encode(`GET /${name} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`),
       reqBodyBytes: null, signal: req.signal,
-      onTransferSettled() { settled[name] = (settled[name] ?? 0) + 1; release(); },
+      onTransferSettled() { record(name, 'settled'); settled[name] = (settled[name] ?? 0) + 1; release(); },
       idle: {
         suspend() {
           const restore = suspendServerIdleTimeout(server, req, 30);
-          return (failed: boolean) => { restored[name] = (restored[name] ?? 0) + 1; restore(failed); };
+          return (failed: boolean) => { record(name, 'restore', { failed }); restored[name] = (restored[name] ?? 0) + 1; restore(failed); };
         },
-        upstreamIdleMs: 1_000, clientStallMs: 1_000,
+        upstreamIdleMs: 1_000,
+        // At 256 KiB/s, draining even this complete response takes 8 seconds.
+        // Bun pulls in socket-sized batches, not at each curl read; a 1-second
+        // stall limit therefore rejects this healthy reader before its next pull.
+        // Keep failure deadlines short only on the dedicated failure routes.
+        clientStallMs: name === 'slow' ? 10_000 : 1_000,
       },
     });
   },
@@ -95,7 +105,7 @@ async function raw(name: string, abort: boolean) {
   return result;
 }
 async function slow() {
-  const proc = Bun.spawn(['curl', '--silent', '--output', '/dev/null', '--limit-rate', '256k', '--max-time', '15', '--write-out', '%{size_download}', url('slow')], { stdout: 'pipe', stderr: 'pipe' });
+  const proc = Bun.spawn(['curl', '--silent', '--show-error', '--output', '/dev/null', '--limit-rate', '256k', '--max-time', '15', '--write-out', '%{size_download}', url('slow')], { stdout: 'pipe', stderr: 'pipe' });
   const [stdout, stderr, exit] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { exit, bytes: Number(stdout), stderr, settled: settled.slow ?? 0, restored: restored.slow ?? 0 };
 }
@@ -104,7 +114,7 @@ try {
     broken('truncated'), broken('chunked'), broken('silent'), raw('stalled', false), raw('aborted', true), slow(),
   ]);
   await Bun.sleep(100);
-  console.log(JSON.stringify({ bun: Bun.version, truncated, chunked, silent, stalled, aborted, healthy, slowBytes: SLOW_BYTES, upstreamClosed, admission: proxyAdmissionStats(), diagnostics: sandboxProxyMeteringDiagnostics() }));
+  console.log(JSON.stringify({ bun: Bun.version, truncated, chunked, silent, stalled, aborted, healthy, slowBytes: SLOW_BYTES, upstreamClosed, events, admission: proxyAdmissionStats(), diagnostics: sandboxProxyMeteringDiagnostics() }));
 } finally {
   proxy.stop(true);
   upstream.close();

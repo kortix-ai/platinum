@@ -12,6 +12,10 @@ const SLOW_BYTES = 4 * MiB;
 const STALL_BYTES = 64 * MiB;
 const RATE = '120k';
 const CLIENT_STALL_MS = 8_000;
+// This download needs ~34.2 s at RATE. Bun may not pull again until buffered
+// bytes drain, so only the deliberately stalled route gets the accelerated
+// 8 s deadline; the healthy reader's bound must cover its entire download.
+const HEALTHY_CLIENT_STALL_MS = 40_000;
 // Re-armed once a body settles. The upstream finishes long before a rate-limited
 // reader has drained what is buffered (several MiB on macOS loopback), so this
 // must cover that drain, as production's 255 s does.
@@ -69,7 +73,7 @@ const proxy = Bun.serve({
         return (failed) => { restored[name] = (restored[name] ?? 0) + 1; failedRestore[name] = failed; restore(failed); };
       },
       upstreamIdleMs: IDLE_S * 1000,
-      clientStallMs: CLIENT_STALL_MS,
+      clientStallMs: name === 'exempt' ? HEALTHY_CLIENT_STALL_MS : CLIENT_STALL_MS,
     } : undefined;
     // The process-wide admission, recording when each slot is released.
     const admission = { acquire: (key: string) => { const release = acquireEdgeTransport(key); return () => { settled[key] ??= Date.now() - t0; releases[key] = (releases[key] ?? 0) + 1; release(); }; } };
