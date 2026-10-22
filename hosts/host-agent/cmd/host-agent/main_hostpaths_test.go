@@ -31,6 +31,11 @@ func TestMain(m *testing.M) {
 		runVolJailChild()
 		return
 	}
+	// So does every e2fsprogs run over a guest's filesystem (guestfs_jail.go).
+	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
+		runGuestFSJailChild()
+		return
+	}
 	// /proc/self is a file-backed directory: no component of this can be
 	// created, as root or otherwise.
 	cellS3HostSecretPath = "/proc/self/cell-s3-host-secret-must-be-redirected-in-tests"

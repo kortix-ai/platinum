@@ -233,13 +233,17 @@ var volJailKeepCaps = []uintptr{unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_
 // capability outside volJailKeepCaps leaves the bounding set and the
 // effective, permitted and inheritable sets, so the exec'd root process holds
 // exactly those.
-func volJailDropPrivs() error {
+func volJailDropPrivs() error { return jailDropPrivs(volJailKeepCaps) }
+
+// jailDropPrivs is volJailDropPrivs for any keep list (guestfs_jail.go keeps
+// none). Per-thread state: the caller execs from the same OS thread.
+func jailDropPrivs(keepCaps []uintptr) error {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("no_new_privs: %w", err)
 	}
 	keep := map[uintptr]bool{}
 	var mask [2]uint32
-	for _, c := range volJailKeepCaps {
+	for _, c := range keepCaps {
 		keep[c] = true
 		mask[c/32] |= 1 << (c % 32)
 	}

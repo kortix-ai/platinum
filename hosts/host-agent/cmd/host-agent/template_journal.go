@@ -41,7 +41,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -121,7 +120,7 @@ func prepareTemplateJournal(tmp string) error {
 		// Holes only save space; a journal of written zeros is just as correct.
 		log.Printf("[host-agent] template journal: %s keeps its journal as written zeros: %v", tmp, err)
 	}
-	if out, err := exec.Command("e2fsck", "-fn", tmp).CombinedOutput(); err != nil {
+	if out, err := guestFS(tmp, "e2fsck", "-fn", tmp).readOnly().combinedOutput(); err != nil {
 		return fmt.Errorf("e2fsck -fn on the prepared copy: %v: %s", err, lastLine(string(out)))
 	}
 	return nil
@@ -139,7 +138,7 @@ func digJournalHoles(img string, blockSize int64) error {
 	if blockSize <= 0 {
 		return errors.New("unknown block size")
 	}
-	out, err := exec.Command("debugfs", "-R", "stat <8>", img).CombinedOutput()
+	out, err := guestFS(img, "debugfs", "-R", "stat <8>", img).readOnly().combinedOutput()
 	if err != nil {
 		return fmt.Errorf("debugfs stat <8>: %v: %s", err, lastLine(string(out)))
 	}

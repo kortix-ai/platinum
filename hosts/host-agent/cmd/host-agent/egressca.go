@@ -41,7 +41,6 @@ import (
 	"log"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -262,8 +261,9 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 		"/etc/ssl/cert.pem",
 	} {
 		_ = os.Remove(bundleStage)
-		cmd := exec.Command("debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath)
-		if out, err := cmd.CombinedOutput(); err == nil {
+		dump := guestFS(overlayPath, "debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath).readOnly()
+		dump.Writes = []string{bundleStage} // guestfs_jail.go: the one host file it may write
+		if out, err := dump.combinedOutput(); err == nil {
 			if fi, statErr := os.Stat(bundleStage); statErr == nil && fi.Size() > 0 {
 				if candidateBytes, readErr := os.ReadFile(bundleStage); readErr == nil &&
 					bytes.Contains(candidateBytes, []byte("-----BEGIN CERTIFICATE-----")) {

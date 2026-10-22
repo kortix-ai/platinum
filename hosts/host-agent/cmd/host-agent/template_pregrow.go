@@ -44,7 +44,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -201,7 +200,7 @@ func prepareVariant(tpl string, diskGb int) (string, error) {
 	if err := os.Truncate(tmp, target); err != nil {
 		return "", err
 	}
-	if out, err := exec.Command("resize2fs", tmp).CombinedOutput(); err != nil {
+	if out, err := guestFS(tmp, "resize2fs", tmp).combinedOutput(); err != nil {
 		return "", fmt.Errorf("resize2fs: %v: %s", err, lastLine(string(out)))
 	}
 	if ensureRootfsJournal("template-pregrow", tmp) {
@@ -211,7 +210,7 @@ func prepareVariant(tpl string, diskGb int) (string, error) {
 			}
 		}
 	}
-	if out, err := exec.Command("e2fsck", "-fn", tmp).CombinedOutput(); err != nil {
+	if out, err := guestFS(tmp, "e2fsck", "-fn", tmp).readOnly().combinedOutput(); err != nil {
 		return "", fmt.Errorf("e2fsck -fn on the grown copy: %v: %s", err, lastLine(string(out)))
 	}
 	if id2, err := templateIdentity(tpl); err != nil || id2 != id {

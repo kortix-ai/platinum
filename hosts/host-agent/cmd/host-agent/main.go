@@ -650,9 +650,10 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// shouldn't have one, but pool-restore paths might), then write the
 	// staged file at /etc/pt-env. /etc always exists on every base image.
 	script := fmt.Sprintf("rm /etc/pt-env\nwrite %s /etc/pt-env\n", stagedPath)
-	cmd := exec.Command("debugfs", "-w", "-f", "-", overlayPath)
-	cmd.Stdin = strings.NewReader(script)
-	out, err := cmd.CombinedOutput()
+	t := guestFS(overlayPath, "debugfs", "-w", "-f", "-", overlayPath) // guestfs_jail.go
+	t.Reads = []string{stagedPath}
+	t.Stdin = []byte(script)
+	out, err := t.combinedOutput()
 	if err != nil {
 		return fmt.Errorf("debugfs write env: %w: %s", err, out)
 	}
@@ -707,6 +708,11 @@ func main() {
 	// A node replica's sync command, run in its jail (vol_replica_local.go).
 	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
 		runVolJailChild()
+		return
+	}
+	// One e2fsprogs run over a guest's filesystem, in its jail (guestfs_jail.go).
+	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
+		runGuestFSJailChild()
 		return
 	}
 	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
@@ -2685,6 +2691,18 @@ func handle(ctx context.Context, c hostCommand) {
 		sbxLabel = *c.SandboxID
 	}
 	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	// A row the control plane addressed to ANOTHER host never runs here, and
+	// is not completed from here either (its completion is that host's to
+	// post). The claim only ever returns this host's rows (hostCommandClaim.ts:
+	// WHERE host_id = :id ... RETURNING *, host_id NOT NULL), so this refuses
+	// nothing legitimate; it bounds what a claim bug could do. A row with no
+	// host_id at all is not refused: no control plane sends one, and treating
+	// absence as a mismatch could only ever turn real work away.
+	if c.HostID != "" && hostID != "" && c.HostID != hostID {
+		captureErr(fmt.Errorf("refusing command %s (%s): addressed to host %s, this is %s", c.ID, c.Op, c.HostID, hostID),
+			"host-command-misaddressed", map[string]string{"op": c.Op, "cmd": c.ID})
+		return
+	}
 	// Hold this sandbox against the disk reaper for as long as we are acting on
 	// it. Marked HERE, at the single dispatch choke point, rather than inside
 	// each spawn path: a registry that guards some entry points and not others
@@ -2953,7 +2971,15 @@ func handle(ctx context.Context, c hostCommand) {
 			Cmd       []string `json:"cmd"`
 			TimeoutMs int      `json:"timeoutMs"`
 		}
-		_ = json.Unmarshal(c.Payload, &p)
+		// The same target-identity gate as sandbox.delete: the payload id is
+		// joined into <dataRoot>/vms/<id>/vsock.sock, so it must be ONE
+		// identifier and the one the row names, or the exec lands in another
+		// sandbox's guest (host_command_target_linux_test.go).
+		if json.Unmarshal(c.Payload, &p) != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil ||
+			(c.SandboxID != nil && *c.SandboxID != p.SandboxID) {
+			errMsg = "sandbox.exec invalid target identity"
+			break
+		}
 		if p.TimeoutMs == 0 {
 			p.TimeoutMs = 30000
 		}
@@ -4221,7 +4247,13 @@ func handle(ctx context.Context, c hostCommand) {
 			NotAfterMs           int64  `json:"notAfterMs"`
 			ExpectedCaptureToken string `json:"expectedCaptureToken"`
 		}
-		_ = json.Unmarshal(c.Payload, &p)
+		// os.RemoveAll below takes <dataRoot>/vms/<id>: an empty id is every
+		// sandbox on the host and ".." the data root. Same gate as sandbox.delete.
+		if json.Unmarshal(c.Payload, &p) != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil ||
+			(c.SandboxID != nil && *c.SandboxID != p.SandboxID) {
+			errMsg = "sandbox.delete_dir invalid target identity"
+			break
+		}
 		dir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
 		defer unlockSnapshotLifecycle()
@@ -5502,12 +5534,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 			// bytes: on an image with a large node_modules a fallback check can
 			// dominate a stage that reads as "clone".
 			tR := time.Now()
-			out, err := exec.Command("resize2fs", overlayPath).CombinedOutput()
+			// guestfs_jail.go: on a cold boot of a kept or restored rootfs
+			// this image is the guest's, metadata and all.
+			out, err := guestFS(overlayPath, "resize2fs", overlayPath).combinedOutput()
 			msResize = time.Since(tR).Milliseconds()
 			if err != nil {
 				// Only now: check, then grow again. A second failure is real.
 				tF := time.Now()
-				fsckOut, fsckErr := exec.Command("e2fsck", "-fy", overlayPath).CombinedOutput()
+				fsckOut, fsckErr := guestFS(overlayPath, "e2fsck", "-fy", overlayPath).combinedOutput()
 				msFsck = time.Since(tF).Milliseconds()
 				// e2fsck exits non-zero when it CORRECTED something (1) or wants a
 				// reboot (2) — on a fresh clone of a template that is a finding
@@ -5516,7 +5550,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 					sandboxID, strings.TrimSpace(lastLine(string(out))), msFsck, fsckErr != nil,
 					strings.TrimSpace(lastLine(string(fsckOut))))
 				tR2 := time.Now()
-				if out2, err2 := exec.Command("resize2fs", overlayPath).CombinedOutput(); err2 != nil {
+				if out2, err2 := guestFS(overlayPath, "resize2fs", overlayPath).combinedOutput(); err2 != nil {
 					return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err2, out2)
 				}
 				msResize += time.Since(tR2).Milliseconds()
