@@ -273,7 +273,7 @@ function eligibleObjective(b){
    pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys →</a></p>')+
    '</div></div>';
  }
-const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',trace_load:'',e2e_scope:'product',page:1});
+const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',surface:'all',tier:'all',load:'all',trace_load:'',e2e_scope:'product',page:1});
  const codes=values=>list(values).map(value=>'<code>'+esc(value)+'</code>').join(' · ')||'unavailable';
  const matching=(row,query)=>!query||row.toLowerCase().includes(query.toLowerCase().trim());
  const selectControl=(key,label,values,value)=>'<label class=benchmark-filter><span class=benchmark-sr-label>'+esc(label)+'</span><select data-benchmark-control="'+key+'" aria-label="'+esc(label)+'" title="'+esc(label)+'">'+values.map(([id,title])=>'<option value="'+esc(id)+'"'+(value===id?' selected':'')+'>'+esc(title)+'</option>').join('')+'</select></label>';
@@ -287,6 +287,25 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
   return {rows:rows.slice(start,start+size),footer:'<div class=benchmark-pager><p role=status aria-live=polite>Showing '+range+' of '+num(rows.length)+' '+esc(label)+'</p><div><button type=button class=benchmark-button data-benchmark-action=page data-value="'+(page-1)+'"'+(page===1?' disabled':'')+'>Previous</button><span>Page '+page+' / '+pages+'</span><button type=button class=benchmark-button data-benchmark-action=page data-value="'+(page+1)+'"'+(page===pages?' disabled':'')+'>Next</button></div></div>'};
  }
  function noMatches(){return '<p class=benchmark-empty>No matches in this inventory. Clear the filters to see all definitions.</p>';}
+ function inventoryOverview(b,options,state){
+  const rows=list(object(b.case_inventory).rows).map(object),families=list(b.case_families).map(object);
+  const browse=(kind,id,label,title='')=>'<button type=button class="benchmark-button benchmark-area-link" data-benchmark-action=family data-inventory="'+kind+'" data-value="'+esc(id)+'" title="'+esc(title)+'">'+esc(label)+'</button>';
+  const native=families.filter(f=>matching([f.name,f.description].join(' '),state.query)||rows.some(row=>row.family_id===f.id&&matching([row.id,row.inputs,row.oracle].join(' '),state.query))).map(f=>[
+   browse('native',text(f.id),text(f.name),text(f.description)),count(f.defined),count(f.executed),
+   '<span class="'+(f.failed>0?'director-coral':'dim')+'">'+count(f.failed)+'</span>',count(f.passed)
+  ]);
+  const checks=list(options.checks).map(object),areas=new Map();
+  checks.forEach(row=>{if(typeof row.category==='string')areas.set(row.category,(areas.get(row.category)||0)+1);});
+  const areaNames={compat:'SDK compatibility',env:'Environment',exec:'Execution',flow:'Workflows',integrity:'Durability',isolation:'Tenant isolation',meta:'Control plane',oauth:'OAuth',startkind:'Start / resume',surface:'API surfaces',volume:'Volumes'};
+  const labels=id=>areaNames[id]||name(id).replace(/^./,c=>c.toUpperCase());
+  const categories=[...areas].sort(([a],[c])=>labels(a).localeCompare(labels(c))).filter(([id])=>matching(labels(id),state.query)||checks.some(row=>row.category===id&&matching([row.id,row.what].join(' '),state.query)));
+  const tiles=categories.map(([id,n])=>'<button type=button class=benchmark-test-area data-benchmark-action=family data-inventory=checks data-value="'+esc(id)+'"><span>'+esc(labels(id))+'</span><b>'+count(n)+'</b></button>').join('');
+  return inventoryToolbar(state)+
+   '<div class=benchmark-test-section><h3>Native correctness <span class=dim>· '+count(object(b.case_set).required_cases)+' variants</span></h3>'+
+   (native.length?'<div class="benchmark-card-table benchmark-native-families">'+table(['Native family','Variants','Observed','Failed','Qualified'],native)+'</div>':families.length?noMatches():'<p class=benchmark-empty>Native family inventory unavailable.</p>')+'</div>'+
+   '<div class=benchmark-test-section><h3>Standalone checks <span class=dim>· '+(Array.isArray(options.checks)?count(checks.length):'unavailable')+' definitions</span></h3>'+
+   (tiles?'<div class=benchmark-test-areas>'+tiles+'</div>':Array.isArray(options.checks)?noMatches():'<p class=benchmark-empty>Standalone registry unavailable.</p>')+'</div>';
+ }
  function nativeInventory(b,options,state){
   const inventory=object(b.case_inventory),rows=list(inventory.rows).map(object);
   if(inventory.schema_version!==1||!rows.length||rows.some(row=>typeof row.id!=='string'||!row.id))
@@ -307,7 +326,7 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
     outcome(status(row))+' <span class=dim>'+count(row.passed_loads)+' qualified · '+count(row.failed_loads)+' failed</span>',
     disclosure('native-'+row.id,'Evidence','<p><code>'+esc(row.id)+'</code></p><p>'+esc(text(row.oracle))+'</p>'+facts+'<p>Local outcomes are not all-load qualification.</p>')];
   });
-  return '<p class=benchmark-note>'+count(rows.length)+' cases · 5 oracle families · 8 required loads</p>'+
+  return '<p class=benchmark-note>'+count(rows.length)+' variants · '+count(families.length-1)+' families · '+count(benchmarkLoads(b).length)+' required loads</p>'+
    inventoryToolbar(state,selectControl('family','Oracle family',families,state.family)+selectControl('status','Qualified outcome',[['all','All outcomes'],['FAIL','Failed'],['UNPROVEN','Unproven'],['PASS','Passed all loads']],state.status))+
    (body.length?table(['Native test / oracle','Consumed inputs','Loads observed','Qualified outcome','Receipt'],body):noMatches())+page.footer;
  }
@@ -362,10 +381,10 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
    (registry.availability!=='available'?'<p class=benchmark-empty>Canonical suite export unavailable; no execution is inferred.</p>':page.rows.length?table(['Suite','Tier','What it proves','Directory','Canonical command'],page.rows.map(row=>['<code>'+esc(text(row.id))+'</code>',esc(text(row.tier)),esc(text(row.description)),'<code>'+esc(row.cwd||'.')+'</code>','<code class=benchmark-command title="'+esc(shellCommand(row.command))+'">'+esc(shellCommand(row.command))+'</code>'])):noMatches())+page.footer;
  }
  function testInventory(b,options){
-  const state=options.controls||freshControls(),tabs=[['native','Native cases'],['checks','Standalone checks'],['suites','Suite commands']];
+  const state=options.controls||freshControls(),tabs=[['all','All areas'],['native','Native variants'],['checks','Standalone checks'],['suites','Suite commands']];
   const nav='<div class=benchmark-inventory-tabs role=group aria-label="Test inventory kind">'+tabs.map(([id,label])=>'<button type=button class="benchmark-button'+(state.inventory===id?' selected':'')+'" data-benchmark-action=inventory data-value="'+id+'" aria-pressed="'+(state.inventory===id)+'">'+label+'</button>').join('')+'</div>';
-  const renderers={native:()=>nativeInventory(b,options,state),checks:()=>checkInventory(options,state),suites:()=>suiteInventory(b,state)};
-  return '<div class=benchmark-inventory>'+nav+(renderers[state.inventory]||renderers.native)()+'</div>';
+  const renderers={all:()=>inventoryOverview(b,options,state),native:()=>nativeInventory(b,options,state),checks:()=>checkInventory(options,state),suites:()=>suiteInventory(b,state)};
+  return '<div class=benchmark-inventory>'+nav+(renderers[state.inventory]||renderers.all)()+'</div>';
  }
  const recordedLoads=b=>benchmarkLoads(b).filter(load=>typeof load.id==='string'&&load.id&&typeof load.run_id==='string'&&load.run_id);
  const finishedTraces=new Map(),pendingTraces=new Map();
@@ -589,7 +608,7 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
    if(options.view==='e2e')record.controls.inventory='e2e';
    if(options.view==='tests'){
     const query=new URLSearchParams(location.search).get('test_query');
-    if(query)record.controls.query=query.slice(0,256);
+    if(query){record.controls.inventory='native';record.controls.query=query.slice(0,256);}
    }
    benchmarkMounts.set(host,record);
    const change=event=>{
@@ -616,14 +635,19 @@ const freshControls=()=>({inventory:'native',query:'',family:'all',status:'all',
     if(!button||!host.contains(button)||button.disabled)return;
     const action=button.dataset.benchmarkAction;
     if(action==='inventory'){
-     const kind=button.dataset.value;if(!['native','e2e','checks','suites'].includes(kind))return;
+     const kind=button.dataset.value;if(!['all','native','e2e','checks','suites'].includes(kind))return;
      record.controls={...freshControls(),inventory:kind};
+    }else if(action==='family'){
+     const kind=button.dataset.inventory;if(!['native','checks'].includes(kind))return;
+     record.controls={...freshControls(),inventory:kind,family:button.dataset.value,query:record.controls.query};
     }else if(action==='reset'){
      record.controls={...freshControls(),inventory:record.controls.inventory,e2e_scope:record.controls.e2e_scope,trace_load:record.controls.trace_load};
     }else if(action==='page'){
      const page=Number(button.dataset.value);if(!Number.isSafeInteger(page)||page<1)return;record.controls.page=page;
     }else return;
     paintBenchmark(host,record);
+    if(action==='family')host.querySelector('[data-benchmark-control=family]')?.focus({preventScroll:true});
+    else if(action==='inventory')host.querySelector('[data-benchmark-action=inventory][aria-pressed=true]')?.focus({preventScroll:true});
    });
   }
   record.value=value;record.options=options;prepareMetricTimeline(host,record,true);paintBenchmark(host,record);
@@ -763,5 +787,14 @@ def inject(html):
 .benchmark-blocker-table>.scroll>table>tbody>tr>td:nth-child(3){grid-column:1/-1;grid-row:2;color:var(--mut)}
 .benchmark-blocker-table>.scroll>table>tbody>tr>td::before{display:none}
 }
+.benchmark-summary .benchmark-test-section{margin-top:18px}.benchmark-summary .benchmark-test-section h3{margin:0 0 8px;font-size:13px}
+.benchmark-summary .benchmark-test-section td{padding-top:8px;padding-bottom:8px}.benchmark-summary .benchmark-test-section th{padding-top:6px;padding-bottom:6px}
+.benchmark-summary .benchmark-area-link{border:0;background:transparent;padding:0;color:var(--fg);font:inherit;cursor:pointer;text-align:left;box-shadow:none}
+.benchmark-summary .benchmark-area-link:hover{color:var(--accent)}.benchmark-summary .benchmark-area-link:focus-visible{outline:1px solid var(--accent);outline-offset:4px}
+.benchmark-test-areas{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.benchmark-test-area{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;border:1px solid var(--line);border-radius:0;background:var(--card);padding:8px 10px;color:var(--fg);font:12px/1.5 var(--mono);text-align:left;cursor:pointer}
+.benchmark-test-area b{color:var(--accent);font-weight:400;font-variant-numeric:tabular-nums}.benchmark-test-area:hover{border-color:var(--accent)}.benchmark-test-area:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
+@media(max-width:900px){.benchmark-test-areas{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:640px){.benchmark-test-areas{grid-template-columns:repeat(2,minmax(0,1fr))}.benchmark-summary .benchmark-native-families>.scroll>table>tbody>tr{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:12px 0}.benchmark-summary .benchmark-native-families>.scroll>table>tbody>tr>td:first-child{grid-column:1/-1}}
 </style>"""
     return panel_shell.inject(html.replace("</head>", style + "<script>" + SCRIPT + "</script></head>", 1))

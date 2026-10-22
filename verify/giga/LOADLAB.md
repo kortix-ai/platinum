@@ -693,8 +693,12 @@ cohort and definition context available on demand rather than a manifest dump.
 - **Overview (`/#overview`):** exact cohort counts, eight load outcomes, bounded
   saved failure excerpts, individual case atlas and gated optimization readiness.
   Atlas cells link to source-aware case searches; excerpts are not a complete ledger.
-- **Tests (`/#tests`):** searchable, filterable, paginated native definitions,
-  the complete `catalog.inventory.checks` registry, and canonical suite commands.
+- **Tests (`/#tests`):** opens on **All areas**, showing every available native
+  family with separate defined/observed/failed/qualified counts and the complete
+  standalone registry grouped by product area. Selecting an area drills into
+  its searchable, filterable, paginated definitions; canonical suite commands
+  remain separate. Exact `test_query` evidence links open the matching native
+  variants directly. Narrow screens retain all family counts without clipping.
   `catalog.checks` is only the advanced-builder feature/API subset, not the full
   standalone inventory. Suite commands retain POSIX argument quoting.
   `case_inventory` uses the same exact-manifest sets as aggregate coverage:

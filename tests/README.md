@@ -140,9 +140,10 @@ python3 verify/giga/giga.py benchmark plan files snapshots
 Planning is credential-free. The resolved plan lists excluded integration,
 Development and manual tiers instead of silently treating them as executed.
 Live mutations still require the dedicated QA fixtures and tier opt-in.
-The shared native bank has 528 cases across five oracle families; the discovery
-domain has 10,752 executable payload configurations. Neither number is a pass
-count. Fixed-cohort execution, immutable reference/candidate commitments,
+The native bank's case/family counts and resource budgets come from the resolved
+plan. The discovery domain has 10,752 executable payload configurations; neither
+definition count is a pass count. Fixed-cohort execution and immutable
+reference/candidate commitments,
 cleanup and the null-gated p95 objective are documented in
 [`verify/giga/LOADLAB.md`](../verify/giga/LOADLAB.md#shared-baseline-additive-features-and-correctness-first-objective).
 Diagnostic error, skip and cleanup-blocked sets can overlap and are not an
