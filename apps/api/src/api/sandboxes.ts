@@ -1565,7 +1565,7 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   const srcPool = poolPlacementOf(sbx);
   if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
-  const res = await asCaller(auth).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const res = await asCaller(auth, fork.id).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const out = await res.json().catch(() => ({})) as Record<string, unknown>;
   if (res.status >= 300) {
     // The fork belongs to no sandbox: the root-volume reaper removes it.
@@ -1575,11 +1575,15 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   return c.json({ ...out, [via === 'clone' ? 'cloned_from' : 'forked_from']: sbx.id, root_volume_id: fork.id }, 201);
 }
 
-/** This router behind the given caller's auth, for a request made on its behalf. */
-function asCaller(auth: AuthCtx) {
-  const app = new Hono<{ Variables: { auth: AuthCtx } }>();
+/** This router behind the given caller's auth, for a request made on its behalf.
+ *  `rootVolumeGrant` names the one existing volume that request may boot as a
+ *  root disk without volumes:write: the fork a fork/clone just made. It rides
+ *  in the context, which no HTTP client can set. */
+function asCaller(auth: AuthCtx, rootVolumeGrant?: string) {
+  const app = new Hono<{ Variables: SandboxRouteVars }>();
   app.use('*', async (c, next) => {
     c.set('auth', auth);
+    if (rootVolumeGrant) c.set('rootVolumeGrant', rootVolumeGrant);
     await next();
   });
   app.route('/v1/sandboxes', sandboxesRoute);
@@ -2733,7 +2737,8 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   }
 }
 
-export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string };
+export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
   // /exec on a cell, which is not a shell, would otherwise run an arbitrary
@@ -3493,6 +3498,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
         const opt = parseRootVolumeOpt(raw.root_volume)!;
+        // Booting an EXISTING volume as the root disk reads and rewrites every
+        // byte of it from a box the caller can exec in, so it needs what a
+        // read/write mount of it needs: volumes:write. It needed nothing beyond
+        // the sandboxes route gate, so a key with no volumes scope at all — the
+        // `sandbox:<id>` credential handed to code inside a sandbox, or a plain
+        // sandboxes:write key — could boot any unheld org volume (a named
+        // persistent root disk, say) and read it, while the same key mounting
+        // that volume at /data was refused. `root_volume: true` makes a NEW disk
+        // from the template and reads nobody's data, so it is unchanged. The
+        // one by-name boot this router makes itself — a fork or clone of a
+        // root-volume sandbox the caller may already act on — names the volume
+        // it just forked (asCaller's rootVolumeGrant), and is not a request
+        // for someone else's disk.
+        if (opt !== true && opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) {
+          return c.json({ error: 'booting an existing volume as the root disk needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
+        }
         const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
