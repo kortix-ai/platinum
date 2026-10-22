@@ -417,13 +417,17 @@ class Preview(Continuous):
     row = "W6"
     WS_GAP_MS = 1000
 
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        # Instances in the same run must not accept one another's app responses.
+        self.mark = f"giga-cont-{self.c.run_id}-{os.urandom(16).hex()}"
+
     def setup(self):
         import checks_deep_network as nw
         self.nw = nw
         sid, _ = self.c.create(template=nw._tpl(self.c))
         self.c.wait_state(sid, {"running"}, timeout=120)
         self.sid = sid
-        self.mark = f"giga-cont-{self.c.run_id}"
         nw._serve(self.c, sid, 8795, mark=self.mark)
         self.url = nw._expose(self.c, sid, 8795, public=True)["url"]
         nw._need_edge(self.url)
@@ -438,13 +442,14 @@ class Preview(Continuous):
                 "the preview and its WebSockets answering")
 
     def _http_worker(self, w):
-        hello = g.url_with_path(self.url, "hello")
+        hello = g.url_with_path(self.url, "continuity/hello")
         while not self.stop.is_set():
             t = time.time()
             c0 = clock()
-            code, _, body = self.nw._edge(hello, timeout=15)
+            challenge = os.urandom(16).hex()
+            code, _, body = self.nw._edge(hello, headers={"X-Giga-Preview-Challenge": challenge}, timeout=15)
             ms = (clock() - c0) * 1000.0
-            ok = code == 200 and self.mark.encode() in body
+            ok = code == 200 and body == b"giga-preview:" + self.mark.encode() + b":" + challenge.encode()
             with self.lock:
                 self.http.append((t, time.time(), ok, code, ms))
             self.stop.wait(max(0.0, 0.2 - (time.time() - t)))
@@ -472,7 +477,7 @@ class Preview(Continuous):
             return data
 
     def _ws_worker(self, k):
-        url = g.url_with_path(self.url, "ws")
+        url = g.url_with_path(self.url, "continuity/ws")
         ws, n = None, 0
         while not self.stop.is_set():
             t = time.time()
@@ -483,10 +488,10 @@ class Preview(Continuous):
                         raise Fail(f"ws upgrade {ws.status}")
                     if not ws.accept_ok():
                         raise _WrongEcho("WebSocket upgrade has an invalid Sec-WebSocket-Accept")
-                msg = f"{k}:{n}".encode()
+                msg = f"{k}:{n}:{os.urandom(16).hex()}".encode()
                 c0 = clock()
                 data = self._echo(ws, msg)
-                ok = data == msg
+                ok = data == b"giga-preview:" + self.mark.encode() + b":" + msg
                 with self.lock:
                     self.ws[k].append((time.time(), ok, (clock() - c0) * 1000.0, None))
                 n += 1
@@ -528,10 +533,10 @@ class Preview(Continuous):
         why = []
         wrong = [r for r in h if r[3] == 200 and not r[2]]
         if wrong:
-            why.append(f"{len(wrong)} preview answer(s) without this app's marker")
+            why.append(f"{len(wrong)} preview answer(s) with wrong app identity or stale/invalid challenge response")
         ws_bad = [r for v in ws.values() for r in v if not r[1] and r[3] is None]
         if ws_bad:
-            why.append(f"{len(ws_bad)} WebSocket echo(es) came back wrong (a data frame that is not what was sent)")
+            why.append(f"{len(ws_bad)} WebSocket echo(es) came back wrong (wrong app identity or stale/invalid challenge response)")
         ws_max = max(ws_gaps) if ws_gaps else 0
         closes = [c for c in self.closes if t0 <= c[0] <= t1]
         if ws_max > self.WS_GAP_MS:

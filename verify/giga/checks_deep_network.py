@@ -52,6 +52,9 @@ class H(http.server.BaseHTTPRequestHandler):
         p, _, qs = self.path.partition("?")
         a = dict(kv.split("=", 1) for kv in qs.split("&") if "=" in kv)
         if p == "/hello": return self._send(200, MARK)
+        if p == "/continuity/hello":
+            challenge = self.headers.get("X-Giga-Preview-Challenge", "").encode()
+            return self._send(200, b"giga-preview:" + MARK + b":" + challenge)
         if p == "/headers":
             return self._send(200, json.dumps({"headers": dict(self.headers.items()), "path": self.path}).encode(), "application/json")
         if p == "/sleep": time.sleep(float(a.get("s", "1"))); return self._send(200, b"slept")
@@ -72,6 +75,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 if i < n - 1: time.sleep(gap)
             self.wfile.write(b"0\r\n\r\n"); self.wfile.flush(); return
         if p == "/ws": return self._ws()
+        if p == "/continuity/ws": return self._ws(identity=True)
         return self._send(404, b"no such path")
     def do_POST(self):
         h, n = hashlib.sha256(), 0
@@ -94,7 +98,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not b: break
                 h.update(b); n += len(b); left -= len(b)
         self._send(200, json.dumps({"n": n, "sha256": h.hexdigest()}).encode(), "application/json")
-    def _ws(self):
+    def _ws(self, identity=False):
         key = self.headers.get("Sec-WebSocket-Key", "")
         if "websocket" not in (self.headers.get("Upgrade") or "").lower() or not key:
             return self._send(400, b"not a websocket upgrade")
@@ -115,6 +119,9 @@ class H(http.server.BaseHTTPRequestHandler):
             if op == 8:
                 w.write(b"\x88\x00"); w.flush(); break
             op = 10 if op == 9 else op
+            if identity and op in (1, 2):
+                data = b"giga-preview:" + MARK + b":" + data
+                ln = len(data)
             hdr = bytes([0x80 | op])
             if ln < 126: hdr += bytes([ln])
             elif ln < 65536: hdr += bytes([126]) + struct.pack(">H", ln)
