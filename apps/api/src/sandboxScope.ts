@@ -39,6 +39,22 @@ export function isSandboxScoped(scopes: unknown): boolean {
 }
 
 /**
+ * The roots an AUTHENTICATED caller is confined to, decided exactly as the
+ * native /v1 scope middleware decides it (server.ts): an operator, an unscoped
+ * credential (session, ADMIN_TOKEN) and a full-access '*' key are not confined.
+ *
+ * Exists for the planes mounted OUTSIDE /v1 — the e2b/Daytona compat surface —
+ * which never run that middleware and so must ask the same question themselves.
+ * Before this they asked only the path-shaped half (scopeAllows), which a
+ * `sandbox:<id>` key always passes, and a key handed to code inside one sandbox
+ * reached every other sandbox in its org (security review H1).
+ */
+export function confinementRoots(auth: { role?: string | null; scopes?: unknown } | null | undefined): string[] {
+  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return [];
+  return scopedSandboxIds(auth.scopes);
+}
+
+/**
  * May a key scoped to `roots` act on `sandboxId`? True for the sandbox itself
  * and for its direct children.
  *

@@ -85,6 +85,19 @@ describe('forkSandbox', () => {
     expect(out.state).toBe('starting');    // native `resuming` → neutral starting
   });
 
+  // Native fork does not parent the clone, so a `sandbox:<id>` key may fork its
+  // own box and then not read the result (native: 201 receipt, then 403). The
+  // fork happened; reporting it as a failure would strand a billed sandbox
+  // whose id the caller never learns.
+  it('falls back to the receipt when the clone is outside a sandbox-scoped key', async () => {
+    const scopedAuth = { ...auth, scopes: ['sandbox:sbx_ABC123'] };
+    resolveIds = ['sbx_ABC123', 'sbx_NEW'];   // the clone has no parent_id
+    responses = [{ status: 201, body: FORK_RECEIPT }];
+    const out = await svc.forkSandbox(scopedAuth, 'abc123');
+    expect(out.fullId).toBe('sbx_NEW');
+    expect(calls).toEqual([{ method: 'POST', path: '/sbx_ABC123/fork', body: {}, query: undefined }]);
+  });
+
   it('does NOT mask a non-404 on the follow-up read behind a zeroed sandbox', async () => {
     resolveIds = ['sbx_ABC123', 'sbx_NEW'];
     responses = [{ status: 201, body: FORK_RECEIPT }, { status: 402, body: { error: 'usage limit reached' } }];

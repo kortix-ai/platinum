@@ -13,6 +13,7 @@ import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
 import { actorTypeOf, auditRaw } from '../../audit';
 import { scopeAllows } from '../../scopes';
+import { confinementRoots } from '../../sandboxScope';
 import { displayTemplateName } from '../../defaultTemplate';
 
 const shortId = (fullId: string) => fullId.replace(/^sbx_/, '').toLowerCase();
@@ -23,13 +24,44 @@ const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
 // eq(id)). So every id coming back from a vendor must be resolved to the real
 // stored id via a case-insensitive, org-scoped lookup — the same shape the edge
 // proxy's lookupRoute uses. Throws 404 if the org doesn't own it.
+//
+// It is also where a `sandbox:<id>` key is confined on this plane, because not
+// every caller dispatches afterwards: setLifecycleTimers writes the row
+// directly, and e2b connect mints the envd access token off a getSandbox. The
+// dispatcher's own object gate (dispatch.ts) would refuse those only AFTER the
+// write, or not at all. See resolveConfined.
 export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<string> {
   const cand = candidateId(idOrShort);
+  const roots = confinementRoots(auth);
+  if (roots.length) return resolveConfined(auth, cand, roots);
   const scope = auth.role === 'admin'
     ? sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.deletedAt} is null`
     : sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.orgId} = ${auth.orgId} and ${sandboxes.deletedAt} is null`;
   const [row] = await db.select({ id: sandboxes.id }).from(sandboxes).where(scope).limit(1);
   if (!row) throw new CompatError(404, 'sandbox not found', 'not_found');
+  return row.id;
+}
+
+// A `sandbox:<id>` key: the answers the native /v1 gate gives, in its order.
+// That gate runs BEFORE the handler's existence check, so anything outside the
+// key's subtree is 403 whether or not it exists — no oracle over the rest of
+// the org's ids (another org's id included, which an unconfined key still sees
+// as a plain 404 above). Inside the subtree, a missing or deleted row is the
+// handler's ordinary 404: an SDK that connect()s to a child it already killed
+// must still get NotFound, not a scope error it would read as a bad key.
+// Deliberately not filtered on deleted_at, for the same reason (inScope is not
+// either); lower(id) is indexed (sandboxes_lower_id_idx).
+async function resolveConfined(auth: AuthCtx, cand: string, roots: string[]): Promise<string> {
+  const [row] = await db.select({ id: sandboxes.id, parentId: sandboxes.parentId, deletedAt: sandboxes.deletedAt })
+    .from(sandboxes)
+    .where(sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.orgId} = ${auth.orgId}`)
+    .limit(1);
+  const isRoot = roots.some((r) => r.toLowerCase() === cand.toLowerCase());
+  const inside = isRoot || (!!row && (roots.includes(row.id) || (!!row.parentId && roots.includes(row.parentId))));
+  if (!inside) {
+    throw new CompatError(403, `this API key is scoped to sandbox ${roots.join(', ')} and its children`, 'sandbox_out_of_scope');
+  }
+  if (!row || row.deletedAt) throw new CompatError(404, 'sandbox not found', 'not_found');
   return row.id;
 }
 
@@ -222,10 +254,18 @@ export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSan
   // read-after-own-write, not a race. Only a 404 falls back to the receipt:
   // swallowing a 402/403/500 here would render cpu/ram/disk as 0 — plausible
   // and wrong — instead of telling the caller what went wrong.
+  //
+  // The one 403 that also falls back is `sandbox_out_of_scope`: native fork
+  // does not parent the clone, so a `sandbox:<id>` key forks fine and then may
+  // not read what it made — exactly what native answers (201 receipt, then 403
+  // on GET). Throwing there would report a fork that happened as one that did
+  // not, and strand a billed sandbox whose id the caller never learns.
   try {
     return await getSandbox(auth, newId);
   } catch (e) {
-    if (e instanceof CompatError && e.status === 404) return rowToNeutral({ ...res, id: newId });
+    if (e instanceof CompatError && (e.status === 404 || e.code === 'sandbox_out_of_scope')) {
+      return rowToNeutral({ ...res, id: newId });
+    }
     throw e;
   }
 }

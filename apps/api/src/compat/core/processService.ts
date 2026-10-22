@@ -28,6 +28,22 @@ import { CompatError, resolveFullId } from './sandboxService';
 import type { AuthCtx } from './types';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, PROC_TAIL_MAX_MS, nextTailNapMs } from '../../procTail';
 
+/** A process handle as ONE path segment.
+ *
+ *  The handle is minted by the guest (`p_<hex>`), i.e. by the code running in
+ *  the sandbox, and was spliced into the dispatched path raw. A guest that
+ *  reported `../../sbx_<other>` turned DELETE /<id>/processes/<handle> — a
+ *  vendor's process kill — into DELETE /sbx_<other>, because the in-process
+ *  request resolves dot segments before routing. Encoding is a no-op for every
+ *  real handle; anything else stays inside its segment and is refused by the
+ *  native handle check (PROC_HANDLE_RE) instead of being routed elsewhere.
+ *  `.` and `..` survive encoding (and `%2e%2e` is still a dot segment to the
+ *  URL parser), so those two are refused here. */
+function procSeg(handle: string): string {
+  if (handle === '.' || handle === '..') throw new CompatError(400, 'invalid process handle', 'invalid_argument');
+  return encodeURIComponent(handle);
+}
+
 /** The guest agent predates the proc_* verbs.
  *
  *  This is NOT a failure: the request reached a healthy guest that simply does
@@ -194,7 +210,7 @@ export async function readProcessLogsResolved(
   auth: AuthCtx, full: string, handle: string,
   opts: { stdoutOffset?: number; stderrOffset?: number; limit?: number } = {},
 ): Promise<NeutralProcLogs> {
-  const r = unwrapProc<any>(await internalRequest(auth, 'GET', `/${full}/processes/${handle}/logs`, undefined, {
+  const r = unwrapProc<any>(await internalRequest(auth, 'GET', `/${full}/processes/${procSeg(handle)}/logs`, undefined, {
     stdout_offset: opts.stdoutOffset ?? 0,
     stderr_offset: opts.stderrOffset ?? 0,
     limit: opts.limit,
@@ -221,7 +237,7 @@ export async function writeProcessStdin(
   auth: AuthCtx, id: string, handle: string, data: Uint8Array, close = false,
 ): Promise<{ written: number; closed: boolean }> {
   const full = await resolveFullId(auth, id);
-  const r = unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${handle}/stdin`, {
+  const r = unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${procSeg(handle)}/stdin`, {
     data: Buffer.from(data).toString('base64'),
     encoding: 'base64',
     close,
@@ -236,7 +252,7 @@ export async function signalProcess(
   auth: AuthCtx, id: string, handle: string, signal: number, group?: boolean,
 ): Promise<void> {
   const full = await resolveFullId(auth, id);
-  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${handle}/signal`, {
+  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${procSeg(handle)}/signal`, {
     signal,
     ...(group !== undefined ? { group } : {}),
   }));
@@ -246,7 +262,7 @@ export async function signalProcess(
  *  stay readable and a second kill is still a success. */
 export async function killProcess(auth: AuthCtx, id: string, handle: string): Promise<void> {
   const full = await resolveFullId(auth, id);
-  unwrapProc<any>(await internalRequest(auth, 'DELETE', `/${full}/processes/${handle}`));
+  unwrapProc<any>(await internalRequest(auth, 'DELETE', `/${full}/processes/${procSeg(handle)}`));
 }
 
 /** PTY window size. Fails on a non-PTY process — the caller must surface that
@@ -255,7 +271,7 @@ export async function resizeProcess(
   auth: AuthCtx, id: string, handle: string, cols: number, rows: number,
 ): Promise<void> {
   const full = await resolveFullId(auth, id);
-  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${handle}/resize`, { cols, rows }));
+  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${procSeg(handle)}/resize`, { cols, rows }));
 }
 
 // ── tail ────────────────────────────────────────────────────────────────────
