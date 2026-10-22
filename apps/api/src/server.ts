@@ -94,6 +94,7 @@ import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startInferenceWarmer } from './inferenceWarm';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
+import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
@@ -3020,6 +3021,11 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+// A key revoked or a member removed on ANOTHER control-plane process (the other
+// blue-green colour, the other region) leaves this process's auth cache within
+// about a second rather than at its 30 s TTL. Runs on every process, leader or
+// not: every process has its own cache. authInvalidation.ts.
+if (import.meta.main) startAuthInvalidationPoller();
 startRequestMeter();
 // Keeps a warm TLS connection to each inference upstream (inferenceWarm.ts).
 if (import.meta.main) startInferenceWarmer();
@@ -3051,6 +3057,8 @@ globalLeader.runAsLeader(() => {
   // database, so their retry loop runs where they are writable.
   startWebhookRetryLoop();
 });
+// auth_invalidations is global and append-only; the home-region leader prunes it.
+startAuthInvalidationRetention(() => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //

@@ -20,6 +20,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { audit } from '../audit';
 import { adminHostRegion } from '../adminHostRegion';
 import { publicRegionForDatacenter } from '../regions';
@@ -881,6 +882,9 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
           ),
         )).returning({ prefix: apiKeys.prefix });
+        // Same transaction, so every other control-plane process drops the
+        // key too (authInvalidation.ts) — not only this one.
+        await recordAuthInvalidations(tx, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
         return { missing: false as const, prefixes: revoked.map((k) => k.prefix) };
       });
       if (outcome.missing) return c.json({ error: 'host not found' }, 404);

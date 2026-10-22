@@ -7,6 +7,7 @@
 
 import { Hono } from 'hono';
 import { evict, evictPrefix, authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -631,8 +632,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(bauthSession.userId, target),
         sql`(${bauthSession.activeOrganizationId} = ${auth.orgId} OR ${bauthSession.activeOrganizationId} IS NULL)`,
       )).returning({ id: bauthSession.id });
+      // Every other control-plane process holds its own copy of these rows
+      // (authInvalidation.ts). Written in THIS transaction, so no process can
+      // see the invalidation without also seeing the removal.
+      const cacheKeys = [
+        ...revoked.map((r) => authCacheKey.apiKey(r.prefix)),
+        authCacheKey.member(auth.orgId, target),
+        ...killed.map((k) => authCacheKey.session(k.id)),
+      ];
+      await recordAuthInvalidations(tx, cacheKeys);
       return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length,
-               revokedPrefixes: revoked.map((r) => r.prefix) };
+               cacheKeys };
     });
     if (outcome.blocked) {
       return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
@@ -642,9 +652,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // concurrent request re-populate the cache from the pre-commit row and
     // leave a revoked key working for the full TTL. Evicting after a rollback
     // would merely cost a cache miss, so this ordering is safe in both
-    // directions.
-    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
-    evict(authCacheKey.member(auth.orgId, target));
+    // directions. The same set the transaction recorded for other processes.
+    for (const k of outcome.cacheKeys) evict(k);
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: {
@@ -679,7 +688,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const updated = await tx.update(bauthMember).set({ role: body.role }).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       )).returning({ userId: bauthMember.userId });
-      return updated.length ? 'ok' as const : 'not_member' as const;
+      if (!updated.length) return 'not_member' as const;
+      // A demoted admin must not stay admin on another control plane for the TTL.
+      await recordAuthInvalidations(tx, [authCacheKey.member(auth.orgId, target)]);
+      return 'ok' as const;
     });
     if (outcome === 'last_owner') {
       return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
@@ -737,8 +749,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
       ));
-      return { blocked: false as const, revokedKeyCount: revoked.length,
-               revokedPrefixes: revoked.map((r) => r.prefix) };
+      const cacheKeys = [
+        ...revoked.map((r) => authCacheKey.apiKey(r.prefix)),
+        authCacheKey.member(auth.orgId, me),
+      ];
+      await recordAuthInvalidations(tx, cacheKeys);
+      return { blocked: false as const, revokedKeyCount: revoked.length, cacheKeys };
     });
     if (outcome.blocked) {
       return c.json({
@@ -747,8 +763,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
     const revokedKeyCount = outcome.revokedKeyCount;
-    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
-    evict(authCacheKey.member(auth.orgId, me));
+    for (const k of outcome.cacheKeys) evict(k);
     // Repoint the session at some org the user is still in. Leaving this to the
     // resolver in auth/index.ts would also work (it self-heals an active org the
     // user is no longer a member of), but doing it here means the response can
@@ -1191,12 +1206,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/api-keys/:id', async (c) => {
     const auth = c.get('auth');
     const keyId = c.req.param('id');
-    const revokedRows = await dbGlobal.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-      eq(apiKeys.id, keyId),
-      eq(apiKeys.orgId, auth.orgId),
-    )).returning({ prefix: apiKeys.prefix });
+    // One transaction with the invalidation row, so every other control-plane
+    // process drops its cached copy too (authInvalidation.ts) — and no replica
+    // can show them the invalidation before the revoke.
+    const revokedRows = await dbGlobal.transaction(async (tx) => {
+      const rows = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+        eq(apiKeys.id, keyId),
+        eq(apiKeys.orgId, auth.orgId),
+      )).returning({ prefix: apiKeys.prefix });
+      await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
+      return rows;
+    });
     // Evict immediately so THIS control plane never serves the revoked row
-    // again — the cache TTL is a backstop for other processes, not for us.
+    // again; the other processes learn it from the row above.
     for (const r of revokedRows) evict(authCacheKey.apiKey(r.prefix));
     // No row: the id is unknown or another org's. Answering 200 here told the
     // caller a typo'd id was revoked, and wrote an audit row claiming this org

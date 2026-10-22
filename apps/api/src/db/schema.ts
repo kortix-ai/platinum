@@ -882,6 +882,33 @@ export const tokenRevocations = pgTable('token_revocations', {
   reason:    text('reason'),
 });
 
+// Credentials revoked or changed, for the OTHER control-plane processes.
+//
+// authenticate() keeps api_keys / bauth_member / bauth_session rows in a
+// per-process cache (authCache.ts) and the process that revokes evicts its own
+// copy. Every other process — the second colour of a blue-green swap, the US
+// control plane — kept accepting a revoked key until its 30 s TTL ran out
+// (measured: 30,180 ms EU→US, reports/us-east-repair-2026-09-27.md). Each
+// revoke now appends the evicted cache keys here IN ITS OWN TRANSACTION, and
+// every process polls for rows it has not seen (authInvalidation.ts).
+//
+// GLOBAL (db/ownership.ts): the regional copy arrives through the same logical
+// replication transaction as the revoke it describes, which is what makes it
+// safe for a regional control plane to read it from its replica. Append-only;
+// rows older than an hour are pruned, being worthless after one cache TTL.
+export const authInvalidations = pgTable('auth_invalidations', {
+  id:        bigserial('id', { mode: 'number' }).primaryKey(),
+  // An authCacheKey.* string (authCache.ts), never a credential: the public
+  // prefix of a key, a member's (org, user) pair, or a session id.
+  cacheKey:  text('cache_key').notNull(),
+  // clock_timestamp(), not now(): the poller windows on this column, and now()
+  // is the START of the writing transaction, which can sit behind an owner-row
+  // lock for a while before it commits (api/auth.ts member removal).
+  createdAt: timestamp('created_at', { withTimezone: true }).default(sql`clock_timestamp()`).notNull(),
+}, (t) => ({
+  createdAtIdx: index('auth_invalidations_created_at_idx').on(t.createdAt),
+}));
+
 export const sandboxes = pgTable('sandboxes', {
   id: text('id').primaryKey(),
   // Optional human-friendly label. Null when the caller

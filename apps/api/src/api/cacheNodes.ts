@@ -24,6 +24,7 @@ import { b32, sha256Hex } from '../crypto';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { clientIpFromHeaders } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
 import { cacheNodeDepoolDecision, regionalCacheConfigForHost } from '../cacheTopology';
@@ -1312,6 +1313,8 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const keys = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.cacheNodeId, id), isNull(apiKeys.revokedAt),
       )).returning({ prefix: apiKeys.prefix });
+      // Every other control-plane process evicts these too (authInvalidation.ts).
+      await recordAuthInvalidations(tx, keys.map((k) => authCacheKey.apiKey(k.prefix)));
       return keys.map((k) => k.prefix);
     });
     if (!outcome) return c.json({ error: 'cache node not found' }, 404);
@@ -1331,6 +1334,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(apiKeys.cacheNodeId, id), isNull(apiKeys.revokedAt),
       )).returning({ prefix: apiKeys.prefix });
       await tx.delete(cacheNodeBootstrapTokens).where(eq(cacheNodeBootstrapTokens.nodeId, id));
+      await recordAuthInvalidations(tx, keys.map((k) => authCacheKey.apiKey(k.prefix)));
       return keys.map((k) => k.prefix);
     });
     if (!outcome) return c.json({ error: 'cache node not found' }, 404);
@@ -1666,6 +1670,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
             eq(apiKeys.cacheNodeId, superseded.id), isNull(apiKeys.revokedAt),
           )).returning({ prefix: apiKeys.prefix });
           for (const k of revoked) supersededKeys.push(k.prefix);
+          await recordAuthInvalidations(tx, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
         }
         // claim.endpoint/capacityBytes are typed nullable at the table level
         // (discovery-mode tokens start that way), but the UPDATE above only

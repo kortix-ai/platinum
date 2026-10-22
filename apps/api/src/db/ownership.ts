@@ -31,6 +31,11 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'bauth_oauth_client', 'bauth_cutover',
   // ours
   'api_keys', 'token_revocations', 'org_tombstones', 'org_suspensions', 'org_auto_tier',
+  // credential-cache invalidations (authInvalidation.ts). Global for the same
+  // reason api_keys is, and it MUST ride the same publication: a regional
+  // control plane reads it from its replica so that the row and the revoke it
+  // describes become visible in one apply transaction.
+  'auth_invalidations',
   'user_spend_limits', 'cloud_providers',
   // configuration
   'app_config',
