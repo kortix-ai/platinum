@@ -319,14 +319,29 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Serve an uploaded avatar's bytes. bauth_user.image points here (with a ?v=
   // cache-buster) for users who uploaded a picture; OAuth users' image is the
-  // provider URL and never hits this route. Any authenticated caller may fetch
-  // any user's avatar so member rosters render — the same exposure as the
-  // name/email already returned by /orgs/members.
+  // provider URL and never hits this route.
+  //
+  // Visible to exactly the people who can already see this user's name and
+  // email in a roster: themselves, members of the caller's org (/orgs/members
+  // is `WHERE organization_id = auth.orgId`, and it is the only list that
+  // renders other people's avatars), and operators. It used to be ANY
+  // authenticated caller — so anyone with an account could pull the photo of
+  // any user in any org by id (security review, avatar IDOR). Out of scope
+  // answers the same 404 as "no avatar", so it is not a membership oracle.
+  // One query (the membership test rides in the WHERE, served by
+  // bauth_member_org_user_idx), so a member grid still costs one round trip
+  // per tile.
   .get('/users/:userId/avatar', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId && !auth.apiKeyId) return c.json({ error: 'unauthenticated' }, 401);
     const userId = c.req.param('userId');
-    const [row] = await db.select().from(bauthUserAvatar).where(eq(bauthUserAvatar.userId, userId)).limit(1);
+    const visible = auth.role === 'admin' || (!!auth.userId && auth.userId === userId)
+      ? sql`true`
+      : sql`exists (select 1 from ${bauthMember}
+                     where ${bauthMember.organizationId} = ${auth.orgId}
+                       and ${bauthMember.userId} = ${bauthUserAvatar.userId})`;
+    const [row] = await db.select().from(bauthUserAvatar)
+      .where(and(eq(bauthUserAvatar.userId, userId), visible)).limit(1);
     if (!row) return c.json({ error: 'no avatar' }, 404);
 
     // ETag derived from updated_at — the same value drives the ?v= cache-buster,
