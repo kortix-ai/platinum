@@ -575,16 +575,18 @@ const fmtTokens = (n) => n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(n % 1_000_
 const fmtPrice = (usd) => { const t = usd.toFixed(4).replace(/0+$/, ''); const d = t.split('.')[1] || ''; return '$' + (d.length < 2 ? usd.toFixed(2) : t); };
 const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).replace(/0+$/, '') : '$' + usd.toFixed(2);
 
-function InferenceEarlyAccess() {
+// Only an org whose `inference` override is false sees this: Inference is on
+// for every org by default.
+function InferenceOff() {
   return h('div', { className: 'max-w-3xl frame p-6' },
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Early access'),
-    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is in early access'),
+    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is turned off for this organization'),
     h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
-      'Open models like DeepSeek V4.1 Flash and GLM 5.3 Flash behind one OpenAI-compatible API, with zero data retention ' +
-      'and one price per model. Tell us what you want to run and we will turn it on for your organization.'),
-    h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Request access'),
+      'Contact us to turn it back on.'),
+    h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Contact us'),
   );
 }
+
+const INFERENCE_402 = 'Add credits to use Inference.';
 
 function Inference({ api, authedAt }) {
   const apiUrl = publicApiUrl();
@@ -594,6 +596,14 @@ function Inference({ api, authedAt }) {
   const [example, setExample] = useState('py');     // py | ts | curl
   const [usageTick, setUsageTick] = useState(0);    // bumped after a playground run
   const [period, setPeriod] = useState(24 * 7);     // hours: 24 | 168 | 720
+  const [account, setAccount] = useState(null);     // null = unknown or no billing access
+  useEffect(() => {
+    let live = true;
+    api.get('/v1/billing/account', { quiet: true })
+      .then(a => { if (live) setAccount(a); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [authedAt, usageTick]);
   useEffect(() => {
     let live = true;
     api.get(`/v1/inference/usage?hours=${period}`, { quiet: true })
@@ -662,7 +672,12 @@ console.log(r.choices[0].message.content);`;
     // Usage at a glance
     h('div', null,
       h('div', { className: 'flex items-center justify-between gap-3 mb-2 flex-wrap' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Usage'),
+        h('div', { className: 'flex items-center gap-3' },
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Usage'),
+          account && h('div', { className: 'text-[12px] text-zinc-400' },
+            'Credit balance ',
+            h('span', { className: Number(account.balance_usd) <= 0 ? 'text-red-300' : 'text-zinc-200' }, '$' + Number(account.balance_usd || 0).toFixed(2)),
+            ' · ', h('a', { href: '#billing', className: 'underline hover:text-zinc-200' }, 'Add credits'))),
         h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
           periodBtn(24, '24h'), periodBtn(24 * 7, '7d'), periodBtn(24 * 30, '30d'))),
       h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame' },
@@ -789,6 +804,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model, stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: prompt }] }),
       });
+      if (r.status === 402) throw new Error(INFERENCE_402);
       if (!r.ok || !r.body) {
         const t = await r.text().catch(() => '');
         let msg = t; try { const j = JSON.parse(t); msg = j?.error?.message || j?.error || t; } catch {}
@@ -835,7 +851,8 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       busy
         ? h('button', { className: 'btn-ghost text-[12px]', onClick: () => ctl.current?.abort() }, 'Stop')
         : h('button', { className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
-    err && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err),
+    err && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err,
+      err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-3' },
       h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
       h('pre', { className: 'mt-2 text-[12px] text-zinc-500 whitespace-pre-wrap' }, reasoning)),
@@ -1967,8 +1984,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // create behind it answered 501 runtime_not_enabled.
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
-    // Shown to every org: one without access (me.features.namedInferenceEnabled)
-    // gets the early-access state, so the product is discoverable.
+    // On for every org; an org switched off (override false) sees why.
     ...(me ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
@@ -9953,8 +9969,8 @@ function App() {
     // Same pre-probe `!me` guard as #apps/#workers/#volumes.
     if (!me) {
       body = null;
-    } else if (!me.features?.namedInferenceEnabled) {
-      body = h(InferenceEarlyAccess);
+    } else if (me.features?.namedInferenceEnabled === false) {
+      body = h(InferenceOff);
     } else {
       body = h(Inference, { api, authedAt });
     }

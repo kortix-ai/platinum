@@ -222,9 +222,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Inference tab. Same cfgBool the /v1/inference namespace 404s behind, so
       // the tab and the route cannot disagree.
       inferenceEnabled: inferenceEnabled(auth.orgId),
-      // Named models (DeepSeek, GLM, …) need the org's explicit inference
-      // override; without it the dashboard shows the early-access state.
-      namedInferenceEnabled: auth.role === 'admin' || namedInferenceAllowed(auth.orgId),
+      // Named models are on for every org; false only for an org switched off
+      // (override inference: false) or with the global kill switch off.
+      namedInferenceEnabled: auth.role === 'admin' || (inferenceEnabled(auth.orgId) && namedInferenceAllowed(auth.orgId)),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a

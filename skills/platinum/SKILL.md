@@ -1,6 +1,6 @@
 ---
 name: platinum
-description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, manage templates from Docker images. Also serves OpenAI-compatible model inference (early access).
+description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, manage templates from Docker images. Also serves OpenAI-compatible model inference.
 ---
 
 # platinum — Platinum sandbox cloud skill
@@ -107,7 +107,7 @@ Wire Platinum into Claude Code / Cursor / Windsurf with the CLI: `pt mcp init <c
 
 The agent gets 11 task-shaped tools: `sandbox_{create,list,delete,expose}`, `run_command`, `run_code`, `fs_{read,write,list,search}`, `template_list`. Omit a `sandbox_id` and calls target one auto-managed default sandbox. Scope with `pt mcp start --readonly` or `--permissions read,exec,write,manage`.
 
-## Inference (early access)
+## Inference
 
 OpenAI-compatible chat completions with one fixed price per model and zero data retention. Use any OpenAI client with base URL `https://api.platinum.dev/v1/inference` and an API key with the `inference` scope (`pt key create --name inference --scope inference`).
 
@@ -118,7 +118,7 @@ client = OpenAI(base_url="https://api.platinum.dev/v1/inference", api_key=os.env
 reply = client.chat.completions.create(model="deepseek-v4.1-flash", messages=[{"role": "user", "content": "hi"}])
 ```
 
-`GET /v1/inference/models` lists models with prices and capabilities; `usage.cost` on every response is the cost in USD. An org without access gets 403 `inference_not_enabled` — request access at https://platinum.dev/contact. Guide: <https://www.platinum.dev/docs/inference>.
+`GET /v1/inference/models` lists models with prices and capabilities; `usage.cost` on every response is the cost in USD. Every org has it; usage is charged to credits per token, and a zero balance gets 402 `insufficient_credits` before anything runs. Guide: <https://www.platinum.dev/docs/inference>.
 
 ## Live API reference
 

@@ -726,7 +726,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
-  'flags.inference_enabled': { type: 'boolean', default: false, category: 'flags', description: 'LLM inference proxy (/v1/inference, OpenAI-compatible → self-hosted GPU host). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and no inference code runs. The upstream host + bearer are set via PT_INFERENCE_UPSTREAM_URL / PT_INFERENCE_UPSTREAM_TOKEN; usage is metered as input_tokens/output_tokens billing_events.' },
+  'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
@@ -1727,15 +1727,16 @@ export function inferenceEnabled(orgId: string): boolean {
 }
 
 /**
- * Named models (inferenceModels.ts) spend Platinum's own upstream keys, so an
- * org may call them only with its explicit `inference: true` override. The
- * global flag opens the namespace (and the GPU box), never the vendor chain:
- * with billing in shadow mode nothing is debited, and an open chain is free
- * inference on our accounts.
+ * Named models (inferenceModels.ts) are a default product: every org may call
+ * them unless its override says `inference: false` (the per-org abuse switch).
+ * They are safe to open because they are always charged to credits for
+ * non-internal orgs, whatever billing.mode is (api/inference.ts
+ * INFERENCE_BILLING), and refused with 402 at a zero balance before any
+ * upstream call.
  */
 export function namedInferenceAllowed(orgId: string): boolean {
-  try { return (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference === true; }
-  catch { return false; }
+  try { return (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference !== false; }
+  catch { return true; }
 }
 
 // Volumes namespace gate — same shape as appsEnabled(): master off → nobody,

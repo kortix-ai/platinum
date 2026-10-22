@@ -11,7 +11,7 @@ Inference serves large language models behind an OpenAI-compatible API. Use any 
 - **Tools, vision and reasoning.** Function calling on every model; image input and `reasoning_effort` where the model lists them.
 - **Billed from your credits**, per token, like every other Platinum meter.
 
-> **Early access:** Inference is in early access. An organization without access gets `404` or `403 inference_not_enabled`. [Request access](https://platinum.dev/contact) and say which models and volume you need.
+> **Available to every organization.** No sign-up step: create a key with the `inference` scope and call it. Usage is charged to your credits from the first token, and a request at a zero balance gets `402 insufficient_credits` before anything runs.
 
 ## Base URL and authentication
 
@@ -188,7 +188,7 @@ curl https://api.platinum.dev/v1/inference/models -H "Authorization: Bearer $PLA
 
 - **Metered per token** at the model's price: input, cached input and output. Cached input is the part of the prompt the model served from its prompt cache; it costs less. Repeat a long, stable prefix (system prompt, tool definitions, documents) at the start of your messages to benefit.
 - **Every response carries `usage.cost`** in USD; streams carry it on the final usage chunk.
-- **Charged from your credits**, on the billing page with your other usage. [Spend limits](billing.md) apply: an organization or member over its limit gets `402`.
+- **Charged from your credits** for every request, at the listed per-token price (input, cached input and output), on the billing page with your other usage. A request is refused with `402 insufficient_credits` when your balance is zero; nothing is sent upstream and nothing is charged. [Spend limits](billing.md) apply: an organization or member over its limit gets `402`.
 - **An aborted stream** is billed for the tokens it produced.
 
 `GET /v1/inference/usage?hours=720` returns your organization's usage: totals, per model, and a series (hourly up to 48 h, daily beyond).
@@ -216,9 +216,9 @@ Errors use the OpenAI shape: `{"error": {"message", "type", "code"}}`.
 |---|---|---|
 | `400` / `413` / `422` | The request is invalid (bad `messages`, context too long, unsupported `reasoning_effort`). The message explains why. | Fix the request. Do not retry unchanged. |
 | `401` | Missing or invalid API key | Check the key |
-| `403` `inference_not_enabled` | Your organization has no Inference access | [Request access](https://platinum.dev/contact) |
+| `403` `inference_not_enabled` | Inference was turned off for your organization | [Contact us](https://platinum.dev/contact) |
 | `403` scope | The key lacks the `inference` scope | Use a key with `inference` |
-| `404` | Inference is not available to your organization | [Request access](https://platinum.dev/contact) |
+| `404` | Inference is temporarily unavailable on this deployment | Retry later |
 | `402` `insufficient_credits` | No credits left, or a spend limit is reached | Add credits or raise the limit |
 | `429` | The model is busy | Retry with exponential backoff, starting at 1 s |
 | `503` | The model is temporarily unavailable | Retry with backoff |
