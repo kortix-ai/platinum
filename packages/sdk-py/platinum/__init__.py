@@ -328,6 +328,57 @@ class ExecResult:
 # ───────────────────────── client ─────────────────────────
 
 
+def _is_loopback(host: str) -> bool:
+    return (host == "localhost" or host.endswith(".localhost") or host == "::1"
+            or re.fullmatch(r"127(\.\d{1,3}){3}", host) is not None)
+
+
+def _is_ip(host: str) -> bool:
+    return ":" in host or re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host) is not None
+
+
+def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
+    """The normalized ``candidate`` when a client configured for ``configured``
+    may send its bearer there, else None. Twin of sdk-ts ``src/origin.ts``.
+
+    ``api_url`` on a sandbox is server-supplied and ``_for_origin`` hands it the
+    token. Security review 2026-10-22: a control plane without
+    PT_PUBLIC_API_URL advertises ``https://api.platinum.dev``, so a client on
+    ``http://localhost:3000`` sent its token to production; a cleartext or
+    off-domain value was followed the same way. The documented layouts only
+    need names under the configured host's parent domain (api.platinum.dev <->
+    us-east.api.platinum.dev, www -> api, <region>.<PT_API_HOST>), so a pin
+    requires: https (http only for loopback, or when the user configured
+    plaintext), no userinfo, and the configured host, a name under its parent
+    domain, or loopback on both sides. A refused origin keeps the handle on the
+    configured endpoint, which proxies sandbox calls to the owning region.
+    """
+    if not isinstance(candidate, str):
+        return None
+    o = candidate.strip().rstrip("/")
+    try:
+        home, target = httpx.URL(configured), httpx.URL(o)
+    except Exception:
+        return None
+    if target.userinfo:
+        return None
+    host, home_host = (target.host or "").lower(), (home.host or "").lower()
+    if not host:
+        return None
+    if target.scheme == "http":
+        if not _is_loopback(host) and home.scheme != "http":
+            return None
+    elif target.scheme != "https":
+        return None
+    if host == home_host or (_is_loopback(host) and _is_loopback(home_host)):
+        return o
+    if _is_ip(host) or _is_ip(home_host):
+        return None
+    labels = home_host.split(".")
+    parent = ".".join(labels[1:]) if len(labels) > 2 else home_host
+    return o if host == parent or host.endswith("." + parent) else None
+
+
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
@@ -355,8 +406,13 @@ class Platinum:
         to pin themselves to the control plane that owns the sandbox (``api_url``
         on the sandbox object) so exec/files/processes never cross regions.
         Returns ``self`` for a missing or identical origin — every single-region
-        deployment — so nothing changes there."""
-        o = (origin or "").strip().rstrip("/")
+        deployment — so nothing changes there. The origin is server-supplied
+        and gets this client's token, so it must pass ``_pinnable_origin``;
+        one that fails also returns ``self``."""
+        raw = origin.strip().rstrip("/") if isinstance(origin, str) else ""
+        if not raw or raw == self.api_url:
+            return self
+        o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
         pinned = self._origins.get(o)

@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Fixed
+- A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
+  https (http only for loopback or an `http://` API you configured), carries no credentials, and
+  sits under the configured API host's parent domain (`api.platinum.dev` <-> `us-east.api.platinum.dev`).
+  Any other value keeps the handle on the configured API, which forwards the call to the owning region.
+  Before, a control plane without `PT_PUBLIC_API_URL` made a `http://localhost` client send its token to
+  `https://api.platinum.dev`. Same on `AsyncPlatinum`.
 - `sandboxes.create(..., wait_for_running=True, wait_timeout_ms=...)` no longer returns
   a sandbox that is not `running`. The API holds a wait for at most 60 s; past that
   the SDK now polls until `running` or `wait_timeout_ms` elapses. On the deadline it

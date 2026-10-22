@@ -32,6 +32,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 // ───────────────────────── types ─────────────────────────
 
 import { portSegment, resourceIdSegment } from './resource-id.js';
+import { pinnableOrigin } from './origin.js';
 
 /** The hosted control plane: what a client talks to when neither the options
  *  nor PLATINUM_API_URL / PT_API_URL name another one. */
@@ -910,9 +911,16 @@ export class Platinum {
    * client that built them, so a prototype view still sent refresh, waitState
    * and delete to the global endpoint. One client per origin, shared by every
    * handle in that region.
+   *
+   * The origin is server-supplied, and pinning hands it this client's token,
+   * so it must pass pinnableOrigin() (https, no userinfo, under the configured
+   * host's parent domain). An origin that fails returns `this`, which leaves
+   * the handle on the endpoint the user configured (see origin.ts).
    */
   forOrigin(origin?: string | null): Platinum {
-    const o = (origin ?? '').trim().replace(/\/+$/, '');
+    const raw = (typeof origin === 'string' ? origin : '').trim().replace(/\/+$/, '');
+    if (!raw || raw === this.apiUrl) return this;
+    const o = pinnableOrigin(this.apiUrl, raw);
     if (!o || o === this.apiUrl) return this;
     let pinned = this._origins.get(o);
     if (!pinned) {

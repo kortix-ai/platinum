@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 import httpx
 
 from . import (
+    _pinnable_origin,
     AtomicReplaceUnsupportedError,
     ConflictError,
     ExecResult,
@@ -108,8 +109,12 @@ class AsyncPlatinum:
 
     def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
         """This client, addressed at another API origin (see ``Platinum._for_origin``).
-        Sandbox handles pin themselves to the control plane that owns the sandbox."""
-        o = (origin or "").strip().rstrip("/")
+        Sandbox handles pin themselves to the control plane that owns the sandbox,
+        but only when ``_pinnable_origin`` accepts it (it gets the token)."""
+        raw = origin.strip().rstrip("/") if isinstance(origin, str) else ""
+        if not raw or raw == self.api_url:
+            return self
+        o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
         pinned = self._origins.get(o)

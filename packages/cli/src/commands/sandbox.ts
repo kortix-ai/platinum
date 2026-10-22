@@ -959,16 +959,27 @@ const ssh = defineCommand({
   }),
 });
 
+/** The terminal WebSocket URL for a sandbox. A WebSocket cannot be proxied
+ *  between control planes, so it opens at the origin that OWNS the sandbox
+ *  (its region's control plane, `api_url` on the sandbox object); on a
+ *  single-region deployment that is the same origin.
+ *
+ *  `api_url` is server-supplied and the socket carries the org bearer, so it
+ *  goes through the SDK's pin rule (forOrigin → sdk-ts src/origin.ts) instead
+ *  of being taken verbatim (security review 2026-10-22: a CP without
+ *  PT_PUBLIC_API_URL advertises https://api.platinum.dev, which sent a local
+ *  CLI's token to production). A refused origin stays on the configured API. */
+export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb: any): string {
+  const origin = sdk(ctx as Ctx).forOrigin(typeof sb?.api_url === 'string' ? sb.api_url : null).apiUrl;
+  return origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+}
+
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
 async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  // A WebSocket cannot be proxied between control planes, so open it at the
-  // origin that OWNS the sandbox (its region's control plane, `api_url` on the
-  // sandbox object). On a single-region deployment that is the same origin.
-  const origin = typeof sb?.api_url === 'string' && sb.api_url ? sb.api_url : ctx.apiUrl;
-  const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+  const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
