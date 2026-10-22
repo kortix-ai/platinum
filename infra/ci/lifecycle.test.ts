@@ -20,7 +20,11 @@ test('lost create response recovers the SAME idempotency key across restart, the
       expect(j.pending()).toHaveLength(1); // journal is durable before the API writes
       keys.push((init!.headers as Record<string, string>)['idempotency-key']);
       if (++attempts === 1) throw new Error('socket closed after commit');
-      return json({ id: 'sbx_recovered', api_url: 'https://region.invalid' });
+      // The owning region is a name under the API's domain, as in production
+      // (api.platinum.dev -> us-east.api.platinum.dev). The SDK no longer pins
+      // a bearer to an unrelated host such as the old `region.invalid`
+      // (security review 2026-10-22, packages/sdk-ts/src/origin.ts).
+      return json({ id: 'sbx_recovered', api_url: 'https://us-east.api.invalid' });
     }
     if (init!.method === 'GET') return json({ rows: [], has_more: false });
     deleted.push(String(url)); return json({ state: 'stopping' });
@@ -30,7 +34,7 @@ test('lost create response recovers the SAME idempotency key across restart, the
   const restarted = new SandboxJournal(j.dir);
   expect(await restarted.recover(pt)).toBe(1);
   expect(keys).toEqual([lease.key, lease.key]);
-  expect(deleted).toEqual(['https://region.invalid/v1/sandboxes/sbx_recovered']);
+  expect(deleted).toEqual(['https://us-east.api.invalid/v1/sandboxes/sbx_recovered']);
   expect(restarted.pending()).toEqual([]);
 });
 
