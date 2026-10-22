@@ -169,6 +169,42 @@ describe('platform-internal headers never reach the guest', () => {
   });
 });
 
+describe('the platform session never reaches the guest (C1)', () => {
+  // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
+  // it to every preview. Measured on Dev 2026-10-22 with a header-echo guest:
+  // this exact Cookie header arrived verbatim. The guest is whoever owns the
+  // sandbox, so it was a cross-org account takeover by sending someone a link.
+  const SIGNED_IN = '__Secure-pt.session_token=FAKE-VICTIM-TOKEN.sig; __Secure-pt.session_data=FAKE; theirs=1';
+
+  test('HTTP: the session cookies are dropped and the app\'s cookie arrives', () => {
+    const out = buildForwardHeaders(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, TARGET, IP);
+    expect(out.get('cookie')).toBe('theirs=1');
+    expect(buildForwardHeaders(req({ cookie: SIGNED_IN }), HOST, TARGET, IP).get('cookie')).toBe('theirs=1');
+  });
+
+  test('HTTP: a request carrying only platform cookies reaches the guest with no Cookie header', () => {
+    const out = buildForwardHeaders(req({ cookie: '__Secure-pt.session_token=X; __Secure-pt.session_data=Y' }), HOST, TARGET, IP);
+    expect(out.has('cookie')).toBe(false);
+  });
+
+  test('WebSocket: the same rule on the path that carries a plain object', () => {
+    expect(buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, IP)['cookie']).toBe('theirs=1');
+    expect(buildForwardHeadersWs(req({ cookie: SIGNED_IN }), HOST, IP)['cookie']).toBe('theirs=1');
+    expect('cookie' in buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X' }), HOST, IP)).toBe(false);
+  });
+
+  test('WebSocket: a caller-supplied carry list spelling Cookie differently is filtered too', () => {
+    expect(buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, IP, ['Cookie'])['Cookie']).toBe('theirs=1');
+  });
+
+  test('the incoming request still holds the session — only the guest copy is filtered', () => {
+    const incoming = req({ cookie: SIGNED_IN });
+    buildForwardHeaders(incoming, HOST, TARGET, IP);
+    buildForwardHeadersWs(incoming, HOST, IP);
+    expect(incoming.get('cookie')).toBe(SIGNED_IN);
+  });
+});
+
 describe('no mutation of the caller', () => {
   test('the incoming Headers object is not modified', () => {
     // The handler reuses `req.headers` after building these; mutating it in

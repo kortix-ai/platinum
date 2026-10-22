@@ -308,7 +308,16 @@ describe('the installed better-auth still behaves the way this flow assumes', ()
 
 describe('what the dashboard is allowed to send as callbackURL', () => {
   let matches: (url: string, pattern: string, s?: any) => boolean;
-  const origins = () => (auth.options as any).trustedOrigins as string[];
+  // trustedOrigins is a per-request function since M4 (auth/sandboxOrigins.ts:
+  // a request FROM a sandbox preview loses the wildcards). These cases are the
+  // dashboard's own requests, so evaluate it for one.
+  const origins = () => {
+    const t = (auth.options as any).trustedOrigins;
+    const fromDashboard = new Request('https://api.platinum.dev/api/auth/send-verification-email', {
+      method: 'POST', headers: { origin: 'https://platinum.dev' },
+    });
+    return (typeof t === 'function' ? t(fromDashboard) : t) as string[];
+  };
   const trusted = (url: string) => origins().some((o) => matches(url, o, { allowRelativePaths: true }));
 
   test('load the installed matcher', async () => {

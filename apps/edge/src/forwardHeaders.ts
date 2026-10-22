@@ -20,6 +20,8 @@
 // forwardHeaders.test.ts. Anything that changes what a guest sees has to change
 // a test that says why.
 
+import { stripPlatformCookies } from './platformCookies';
+
 export type ForwardTarget = { port: number; shortId: string };
 
 // Headers the platform uses between its OWN hops (CP → host edge, and the raw
@@ -64,6 +66,13 @@ export function buildForwardHeaders(
     if (isInternalEdgeHeader(name)) out.delete(name);
   }
 
+  // The dashboard's session cookie is Domain=.platinum.dev, so the browser sends
+  // it to every preview; a guest that could read it here owns that user's
+  // account (platformCookies.ts). Drop ours, keep the app's own byte-for-byte.
+  const cookie = stripPlatformCookies(out.get('cookie'));
+  if (cookie === null) out.delete('cookie');
+  else out.set('cookie', cookie);
+
   // The guest's own router keys off `<port>-<shortId>`, so the Host is rewritten
   // to an internal name it can parse. The PUBLIC hostname is preserved in
   // x-forwarded-host — an app that needs to build absolute URLs must read that,
@@ -96,7 +105,8 @@ export function buildForwardHeadersWs(
     // The default carry is a safe allowlist, but a caller could pass an internal
     // header by name; never let one through regardless of the list.
     if (isInternalEdgeHeader(h)) continue;
-    const v = incoming.get(h);
+    // Same rule as the HTTP path: never hand a guest the platform session.
+    const v = h.toLowerCase() === 'cookie' ? stripPlatformCookies(incoming.get(h)) : incoming.get(h);
     if (v) out[h] = v;
   }
   out['x-forwarded-for'] = clientIp;

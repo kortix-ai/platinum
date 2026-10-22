@@ -14,6 +14,7 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer, jwt } from 'better-auth/plugins';
 import { oauthProvider } from '@better-auth/oauth-provider';
 import { createAuthMiddleware, APIError } from 'better-auth/api';
+import { BASE_ERROR_CODES } from 'better-auth';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -32,6 +33,7 @@ import {
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
+import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
 // replaces a plain Error from a user.create hook with a bare "Failed to create
@@ -75,6 +77,11 @@ export const TRUSTED_ORIGINS = [
   // '.platinum.dev', so a preview served from any OTHER apex cannot hold the
   // session cookie no matter what is trusted here. Previews must be served
   // from a platinum.dev subdomain.
+  //
+  // EXCEPT sandbox previews (M4): `*` matches across dots, so this entry also
+  // covered <port>-<id>.<region>.sbx.platinum.dev and <slug>.apps.sbx…, which
+  // serve tenant code. They are taken back out per request, never by editing
+  // this pattern (sandboxOrigins.ts, wired in below as trustedOrigins).
   'https://*.platinum.dev',
   'http://localhost:3000',
   'http://localhost:5173',
@@ -232,7 +239,11 @@ async function oauthOrganizationForSession(
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
-  trustedOrigins: TRUSTED_ORIGINS,
+  // A function, not the array: a request coming FROM a sandbox preview gets
+  // the list without its wildcards, so `https://*.platinum.dev` cannot admit
+  // tenant code as the dashboard (M4, sandboxOrigins.ts). Every other request
+  // gets TRUSTED_ORIGINS unchanged.
+  trustedOrigins: (request?: Request) => trustedOriginsFor(request, TRUSTED_ORIGINS),
 
   // Wrapped so a Postgres outage is still recognisable after Better Auth has
   // handled it. `/api/auth/get-session` replaces any non-APIError with a bare
@@ -501,6 +512,19 @@ export const auth = betterAuth({
     // Reaching this hook means CSRF/origin already passed, so the sign-out will
     // succeed — emit optimistically.
     before: createAuthMiddleware(async (ctx) => {
+      // A sandbox preview is never a callback target (M4). The trustedOrigins
+      // function cannot see the body these arrive in, and better-auth would
+      // otherwise accept them through `https://*.platinum.dev`. Refused before
+      // the endpoint runs, with the code better-auth itself uses.
+      const badField = sandboxCallbackField(ctx.body, ctx.query);
+      if (badField) {
+        console.warn(`[bauth] refused a sandbox preview URL in ${badField} on ${ctx.path}`);
+        throw APIError.from('FORBIDDEN', badField === 'redirectTo'
+          ? BASE_ERROR_CODES.INVALID_REDIRECT_URL
+          : badField === 'errorCallbackURL' ? BASE_ERROR_CODES.INVALID_ERROR_CALLBACK_URL
+          : badField === 'newUserCallbackURL' ? BASE_ERROR_CODES.INVALID_NEW_USER_CALLBACK_URL
+          : BASE_ERROR_CODES.INVALID_CALLBACK_URL);
+      }
       if (ctx.path !== '/sign-out') return;
       try {
         const hdrs: Headers | undefined = ctx.headers ?? (ctx.request as any)?.headers;

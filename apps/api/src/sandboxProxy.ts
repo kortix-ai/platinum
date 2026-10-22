@@ -41,6 +41,7 @@ import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
 import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
+import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -568,7 +569,10 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // correctness gap rather than a hole — but it made `?t=` the only carrier that
   // worked for WebSockets, which is precisely the case a browser cannot satisfy.
   for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) {
-    const v = req.headers.get(h); if (v) fwd[h] = v;
+    // The platform's own session cookies never leave this hop (platformCookies.ts,
+    // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
+    const v = h === 'cookie' ? stripPlatformCookies(req.headers.get(h)) : req.headers.get(h);
+    if (v) fwd[h] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
   // the .apps. host would 404 'host-format' at the edge before the hint is read.
@@ -833,6 +837,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     // is allowed. (Today buildRouteHint always overwrites these, but stripping
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
+    // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
+    // it to every preview, and the guest is whoever owns the sandbox: forwarding
+    // it handed any tenant the session of anyone who opened their link (C1,
+    // measured on Dev 2026-10-22). Ours are dropped here AND at the host edge
+    // (platformCookies.ts); the app's own cookies pass byte-for-byte.
+    if (lk === 'cookie') {
+      const kept = stripPlatformCookies(v);
+      if (kept !== null) fwdHeaders.set(k, kept);
+      continue;
+    }
     fwdHeaders.set(k, v);
   }
   // App routes: present an edge-parseable Host (sandbox-preview shape) so the
@@ -1303,6 +1317,11 @@ export function forwardOverTcp(opts: {
           upstreamContentLength = n;
         }
         if (HOP_BY_HOP.has(k)) continue;
+        // A guest must not set, overwrite or expire the dashboard session
+        // (`Set-Cookie: __Secure-pt.session_token=…; Domain=.platinum.dev`).
+        // The host edge drops these too; this hop also covers an edge that has
+        // not been rolled yet. Every other Set-Cookie passes.
+        if (k === 'set-cookie' && isPlatformSetCookie(v)) continue;
         respHeaders.append(k, v);
       }
       chunked = upstreamChunked;
