@@ -111,6 +111,8 @@ import { enqueueHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '.
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
+import { isOverLimit } from '../spendLimits';
+import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
@@ -8073,6 +8075,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to resume sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    // The hard usage limit and the member cap, asked about the SANDBOX for the
+    // edge's auto-resume. server.ts's spend gate asks both about the CALLER, and
+    // a host key's org is the platform admin org, so an inbound preview request
+    // restarted what the owner's hard limit stopped, and billed the uptime to a
+    // creator past their personal cap (sandboxes.resume-spendlimit.int.test.ts).
+    // The owner's own /resume already meets both checks there; operators stay
+    // exempt, as there. 402 is one of the edge's REFUSED statuses: it answers
+    // the request at once and does not poll.
+    if (auth?.role === 'host') {
+      if (isOverLimit(sbx.orgId)) {
+        return c.json({ error: "usage limit reached for this sandbox's organization", code: 'usage_limit_exceeded' }, 402);
+      }
+      if (sbx.createdBy && isUserOverLimit(sbx.orgId, sbx.createdBy)) {
+        return c.json({ error: "the sandbox creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' }, 402);
+      }
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
