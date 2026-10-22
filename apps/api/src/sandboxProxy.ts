@@ -783,7 +783,7 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   }
 }
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => () => void): Promise<Response> {
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   const appHost = matchAppHost(incomingHost);
@@ -986,13 +986,13 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
  *  - otherwise: upstream bytes or a pull within `upstreamIdleMs`, the bound
  *    the server timer gave a silent upstream before.
- * Once the body settles the server timer is re-armed (the suspend callback's
- * restore) so what is still buffered must drain.
+ * Normal completion re-arms the drain timeout for buffered bytes. Failure
+ * instead arms a short timeout to close a downstream Bun is no longer pulling.
  */
 export const PROXY_CLIENT_STALL_MS = 300_000;
 export type ProxyIdleControl = {
-  /** Suspend the server idle timeout; returns the restore, called once on settle. */
-  suspend: () => () => void;
+  /** Returns the restore, called once with true on failure and false on completion. */
+  suspend: () => (failed: boolean) => void;
   upstreamIdleMs: number;
   clientStallMs?: number;
 };
@@ -1079,18 +1079,18 @@ export function forwardOverTcp(opts: {
     let socketPaused = false;
     let forwardFinished = false;
     // Body-level idle limits (ProxyIdleControl); armed only while the body is open.
-    let restoreIdle: (() => void) | undefined;
+    let restoreIdle: ((failed: boolean) => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let lastProgressAt = 0;
     let pausedAt = 0;
     activeTcpForwards++;
-    const finishForward = () => {
+    const finishForward = (failed: boolean) => {
       if (forwardFinished) return;
       forwardFinished = true;
       activeTcpForwards--;
       if (socketPaused) { socketPaused = false; pausedTcpForwards--; }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
-      try { settleTransfer(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
+      try { settleTransfer(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(failed); } catch {} }
     };
     // Body framing — set after we parse the headers. Three paths:
     //   chunked:        Transfer-Encoding: chunked
@@ -1118,13 +1118,13 @@ export function forwardOverTcp(opts: {
       if (body !== 'open') return;
       body = 'settled';
       try { controller!.close(); } catch {}
-      finishForward();
+      finishForward(false);
     };
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
       try { controller!.error(reason); } catch {}
-      finishForward();
+      finishForward(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
     const fail = (reason: string, status: number, error: unknown = new Error(reason)) => {
@@ -1133,7 +1133,7 @@ export function forwardOverTcp(opts: {
       cancelRequestUpload(error);
       errorBody(error);
       if (!resolved) { resolved = true; resolve(notFound(reason, status)); }
-      finishForward();
+      finishForward(true);
       closeSocket(true);
     };
     const pumpUpload = async (s: any) => {
@@ -1340,7 +1340,7 @@ export function forwardOverTcp(opts: {
         || (!chunked && identityRemaining === 0);
       if (noBody) {
         resolve(new Response(null, { status, headers: respHeaders }));
-        finishForward();
+        finishForward(false);
         closeSocket();
         return true;
       }
@@ -1375,7 +1375,7 @@ export function forwardOverTcp(opts: {
           dead = true;
           cleanup();
           cancelRequestUpload(reason);
-          finishForward();
+          finishForward(true);
           closeSocket(true);
         },
       }, { highWaterMark: PROXY_RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
@@ -1454,7 +1454,7 @@ export function forwardOverTcp(opts: {
             resolve(notFound('upstream-closed-before-headers', 502));
           }
           dead = true;
-          finishForward();
+          finishForward(true);
         },
         error(_s, e) {
           // Suppress the "Controller is already closed" race-log: it fires

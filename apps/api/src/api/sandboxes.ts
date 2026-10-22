@@ -5689,7 +5689,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // A slow reader leaves the socket write-blocked for longer than Bun's
       // idleTimeout while still making progress; see responseStream.ts.
       const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
-      const body = releaseOnSettle(file.body, () => { try { releaseAll(); } finally { restoreIdle(); } });
+      const body = releaseOnSettle(file.body, (failed) => { try { releaseAll(); } finally { restoreIdle(failed); } });
       const mode = (file.mode ?? 0o644).toString(8);
       if (range) {
         return new Response(body, { status: 206, headers: {
