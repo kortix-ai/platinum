@@ -17,9 +17,12 @@ const MAX_QUEUED = 16 * 1024 * 1024;
 
 export type TcpTunnelTarget = { hostname: string; port: number };
 
-/** The HAProxy PROXY v1 line for one connection, from the CP's `x-pt-client`
- *  and `x-pt-dst` headers (`<ip> <port>`). Anything malformed is UNKNOWN,
- *  which a PROXY-aware server accepts and treats as a local connection. */
+const PROXY_UNKNOWN = 'PROXY UNKNOWN\r\n';
+
+/** The HAProxy PROXY v1 line for one connection from two `<ip> <port>`
+ *  values. Anything malformed is UNKNOWN, which a PROXY-aware server accepts
+ *  and treats as a local connection. It checks SHAPE only: for request headers
+ *  go through trustedProxyV1Line, which first checks the CP signed them. */
 export function proxyV1Line(client: string | null, dst: string | null): string {
   const parse = (v: string | null) => {
     const m = (v ?? '').trim().match(/^(\S+) (\d{1,5})$/);
@@ -29,8 +32,77 @@ export function proxyV1Line(client: string | null, dst: string | null): string {
     return v4 || v6 ? { ip: m[1]!, port: m[2]!, fam: v4 ? 'TCP4' : 'TCP6' } : null;
   };
   const src = parse(client), dstA = parse(dst);
-  if (!src || !dstA || src.fam !== dstA.fam) return 'PROXY UNKNOWN\r\n';
+  if (!src || !dstA || src.fam !== dstA.fam) return PROXY_UNKNOWN;
   return `PROXY ${src.fam} ${src.ip} ${dstA.ip} ${src.port} ${dstA.port}\r\n`;
+}
+
+// ── who may name the client: the signed claim ────────────────────────────────
+//
+// `x-pt-client` / `x-pt-dst` are plain request headers, and this edge's :80 is
+// reachable from the internet, not only from the CP. Copied into the PROXY line
+// unchecked, anyone could open a tunnel straight to the edge and hand the guest
+// any source address they liked — past an IP allowlist or ban in the guest's
+// server, into its logs. (Direct TCP, directTcp.ts, never had this: it reads
+// the real socket.) So the edge believes the pair only when the CP signed it.
+//
+// The key is EDGE_HMAC_SECRET, not EDGE_HINT_SECRET: every edge holds the
+// former (private previews do not work without it), while the hint secret is
+// absent from the whole EU prod fleet (audit 2026-10-22), whose tunnels would
+// otherwise all lose the client address. The MAC input starts with a domain
+// tag and is not JSON, so it can never be confused with a preview token (an
+// HMAC over a JSON payload under the same key), nor a token with it. It binds
+// the Host (one sandbox port), both addresses and an issue time.
+//
+//   x-pt-proxy-sig: <iat seconds>.<base64url HMAC-SHA256>
+//
+// Unsigned, mis-signed, stale, or no key: `PROXY UNKNOWN`, which a PROXY-aware
+// server accepts as a local connection — the guest sees the edge, as it did
+// before proxy_protocol existed. A CP older than this change sends no
+// signature, so roll the CP before the hosts (0 proxy_protocol exposures on
+// EU/US prod or Dev on 2026-10-22, so the window costs nothing today).
+const PROXY_CLAIM_TAG = 'pt-proxy-claim-v1';
+export const PROXY_CLAIM_MAX_AGE_MS = 5 * 60 * 1000;
+
+const claimBytes = (host: string, client: string, dst: string, iat: number) =>
+  new TextEncoder().encode(`${PROXY_CLAIM_TAG}\n${host.trim().toLowerCase()}\n${client}\n${dst}\n${iat}`);
+const hmacKey = (secret: string, use: 'sign' | 'verify') =>
+  crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [use]);
+const toB64u = (u: Uint8Array) => {
+  let s = ''; for (const b of u) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+const fromB64u = (s: string): Uint8Array<ArrayBuffer> => {
+  s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
+  const raw = atob(s); const u = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
+};
+
+/** The CP side (apps/api/src/tcpIngress.ts): the `x-pt-proxy-sig` value for
+ *  the `x-pt-client`/`x-pt-dst` pair it sends to the edge serving `host`. */
+export async function signProxyClaim(secret: string, host: string, client: string, dst: string, nowMs = Date.now()): Promise<string> {
+  const iat = Math.floor(nowMs / 1000);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await hmacKey(secret, 'sign'), claimBytes(host, client, dst, iat)));
+  return `${iat}.${toB64u(sig)}`;
+}
+
+/** The edge side: the PROXY v1 line for a tunnel request — the CP's client
+ *  address when the CP signed it for this Host, otherwise UNKNOWN. `secret`
+ *  is null when the edge has no real key (previewToken.ts resolveEdgePreviewSecret). */
+export async function trustedProxyV1Line(
+  headers: Headers, host: string, secret: string | null,
+  opts: { nowMs?: number; maxAgeMs?: number } = {},
+): Promise<string> {
+  const client = headers.get('x-pt-client'), dst = headers.get('x-pt-dst');
+  const m = (headers.get('x-pt-proxy-sig') ?? '').trim().match(/^(\d{1,12})\.([A-Za-z0-9_-]{16,128})$/);
+  if (!secret || client === null || dst === null || !m) return PROXY_UNKNOWN;
+  const iat = Number(m[1]);
+  const ageMs = (opts.nowMs ?? Date.now()) - iat * 1000;
+  // Both ways: a claim from the future is as unusable as a stale one.
+  if (Math.abs(ageMs) > (opts.maxAgeMs ?? PROXY_CLAIM_MAX_AGE_MS)) return PROXY_UNKNOWN;
+  try {
+    const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret, 'verify'), fromB64u(m[2]!), claimBytes(host, client, dst, iat));
+    return ok ? proxyV1Line(client, dst) : PROXY_UNKNOWN;
+  } catch { return PROXY_UNKNOWN; }
 }
 
 /** Is this upgrade a raw TCP tunnel? Only the CP's ingress sends the header. */

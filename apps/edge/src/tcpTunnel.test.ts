@@ -1,8 +1,8 @@
 // The edge's raw TCP leg, proved in the edge's own suite: which upgrades may
 // tunnel, the exact PROXY v1 bytes a guest receives, and that a client's last
 // bytes reach a slow guest before the guest socket ends.
-import { test, expect, afterEach } from 'bun:test';
-import { isTcpExposure, isTcpTunnelRequest, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
+import { test, expect, afterEach, describe } from 'bun:test';
+import { isTcpExposure, isTcpTunnelRequest, prepareTcpTunnel, proxyV1Line, signProxyClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import type { ClientSocket } from './wsProxy';
 
 const cleanups: Array<() => void> = [];
@@ -52,4 +52,65 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   expect(got.byteLength).toBe(38 + body.byteLength);
   expect(Bun.hash(got.subarray(38))).toBe(Bun.hash(body));
   expect(ended).toBe(true);
+});
+
+// ── LM2: only the CP may name the client ─────────────────────────────────────
+// The edge's :80 is reachable from the internet. It built the guest's PROXY
+// line from whatever `x-pt-client`/`x-pt-dst` a caller sent, so anyone could
+// tunnel straight to the edge and hand a proxy_protocol guest a made-up source
+// address. The pair now counts only when the CP signed it (tcpIngress.ts).
+describe('trustedProxyV1Line', () => {
+  const KEY = 'edge-hmac-test-secret';
+  const HOST = '25565-01m5cj7thefw06b513q5sejpgq.sbx.example.com';
+  const CLIENT = '203.0.113.7 51234', DST = '51.158.243.127 20001';
+  const REAL = 'PROXY TCP4 203.0.113.7 51.158.243.127 51234 20001\r\n';
+  const UNKNOWN = 'PROXY UNKNOWN\r\n';
+  const hdrs = (over: Record<string, string> = {}) => new Headers({ 'x-pt-tcp': '1', upgrade: 'websocket', 'x-pt-client': CLIENT, 'x-pt-dst': DST, ...over });
+
+  test('a caller-supplied address with no signature is NOT believed', async () => {
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-client': '10.0.0.1 1' }), HOST, KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs(), HOST, KEY)).toBe(UNKNOWN);
+  });
+
+  test('the CP-signed address reaches the guest exactly', async () => {
+    const sig = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST, KEY)).toBe(REAL);
+    // Host case does not matter (the edge lowercases what it parses, so does the claim).
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST.toUpperCase(), KEY)).toBe(REAL);
+    const v6 = await signProxyClaim(KEY, HOST, '2001:db8::1 443', '2001:db8::2 20001');
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-client': '2001:db8::1 443', 'x-pt-dst': '2001:db8::2 20001', 'x-pt-proxy-sig': v6 }), HOST, KEY))
+      .toBe('PROXY TCP6 2001:db8::1 2001:db8::2 443 20001\r\n');
+  });
+
+  test('a real signature does not carry over to another address, destination, Host or key', async () => {
+    const sig = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig, 'x-pt-client': '198.51.100.9 51234' }), HOST, KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig, 'x-pt-dst': '51.158.243.127 20002' }), HOST, KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), '25565-othersandbox.sbx.example.com', KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST, 'another-key')).toBe(UNKNOWN);
+    // Signed with the source-published dev default while the edge holds a real key.
+    const dflt = await signProxyClaim('dev-hmac-secret-change-in-production-please', HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': dflt }), HOST, KEY)).toBe(UNKNOWN);
+  });
+
+  test('a stale or future-dated claim is refused; a fresh one inside the window is fine', async () => {
+    const now = Date.now();
+    const old = await signProxyClaim(KEY, HOST, CLIENT, DST, now - PROXY_CLAIM_MAX_AGE_MS - 2_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': old }), HOST, KEY, { nowMs: now })).toBe(UNKNOWN);
+    const future = await signProxyClaim(KEY, HOST, CLIENT, DST, now + PROXY_CLAIM_MAX_AGE_MS + 2_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': future }), HOST, KEY, { nowMs: now })).toBe(UNKNOWN);
+    const skewed = await signProxyClaim(KEY, HOST, CLIENT, DST, now - 60_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': skewed }), HOST, KEY, { nowMs: now })).toBe(REAL);
+  });
+
+  test('an edge with no real key (null) believes no claim; garbage signatures are UNKNOWN, never a throw', async () => {
+    const sig = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST, null)).toBe(UNKNOWN);
+    for (const bad of ['', 'x', '123', '123.', '.abc', `${Math.floor(Date.now() / 1000)}.!!!!!!!!!!!!!!!!!!!!`, `${Math.floor(Date.now() / 1000)}.${'A'.repeat(43)}`]) {
+      expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': bad }), HOST, KEY)).toBe(UNKNOWN);
+    }
+    // A signed but malformed pair still falls back on proxyV1Line's own shape check.
+    const odd = await signProxyClaim(KEY, HOST, 'evil.example 1', DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-client': 'evil.example 1', 'x-pt-proxy-sig': odd }), HOST, KEY)).toBe(UNKNOWN);
+  });
 });

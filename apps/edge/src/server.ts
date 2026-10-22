@@ -6,7 +6,7 @@
 // WebSocket upgrade: open client WS to upstream, forward messages bidirectionally.
 
 import postgres from 'postgres';
-import { extractPreviewToken, verifyPreviewToken } from './previewToken';
+import { extractPreviewToken, resolveEdgePreviewSecret, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { decodeRouteHint } from './routeHint';
 import { edgeVerdict } from './verdict';
@@ -17,7 +17,8 @@ import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
-import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
+import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, trustedProxyV1Line } from './tcpTunnel';
+import { isGuestUpstream } from './upstreamPin';
 import { createDirectTcp, type DirectBinding } from './directTcp';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -166,15 +167,18 @@ const autoResume = makeAutoResume({
 const wakeIfNeeded = (shortId: string, route: Route): Promise<Route | null> =>
   autoResume.wakeIfNeeded(shortId, route as ResumeRoute) as Promise<Route | null>;
 
-const DEFAULT_HMAC_SECRET = 'dev-hmac-secret-change-in-production-please';
-const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_HMAC_SECRET;
-// The edge is the security-critical VERIFIER of preview tokens. The CP minting
-// side (apps/api/src/hmac.ts) already refuses to boot on the dev default in
-// prod; the verifier MUST match it, otherwise a host deployed without
-// EDGE_HMAC_SECRET fails OPEN — anyone could mint a valid token for any
-// sandbox+port against the source-published default secret.
-if (process.env.PT_PRODUCTION === '1' && HMAC_SECRET === DEFAULT_HMAC_SECRET) {
-  throw new Error('refusing to start: EDGE_HMAC_SECRET is the dev default but PT_PRODUCTION=1 — generate a real secret (openssl rand -hex 32) and match it to the CP');
+// The edge is the security-critical VERIFIER of preview tokens. Without a real
+// EDGE_HMAC_SECRET it used to verify with the source-published default — fail
+// OPEN: anyone could mint a valid token for any sandbox+port — and the
+// PT_PRODUCTION guard meant to stop that never fired, because nothing put
+// PT_PRODUCTION in a host's edge env. It now fails CLOSED whatever the env
+// says: refuse to start under PT_PRODUCTION=1 (render-edge-env.sh sets it on
+// every host), otherwise refuse every private token. Contract and cases:
+// previewToken.ts resolveEdgePreviewSecret, pinned in previewToken.test.ts.
+const { secret: HMAC_SECRET, warning: HMAC_WARNING } = resolveEdgePreviewSecret(process.env);
+if (HMAC_WARNING) {
+  console.error(`[edge] ${HMAC_WARNING}`);
+  if (!HMAC_SECRET) { try { captureException(new Error(HMAC_WARNING), { source: 'edge-hmac-secret' }); } catch {} }
 }
 
 // In-memory revocation set. Refreshed on startup + whenever the CP emits a
@@ -209,7 +213,7 @@ DB.listen('pt_token_revoked', (payload?: string) => {
 }).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
-  if (revokedTokens.has(token)) return false;
+  if (!HMAC_SECRET || revokedTokens.has(token)) return false;
   return verifyPreviewToken(token, HMAC_SECRET, sandboxId, port, expectGeneration);
 }
 
@@ -287,7 +291,14 @@ const directTcp = process.env.PT_DIRECT_TCP === '0' ? null : createDirectTcp({
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) throw new Error(`control plane ${res.status}`);
-    return ((await res.json()) as { bindings: DirectBinding[] }).bindings;
+    // Same pin as every other upstream (upstreamPin.ts). A binding with no
+    // address yet (stopped) stays: its connection wakes it, and the wake
+    // below is pinned too.
+    return ((await res.json()) as { bindings: DirectBinding[] }).bindings.filter((b) => {
+      if (!b.internal_ip || isGuestUpstream(b.internal_ip)) return true;
+      console.error(`[edge-direct] ${b.sbx_id}:${b.port} dropped: ${b.internal_ip} is not a guest address`);
+      return false;
+    });
   },
   async wake(b) {
     const shortId = b.sbx_id.replace(/^sbx_/, '').toLowerCase();
@@ -295,7 +306,7 @@ const directTcp = process.env.PT_DIRECT_TCP === '0' ? null : createDirectTcp({
       fullId: b.sbx_id, internalIp: b.internal_ip ?? '', ports: [b.port], orgId: '', state: b.state,
       deleted: false, exposures: {}, autoResume: b.auto_resume,
     });
-    return woke?.internalIp || null;
+    return woke?.internalIp && isGuestUpstream(woke.internalIp) ? woke.internalIp : null;
   },
   maxConnsPerPort: Number(process.env.PT_TCP_MAX_CONNS_PER_PORT ?? 256),
   maxConnsPerIp: Number(process.env.PT_TCP_MAX_CONNS_PER_IP ?? 64),
@@ -372,6 +383,12 @@ const server = Bun.serve<WSData>({
     }
     route = gate.route;
     const justWoke = gate.justWoke;
+    // Dial a guest or nothing (upstreamPin.ts): a forged route must not turn
+    // the edge into a way onto this host's loopback, gateway or metadata service.
+    if (!isGuestUpstream(route.internalIp)) {
+      console.error(`[edge] ${host} refused: upstream ${route.internalIp} is not a guest address`);
+      return edgeVerdict('Upstream refused', 502, 'upstream-not-guest');
+    }
 
     url.searchParams.delete('t');
     const cleanQs = url.searchParams.toString();
@@ -381,9 +398,11 @@ const server = Bun.serve<WSData>({
     if (tcpTunnel) {
       const target = { hostname: route.internalIp!, port: parsed.port };
       // PROXY v1 for exposures that asked for it: the guest sees the player's
-      // address instead of the host's (Paper/Velocity proxy-protocol).
+      // address instead of the host's (Paper/Velocity proxy-protocol) — but
+      // only an address the CP signed. This :80 is internet-reachable, and the
+      // raw headers let anyone hand the guest a made-up source (tcpTunnel.ts).
       const wantsProxy = (route.exposures[String(parsed.port)] as { proxy_protocol?: boolean } | undefined)?.proxy_protocol === true;
-      const proxyLine = wantsProxy ? proxyV1Line(req.headers.get('x-pt-client'), req.headers.get('x-pt-dst')) : undefined;
+      const proxyLine = wantsProxy ? await trustedProxyV1Line(req.headers, host, HMAC_SECRET) : undefined;
       // A sandbox this connection just woke may not be listening yet: retry a
       // refused dial for up to 15 s, as wakeRetry.ts does for a GET.
       const deadline = Date.now() + (justWoke ? 15_000 : 0);

@@ -19,6 +19,8 @@ import { PT_REGION } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
 import { resolveSandboxTcpUpstream } from './sandboxProxy';
 import { reserveRequest } from './requestMeter';
+import { previewTokenSecret } from './hmac';
+import { signProxyClaim } from '../../edge/src/tcpTunnel';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
 type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
@@ -34,6 +36,9 @@ export type TcpIngressDeps = {
   /** …and how many of them one client address may hold (PT_TCP_MAX_CONNS_PER_IP),
    *  so one source cannot fill a port and lock everyone else out. */
   maxConnsPerIp?: number;
+  /** Key for the signed `x-pt-client`/`x-pt-dst` claim; default the CP's
+   *  EDGE_HMAC_SECRET, which the edge verifies with (tcpTunnel.ts). */
+  proxyClaimSecret?: string;
   log?: (line: string) => void;
 };
 
@@ -118,12 +123,19 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     const u = await deps.resolve(c.binding.sbxId, c.binding.port, c.binding.publicPort, plainIp(s.remoteAddress)).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
     if (c.socket.data.closed) return;
     if (!u.ok) { log(`[tcp-ingress] :${c.binding.publicPort} → ${c.binding.sbxId}:${c.binding.port} refused (${u.reason})`); return close(c, u.reason); }
+    // Who connected, and to which address: the edge writes them into a PROXY
+    // line for exposures that ask for one — and, since its :80 is reachable by
+    // anyone, only when this CP signed them for the Host it is dialling
+    // (tcpTunnel.ts trustedProxyV1Line). Signed before the meter is reserved so
+    // reserve → WebSocket stays one synchronous step. A claim that cannot be
+    // signed is left off: the edge then sends PROXY UNKNOWN, never refuses.
+    const client = `${plainIp(s.remoteAddress)} ${s.remotePort}`, dst = `${plainIp(s.localAddress)} ${s.localPort}`;
+    const claim = await (async () => signProxyClaim(deps.proxyClaimSecret ?? previewTokenSecret(), u.headers.host ?? new URL(u.url).host, client, dst))().catch(() => null);
+    if (c.socket.data.closed) return;
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
     let ws: WebSocket;
-    // Who connected, and to which address: the edge writes them into a PROXY
-    // line for exposures that ask for one (tcpTunnel.ts).
-    const headers = { ...u.headers, 'x-pt-client': `${plainIp(s.remoteAddress)} ${s.remotePort}`, 'x-pt-dst': `${plainIp(s.localAddress)} ${s.localPort}` };
+    const headers = { ...u.headers, 'x-pt-client': client, 'x-pt-dst': dst, ...(claim ? { 'x-pt-proxy-sig': claim } : {}) };
     try { ws = new WebSocket(u.url, { headers } as any); }
     catch (e: any) { meter?.release(); return close(c, `edge unavailable: ${e?.message ?? e}`); }
     ws.binaryType = 'arraybuffer';

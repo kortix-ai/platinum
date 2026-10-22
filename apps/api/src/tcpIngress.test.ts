@@ -8,7 +8,7 @@ import type { Server, TCPSocketListener } from 'bun';
 import { createTcpIngress, type TcpBinding } from './tcpIngress';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange } from './tcpExpose';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
-import { prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line } from '../../edge/src/tcpTunnel';
+import { prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line } from '../../edge/src/tcpTunnel';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -26,12 +26,15 @@ function echoGuest(): TCPSocketListener<{ q: Uint8Array[] }> {
 }
 
 /** A host edge reduced to its TCP-tunnel branch (apps/edge/src/server.ts). */
-function edge(guestPort: number, opts: { proxyProtocol?: boolean } = {}): Server<any> {
+function edge(guestPort: number, opts: { proxyProtocol?: boolean; verifyWith?: string } = {}): Server<any> {
   const srv = Bun.serve({
     port: 0, hostname: '127.0.0.1',
     async fetch(req: Request, s: any) {
       if (!isTcpTunnelRequest(req.headers)) return new Response('not a tunnel', { status: 400 });
-      const proxyLine = opts.proxyProtocol ? proxyV1Line(req.headers.get('x-pt-client'), req.headers.get('x-pt-dst')) : undefined;
+      // verifyWith: what the real edge does (server.ts) — believe the pair only when the CP signed it.
+      const proxyLine = !opts.proxyProtocol ? undefined
+        : opts.verifyWith !== undefined ? await trustedProxyV1Line(req.headers, req.headers.get('host') ?? '', opts.verifyWith)
+        : proxyV1Line(req.headers.get('x-pt-client'), req.headers.get('x-pt-dst'));
       const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }, { proxyLine }).catch(() => null);
       if (!prepared) return new Response('guest down', { status: 502 });
       s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } });
@@ -48,10 +51,10 @@ async function freePort(): Promise<number> {
   const p = l.port; l.stop(true); return p;
 }
 
-function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort?: number, maxConnsPerIp?: number) {
+function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort?: number, maxConnsPerIp?: number, proxyClaimSecret?: string) {
   const ing = createTcpIngress({
     hostname: '127.0.0.1',
-    maxConnsPerPort, maxConnsPerIp,
+    maxConnsPerPort, maxConnsPerIp, proxyClaimSecret,
     listBindings: async () => bindings,
     resolve: async (sbxId) => edgeUrl
       ? { ok: true, url: edgeUrl, headers: { 'x-pt-tcp': '1' }, sbxId, orgId: 'org_t', userId: null, internalOrg: false }
@@ -322,4 +325,46 @@ test('the ingress asks the resolver for the public port the connection arrived o
   await ing.refresh();
   await roundTrip(publicPort, new TextEncoder().encode('x'), 1);
   expect(asked).toEqual([['sbx_a', 25565, publicPort, '127.0.0.1']]);
+});
+
+// LM2: the edge's :80 is internet-reachable, so it believes `x-pt-client` only
+// when the CP signed it. Through the real ingress, the CP's signature must
+// carry the player's address to the guest — and nothing else may.
+function recordingGuest(): { port: number; seen: () => string } {
+  let buf = '';
+  const g = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
+    data(s, b) { buf += new TextDecoder().decode(b); if (buf.includes('<END>')) s.write('ok'); },
+  } });
+  cleanups.push(() => g.stop(true));
+  return { port: g.port, seen: () => buf };
+}
+
+test('a CP-signed client address reaches a proxy_protocol guest through the real ingress', async () => {
+  const guest = recordingGuest();
+  const e = edge(guest.port, { proxyProtocol: true, verifyWith: 'edge-hmac-key' });
+  const publicPort = await freePort();
+  // Prod-shaped: resolveSandboxTcpUpstream names the sandbox in the Host header,
+  // and the claim is bound to exactly that Host.
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', proxyClaimSecret: 'edge-hmac-key', listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async (sbxId) => ({ ok: true, url: `ws://127.0.0.1:${e.port}/`, headers: { host: '25565-a.sbx.example.com', 'x-pt-tcp': '1' }, sbxId, orgId: 'org_t', userId: null, internalOrg: false }),
+    log: () => {},
+  });
+  cleanups.push(() => ing.stop());
+  await ing.refresh();
+  const { got } = await roundTrip(publicPort, new TextEncoder().encode('hello<END>'), 2);
+  expect(new TextDecoder().decode(got)).toBe('ok');
+  expect(guest.seen()).toMatch(new RegExp(`^PROXY TCP4 127\\.0\\.0\\.1 127\\.0\\.0\\.1 \\d+ ${publicPort}\r\nhello<END>$`));
+});
+
+test('a claim the edge cannot verify gives the guest PROXY UNKNOWN, never the claimed address', async () => {
+  const guest = recordingGuest();
+  const e = edge(guest.port, { proxyProtocol: true, verifyWith: 'edge-hmac-key' });
+  const publicPort = await freePort();
+  // Signed with a key the edge does not hold: what an outsider (or a CP on another key) can do.
+  const ing = ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`, undefined, undefined, 'not-the-edge-key');
+  await ing.refresh();
+  const { got } = await roundTrip(publicPort, new TextEncoder().encode('hello<END>'), 2);
+  expect(new TextDecoder().decode(got)).toBe('ok');
+  expect(guest.seen()).toBe('PROXY UNKNOWN\r\nhello<END>');
 });
