@@ -10,6 +10,13 @@ import { evict, evictPrefix, authCacheKey } from '../authCache';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
+// Every table this router writes (bauth_* and api_keys) is GLOBAL
+// (db/ownership.ts): writes and the last-owner row lock go through dbGlobal,
+// reads stay on db. On a regional control plane db is a read-only copy, and
+// member removal, leave, role change, org create, invites, avatar and key
+// mint/revoke all died there with 42501 (security review M7,
+// api/auth.regional.int.test.ts).
+import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
@@ -285,8 +292,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Clear → drop the avatar row and null the reference.
     if (!dataUrl) {
-      await db.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
-      await db.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+      await dbGlobal.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
+      await dbGlobal.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
       await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
         metadata: { field: 'image', cleared: true } });
       return c.json({ ok: true, image: null });
@@ -307,11 +314,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Upsert the bytes, then point bauth_user.image at the serving URL with a
     // cache-busting ?v= so a new upload is fetched immediately (the old URL is
     // cached hard). The URL is short → cookie-cache safe.
-    await db.insert(bauthUserAvatar)
+    await dbGlobal.insert(bauthUserAvatar)
       .values({ userId: auth.userId, contentType, data: bytes, updatedAt: now })
       .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: bytes, updatedAt: now } });
     const url = `/v1/auth/users/${auth.userId}/avatar?v=${now.getTime()}`;
-    await db.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+    await dbGlobal.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
     await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
       metadata: { field: 'image', cleared: false } });
     return c.json({ ok: true, image: url });
@@ -386,7 +393,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // invariant is per-user; it does not contend with the per-ORG spend-cap lock.
     const cap = cfgNumber(K.MAX_ORGS_PER_USER);
     const exempt = auth.role === 'admin';
-    const overCap = await db.transaction(async (tx) => {
+    const overCap = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'org-create:' + auth.userId}))`);
       if (!exempt) {
         const owned = await ownedOrgCount(auth.userId!, tx as any);
@@ -450,7 +457,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (await isOrgTombstoned(body.orgId)) {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
-    await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
+    await dbGlobal.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
     // The session row is remembered for a few seconds by authenticate(); drop
     // it so THIS control plane reflects the switch on the very next request.
@@ -589,7 +596,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The last-owner count moved INSIDE this transaction, behind the same row
     // lock POST /orgs/leave uses: two owners removing each other concurrently
     // could each read a count of 2 and each commit, orphaning the org.
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await dbGlobal.transaction(async (tx) => {
       if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
         return { blocked: true as const };
       }
@@ -645,7 +652,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ever manage roles/members/billing again. Mirror the DELETE last-owner guard.
     // Count + write in ONE transaction behind the shared owner-row lock, so two
     // owners demoting each other at the same moment can't both pass the guard.
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await dbGlobal.transaction(async (tx) => {
       if (body.role !== 'owner') {
         const [cur] = await tx.select({ role: bauthMember.role }).from(bauthMember).where(and(
           eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
@@ -703,7 +710,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // prevent and one nobody can undo from inside the product. The lock
     // serializes them: the loser re-reads after the winner commits, sees 1, and
     // gets the 409.
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await dbGlobal.transaction(async (tx) => {
       if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
         return { blocked: true as const };
       }
@@ -736,7 +743,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .from(bauthMember).where(eq(bauthMember.userId, me)).limit(1);
     activeOrgId = next?.organizationId ?? null;
     if (auth.sessionId && activeOrgId) {
-      await db.update(bauthSession).set({ activeOrganizationId: activeOrgId })
+      await dbGlobal.update(bauthSession).set({ activeOrganizationId: activeOrgId })
         .where(eq(bauthSession.id, auth.sessionId));
       evict(authCacheKey.session(auth.sessionId));
     }
@@ -856,7 +863,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/orgs/invites/:id', async (c) => {
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
-    const deleted = await db.delete(bauthInvitation).where(and(
+    const deleted = await dbGlobal.delete(bauthInvitation).where(and(
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
     )).returning({ id: bauthInvitation.id });
@@ -924,7 +931,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // granted role and whose invite record disagree — and the record is what an
     // audit reads. Losing that race is not an error, it just means the edit
     // arrived too late, so it reports the same 409 as an up-front non-pending.
-    const updated = await db.update(bauthInvitation).set({
+    const updated = await dbGlobal.update(bauthInvitation).set({
       ...(body.role !== undefined ? { role: body.role } : {}),
       ...(expiresAt ? { expiresAt } : {}),
     }).where(and(
@@ -1034,14 +1041,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthMember.userId, auth.userId),
     )).limit(1);
     if (!existing) {
-      await db.insert(bauthMember).values({
+      await dbGlobal.insert(bauthMember).values({
         id: `mem_${ulid()}`, organizationId: inv.organizationId,
         userId: auth.userId, role: inv.role ?? 'member',
       });
     }
-    await db.update(bauthInvitation).set({ status: 'accepted' }).where(eq(bauthInvitation.id, inv.id));
+    await dbGlobal.update(bauthInvitation).set({ status: 'accepted' }).where(eq(bauthInvitation.id, inv.id));
     if (auth.sessionId) {
-      await db.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
+      await dbGlobal.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
         .where(eq(bauthSession.id, auth.sessionId));
       evict(authCacheKey.session(auth.sessionId));
     }
@@ -1078,7 +1085,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!u || u.email.toLowerCase() !== inv.email.toLowerCase()) {
       return c.json({ error: `this invite is for ${inv.email} — sign in as that user to decline` }, 403);
     }
-    await db.update(bauthInvitation).set({ status: 'rejected' }).where(eq(bauthInvitation.id, inv.id));
+    await dbGlobal.update(bauthInvitation).set({ status: 'rejected' }).where(eq(bauthInvitation.id, inv.id));
     await audit(c, 'org.invite_declined', { resourceType: 'invite', resourceId: inv.id,
       metadata: { email: inv.email, role: inv.role } });
     return c.json({ ok: true });
@@ -1151,7 +1158,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const token = `pt_live_${pub}_${sec}`;
     const prefix = `pt_live_${pub}`;
     const hash = await sha256Hex(token);
-    await db.insert(apiKeys).values({
+    await dbGlobal.insert(apiKeys).values({
       id, orgId: auth.orgId, userId: auth.userId ?? null,
       prefix, hash, scopes, name: body.name, expiresAt,
     });
@@ -1169,7 +1176,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/api-keys/:id', async (c) => {
     const auth = c.get('auth');
     const keyId = c.req.param('id');
-    const revokedRows = await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    const revokedRows = await dbGlobal.update(apiKeys).set({ revokedAt: new Date() }).where(and(
       eq(apiKeys.id, keyId),
       eq(apiKeys.orgId, auth.orgId),
     )).returning({ prefix: apiKeys.prefix });
