@@ -31,6 +31,16 @@ need a migrated database, and host tests need Linux capabilities.
     from the corrected clock without negative token debt. The preview protocol
     and token-bucket regressions use local servers/injected clocks, not fleet
     certification.
+12. The complete edge streaming suite runs through `bun run test`, including a
+    preflight against the production Bun floor. The local-development bypass
+    cannot authorize test evidence. Pure runtime-version unit tests may still
+    be invoked directly on older Bun; streaming results from it are not valid.
+13. A failed response must close both the upstream work and the downstream
+    connection, not merely release a semaphore. `proxy-streams` runs real
+    loopback socket/HTTP fixtures in separate processes, without a database.
+    Healthy buffered drains retain their long timeout; failed bodies get a
+    short finite teardown timeout. Neither these checks nor local runtime
+    preflights certify a live fleet.
 
 ## Running everything against a region
 

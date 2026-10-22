@@ -59,7 +59,8 @@ export const suites: Suite[] = [
   { id: "giga-durability-live", tier: "development", command: ["python3", "verify/giga/giga.py", "run", "--target", "dev", "--parallel", "1", "--check", "wf.files.stop_start,wf.files.fork_isolation,wf.files.snapshot_clone", "--cost", "light"], description: "QA-only byte-exact file/mode/link preservation through resume, fork isolation and snapshot clone/restore; requires QA GIGA_TARGETS" },
   { id: "giga-load-nightly", tier: "manual", command: ["python3", "verify/giga/deploy/loadlab_nightly.py", "--target", "lane", "--no-alert"], description: "Isolated lane mixed-load battery with concurrent workflow/check probes and independent post-run cleanup guard; run on the bench CP" },
   { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
-  { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "test"], description: "Preview token and proxy request contracts" },
+  { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "run", "test"], description: "Runtime-gated preview token and proxy request contracts" },
+  { id: "proxy-streams", tier: "offline", command: ["bun", "tests/proxy-streams.ts"], description: "Runtime-gated real gateway sockets: truncation, stalled clients, healthy drains and exactly-once release; no database" },
   { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
   { id: "sdk-ts", tier: "offline", cwd: "packages/sdk-ts", command: ["bun", "test", "test/unit.test.ts"], description: "TypeScript SDK transport and lifecycle contracts" },
   { id: "sdk-py", tier: "offline", cwd: "packages/sdk-py", command: ["python3", "-m", "pytest", "tests/test_unit.py"], description: "Python SDK sync/async contracts" },
@@ -267,8 +268,8 @@ export const flows: Flow[] = [
   {
     id: "previews",
     journey: "Expose a port publicly or privately, browse it, revoke it, and auto-resume",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "preview-revocation", "sdk-ts", "sdk-py", "cli", "mcp", "rest-live", "client-surface-live"],
-    edgeCases: ["expired token", "revoked generation", "individual token revoked with database-isolated edge", "revocation catalogue unavailable", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "proxy-streams", "preview-revocation", "sdk-ts", "sdk-py", "cli", "mcp", "rest-live", "client-surface-live"],
+    edgeCases: ["expired token", "revoked generation", "individual token revoked with database-isolated edge", "revocation catalogue unavailable", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region", "late body failures close write-blocked downstream connections, not only release transport admission", "healthy slow buffered downloads retain the long drain timeout", "failure and cancellation release resources and restore timeouts exactly once"],
     recorder: dashboard("Sandboxes"), gap: "Private preview subresources and WebSockets are a known unimplemented cookie flow.",
   },
   {
