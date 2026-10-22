@@ -76,30 +76,45 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('a default org (no opt-in) is served and, with enforcement off, still debited the exact µ$ once', async () => {
-  const before = await balance(orgs.paid);
-  const res = await chat(orgs.paid);
-  expect(res.status).toBe(200);
-  await until(async () => (await balance(orgs.paid)) !== before);
-  expect(before - (await balance(orgs.paid))).toBe(MICROS);
-  expect(await debits(orgs.paid)).toEqual([-MICROS]);
-});
-
-dbTest('a non-internal org at zero balance gets 402 before any upstream call', async () => {
-  const before = hits;
+// One billing system (owner, 2026-10-22): inference is debited and gated
+// exactly when billing enforcement covers the org, like every other meter.
+dbTest('enforcement off: a default org (no opt-in) is served even at zero balance and not debited', async () => {
   const res = await chat(orgs.broke);
-  expect(res.status).toBe(402);
-  expect(((await res.json()) as any).code).toBe('insufficient_credits');
-  expect(hits).toBe(before);
+  expect(res.status).toBe(200);
+  await Bun.sleep(500);
   expect(await debits(orgs.broke)).toEqual([]);
 });
 
-dbTest('an internal org is served at zero balance and never debited', async () => {
-  const res = await chat(orgs.internal);
-  expect(res.status).toBe(200);
-  await Bun.sleep(500);
-  expect(await debits(orgs.internal)).toEqual([]);
-  expect(await balance(orgs.internal)).toBe(0);
+dbTest('enforcement on: debited the exact µ$ once; zero balance gets 402 before any upstream call', async () => {
+  await setConfig(K.BILLING_ENFORCED, true, 'inference.ga');
+  try {
+    const before = await balance(orgs.paid);
+    const res = await chat(orgs.paid);
+    expect(res.status).toBe(200);
+    await until(async () => (await balance(orgs.paid)) !== before);
+    expect(before - (await balance(orgs.paid))).toBe(MICROS);
+    expect(await debits(orgs.paid)).toEqual([-MICROS]);
+    const hitsBefore = hits;
+    const broke = await chat(orgs.broke);
+    expect(broke.status).toBe(402);
+    expect(((await broke.json()) as any).code).toBe('insufficient_credits');
+    expect(hits).toBe(hitsBefore);
+  } finally {
+    await setConfig(K.BILLING_ENFORCED, false, 'inference.ga');
+  }
+});
+
+dbTest('enforcement on: an internal org is served at zero balance and never debited', async () => {
+  await setConfig(K.BILLING_ENFORCED, true, 'inference.ga');
+  try {
+    const res = await chat(orgs.internal);
+    expect(res.status).toBe(200);
+    await Bun.sleep(500);
+    expect(await debits(orgs.internal)).toEqual([]);
+    expect(await balance(orgs.internal)).toBe(0);
+  } finally {
+    await setConfig(K.BILLING_ENFORCED, false, 'inference.ga');
+  }
 });
 
 dbTest('an org switched off (override inference: false) is refused', async () => {

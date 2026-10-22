@@ -179,29 +179,19 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 // at the shipped price of 0 a request costs nothing, and nothing changes. With a
 // price, an empty wallet in an enforced org used to be served and then debited
 // below zero, one request at a time. Same answers and shapes as the sandbox path.
-/**
- * Named-model inference is charged to credits for every non-internal org,
- * whatever billing.mode says: Platinum pays its upstreams for every token, so
- * shadow mode must not make it free. Internal orgs (metadata.internal) are
- * exempt inside billingEnforcedFor / creditGateBlockReason, as everywhere.
- */
-export const INFERENCE_BILLING: GateFlags = { enforced: true, allowlist: null };
-
-async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean, alwaysCharged = false): Promise<Response | null> {
+// Inference is billed by the same system as every other meter (owner,
+// 2026-10-22): debited and gated exactly when billing enforcement covers the
+// org (billing.enforced + allowlist; internal orgs exempt). While enforcement
+// is off, inference is metered (billing_events, inference_requests) and not
+// debited, like sandboxes.
+async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
   if (!priced) return null;
-  let flags: GateFlags;
-  if (alwaysCharged) {
-    // One DB read per request (~1 ms): a zero balance is refused at once,
-    // never after a cache window.
-    flags = INFERENCE_BILLING;
-  } else {
-    // No database round trip when billing cannot refuse this org (enforcement
-    // off, or the org outside the enforcement allowlist): a deleted or suspended
-    // org was already refused by the /v1 write gate in server.ts.
-    flags = liveFlags();
-    if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
-  }
+  // No database round trip when billing cannot refuse this org (enforcement
+  // off, or the org outside the enforcement allowlist): a deleted or suspended
+  // org was already refused by the /v1 write gate in server.ts.
+  const flags: GateFlags = liveFlags();
+  if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
   const reason = await creditGateBlockReason(auth.orgId, undefined, flags);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
@@ -414,7 +404,7 @@ function meterRouted(orgId: string, userId: string | null, model: InferenceModel
     upstream: req.upstream, attempts, inputTokens: s.tokens.input, cachedInputTokens: s.tokens.cachedInput,
     outputTokens: s.tokens.output, upstreamCostMicros: Math.round(s.upstreamCostMicros),
     ...(s.estimated ? { estimated: true } : {}),
-  }, INFERENCE_BILLING).catch((e) => console.error(`[inference] token metering failed org=${orgId}: ${(e as Error)?.message ?? e}`));
+  }).catch((e) => console.error(`[inference] token metering failed org=${orgId}: ${(e as Error)?.message ?? e}`));
   console.log(`[inference] served org=${orgId} model=${model.id} upstream=${req.upstream} attempts=${attempts} `
     + `in=${s.tokens.input} cached=${s.tokens.cachedInput} out=${s.tokens.output} `
     + `charge_micros=${s.chargeMicros.toFixed(3)} upstream_cost_micros=${s.upstreamCostMicros.toFixed(3)}`
@@ -861,7 +851,7 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
           return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);
         }
-        const blocked = await inferenceSpendGate(c, auth, true, true);
+        const blocked = await inferenceSpendGate(c, auth, true);
         if (blocked) return blocked;
         phases.gate = round1(performance.now() - tGate);
         return routeModel(c, auth, model, parsed, phases);

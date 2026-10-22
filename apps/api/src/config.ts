@@ -1729,9 +1729,9 @@ export function inferenceEnabled(orgId: string): boolean {
 /**
  * Named models (inferenceModels.ts) are a default product: every org may call
  * them unless its override says `inference: false` (the per-org abuse switch).
- * They are safe to open because they are always charged to credits for
- * non-internal orgs, whatever billing.mode is (api/inference.ts
- * INFERENCE_BILLING), and refused with 402 at a zero balance before any
+ * They are billed by the same system as every meter (debited and gated with
+ * 402 at a zero balance exactly when billing enforcement covers the org),
+ * and the gate refuses before any
  * upstream call.
  */
 export function namedInferenceAllowed(orgId: string): boolean {

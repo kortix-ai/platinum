@@ -118,7 +118,7 @@ client = OpenAI(base_url="https://api.platinum.dev/v1/inference", api_key=os.env
 reply = client.chat.completions.create(model="deepseek-v4.1-flash", messages=[{"role": "user", "content": "hi"}])
 ```
 
-`GET /v1/inference/models` lists models with prices and capabilities; `usage.cost` on every response is the cost in USD. Every org has it; usage is charged to credits per token, and a zero balance gets 402 `insufficient_credits` before anything runs. Guide: <https://www.platinum.dev/docs/inference>.
+`GET /v1/inference/models` lists models with prices and capabilities; `usage.cost` on every response is the cost in USD. Every org has it; usage is billed to credits per token like every Platinum resource, and a billed org at a zero balance gets 402 `insufficient_credits` before anything runs. Guide: <https://www.platinum.dev/docs/inference>.
 
 ## Live API reference
 

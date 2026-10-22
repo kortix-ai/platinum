@@ -11,7 +11,7 @@ Inference serves large language models behind an OpenAI-compatible API. Use any 
 - **Tools, vision and reasoning.** Function calling on every model; image input and `reasoning_effort` where the model lists them.
 - **Billed from your credits**, per token, like every other Platinum meter.
 
-> **Available to every organization.** No sign-up step: create a key with the `inference` scope and call it. Usage is charged to your credits from the first token, and a request at a zero balance gets `402 insufficient_credits` before anything runs.
+> **Available to every organization.** No sign-up step: create a key with the `inference` scope and call it. Usage is billed to your credits like every other Platinum resource; when your organization is billed and its balance is zero, a request gets `402 insufficient_credits` before anything runs.
 
 ## Base URL and authentication
 
@@ -188,7 +188,7 @@ curl https://api.platinum.dev/v1/inference/models -H "Authorization: Bearer $PLA
 
 - **Metered per token** at the model's price: input, cached input and output. Cached input is the part of the prompt the model served from its prompt cache; it costs less. Repeat a long, stable prefix (system prompt, tool definitions, documents) at the start of your messages to benefit.
 - **Every response carries `usage.cost`** in USD; streams carry it on the final usage chunk.
-- **Charged from your credits** for every request, at the listed per-token price (input, cached input and output), on the billing page with your other usage. A request is refused with `402 insufficient_credits` when your balance is zero; nothing is sent upstream and nothing is charged. [Spend limits](billing.md) apply: an organization or member over its limit gets `402`.
+- **Billed to your credits** like every other Platinum resource, at the listed per-token price (input, cached input and output), on the billing page with your other usage. A request is refused with `402 insufficient_credits` when your balance is zero; nothing is sent upstream and nothing is charged. [Spend limits](billing.md) apply: an organization or member over its limit gets `402`.
 - **An aborted stream** is billed for the tokens it produced.
 
 `GET /v1/inference/usage?hours=720` returns your organization's usage: totals, per model, and a series (hourly up to 48 h, daily beyond).
