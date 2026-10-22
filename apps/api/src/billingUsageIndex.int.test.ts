@@ -90,20 +90,11 @@ describe('usage reads answer from an index', () => {
     expect(blocks).toBeLessThan(50);
   });
 
-  dbTest('the org roll-up is an index-only scan of the org, no heap fetches', async () => {
-    const { nodes } = await explain(sql`
-      SELECT event_type, size_class, SUM(quantity), SUM(${usageMicros()}), COUNT(*)::int
-        FROM ${usageWindow(since())} usage_events
-       WHERE org_id = ${org}
-       GROUP BY event_type, size_class`);
-    const r = reads(nodes);
-    expect(r.length).toBe(1);
-    expect(r[0]['Index Name']).toBe('billing_events_org_ts_cover_idx');
-    expect(r[0]['Node Type']).toBe('Index Only Scan');
-    // Not 0: other suites write billing_events in the same database (CI saw 33),
-    // so a few pages are not all-visible yet. The org's window is 20,300 rows;
-    // the bitmap heap scan this replaces fetched every one of them.
-    expect(r[0]['Heap Fetches']).toBeLessThan(1000);
+  // The full covering index was removed (prod deploy timeout, 2026-10-22);
+  // the migration must drop it wherever an earlier version created it.
+  dbTest('the migration leaves no covering index behind, valid or not', async () => {
+    const rows = await pg!`SELECT 1 FROM pg_class WHERE relname = 'billing_events_org_ts_cover_idx'`;
+    expect(rows.length).toBe(0);
   });
 
   dbTest('the readers still return the seeded totals', async () => {

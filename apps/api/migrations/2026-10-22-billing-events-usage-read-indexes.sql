@@ -11,34 +11,35 @@
 -- (curl gave up at 30 s); GET /v1/inference/usage?hours=720 took 23.5 s for one
 -- org and 503'd for another (57014), to return a few hundred inference rows.
 --
--- 1. billing_events_inference_org_ts_idx — PARTIAL on event_type =
---    'inference.tokens', covering every column the inference reader sums. The
---    pushed-down event_type qual matches the predicate, so the read is an
---    index-only scan of that org's inference rows alone. Seeded repro (3.1M
---    rows for the org, 30 d): 74,659 buffers / 474 ms -> 140 buffers / 8 ms.
--- 2. billing_events_org_ts_cover_idx — (org_id, ts) INCLUDE the columns the org
---    roll-ups sum (event_type, size_class, quantity, unit_price_micros), so the
---    30-day roll-up is an index-only scan with no heap fetches instead of a
---    bitmap heap scan over the org's whole window.
+-- billing_events_inference_org_ts_idx — PARTIAL on event_type =
+-- 'inference.tokens', covering every column the inference reader sums. The
+-- pushed-down event_type qual matches the predicate, so the read is an
+-- index-only scan of that org's inference rows alone. Seeded repro (3.1M rows
+-- for the org, 30 d): 74,659 buffers / 474 ms -> 140 buffers / 8 ms.
 --
--- bill_org_ts_idx stays: it is drizzle-managed (schema.ts), and dropping it
--- needs its own reviewed change. billing_events is a HOT table
--- (src/db/lint-migrations.ts): CONCURRENTLY is illegal inside the transactional
--- migrator (25001), so this lives in the psql lane, applied outside any
--- transaction. IDEMPOTENT + expand-only; safe to re-run.
+-- A second, full covering index on (org_id, ts) was REMOVED (2026-10-22): its
+-- CONCURRENTLY build on prod's billing_events hit the statement timeout and
+-- failed the prod deploy, leaving an INVALID index that costs a write on every
+-- insert to this table and serves no read. It bought 2.4 s -> 2.0 s on the
+-- 30-day org roll-up — not worth a full-table index on the hottest table. The
+-- roll-up's real fix is the compact-segment read path (billingCutover.ts).
+-- The DROP below removes it wherever it exists, valid or not.
 --
--- OPERATIONAL NOTE: an interrupted CREATE INDEX CONCURRENTLY can leave an
--- INVALID index that a later `IF NOT EXISTS` silently skips. Before/after
--- deploy, check and recover:
---   SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
---   DROP INDEX CONCURRENTLY IF EXISTS billing_events_inference_org_ts_idx;  -- then re-run this file
---   DROP INDEX CONCURRENTLY IF EXISTS billing_events_org_ts_cover_idx;      -- then re-run this file
+-- billing_events is a HOT table (src/db/lint-migrations.ts): CONCURRENTLY is
+-- illegal inside the transactional migrator (25001), so this lives in the psql
+-- lane, applied outside any transaction. IDEMPOTENT; safe to re-run.
+--
+-- An index build on this table can take longer than the role's default
+-- statement_timeout; lock waits stay bounded by the deploy's lock_timeout.
+SET statement_timeout = 0;
 
+DROP INDEX CONCURRENTLY IF EXISTS billing_events_org_ts_cover_idx;
+
+-- OPERATIONAL NOTE: an interrupted build leaves an INVALID index that
+-- IF NOT EXISTS then skips. Check: SELECT indexrelid::regclass FROM pg_index
+-- WHERE NOT indisvalid; recover with DROP INDEX CONCURRENTLY IF EXISTS
+-- billing_events_inference_org_ts_idx; and re-run this file.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS billing_events_inference_org_ts_idx
     ON billing_events (org_id, ts)
     INCLUDE (size_class, storage_tier, quantity, unit_price_micros)
  WHERE event_type = 'inference.tokens';
-
-CREATE INDEX CONCURRENTLY IF NOT EXISTS billing_events_org_ts_cover_idx
-    ON billing_events (org_id, ts)
-    INCLUDE (event_type, size_class, quantity, unit_price_micros);
