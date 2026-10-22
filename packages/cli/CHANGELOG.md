@@ -6,6 +6,7 @@
 - `pt sandbox expose <id> <port> --tcp` exposes a raw TCP port and prints its public `host:port`; `--proxy-protocol` sends the guest the client address.
 
 ### Fixed
+- `pt api -d -` and `pt api --data -` now read piped stdin instead of sending an empty body. Literal, file and stdin bodies are sent unchanged (including JSON strings and `null`), and stdin read errors fail before the request.
 - `pt api <absolute-url>` no longer sends your API key to an origin other than the configured API. It refuses instead; use a path, or `--api-url` to target another control plane.
 - `--debug` no longer prints credentials from request bodies: env var values, tokens, passwords, keys and secret `value` fields show as `[redacted]`, and a non-JSON body is logged as its size only.
 - `pt shell` / `pt sandbox terminal` open the terminal at the sandbox's `api_url` only when it passes the SDK's origin rule (see the SDK changelog); otherwise they stay on the configured API.

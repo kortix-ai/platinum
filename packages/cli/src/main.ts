@@ -215,12 +215,18 @@ async function printUsage(w: Walked): Promise<void> {
   }
 }
 
-// citty's parser swallows a bare `-`, so `pt vol cp - data:/f` (stdin) and
-// `pt vol cp data:/f -` (stdout) would lose an operand. Only that command gives
-// `-` a meaning, so only there is it carried through as a sentinel.
+// citty's parser swallows a bare `-`, so volume cp carries stdio operands
+// through as a sentinel. API data uses the explicit --data=- form instead.
 const argv = process.argv.slice(2);
 const volCp = (argv[0] === 'vol' || argv[0] === 'volume') && argv[1] === 'cp';
 const rawArgs = hoistGlobalFlags(volCp ? argv.map((a) => (a === '-' ? STDIO_OPERAND : a)) : argv);
+if (rawArgs[0] === 'api') {
+  for (let i = 1; i < rawArgs.length && rawArgs[i] !== '--'; i++) {
+    if ((rawArgs[i] === '-d' || rawArgs[i] === '--data') && rawArgs[i + 1] === '-') {
+      rawArgs.splice(i, 2, '--data=-');
+    }
+  }
+}
 updateCheck();   // non-blocking; notifies if a newer pt is out
 // A reader that exits early (`pt vol list -o json | head -1`) closes the pipe.
 // That is the reader's choice, not a failure: stop quietly instead of dumping

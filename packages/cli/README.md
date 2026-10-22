@@ -66,8 +66,16 @@ Anything without a dedicated command is one request away — no waiting on the C
 ```sh
 pt api /v1/sandboxes
 pt api POST /v1/sandboxes -d '{"template":"pt-base","cpu":2}'
+pt api POST /v1/sandboxes --data @body.json
+cat body.json | pt api POST /v1/sandboxes -d -
 pt api /v1/sandboxes/<id>/metrics -o yaml
 ```
+
+`-d` / `--data` accepts a literal body, `@file`, or `-` to read stdin through
+EOF. All three send the supplied UTF-8 text unchanged, including JSON strings,
+numbers, booleans and `null`; non-JSON raw bodies remain supported. Reading a file
+or stdin unsuccessfully fails the command before sending a request. With data
+and no explicit method, the method defaults to POST.
 
 ## Development
 

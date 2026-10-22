@@ -11,6 +11,8 @@
 //    `pt api -d '{"value":…}'` wrote the plaintext credential to stderr (CI logs,
 //    terminal scrollback, bug-report pastes).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
@@ -18,6 +20,10 @@ const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const KEY = ['pt_live', 'pubprefix', 'privatepart'].join('_');
 
 type Seen = { path: string; auth: string | null };
+type ApiBody = { method: string; path: string; auth: string | null; contentType: string | null; bytes: Uint8Array };
+let fixtureDir = '';
+let bodyFile = '';
+let apiBodies: ApiBody[] = [];
 let api: ReturnType<typeof Bun.serve>;
 let foreign: ReturnType<typeof Bun.serve>;
 let apiUrl = '';
@@ -26,10 +32,23 @@ let apiSeen: Seen[] = [];
 let foreignSeen: Seen[] = [];
 
 beforeAll(() => {
+  fixtureDir = mkdtempSync(join(tmpdir(), 'pt-api-body-'));
+  bodyFile = join(fixtureDir, 'body.json');
   api = Bun.serve({
     port: 0,
     async fetch(req) {
-      const p = new URL(req.url).pathname;
+      const u = new URL(req.url);
+      const p = u.pathname;
+      if (p === '/v1/body/probe') {
+        const bytes = new Uint8Array(await req.arrayBuffer());
+        apiBodies.push({ method: req.method, path: p + u.search,
+          auth: req.headers.get('authorization'), contentType: req.headers.get('content-type'), bytes });
+        if (!u.searchParams.has('raw')) {
+          try { JSON.parse(new TextDecoder().decode(bytes)); }
+          catch { return Response.json({ error: 'invalid JSON body' }, { status: 400 }); }
+        }
+        return Response.json({ ok: true });
+      }
       apiSeen.push({ path: p, auth: req.headers.get('authorization') });
       if (p === '/v1/sandboxes' && req.method === 'POST') {
         return Response.json({ id: 'sbx_01JQXY7Z8Q0000000000000000', name: null, state: 'running', host_id: 'h1' }, { status: 201 });
@@ -50,15 +69,20 @@ beforeAll(() => {
   foreignUrl = `http://127.0.0.1:${foreign.port}`;
 });
 
-afterAll(() => { api?.stop(true); foreign?.stop(true); });
+afterAll(() => { api?.stop(true); foreign?.stop(true); rmSync(fixtureDir, { recursive: true, force: true }); });
 
-async function pt(args: string[]): Promise<{ code: number; out: string; err: string }> {
-  const proc = Bun.spawn([process.execPath, MAIN, ...args, '--api-url', apiUrl], {
-    stdin: new TextEncoder().encode(''),
+async function pt(args: string[], stdin: string | number = ''): Promise<{ code: number; out: string; err: string }> {
+  const proc = Bun.spawn([process.execPath, '--no-env-file', MAIN, ...args, '--api-url', apiUrl], {
+    stdin: typeof stdin === 'string' ? 'pipe' : stdin,
     stdout: 'pipe',
     stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: KEY, NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PLATINUM_DEBUG: '' },
+    env: { ...process.env, HOME: fixtureDir, XDG_CONFIG_HOME: fixtureDir, PLATINUM_PROFILE: 'offline',
+      PLATINUM_API_KEY: KEY, PLATINUM_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PLATINUM_DEBUG: '' },
   });
+  if (typeof stdin === 'string') {
+    proc.stdin!.write(stdin);
+    proc.stdin!.end();
+  }
   const [out, err, code] = await Promise.all([
     new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
   ]);
@@ -88,6 +112,66 @@ describe('pt api never sends the org bearer to another origin', () => {
     const r = await pt(['api', `${apiUrl}/v1/sandboxes`]);
     expect(r.code).toBe(0);
     expect(apiSeen.at(-1)).toEqual({ path: '/v1/sandboxes', auth: `Bearer ${KEY}` });
+  });
+});
+
+describe('pt api data reaches the wire unchanged', () => {
+  const endpoint = '/v1/body/probe?source=cli';
+
+  async function expectBody(args: string[], body: string, stdin: string | number = '') {
+    const count = apiBodies.length;
+    const r = await pt(args, stdin);
+    expect(r.code).toBe(0);
+    expect(apiBodies.length).toBe(count + 1);
+    expect(apiBodies.at(-1)).toEqual({
+      method: 'POST', path: endpoint, auth: `Bearer ${KEY}`, contentType: 'application/json',
+      bytes: new TextEncoder().encode(body),
+    });
+    expect(r.out + r.err).not.toContain(KEY);
+  }
+
+  for (const flag of ['-d', '--data']) {
+    test(`${flag} - reads a pipe like @file and a literal, with positional method/path and leading globals`, async () => {
+      const body = ' { "message": "Živjo 世界 🦄", "nested": [false, 0, null] }\n';
+      writeFileSync(bodyFile, body);
+      for (const [data, stdin] of [['-', body], [`@${bodyFile}`, ''], [body, '']]) {
+        await expectBody(['--profile', 'offline', 'api', 'POST', endpoint, flag, data], body, stdin);
+      }
+    });
+  }
+
+  test('JSON strings, null, zero and false stay JSON in every data mode', async () => {
+    for (const body of ['"Živjo 世界 🦄"', 'null', '0', 'false']) {
+      writeFileSync(bodyFile, body);
+      for (const [data, stdin] of [['-', body], [`@${bodyFile}`, ''], [body, '']]) {
+        await expectBody(['api', 'POST', endpoint, '--data', data], body, stdin);
+      }
+    }
+  });
+
+  test('data still defaults to POST without a positional method', async () => {
+    await expectBody(['api', endpoint, '-d', '-'], 'false', 'false');
+  });
+
+  test('non-JSON raw text is not rejected or JSON-quoted', async () => {
+    const body = 'raw=café&not-json=true\n';
+    writeFileSync(bodyFile, body);
+    for (const [data, stdin] of [['-', body], [`@${bodyFile}`, ''], [body, '']]) {
+      const r = await pt(['api', 'POST', '/v1/body/probe?raw=1', '-d', data], stdin);
+      expect(r.code).toBe(0);
+      expect(apiBodies.at(-1)?.bytes).toEqual(new TextEncoder().encode(body));
+    }
+  });
+
+  test('a stdin read error fails without sending an empty request', async () => {
+    const fd = openSync(fixtureDir, 'r'); // A directory is not a readable body.
+    const count = apiBodies.length;
+    try {
+      const r = await pt(['api', 'POST', endpoint, '--data', '-'], fd);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain('EISDIR');
+      expect(apiBodies.length).toBe(count);
+    } finally { closeSync(fd); }
   });
 });
 
