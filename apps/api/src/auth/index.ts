@@ -111,17 +111,43 @@ async function resolveSignOutActor(hdrs: Headers | undefined): Promise<{ userId:
   }
 }
 
-// `system` is reserved on organization metadata: metadata.system='admin' is how
-// the platform's own admin org is identified (getAdminOrgId in ../auth.ts).
+// Organization-metadata keys the platform reads WITH AUTHORITY. A tenant must
+// never write them; better-auth's /organization/create and /organization/update
+// are the only tenant-reachable writers of this column (our own /v1/auth/orgs
+// routes never accept metadata).
+//   system     — 'admin' names the platform's own admin org (getAdminOrgId in
+//                ../auth.ts).
+//   internal   — 'true' exempts the org from the prepaid-credit gate, the
+//                negative-balance reaper, request metering and finance revenue
+//                (billingGate.ts, reconciler.ts, sandboxProxy.ts, directTcp.ts,
+//                tierUpgrade.ts, autoTopup.ts, billingNotify.ts, api/admin.ts).
+//   gpuEnabled — admits gpus>0 on sandbox create (api/sandboxes.ts).
+// Only `system` used to be refused (security review H3), so `internal` and
+// `gpuEnabled` were held back only by better-auth + drizzle double-encoding the
+// value into a jsonb STRING, where metadata->>'internal' reads NULL — measured,
+// not assumed: auth.reservedmetadata.int.test.ts. Legit tagging is direct SQL
+// (POST /internal/admin/orgs/:id/internal and /gpu-enabled, the 2026-07-23
+// admin-org migration, getAdminOrgId's own insert) and never reaches this.
+//
+// Refused only when the key is in the REQUEST: better-auth hands both hooks the
+// payload (ctx.body / ctx.body.data), never the stored row, so an org that
+// already carries one of these keys, tenant-set or SQL-tagged, is still renamed
+// freely. The test pins that too, so a better-auth upgrade that starts passing
+// the merged row would fail CI instead of locking those orgs out.
+//
 // better-auth 1.6.11 types metadata as record | string, hence the string branch:
 // an unparseable string carries no readable key, so it is left alone.
-function assertNoSystemTag(md: unknown): void {
+const RESERVED_ORG_METADATA_KEYS = ['system', 'internal', 'gpuEnabled'] as const;
+function assertNoReservedOrgMetadata(md: unknown): void {
   let o: any = md;
   if (typeof o === 'string') {
     try { o = JSON.parse(o); } catch { return; }
   }
-  if (o && typeof o === 'object' && 'system' in o) {
-    throw new APIError('BAD_REQUEST', { message: 'organization metadata key "system" is reserved' });
+  if (!o || typeof o !== 'object') return;
+  for (const key of RESERVED_ORG_METADATA_KEYS) {
+    if (key in o) {
+      throw new APIError('BAD_REQUEST', { message: `organization metadata key "${key}" is reserved` });
+    }
   }
 }
 
@@ -856,22 +882,22 @@ export const auth = betterAuth({
       // Cap a free user at one extra org until billing exists. Lift later
       // via per-plan limits.
       organizationLimit: 5,
-      // metadata.system='admin' identifies the platform's own admin org
-      // (see getAdminOrgId in ../auth.ts). Refuse the reserved key on any
-      // user-driven org create/update. Defence in depth: metadata coming
-      // through these routes is double-encoded before it reaches jsonb, so
-      // metadata->>'system' reads NULL for it anyway, and the partial unique
-      // index from migrations/2026-07-23-admin-org-system-tag.sql refuses a
-      // second tagged row. All three would have to fail for a squat to land.
+      // metadata.system / .internal / .gpuEnabled carry platform authority
+      // (see RESERVED_ORG_METADATA_KEYS above). Refuse them on any user-driven
+      // org create/update. Defence in depth: metadata coming through these
+      // routes is double-encoded before it reaches jsonb, so metadata->>'…'
+      // reads NULL for it anyway, and for `system` the partial unique index
+      // from migrations/2026-07-23-admin-org-system-tag.sql refuses a second
+      // tagged row.
       organizationHooks: {
         // The parameter is `organization` on BOTH hooks (better-auth 1.6.11,
         // plugins/organization/routes/crud-org.mjs). A wrong destructure is
         // undefined and fails OPEN. Never return { data } from here either:
         // crud-org re-merges ctx.body over it, re-adding fields the route
         // deliberately stripped. Throw.
-        beforeCreateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+        beforeCreateOrganization: async ({ organization }) => { assertNoReservedOrgMetadata(organization?.metadata); },
         beforeUpdateOrganization: async ({ organization, member }: any) => {
-          assertNoSystemTag(organization?.metadata);
+          assertNoReservedOrgMetadata(organization?.metadata);
           // A soft-deleted org may not be renamed or re-tagged. /api/auth/* is
           // mounted before the /v1 middleware that carries the write gate, so
           // this surface is not covered by it — without this check the org
