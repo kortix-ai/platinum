@@ -25,6 +25,12 @@ need a migrated database, and host tests need Linux capabilities.
     completion. A client deadline does not prove the remote commit happened.
     Use a bounded commit barrier; preserve the request deadline, single-attempt
     semantics and byte-exact failure assertions.
+11. Preview correctness requires the intended app instance and a fresh challenge,
+    not a marker substring or a generic WebSocket echo. Clock corrections must
+    neither erase admission tokens nor mint extra burst capacity; refill resumes
+    from the corrected clock without negative token debt. The preview protocol
+    and token-bucket regressions use local servers/injected clocks, not fleet
+    certification.
 
 ## Running everything against a region
 

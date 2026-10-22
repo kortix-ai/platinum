@@ -96,7 +96,8 @@ export function rateCheck(
     buckets.set(key, { tokens: burst - 1, lastRefillMs: now });
     return { ok: true, retryAfterS: 0 };
   }
-  const elapsedS = (now - b.lastRefillMs) / 1000;
+  // A wall-clock correction must not turn available tokens into refill debt.
+  const elapsedS = Math.max(0, now - b.lastRefillMs) / 1000;
   b.tokens = Math.min(burst, b.tokens + elapsedS * ratePerS);
   b.lastRefillMs = now;
   if (b.tokens < 1) return { ok: false, retryAfterS: Math.max(1, Math.ceil((1 - b.tokens) / ratePerS)) };

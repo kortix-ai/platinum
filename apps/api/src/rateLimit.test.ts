@@ -6,7 +6,7 @@
 // Run: `bun test src/rateLimit.test.ts`.
 import { test, expect, afterEach } from 'bun:test';
 import {
-  rateAllow, clientIpFromHeaders, rateLimitIp, preAuthGate, rateLimitCounters,
+  rateAllow, rateCheck, clientIpFromHeaders, rateLimitIp, preAuthGate, rateLimitCounters,
   __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest,
 } from './rateLimit';
 import { dashboardOrigins } from './dashboardOrigins';
@@ -34,6 +34,22 @@ test('refill is exactly ratePerS: 20-burst drained, +1s @5/s → 5 more allowed'
   let allowed = 0;
   for (let i = 0; i < 10; i++) if (rateAllow(key, 5, 20, 2000)) allowed++; // +1s → +5 tokens
   expect(allowed).toBe(5);
+});
+
+test('clock rollback preserves unspent burst capacity without minting tokens', () => {
+  const key = k();
+  expect(rateAllow(key, 10, 2, 10_000)).toBe(true);
+  expect(rateAllow(key, 10, 2, 1_000)).toBe(true);
+  expect(rateAllow(key, 10, 2, 1_000)).toBe(false);
+});
+
+test('a drained bucket refills after rollback without inflated Retry-After debt', () => {
+  const key = k();
+  expect(rateAllow(key, 10, 2, 10_000)).toBe(true);
+  expect(rateAllow(key, 10, 2, 10_000)).toBe(true);
+  expect(rateCheck(key, 10, 2, 1_000)).toEqual({ ok: false, retryAfterS: 1 });
+  expect(rateCheck(key, 10, 2, 1_100)).toEqual({ ok: true, retryAfterS: 0 });
+  expect(rateAllow(key, 10, 2, 1_100)).toBe(false);
 });
 
 test('refill never exceeds burst (idle longer than burst/rate stays capped)', () => {
