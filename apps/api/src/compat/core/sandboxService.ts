@@ -255,17 +255,15 @@ export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSan
   // swallowing a 402/403/500 here would render cpu/ram/disk as 0 — plausible
   // and wrong — instead of telling the caller what went wrong.
   //
-  // The one 403 that also falls back is `sandbox_out_of_scope`: native fork
-  // does not parent the clone, so a `sandbox:<id>` key forks fine and then may
-  // not read what it made — exactly what native answers (201 receipt, then 403
-  // on GET). Throwing there would report a fork that happened as one that did
-  // not, and strand a billed sandbox whose id the caller never learns.
+  // A `sandbox:<id>` key needs no fallback of its own any more: native fork
+  // makes its copy a child of the key's scope root (confinedCopyParent), so the
+  // read below is in scope. It used to leave the copy unparented — a 201
+  // receipt, then 403 sandbox_out_of_scope on the GET — and this caught that
+  // 403 so the caller at least learnt the id of a sandbox it could not touch.
   try {
     return await getSandbox(auth, newId);
   } catch (e) {
-    if (e instanceof CompatError && (e.status === 404 || e.code === 'sandbox_out_of_scope')) {
-      return rowToNeutral({ ...res, id: newId });
-    }
+    if (e instanceof CompatError && e.status === 404) return rowToNeutral({ ...res, id: newId });
     throw e;
   }
 }

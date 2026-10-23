@@ -173,6 +173,7 @@ The key grants these, and nothing more:
 | Any call on the scoped sandbox | Allowed |
 | Any call on a direct child of it | Allowed |
 | Create a sandbox | Allowed, as a child of the scoped sandbox |
+| Fork or clone the scoped sandbox or a child | Allowed. The copy is a child of the scoped sandbox |
 | Any call on another sandbox | 403 `sandbox_out_of_scope` |
 | Templates, volumes, apps, secrets | 403 — add those scopes separately |
 

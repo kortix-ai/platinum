@@ -345,3 +345,45 @@ slowDbTest('a create with the scoped key is a child of A and readable right afte
   expect(body.id).toBe(short(newId!));
   expect((await req(`/sandbox/${newId}`)).status).toBe(200);
 }, 60_000);
+
+// ── fork: born a child of the scope root, and usable after ───────────────
+// Native fork used to leave the copy unparented, so the scoped key forked fine
+// and then 403'd on what it made. Daytona's fork answers with the NEW sandbox,
+// and renames it when asked — and the rename, a second call on the copy, was
+// refused as out of scope: the vendor saw a failed fork while a billed copy it
+// had no id for kept running. The copy is now a child of A.
+slowDbTest('a fork with the scoped key is a child of A — named, readable and deletable by the key', async () => {
+  await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${HOST}`;
+  // The host's half: finish the fork's snapshot of A as soon as it is queued.
+  let stop = false;
+  const host = (async () => {
+    while (!stop) {
+      const [cmd] = await pg!`SELECT id FROM host_commands
+                               WHERE sandbox_id = ${A} AND op = 'sandbox.snapshot' AND status IN ('pending', 'in_progress')
+                               LIMIT 1`;
+      if (cmd) {
+        await pg!`UPDATE host_commands SET status = 'done', finished_at = now(),
+                         result = '{"sizeBytes":1024,"path":"local://x"}'::jsonb
+                   WHERE id = ${cmd.id}`;
+        return;
+      }
+      await Bun.sleep(10);
+    }
+  })();
+  let res: Response;
+  try {
+    res = await post(`/sandbox/${A}/fork`, { name: 'scoped-fork-copy' });
+  } finally {
+    stop = true;
+    await host;
+  }
+  const body = (await res.json()) as any;
+  expect(res.status, JSON.stringify(body)).toBe(200);
+  expect(body.name).toBe('scoped-fork-copy');
+  const [row] = await pg!`SELECT id, parent_id FROM sandboxes
+                           WHERE org_id = ${ORG} AND lower(id) = lower(${'sbx_' + body.id})`;
+  expect(row.parent_id).toBe(A);
+  expect((await req(`/sandbox/${body.id}`)).status).toBe(200);
+  const del = await req(`/sandbox/${body.id}`, { method: 'DELETE' });
+  expect(del.status, await del.clone().text()).toBeLessThan(300);
+}, 60_000);

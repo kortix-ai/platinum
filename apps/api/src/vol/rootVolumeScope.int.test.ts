@@ -186,10 +186,37 @@ dbTest('forking its own root-volume sandbox still works for a sandbox-scoped key
       const body = (await res.json().catch(() => null)) as any;
       expect(res.status, `${via} → ${JSON.stringify(body)}`).toBe(201);
       expect(body.root_volume_id).toBe(fork.id);
+      // A child of R, so the key can read and delete the copy it made.
+      const [row] = await pg`SELECT parent_id FROM sandboxes WHERE id = ${body.id}`;
+      expect(row.parent_id, via).toBe(R);
       // The fork volume now belongs to the first copy, so the clone is refused
       // as in-use rather than as a scope error; release it for the next round.
       await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE volume_id = ${fork.id}`;
     }
+  } finally {
+    forkResult = null;
+  }
+});
+
+// The copy is a child of the scope root it was copied from — the rule memory
+// fork/clone follow (confinedCopyParent). The create this goes through fills an
+// omitted parent with the key's FIRST root, so a key scoped to two sandboxes
+// filed a copy of the second one under the first.
+dbTest('a root-volume copy is a child of the sandbox it was copied from, for a key scoped to two', async () => {
+  const src = await volume(true);
+  const R = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation,
+             base_commit_id, mounted_commit_id, state)
+           VALUES (${newMountId()}, ${src.id}, ${ORG}, ${R}, ${HOST}, '/', '', false, 1, ${src.head}, ${src.head}, 'parked')`;
+  const fork = await volume(true);
+  forkResult = { id: fork.id };
+  try {
+    auth = keyAuth([`sandbox:${A}`, `sandbox:${R}`]);
+    const res = await app.request(`/v1/sandboxes/${R}/fork`, { method: 'POST' });
+    const body = (await res.json().catch(() => null)) as any;
+    expect(res.status, JSON.stringify(body)).toBe(201);
+    const [row] = await pg`SELECT parent_id FROM sandboxes WHERE id = ${body.id}`;
+    expect(row.parent_id).toBe(R);
   } finally {
     forkResult = null;
   }
