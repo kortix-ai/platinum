@@ -25,7 +25,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -6716,60 +6716,148 @@ const MetricsView = ({ token }) => {
 // request in inference_requests. Upstream identity is internal — it is shown
 // here and nowhere a customer can see. The capacity panel is THIS node's
 // live in-flight count; utilization is busy time / window, all nodes.
-// Workers: every Worker with a running cell, as celld itself reports each cell
-// (host-agent cellstate.go → /internal/admin/workers.json), worst first. A row
-// opens that Worker's cells.
+// Workers: every Worker with a cell, worst first, as celld itself reports each
+// cell (host-agent cellstate.go → /internal/admin/workers.json). The sandboxes
+// page for Workers: search, flag filter, paging, and a row opens the Worker —
+// its cells with their actions and logs, its versions, its cells' host events.
+const WORKER_FLAGS = ['flagged', 'split across hosts', 'stale report', 'celld unreachable', 'version skew', 'unbalanced',
+  'memory pressure', 'failed handoffs', 'objects waiting', 'cells failed to start'];
+const wTh = 'px-3 py-2 text-left text-[10px] uppercase tracking-wider text-zinc-500 font-normal';
+const wTd = 'px-3 py-2 text-[12px] text-zinc-300 tabular-nums align-top whitespace-nowrap';
+const wAge = (s) => (s == null ? 'never' : s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h');
+const wFlag = (f) => html`<span key=${f} class=${'badge mr-1 ' + (/unreachable|split|failed/.test(f) ? 'b-err' : 'b-stop')}>${f}</span>`;
+const wTable = (heads, rows, empty) => html`
+  <div class="overflow-x-auto"><table class="w-full">
+    <thead><tr class="border-b border-zinc-800">${heads.map((h) => html`<th key=${h} class=${wTh}>${h}</th>`)}</tr></thead>
+    <tbody>${rows.length ? rows : html`<tr><td colSpan=${heads.length} class="px-3 py-6 text-center text-[12px] text-zinc-600">${empty}</td></tr>`}</tbody>
+  </table></div>`;
+
+const WorkerCellRow = ({ c, token, onAction, onLogs }) => {
+  const [busy, setBusy] = useState(null);
+  const s = c.celld || {};
+  const act = async (op) => {
+    if (op === 'delete' && !(await uiConfirm({ title: 'Delete this cell?', subtitle: c.id, confirmLabel: 'Delete', tone: 'danger' }))) return;
+    setBusy(op);
+    try {
+      const r = await apiFetch(`/v1/sandboxes/${c.id}${op === 'delete' ? '' : '/' + op}`, token, { method: op === 'delete' ? 'DELETE' : 'POST' });
+      if (!r.ok) await uiAlert({ title: `${op} failed`, subtitle: c.id, body: `${r.status} ${await r.text()}`, tone: 'danger' });
+    } finally { setBusy(null); onAction?.(); }
+  };
+  return html`<tr class="border-b border-zinc-900">
+    <td class=${wTd + ' font-mono'}>${c.id}</td>
+    <td class=${wTd}><${Badge} state=${c.state} />${c.errorMessage ? html`<div class="text-[11px] text-red-400 max-w-[220px] truncate" title=${c.errorMessage}>${c.errorMessage}</div>` : ''}</td>
+    <td class=${wTd + ' font-mono'} title=${c.hostId ?? ''}>${c.hostId ? c.hostId.slice(0, 13) + '…' : '—'}<div class="text-[11px] text-zinc-600">${c.internalIp ?? ''} · ${c.cpu}c·${(c.ramMb / 1024).toFixed(1)}g</div></td>
+    <td class=${wTd + ' font-mono'}>${s.version ?? '—'}${s.draining ? html`<span class="text-amber-400"> +${s.draining} draining</span>` : ''}</td>
+    <td class=${wTd}>${s.owned ?? '—'} <span class="text-zinc-600">· ${s.residents ?? '—'} in memory</span></td>
+    <td class=${wTd}>${s.rssBytes == null ? '—' : fmtBytes(s.rssBytes)}${s.pressured ? html`<span class="text-red-400"> pressured</span>` : ''}<div class="text-[11px] text-zinc-600">${s.cpuPct == null ? '' : s.cpuPct + '% cpu'}</div></td>
+    <td class=${wTd}>${s.handedOff ?? '—'} · ${s.rebalanced ?? '—'} · ${s.shed ?? '—'}${(s.handoffFailed || 0) + (s.rebalanceFailed || 0) ? html`<span class="text-red-400"> ${s.handoffFailed + s.rebalanceFailed} failed</span>` : ''}</td>
+    <td class=${wTd}>${s.websockets ?? '—'}</td>
+    <td class=${wTd}>${c.ok === false ? html`<span class="text-red-400">${c.error}</span>` : wAge(c.ageS)}</td>
+    <td class=${wTd + ' text-right whitespace-nowrap'}>
+      <${IconBtn} icon=${ScrollText} label="celld logs" onClick=${() => onLogs(c.id)} />
+      ${c.state === 'running' ? html`<${IconBtn} icon=${Square} label="stop" loading=${busy === 'stop'} onClick=${() => act('stop')} />`
+        : html`<${IconBtn} icon=${Play} label="start" tone="success" loading=${busy === 'start'} onClick=${() => act('start')} />`}
+      <${IconBtn} icon=${Trash2} label="delete" tone="danger" loading=${busy === 'delete'} onClick=${() => act('delete')} />
+    </td>
+  </tr>`;
+};
+
+const WorkerLogs = ({ id, token }) => {
+  const [source, setSource] = useState('celld');
+  const { data, err } = useFetch(`/v1/sandboxes/${id}/logs?source=${source}&tail=300`, token, 10000);
+  return html`<div class="frame bg-black/40 p-3">
+    <div class="flex items-center gap-3 mb-2 text-[11px] text-zinc-500">
+      <span class="font-mono">${id}</span>
+      ${['celld', 'boot'].map((s) => html`<button key=${s} onClick=${() => setSource(s)} class=${source === s ? 'text-violet-300' : 'hover:text-zinc-200'}>${s}</button>`)}
+      ${data?.truncated ? html`<span>last 300 lines</span>` : ''}
+    </div>
+    <pre class="text-[11px] leading-4 text-zinc-300 max-h-80 overflow-auto whitespace-pre-wrap">${err ? err : (data?.lines || []).join('\n') || '(no lines)'}</pre>
+  </div>`;
+};
+
+const WorkerDetail = ({ w, token }) => {
+  const [logs, setLogs] = useState(null);
+  const { data, err, reload } = useFetch(`/internal/admin/workers.json?org=${encodeURIComponent(w.orgId)}&worker=${encodeURIComponent(w.worker ?? '')}`, token, 10000);
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  if (!data) return html`<div class="p-4 text-zinc-500 text-xs">loading…</div>`;
+  const vs = data.versions;
+  // width 0 + min-width 100%: fill the row without widening the Workers table;
+  // the tables inside scroll on their own.
+  return html`<div class="p-4 space-y-5 bg-white/[0.02]" style=${{ width: 0, minWidth: '100%' }}>
+    ${wTable(['cell', 'state', 'host · ip · shape', 'version', 'objects owned', 'RSS', 'out · rebal · shed', 'ws', 'report', ''],
+      data.cells.map((c) => html`<${WorkerCellRow} key=${c.id} c=${c} token=${token} onAction=${reload} onLogs=${(id) => setLogs(logs === id ? null : id)} />`), 'no cells')}
+    ${logs && html`<${WorkerLogs} id=${logs} token=${token} />`}
+    <div class="grid lg:grid-cols-2 gap-5">
+      <div>
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">versions${vs?.active ? html`<span> · live <span class="font-mono normal-case">${vs.active}</span></span>` : ''}</div>
+        ${vs == null ? html`<div class="text-[12px] text-zinc-600">the org root has no versions</div>` : vs.error ? html`<div class="text-[12px] text-red-400">${vs.error}</div>`
+          : wTable(['version', 'script', 'uploaded', 'bytes'], vs.versions.slice(0, 20).map((v) => html`<tr key=${v.version} class="border-b border-zinc-900">
+              <td class=${wTd + ' font-mono'}>${v.version}${v.active ? html`<span class="badge b-run ml-1">live</span>` : ''}</td>
+              <td class=${wTd + ' font-mono'}>${v.script_name ?? '—'}</td>
+              <td class=${wTd}>${ageStr(v.uploaded_at)}</td>
+              <td class=${wTd}>${v.bytes == null ? '—' : fmtBytes(v.bytes)}</td></tr>`), 'nothing deployed')}
+      </div>
+      <div>
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">host events · its cells</div>
+        ${wTable(['when', 'sev', 'kind', 'cell', 'message'], (data.events || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
+          <td class=${wTd}>${ageStr(e.ts)}</td><td class=${wTd}><${Badge} state=${e.severity === 'error' ? 'error' : e.severity === 'warn' ? 'pending' : 'stopped'}>${e.severity}<//></td>
+          <td class=${wTd}>${e.kind}</td><td class=${wTd + ' font-mono text-[11px]'}>${e.sandboxId}</td>
+          <td class=${wTd + ' max-w-[360px] truncate'} title=${e.message}>${e.message}</td></tr>`), 'no host events')}
+      </div>
+    </div>
+  </div>`;
+};
+
 const WorkersView = ({ token }) => {
+  const [q, setQ] = useState('');
+  const dq = useDebounced(q, 300);
+  const [flag, setFlag] = useState('all');
+  const [limit, setLimit] = useState(50);
+  const [offset, setOffset] = useState(0);
   const [open, setOpen] = useState(null);
-  const { data, err, loading } = useFetch('/internal/admin/workers.json', token, 15000);
-  const detail = useFetch(open ? `/internal/admin/workers.json?org=${encodeURIComponent(open.orgId)}&worker=${encodeURIComponent(open.worker ?? '')}` : null, token, 15000);
-  const th = 'px-3 py-2 text-left text-[10px] uppercase tracking-wider text-zinc-500 font-normal';
-  const td = 'px-3 py-2 text-[12px] text-zinc-300 tabular-nums';
-  const age = (s) => (s == null ? 'never' : s < 120 ? s + 's' : Math.round(s / 60) + 'm');
-  const flag = (f) => html`<span key=${f} class=${'badge mr-1 ' + (/unreachable|split|failed/.test(f) ? 'b-err' : 'b-stop')}>${f}</span>`;
-  const table = (heads, rows) => html`
-    <div class="overflow-x-auto"><table class="w-full">
-      <thead><tr class="border-b border-zinc-800">${heads.map((h) => html`<th key=${h} class=${th}>${h}</th>`)}</tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div>`;
-  if (loading && !data) return html`<${SkelTable} heads=${['worker', 'cells', 'objects', 'flags']} cols=${[{ w: 220 }, { w: 80 }, { w: 120 }, { w: 240 }]} n=${6} />`;
-  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
-  const workers = data?.workers || [];
-  return html`<div class="space-y-6">
-    ${table(['worker', 'cells', 'objects owned · min–max', 'in memory', 'websockets', 'peak RSS', 'version', 'oldest report', 'flags'],
-      workers.length ? workers.map((w) => html`<tr key=${w.orgId + w.worker} onClick=${() => setOpen(w)}
-          class=${'border-b border-zinc-900 cursor-pointer hover:bg-white/[0.03] ' + (open && open.orgId === w.orgId && open.worker === w.worker ? 'bg-white/[0.05]' : '')}>
-        <td class=${td}><span class="font-mono">${w.worker ?? '(org root)'}</span><div class="text-[11px] text-zinc-600">${w.orgName ?? w.orgId}</div></td>
-        <td class=${td}>${w.running}/${w.cells}${w.hosts.length > 1 ? html` · ${w.hosts.length} hosts` : ''}</td>
-        <td class=${td}>${w.owned}${w.ownedMin == null ? '' : html` <span class="text-zinc-600">· ${w.ownedMin}–${w.ownedMax}</span>`}</td>
-        <td class=${td}>${w.residents}</td>
-        <td class=${td}>${w.websockets}</td>
-        <td class=${td}>${w.rssMaxPct == null ? '—' : w.rssMaxPct + '%'}</td>
-        <td class=${td + ' font-mono'}>${w.versions.join(', ') || '—'}</td>
-        <td class=${td}>${age(w.oldestReportS)}</td>
-        <td class=${td}>${w.flags.length ? w.flags.map(flag) : html`<span class="text-zinc-600">ok</span>`}</td>
-      </tr>`) : html`<tr><td colspan="9" class="px-3 py-6 text-center text-[12px] text-zinc-600">no Worker has a running cell</td></tr>`)}
-    ${open && html`<div>
-      <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">${open.worker ?? '(org root)'} · every cell</div>
-      ${table(['cell', 'state', 'host · ip', 'version', 'owned', 'in memory', 'RSS', 'cpu', 'handed off · rebalanced', 'shed', 'failed', 'report'],
-        (detail.data?.cells || []).map((c) => {
-          const s = c.celld || {};
-          return html`<tr key=${c.id} class="border-b border-zinc-900">
-            <td class=${td + ' font-mono'}>${c.id}</td>
-            <td class=${td}><${Badge} state=${c.state} /></td>
-            <td class=${td + ' font-mono'}>${c.hostId ?? '—'}<div class="text-[11px] text-zinc-600">${c.internalIp ?? ''}</div></td>
-            <td class=${td + ' font-mono'}>${s.version ?? '—'}${s.draining ? html` <span class="text-amber-400">+${s.draining} draining</span>` : ''}</td>
-            <td class=${td}>${s.owned ?? '—'}</td>
-            <td class=${td}>${s.residents ?? '—'}</td>
-            <td class=${td}>${s.rssBytes == null ? '—' : fmtBytes(s.rssBytes)}${s.pressured ? html` <span class="text-red-400">pressured</span>` : ''}</td>
-            <td class=${td}>${s.cpuPct == null ? '—' : s.cpuPct + '%'}</td>
-            <td class=${td}>${s.handedOff ?? '—'} · ${s.rebalanced ?? '—'}</td>
-            <td class=${td}>${s.shed ?? '—'}</td>
-            <td class=${td}>${(s.handoffFailed || 0) + (s.rebalanceFailed || 0)}</td>
-            <td class=${td}>${c.ok === false ? html`<span class="text-red-400">${c.error}</span>` : age(c.ageS)}</td>
-          </tr>`;
-        }))}
+  useEffect(() => { setOffset(0); }, [dq, flag, limit]);
+  const { data, err, loading } = usePaginated('/internal/admin/workers.json', token, { limit, offset, q: dq, extra: { flag } }, 15000);
+  const t = data.totals;
+  const key = (w) => w.orgId + '/' + (w.worker ?? '');
+  return html`<div>
+    ${t && html`<div class="p-3 grid grid-cols-2 md:grid-cols-5 gap-3 border-b border-zinc-800">
+      <${Stat} label="workers" value=${t.workers} sub=${`${t.flagged} flagged`} />
+      <${Stat} label="cells running" value=${t.cells.running ?? 0} sub=${Object.entries(t.cells).filter(([s]) => s !== 'running').map(([s, n]) => `${n} ${s}`).join(' · ') || 'none other'} />
+      <${Stat} label="objects owned" value=${t.owned.toLocaleString()} sub="Durable Objects, KV, D1, queues" />
+      <${Stat} label="in memory" value=${t.residents.toLocaleString()} sub="resident right now" />
+      <${Stat} label="websockets" value=${t.websockets.toLocaleString()} sub="held by cells" />
     </div>`}
+    <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+      <div class="search-wrap flex-1 max-w-md min-w-[240px]">
+        <${Search} />
+        <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search worker · org…" class="input" />
+      </div>
+      <${PlatinumSelect} value=${flag} onChange=${(e) => setFlag(e.target.value)} className="input" style=${{ width: 'auto' }}>
+        ${['all', ...WORKER_FLAGS].map((f) => html`<option key=${f} value=${f}>${f}</option>`)}
+      <//>
+    </div>
+    ${err ? html`<div class="p-6 text-red-400 text-xs">${err}</div>` : loading && !data.rows.length
+      ? html`<${SkelTable} heads=${['worker', 'cells', 'objects', 'flags']} cols=${[{ w: 220 }, { w: 80 }, { w: 120 }, { w: 240 }]} n=${6} />`
+      : html`<div class="overflow-x-auto"><table class="w-full">
+          <thead><tr class="border-b border-zinc-800">${['', 'worker', 'cells', 'objects owned · min–max', 'in memory', 'websockets', 'peak RSS', 'version', 'oldest report', 'flags'].map((h) => html`<th key=${h} class=${wTh}>${h}</th>`)}</tr></thead>
+          <tbody>${data.rows.length ? data.rows.map((w) => html`<${React.Fragment} key=${key(w)}>
+            <tr onClick=${() => setOpen(open === key(w) ? null : key(w))} class="border-b border-zinc-900 cursor-pointer hover:bg-white/[0.03]">
+              <td class=${wTd}><${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${open === key(w) ? 'rotate-90' : ''}`} strokeWidth=${1.5} /></td>
+              <td class=${wTd}><span class="font-mono">${w.worker ?? '(org root)'}</span><div class="text-[11px] text-zinc-600">${w.orgName ?? w.orgId}</div></td>
+              <td class=${wTd}>${w.running}/${w.cells}${w.hosts.length > 1 ? ` · ${w.hosts.length} hosts` : ''}<div class="text-[11px] text-zinc-600">${Object.entries(w.states).filter(([s]) => s !== 'running').map(([s, n]) => `${n} ${s}`).join(' · ')}</div></td>
+              <td class=${wTd}>${w.owned}${w.ownedMin == null ? '' : html`<span class="text-zinc-600"> · ${w.ownedMin}–${w.ownedMax}</span>`}</td>
+              <td class=${wTd}>${w.residents}</td>
+              <td class=${wTd}>${w.websockets}</td>
+              <td class=${wTd}>${w.rssMaxPct == null ? '—' : w.rssMaxPct + '%'}</td>
+              <td class=${wTd + ' font-mono'}>${w.versions.join(', ') || '—'}</td>
+              <td class=${wTd}>${w.running ? wAge(w.oldestReportS) : '—'}</td>
+              <td class=${wTd}>${w.flags.length ? w.flags.map(wFlag) : html`<span class="text-zinc-600">ok</span>`}</td>
+            </tr>
+            ${open === key(w) && html`<tr><td colSpan="10" class="p-0"><${WorkerDetail} w=${w} token=${token} /></td></tr>`}<//>`)
+          : html`<tr><td colSpan="10" class="px-3 py-6 text-center text-[12px] text-zinc-600">${dq || flag !== 'all' ? 'no Worker matches' : 'no Worker has a cell'}</td></tr>`}</tbody>
+        </table></div>`}
+    <${Pager} total=${data.total} offset=${offset} limit=${limit} totalExact=${data.total_exact !== false} rows=${data.rows?.length}
+              has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
   </div>`;
 };
 
