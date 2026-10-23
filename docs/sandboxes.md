@@ -108,10 +108,12 @@ purged-row count is not proof that storage cleanup has finished. Identical
 keys in different buckets identify different objects.
 Shared content-addressed chunks are not deleted by this
 step, so disposing of one sandbox's manifests must not break another sandbox's
-snapshot. Hard deletion records the owning organization and archive, backup,
-and manifest/sidecar keys in the internal deletion ledger. Surviving children,
-including younger deleted children, lose only their `parent_id` link when the
-parent is purged; their data and retention windows are unchanged.
+snapshot. Hard deletion records the owning organization, archive/backup keys and
+buckets, snapshot bucket, and manifest/sidecar/descriptor keys in the internal
+deletion ledger. Historical bucket values that were not recorded remain unknown, not
+inferred from current storage configuration. Surviving children, including
+younger deleted children, lose only their `parent_id` link when the parent is
+purged; their data and retention windows are unchanged.
 
 ### Auto-resume
 

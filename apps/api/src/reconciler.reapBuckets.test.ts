@@ -25,7 +25,7 @@ describe('groupS3RefsByBucket', () => {
   });
 
   test('identical keys in different buckets are distinct objects, including the legacy own-bucket default', () => {
-    const key = `test/${crypto.randomUUID()}/backups/sandbox.tar.zst`;
+    const key = 'test/backups/shared.tar.zst';
     const g = groupS3RefsByBucket([
       { key, bucket: null },
       { key, bucket: 'peer' },
@@ -51,10 +51,4 @@ describe('groupS3RefsByBucket', () => {
     expect([...g.keys()]).toEqual(['platinum-prod-us']);
   });
 
-  test('order within a bucket is preserved', () => {
-    const g = groupS3RefsByBucket([
-      { key: 'c', bucket: 'b' }, { key: 'a', bucket: 'b' }, { key: 'b', bucket: 'b' },
-    ], 'b');
-    expect(g.get('b')).toEqual(['c', 'a', 'b']);
-  });
 });

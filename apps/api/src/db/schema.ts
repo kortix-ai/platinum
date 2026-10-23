@@ -4382,6 +4382,12 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   snapRefsRootfsKey:   text('snap_refs_rootfs_key'),
   snapRefsMemKey:      text('snap_refs_mem_key'),
   snapRefsSidecarKey:  text('snap_refs_sidecar_key'),
+  // Bucket-qualified locators survive disposal failures; older records remain
+  // unknown (NULL), not attributed to whichever bucket is configured today.
+  archiveS3Bucket:       text('archive_s3_bucket'),
+  backupS3Bucket:        text('backup_s3_bucket'),
+  snapRefsBucket:        text('snap_refs_bucket'),
+  snapRefsDescriptorKey: text('snap_refs_descriptor_key'),
   dbUser:         text('db_user').notNull(),
   application:    text('application'),
   clientAddr:     text('client_addr'),
