@@ -129,22 +129,72 @@ log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 # through a bind is an unlink on the bound filesystem itself, so it never
 # protected the host's /dev.
 #
-# Where no namespace can be made (no unshare, no CAP_SYS_ADMIN) the mounts
-# fall back to the old in-place ones, tracked and lazily unmounted before any
-# rm. Mounts are best-effort either way: if one fails the install still runs
-# (just slow, as before), so this never makes a build fail that would
-# otherwise pass.
+# CRITICAL — /dev is SYNTHETIC; we NEVER bind the host's /dev into the chroot.
+# This chroot runs the customer's own /bin/sh and the customer's package
+# maintainer scripts (apt/apk/dnf post-install hooks) AS ROOT ON THE BUILD HOST.
+# A bind of the host /dev handed that code every host device node — /dev/nvme*,
+# /dev/vda, /dev/dm-*, /dev/mapper/*, /dev/mem, /dev/kmsg — so a build could open
+# the raw block device under the host and read or write the host's own root or
+# another tenant's disk, straight past every filesystem ACL. The private
+# namespace above stops the mount from LEAKING to the host; it does nothing about
+# what the chroot can SEE, and devtmpfs or a bind would re-expose the lot. So the
+# chroot gets a fresh, minimal /dev with only the character devices a package
+# install needs and NO block device, no /dev/mem, no /dev/kmsg, no /dev/port. In
+# the namespace that /dev is a private tmpfs the kernel drops with the namespace;
+# in the fallback the char nodes are mknod'd straight into the rootfs dir (the
+# build is root, so mknod needs no mount at all) and removed in umount_chroot_kfs
+# so the finished rootfs ships a /dev as empty as it did when /dev was a bind.
+#
+# Where no namespace can be made (no unshare, no CAP_SYS_ADMIN) the kernel
+# filesystems fall back to in-place /proc + /sys, tracked and lazily unmounted
+# before any rm, plus the mknod'd synthetic /dev. Mounts are best-effort either
+# way: if one fails the install still runs (just slow, as before), so this never
+# makes a build fail that would otherwise pass.
+#
+# The device whitelist, shared verbatim by the namespaced and fallback paths —
+# one source of truth; the twin node loops below (_mk_dev_nodes and the inline
+# one in _chroot_sh) both read it, and the infra suite asserts they stay a char-
+# only, block-free set. Fields: <name> <type> <major> <minor> <octal-mode>.
+# Majors/minors are fixed kernel ABI (admin-guide/devices.txt). DELIBERATELY no
+# block (type b) node, no mem (c 1 1), no port (c 1 4), no kmsg (c 1 11).
+_PT_DEV_NODES='null c 1 3 666 zero c 1 5 666 full c 1 7 666 random c 1 8 666 urandom c 1 9 666 tty c 5 0 666 console c 5 1 600 ptmx c 5 2 666'
+export _PT_DEV_NODES
 _kfs_ns=0
 unshare --mount --propagation private -- true 2>/dev/null && _kfs_ns=1
 _kfs_mounted=""
+_kfs_devrfs=""
+# Lay the synthetic /dev into rootfs dir $1 WITHOUT mounting anything: just the
+# char nodes (mknod needs only CAP_MKNOD, which root has even where no mount can
+# be made) + the std* symlinks. Used by the no-namespace fallback; the namespaced
+# path has a twin inlined in _chroot_sh that lays the SAME nodes into a private
+# tmpfs. Keep the two in sync — the infra suite cross-checks them.
+_mk_dev_nodes() {
+  local d="$1" name typ maj min mode
+  set -- $_PT_DEV_NODES
+  while [ $# -ge 5 ]; do
+    name="$1"; typ="$2"; maj="$3"; min="$4"; mode="$5"; shift 5
+    rm -f "$d/$name" 2>/dev/null || true
+    mknod -m "$mode" "$d/$name" "$typ" "$maj" "$min" 2>/dev/null || true
+  done
+  mkdir -p "$d/pts" "$d/shm" 2>/dev/null || true
+  ln -sf /proc/self/fd   "$d/fd"     2>/dev/null || true
+  ln -sf /proc/self/fd/0 "$d/stdin"  2>/dev/null || true
+  ln -sf /proc/self/fd/1 "$d/stdout" 2>/dev/null || true
+  ln -sf /proc/self/fd/2 "$d/stderr" 2>/dev/null || true
+}
 mount_chroot_kfs() {
   local rfs="$1"
   mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
-  # Namespace mode: _chroot_sh mounts them per run, inside its namespace.
+  # Namespace mode: _chroot_sh mounts /proc + /sys and lays the synthetic /dev
+  # per run, inside its own namespace.
   [ "$_kfs_ns" = 1 ] && return 0
   mount -t proc  proc  "$rfs/proc" 2>/dev/null && { mount --make-rslave "$rfs/proc" 2>/dev/null || true; _kfs_mounted="$rfs/proc $_kfs_mounted"; }
   mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && { mount --make-rslave "$rfs/sys"  2>/dev/null || true; _kfs_mounted="$rfs/sys $_kfs_mounted"; }
-  mount --bind   /dev  "$rfs/dev"  2>/dev/null && { mount --make-rslave "$rfs/dev"  2>/dev/null || true; _kfs_mounted="$rfs/dev $_kfs_mounted"; }
+  # NO `mount --bind /dev`: a synthetic, host-device-free /dev mknod'd into the
+  # rootfs dir — nothing mounted here, so nothing to leak and nothing for a later
+  # rm to recurse into. Removed again in umount_chroot_kfs.
+  _mk_dev_nodes "$rfs/dev"
+  _kfs_devrfs="$rfs"
   return 0
 }
 umount_chroot_kfs() {
@@ -152,20 +202,49 @@ umount_chroot_kfs() {
   # command would abort the rest of the cleanup (umounts AND the rm -rf).
   # Verified the hard way: an instrumented trap died mid-cleanup on a
   # non-zero findmnt and leaked all three mounts.
-  local m
+  local m d
   for m in $_kfs_mounted; do umount -l "$m" 2>/dev/null || true; done
   _kfs_mounted=""
+  # Remove the fallback's mknod'd synthetic /dev so it is not captured into the
+  # final ext4 (the namespaced path uses a private tmpfs, which never touches
+  # the rootfs tree). Guarded on _kfs_devrfs so the namespaced path is a no-op.
+  if [ -n "$_kfs_devrfs" ]; then
+    d="$_kfs_devrfs/dev"
+    set -- $_PT_DEV_NODES
+    while [ $# -ge 5 ]; do rm -f "$d/$1" 2>/dev/null || true; shift 5; done
+    rm -f "$d/fd" "$d/stdin" "$d/stdout" "$d/stderr" 2>/dev/null || true
+    rmdir "$d/pts" "$d/shm" 2>/dev/null || true
+    _kfs_devrfs=""
+  fi
 }
 # _chroot_sh <script>: run `/bin/sh -c <script>` chrooted into $WORK/rfs, with
-# /proc, /sys and /dev mounted for that run. Every chroot of the build goes
-# through here.
+# /proc, /sys and a synthetic /dev mounted for that run. Every chroot of the
+# build goes through here.
 _chroot_sh() {
   if [ "$_kfs_ns" = 1 ]; then
+    # /proc + /sys, then a synthetic /dev on a PRIVATE TMPFS (never a bind of the
+    # host's /dev — see the whitelist rationale above; this is the twin of
+    # _mk_dev_nodes). devpts for /dev/pts and a tmpfs /dev/shm round it out. All
+    # of it in this run's private mount namespace, gone when the namespace exits.
+    # $_PT_DEV_NODES is read from the (exported) environment by the unshared sh.
     unshare --mount --propagation private -- /bin/sh -c '
-      mount -t proc  proc  "$1/proc" 2>/dev/null
-      mount -t sysfs sysfs "$1/sys"  2>/dev/null
-      mount --bind   /dev  "$1/dev"  2>/dev/null
-      exec chroot "$1" /bin/sh -c "$2"' pt-chroot "$WORK/rfs" "$1"
+      rfs="$1"; cmd="$2"
+      mount -t proc  proc  "$rfs/proc" 2>/dev/null
+      mount -t sysfs sysfs "$rfs/sys"  2>/dev/null
+      mount -t tmpfs -o mode=755,nosuid tmpfs "$rfs/dev" 2>/dev/null
+      set -- $_PT_DEV_NODES
+      while [ $# -ge 5 ]; do
+        mknod -m "$5" "$rfs/dev/$1" "$2" "$3" "$4" 2>/dev/null || true
+        shift 5
+      done
+      mkdir -p "$rfs/dev/pts" "$rfs/dev/shm" 2>/dev/null
+      mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts "$rfs/dev/pts" 2>/dev/null
+      mount -t tmpfs  -o mode=1777,nosuid,nodev   tmpfs  "$rfs/dev/shm" 2>/dev/null
+      ln -sf /proc/self/fd   "$rfs/dev/fd"     2>/dev/null
+      ln -sf /proc/self/fd/0 "$rfs/dev/stdin"  2>/dev/null
+      ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
+      ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
+      exec chroot "$rfs" /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1"
   else
     chroot "$WORK/rfs" /bin/sh -c "$1"
   fi

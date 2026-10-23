@@ -3233,7 +3233,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // at 4 (runtime), and every spawn missed the 6 warm VMs sitting full.
     // Template defaults remain authoritative for templates that don't have
     // a pool config, and any explicit caller spec always wins.
-    const pool = snapshotConfigForTemplate(tpl.name);
+    const pool = snapshotConfigForTemplate(tpl.name, tpl.id);
     const body = {
       ...raw,
       cpu:     raw.cpu     ?? pool?.cpu   ?? tpl.defaultCpu     ?? 1,
@@ -3749,9 +3749,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // host, this keeps spawns landing on the warm hosts instead of playing
       // the lottery. Resource shape must match the snapshot's, same gate the
       // restore path applies below.
-      const poolPref = snapshotConfigForTemplate(tpl.name);
+      const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id);
       const preferSnapshotName =
         poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
+          // A stateful cfg is resolved by id, so its templateId is tpl.id by
+          // construction; re-assert before steering placement at its snapshot so
+          // locality can never point a spawn at another org's warm host.
+          && poolPref.templateId === tpl.id
           && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
           ? poolPref.snapshotName : null;
       const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
@@ -4018,8 +4022,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this restore path IS the spawn fast-path. Require an exact resource match:
       // the snapshot was built at cfg.cpu/ram/disk; restoring it at a different
       // shape would mismatch the guest, so fall back to cold-boot in that case.
-      const poolCfg = snapshotConfigForTemplate(tpl.name);
-      const cfg = (poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
+      const poolCfg = snapshotConfigForTemplate(tpl.name, tpl.id);
+      // Defense in depth against a cross-org snapshot restore. A stateful
+      // snapshot (snapshotName stateful-<id>) is one template's rootfs + guest
+      // RAM + baked captureEnv; restoring one whose owning template id ≠ the
+      // org-scoped template we resolved (lookupTemplate) would hand this spawn
+      // ANOTHER org's warm VM. The resolver is now keyed by id so this cannot
+      // arise there, but the restore gate re-checks it directly: a stateful cfg
+      // whose templateId isn't tpl.id is refused and the spawn cold-boots below
+      // (the always-available fallback). names are only per-org unique
+      // (templates_org_name_live_idx); the id is the only safe key.
+      const idScoped = !poolCfg?.stateful || poolCfg.templateId === tpl.id;
+      const cfg = (idScoped && poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {

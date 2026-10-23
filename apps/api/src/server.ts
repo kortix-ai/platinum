@@ -12,7 +12,7 @@ import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -33,6 +33,7 @@ import {
   oauthProviderOpenIdConfigMetadata,
 } from '@better-auth/oauth-provider';
 import {
+  OAUTH_EXCLUDED_SCOPE_RESOURCES,
   OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   oauthConsentRequest,
@@ -753,10 +754,13 @@ echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null
   const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
 # ONE shared cluster keypair is the whole-fleet migration identity. The private
 # half (below, base64) is root's OUTBOUND rsync id; its public half goes in root
-# authorized_keys behind a forced command that permits ONLY \`rsync --server\`
-# (restrict blocks pty/forwarding) so a leaked key can rsync sandbox bytes but
-# never get a shell. Mirrors infra/scripts/host-install.sh's block.
-stage "6b/10 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
+# authorized_keys behind a CONFINED forced command (apply-migrate-rsync-guard.sh,
+# the one source of truth) that permits ONLY the \`rsync --version\` probe and a
+# receiver-side \`rsync --server … . <dir under the data root>\`. restrict blocks
+# pty/forwarding; the guard stops the old "first token is rsync → exec it"
+# behaviour from accepting \`rsync --server … . /etc\` (arbitrary root read/write
+# on a peer over the shared key). Mirrors infra/scripts/host-install.sh's block.
+stage "6b/10 host↔host migration SSH key (root rsync identity + confined rsync-only authorized_keys)"
 install -d -m 0700 -o root -g root /root/.ssh
 MIG_KEY=\$(printf %s '${migrateKeyB64}' | base64 -d 2>/dev/null || true)
 if [ -n "\$MIG_KEY" ]; then
@@ -765,12 +769,9 @@ if [ -n "\$MIG_KEY" ]; then
   chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
   MIG_PUB=\$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print \$1" "\$2}')
   if [ -n "\$MIG_PUB" ]; then
-    touch /root/.ssh/authorized_keys
-    grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
-    printf 'command="if [ \\\\"\${SSH_ORIGINAL_COMMAND%%%% *}\\\\" = rsync ]; then exec \$SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\\n' "\$MIG_PUB" >> /root/.ssh/ak.tmp
-    mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
-    chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
-    echo "[install] migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+    bash "$INSTALL_DIR/infra/scripts/apply-migrate-rsync-guard.sh" "\$MIG_PUB" \\
+      && echo "[install] migration key installed (id_ed25519 + confined rsync-only authorized_keys entry)" \\
+      || echo "[install] WARN migration key written but the rsync guard failed to install — inbound migration rsync may be refused"
   else
     echo "[install] WARN could not derive public key from migration key — inbound migration rsync will fail"
   fi
@@ -1785,7 +1786,7 @@ app.use('/v1/*', async (c: any, next: any) => {
 // (billing/org/admin/audit/key-management) require full access.
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
-  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes)) return next();
   // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
   // to. Its allowlist is hostConfinement (above): a /v1 route that reached
   // this point with a host credential is one confinement admitted — today only
@@ -1795,6 +1796,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // '*' is full access and fast-paths here, so every legacy key (default
+  // ['*']) and cookie session is unaffected. ONE exception: an OAuth-issued
+  // '*' is full account access the user consented to EXCEPT for the resources
+  // OAuth refuses to grant at all (OAUTH_EXCLUDED_SCOPE_RESOURCES: secrets,
+  // inference). Those fall through to the per-resource grading below — where
+  // scopeAllows is handed the exclusion list and denies the '*'. An anonymous,
+  // dynamically registered OAuth client that phished consent to a bare '*'
+  // must not thereby obtain secrets:use (irreversible credential disclosure)
+  // or inference spend. Non-OAuth '*' and account-level routes (resource null)
+  // still fast-path, so there is no behaviour change for them.
+  if (auth.scopes.includes('*')) {
+    const starRes = auth.oauth ? pathToResource(path) : null;
+    if (!(starRes && (OAUTH_EXCLUDED_SCOPE_RESOURCES as readonly string[]).includes(starRes))) return next();
+  }
   // Refuse a path this gate and Hono's router could read differently, BEFORE
   // grading it. The two read different strings (raw pathname here, percent-
   // decoded `getPath` there), so `/v1/sandboxes/sbx_A/%73ecrets` reaches the
@@ -1811,7 +1826,10 @@ app.use('/v1/*', async (c: any, next: any) => {
   }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
-  if (resource && scopeAllows(auth.scopes, resource, action)) {
+  // Only an OAuth '*' reaches here on an excluded resource (carved out of the
+  // fast-path above); the exclusion list makes scopeAllows deny it.
+  const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may
     // it touch THIS sandbox", which needs the row. Anything addressing a

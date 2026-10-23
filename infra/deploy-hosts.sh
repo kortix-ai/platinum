@@ -273,6 +273,17 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
     sudo systemctl daemon-reload
+    # Migration rsync forced-command guard. SAME class of gap as the systemd
+    # units above: host-install.sh writes root's authorized_keys once at
+    # bring-up, so a hardened forced command shipped in git never reaches an
+    # already-installed host. Re-apply it here (idempotent) so the confined
+    # guard — which replaces the old \"first token is rsync → exec it\" check that
+    # accepted \`rsync --server … . /etc\` (arbitrary root read/write over the
+    # shared migration key) — reaches the live fleet on a roll, reusing the key
+    # already on the host. No-op on a single-box host that never got a migration
+    # key. Best-effort: never fail a roll over it (the S3 CAS path is the primary
+    # cross-host transport; rsync is the fallback).
+    { sudo bash /opt/platinum/infra/scripts/apply-migrate-rsync-guard.sh 2>&1 || echo 'migration rsync guard refresh skipped on this host (see above)'; } | sed 's/^/    /'
     if [ \"\$legacy_volume_cleanup\" = 1 ]; then
       # Opt-in only (PT_LEGACY_VOLUME_CLEANUP=1): best-effort, idempotent
       # stop+disable of retired volume units this host may still carry.

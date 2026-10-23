@@ -7389,9 +7389,10 @@ func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANI
 //
 // THE PROBE MUST LOOK LIKE AN RSYNC. host-agent runs as root and connects as
 // root@<peer>; the peer's authorized_keys entry for the fleet migration key
-// (host-install.sh step 5b) is `restrict` plus a forced command that execs the
-// client's command ONLY when its first word is `rsync`, and answers
-// "pt-host-migrate: rsync only" / exit 1 to anything else. This probe used to
+// (host-install.sh step 5b → apply-migrate-rsync-guard.sh) is `restrict` plus a
+// forced command (pt-migrate-rsync-guard) that permits ONLY `rsync --version`
+// and a receiver-side `rsync --server … . <dir under the data root>`, and
+// answers "pt-host-migrate: …" / exit 1 to anything else. This probe used to
 // run `true`, which that forced command refuses — so from the day the key
 // shipped, every probe was a false negative and every cross-host transfer was
 // refused as "rsync unavailable on this fleet" while the transport itself

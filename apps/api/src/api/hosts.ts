@@ -256,6 +256,31 @@ function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid
 }
 
 const HeartbeatCounter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
+// A GUEST-controlled telemetry string, bounded and scrubbed at ingest.
+//
+// The in-VM runtime is root in its own VM and chooses `runtimeReason` freely;
+// the host-agent forwards it here verbatim. Before it is stored in sandbox
+// metadata or printed in any CP/host log line, strip the characters a value
+// could use to forge log lines or smuggle terminal escapes — newlines, CR,
+// NUL, the rest of C0, DEL and C1 — collapse whitespace runs, and cap the
+// length. Defense in depth: React auto-escapes the dashboard render, but the
+// raw string also reaches journald, the CLI, and alert predicates, which do
+// not. zodGuestText TRUNCATES rather than rejects: a guest must never be able
+// to 400 its host's heartbeat (sandboxAgentReady is not a salvageable
+// telemetry key, so a rejected field would age the whole host to `lost` — the
+// exact failure mode HEARTBEAT_TELEMETRY_KEYS exists to prevent). The cap is
+// generous enough to keep a real reason code (e.g. "initial_opencode_session_
+// failed") fully intact.
+export function sanitizeGuestText(value: string, maxLen = 200): string {
+  const scrubbed = value
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')   // C0 (incl. CR/LF/TAB/ESC), DEL, C1 → space
+    .replace(/\s+/g, ' ')                            // collapse runs so a scrub leaves no gaps
+    .trim();
+  return scrubbed.length > maxLen ? scrubbed.slice(0, maxLen) : scrubbed;
+}
+const zodGuestText = (maxLen = 200) => z.string().transform((s) => sanitizeGuestText(s, maxLen));
+
 const HeartbeatBody = z.object({
   // Repeated on each beat so a post-register rollback cannot retain a stale
   // generation. The registration timestamp remains CP-owned and is changed
@@ -423,7 +448,9 @@ const HeartbeatBody = z.object({
     sandboxId:     z.string(),
     ready:         z.boolean(),
     runtimeReady:  z.boolean().optional(),
-    runtimeReason: z.string().max(200).optional(),
+    // Guest-controlled: scrubbed of control chars + capped at ingest (not
+    // rejected — see zodGuestText) before it lands in sandbox metadata/logs.
+    runtimeReason: zodGuestText(200).optional(),
   })).optional(),
   // True when the host-agent has BOTH s3Client and casMat initialized
   // (PT_S3_* env vars populated at startup). Stamped into hosts.metadata

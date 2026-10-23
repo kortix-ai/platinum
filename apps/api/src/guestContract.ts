@@ -29,8 +29,13 @@
 // digest, and bump the number unless the change cannot affect a guest.
 export const GUEST_CONTRACT = 1;
 
-/** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '048f7ce3ba8ddadb72c94ebc37f1f702294fc5fa72458c0c10bc2c3d11c8e9ad';
+/** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
+ *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
+ *  instead of a bind of the host's (security hardening). That is entirely
+ *  build-host-side — the final rootfs /dev is empty before and after, and the
+ *  installed package set is unchanged — so nothing new lands in a guest and
+ *  GUEST_CONTRACT does not move. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'b8abd2add10f67f0fc3e710578640a24618ec9cdb27b110adfc136650ed00a04';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

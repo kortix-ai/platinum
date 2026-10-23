@@ -349,10 +349,13 @@ chmod 0600 /etc/platinum/host.env
 # 255'd on publickey, fleet dropped to one host). ONE shared cluster keypair (the
 # private key passed as PT_MIGRATE_SSH_KEY, base64 to survive newlines) is the
 # whole-fleet migration identity; its public half goes in authorized_keys behind a
-# forced command that permits ONLY `rsync --server` (restrict blocks pty/forwarding),
-# so a leaked key can rsync sandbox bytes but never get a shell. No-op if unset
-# (single-box installs never migrate) — but a multi-host fleet MUST pass it or
-# cold-migration/drain silently can't work.
+# forced command (apply-migrate-rsync-guard.sh) that permits ONLY the `rsync
+# --version` probe and a receiver-side `rsync --server … . <dir under the sandbox
+# data root>` — restrict blocks pty/forwarding, and the guard confines the command
+# so a leaked key can move sandbox bytes but can neither get a shell NOR read/write
+# arbitrary root files on a peer. No-op if unset (single-box installs never
+# migrate) — but a multi-host fleet MUST pass it or cold-migration/drain silently
+# can't work.
 if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
   log "5b/7 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
   install -d -m 0700 -o root -g root /root/.ssh
@@ -364,17 +367,21 @@ if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
     umask 077
     printf '%s\n' "$MIG_KEY" > /root/.ssh/id_ed25519
     chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
-    # Public half in authorized_keys (idempotent — drop any prior pt-host-migrate).
-    # Derive it from the private key so the caller only has to pass ONE secret.
+    # Public half in authorized_keys. Derive it from the private key so the
+    # caller only has to pass ONE secret.
     MIG_PUB=$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print $1" "$2}')
     if [ -n "$MIG_PUB" ]; then
-      touch /root/.ssh/authorized_keys
-      grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
-      # Forced command: exec ONLY when the client's command is rsync; else refuse.
-      printf 'command="if [ \\"${SSH_ORIGINAL_COMMAND%%%% *}\\" = rsync ]; then exec $SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\n' "$MIG_PUB" >> /root/.ssh/ak.tmp
-      mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
-      chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
-      echo "  ✓ migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+      # Install the CONFINED forced command (apply-migrate-rsync-guard.sh ships
+      # the one source of truth for it). The old inline forced command only
+      # checked that the first whitespace token was `rsync` and then
+      # `exec $SSH_ORIGINAL_COMMAND` verbatim — which accepts `rsync --server
+      # --sender … . /etc/shadow` and `rsync --server … . /etc/`, i.e. arbitrary
+      # root file read/write on every peer over the shared key. The guard permits
+      # only the probe and a receiver-side `rsync --server … . <dir under the
+      # data root>`. restrict stays; the guard confines the command itself.
+      bash "$REPO_DIR/infra/scripts/apply-migrate-rsync-guard.sh" "$MIG_PUB" \
+        && echo "  ✓ migration key installed (id_ed25519 + confined rsync-only authorized_keys entry)" \
+        || echo "  [!] migration key written but the rsync guard failed to install — inbound migration rsync may be refused"
     else
       echo "  [!] could not derive public key from PT_MIGRATE_SSH_KEY — inbound migration rsync will fail"
     fi

@@ -19,9 +19,16 @@ export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_acc
 // afterwards, and neither is needed by the agent/MCP flows OAuth exists for
 // here. Org secrets are reachable only from a deliberately minted API key.
 //
-// Note this does not constrain '*': an OAuth grant of '*' is full account
-// access by definition and the user consents to it under that name. The
-// exclusion governs the enumerated, partial grants.
+// This exclusion governs the enumerated partial grants AND the bare '*'. An
+// OAuth '*' is full account access the user consents to under that name, but it
+// is narrowed away from the resources on this list: `scopeAllows(..., starExcept)`
+// is handed this list for any OAuth-issued credential (server.ts /v1 gate and
+// api/secrets.ts hasSecretsUse), so an OAuth '*' is refused secrets + inference
+// while still granting everything else. Without that, user consent to a bare
+// '*' from an anonymous, dynamically registered client would hand it secrets:use
+// (irreversible credential disclosure) and inference spend — exactly what this
+// list exists to prevent, sidestepped by one wildcard. A real pt_live_ API key
+// with '*' is a different, deliberately minted credential and is UNCHANGED.
 //
 // This list is hand-written on purpose. Deriving it from SCOPE_RESOURCES would
 // mean a future resource joins the OAuth surface by merely existing — the same
@@ -31,7 +38,7 @@ export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_acc
 // `inference` is excluded for the same shape of reason: an anonymous, dynamically
 // registered OAuth client should not be able to ASK for a scope that spends an
 // org's credits on model inference behind nothing but a consent screen. It is
-// reachable only from a deliberately minted API key. ('*' is unaffected — see above.)
+// reachable only from a deliberately minted API key.
 export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference'] as const;
 
 export const OAUTH_RESOURCE_SCOPES = [

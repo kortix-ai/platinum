@@ -251,8 +251,29 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
 // Does this scope set permit <resource>:<action>? '*' allows all; the rest of
 // the lattice is ACTION_SATISFIED_BY. `resource === null` (account-level route)
 // requires '*'.
-export function scopeAllows(scopes: string[], resource: ResourceKey | null, action: ScopeAction): boolean {
-  if (scopes.includes('*')) return true;
+//
+// `starExcept` names resources this credential's '*' does NOT reach. It is
+// empty for every real API key and cookie session, so '*' stays total and no
+// legacy key changes. It is passed as OAUTH_EXCLUDED_SCOPE_RESOURCES only for
+// an OAuth-issued credential (server.ts gate, api/secrets.ts hasSecretsUse):
+// an OAuth '*' grant is "full account access" the user consented to, but
+// `secrets` and `inference` are never grantable over OAuth — NOT even under
+// '*' — because OAuth client registration is anonymous and dynamic and the
+// only barrier is a consent screen rendering raw scope strings (oauth.ts).
+// A bare `*` phished through that screen must not hand an anonymous client
+// secrets:use (irreversible credential disclosure) or inference spend. Kept a
+// parameter, not an import of the OAuth list, so this file stays the pure
+// mechanism and the policy stays in oauth.ts (which already imports this one).
+export function scopeAllows(
+  scopes: string[], resource: ResourceKey | null, action: ScopeAction,
+  starExcept: readonly string[] = [],
+): boolean {
+  // '*' is full access — EXCEPT for a resource this credential's '*' is
+  // narrowed away from. Such a resource falls through to the partial-grant
+  // lattice below, where an OAuth '*' (its scopes are exactly ['*']; every
+  // secrets/inference token was stripped at mint, platinumScopesFromOAuth)
+  // matches no explicit grant and is denied.
+  if (scopes.includes('*') && !(resource !== null && starExcept.includes(resource))) return true;
   if (!resource) return false;
   // Fail closed on an action this resource never declared. Placed above every
   // widening branch below, so `sandboxes:use` cannot be answered `true` by the
