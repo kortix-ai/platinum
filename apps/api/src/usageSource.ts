@@ -55,6 +55,8 @@ import { cfgString, K } from './config';
 export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
   storage: 3600,
   egress_bytes: 1024 * 1024 * 1024,
+  // Worker object-storage bytes a PUT stores, priced per GiB (workerStorage.ts).
+  worker_storage_bytes: 1024 * 1024 * 1024,
   build_seconds: 60,
   // Named-model inference (inferenceModels.ts): tokens against a per-1M-token price.
   input_mtok: 1_000_000,

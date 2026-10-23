@@ -4,26 +4,37 @@
 // from acquiring a build slot to the result, so the wait for a slot is free).
 // An agent too old to report it is billed the wall-clock.
 //
-// Called from the command-completion ratify block (api/hosts.ts) only for a
-// build that ended ready, or failed on the tenant's own input (their RUN step,
-// an unusable image reference). Everything else is forgiven: platform faults,
-// retried attempts (a retry gets a fresh command, and only the last one is
-// billed), cancels and stall-reaped builds (no completion reaches the ratify
-// block), dedup/adopt and global templates.
+// Called from the command-completion ratify block (api/hosts.ts) for a build
+// that ended ready, or failed on the tenant's own input (their RUN step, an
+// unusable image reference); from the cancel handler (api/templates.ts) when a
+// user SIGKILLs a build they started; and from the stall reaper (reconciler.ts)
+// when an in-flight build is terminalized past its visibility timeout. CPU the
+// build burned on the shared fleet is charged however it ended — otherwise a
+// start→cancel loop (or a hang-until-stall one) is unbounded free compute. Still
+// forgiven: platform faults, retried attempts (a retry reuses the command, and
+// only the last attempt's picked_at..finished window is billed), a build whose
+// command was never claimed (picked_at NULL → nothing ran → nothing to bill),
+// dedup/adopt and global templates.
 //
-// Idempotent on the command id: the billing_events id and every outbox key
-// derive from it, so a replayed completion records nothing.
+// Idempotent on the command id across ALL three callers: the billing_events id
+// and every outbox key derive from it, so whichever of ratify / cancel / stall
+// records the charge first wins and the others are no-ops. A cancel terminalizes
+// the command (finished_at set) so /commands/complete short-circuits and the
+// ratify path never double-bills; the same key makes it safe even if it did.
 //
 // One-shot: nothing re-meters a build once its completion is ratified, so the
 // write is RETRIED in process (as inference.ts does), with the key and the
 // timestamp fixed before the first attempt. An attempt whose commit landed but
 // whose reply was lost replays as a no-op. Never throws: the completion route
 // calls this off its response path, and only the last failure gives up, loudly.
+import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { captureMessage } from './observability';
 import { billingSinks, configLoaded, K } from './config';
 import { shipKeys } from './billingSettlementShip';
 import { debitScope, meterPrice, recordCharge } from './meterCharge';
+import { isBuildProducingOp } from './buildOps';
 
 const METER_ATTEMPTS = 4;
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
@@ -31,7 +42,7 @@ const METER_BACKOFF_MS = [250, 1_000, 4_000];
 export async function meterTemplateBuild(b: {
   commandId: string; op: string; templateId: string;
   orgId: string | null; userId: string | null;
-  pickedAt: Date | null; finishedAt: Date; outcome: 'ready' | 'tenant_fault';
+  pickedAt: Date | null; finishedAt: Date; outcome: 'ready' | 'tenant_fault' | 'cancelled' | 'stalled';
   activeMs?: unknown;
 }): Promise<void> {
   if (!b.orgId || !b.pickedAt) return;
@@ -76,4 +87,40 @@ export async function meterTemplateBuild(b: {
   // Committed. Anything that does not ship now stays in the outbox for the
   // shipper loop.
   if (keys.length) await shipKeys(keys);
+}
+
+// Bill every terminally-stalled template build among the commands the §3.1
+// reaper (hostCommandReaper.ts) just terminalized. A build that hangs until its
+// visibility timeout never reaches the /commands/complete ratify path (the
+// reaper set finished_at, so a late completion is a no-op there), so without
+// this a hang-until-stall loop is free compute on the shared build fleet — the
+// same hole the cancel path had. Each command must carry {id, op, picked_at,
+// payload.templateId}; a non-build command, or one never picked up, is skipped.
+// Wall-clock picked_at→now (no host-reported active window survives the stall).
+// `templates` is global (db/ownership.ts); its org/creator come from dbGlobal.
+// Idempotent on the command id (meterTemplateBuild), so a build the cancel path
+// or a racing completion also metered is never double-billed. Never throws —
+// the reconciler fires it off its sweep.
+export async function meterStalledBuildCommands(
+  cmds: Array<{ id: string; op: string; picked_at: unknown; payload: unknown }>,
+): Promise<void> {
+  const finishedAt = new Date();
+  for (const cmd of cmds) {
+    if (!isBuildProducingOp(cmd.op) || !cmd.picked_at) continue;
+    const templateId = (cmd.payload as { templateId?: string } | null)?.templateId;
+    if (!templateId) continue;
+    try {
+      const rows = await dbGlobal.execute(sql`
+        SELECT org_id, created_by FROM templates WHERE id = ${templateId} LIMIT 1`) as any[];
+      const t = rows[0];
+      if (!t?.org_id) continue;
+      await meterTemplateBuild({
+        commandId: cmd.id, op: cmd.op, templateId,
+        orgId: t.org_id, userId: t.created_by ?? null,
+        pickedAt: new Date(cmd.picked_at as string | number | Date), finishedAt, outcome: 'stalled',
+      });
+    } catch (e: any) {
+      console.error(`[build-billing] stalled build ${cmd.id} not metered: ${e?.message ?? e}`);
+    }
+  }
 }

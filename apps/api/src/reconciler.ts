@@ -1832,6 +1832,14 @@ async function cycle(): Promise<void> {
   }
   if ((stuckCmds as any[]).length) {
     console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
+    // Bill any terminally-stalled template build among them for the CPU it
+    // burned before it was terminalized here — otherwise a hang-until-stall loop
+    // is free compute on the shared build fleet (buildMetering.ts). Off the
+    // sweep; idempotent on the command id, so it never double-bills a build the
+    // cancel path or a racing completion also metered.
+    void import('./buildMetering')
+      .then(({ meterStalledBuildCommands }) => meterStalledBuildCommands(stuckCmds as any[]))
+      .catch((e: any) => console.error(`[build-billing] stalled-build metering failed: ${e?.message ?? e}`));
   }
 
   // (sandbox-state ⇆ cmd-status reconciliation lives in cycle's §1 — see

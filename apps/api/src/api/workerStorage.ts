@@ -20,6 +20,13 @@ import { SERVER_IDLE_TIMEOUT_S } from '../limits';
 import { forgetWorkerList } from './workers';
 import { isOrgTombstoned } from '../orgTombstone';
 import { getOrgSuspension } from '../orgSuspension';
+import { isOverLimit } from '../spendLimits';
+import { isUserOverLimit } from '../userSpendLimits';
+import { billingSinks, configLoaded, K } from '../config';
+import { debitScope, meterPrice, recordCharge } from '../meterCharge';
+import { shipKeys } from '../billingSettlementShip';
+import { db } from '../db/client';
+import { ulid } from 'ulid';
 
 const XML_RESPONSE_MAX = 8 << 20;
 const SMALL_BODY_MAX = 1 << 20;
@@ -117,6 +124,18 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
   // for. Anything else is a misconfiguration or a probe; both are denied alike.
   if (!target || target.worker !== grant.worker) return denied();
   if (!(await grantIsLive(grant))) return denied();
+  // Over the hard spend limit → refuse WRITES. A minted credential lives up to
+  // 12h and bypasses the /v1 spend gate (this endpoint is mounted before it in
+  // server.ts), so without this a capped org keeps storing bytes through a
+  // credential minted before it hit the limit. Mirrors that gate: reads, HEAD,
+  // LIST and a DeleteObjects (?delete) — which only FREES storage — stay open;
+  // a PUT or a non-delete POST (an upload) is refused. isOverLimit /
+  // isUserOverLimit are the same in-process gates server.ts calls, fail-OPEN on
+  // an unknown org. Tombstone + suspension are already re-checked in grantIsLive.
+  if ((req.method === 'PUT' || (req.method === 'POST' && !url.searchParams.has('delete')))
+      && (isOverLimit(grant.orgId) || (grant.userId != null && isUserOverLimit(grant.orgId, grant.userId)))) {
+    return s3Error(403, 'AccessDenied', 'usage limit reached — raise it under Billing or wait for the period to reset');
+  }
   const cfg = s3Cfg();
   if (!cfg) return s3Error(503, 'ServiceUnavailable', 'object storage is not configured');
 
@@ -225,6 +244,22 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
 
     if (upstream.ok && seen) await onDeployWrite(grant, target.key, seen);
 
+    // Meter the bytes a PUT stored. Worker object storage was entirely unmetered
+    // (0 worker% billing_events on dev, 2026-10-23): a credentialed org could
+    // write unlimited bytes for free. Priced per GiB, free by default
+    // (pricing.worker_storage_gib_micros = 0 → recorded, not charged), so stock
+    // celld deploys are unaffected. content-length is the object size the gateway
+    // forwarded (set above for every PUT). Reads are egress, a separate meter;
+    // only a stored object is counted here. Fire-and-forget off the response
+    // path, like the build meter — a metering slip must not fail a deploy.
+    if (upstream.ok && req.method === 'PUT' && scopedKey) {
+      const stored = Number(headers.get('content-length') ?? NaN);
+      if (Number.isFinite(stored) && stored > 0) {
+        void meterWorkerStoragePut(grant, stored).catch((e: any) =>
+          console.warn(`[worker-storage] metering ${scopedKey} for ${grant.orgId}/${grant.worker} failed: ${e?.message ?? e}`));
+      }
+    }
+
     if (isProtocolXml(target.key, q, upstream.status, upstream.headers.get('content-type'))) {
       const lease = await acquireBodyBudget(XML_RESPONSE_MAX).catch(() => null);
       if (!lease) { await upstream.body?.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
@@ -313,6 +348,34 @@ async function onDeployWrite(grant: WorkerStorageGrant, key: string, body: Uint8
     // line must not turn that into a failure the caller would retry.
     console.warn(`[worker-storage] post-write bookkeeping for ${grant.orgId}/${grant.worker} ${key} failed: ${e?.message}`);
   }
+}
+
+// Record one worker-storage PUT's bytes through the shared meter pipeline
+// (meterCharge.ts) — the same path egress / template-build / snapshot use, no
+// new billing system. Priced per GiB via pricing.worker_storage_gib_micros
+// (default 0: the billing_events usage row is still written, but recordCharge
+// debits nothing at price 0, so default deploys see no charge). A unique ulid
+// key per write, since each stored object is its own billable event (a
+// re-upload of the same key is new bytes written). Best-effort: metering guards
+// on configLoaded()/sinks.metering exactly like the other meters, and the caller
+// runs this off the response path.
+async function meterWorkerStoragePut(grant: WorkerStorageGrant, bytes: number): Promise<void> {
+  if (!(bytes > 0)) return;
+  if (!configLoaded()) return;
+  const sinks = billingSinks();
+  if (!sinks.metering) return;
+  const charge = {
+    key: `worker-storage:${grant.orgId}:${grant.worker}:${ulid()}`,
+    meter: 'worker_storage' as const, kind: 'worker_storage' as const,
+    orgId: grant.orgId, userId: grant.userId ?? null, sandboxId: null,
+    eventType: 'worker.storage', sizeClass: 'worker_storage_bytes',
+    quantity: bytes, unitPriceMicros: meterPrice(K.WORKER_STORAGE_PRICE), ts: new Date(),
+    metadata: { worker: grant.worker },
+  };
+  const enforced = await debitScope([charge.orgId], 'worker-storage-billing');
+  const keys = await db.transaction((tx) => recordCharge(tx, charge,
+    { enforced: enforced(charge.orgId), accumulators: sinks.accumulators }));
+  if (keys.length) await shipKeys(keys);
 }
 
 // `celld deploy` PUTs a container image as ONE object (the Sandbox SDK's is a

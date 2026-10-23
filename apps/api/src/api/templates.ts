@@ -21,6 +21,8 @@ import { orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { creditGateBlockReason } from '../billingGate';
+import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
@@ -175,6 +177,29 @@ export async function pickHealthyBuildHost(
       + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
   }
   return stale;
+}
+
+// Prepaid-credit gate for a build path, mirroring native create
+// (api/sandboxes.ts): a build runs podman on the shared build fleet, so an org
+// that may not start new compute must not start a build either. The /v1 spend
+// gate (server.ts) already refuses a POST from a tombstoned/suspended/over-limit
+// org before the handler runs; this adds the one check it does NOT make — the
+// prepaid-credit balance — so an ENFORCED org with a $0/negative balance can't
+// get a free build in front of the 402 it would hit on create. When enforcement
+// is off (the shipped default) creditGateBlockReason returns null for balance,
+// so high-volume builders on default settings are unaffected (they still meter).
+// Admin builds (cluster-wide/global images) are exempt, like create. Returns a
+// Response to short-circuit, or null to proceed. Kept here, not only in the
+// middleware, so a future non-/v1 build caller inherits the same floor.
+async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | null> {
+  if (auth.role === 'admin') return null;
+  const reason = await creditGateBlockReason(auth.orgId);
+  if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+  if (reason === 'insufficient_credits') {
+    return c.json({ error: 'insufficient credits — add credits to build templates', code: 'insufficient_credits' }, 402);
+  }
+  return null;
 }
 
 // Shared prelude for every base-template build path: size cap + cheap collision
@@ -867,6 +892,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //     is auto-discovered if entrypoint is omitted (see template-from-docker.sh).
   .post('/from-image', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -994,6 +1021,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // existing template-from-docker.sh script.
   .post('/from-spec', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
@@ -1097,6 +1126,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // express as inline from-spec steps (large baked binaries).
   .post('/from-build', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1185,6 +1216,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Powers apps' `source:{kind:'git'}` but is a general template primitive.
   .post('/from-git', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1575,7 +1608,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // terminal (host lost / visibility timeout) has no live command — we still flip
     // the template to failed so it's deletable (parity with DELETE's escape hatch).
     const live = await db.execute(sqlExpr`
-      SELECT id, host_id FROM host_commands
+      SELECT id, host_id, op, picked_at FROM host_commands
        WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
          AND payload->>'templateId' = ${id}
          AND status IN ('pending', 'in_progress')
@@ -1596,7 +1629,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            SET status = 'failed', finished_at = NOW(),
                error_message = 'cancelled by user'
          WHERE id = ${cmd.id} AND finished_at IS NULL
-         RETURNING host_id`) as any[];
+         RETURNING host_id, picked_at`) as any[];
       // Signal the host to SIGKILL the running build pgroup for this template.
       const hostId = term[0]?.host_id ?? cmd.host_id ?? tpl.hostId;
       if (hostId) {
@@ -1605,6 +1638,26 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           op: 'template.build_cancel',
           payload: { templateId: id },
         });
+      }
+      // Bill the CPU the build already burned before the SIGKILL. Without this,
+      // a start→cancel loop is unmetered free compute on the shared build fleet:
+      // the /commands/complete ratify path (hosts.ts) only meters ready /
+      // tenant-fault builds, and the finished_at we just set makes a late
+      // completion a no-op there. Only when WE won the terminalize race (term has
+      // a row) and the build had actually been picked up (picked_at set — a
+      // never-claimed 'pending' build burned nothing). Wall-clock picked_at→now;
+      // no host-reported active window survives the kill, so wall-clock stands,
+      // exactly as it does for an agent too old to report one. Idempotent on the
+      // command id, so a concurrent ratify/stall meter never double-bills. Fired
+      // off the response path (like ratify) — a metering slip must not fail a
+      // cancel the user asked for.
+      const pickedAt = term[0]?.picked_at ? new Date(term[0].picked_at) : null;
+      if (term.length && pickedAt) {
+        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
+          commandId: cmd.id, op: cmd.op, templateId: id,
+          orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
+          pickedAt, finishedAt: new Date(), outcome: 'cancelled',
+        })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
       }
     }
     // Flip the template to failed with a cancel note so it's now deletable. Guard

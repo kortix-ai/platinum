@@ -3109,6 +3109,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (raw.template) {
         return c.json({ error: 'pass either `template` or `image`, not both' }, 400);
       }
+      // Credit gate BEFORE the inline-image build. resolveImageSpecToTemplate
+      // runs podman on the shared build fleet, and this handler's own credit
+      // gate (creditGateBlockReason, further down pre-tx) fires only AFTER the
+      // build has already burned CPU — so an ENFORCED org at a $0/negative
+      // balance could get a free inline build in front of the 402. Gate here
+      // too, mirroring the dedicated build endpoints (api/templates.ts
+      // buildCreditGate). Tombstone/suspension/over-limit are already refused by
+      // the /v1 spend gate (server.ts) before this handler runs; this adds the
+      // balance check it does not make. Enforcement off (default) → null → the
+      // build proceeds and is metered, so default-settings callers are unchanged.
+      if (auth.role !== 'admin') {
+        const reason = await creditGateBlockReason(auth.orgId);
+        if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+        if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+        if (reason === 'insufficient_credits') {
+          return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
+        }
+      }
       const { resolveImageSpecToTemplate } = await import('./templates');
       try {
         const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);

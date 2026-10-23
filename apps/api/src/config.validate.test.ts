@@ -306,11 +306,12 @@ describe('the validation hook itself', () => {
       // template is taken to stage. Anything that is not a kernel version would
       // fence every host off from every legacy template.
       'placement.unreported_guest_kernel',
-      // The egress, template build and snapshot prices: operator settings with
-      // the whole-µ$ validator every price carries.
+      // The egress, template build, snapshot and worker-storage prices: operator
+      // settings with the whole-µ$ validator every price carries.
       'pricing.egress_gib_micros',
       'pricing.snapshot_gib_hour_micros',
       'pricing.template_build_minute_micros',
+      'pricing.worker_storage_gib_micros',
       // The other prices, packs, the custom amount, the tier ladder/mode, the metering
       // source and the stale-gate policy are BILLING_POLICY constants now: not
       // in the registry, and checked against their validators below instead.
