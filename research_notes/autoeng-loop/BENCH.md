@@ -59,6 +59,25 @@ qualification and measured Production impact explicit. A verified
 Development deployment is not Production impact, and a local component
 improvement does not repair unrelated historical failures.
 
+### Rejected cold Worker inventory experiment
+
+The [paired result](improvement-evidence/2026-10-23-worker-inventory-result.json)
+retains the source snapshots, 144 target timings and 5,880 competing-load
+cycles. All six admitted cohorts passed exact-row, byte, metadata, delivery
+and cleanup gates. The rolling-reader candidate was removed:
+
+| Scoped p95, ms | Reference | Rejected candidate | Acceptance |
+| --- | ---: | ---: | --- |
+| Cold inventory component | 612.435 | 639.442 | At least 5% lower |
+| Competing storage/DB cycle | 63.793 | 184.284 | At most 81.741 |
+
+The score is null. This is not HTTP latency, a statistical WIN or fleet
+qualification. Both rejected generator configurations remain in the
+versioned plans: late delivery and exhausted slots never earned timing
+credit. The admitted setup preserves the offered rate and byte count,
+preallocates sufficient independent slots, and verifies fresh payload
+revisions without relaxing the original delivery deadline.
+
 ## The eval: one exam, any candidate, one leaderboard
 
 Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its own exam).
