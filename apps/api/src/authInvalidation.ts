@@ -79,9 +79,9 @@ const ALERT_AFTER_MS = 30_000;
  * `tx` is the transaction (or handle) that wrote the revoke. Keys are
  * authCacheKey.* strings — never a credential. The table is global, like
  * api_keys: inside a dbGlobal transaction it lands in the home database with
- * the revoke; inside one of the MIXED regional transactions (host and cache
- * node revokes, ownership.lint.test.ts TX_ALLOWLIST) it fails exactly where the
- * api_keys write beside it already does, so it changes no region's behaviour.
+ * the revoke. The host and cache-node revokes, whose rows are regional, reach
+ * it through inGlobalHalf (db/global.ts), which is that same dbGlobal
+ * transaction on a regional control plane and the caller's own one elsewhere.
  */
 export async function recordAuthInvalidations(tx: any, keys: Iterable<string>): Promise<void> {
   const unique = [...new Set(keys)].filter((k) => k.length > 0);

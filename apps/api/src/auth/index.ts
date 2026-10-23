@@ -18,7 +18,15 @@ import { BASE_ERROR_CODES } from 'better-auth';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+// The identity tables Better Auth and the hooks below write (bauth_user,
+// _session, _account, _verification, _organization, _member, _invitation,
+// _oauth_client) are GLOBAL (db/ownership.ts), and so is org_tombstones:
+// writes go home through dbGlobal, reads stay on db. On a regional control
+// plane db is a read-only copy of them, and sign-in, sign-up, the day-old
+// session refresh inside getSession, org and member changes and org delete all
+// died there with 42501 (auth.betterauth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
+import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -179,7 +187,10 @@ async function softDeleteOrganization(
   organization: { id: string; name?: string | null },
   actor: { id: string; email?: string | null },
 ): Promise<void> {
-  await db.execute(sql`
+  // org_tombstones is GLOBAL (db/ownership.ts), and /api/auth/organization/delete
+  // is served by every control plane, a regional one included: the tombstone
+  // goes home through dbGlobal (auth.betterauth.regional.int.test.ts).
+  await dbGlobal.execute(sql`
     INSERT INTO org_tombstones (org_id, name, email, deleted_at, deleted_by, reason)
     VALUES (
       ${organization.id},
@@ -257,7 +268,7 @@ async function oauthOrganizationForSession(
     .from(schema.bauthMember).where(eq(schema.bauthMember.userId, userId)).limit(1);
   if (!membership) return undefined;
   if (typeof session?.id === 'string') {
-    await db.update(schema.bauthSession)
+    await dbGlobal.update(schema.bauthSession)
       .set({ activeOrganizationId: membership.organizationId, updatedAt: new Date() })
       .where(eq(schema.bauthSession.id, session.id));
   }
@@ -278,7 +289,16 @@ export const auth = betterAuth({
   // FAILED_TO_GET_SESSION and drops the original — SQLSTATE and all — which
   // reaches auth.ts looking exactly like "no such credential" and signs every
   // dashboard user out for the duration. See dbAdapterInfra.ts.
-  database: surfaceInfrastructureFailures(drizzleAdapter(db, {
+  //
+  // The handle routes by table owner (db/globalWrites.ts): reads on `db`,
+  // writes to global tables through `dbGlobal`. The adapter was handed `db`
+  // alone, so on us-east every Better Auth write hit the read-only copy — and
+  // not only for clients of /api/auth there: authenticate() resolves sessions
+  // through getSession, which UPDATEs a day-old session, and a forwarded
+  // dashboard request was answered 401 on exactly that (us-east CP journal,
+  // 2026-10-10 08:40:58, "permission denied for table bauth_session"). One
+  // database: routeGlobalWrites returns `db` itself, so nothing changes.
+  database: surfaceInfrastructureFailures(drizzleAdapter(routeGlobalWrites(db, dbGlobal), {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
@@ -474,10 +494,13 @@ export const auth = betterAuth({
             // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
             // a hand-made org, so every org a user created was mislabelled
             // PERSONAL. A fact this cheap to store should never be guessed.
-            await db.insert(schema.bauthOrganization).values({
+            // GLOBAL tables (db/ownership.ts) — through dbGlobal. This hook
+            // swallows its own failure, so on a regional control plane a
+            // sign-up used to succeed with no org at all.
+            await dbGlobal.insert(schema.bauthOrganization).values({
               id: orgId, name: orgName, slug, metadata: { personal: true },
             });
-            await db.insert(schema.bauthMember).values({
+            await dbGlobal.insert(schema.bauthMember).values({
               id: `mem_${ulid()}`,
               organizationId: orgId,
               userId: user.id,
@@ -487,7 +510,7 @@ export const auth = betterAuth({
             // points at the new personal org. Better Auth's org plugin
             // resolves activeOrg lazily otherwise; this avoids a null
             // window for the very first request after sign-up.
-            await db.update(schema.bauthSession)
+            await dbGlobal.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
             // One-time trial credit so the first spawn isn't 402'd when
