@@ -48,6 +48,18 @@ storage protocol repairs, cancellation-oracle fix and executable Worker load
 flow. Its [release proof](improvement-evidence/2026-10-23-worker-load-release.json)
 records canonical PR/main checks, both exact-source Development nodes and
 fresh public plus authenticated smoke. None invents a speedup.
+The nineteenth entry records PR #1916's sparse live Worker-association index,
+with unchanged query semantics. Its [release proof](improvement-evidence/2026-10-23-worker-index-release.json)
+retains 30/30 PR and 17/17 actual-main green contexts, both exact-source Dev
+control planes, and the source-only reader/browser/cleanup receipts.
+The governing V3 raw evidence retains 4,000 exact HTTP checks and 800 separate
+RETURNING/SELECT mutation checks at fixed 100 HTTP/s and 20 mutations/s.
+Matched scheduled-arrival p95 pairs are A1/B1 5594.071708/5.543275999999423 ms
+and A2/B2 5550.683331/5.515282999999727 ms, not a pooled primary.
+This is owned local HTTP/DB scope with warm storage-list cache and fixture AuthCtx,
+not public auth/rate-limit, guest, fleet, global-score or Production qualification.
+V1/V2 remain unaccepted; all raw receipts remain. Darwin native Bun 1.4.2's
+framing limitation remains unresolved, and frozen C8 is unchanged.
 
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
