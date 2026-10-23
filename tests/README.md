@@ -263,7 +263,7 @@ Read-only replay of existing suite receipts is a separate evidence tier; neither
 it nor the native Giga stress matrix retroactively certifies a new exam's live
 noise model.
 
-### SQLite guarded synchronization
+### Guarded volume synchronization
 
 `host-reliability` and CI's Linux host-agent Go suite exercise real SQLite
 database/sidecar preservation. Holder discovery avoids anonymous/socket/pipe
@@ -272,6 +272,13 @@ Incomplete inventory remains `HELD`, never permission to replace the database.
 Regressions cover held hard-linked database inodes, stalled inventory, preserved
 bytes, staging cleanup and a later healthy retry. The direct Linux script smoke
 does not replace live QA volume/mount evidence.
+
+The same suite runs `internal/volseq`: real-file regressions cover incoming puts,
+removals and linked-commit relabels at four observed-write boundaries: debounce,
+snapshot read, ownership RPC and snapshot publication during that RPC. They
+preserve size/mtime, verify the local bytes and outgoing base, and reject a later
+update based on a falsely accepted relabel. These Linux component checks do not
+replace live volume entitlement, guest-mount or fleet evidence.
 
 
 ### Cross-client live regression gate
