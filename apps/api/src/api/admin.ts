@@ -1576,6 +1576,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(rows as any[]));
   })
 
+  // Workers: each one's cells as celld reports them, worst first (cellStates.ts).
+  // ?org=&worker= adds that Worker's every cell.
+  .get('/workers.json', async (c) => {
+    const org = c.req.query('org');
+    const { listWorkers } = await import('../cellStates');
+    return c.json(await listWorkers(org ? { orgId: org, worker: c.req.query('worker') ?? '' } : undefined));
+  })
+
   // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.
   .get('/metrics.json', async (c) => {
     const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
