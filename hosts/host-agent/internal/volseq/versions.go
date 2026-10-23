@@ -106,11 +106,40 @@ func (t *Versions) Get(p string) (Version, bool) {
 	return r.Version, true
 }
 
+// watch reserves a generation even for an uncached path. A forget, eviction
+// or replacement must invalidate a decision made before a blocking Adopt.
+func (t *Versions) watch(p string) (Version, uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.m[p]
+	if r == nil {
+		t.clock++
+		r = &versionRec{Version: Version{Unknown: true}, at: t.clock}
+		t.m[p] = r
+		if len(t.m) > maxVersions {
+			t.evictLocked()
+		}
+	}
+	return r.Version, r.at
+}
+
+func (t *Versions) unchanged(p string, generation uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.m[p]
+	return r != nil && r.at == generation
+}
+
 func (t *Versions) Set(p string, v Version) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.clock++
-	t.m[p] = &versionRec{Version: v, at: t.clock}
+	r := t.m[p]
+	if r == nil {
+		r = &versionRec{}
+		t.m[p] = r
+	}
+	r.Version, r.at = v, t.clock
 	if len(t.m) > maxVersions {
 		t.evictLocked()
 	}

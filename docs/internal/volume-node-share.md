@@ -645,10 +645,20 @@ database or one of its sidecars, `.git`, and a file that is still open after
   change is not streamed.
 - Flushes serialize filesystem snapshots through queue publication. An older,
   paused read cannot queue after a newer read or break its base-version chain.
-  Guest change notes still take only the short state lock, never the I/O lock.
+  Guest notes do not wait for snapshot reads or remote ownership RPCs.
 - A guest note resnapshots regular-file bytes even if inode, size and mtime
   match the previous version. A same-size rewrite within one timestamp tick,
   or an in-place tool restoring mtime, must not disappear behind cached metadata.
+- Incoming copies, removals and linked-commit relabels leave a reported guest
+  change alone while it is debounced or being snapshotted. The applier uses that
+  replica's producer and shared version table, not a separately wired table.
+- A per-path generation is checked again after the ownership RPC. A snapshot
+  published during that RPC invalidates the earlier decision even when size
+  and mtime match. The short producer state lock covers the final guarded
+  metadata operation and version publication, not the RPC or file snapshot.
+- Resident version records are reused under the table's mutex; every update
+  still advances its generation. Forgetting, evicting or recreating a watched
+  path invalidates an older placement decision.
 - Ops are keyed by (replica, epoch, boot, clientSeq) and stay queued until the
   control plane acknowledges them.
 
@@ -789,6 +799,27 @@ The host's share of a cross-node change on the runner's ext4 disk went from
 The current opt-in benchmark verifies all 300 destination payloads byte-for-byte
 before reporting p50/p90/p95/p99/max. It measures the local host component,
 not network, control-plane, guest, or fleet latency; one wrong payload fails it.
+
+The version-table update was measured separately at 20,000 offered updates/s,
+with four concurrent readers, 512 resident paths and 4,096 varying complete
+versions. A/B/B/A arms each acknowledged and validated 60,000 updates, checked
+every concurrent reader snapshot and every final path, and dropped no updates.
+Allocation is the primary component objective; service p95 is a pooled local
+observation, not a statistical API/VM/fleet WIN.
+
+| Component measurement | Reference | Reused resident records |
+|---|---:|---:|
+| Allocated bytes / validated update | 128.2155 | 0.2428 |
+| Version update + exact readback service p95 (ns) | 875 | 666 |
+
+The small residual allocation includes runtime bookkeeping; this is not a claim
+of zero allocation for the whole producer. A separate real-HTTP/file pressure
+cohort checked all twelve put/removal/relabel timing transitions, retained every
+local byte and handoff base, and drained both tenants' queues. A no-acknowledgement
+cohort that filled the bounded queue was rejected, not relabelled as passing;
+the valid fixture persisted and validated operations before acknowledging them.
+These fixtures do not qualify live vold, guests or the eight required fleet loads.
+
 
 **The commit hold.** The tail stayed after the fsync went (cross p99 212–352
 ms; single-entry pushes taking 105–456 ms, one 2.5 s). The cause was the

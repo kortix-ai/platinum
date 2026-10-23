@@ -89,11 +89,12 @@ type ProducerStats struct {
 type Producer struct {
 	cfg ProducerConfig
 	// Timer.Reset may start another callback before its previous one returns.
-	// Serialize snapshots through queue publication, without blocking Note on I/O.
+	// Serialize snapshots through queue publication, without blocking Note on reads.
 	flushMu sync.Mutex
 
 	mu      sync.Mutex
 	dirty   map[string]time.Time // path -> first noted since its last read
+	reading map[string]time.Time // notes currently being snapshotted
 	busy    map[string]time.Time // path -> first found busy
 	unknown map[string]time.Time // path -> when its version was lost
 	queue   []Op
@@ -139,6 +140,28 @@ func (p *Producer) Note(rel string) {
 	p.armLocked(wait)
 }
 
+func (p *Producer) hasPendingChange(rel string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, dirty := p.dirty[rel]
+	_, reading := p.reading[rel]
+	return p.closed || dirty || reading
+}
+
+// No remote RPC or snapshot read belongs in apply: only the guarded local
+// placement and its version publication. Note cannot complete between the
+// final freshness check and that placement.
+func (p *Producer) applyUnchanged(rel string, generation uint64, apply func() (bool, error)) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, dirty := p.dirty[rel]
+	_, reading := p.reading[rel]
+	if p.closed || dirty || reading || !p.cfg.Versions.unchanged(rel, generation) {
+		return false, nil
+	}
+	return apply()
+}
+
 func (p *Producer) armLocked(d time.Duration) {
 	if p.timer == nil {
 		p.timer = time.AfterFunc(d, p.Flush)
@@ -162,6 +185,7 @@ func (p *Producer) Flush() {
 		paths = append(paths, k)
 	}
 	dirty := p.dirty
+	p.reading = dirty
 	p.dirty = map[string]time.Time{}
 	p.first = time.Time{}
 	p.mu.Unlock()
@@ -170,6 +194,7 @@ func (p *Producer) Flush() {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.reading = nil
 	if p.closed {
 		return
 	}

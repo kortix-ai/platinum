@@ -290,7 +290,7 @@ func (h *volSeqHost) start(ri vold.ReplicaInfo) {
 		Logf: log.Printf,
 	})
 	r.app = volseq.NewApplier(volseq.ApplierConfig{
-		ReplicaID: r.id, CursorKey: r.cursorKey(), FS: fs, Versions: r.ver, Target: volSeqTarget{r}, Cursors: h.cursors, Logf: log.Printf,
+		ReplicaID: r.id, CursorKey: r.cursorKey(), FS: fs, Producer: r.prod, Target: volSeqTarget{r}, Cursors: h.cursors, Logf: log.Printf,
 		Read: func(ctx context.Context, after int64) ([]volseq.Entry, int64, bool, error) {
 			entries, last, more, err := volReadDriveLog(ctx, r.id, after)
 			if err != nil {

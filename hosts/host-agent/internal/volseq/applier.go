@@ -27,8 +27,8 @@ type Record struct {
 
 // Target is the host an applier writes through.
 type Target interface {
-	// Begin takes the replica's file gate for paths (a sync of the replica
-	// leaves them alone) and holds its commits; end releases both.
+	// Begin marks paths as touched and holds commits. It does not serialize
+	// guest writes; the producer fences reported changes at placement.
 	Begin(ctx context.Context, paths []string) (end func(), err error)
 	// Adopt records copies with vold, before they are renamed into place.
 	Adopt(ctx context.Context, recs []Record) error
@@ -61,17 +61,19 @@ type ApplierConfig struct {
 	// epoch is back at its commit, and starts its cursor afresh.
 	CursorKey string
 	FS        FS
-	Versions  *Versions
-	Target    Target
-	Cursors   Cursors
-	Read      Reader
-	Logf      func(format string, args ...any)
+	// Producer supplies this replica's observed-change fence and version table.
+	Producer *Producer
+	Target   Target
+	Cursors  Cursors
+	Read     Reader
+	Logf     func(format string, args ...any)
 }
 
 // Applier applies the stream into one replica, in seq order.
 type Applier struct {
-	cfg ApplierConfig
-	mu  sync.Mutex // one push at a time
+	cfg      ApplierConfig
+	versions *Versions
+	mu       sync.Mutex // one push at a time
 }
 
 func NewApplier(cfg ApplierConfig) *Applier {
@@ -81,7 +83,7 @@ func NewApplier(cfg ApplierConfig) *Applier {
 	if cfg.CursorKey == "" {
 		cfg.CursorKey = cfg.ReplicaID
 	}
-	return &Applier{cfg: cfg}
+	return &Applier{cfg: cfg, versions: cfg.Producer.cfg.Versions}
 }
 
 // Cursor is the last seq this replica has applied (or decided to leave).
@@ -181,22 +183,27 @@ const (
 // local is what the replica holds at a path: the object, and the version
 // it is (known false: nothing this host can vouch for).
 type local struct {
-	st    Stat
-	ver   Version
-	known bool
+	st         Stat
+	ver        Version
+	known      bool
+	generation uint64
 }
 
 func (a *Applier) localOf(p string) (local, error) {
+	if a.cfg.Producer.hasPendingChange(p) {
+		return local{}, nil
+	}
 	st, err := a.cfg.FS.Lstat(p)
 	if err != nil {
 		return local{}, err
 	}
-	if v, ok := a.cfg.Versions.Get(p); ok && !v.Unknown {
+	v, generation := a.versions.watch(p)
+	if !v.Unknown {
 		switch {
 		case v.Gone && !st.Exists:
-			return local{st: st, ver: v, known: true}, nil
+			return local{st: st, ver: v, known: true, generation: generation}, nil
 		case !v.Gone && st.Exists && (v.At.Same(st) || v.Dir && st.IsDir() && v.At.Ino == st.Ino):
-			return local{st: st, ver: v, known: true}, nil
+			return local{st: st, ver: v, known: true, generation: generation}, nil
 		}
 	}
 	vid, known := a.cfg.Target.Base(p, st)
@@ -204,9 +211,9 @@ func (a *Applier) localOf(p string) (local, error) {
 		return local{st: st}, nil
 	}
 	if vid == "" {
-		return local{st: st, ver: Version{Gone: true}, known: !st.Exists}, nil
+		return local{st: st, ver: Version{Gone: true}, known: !st.Exists, generation: generation}, nil
 	}
-	return local{st: st, ver: Version{Vid: vid, Dir: st.IsDir(), At: st}, known: st.Exists}, nil
+	return local{st: st, ver: Version{Vid: vid, Dir: st.IsDir(), At: st}, known: st.Exists, generation: generation}, nil
 }
 
 // judge decides one entry against what is here.
@@ -330,6 +337,7 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 	var plan []*planned
 	var recs []Record
 	var relabels []Record
+	var relabelGenerations []uint64
 	now := time.Now()
 	defer func() {
 		for _, p := range plan {
@@ -364,6 +372,7 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 		case vRelabel:
 			r := Record{Path: e.Path, Vid: e.Vid, Size: l.st.Size, MtimeMs: ms(l.st.MtimeNs), Ino: l.st.Ino, At: l.st}
 			relabels = append(relabels, r)
+			relabelGenerations = append(relabelGenerations, l.generation)
 			continue
 		}
 		p := &planned{e: e, l: l}
@@ -394,12 +403,23 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 		if err := a.cfg.Target.Adopt(ctx, relabels); err != nil {
 			return changed, fmt.Errorf("volseq: record relabelled copies: %w", err)
 		}
-		for _, r := range relabels {
-			old, _ := a.cfg.Versions.Get(r.Path)
-			a.cfg.Versions.Set(r.Path, Version{Vid: r.Vid, Alias: old.base(), At: r.At})
+		placed := relabels[:0]
+		for i, r := range relabels {
+			ok, _ := a.cfg.Producer.applyUnchanged(r.Path, relabelGenerations[i], func() (bool, error) {
+				old, _ := a.versions.Get(r.Path)
+				a.versions.Set(r.Path, Version{Vid: r.Vid, Alias: old.base(), At: r.At})
+				return true, nil
+			})
+			if !ok {
+				resp.Kept++
+				continue
+			}
 			resp.Applied++
+			placed = append(placed, r)
 		}
-		a.cfg.Target.Placed(ctx, relabels)
+		if len(placed) > 0 {
+			a.cfg.Target.Placed(ctx, placed)
+		}
 	}
 	if len(plan) == 0 {
 		return changed, nil
@@ -415,35 +435,38 @@ func (a *Applier) step(ctx context.Context, entries []Entry, resp *PushResp) (ch
 	var placed []Record
 	for _, p := range plan {
 		e := p.e
-		var ok bool
-		var err error
-		switch e.Op {
-		case "put":
-			tr := time.Now()
-			ok, err = a.cfg.FS.RenameOver(p.tmp, e.Path, p.l.st)
-			StagesOf(ctx).Add("rename", tr)
-			p.tmp = ""
-			if ok {
-				a.cfg.Versions.Set(e.Path, Version{Vid: e.Vid, At: p.tmpS})
+		ok, err := a.cfg.Producer.applyUnchanged(e.Path, p.l.generation, func() (bool, error) {
+			var ok bool
+			var err error
+			switch e.Op {
+			case "put":
+				tr := time.Now()
+				ok, err = a.cfg.FS.RenameOver(p.tmp, e.Path, p.l.st)
+				StagesOf(ctx).Add("rename", tr)
+				p.tmp = ""
+				if ok {
+					a.versions.Set(e.Path, Version{Vid: e.Vid, At: p.tmpS})
+				}
+			case "del":
+				ok, err = a.cfg.FS.Unlink(e.Path, p.l.st)
+				if ok {
+					a.versions.Set(e.Path, Version{Gone: true, Vid: e.BaseVid})
+				}
+			case "mkdir":
+				var st Stat
+				ok, st, err = a.cfg.FS.Mkdir(e.Path, Meta{Mode: e.Mode, UID: e.UID, GID: e.GID, MtimeNs: e.MtimeNs})
+				if ok {
+					p.rec.Pending, p.rec.Ino, p.rec.At = false, st.Ino, st
+					a.versions.Set(e.Path, Version{Vid: e.Vid, Dir: true, At: st})
+				}
+			case "rmdir":
+				ok, err = a.cfg.FS.Rmdir(e.Path, p.l.st)
+				if ok {
+					a.versions.Set(e.Path, Version{Gone: true, Vid: e.BaseVid, Dir: true})
+				}
 			}
-		case "del":
-			ok, err = a.cfg.FS.Unlink(e.Path, p.l.st)
-			if ok {
-				a.cfg.Versions.Set(e.Path, Version{Gone: true, Vid: e.BaseVid})
-			}
-		case "mkdir":
-			var st Stat
-			ok, st, err = a.cfg.FS.Mkdir(e.Path, Meta{Mode: e.Mode, UID: e.UID, GID: e.GID, MtimeNs: e.MtimeNs})
-			if ok {
-				p.rec.Pending, p.rec.Ino, p.rec.At = false, st.Ino, st
-				a.cfg.Versions.Set(e.Path, Version{Vid: e.Vid, Dir: true, At: st})
-			}
-		case "rmdir":
-			ok, err = a.cfg.FS.Rmdir(e.Path, p.l.st)
-			if ok {
-				a.cfg.Versions.Set(e.Path, Version{Gone: true, Vid: e.BaseVid, Dir: true})
-			}
-		}
+			return ok, err
+		})
 		if err != nil {
 			a.cfg.Logf("[volseq] %s: %s %s: %v", a.cfg.ReplicaID, e.Op, e.Path, err)
 		}
