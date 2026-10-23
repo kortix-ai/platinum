@@ -31,6 +31,13 @@ need a migrated database, and host tests need Linux capabilities.
     from the corrected clock without negative token debt. The preview protocol
     and token-bucket regressions use local servers/injected clocks, not fleet
     certification.
+12. Native HTTP streaming needs its own correctness control, not just a runtime
+    floor. `bunRuntime.stream.test.ts` uses two competing processes and four
+    concurrent 64 MiB downloads per wave, with no retries. Local Darwin arm64
+    runs captured `InvalidHTTPResponse` on Bun 1.4.2; independent Node wire
+    inspection found malformed chunk framing on 1.4.3 and 1.4.4. This is an
+    unresolved runtime qualification failure, not a passing benchmark. A later
+    green sample cannot erase it or justify a runtime upgrade.
 
 ## Running everything against a region
 
