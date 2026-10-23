@@ -366,6 +366,21 @@
       ]
     },
     {
+      "id": "workers",
+      "name": "Worker deployment and storage",
+      "description": "Worker upload, activation and owned object-storage lifecycle.",
+      "flow_refs": ["worker-deploy", "worker-storage"],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": [
+        "Local CLI, PostgreSQL and MinIO checks do not certify a live celld rollout or under-load Worker oracle."
+      ]
+    },
+    {
       "id": "apps-git",
       "name": "Apps and Git integrations",
       "description": "Apps and Git integrations: additive refs to executable registries, never copied commands or run results.",
