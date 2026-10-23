@@ -47,7 +47,7 @@ import { chargeMicros } from '../meterCharge';
 import { recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
 import {
   acquireSlot, routeOrder, selfSteps,
-  costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest,
+  costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
   type InferenceModel, type TokenCounts, type UpstreamRequest,
 } from '../inferenceModels';
 
@@ -586,7 +586,12 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
   const responseId = `chatcmpl-${ulid().toLowerCase()}`;
   const stripUsage = stream && body.stream_options?.include_usage !== true;
   const payload = stream ? { ...body, stream_options: { ...(body.stream_options ?? {}), include_usage: true } } : body;
-  const session = c.req.header('x-platinum-session') || `${auth.orgId}:${auth.userId ?? 'key'}`;
+  // Derive the upstream session server-side from the authenticated orgId so a
+  // tenant cannot set another org's session id: the raw x-platinum-session (or
+  // the per-user default) is namespaced + HMAC'd per (org, client session), so
+  // it stays stable for cache locality within the org but never collides across
+  // orgs and is not tenant-forgeable (inferenceModels.ts upstreamSession).
+  const session = upstreamSession(auth.orgId, c.req.header('x-platinum-session') || (auth.userId ?? 'key'));
   const today = new Date().toISOString().slice(0, 10);
   const signal: AbortSignal = c.req.raw.signal;
   const orgId = auth.orgId;

@@ -218,6 +218,15 @@ export type AuthCtx = {
   // during impersonation carry it in metadata so "who really did this" is
   // answerable per-row, not just by bracketing start/stop events.
   impersonatedBy?: string;
+  // True for a credential resolved from an OAuth-issued resource JWT
+  // (authenticateOAuthAccessToken). Such a credential's '*' is still full
+  // account access EXCEPT for OAUTH_EXCLUDED_SCOPE_RESOURCES (secrets,
+  // inference), which OAuth never grants even under '*' — the consent screen
+  // is the only barrier and client registration is anonymous. Enforced by
+  // passing the exclusion list to scopeAllows (server.ts /v1 gate,
+  // api/secrets.ts hasSecretsUse). Undefined (falsy) for API keys and cookie
+  // sessions, whose '*' stays total — no legacy key changes.
+  oauth?: boolean;
 };
 
 /**
@@ -566,6 +575,9 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
       role: 'org',
       orgRole: membership.role as AuthCtx['orgRole'],
       scopes: platinumScopesFromOAuth(scope),
+      // Marks this '*' (and any future scope) as OAuth-issued: the scope gate
+      // and hasSecretsUse narrow an OAuth '*' away from secrets + inference.
+      oauth: true,
     };
   } catch (e: any) {
     if (process.env.PT_AUTH_DEBUG === '1') console.warn('[oauth] access token rejected:', e?.message);

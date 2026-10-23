@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+
 // The models /v1/inference serves by name, and the upstream chain behind each.
 //
 // A caller names a model ("deepseek-v4.1-flash"); Platinum picks the upstream.
@@ -252,6 +254,33 @@ export function capacitySnapshot(): Array<{ upstream: string } & Load> {
   return [...loads].map(([upstream, l]) => ({ upstream, ...l }));
 }
 export function __resetCapacityForTest(): void { loads.clear(); selfCache = null; }
+
+// Derive the upstream prompt-cache / affinity session id, SERVER-SIDE.
+//
+// The client's `x-platinum-session` (api/inference.ts) rides unverified from
+// the tenant. Forwarded verbatim it became the upstream prompt-cache key
+// (`x-opencode-session` on Zen, upstreamRequest below) AND the affinity key —
+// so one tenant could set another org's session id, colliding on the shared
+// upstream account's prompt cache (a weak cross-tenant cost/timing side channel
+// and a cache-poison nuisance) and steering a conversation onto a chosen box.
+// Deriving it as HMAC(serverKey, orgId + ':' + clientSession) keeps it
+// deterministic per (org, client session) — a conversation still pins to one
+// box and keeps its upstream cache warm (locality) — while making it
+// impossible to forge or to collide across orgs: the orgId comes from the
+// authenticated credential, never the request, and the HMAC also hides the raw
+// client session from the shared upstream vendor. Same root-secret +
+// domain-separation discipline as workerStorage.ts, so every CP node in the
+// fleet derives the same value (a cache hit does not depend on which node ran).
+const DEV_SESSION_ROOT = 'dev-inference-session-root-change-in-production';
+function inferenceSessionKey(): Buffer {
+  const s = process.env.PT_BAUTH_SECRET;
+  if (s) return createHmac('sha256', s).update('platinum/inference-session/v1').digest();
+  if (process.env.PT_PRODUCTION === '1') throw new Error('PT_BAUTH_SECRET is required to derive inference session keys');
+  return createHmac('sha256', DEV_SESSION_ROOT).update('platinum/inference-session/v1').digest();
+}
+export function upstreamSession(orgId: string, clientSession: string): string {
+  return createHmac('sha256', inferenceSessionKey()).update(`${orgId}:${clientSession}`).digest('hex').slice(0, 32);
+}
 
 /** Rendezvous hash: a stable preference of `session` over upstream names. */
 function affinity(session: string, name: string): number {

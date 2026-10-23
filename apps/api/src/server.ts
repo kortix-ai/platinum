@@ -12,7 +12,7 @@ import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -33,6 +33,7 @@ import {
   oauthProviderOpenIdConfigMetadata,
 } from '@better-auth/oauth-provider';
 import {
+  OAUTH_EXCLUDED_SCOPE_RESOURCES,
   OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   oauthConsentRequest,
@@ -1785,7 +1786,7 @@ app.use('/v1/*', async (c: any, next: any) => {
 // (billing/org/admin/audit/key-management) require full access.
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
-  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes)) return next();
   // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
   // to. Its allowlist is hostConfinement (above): a /v1 route that reached
   // this point with a host credential is one confinement admitted — today only
@@ -1795,6 +1796,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // '*' is full access and fast-paths here, so every legacy key (default
+  // ['*']) and cookie session is unaffected. ONE exception: an OAuth-issued
+  // '*' is full account access the user consented to EXCEPT for the resources
+  // OAuth refuses to grant at all (OAUTH_EXCLUDED_SCOPE_RESOURCES: secrets,
+  // inference). Those fall through to the per-resource grading below — where
+  // scopeAllows is handed the exclusion list and denies the '*'. An anonymous,
+  // dynamically registered OAuth client that phished consent to a bare '*'
+  // must not thereby obtain secrets:use (irreversible credential disclosure)
+  // or inference spend. Non-OAuth '*' and account-level routes (resource null)
+  // still fast-path, so there is no behaviour change for them.
+  if (auth.scopes.includes('*')) {
+    const starRes = auth.oauth ? pathToResource(path) : null;
+    if (!(starRes && (OAUTH_EXCLUDED_SCOPE_RESOURCES as readonly string[]).includes(starRes))) return next();
+  }
   // Refuse a path this gate and Hono's router could read differently, BEFORE
   // grading it. The two read different strings (raw pathname here, percent-
   // decoded `getPath` there), so `/v1/sandboxes/sbx_A/%73ecrets` reaches the
@@ -1811,7 +1826,10 @@ app.use('/v1/*', async (c: any, next: any) => {
   }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
-  if (resource && scopeAllows(auth.scopes, resource, action)) {
+  // Only an OAuth '*' reaches here on an excluded resource (carved out of the
+  // fast-path above); the exclusion list makes scopeAllows deny it.
+  const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may
     // it touch THIS sandbox", which needs the row. Anything addressing a

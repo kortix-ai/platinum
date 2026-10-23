@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
+import { upstreamSession } from '../inferenceModels';
 
 type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
@@ -86,7 +87,7 @@ test('the first upstream (Morph) serves under its own model id; the caller sees 
   expect(j.usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
 });
 
-test('Morph 429 fails over to Zen with a strict OpenAI body and the caller session', async () => {
+test('Morph 429 fails over to Zen with a strict OpenAI body and a server-derived session', async () => {
   plan.morph = 429;
   const res = await chat({ model: 'deepseek-v4.1-flash' }, { 'x-platinum-session': 'ses_1' });
   expect(res.status).toBe(200);
@@ -96,8 +97,27 @@ test('Morph 429 fails over to Zen with a strict OpenAI body and the caller sessi
   expect(zen.body.reasoning).toBeUndefined();
   expect(zen.body.reasoning_effort).toBe('high');
   expect(zen.body.messages[0].reasoning_content).toBe('prior');
-  expect(zen.headers.get('x-opencode-session')).toBe('ses_1');
+  // The tenant-supplied session is NOT forwarded verbatim: it is derived
+  // server-side (HMAC, org-namespaced) so a tenant cannot name another org's
+  // upstream prompt-cache key. The derived value is deterministic for this
+  // (org, client session).
+  const upstreamSessionHeader = zen.headers.get('x-opencode-session');
+  expect(upstreamSessionHeader).not.toBe('ses_1');
+  expect(upstreamSessionHeader).toBe(upstreamSession('org_test', 'ses_1'));
   expect(((await res.json()) as any).usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
+});
+
+test('the upstream session is per-(org, client session): stable within an org, disjoint across orgs', () => {
+  // Same org + same client session → identical upstream key (prompt-cache
+  // locality is preserved). Different org, SAME client session → a different
+  // key, so a tenant setting another org's x-platinum-session cannot collide
+  // with it on the shared upstream account.
+  expect(upstreamSession('org_a', 'conv-1')).toBe(upstreamSession('org_a', 'conv-1'));
+  expect(upstreamSession('org_a', 'conv-1')).not.toBe(upstreamSession('org_b', 'conv-1'));
+  // Different client sessions within one org are also disjoint.
+  expect(upstreamSession('org_a', 'conv-1')).not.toBe(upstreamSession('org_a', 'conv-2'));
+  // It is opaque: it never echoes the caller-chosen session string.
+  expect(upstreamSession('org_a', 'conv-1')).not.toContain('conv-1');
 });
 
 test('GLM tries Zen first, then Morph, then the cleared ZDR OpenRouter pool; OpenRouter cost is replaced by Platinum price', async () => {
