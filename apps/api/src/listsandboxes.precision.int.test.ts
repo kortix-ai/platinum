@@ -45,7 +45,9 @@ beforeAll(async () => {
   templateId = await makeTemplate(pg);
   for (const [index, id] of ids.entries()) {
     await makeSandbox(pg, { orgId: id === foreign ? foreignOrg : orgId, templateId }, { id });
-    await pg`UPDATE sandboxes SET created_at=${timestamps[index]}::timestamptz,
+    // Bind as text first: the driver's inferred timestamptz serializer otherwise
+    // converts the string through Date and destroys the precision being tested.
+    await pg`UPDATE sandboxes SET created_at=${timestamps[index]}::text::timestamptz,
       metadata=${pg.json({ identity: id, revision: 0 })}, deleted_at=${id === deleted ? new Date() : null}
       WHERE id=${id}`;
   }
