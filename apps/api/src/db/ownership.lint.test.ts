@@ -47,7 +47,10 @@ const RAW_ALLOWLIST = new Set<string>([
   'api/admin.ts:bauth_organization', 'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
   'api/billing.ts:audit_events', 'api/billing.ts:billing_customers',
   'api/promotionsAdmin.ts:billing_promotions',
-  'auth/index.ts:org_tombstones',
+  // auth/index.ts:org_tombstones is GONE on purpose: Better Auth's
+  // /organization/delete is served by every control plane, a regional one
+  // included, so softDeleteOrganization writes the tombstone through dbGlobal
+  // (auth.betterauth.regional.int.test.ts).
   'autoTopup.ts:billing_notifications', 'autoTopup.ts:topup_attempts',
   'billingInvoices.ts:billing_invoices', 'billingInvoices.ts:topup_attempts',
   'billingNotify.ts:billing_notifications',
@@ -115,7 +118,11 @@ test('raw SQL writes to a global table go through dbGlobal too', () => {
 });
 
 test('every direct db.insert/update/delete on a global table goes through dbGlobal (or is on the allowlist)', () => {
-  const re = /\bdb\.(insert|update|delete)\((\w+)\)/g;
+  // The table may be namespaced — `db.insert(schema.bauthOrganization)` is how
+  // auth/index.ts names them, and a bare `(\w+)` never matched that: its
+  // signup hook wrote the personal org, its owner seat and the session through
+  // `db` unseen (auth.betterauth.regional.int.test.ts).
+  const re = /\bdb\.(insert|update|delete)\((?:\w+\.)?(\w+)\)/g;
   const found = new Set<string>();
   for (const f of files(ROOT)) {
     const src = readFileSync(f, 'utf8');
@@ -146,17 +153,16 @@ test('every direct db.insert/update/delete on a global table goes through dbGlob
 // parameter (withCardLock(orgId, fn) calling fn(tx)); those stay on the
 // runtime grants (scripts/regional-grants.ts). dbGlobal.transaction is never
 // read: that is the established fix (api/secrets.ts, api/templates.ts).
+//
+// A REGIONAL row and its GLOBAL credential in one transaction (a host or cache
+// node and its api_keys row) is written with inGlobalHalf(tx, (g) => …)
+// (db/global.ts): `g` is the caller's tx in one database and its own dbGlobal
+// transaction, committed first, on a regional control plane. The reader does
+// not flag writes through `g` — they reach the global database in both cases —
+// and still flags any write through `tx` itself, inside that callback or not.
+// api/cacheNodes.ts and api/cluster.ts used to sit on this list, failing closed
+// on us-east (api/machineCredentials.regional.int.test.ts).
 const TX_ALLOWLIST = new Set<string>([
-  // MIXED — a REGIONAL row and its GLOBAL credential in one transaction. Not
-  // re-pointable as-is: on a regional control plane the api_keys half fails
-  // 42501 and rolls the regional half back with it (fails closed — the
-  // node/host stays and its key stays live). Fix is a split in the shape
-  // api/secrets.ts uses for a secret delete (global half through dbGlobal,
-  // revoke-first so a crash between halves leaves the credential dead).
-  //   cache node disable / delete / enrollment (cache_nodes, cache_node_bootstrap_tokens)
-  'api/cacheNodes.ts:apiKeys',
-  //   host delete (hosts)
-  'api/cluster.ts:apiKeys',
   // Guarded: the global half runs inside this transaction only when
   // !GLOBAL_DB_IS_SEPARATE (one database); otherwise it runs in its own
   // dbGlobal.transaction right after.
@@ -206,7 +212,9 @@ function txGlobalWrites(rel: string, src: string, idents: Set<string>, tables: S
         const a = n.arguments[0];
         if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === tx) {
           const m = e.name.text;
-          if ((m === 'insert' || m === 'update' || m === 'delete') && a && ts.isIdentifier(a) && idents.has(a.text)) out.add(`${rel}:${a.text}`);
+          // `tx.insert(bauthMember)` and `tx.insert(schema.bauthMember)` alike.
+          const table = a && ts.isIdentifier(a) ? a.text : a && ts.isPropertyAccessExpression(a) ? a.name.text : null;
+          if ((m === 'insert' || m === 'update' || m === 'delete') && table && idents.has(table)) out.add(`${rel}:${table}`);
           if (m === 'execute' && a && ts.isTaggedTemplateExpression(a)) {
             for (const w of a.template.getText(sf).matchAll(RAW_WRITE)) if (tables.has(w[1].toLowerCase())) out.add(`${rel}:${w[1].toLowerCase()}`);
           }
@@ -267,4 +275,22 @@ test('the transaction reader sees what the old regexes could not', () => {
   `;
   expect(txGlobalWrites('f.ts', src, idents, tables).sort()).toEqual(['f.ts:api_keys', 'f.ts:bauthMember', 'f.ts:templates']);
   expect(txGlobalWrites('g.ts', 'await dbGlobal.transaction(async (tx) => { await tx.delete(bauthMember); });', idents, tables)).toEqual([]);
+  // A namespaced table is the same table.
+  expect(txGlobalWrites('n.ts', 'await db.transaction(async (tx) => { await tx.insert(schema.bauthMember).values(v); });', idents, tables))
+    .toEqual(['n.ts:bauthMember']);
+  // The sanctioned split (db/global.ts inGlobalHalf): writes through the global
+  // half's own handle are not flagged, a helper handed that handle is not
+  // followed as if it were the regional tx, and `tx` itself is still read
+  // everywhere — including from inside the global half's callback.
+  const split = `
+    async function revokeKeys(g: any, id: string) { await g.update(apiKeys).set(v); }
+    await db.transaction(async (tx) => {
+      await tx.delete(hosts).where(x);
+      await inGlobalHalf(tx, (g) => revokeKeys(g, 'h'));
+      await inGlobalHalf(tx, async (g) => { await g.insert(apiKeys).values(v); });
+    });
+  `;
+  expect(txGlobalWrites('s.ts', split, idents, tables)).toEqual([]);
+  const misuse = `await db.transaction(async (tx) => { await inGlobalHalf(tx, async (g) => { await tx.update(apiKeys).set(v); }); });`;
+  expect(txGlobalWrites('m.ts', misuse, idents, tables)).toEqual(['m.ts:apiKeys']);
 });

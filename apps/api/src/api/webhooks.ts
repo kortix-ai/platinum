@@ -6,7 +6,9 @@
 // Events fire via fireWebhook() which lives in webhookEmitter.ts and is called
 // from /internal/hosts/:id/commands/complete and other state-transition paths.
 // Signature: header `x-pt-signature: sha256=<hex>` of HMAC-SHA-256 over the
-// JSON body with the webhook secret as the key.
+// JSON body with the webhook secret as the key. The body carries `ts` (this
+// attempt) and `delivery_id` (stable across retries; also `x-pt-delivery-id`),
+// both under the signature — see deliveryBody() in webhookEmitter.ts.
 
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -18,7 +20,8 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
 import { orgScope } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, WEBHOOK_EVENTS } from '../webhookEmitter';
-import { encrypt } from '../secrets';
+import { sealWebhookSecret } from '../webhookSecret';
+import { cfgBool, K } from '../config';
 import type { AuthCtx } from '../auth';
 
 // Subscription events: the canonical lifecycle names plus '*' (all). Validated
@@ -46,9 +49,14 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = `wh_${ulid()}`;
     // Store the HMAC secret ENCRYPTED at rest (AES-256-GCM, key outside the DB)
     // — a DB compromise alone no longer discloses webhook signing secrets. The
-    // plaintext `secret` column is left null on new rows.
+    // plaintext `secret` column is left null on new rows. With
+    // flags.webhook_secret_aad on, the ciphertext is bound to this row's id and
+    // org, so a DB writer cannot move it to another webhook; off (the default)
+    // writes the legacy shape an older control plane can still read
+    // (webhookSecret.ts has the rollout order).
     await dbGlobal.insert(webhooks).values({
-      id, orgId: auth.orgId, url: body.url, secretEnc: encrypt(body.secret), events: body.events,
+      id, orgId: auth.orgId, url: body.url, events: body.events,
+      secretEnc: sealWebhookSecret(body.secret, { webhookId: id, orgId: auth.orgId }, { bound: cfgBool(K.WEBHOOK_SECRET_AAD) }),
     });
     invalidateWebhookSubs(auth.orgId);
     await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: id,

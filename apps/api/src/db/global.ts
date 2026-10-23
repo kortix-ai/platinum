@@ -61,3 +61,36 @@ export const dbGlobal = guarded ? drizzle(guarded.client, { schema }) : db;
 export const sqlGlobal = guarded ? guarded.client : sql;
 /** Breaker state for /metrics; null when there is no separate global database. */
 export function globalDbBreaker(): BreakerState | null { return guarded ? guarded.state() : null; }
+
+/** A transaction handle. Both databases share one schema, so one type. */
+export type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * THE GLOBAL HALF OF A TRANSACTION THAT ALSO WRITES REGIONAL ROWS.
+ *
+ * Call it inside a `db.transaction` callback, with that callback's `tx`, for
+ * the writes that belong to GLOBAL tables (db/ownership.ts). Made for a machine
+ * credential beside its regional row: a host's or a cache node's api_keys row
+ * and its auth_invalidations entry (api/cluster.ts, api/cacheNodes.ts), which
+ * on a regional control plane used to fail 42501 and roll the whole delete back
+ * — the node stayed, and so did its live key.
+ *
+ * ONE DATABASE (dbGlobal === db, every lane but a regional control plane):
+ * `fn(tx)` — the caller's own transaction, the same statements in the same
+ * order, one commit, exactly as if `fn` were written inline.
+ *
+ * TWO DATABASES: `fn` runs in its own dbGlobal transaction. It is awaited
+ * inside the caller's regional callback, so it COMMITS FIRST, and a throw from
+ * it rolls the regional half back with nothing written anywhere. The one thing
+ * it cannot give is the reverse: if the regional commit fails after it, the
+ * global half stays committed. So `fn` may hold only what is harmless on its
+ * own and safe to repeat — revoking a credential (a dead key on a row that is
+ * still there is one retry from done; the opposite, a live key on a deleted
+ * row, is a decommissioned machine walking back in), or minting one whose
+ * plaintext the caller has not handed to anyone yet. And the regional half
+ * must have found its row BEFORE calling this, so an id this region does not
+ * have never reaches a credential that another region's machine is using.
+ */
+export function inGlobalHalf<T>(tx: DbTx, fn: (g: DbTx) => Promise<T>): Promise<T> {
+  return dbGlobal === db ? fn(tx) : (dbGlobal as typeof db).transaction(fn);
+}

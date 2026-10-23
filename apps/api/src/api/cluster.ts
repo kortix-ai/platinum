@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inGlobalHalf, type DbTx } from '../db/global';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
 import { sha256Hex } from '../crypto';
@@ -284,6 +285,30 @@ async function stampHostRoll(ids: string[], d: Extract<HostRollDispatch, { ok: t
   for (const id of ids) {
     await db.update(hosts).set({ metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${stamp}::jsonb` }).where(eq(hosts.id, id));
   }
+}
+
+// A host's machine credential, revoked, and the revoke announced to every
+// control-plane process (authInvalidation.ts) in the same transaction. Both
+// tables are GLOBAL and `hosts` is REGIONAL (db/ownership.ts), so the host
+// delete runs this through inGlobalHalf (db/global.ts) once its regional
+// delete has found the row. RETURNING the PREFIX, not the id: the auth cache
+// is keyed by prefix (it is what a bearer token carries), so an id is not
+// something we can evict with.
+async function revokeHostKeys(g: DbTx, id: string): Promise<string[]> {
+  // Match on the structural api_keys.host_id binding, with the legacy
+  // `host:<id>` name as a fallback for keys minted before that column existed —
+  // the same pair bootstrapClaimDenied (api/hosts.ts) matches on, and gated on
+  // the key actually carrying the host scope so an ordinary org key that
+  // happens to be NAMED "host:…" is left alone.
+  const revoked = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    isNull(apiKeys.revokedAt),
+    or(
+      eq(apiKeys.hostId, id),
+      and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
+    ),
+  )).returning({ prefix: apiKeys.prefix });
+  await recordAuthInvalidations(g, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
+  return revoked.map((k) => k.prefix);
 }
 
 export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -820,12 +845,21 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // deleted it, schedulable, with no second action from anyone. A decommission
   // that does not take the credential away is not a decommission.
   //
-  // Both writes in one transaction, so a partial failure cannot leave the
-  // asymmetry that matters: a revoked key with the row still present is a host
-  // an operator can see and re-bootstrap, while a deleted row with a live key
-  // is the silent-resurrection bug above. The 409 guards run BEFORE the
-  // transaction, so refusing the delete never touches the credential — the
-  // host is still carrying sandboxes and must keep talking to the CP.
+  // Ordered so a partial failure cannot leave the asymmetry that matters: a
+  // revoked key with the row still present is a host an operator can see and
+  // re-bootstrap (and a retried delete finishes), while a deleted row with a
+  // live key is the silent-resurrection bug above. In one database both writes
+  // are one transaction. On a regional control plane they cannot be — `hosts`
+  // is REGIONAL, api_keys GLOBAL — so the revoke commits in the home database
+  // first and the row delete commits here after it (inGlobalHalf, db/global.ts).
+  // Until that split the revoke rode the regional transaction and failed 42501
+  // there, and every host delete on us-east answered 409 with the host and its
+  // key both still in place (machineCredentials.regional.int.test.ts). The 409
+  // guards run BEFORE the transaction, so refusing the delete never touches
+  // the credential — the host is still carrying sandboxes and must keep
+  // talking to the CP — and the credential half runs only once THIS region's
+  // delete found the row, so an id that is not a host here never revokes
+  // another region's machine.
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -867,25 +901,10 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const outcome = await db.transaction(async (tx) => {
         const r = await tx.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
         if (!r[0]) return { missing: true as const };
-        // Match on the structural api_keys.host_id binding, with the legacy
-        // `host:<id>` name as a fallback for keys minted before that column
-        // existed — the same pair bootstrapClaimDenied (api/hosts.ts) matches
-        // on, and gated on the key actually carrying the host scope so an
-        // ordinary org key that happens to be NAMED "host:…" is left alone.
-        // RETURNING the PREFIX, not the id: the auth cache is keyed by prefix
-        // (it is what a bearer token carries), so an id is not something we can
-        // evict with.
-        const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-          isNull(apiKeys.revokedAt),
-          or(
-            eq(apiKeys.hostId, id),
-            and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
-          ),
-        )).returning({ prefix: apiKeys.prefix });
-        // Same transaction, so every other control-plane process drops the
-        // key too (authInvalidation.ts) — not only this one.
-        await recordAuthInvalidations(tx, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
-        return { missing: false as const, prefixes: revoked.map((k) => k.prefix) };
+        // Every other control-plane process drops the key too
+        // (authInvalidation.ts) — not only this one.
+        const prefixes = await inGlobalHalf(tx, (g) => revokeHostKeys(g, id));
+        return { missing: false as const, prefixes };
       });
       if (outcome.missing) return c.json({ error: 'host not found' }, 404);
       // AFTER commit, never before: evicting inside the transaction lets a

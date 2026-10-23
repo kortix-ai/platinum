@@ -89,21 +89,11 @@ func trashJailDir(sid string) (moved bool, err error) {
 // bind mount is never carried into the trash and recursively deleted there.
 // ok is false when mountinfo cannot be read.
 func mountedUnder(dir string) (mounted, ok bool) {
-	b, err := os.ReadFile(jailTrashMountInfo)
+	targets, err := mountTargetsUnder(jailTrashMountInfo, dir)
 	if err != nil {
 		return false, false
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 {
-			continue
-		}
-		target := unescapeMountInfo(f[4])
-		if target == dir || strings.HasPrefix(target, dir+"/") {
-			return true, true
-		}
-	}
-	return false, true
+	return len(targets) > 0, true
 }
 
 // unescapeMountInfo decodes the \NNN octal escapes mountinfo uses for space,

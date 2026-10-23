@@ -35,6 +35,7 @@ import {
 import {
   OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
+  oauthConsentRequest,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
 } from './oauth';
@@ -1379,29 +1380,27 @@ app.post('/oauth/login', async (c) => {
 
 app.get('/oauth/consent', async (c) => {
   const params = new URL(c.req.url).searchParams;
-  const oauthQuery = params.toString();
-  const clientId = params.get('client_id') ?? '';
-  if (!clientId || !params.has('sig')) {
+  // The page shows the exact host the code is sent to (oauth.ts:
+  // describeOAuthRedirect), read from the provider-signed redirect_uri.
+  const request = oauthConsentRequest(params);
+  if (!request) {
     return c.html(renderOAuthConsentHtml({
-      clientId, clientName: 'Unknown client', oauthQuery: '', scopes: [],
+      clientId: params.get('client_id') ?? '', clientName: 'Unknown client', oauthQuery: '', scopes: [],
       error: 'Invalid or expired authorization request.',
     }), 400);
   }
   try {
     const client = await (betterAuth.api as any).getOAuthClientPublic({
       headers: c.req.raw.headers,
-      query: { client_id: clientId },
+      query: { client_id: request.clientId },
     });
-    const scopes = (params.get('scope') ?? '').split(/\s+/).filter(Boolean);
     return c.html(renderOAuthConsentHtml({
-      clientId,
-      clientName: client?.client_name ?? client?.name ?? clientId,
-      oauthQuery,
-      scopes,
+      ...request,
+      clientName: client?.client_name ?? client?.name ?? request.clientId,
     }), 200, { 'cache-control': 'no-store' });
   } catch {
     return c.html(renderOAuthConsentHtml({
-      clientId, clientName: clientId, oauthQuery, scopes: [],
+      ...request, clientName: request.clientId, scopes: [],
       error: 'Sign in again to review this authorization request.',
     }), 401, { 'cache-control': 'no-store' });
   }

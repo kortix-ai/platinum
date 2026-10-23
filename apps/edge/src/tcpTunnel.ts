@@ -60,8 +60,16 @@ export function proxyV1Line(client: string | null, dst: string | null): string {
 // before proxy_protocol existed. A CP older than this change sends no
 // signature, so roll the CP before the hosts (0 proxy_protocol exposures on
 // EU/US prod or Dev on 2026-10-22, so the window costs nothing today).
+//
+// This v1 claim is now the COMPAT path: a CP that also sends the single-use
+// tunnel claim below (x-pt-tcp-claim) is believed through that one instead.
+// Its window was 5 minutes, which is how long a claim read off the plain-HTTP
+// CP → edge leg could be replayed to hand a guest that player's address. The
+// CP signs it milliseconds before the edge reads it, and CP and host clocks
+// agree to within a few ms (chrony/timesyncd, measured on EU/US prod and Dev
+// 2026-10-23), so it shares the tunnel claim's 30 s window.
 const PROXY_CLAIM_TAG = 'pt-proxy-claim-v1';
-export const PROXY_CLAIM_MAX_AGE_MS = 5 * 60 * 1000;
+export const PROXY_CLAIM_MAX_AGE_MS = 30 * 1000;
 
 const claimBytes = (host: string, client: string, dst: string, iat: number) =>
   new TextEncoder().encode(`${PROXY_CLAIM_TAG}\n${host.trim().toLowerCase()}\n${client}\n${dst}\n${iat}`);
@@ -87,11 +95,14 @@ export async function signProxyClaim(secret: string, host: string, client: strin
 
 /** The edge side: the PROXY v1 line for a tunnel request — the CP's client
  *  address when the CP signed it for this Host, otherwise UNKNOWN. `secret`
- *  is null when the edge has no real key (previewToken.ts resolveEdgePreviewSecret). */
+ *  is null when the edge has no real key (previewToken.ts resolveEdgePreviewSecret).
+ *  `claim` is this request's verified tunnel claim: when it holds, its pair is
+ *  the answer and the replayable v1 signature is not consulted. */
 export async function trustedProxyV1Line(
   headers: Headers, host: string, secret: string | null,
-  opts: { nowMs?: number; maxAgeMs?: number } = {},
+  opts: { nowMs?: number; maxAgeMs?: number; claim?: TcpClaim } = {},
 ): Promise<string> {
+  if (opts.claim?.ok) return proxyV1Line(opts.claim.client, opts.claim.dst);
   const client = headers.get('x-pt-client'), dst = headers.get('x-pt-dst');
   const m = (headers.get('x-pt-proxy-sig') ?? '').trim().match(/^(\d{1,12})\.([A-Za-z0-9_-]{16,128})$/);
   if (!secret || client === null || dst === null || !m) return PROXY_UNKNOWN;
@@ -103,6 +114,92 @@ export async function trustedProxyV1Line(
     const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret, 'verify'), fromB64u(m[2]!), claimBytes(host, client, dst, iat));
     return ok ? proxyV1Line(client, dst) : PROXY_UNKNOWN;
   } catch { return PROXY_UNKNOWN; }
+}
+
+// ── who may open a tunnel at all: the single-use tunnel claim ───────────────
+//
+// `x-pt-tcp: 1` is a plain header as well. Only the CP's ingress sends it, but
+// anyone can: this :80 answers the internet (2026-10-23, a tunnel-shaped
+// upgrade from outside got the edge's own `no-such-sandbox` verdict from EU
+// prod, US prod and Dev hosts), and an edge that reads Postgres itself — every
+// EU prod host, which has no hint secret, and US prod — needs nothing but a
+// Host header to route one. Such a tunnel reaches only a tcp exposure, which
+// is public anyway, but it skips all the CP does per connection: the per-port
+// and per-address connection caps and the request meter. And everything the
+// CP sends on that leg is plain HTTP, so a v1 claim read off it could be
+// replayed for 5 minutes.
+//
+// So the CP signs each tunnel it opens, once:
+//
+//   x-pt-tcp-claim: <iat ms>.<nonce>.<base64url HMAC-SHA256>
+//
+// over the Host (one sandbox port), the player's and the public address
+// (x-pt-client / x-pt-dst, the PROXY line's source), the issue time and a
+// random nonce. The edge takes it within TCP_CLAIM_MAX_AGE_MS either side of
+// its own clock and ONCE: the nonce is remembered until the claim expires, so
+// a captured claim opens nothing, and a restarted edge forgets at most 30 s of
+// them. Same key as v1, EDGE_HMAC_SECRET (EU prod has no hint secret), under
+// its own domain tag, so neither claim can stand in for the other or for a
+// preview token.
+//
+// The edge REFUSES a tunnel without one only under EDGE_TCP_REQUIRE_CLAIM=1
+// (server.ts): an edge rolled before its CP must not refuse every tunnel.
+// Until then it logs the verdict per tunnel, which is how to tell it is safe to
+// turn on (OPS.md, host edge).
+const TCP_CLAIM_TAG = 'pt-tcp-tunnel-v2';
+export const TCP_CLAIM_MAX_AGE_MS = 30 * 1000;
+const TCP_CLAIM_REMEMBERED_MAX = 100_000;
+
+export type TcpClaim =
+  | { ok: true; client: string; dst: string }
+  | { ok: false; reason: 'missing' | 'malformed' | 'no-key' | 'stale' | 'bad-sig' | 'replayed' };
+
+const tcpClaimBytes = (host: string, client: string, dst: string, iatMs: number, nonce: string) =>
+  new TextEncoder().encode(`${TCP_CLAIM_TAG}\n${host.trim().toLowerCase()}\n${client}\n${dst}\n${iatMs}\n${nonce}`);
+
+/** The CP side (apps/api/src/tcpIngress.ts): the `x-pt-tcp-claim` value for
+ *  one tunnel to `host` carrying the `x-pt-client`/`x-pt-dst` pair. */
+export async function signTcpClaim(
+  secret: string, host: string, client: string, dst: string,
+  nowMs = Date.now(), nonce = toB64u(crypto.getRandomValues(new Uint8Array(16))),
+): Promise<string> {
+  const iat = Math.floor(nowMs);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await hmacKey(secret, 'sign'), tcpClaimBytes(host, client, dst, iat, nonce)));
+  return `${iat}.${nonce}.${toB64u(sig)}`;
+}
+
+/** The edge side: one verifier per process, holding the nonces it has
+ *  accepted. `secret` is null when the edge has no real key. */
+export function makeTcpClaimVerifier(secret: string | null, opts: { maxAgeMs?: number; maxRemembered?: number } = {}) {
+  const maxAgeMs = opts.maxAgeMs ?? TCP_CLAIM_MAX_AGE_MS;
+  const cap = opts.maxRemembered ?? TCP_CLAIM_REMEMBERED_MAX;
+  const key = secret ? hmacKey(secret, 'verify') : null;
+  // nonce → when it may be forgotten (its claim is stale by then). Insertion
+  // order is near enough issue order to prune from the front.
+  const seen = new Map<string, number>();
+  const verify = async (headers: Headers, host: string, nowMs = Date.now()): Promise<TcpClaim> => {
+    const raw = headers.get('x-pt-tcp-claim');
+    if (raw === null) return { ok: false, reason: 'missing' };
+    const client = headers.get('x-pt-client'), dst = headers.get('x-pt-dst');
+    const m = raw.trim().match(/^(\d{1,16})\.([A-Za-z0-9_-]{16,64})\.([A-Za-z0-9_-]{16,128})$/);
+    if (!m || client === null || dst === null) return { ok: false, reason: 'malformed' };
+    if (!key) return { ok: false, reason: 'no-key' };
+    const iat = Number(m[1]), nonce = m[2]!;
+    // Both ways: a claim from the future is as unusable as a stale one.
+    if (Math.abs(nowMs - iat) > maxAgeMs) return { ok: false, reason: 'stale' };
+    let ok = false;
+    try { ok = await crypto.subtle.verify('HMAC', await key, fromB64u(m[3]!), tcpClaimBytes(host, client, dst, iat, nonce)); } catch {}
+    if (!ok) return { ok: false, reason: 'bad-sig' };
+    // From here to set() there is no await, so two copies of one claim racing
+    // in cannot both pass.
+    for (const [n, until] of seen) { if (until >= nowMs) break; seen.delete(n); }
+    if (seen.has(nonce)) return { ok: false, reason: 'replayed' };
+    // Full of live claims (100k tunnels in 30 s): drop the oldest, not the CP's next tunnel.
+    if (seen.size >= cap) seen.delete(seen.keys().next().value!);
+    seen.set(nonce, iat + maxAgeMs);
+    return { ok: true, client, dst };
+  };
+  return Object.assign(verify, { remembered: () => seen.size });
 }
 
 /** Is this upgrade a raw TCP tunnel? Only the CP's ingress sends the header. */

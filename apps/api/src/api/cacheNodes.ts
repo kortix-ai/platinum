@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inGlobalHalf, type DbTx } from '../db/global';
 import { apiKeys, cacheNodeBootstrapTokens, cacheNodes } from '../db/schema';
 import { b32, sha256Hex } from '../crypto';
 import { getAdminOrgId, type AuthCtx } from '../auth';
@@ -711,6 +712,24 @@ export function cacheNodeRaiseCeiling(
   return { ceilingBytes: cacheNodeCapacityCeiling(available, usedBytes), basis: 'available_fraction' };
 }
 
+// A cache node's machine credential, revoked, and the revoke announced to every
+// control-plane process (authInvalidation.ts) in the same transaction. Both
+// tables are GLOBAL and the node row is REGIONAL (db/ownership.ts), so every
+// caller runs this through inGlobalHalf (db/global.ts), after its regional half
+// has found the node: in one database it is part of the caller's transaction,
+// exactly as before; on a regional control plane it commits in the home
+// database first. Before, it rode the regional transaction there and failed
+// 42501, taking the disable/delete down with it — the node stayed, and so did
+// its live key (machineCredentials.regional.int.test.ts). Returns the
+// prefixes, for the post-commit local evict.
+async function revokeCacheNodeKeys(g: DbTx, nodeId: string): Promise<string[]> {
+  const keys = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    eq(apiKeys.cacheNodeId, nodeId), isNull(apiKeys.revokedAt),
+  )).returning({ prefix: apiKeys.prefix });
+  await recordAuthInvalidations(g, keys.map((k) => authCacheKey.apiKey(k.prefix)));
+  return keys.map((k) => k.prefix);
+}
+
 export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .route('/', cacheNodeRollRoutes({
     findNode: async (id) => (await db.select({ state: cacheNodes.state }).from(cacheNodes).where(eq(cacheNodes.id, id)).limit(1))[0],
@@ -1301,8 +1320,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(view);
   })
 
-  // Disable is credential revocation, not only a UI flag. Revocation and
-  // state transition commit atomically; cache entries are evicted afterwards.
+  // Disable is credential revocation, not only a UI flag. In one database
+  // revocation and state transition commit atomically; on a regional control
+  // plane the revocation commits first, in the home database (inGlobalHalf).
+  // Cache entries are evicted afterwards.
   .post('/cache-nodes/:id/disable', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -1310,12 +1331,9 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [node] = await tx.update(cacheNodes).set({ state: 'disabled', weight: 1, updatedAt: new Date() })
         .where(eq(cacheNodes.id, id)).returning({ id: cacheNodes.id });
       if (!node) return null;
-      const keys = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-        eq(apiKeys.cacheNodeId, id), isNull(apiKeys.revokedAt),
-      )).returning({ prefix: apiKeys.prefix });
-      // Every other control-plane process evicts these too (authInvalidation.ts).
-      await recordAuthInvalidations(tx, keys.map((k) => authCacheKey.apiKey(k.prefix)));
-      return keys.map((k) => k.prefix);
+      // The credential half, in the database that owns it (and every other
+      // control-plane process evicts these too, authInvalidation.ts).
+      return inGlobalHalf(tx, (g) => revokeCacheNodeKeys(g, id));
     });
     if (!outcome) return c.json({ error: 'cache node not found' }, 404);
     for (const prefix of outcome) evict(authCacheKey.apiKey(prefix));
@@ -1330,12 +1348,8 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const outcome = await db.transaction(async (tx) => {
       const [node] = await tx.delete(cacheNodes).where(eq(cacheNodes.id, id)).returning({ id: cacheNodes.id });
       if (!node) return null;
-      const keys = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-        eq(apiKeys.cacheNodeId, id), isNull(apiKeys.revokedAt),
-      )).returning({ prefix: apiKeys.prefix });
       await tx.delete(cacheNodeBootstrapTokens).where(eq(cacheNodeBootstrapTokens.nodeId, id));
-      await recordAuthInvalidations(tx, keys.map((k) => authCacheKey.apiKey(k.prefix)));
-      return keys.map((k) => k.prefix);
+      return inGlobalHalf(tx, (g) => revokeCacheNodeKeys(g, id));
     });
     if (!outcome) return c.json({ error: 'cache node not found' }, 404);
     for (const prefix of outcome) evict(authCacheKey.apiKey(prefix));
@@ -1659,19 +1673,11 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         // re-enrollment the upsert below already handles in place. Any key
         // still attached is revoked defensively — /disable already did it
         // atomically, this just refuses to leave one behind.
-        const supersededKeys: string[] = [];
         const [superseded] = await tx.delete(cacheNodes).where(and(
           eq(cacheNodes.endpoint, attestedEndpoint),
           ne(cacheNodes.id, claim.nodeId),
           eq(cacheNodes.state, 'disabled'),
         )).returning({ id: cacheNodes.id });
-        if (superseded) {
-          const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-            eq(apiKeys.cacheNodeId, superseded.id), isNull(apiKeys.revokedAt),
-          )).returning({ prefix: apiKeys.prefix });
-          for (const k of revoked) supersededKeys.push(k.prefix);
-          await recordAuthInvalidations(tx, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
-        }
         // claim.endpoint/capacityBytes are typed nullable at the table level
         // (discovery-mode tokens start that way), but the UPDATE above only
         // ever matches a row via `eq(endpoint, attestedEndpoint)` — a string
@@ -1690,9 +1696,21 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
             agentVersion: body.agent_version, metadata, updatedAt: new Date(),
           },
         }).returning();
-        await tx.insert(apiKeys).values({
-          id: nodeKeyId, orgId, userId: null, prefix, hash: await sha256Hex(plaintext),
-          scopes: ['cache:*'], name: `cache:${claim.nodeId}`, cacheNodeId: claim.nodeId,
+        // The credential half: the superseded node's keys revoked and this
+        // node's key minted, in the database that owns api_keys (inGlobalHalf,
+        // db/global.ts). On a regional control plane it commits there before
+        // the claim and the node row commit here. If this half fails, nothing
+        // is claimed and the box can retry with the same ctok. If the regional
+        // commit fails after it, what is left is a revoked key of a node an
+        // admin already disabled, and a minted key whose plaintext was never
+        // returned to anyone — unusable, and the unclaimed ctok still mints a
+        // fresh one on retry.
+        const supersededKeys = await inGlobalHalf(tx, async (g) => {
+          await g.insert(apiKeys).values({
+            id: nodeKeyId, orgId, userId: null, prefix, hash: await sha256Hex(plaintext),
+            scopes: ['cache:*'], name: `cache:${claim.nodeId}`, cacheNodeId: claim.nodeId,
+          });
+          return superseded ? revokeCacheNodeKeys(g, superseded.id) : [];
         });
         return { kind: 'registered' as const, node, supersededNodeId: superseded?.id ?? null, supersededKeys };
       });

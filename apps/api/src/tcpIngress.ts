@@ -20,7 +20,7 @@ import { publicRegionForDatacenter } from './regions';
 import { resolveSandboxTcpUpstream } from './sandboxProxy';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
-import { signProxyClaim } from '../../edge/src/tcpTunnel';
+import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
 type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
@@ -36,8 +36,8 @@ export type TcpIngressDeps = {
   /** …and how many of them one client address may hold (PT_TCP_MAX_CONNS_PER_IP),
    *  so one source cannot fill a port and lock everyone else out. */
   maxConnsPerIp?: number;
-  /** Key for the signed `x-pt-client`/`x-pt-dst` claim; default the CP's
-   *  EDGE_HMAC_SECRET, which the edge verifies with (tcpTunnel.ts). */
+  /** Key for the signed claims (`x-pt-tcp-claim`, `x-pt-proxy-sig`); default
+   *  the CP's EDGE_HMAC_SECRET, which the edge verifies with (tcpTunnel.ts). */
   proxyClaimSecret?: string;
   log?: (line: string) => void;
 };
@@ -127,15 +127,35 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     // line for exposures that ask for one — and, since its :80 is reachable by
     // anyone, only when this CP signed them for the Host it is dialling
     // (tcpTunnel.ts trustedProxyV1Line). Signed before the meter is reserved so
-    // reserve → WebSocket stays one synchronous step. A claim that cannot be
-    // signed is left off: the edge then sends PROXY UNKNOWN, never refuses.
+    // reserve → WebSocket stays one synchronous step.
+    //
+    // x-pt-tcp-claim is this tunnel's single-use pass: an edge with
+    // EDGE_TCP_REQUIRE_CLAIM=1 opens no tunnel without one, so only this CP —
+    // with its connection caps and its meter — can open one, and a claim read
+    // off this plain-HTTP leg opens nothing a second time (tcpTunnel.ts).
+    // x-pt-proxy-sig is the replayable v1 an edge older than that change reads;
+    // drop it once every edge carries the tunnel claim. A claim that cannot be
+    // signed is left off: the edge then sends PROXY UNKNOWN, and refuses only
+    // when told to.
     const client = `${plainIp(s.remoteAddress)} ${s.remotePort}`, dst = `${plainIp(s.localAddress)} ${s.localPort}`;
-    const claim = await (async () => signProxyClaim(deps.proxyClaimSecret ?? previewTokenSecret(), u.headers.host ?? new URL(u.url).host, client, dst))().catch(() => null);
+    // Inside the async body so a throw here (a URL that will not parse) is a
+    // missing claim, not an unhandled rejection out of connect().
+    const [claim, tunnelClaim] = await (async () => {
+      const secret = deps.proxyClaimSecret ?? previewTokenSecret(), edgeHost = u.headers.host ?? new URL(u.url).host;
+      return Promise.all([
+        signProxyClaim(secret, edgeHost, client, dst).catch(() => null),
+        signTcpClaim(secret, edgeHost, client, dst).catch(() => null),
+      ]);
+    })().catch(() => [null, null] as const);
     if (c.socket.data.closed) return;
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
     let ws: WebSocket;
-    const headers = { ...u.headers, 'x-pt-client': client, 'x-pt-dst': dst, ...(claim ? { 'x-pt-proxy-sig': claim } : {}) };
+    const headers = {
+      ...u.headers, 'x-pt-client': client, 'x-pt-dst': dst,
+      ...(claim ? { 'x-pt-proxy-sig': claim } : {}),
+      ...(tunnelClaim ? { 'x-pt-tcp-claim': tunnelClaim } : {}),
+    };
     try { ws = new WebSocket(u.url, { headers } as any); }
     catch (e: any) { meter?.release(); return close(c, `edge unavailable: ${e?.message ?? e}`); }
     ws.binaryType = 'arraybuffer';

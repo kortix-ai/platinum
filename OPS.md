@@ -231,6 +231,37 @@ and no minted credential.
 | `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
 | `PT_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
 
+### host edge (`/etc/platinum/edge-proxy.env`)
+
+`render-edge-env.sh` keeps keys it does not own, so a value set here survives
+every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
+
+| Env | Default | What |
+|---|---|---|
+| `EDGE_TCP_REQUIRE_CLAIM` | unset (off) | `1` = open a raw TCP tunnel (`x-pt-tcp`) only for the CP's single-use signed claim (`x-pt-tcp-claim`, `apps/edge/src/tcpTunnel.ts`); anything else is a 404 `tcp-claim-<reason>`. Off, an unsigned tunnel is served as before and logged `claim missing (served: …)`. Without it anyone can open a tunnel straight to the edge's `:80`, past the CP's connection caps and request meter. |
+| `EDGE_TCP_CLAIM_MAX_AGE_MS` | 30000 | how far either side of the edge's clock a tunnel claim (and the older v1 PROXY claim) may be issued; each claim is accepted once |
+| `EDGE_HINT_MAX_AGE_MS` | 30000 | how old a CP route hint (`x-pt-route`) may be. Was 5 min. |
+| `EDGE_HINT_REQUIRE_IAT` | unset (off) | `1` = refuse a route hint with no issue time |
+
+**Turning on `EDGE_TCP_REQUIRE_CLAIM`, per lane.** The CP signs the claim, so
+the order is fixed. A host flipped before its CP signs refuses every tunnel.
+
+1. Deploy the CP, then roll the hosts (`infra/ci/phases.ts` DEPLOY_ORDER).
+2. Check that the CP and host clocks are synchronised, since the window is
+   30 s. `timedatectl show -p NTPSynchronized --value` should print `yes` on
+   each machine. On 2026-10-23 every EU/US prod and Dev CP and host agreed to
+   within a few ms.
+3. Open a tunnel through the region address. The edge's line must read
+   `[edge-tcp] … open … claim=ok`.
+4. `journalctl -u platinum-edge-proxy | grep 'claim missing'` should be empty
+   for tunnels since the roll. Anything there did not come from a current CP:
+   either an outsider or a CP colour that is still on the old build.
+5. Add `EDGE_TCP_REQUIRE_CLAIM=1` to the edge env and restart the edge.
+6. Before rolling a CP back below this change, remove the flag first.
+
+Direct TCP (`direct: true`, `apps/edge/src/directTcp.ts`) does not use this
+path. Neither do HTTP and WebSocket previews. The flag does not affect them.
+
 ### Admission control (rate limits + concurrency caps)
 
 Every knob is read **per request**, so an incident dial can be turned with
@@ -244,6 +275,10 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_PREAUTH_BURST` | 200 | default tier burst |
 | `PT_PREAUTH_LOGIN_RATE_PER_S` | 5 | `POST /api/auth/*` sustained req/s per client IP |
 | `PT_PREAUTH_LOGIN_BURST` | 30 | login tier burst |
+| `PT_OAUTH_REGISTER_IP_BURST` | 20 | `POST /api/auth/oauth2/register` (anonymous OAuth client registration) burst per client IP. Always enforced, independent of `PT_PREAUTH_MODE`; `0` or junk keeps the default. 429 `error: "rate_limited"`; `/metrics` reason `oauth_register_ip`. |
+| `PT_OAUTH_REGISTER_IP_PER_HOUR` | 60 | sustained registrations per hour per client IP |
+| `PT_OAUTH_REGISTER_GLOBAL_BURST` | 100 | process-wide registration burst (per CP process). The per-IP key is rotatable behind the proxy, so this ceiling is what bounds a flood. `/metrics` reason `oauth_register_global`. |
+| `PT_OAUTH_REGISTER_GLOBAL_PER_HOUR` | 1200 | process-wide sustained registrations per hour |
 | `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
