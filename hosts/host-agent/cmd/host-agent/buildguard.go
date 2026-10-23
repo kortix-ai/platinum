@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -49,6 +50,10 @@ var (
 	buildGuardCurrent buildGuardStatus
 	buildGuardLogged  string
 )
+
+// buildCgroupRoot is the cgroup v2 mount the `socket cgroupv2 level 1` match
+// resolves its slice under; overridden in tests.
+var buildCgroupRoot = "/sys/fs/cgroup"
 
 func buildGuardSnapshot() buildGuardStatus {
 	buildGuardMu.Lock()
@@ -139,6 +144,13 @@ func applyBuildGuard(g l2iso.BuildGuard) error {
 		if out, err := runNft("delete", "chain", "inet", l2iso.FilterTable, l2iso.BuildGuardChain); err != nil {
 			return fmt.Errorf("delete stale %s chain: %w: %s", l2iso.BuildGuardChain, err, bytes.TrimSpace(out))
 		}
+	}
+	// After a reboot the cgroup the rule names does not exist until the first
+	// build's crun mkdirs it, and nft cannot load a `socket cgroupv2` match on a
+	// missing path — so the chain stayed absent and the first build ran with
+	// host-netns egress (prod node-4, 2026-10-23). Create it empty, as crun would.
+	if err := os.MkdirAll(filepath.Join(buildCgroupRoot, g.Slice), 0o755); err != nil {
+		return fmt.Errorf("create build cgroup %s: %w", g.Slice, err)
 	}
 	if out, err := runNftScript(l2iso.BuildGuardRuleset(g)); err != nil {
 		return fmt.Errorf("apply build egress chain: %w: %s", err, bytes.TrimSpace(out))
