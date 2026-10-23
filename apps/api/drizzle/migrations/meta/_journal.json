@@ -1002,6 +1002,13 @@
       "when": 1792780086556,
       "tag": "0151_sandbox_cells",
       "breakpoints": true
+    },
+    {
+      "idx": 152,
+      "version": "7",
+      "when": 1792780086557,
+      "tag": "0152_sandbox_worker_associations",
+      "breakpoints": true
     }
   ]
 }

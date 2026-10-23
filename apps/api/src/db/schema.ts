@@ -1159,6 +1159,12 @@ export const sandboxes = pgTable('sandboxes', {
   // Built CONCURRENTLY by migrations/2026-10-23-sandboxes-cells-index.sql.
   cellsIdx: index('sandboxes_cells_idx').on(t.orgId, t.worker)
     .where(sql`${t.runtime} = 'cell' and ${t.deletedAt} is null`),
+  // Public Worker inventory counts every undeleted association, not only cell
+  // runtimes: worker/runtime is validated by the API, not constrained by the DB.
+  // Keep the admin runtime-cell index above; build this distinct sparse index
+  // CONCURRENTLY via migrations/2026-10-23-sandboxes-worker-associations-index.sql.
+  workerAssociationsIdx: index('sandboxes_worker_associations_idx').on(t.orgId, t.worker)
+    .where(sql`${t.deletedAt} is null and ${t.worker} is not null`),
   cellPeersIdx: index('sbx_cell_peers_idx').on(t.hostId, t.orgId, t.id)
     .where(sql`${t.deletedAt} is null and ${t.state} = 'running' and ${t.runtime} = 'cell'`),
 }));

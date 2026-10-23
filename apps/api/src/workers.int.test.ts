@@ -1,5 +1,6 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
+import { z } from 'zod';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
@@ -154,6 +155,59 @@ s3Test('a worker that exists only through its cells (nothing deployed yet) is in
   await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${lone}`;
   expect(((await (await app.request('/')).json()) as any).workers.some((w: any) => w.name === 'cells-only')).toBe(false);
   expect((await app.request('/cells-only')).status).toBe(404);   // by name too: no deploy, no cells
+});
+
+s3Test('HTTP Worker association counts, member identities and delete guards retain non-cell rows across states but exclude deleted and foreign rows', async () => {
+  const name = 'association-contract';
+  const ids: string[] = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  const base = `http://127.0.0.1:${server.port}`;
+  const member = z.object({ id: z.string(), state: z.string() }).strict();
+  const detail = z.object({
+    name: z.literal(name), script_name: z.null(), version: z.null(), prefix: z.null(),
+    cells: z.array(member),
+  }).strict();
+  const list = z.object({ workers: z.array(z.object({
+    name: z.string(), script_name: z.string().nullable(), version: z.string().nullable(), cells: z.number(),
+  }).strict()) }).strict();
+  try {
+    for (const [owner, runtime, state] of [
+      [orgId, 'microvm', 'stopped'], [orgId, 'cell', 'failed'],
+      [orgId, 'microvm', 'archived'], [otherOrg, 'microvm', 'running'],
+    ] as const) {
+      const id = await makeSandbox(pg!, { orgId: owner, templateId }, { runtime, state });
+      ids.push(id);
+      await pg!`UPDATE sandboxes SET worker = ${name} WHERE id = ${id}`;
+    }
+    await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${ids[2]!}`;
+    const response = await fetch(`${base}/${name}`);
+    expect(response.status).toBe(200);
+    const body = detail.parse(await response.json());
+    expect(body.cells.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: ids[0]!, state: 'stopped' }, { id: ids[1]!, state: 'failed' },
+    ].sort((a, b) => a.id.localeCompare(b.id)));
+    const inventory = await fetch(base);
+    expect(inventory.status).toBe(200);
+    expect(list.parse(await inventory.json()).workers.find(row => row.name === name))
+      .toEqual({ name, script_name: null, version: null, cells: 2 });
+    const blocked = await fetch(`${base}/${name}`, { method: 'DELETE' });
+    expect(blocked.status).toBe(409);
+    const guard = z.object({ code: z.literal('worker_has_cells'), error: z.string(), cells: z.array(member) })
+      .strict().parse(await blocked.json());
+    expect(guard.cells.sort((a, b) => a.id.localeCompare(b.id))).toEqual(body.cells);
+    // Leave only the non-cell association: narrowing either query to runtime
+    // cell would now lose the Worker and wrongly authorize its deletion.
+    await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${ids[1]!}`;
+    const remaining = await fetch(`${base}/${name}`);
+    expect(remaining.status).toBe(200);
+    expect(detail.parse(await remaining.json()).cells).toEqual([{ id: ids[0]!, state: 'stopped' }]);
+    expect(list.parse(await (await fetch(base)).json()).workers.find(row => row.name === name)?.cells).toBe(1);
+    expect((await fetch(`${base}/${name}`, { method: 'DELETE' })).status).toBe(409);
+  } finally {
+    server.stop(true);
+    for (const id of ids) await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
+    expect((await pg!`SELECT id FROM sandboxes WHERE worker = ${name} AND org_id IN (${orgId}, ${otherOrg})`).length).toBe(0);
+  }
 });
 
 s3Test('a main_module named manifest.json (or "." / "..") is refused — the manifest is written under that key one line after the bundle', async () => {

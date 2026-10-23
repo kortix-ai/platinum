@@ -130,6 +130,41 @@ soft-deleted. Drizzle `0149` records its metadata, while the hand lane performs
 the concurrent build. Verify the hand lane completed before attributing a count
 latency change to this release; no query or API response contract changes.
 
+`2026-10-23-sandboxes-worker-associations-index.sql` adds the distinct sparse
+`sandboxes_worker_associations_idx` on `(org_id, worker)` for the public Workers
+`cellCounts`/`cellsOf` predicates: undeleted rows with a non-null Worker,
+**regardless of runtime or state**. Public create validation is not a database
+constraint. Do not substitute `runtime = 'cell'` or replace the upstream
+`sandboxes_cells_idx`, which serves the admin runtime-cell inventory. Drizzle
+`0152` records metadata only; run the concurrent hand lane before deployment and
+verify `pg_index.indisvalid`.
+
+Local qualification on 2026-10-23 used the actual Workers HTTP router, a migrated
+PostgreSQL 16 database with 200,000 wide sandbox rows/current indexes, real
+MinIO, and isolated Linux arm64 Bun 1.4.2. The target org had 50,000
+unassociated rows and 200 associated rows across four states and both
+cell/microvm runtimes. Foreign associations, soft-deleted rows, null Workers
+and an invalid-name association were retained. Healthy A/A preceded fixed
+100-arrivals/s ABBA: all 3,200 measured responses matched exact inventory and
+all 640 competing unassociated-row writes completed without retries or drops.
+Scheduled-arrival HTTP p95 was A1 5,880.94 ms / B1 4.49 ms / B2 4.67 ms /
+A2 5,457.40 ms; the baseline saturated, so these are queue-inclusive load
+results, **not** an unsaturated latency or fleet-wide improvement claim.
+Maximum dispatch lag was 10.60 ms. Writer p95 was A 11.53/11.65 ms versus
+B 8.18/8.81 ms. Separate HTTP member identity/state, tenant, soft-deletion and
+DELETE-409 guards passed before, with and after reversing the candidate.
+
+Diagnostic count plans changed from a parallel sequential scan (33,410 shared
+buffers, 23.41 ms) to an index-only scan (8 buffers, 0.133 ms); member lookup
+used the same sparse index. Its 16 KiB was 0.0056% of the baseline 293.6 MB
+total relation footprint. Storage and B-tree maintenance scale with live
+associations, not with all sandbox history: insert/delete/reassociation pays
+an additional index write. There is no included state/identity payload or new
+indexed state column. The write guard covers unassociated updates, not the
+worst-case association churn rate. Raw preregistration, every arrival, plans,
+oracles and verdict are retained in the run artifact
+`pt-worker-association-20261023`; Darwin native HTTP remains unqualified.
+
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)
 as the first statement of the migration transaction. It bounds how long a
