@@ -1,5 +1,5 @@
 {
-  "id": "25be01e9-1ba9-4b7f-82f6-44f0e295aa87",
+  "id": "5287a2a6-2fc8-44d4-ac69-0dc0cfcd1f1e",
   "prevId": "31bb4b4d-f746-4545-b5ff-0f758de22b2e",
   "version": "7",
   "dialect": "postgresql",
@@ -12266,6 +12266,30 @@
           "primaryKey": false,
           "notNull": false
         },
+        "archive_s3_bucket": {
+          "name": "archive_s3_bucket",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "backup_s3_bucket": {
+          "name": "backup_s3_bucket",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_bucket": {
+          "name": "snap_refs_bucket",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_descriptor_key": {
+          "name": "snap_refs_descriptor_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "db_user": {
           "name": "db_user",
           "type": "text",
@@ -13414,22 +13438,6 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "sandboxes_parent_fk_idx": {
-          "name": "sandboxes_parent_fk_idx",
-          "columns": [
-            {
-              "expression": "parent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"sandboxes\".\"parent_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
