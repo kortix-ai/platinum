@@ -508,11 +508,12 @@ class Tap:
                         counts["response_2xx"] += 1
                 self.n += 1
             if ms >= self.SLOW_MS and self.on_slow:
+                client_wait = lm_metrics.client_wait_ms(ms, attempt)
                 self.on_slow(source=source, op=op, code=code, ms=round(ms),
                              attempt_ms=round(attempt) if attempt is not None else None,
                              backoff_ms=round(waits[0]) if waits is not None else None,
                              requested_retry_wait_ms=round(waits[1]) if waits is not None else None,
-                             client_wait_ms=round(max(0, ms - attempt)) if attempt is not None else None,
+                             client_wait_ms=round(client_wait) if client_wait is not None else None,
                              started=round(t0, 3))
             return out
         ctx.req = req
@@ -2177,7 +2178,8 @@ class Run:
                      "n": {op: len(v) for op, v in sorted(lat.items())},
                      "slow": [{"t": round(r[0], 1), "op": r[1], "code": r[2], "ms": round(r[3]),
                                "attempt_ms": round(r[4]) if r[4] is not None else None,
-                               "client_wait": r[3] - r[4] >= 1400 if r[4] is not None else None} for r in slow[:10]],
+                               "client_wait": (residual_ms >= 1400
+                                               if (residual_ms := lm_metrics.client_wait_ms(r[3], r[4])) is not None else None)} for r in slow[:10]],
                      "shed_pct": round(100.0 * shed / max(1, n), 2), "err_pct": round(100.0 * err / max(1, n), 3),
                      "generators": gstats},
             "host_access": self.host_access,

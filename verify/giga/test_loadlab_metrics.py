@@ -100,6 +100,30 @@ class RequestEvidenceTests(unittest.TestCase):
         self.assertIsNone(lat["last_attempt_ms"]["p50_ms"])
         self.assertEqual(lat["client_wait_ms"]["n"], 0)
 
+    def test_inconsistent_attempt_cannot_mint_zero_wait_or_supported_tail(self):
+        for wall, attempt in ((10, 20), (None, 20), (10, None), (float("nan"), 20),
+                              (10, float("inf")), (-1, 20), (10, True)):
+            with self.subTest(wall=wall, attempt=attempt):
+                rows = [request(code=503, wall=wall, attempt=attempt)]
+                evidence = metrics.request_evidence(rows, 100, 110)
+                self.assertEqual(evidence["outcomes"]["503"], 1)
+                for cohort in ("all", "failed"):
+                    residual = evidence["latency"][cohort]["client_wait_ms"]
+                    self.assertEqual(residual["n"], 0)
+                    self.assertIsNone(residual["p95_ms"])
+                    self.assertEqual(residual["availability"], "unavailable")
+        valid = [request(wall=30, attempt=10)] * 19
+        inconsistent = request(code=503, wall=10, attempt=20)
+        evidence = metrics.request_evidence(valid + [inconsistent], 100, 110)
+        residual = evidence["latency"]["all"]["client_wait_ms"]
+        self.assertEqual(residual, metrics.distribution([20] * 19))
+        self.assertEqual(residual["tail_qualification"]["p95"], "sparse")
+        failed = evidence["latency"]["failed"]
+        self.assertEqual(failed["wall_ms"]["p95_ms"], 10)
+        self.assertEqual(failed["last_attempt_ms"]["p95_ms"], 20)
+        zero = metrics.request_evidence([request(wall=20, attempt=20)], 100, 110)
+        self.assertEqual(zero["latency"]["all"]["client_wait_ms"], metrics.distribution([0]))
+
     def test_real_socket_records_final_statuses_and_never_claims_correctness(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):

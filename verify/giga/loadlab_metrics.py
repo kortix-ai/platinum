@@ -112,6 +112,11 @@ def counts(rows):
     return result
 
 
+def client_wait_ms(wall, attempt):
+    """A residual needs compatible containing-call and last-attempt measurements."""
+    return wall - attempt if number(wall) and number(attempt) and attempt <= wall else None
+
+
 def request_latency(rows):
     result = {}
     for cohort, samples in (("all", rows), ("success", [r for r in rows if 200 <= r[2] < 300]),
@@ -119,7 +124,7 @@ def request_latency(rows):
         attempts = [r for r in samples if number(r[4])]
         result[cohort] = {"wall_ms": distribution(r[3] for r in samples),
                           "last_attempt_ms": distribution(r[4] for r in attempts),
-                          "client_wait_ms": distribution(max(0, r[3] - r[4]) for r in attempts if number(r[3]))}
+                          "client_wait_ms": distribution(client_wait_ms(r[3], r[4]) for r in samples)}
     return result
 
 
@@ -200,7 +205,7 @@ def request_evidence(rows, start, end, *, source="load", attempts=None, waits=No
             "response_2xx_per_s": round(outcomes["2xx"] / duration, 6) if duration and rows else None,
             "correctness_goodput_per_s": None,
             "correctness_goodput_unavailable_reason": "HTTP 2xx is response success, not an oracle-verified operation",
-            "timing_scope": "one sample per completed logical call; wall includes all attempts/backoff; last_attempt is Ctx.req's returned duration; client_wait is wall minus last_attempt (earlier attempts, backoff and client overhead), not isolated backoff; missing attempt duration stays unavailable",
+            "timing_scope": "one sample per completed logical call; wall includes all attempts/backoff; last_attempt is Ctx.req's returned duration; client_wait is wall minus last_attempt (earlier attempts, backoff and client overhead), not isolated backoff; missing/invalid duration or last_attempt greater than wall leaves client_wait unavailable, not zero",
             "latency": request_latency(rows),
             "by_operation": {op: {"n": len(samples), "outcomes": counts(samples), "latency": request_latency(samples)}
                              for op, samples in sorted(by_op.items())}}

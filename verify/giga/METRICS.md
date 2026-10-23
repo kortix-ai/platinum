@@ -23,6 +23,15 @@ exam-v5 (`evalspec.py`).
 - **The bench twin** is one host: an AMD EPYC 8024P with 8 CPUs and 64 GB of RAM, plus
   the bench CP. Its absolute capacity numbers describe that host, not prod's fleet.
   Ratios such as knee/solo and slowdown carry over; absolute rates per second do not.
+- **Loadlab client waiting** is the logical-call wall duration minus its returned
+  last-attempt duration, in milliseconds. Both must be finite, nonnegative, and
+  the attempt cannot exceed its containing call. Inconsistent or missing pairs
+  contribute no residual sample: they are not clamped to a measured zero and
+  cannot increase the p95/p99 rank-resolution sample count. A genuine equal
+  wall/attempt pair still measures zero. Independently valid wall/attempt samples,
+  failed outcomes and raw evidence remain visible; this residual does not certify
+  correctness or isolated retry backoff. Slow-request events and summary flags
+  use the same unavailable rule.
 
 ## Headline scoreboard
 
