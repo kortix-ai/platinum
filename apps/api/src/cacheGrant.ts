@@ -3,6 +3,36 @@ import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 export const CACHE_GRANT_PURPOSE = 'platinum.regional-cache.data.v1';
 export const CACHE_GRANT_TTL_SECONDS = 45;
 
+// TRUST BOUNDARY — this grant is deliberately NOT org-scoped, and that is a
+// property of the L2 CAS, not an omission.
+//
+// The regional L2 is a CONTENT-ADDRESSED, cross-org dedup pool: a chunk is
+// keyed by its SHA-256 alone (cacheLiveset.ts, internal/cas), so one copy of
+// identical bytes is shared by every template and snapshot in the region that
+// references it — that shared copy IS the warm-pool / CAS hit rate. A host is
+// multi-tenant (the general fleet runs sandboxes for every org at once), so
+// there is no single org to bind a per-host grant to, and binding one would
+// either break dedup (per-org copies) or need a per-SHA ownership index the
+// data plane does not have. So the grant binds (host_id, region) and is
+// short-lived (CACHE_GRANT_TTL_SECONDS, ≤60 s enforced host-side in
+// regionalcache/grant.go), and the cache node authorizes a fetch on it alone.
+//
+// What that does and does NOT expose, with a COMPROMISED host as the precond:
+//   • A holder can GET /v1/chunks/<sha> and POST /v1/has for ANY chunk the
+//     region holds — but a chunk is addressed by its full content hash, so a
+//     fetch needs a SHA the caller already knows; `has` is an existence oracle
+//     for content you can already name, not an enumerator. No data-plane
+//     endpoint lists SHAs (regionalcache/server.go: every one takes a
+//     caller-supplied SHA or returns only aggregate counts).
+//   • The one region-wide enumeration — the liveset of live chunk SHA prefixes
+//     — is NOT on the data plane. It is served by the control plane
+//     (/internal/cache-nodes/:id/liveset) only to a `role==='cache'`
+//     credential bound to that node id (api/cacheNodes.ts, cacheConfinement.ts),
+//     never to a data-plane grant, and a cache node already holds its region's
+//     chunks. So a rogue host with a data grant cannot enumerate the region.
+// Tightening further (per-grant chunk allow-lists, or intra-org dedup) would
+// cost the cross-region, cross-org hit rate the L2 exists to provide; it is a
+// deliberate trade, revisited only if a host compromise becomes in-scope.
 export type CacheGrantPayload = {
   v: 1;
   purpose: typeof CACHE_GRANT_PURPOSE;

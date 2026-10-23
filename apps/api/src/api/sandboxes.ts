@@ -1456,7 +1456,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   o: { minSecretPolicyV: number; volNeeds: any; waitSince: number; route: 'start' | 'resume' }) {
   const id = sbx.id;
   const rootVol = await import('../vol/rootVolume');
-  const giveBack = async (status: 409 | 503, body: Record<string, unknown>) => {
+  const giveBack = async (status: 409 | 503 | 403, body: Record<string, unknown>) => {
     const back = sbx.state === 'failed-start' || sbx.state === 'archived' ? sbx.state : 'stopped';
     await db.update(sandboxes).set({ state: back }).where(eq(sandboxes.id, id));
     invalidateSbx(id);
@@ -1464,7 +1464,27 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   };
   const [tplRow] = sbx.templateId ? await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1) : [];
   if (!tplRow) return giveBack(409, { error: 'the sandbox template is gone; its kernel cannot be resolved', code: 'conflict' });
-  const pin = c.req.query('host') || null;
+  // ?host=<target> names the placement host. Naming a target host is an
+  // operator primitive, exactly as /migrate and /move are (both admin-only:
+  // "naming a target host is an operator action", migrate FMEA G6). This
+  // root-volume start IS the documented substitute for /migrate on a
+  // volume-backed box (see /:id/migrate's root_volume refusal, which tells the
+  // operator to "stop it and start it with ?host=<target>"), so the pin exists
+  // for the operator draining/placing a box — not the tenant. Left open to a
+  // tenant it was deterministic placement onto ANY ready host in the org's pool
+  // tiers, and general ⊆ every tier, so it reached any shared-fleet host —
+  // across regions too, since scheduleOnHost applies NO region fence that
+  // schedule() does. That defeats "co-residence is opportunistic" (a tenant
+  // could park its box on a host already running another org's sandboxes) and
+  // leaks fleet topology. No SDK/CLI/web client sends ?host= (operator-only), so
+  // reject it for a non-admin rather than scope it: scoping the target to the
+  // caller's own region+pool would still leave same-region shared-fleet
+  // targeting open, which is the whole attack. An admin pin keeps working.
+  const requestedPin = c.req.query('host') || null;
+  if (requestedPin && auth?.role !== 'admin') {
+    return giveBack(403, { error: 'forbidden — naming a target host (?host=) is an operator (admin) action', code: 'forbidden' });
+  }
+  const pin = requestedPin;
   const move = c.req.query('move') === '1';
   const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
     // The volume's head was cut from the template's rootfs: same guest kernel (guestKernel.ts).
