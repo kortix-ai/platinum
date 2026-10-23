@@ -738,8 +738,10 @@ cohort and definition context available on demand rather than a manifest dump.
   Metrics and Load Lab share `panel_charts.py`: square frames/samples, stepped
   traces, UTC axes and raw-sample hover. Compact log/mean/max indicators stay
   visible; full captions, denominators, log floors and display-bucket semantics
-  are inside keyboard/touch-accessible **[?]** methods. Legends retain raw peaks.
-  Method expansion and summary focus survive redraw/resize. Hover values appear
+  are inside keyboard/touch-accessible **[?]** methods. Legends and raw-sample
+  hover retain recorded numeric values without rounding or `k` abbreviation;
+  only axis labels use compact rounding. Method expansion and summary focus
+  survive redraw/resize. Hover values appear
   only inside the data rectangle, never over axes, plot padding, legends or
   method controls. Missing samples break
   curves and measured zero stays zero. Only the primary chart labels shared

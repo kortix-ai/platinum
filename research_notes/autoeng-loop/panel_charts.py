@@ -17,7 +17,7 @@ _STYLE = r"""<style id="bench-terminal-charts">
 .terminal-chart .tc-method-copy p:last-child{margin-bottom:0}
 .terminal-chart .tc-legend{display:flex;flex-wrap:wrap;gap:2px 12px;color:#a1a1aa;margin:0 0 6px}
 .terminal-chart .tc-legend span{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}
-.terminal-chart .tc-legend b{color:#fafafa;font-weight:500;white-space:nowrap}
+.terminal-chart .tc-legend b{color:#fafafa;font-weight:500;overflow-wrap:anywhere}
 .terminal-chart .tc-key{display:inline-block;width:10px;height:0;border-top:1px solid;flex:none}
 .terminal-chart .tc-key.tc-dash{border-top-style:dashed}
 .terminal-chart svg{display:block;width:100%;overflow:hidden;font-family:inherit}
@@ -72,6 +72,7 @@ const BenchCharts=(()=>{
     const {t0,t1}=o,X=t=>L+(t-t0)/(t1-t0)*iw,gap=Math.max(5,2.5*(t1-t0)/o.n);
     const number=v=>v===0?'0':Math.abs(v)<1?String(+v.toPrecision(3)):Math.abs(v)>=1000?`${(v/1000).toFixed(Math.abs(v)>=10000?0:1)}k`:String(+v.toFixed(Math.abs(v)<10?2:1));
     const fv=v=>o.pct?number(v*100)+'%':number(v);
+    const rawValue=v=>o.pct?String(v*100)+'%':String(v);
     const title=`<div class="tc-title"><span>${esc(o.title)}</span><span class="tc-sub">${esc(o.unit||'')}</span></div>`;
     const chrome=(reduced,hasNumbers,belowFloor)=>{
       const aggregation=o.agg==='max'?'maximum':'mean',key='chart-method:'+(o.methodKey||el.id||o.title);
@@ -81,6 +82,7 @@ const BenchCharts=(()=>{
       method.push(reduced?`Display trace: time-bucket ${aggregation}, targeting ${o.n} display buckets across the recorded window. Legend and hover use raw recorded samples, not display-bucket values.`:`Display trace: raw recorded samples; no display bucketing is applied at this sample count. If reduction is needed, the display targets ${o.n} time buckets with the ${aggregation} of each bucket. Legend and hover always use raw recorded samples.`);
       method.push('Display-bucket mean is the arithmetic mean of the available samples in that bucket; maximum is their largest value. Missing samples, real zeroes and long gaps interrupt bucket groups and remain explicit.');
       method.push(o.legend==='now'?'Latest: the last raw recorded sample in each series; an unavailable last sample stays unavailable. Hover shows the nearest raw sample and its UTC timestamp.':'Peak: the highest available raw recorded value across each supplied series, not a display-bucket peak. Hover shows the nearest raw sample and its UTC timestamp.');
+      method.push('Axes use compact rounded labels; legend and hover retain the recorded numeric value without rounding or k-abbreviation.');
       if(o.log)method.push(`Log scale: values below 1 ${o.unit||''} are shown at the floor${belowFloor?' (present in this recording)':''}; the actual recorded values remain in the legend and hover.`);
       method.push('Missing or unavailable samples remain gaps, not zeroes. Real zeroes are retained. Gaps between samples are not interpolated into evidence of health; these diagnostic traces do not establish a pass or an optimization win.');
       const events=(o.marks||[]).filter(m=>finite(m.t)&&m.t>=t0&&m.t<=t1);
@@ -116,8 +118,8 @@ const BenchCharts=(()=>{
       svg+=`<path d="${d}" fill="none" stroke="${esc(sr.color)}" stroke-width="1" ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin="miter" stroke-linecap="butt" vector-effect="non-scaling-stroke"/>${points}`;
     }
     svg+=`<line class="tc-crosshair" x1="0" x2="0" y1="${T}" y2="${T+ih}" stroke="#71717a" style="display:none"/><rect x="${L}" y="${T}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
-    const legend=`<div class="tc-legend"><span title="${o.legend==='now'?'Last raw recorded sample in each series':'Highest available raw recorded value in each series'}">${o.legend==='now'?'latest':'peak'}</span>${o.series.map(sr=>{const v=recordedValue(sr,o.legend);return `<span><i class="tc-key ${sr.dash?'tc-dash':''}" style="border-top-color:${esc(sr.color)}"></i>${esc(sr.name)} <b>${v==null?'—':fv(v)}</b></span>`;}).join('')}</div>`;
-    state.chart={series:o.series,X,t0,t1,L,iw,W,H,T,ih,fv,gap};
+    const legend=`<div class="tc-legend"><span title="${o.legend==='now'?'Last raw recorded sample in each series':'Highest available raw recorded value in each series'}">${o.legend==='now'?'latest':'peak'}</span>${o.series.map(sr=>{const v=recordedValue(sr,o.legend);return `<span><i class="tc-key ${sr.dash?'tc-dash':''}" style="border-top-color:${esc(sr.color)}"></i>${esc(sr.name)} <b>${v==null?'—':esc(rawValue(v))}</b></span>`;}).join('')}</div>`;
+    state.chart={series:o.series,X,t0,t1,L,iw,W,H,T,ih,fv:rawValue,gap};
     replaceChart(el,state,chrome(reduced,true,belowLogFloor)+legend+svg+'<div class="tc-tip"></div>');
   }
   function hide(el){const tip=el.querySelector('.tc-tip'),line=el.querySelector('.tc-crosshair');if(tip)tip.style.display='none';if(line)line.style.display='none';}
