@@ -133,5 +133,9 @@ more than 1,000 uploaded versions. Versions remain newest first (version ID
 ascending when upload timestamps tie), with the active version marked even
 when it is beyond the first storage page. A failed storage listing fails the
 request rather than returning or caching a partial list.
+Only a native `NoSuchKey` response means that a pointer or version index is
+absent. Denied reads, transport failures and invalid stored JSON fail the
+request instead of hiding a Worker, losing its active version or treating an
+unreadable immutable manifest as a new upload.
 
 It carries one built module and the bindings the manifest can express — Durable Objects, services and string `vars` (`manifestFromWrangler`, pinned against manifests celld 0.6.2 wrote). A config that declares anything else (`kv_namespaces`, `r2_buckets`, `queues`, `workflows`, `d1_databases`, `assets`, `triggers`, `worker_loaders`, `containers`, `define`, `rules`) is refused by name rather than deployed without it; use celld.

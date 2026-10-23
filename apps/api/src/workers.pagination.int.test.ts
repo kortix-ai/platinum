@@ -151,3 +151,58 @@ paginationTest('a later native LIST failure makes both HTTP enumerations fail in
     forgetWorkerList(org);
   }
 }, 60_000);
+
+paginationTest('failed or corrupt object reads never certify a partial Worker list or an absent active version', async () => {
+  const originalEndpoint = process.env.PT_S3_ENDPOINT;
+  const cfg = s3Cfg()!;
+  const signer = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3', retries: 0 });
+  let fault: 'pointer-denied' | 'pointer-corrupt' | 'index-denied' | null = null;
+  let injected = 0;
+  const source = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    const url = new URL(request.url);
+    const pointer = url.pathname.endsWith(root(org, target) + 'deploy/current.json');
+    const index = url.pathname.endsWith(root(org, target) + `versions/${active}.json`);
+    if (request.method === 'GET' && ((fault?.startsWith('pointer-') && pointer) || (fault === 'index-denied' && index))) {
+      injected++;
+      return fault === 'pointer-corrupt'
+        ? new Response('{not-json', { status: 200 })
+        : new Response('<Error><Code>AccessDenied</Code><Message>owned fixture read denied</Message></Error>', {
+          status: 403, headers: { 'content-type': 'application/xml' },
+        });
+    }
+    const upstream = await signer.fetch(`${endpoint}${url.pathname}${url.search}`, { method: request.method });
+    const headers = new Headers(upstream.headers);
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    return new Response(upstream.body, { status: upstream.status, headers });
+  } });
+  try {
+    process.env.PT_S3_ENDPOINT = `http://127.0.0.1:${source.port}`;
+    for (const pointerFault of ['pointer-denied', 'pointer-corrupt'] as const) {
+      fault = pointerFault;
+      for (const path of ['', `/${target}`, `/${target}/versions`]) {
+        forgetWorkerList(org);
+        const response = await fetch(baseUrl + path);
+        expect(response.status).toBe(500);
+      }
+    }
+    fault = 'index-denied';
+    expect((await fetch(`${baseUrl}/${target}/versions`)).status).toBe(500);
+    expect(injected).toBe(7);
+    fault = null;
+    // Real absence remains absence; a failed read must not poison recovery.
+    expect((await fetch(`${baseUrl}/ghost`)).status).toBe(404);
+    const list = await fetch(baseUrl);
+    expect(list.status).toBe(200);
+    expect(workersBody.parse(await list.json()).workers).toEqual(names.map(name => ({ name, script_name: 'page-script', version: active, cells: 0 })));
+    const versions = await fetch(`${baseUrl}/${target}/versions`);
+    expect(versions.status).toBe(200);
+    expect(versionsBody.parse(await versions.json())).toEqual({ name: target, active, versions: expectedVersions });
+    expect(JSON.parse(await makeClient(cfg).file(root(otherOrg, 'foreign-worker') + 'deploy/current.json').text()))
+      .toEqual({ script_name: 'foreign', version: ids[0] });
+  } finally {
+    process.env.PT_S3_ENDPOINT = originalEndpoint;
+    source.stop(true);
+    forgetWorkerList(org);
+  }
+}, 60_000);

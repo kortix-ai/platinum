@@ -56,9 +56,13 @@ function store() {
   return cfg ? makeClient(cfg) : null;
 }
 async function readJson(client: any, key: string): Promise<any | null> {
-  // One round trip: a missing key throws, and that is the "null" answer. The
-  // earlier exists()+text() pair doubled every read against a remote bucket.
-  try { return JSON.parse(await client.file(key).text()); } catch { return null; }
+  // Only a missing key is absence. Other read/parse failures must not certify
+  // an incomplete list, an inactive version or a missing immutable manifest.
+  try { return JSON.parse(await client.file(key).text()); }
+  catch (error: any) {
+    if (error?.code === 'NoSuchKey') return null;
+    throw error;
+  }
 }
 
 // THE LIST IS CACHED PER ORG. Listing means an object-store LIST plus one
