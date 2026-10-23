@@ -22,7 +22,9 @@ import { dbGlobal } from '../db/global';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
-import { clientIpFromHeaders } from '../rateLimit';
+import { clientIpFromHeaders, rateLimitIp } from '../rateLimit';
+import { OAUTH_REGISTER_PATH, oauthRegisterAdmit, wildcardRedirectUri } from '../oauthRegisterLimit';
+import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
@@ -538,6 +540,38 @@ export const auth = betterAuth({
     // Reaching this hook means CSRF/origin already passed, so the sign-out will
     // succeed — emit optimistically.
     before: createAuthMiddleware(async (ctx) => {
+      // OAuth dynamic client registration is open to anonymous agents, so it is
+      // rate limited here, at the endpoint, per IP and under a process-wide
+      // ceiling (oauthRegisterLimit.ts: better-auth's own limiter never runs,
+      // NODE_ENV is unset). ctx.request is absent for in-process auth.api.*
+      // calls, which are trusted and not counted.
+      if (ctx.path === OAUTH_REGISTER_PATH && ctx.request) {
+        const verdict = oauthRegisterAdmit(rateLimitIp(ctx.request.headers));
+        if (!verdict.ok) {
+          // Braked like every other in-memory refusal (sheddingBrake.ts); the
+          // token is already refused, nothing is held.
+          await brakeShed('ratelimit');
+          throw new APIError('TOO_MANY_REQUESTS', {
+            error: 'rate_limited',
+            error_description: 'too many client registrations, try again shortly',
+            code: 'rate_limited',
+            message: 'too many client registrations, try again shortly',
+          }, { 'retry-after': String(spreadRetryAfterSeconds(verdict.retryAfterS)) });
+        }
+      }
+      // better-auth's SafeUrlSchema already refuses javascript:/data:/vbscript:,
+      // fragments and http off loopback; a wildcard host is the one shape it
+      // stores (oauthRegisterLimit.ts). RFC 7591 §3.2.2 names the error.
+      if (ctx.path.includes('/oauth2/')) {
+        const wildcard = wildcardRedirectUri(ctx.body);
+        if (wildcard) {
+          throw new APIError('BAD_REQUEST', {
+            error: 'invalid_redirect_uri',
+            error_description: 'a redirect URI host must be an exact host name, not a wildcard',
+            message: 'a redirect URI host must be an exact host name, not a wildcard',
+          });
+        }
+      }
       // A sandbox preview is never a callback target (M4). The trustedOrigins
       // function cannot see the body these arrive in, and better-auth would
       // otherwise accept them through `https://*.platinum.dev`. Refused before

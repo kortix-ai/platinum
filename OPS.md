@@ -244,6 +244,10 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_PREAUTH_BURST` | 200 | default tier burst |
 | `PT_PREAUTH_LOGIN_RATE_PER_S` | 5 | `POST /api/auth/*` sustained req/s per client IP |
 | `PT_PREAUTH_LOGIN_BURST` | 30 | login tier burst |
+| `PT_OAUTH_REGISTER_IP_BURST` | 20 | `POST /api/auth/oauth2/register` (anonymous OAuth client registration) burst per client IP. Always enforced, independent of `PT_PREAUTH_MODE`; `0` or junk keeps the default. 429 `error: "rate_limited"`; `/metrics` reason `oauth_register_ip`. |
+| `PT_OAUTH_REGISTER_IP_PER_HOUR` | 60 | sustained registrations per hour per client IP |
+| `PT_OAUTH_REGISTER_GLOBAL_BURST` | 100 | process-wide registration burst (per CP process). The per-IP key is rotatable behind the proxy, so this ceiling is what bounds a flood. `/metrics` reason `oauth_register_global`. |
+| `PT_OAUTH_REGISTER_GLOBAL_PER_HOUR` | 1200 | process-wide sustained registrations per hour |
 | `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
