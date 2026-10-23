@@ -1576,12 +1576,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(rows as any[]));
   })
 
-  // Workers: each one's cells as celld reports them, worst first (cellStates.ts).
-  // ?org=&worker= adds that Worker's every cell.
+  // Workers: every one with a cell, as celld reports its cells, worst first
+  // (cellStates.ts). ?q=&flag=&limit=&offset= page it; ?org=&worker= answers
+  // that one Worker in full: its cells, versions and recent host events.
   .get('/workers.json', async (c) => {
+    const { listWorkers, workerDetail } = await import('../cellStates');
     const org = c.req.query('org');
-    const { listWorkers } = await import('../cellStates');
-    return c.json(await listWorkers(org ? { orgId: org, worker: c.req.query('worker') ?? '' } : undefined));
+    if (org) {
+      const one = await workerDetail(org, c.req.query('worker') ?? '');
+      return one ? c.json(one) : c.json({ error: 'no cell serves this Worker', code: 'not_found' }, 404);
+    }
+    return c.json(await listWorkers({ q: c.req.query('q'), flag: c.req.query('flag'),
+      limit: parseInt(c.req.query('limit') ?? '50') || 50, offset: parseInt(c.req.query('offset') ?? '0') || 0 }));
   })
 
   // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.

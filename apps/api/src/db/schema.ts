@@ -1155,6 +1155,10 @@ export const sandboxes = pgTable('sandboxes', {
   // CREATE INDEX in the transactional migrator blocks writers for the whole
   // build. Declared here so fresh deploys stay in sync — the same split
   // sbx_template_id_idx above uses.
+  // Every cell in any state, by Worker: the admin Workers view (cellStates.ts).
+  // Built CONCURRENTLY by migrations/2026-10-23-sandboxes-cells-index.sql.
+  cellsIdx: index('sandboxes_cells_idx').on(t.orgId, t.worker)
+    .where(sql`${t.runtime} = 'cell' and ${t.deletedAt} is null`),
   cellPeersIdx: index('sbx_cell_peers_idx').on(t.hostId, t.orgId, t.id)
     .where(sql`${t.deletedAt} is null and ${t.state} = 'running' and ${t.runtime} = 'cell'`),
 }));

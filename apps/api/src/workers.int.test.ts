@@ -186,6 +186,21 @@ s3Test('GET /:name/versions lists every upload newest first with the active one 
   expect((await other.request('/pi-agent/versions')).status).toBe(404);   // another org: not found, not empty
 });
 
+s3Test("a version celld deployed straight to the bucket, with no versions/ index, is listed and active — giga workers.read_contract, dev 2026-10-23", async () => {
+  // `celld deploy --bucket` is upstream's own deploy, and a version deployed
+  // that way before /v1/worker-storage indexed it (c62-counter on dev,
+  // 2026-10-19) has only celld's manifest: the active version was missing from
+  // its own Worker's versions list.
+  const c = makeClient(s3Cfg()!), v = 'abcdef0123456789';
+  await c.write(key('direct', `deploy/counter/${v}/manifest.json`), JSON.stringify({ schema_version: 1, script_name: 'counter' }));
+  await c.write(key('direct', `deploy/counter/${v}/index.js`), 'export default {}');
+  await c.write(key('direct', 'deploy/current.json'), JSON.stringify({ script_name: 'counter', version: v, prefix: `deploy/counter/${v}` }));
+  const body = await (await app.request('/direct/versions')).json() as any;
+  expect(body.active).toBe(v);
+  expect(body.versions).toEqual([expect.objectContaining({ version: v, script_name: 'counter', active: true })]);
+  expect(body.versions[0].uploaded_at).toBeTruthy();
+});
+
 s3Test('a worker with cells but no upload answers an EMPTY versions list (200), not 404 — the drawer shows "nothing uploaded yet"', async () => {
   const lone = await makeSandbox(pg!, { orgId, templateId }, { runtime: 'cell', state: 'running' });
   await pg!`UPDATE sandboxes SET worker = 'cells-only-v' WHERE id = ${lone}`;
