@@ -280,6 +280,27 @@ preserve size/mtime, verify the local bytes and outgoing base, and reject a late
 update based on a falsely accepted relabel. These Linux component checks do not
 replace live volume entitlement, guest-mount or fleet evidence.
 
+### Full and incremental volume indexing
+
+`TestVolumeIndexPreservesFullAndDeltaContent` publishes real ext4 indexes through
+`volIndexer.Build`: partial dirty input with no base, actual tracked image
+mutations and a delta, then a full rebuild. It verifies complete paths, published
+pages, sparse file bytes, metadata, symlinks and unchanged/changed ownership VIDs.
+CI builds the static `pt-volfs` helper before host-agent Go tests and requires
+`mke2fs`; local runs need `PT_VOLFS_TEST_HELPER` set to a compatible helper.
+A missing helper is unqualified, not filesystem evidence.
+
+`BenchmarkVolumeIndexBuild` times the outer production build, not only its
+internal delta/page routines. Its no-dirty and dense-dirty full rebuilds validate
+each published result with the timer stopped and report allocations, not fake
+throughput based on total image size. Full rebuilds do not need dirty-block
+expansion; incremental builds still deduplicate and sort their dirty blocks.
+These helper/file/fixture-store checks do not prove VM lifecycle, live object
+storage or fleet performance. Under-load comparisons additionally require every
+dynamic transition and measured output to pass, active independent CPU/I/O load,
+bounded offered backlog and complete worker/file cleanup before any timing score.
+
+
 
 ### Cross-client live regression gate
 

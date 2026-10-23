@@ -4,7 +4,10 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-$PWD/pt-volfs-linux-amd64}"
-docker run --rm --platform linux/amd64 -v "$here":/src:ro -v "$(dirname "$out")":/out debian:trixie-slim sh -ec '
+# Empty positional arguments are safe with Bash 3.2 nounset; empty arrays are not.
+set --
+if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then set -- --network "$PT_BUILD_DOCKER_NETWORK"; fi
+docker run --rm "$@" --platform linux/amd64 -v "$here":/src:ro -v "$(dirname "$out")":/out debian:trixie-slim sh -ec '
   apt-get update -qq >/dev/null
   apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
   cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/'"$(basename "$out")"'

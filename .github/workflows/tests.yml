@@ -489,6 +489,14 @@ jobs:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
           cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Build real ext4 test helper
+        if: matrix.module == 'hosts/host-agent'
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          command -v mke2fs >/dev/null
+          bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
+          echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
       - name: build + test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         # MODULE_SLUG: artifact names can't contain '/'.
