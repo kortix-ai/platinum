@@ -126,7 +126,7 @@ is `DROP INDEX CONCURRENTLY <name>;` and a rebuild, never a new drizzle migratio
 `2026-10-23-sandboxes-org-live-count-index.sql` adds the compact
 `sandboxes_org_live_count_idx` for exact paginated totals. The ordered-page
 index stays in place; stopped, archived and failed rows still count until
-soft-deleted. Drizzle `0148` records its metadata, while the hand lane performs
+soft-deleted. Drizzle `0149` records its metadata, while the hand lane performs
 the concurrent build. Verify the hand lane completed before attributing a count
 latency change to this release; no query or API response contract changes.
 

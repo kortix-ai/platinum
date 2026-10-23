@@ -36,6 +36,7 @@ import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
+import { INVITE_TTL_MS } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -963,6 +964,14 @@ export const auth = betterAuth({
       // Cap a free user at one extra org until billing exists. Lift later
       // via per-plan limits.
       organizationLimit: 5,
+      // POST /api/auth/organization/invite-member writes the same bauth_invitation
+      // row as POST /v1/auth/orgs/members/invite (invites.ts), and both are read
+      // by the same accept/preview routes and the dashboard's ?invite= link. So
+      // the same lifetime (better-auth's default is 48 h, ours 7 days) and, in
+      // beforeCreateInvitation below, the same `inv_<ulid>` id: the dashboard
+      // only opens an invite link whose code matches /^inv_[A-Za-z0-9]+$/, and
+      // a better-auth default id (32 random chars, no prefix) never would.
+      invitationExpiresIn: INVITE_TTL_MS / 1000,
       // metadata.system / .internal / .gpuEnabled carry platform authority
       // (see RESERVED_ORG_METADATA_KEYS above). Refuse them on any user-driven
       // org create/update. Defence in depth: metadata coming through these
@@ -990,6 +999,11 @@ export const auth = betterAuth({
             throw new APIError('GONE', { message: 'this organization has been deleted' });
           }
         },
+        // The invitation id (see invitationExpiresIn above for why `inv_`).
+        // crud-invites.mjs merges `data` over the invitation it is about to
+        // create and the org adapter creates it with forceAllowId, so this id
+        // is the row's id. Nothing else is returned, so nothing else changes.
+        beforeCreateInvitation: async () => ({ data: { id: `inv_${ulid()}` } }),
         // crud-org.mjs (node_modules/better-auth/dist/plugins/organization/routes/
         // crud-org.mjs, `const deleteOrganization = …`) runs this BEFORE calling
         // adapter.deleteOrganization(organizationId), passed { organization, user }

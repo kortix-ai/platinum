@@ -1,5 +1,5 @@
 {
-  "id": "959de469-2109-4e90-9bea-0d090662a9d3",
+  "id": "0da6b5c4-66d1-4128-a7aa-eacc6e4bea99",
   "prevId": "771a41a9-03a8-47ea-93b4-4b8d1c458ea7",
   "version": "7",
   "dialect": "postgresql",
@@ -13300,22 +13300,7 @@
           "method": "btree",
           "with": {}
         },
-        "sandboxes_org_live_count_idx": {
-          "name": "sandboxes_org_live_count_idx",
-          "columns": [
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"sandboxes\".\"deleted_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
+
         "sbx_host_state_idx": {
           "name": "sbx_host_state_idx",
           "columns": [
@@ -20487,6 +20472,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         }
       },
       "indexes": {

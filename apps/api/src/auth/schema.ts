@@ -137,6 +137,13 @@ export const bauthInvitation = pgTable('bauth_invitation', {
   status:         text('status').notNull().default('pending'), // 'pending' | 'accepted' | 'rejected' | 'cancelled'
   expiresAt:      timestamp('expires_at', { withTimezone: true }).notNull(),
   inviterId:      text('inviter_id').notNull().references(() => bauthUser.id, { onDelete: 'cascade' }),
+  // Required by the organization plugin: its adapter writes createdAt on every
+  // invitation, and the drizzle adapter refuses a field the table does not
+  // declare. Without it POST /api/auth/organization/invite-member answered 500
+  // ("The field \"createdAt\" does not exist in the \"invitation\" Drizzle
+  // schema") in every region. The DB default covers our own inserts
+  // (invites.ts), which do not set it. Migration 0148.
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   emailIdx: index('bauth_invitation_email_idx').on(t.email),
 }));

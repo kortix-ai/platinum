@@ -643,9 +643,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0147 (auth_invalidations, credential-cache evictions every
   // control-plane process polls): 1792705703200.
   //
+  // Moved for 0148 (bauth_invitation.created_at, the field better-auth's
+  // organization plugin writes on every invitation): 1792719097621.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792705703200);
+  expect(finalMigration.folderMillis).toBe(1792719097621);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
