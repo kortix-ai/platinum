@@ -400,8 +400,12 @@ real bearer-authenticated credential minting and signed HTTP against owned
 PostgreSQL/S3 fixtures. It overlaps 16 independent 256 KiB writes for two rounds,
 checks exact HEAD/GET/range/LIST contracts, requires exactly one of eight
 conditional creates to win, then verifies expiry, DB revocation and scoped
-deletion without deleting an unrelated sentinel. Run it in its own Bun process
-(other storage suites intentionally replace the key-status lookup):
+deletion without deleting an unrelated sentinel. Separate HTTP fault-injection
+cases force identity/gzip XML, malformed/unsupported encodings, and a compressed
+response exceeding the decoded 8 MiB limit, on direct and Cloudflare-marked
+paths. These cases do not substitute for the real MinIO storage oracle. Run the
+suite in its own Bun process (other storage suites intentionally replace the
+key-status lookup):
 
 ```sh
 cd apps/api

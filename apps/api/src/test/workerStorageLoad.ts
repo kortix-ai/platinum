@@ -120,6 +120,41 @@ export async function workerStorageLoadContract(receipt: (event: object) => void
     assert.deepEqual([...xml.matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]).sort(), [...objectNames, 'load/cas'].sort());
     assert(!xml.includes('orgs/'));
     assert(!xml.includes('sentinel'));
+    // Fault-injection transport fixtures complement, never replace, the real
+    // MinIO oracle above. Force each representation regardless of S3 settings.
+    const protocolXml = `<ListBucketResult><Contents><Key>orgs/${orgs[0]}/workers/${worker}/load/object-00</Key></Contents></ListBucketResult>`;
+    const translatedXml = '<ListBucketResult><Contents><Key>load/object-00</Key></Contents></ListBucketResult>';
+    const gzipXml = Bun.gzipSync(new TextEncoder().encode(protocolXml));
+    const oversizedXml = Bun.gzipSync(new Uint8Array((8 << 20) + 1).fill(120));
+    const upstreamFixture = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const mode = new URL(request.url).searchParams.get('fixture');
+      const body = mode === 'gzip' ? gzipXml : mode === 'oversized' ? oversizedXml : mode === 'malformed' ? Uint8Array.of(1, 2, 3) : protocolXml;
+      const encoding = mode === 'identity' ? 'identity' : mode === 'unsupported' ? 'unknown' : 'gzip';
+      return new Response(body, { headers: { 'content-type': 'application/xml', 'content-encoding': encoding } });
+    } });
+    const savedEndpoint = process.env.PT_S3_ENDPOINT;
+    try {
+      process.env.PT_S3_ENDPOINT = `http://127.0.0.1:${upstreamFixture.port}`;
+      for (const cloudflare of [false, true]) for (const mode of ['identity', 'gzip', 'unsupported', 'malformed', 'oversized']) {
+        const response = await aws.fetch(url(`?list-type=2&fixture=${mode}`), {
+          headers: cloudflare ? { 'cf-ray': 'owned-encoding-fixture' } : {},
+        });
+        if (mode === 'identity' || mode === 'gzip') {
+          assert.equal(response.status, 200, `${mode}, CF=${cloudflare}`);
+          assert.equal(response.headers.get('content-encoding'), null);
+          assert.equal(response.headers.get('content-length'), String(Buffer.byteLength(translatedXml)));
+          assert.equal(await response.text(), translatedXml);
+        } else {
+          assert.equal(response.status, 502, `${mode}, CF=${cloudflare}`);
+          assert.match(await response.text(), /<Code>InternalError<\/Code>/);
+        }
+      }
+      receipt({ phase: 'protocol-encoding-fixtures', identityAndGzip: 200, unsupportedMalformedOversized: 502, cloudflareAndDirect: true });
+    } finally {
+      if (savedEndpoint === undefined) delete process.env.PT_S3_ENDPOINT;
+      else process.env.PT_S3_ENDPOINT = savedEndpoint;
+      upstreamFixture.stop(true);
+    }
     await denied(await aws.fetch(url(objectNames[0]!, 'load-b')));
     const crossOrg = await foreign.fetch(url(objectNames[0]!));
     assert.equal(crossOrg.status, 404);

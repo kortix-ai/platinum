@@ -269,11 +269,11 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
         // object metadata; decoding it as UTF-8 corrupts the signed S3 response.
         let protocolBody = upstream.body;
         const encoding = upstream.headers.get('content-encoding')?.toLowerCase();
-        if (!viaCloudflare && encoding && encoding !== 'identity') {
-          if (encoding !== 'gzip' && encoding !== 'deflate') {
-            await protocolBody?.cancel();
-            return s3Error(502, 'InternalError', 'unsupported upstream listing encoding');
-          }
+        if (encoding && encoding !== 'identity' && encoding !== 'gzip' && encoding !== 'deflate') {
+          await protocolBody?.cancel();
+          return s3Error(502, 'InternalError', 'unsupported upstream listing encoding');
+        }
+        if (!viaCloudflare && (encoding === 'gzip' || encoding === 'deflate')) {
           protocolBody = protocolBody?.pipeThrough(new DecompressionStream(encoding)) ?? null;
         }
         let raw: Uint8Array | null;
