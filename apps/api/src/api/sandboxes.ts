@@ -4690,7 +4690,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         eq(sandboxes.orgId, sbx.orgId),
         sqlExpr`deleted_at IS NULL`,
       ))
-      .orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+      .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(limit).offset(offset);
     return c.json((rows as any[]).map(withPublicRegion));
   })
 

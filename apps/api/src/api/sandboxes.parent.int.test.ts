@@ -18,12 +18,21 @@
 // the dev CP shares this database.
 
 import { expect, beforeAll, afterAll } from 'bun:test';
+import { Hono } from 'hono';
+import type { AuthCtx } from '../auth';
+import { sandboxesRoute } from './sandboxes';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgA = '', orgB = '', tplA = '';
+const app = new Hono<{ Variables: { auth: AuthCtx } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', { orgId: orgA, apiKeyId: null, role: 'org', scopes: [] });
+  await next();
+});
+app.route('/v1/sandboxes', sandboxesRoute);
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -66,6 +75,30 @@ dbTest('children are listed under their parent, and the parent is not in its own
   const kids = await liveChildren(pg!, orgA, parent);
   expect(kids.map((r: any) => r.id).sort()).toEqual([c1, c2].sort());
   expect(kids.map((r: any) => r.id)).not.toContain(parent);
+});
+
+dbTest('child pages do not duplicate or skip tied rows during lifecycle updates', async () => {
+  const parent = await makeSandbox(pg!, { orgId: orgA, templateId: tplA });
+  const prefix = `${parent}_page_`;
+  await pg!`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, parent_id, created_at)
+           SELECT ${prefix} || lpad(g::text, 3, '0'), ${orgA}, ${tplA}, 'archived', 1, 512, 2,
+                  ${parent}, '2026-01-01T00:00:00Z'::timestamptz
+             FROM generate_series(1, 80) g`;
+  const expected = Array.from({ length: 80 }, (_, i) => `${prefix}${String(80 - i).padStart(3, '0')}`);
+  const seen: string[] = [];
+  for (let offset = 0; offset < 84; offset += 7) {
+    const response = await app.request(`/v1/sandboxes/${parent}/children?limit=7&offset=${offset}`);
+    expect(response.status).toBe(200);
+    const rows = await response.json() as Array<{ id: string }>;
+    seen.push(...rows.map(row => row.id));
+    // A state transition cannot change membership or the creation-time order.
+    // It does move an indexed heap tuple: physical tie order is not a cursor.
+    if (rows.length) {
+      await pg!`UPDATE sandboxes SET state = CASE WHEN state = 'archived' THEN 'running' ELSE 'archived' END
+                 WHERE id = ${rows[0].id} AND org_id = ${orgA} AND parent_id = ${parent}`;
+    }
+  }
+  expect(seen).toEqual(expected);
 });
 
 dbTest('a tree never spans orgs: org B cannot see org A children', async () => {

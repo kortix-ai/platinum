@@ -206,7 +206,7 @@ export const flows: Flow[] = [
     id: "sandbox-lifecycle",
     journey: "Inspect, rename, stop, start, pause, resume, resize, and delete a sandbox",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "lifecycle-races", "host-reliability", "sdk-ts", "sdk-py", "cli", "mcp", "rest-live", "deep-live"],
-    edgeCases: ["repeated transition", "transition race", "list rows and total share a snapshot during concurrent insert/delete", "flat, paginated and child lists never expose environment values", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop", "cold-boot parser refuses execution when root isolation setup fails"],
+    edgeCases: ["repeated transition", "transition race", "list rows and total share a snapshot during concurrent insert/delete; tied child pages retain every row across state-only updates", "flat, paginated and child lists never expose environment values", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop", "cold-boot parser refuses execution when root isolation setup fails"],
     recorder: dashboard("Sandboxes"),
   },
   {
