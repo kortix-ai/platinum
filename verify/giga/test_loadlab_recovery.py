@@ -280,7 +280,7 @@ class RecoveryRunnerTests(unittest.TestCase):
             finally:
                 finished.set()
 
-        def check(*_args):
+        def check(*_args, **_kwargs):
             release.wait(5)
             return {"status": "pass", "wall_ms": 1, "metrics": {}}
 

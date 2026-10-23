@@ -1827,7 +1827,8 @@ class Run:
                 return
             started = time.time()
             try:
-                result = core.run_check(core.REGISTRY[cid], ctx.t, self.id)
+                result = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=deadline, stop=self.stop,
+                                        prepare=lambda client: self.tap.wrap(client, "case"))
             except Exception as exc:  # noqa: BLE001
                 result = {"status": "fail" if isinstance(exc, core.Fail) else "error",
                           "detail": f"{type(exc).__name__}: {exc}", "metrics": {},
@@ -1898,7 +1899,8 @@ class Run:
             st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None})
             started = time.time()
             try:
-                r = core.run_check(core.REGISTRY[cid], ctx.t, self.id)
+                r = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=end, stop=self.stop,
+                                   prepare=lambda client: self.tap.wrap(client, "case"))
             except Exception as exc:  # noqa: BLE001
                 st["error"] += 1
                 st["last_error"] = f"{type(exc).__name__}: {exc}"[:300]

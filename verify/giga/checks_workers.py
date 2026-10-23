@@ -1,0 +1,328 @@
+"""Worker deployment correctness through public REST and independently signed storage reads.
+
+No cell is created: these checks prove the deployment/storage contract, not guest adoption.
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+from checks_deep_account import multipart, mutating
+from core import Fail, StateProbeIncomplete, check
+
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
+
+
+def owned_name(run_id):
+    name = f"giga-wl-{hashlib.sha256(str(run_id).encode()).hexdigest()[:12]}-{secrets.token_hex(8)}"
+    if not NAME.fullmatch(name):
+        raise Fail("invalid owned Worker name")
+    return name
+
+
+def bundle(name, variant):
+    return (f"// giga owned {name} variant {variant}\n"
+            f"export default {{ fetch() {{ return new Response('{name}:{variant}'); }} }};\n").encode()
+
+
+def manifest(name, variant):
+    return {"script_name": name, "main_module": "index.js", "do_classes": [], "sqlite_classes": [],
+            "raw_metadata": {"giga_owner": name, "variant": variant}}
+
+
+def version_of(data):
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def same_json(actual, expected):
+    """JSON type-exact equality: Python's True == 1 must not certify a manifest."""
+    try:
+        return json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+
+
+def signed_headers(method, url, credential):
+    """SigV4 header authentication for the API-issued, Worker-scoped S3 credential."""
+    u = urllib.parse.urlsplit(url)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    date, region = stamp[:8], credential["region"]
+    enc = lambda s: urllib.parse.quote(s, safe="-_.~")
+    query = "&".join(sorted(f"{enc(k)}={enc(v)}" for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)))
+    headers = {"host": u.netloc, "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": stamp}
+    names = ";".join(sorted(headers))
+    canonical = "\n".join((method, u.path or "/", query,
+                            "".join(f"{k}:{headers[k]}\n" for k in sorted(headers)), names, "UNSIGNED-PAYLOAD"))
+    scope = f"{date}/{region}/s3/aws4_request"
+    text = f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+    key = ("AWS4" + credential["secret_access_key"]).encode()
+    for part in (date, region, "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (f"AWS4-HMAC-SHA256 Credential={credential['access_key_id']}/{scope}, "
+                                f"SignedHeaders={names}, Signature={signature}")
+    return headers
+
+
+class WorkerLifecycle:
+    REQUEST_S = 15
+    CLEANUP_S = 30
+    LIFECYCLE_S = 120
+
+    def __init__(self, ctx):
+        self.ctx, self.name = ctx, owned_name(ctx.run_id)
+        self.path = f"/v1/workers/{self.name}"
+        self.deadline = min(time.time() + self.LIFECYCLE_S, getattr(ctx, "deadline", None) or float("inf"))
+        self.credential = None
+        self.owned = False
+        self.pending_upload = None
+        self.pending_activation = None
+        self.uploads = {}
+        self.ctx.metric("worker_name", self.name)
+        self.ctx.metric("worker_cleanup_verified", False)
+
+    def guard(self):
+        if getattr(self.ctx, "stop", None) is not None and self.ctx.stop.is_set():
+            raise StateProbeIncomplete("Worker lifecycle cancelled before completion")
+        if time.time() >= self.deadline:
+            raise StateProbeIncomplete("Worker lifecycle deadline before completion")
+
+    def request(self, method, path, *, cleanup=False, **kw):
+        if not cleanup:
+            self.guard()
+        deadline = self.cleanup_deadline if cleanup else self.deadline
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise StateProbeIncomplete("Worker cleanup deadline" if cleanup else "Worker lifecycle deadline")
+        return self.ctx.req(method, path, timeout=min(self.REQUEST_S, remaining),
+                            retry_429=False, retry_503=False, **kw)
+
+    def api(self, method, path, expected, *, cleanup=False, **kw):
+        code, data, ms = self.request(method, path, cleanup=cleanup, **kw)
+        # A received incorrect response remains a failure even if stop arrived in flight.
+        if code != expected:
+            raise Fail(f"Worker {method} {path}: HTTP {code}, expected {expected}")
+        if not isinstance(data, dict):
+            raise Fail(f"Worker {method} {path}: expected JSON object")
+        self.ctx.time("worker_" + method.lower(), ms)
+        return data
+
+    def storage(self, key="", *, listing=False, cleanup=False):
+        endpoint = self.credential["endpoint"].rstrip("/")
+        url = endpoint + "/" + self.name + ("/" + key if key else "")
+        if listing:
+            url += "?list-type=2&max-keys=1000"
+        u = urllib.parse.urlsplit(url)
+        return self.request("GET", u.path + ("?" + u.query if u.query else ""), cleanup=cleanup,
+                            base_url=f"{u.scheme}://{u.netloc}", headers=signed_headers("GET", url, self.credential), raw=True)
+
+    def objects(self, *, cleanup=False):
+        code, data, _ = self.storage(listing=True, cleanup=cleanup)
+        if code != 200:
+            raise Fail(f"Worker independent storage LIST: HTTP {code}")
+        try:
+            root = ET.fromstring(data)
+            values = lambda tag: [node.text for node in root.iter() if node.tag.split("}")[-1] == tag]
+            if values("IsTruncated") != ["false"]:
+                raise ValueError("truncated or missing truncation marker")
+            keys = values("Key")
+            if any(not isinstance(k, str) or not k for k in keys) or len(keys) != len(set(keys)):
+                raise ValueError("invalid or duplicate object keys")
+            return set(keys)
+        except (ET.ParseError, ValueError) as exc:
+            raise Fail(f"Worker independent storage LIST invalid: {exc}") from exc
+
+    def stored(self, key, expected=None, *, json_value=False):
+        code, data, _ = self.storage(key)
+        if code != 200:
+            raise Fail(f"Worker independent storage GET {key}: HTTP {code}")
+        if json_value:
+            try:
+                value = json.loads(data)
+            except (ValueError, UnicodeError) as exc:
+                raise Fail(f"Worker stored JSON invalid: {key}") from exc
+            if expected is not None and not same_json(value, expected):
+                raise Fail(f"Worker stored JSON mismatch: {key}")
+            return value
+        if data != expected:
+            raise Fail(f"Worker stored bundle mismatch: {key}")
+        self.ctx.metric("worker_verified_bundle_bytes", self.ctx.metrics.get("worker_verified_bundle_bytes", 0) + len(data))
+        return data
+
+    def acquire(self):
+        self.credential = self.api("POST", self.path + "/storage-credentials", 201, body={"ttl_seconds": 600})
+        c = self.credential
+        endpoint = urllib.parse.urlsplit(c.get("endpoint", ""))
+        if (c.get("worker") != self.name or c.get("bucket") != f"s3://{self.name}" or c.get("region") != "platinum"
+                or not all(isinstance(c.get(k), str) and c[k] for k in ("access_key_id", "secret_access_key"))
+                or endpoint.scheme not in ("http", "https") or not endpoint.netloc or endpoint.username or endpoint.password
+                or endpoint.path.rstrip("/") != "/v1/worker-storage" or endpoint.query or endpoint.fragment):
+            raise Fail("Worker storage credential contract mismatch")
+        for path in (self.path, self.path + "/versions"):
+            answer = self.api("GET", path, 404)
+            if answer.get("code") != "not_found":
+                raise Fail("Worker collision guard did not prove API absence")
+        if self.objects():
+            raise Fail("Worker collision guard found pre-existing storage; refusing ownership")
+        listed = self.api("GET", "/v1/workers", 200).get("workers")
+        if not isinstance(listed, list) or any(w.get("name") == self.name for w in listed):
+            raise Fail("Worker collision guard found pre-existing inventory")
+        self.guard()
+        self.owned = True
+
+    def upload(self, variant):
+        data, man = bundle(self.name, variant), manifest(self.name, variant)
+        version = version_of(data)
+        prefix = f"deploy/{self.name}/{version}"
+        body, content_type = multipart([("bundle", "index.js", "application/javascript", data),
+                                        ("manifest", None, "application/json", json.dumps(man).encode())])
+        self.pending_upload = version
+        answer = self.api("POST", self.path + "/versions", 201, data=body, headers={"Content-Type": content_type})
+        if not same_json(answer, {"name": self.name, "script_name": self.name, "version": version, "prefix": prefix, "bytes": len(data)}):
+            raise Fail("Worker upload content-derived version/identity mismatch")
+        self.pending_upload = None
+        self.uploads[version] = {"data": data, "manifest": man, "prefix": prefix}
+        self.verify_upload(version)
+        return version
+
+    def verify_upload(self, version):
+        entry = self.uploads[version]
+        self.stored(entry["prefix"] + "/index.js", entry["data"])
+        self.stored(entry["prefix"] + "/manifest.json", {"schema_version": 1, "version": version, **entry["manifest"],
+                    "modules": [{"name": "index.js", "bytes": len(entry["data"]), "sha256": version}]}, json_value=True)
+        index = self.stored(f"versions/{version}.json", json_value=True)
+        if (not isinstance(index, dict) or set(index) != {"script_name", "bytes", "uploaded_at"}
+                or index["script_name"] != self.name or index["bytes"] != len(entry["data"]) or not isinstance(index["uploaded_at"], str)):
+            raise Fail("Worker version index mismatch")
+        try:
+            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", index["uploaded_at"]):
+                raise ValueError("expected UTC millisecond timestamp")
+            datetime.datetime.fromisoformat(index["uploaded_at"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise Fail("Worker version index uploaded_at invalid") from exc
+        if "index" in entry and not same_json(entry["index"], index):
+            raise Fail("Worker immutable version index changed without upload")
+        entry["index"] = index
+
+    def identity(self, active):
+        entry = self.uploads[active]
+        pointer = {"script_name": self.name, "version": active, "prefix": entry["prefix"], "rollout": {"percent": 100}}
+        for key in ("deploy/current.json", f"deploy/{self.name}/current.json"):
+            self.stored(key, pointer, json_value=True)
+        one = self.api("GET", self.path, 200)
+        if not same_json(one, {"name": self.name, "script_name": self.name, "version": active, "prefix": entry["prefix"], "cells": []}):
+            raise Fail("Worker active identity mismatch")
+        rows = self.api("GET", "/v1/workers", 200).get("workers")
+        if not isinstance(rows, list) or not same_json([w for w in rows if w.get("name") == self.name], [
+                {"name": self.name, "script_name": self.name, "version": active, "cells": 0}]):
+            raise Fail("Worker active enumeration mismatch")
+        versions = self.api("GET", self.path + "/versions", 200)
+        wanted = [{"version": v, "script_name": self.name, "bytes": len(x["data"]),
+                   "uploaded_at": x["index"]["uploaded_at"], "active": v == active} for v, x in self.uploads.items()]
+        wanted.sort(key=lambda x: x["version"])
+        wanted.sort(key=lambda x: x["uploaded_at"], reverse=True)
+        if not same_json(versions, {"name": self.name, "active": active, "versions": wanted}):
+            raise Fail("Worker version enumeration/index mismatch")
+        for version in self.uploads:
+            self.verify_upload(version)
+
+    def activate(self, version):
+        self.pending_activation = version
+        answer = self.api("POST", self.path + "/activate", 200, body={"version": version})
+        self.pending_activation = None
+        if not same_json(answer, {"name": self.name, "script_name": self.name, "version": version, "cells": [], "restart_required": False}):
+            raise Fail("Worker activation acknowledgement mismatch")
+        self.identity(version)
+
+    def cleanup(self):
+        self.cleanup_deadline = time.time() + self.CLEANUP_S
+        problems = []
+        # The version index is the upload's last storage write. If a lost ACK did
+        # not reach this commit barrier, an empty LIST cannot rule out a late write.
+        uncertain = False
+        if self.pending_upload:
+            try:
+                code, _, _ = self.storage(f"versions/{self.pending_upload}.json", cleanup=True)
+                uncertain = code != 200
+            except Exception:
+                uncertain = True
+        if self.pending_activation:
+            try:
+                code, raw, _ = self.storage("deploy/current.json", cleanup=True)
+                pointer = json.loads(raw) if code == 200 else None
+                uncertain = uncertain or not isinstance(pointer, dict) or pointer.get("version") != self.pending_activation
+            except Exception:
+                uncertain = True
+        try:
+            code, body, _ = self.request("DELETE", self.path, cleanup=True)
+            if code not in (200, 404):
+                problems.append(f"delete HTTP {code}")
+            if code == 200 and (not isinstance(body, dict) or body.get("name") != self.name or type(body.get("deleted_objects")) is not int or body["deleted_objects"] < 1):
+                problems.append("delete acknowledgement mismatch")
+        except Exception as exc:
+            problems.append(f"delete {type(exc).__name__}")
+        try:
+            for path in (self.path, self.path + "/versions"):
+                answer = self.api("GET", path, 404, cleanup=True)
+                if answer.get("code") != "not_found":
+                    raise Fail("absence response code mismatch")
+            rows = self.api("GET", "/v1/workers", 200, cleanup=True).get("workers")
+            if not isinstance(rows, list) or any(w.get("name") == self.name for w in rows):
+                raise Fail("owned Worker remains enumerated")
+            if self.objects(cleanup=True):
+                raise Fail("owned Worker storage remains")
+            if uncertain:
+                raise StateProbeIncomplete("lost mutation ACK has no final-write commit barrier; late storage writes unproven")
+            self.ctx.metric("worker_cleanup_verified", True)
+        except Exception as exc:
+            problems.append(str(exc))
+        if problems:
+            raise Fail(f"Worker cleanup {self.name}: " + "; ".join(problems))
+
+    def run(self):
+        failure = None
+        try:
+            self.acquire()
+            a = self.upload("A")
+            self.activate(a)
+            b = self.upload("B")
+            if a == b:
+                raise Fail("distinct Worker bundles share a content version")
+            self.identity(a)  # Upload is not activation, including both storage pointers.
+            self.activate(b)
+            expected = {f"{x['prefix']}/{leaf}" for x in self.uploads.values() for leaf in ("index.js", "manifest.json")}
+            expected.update(f"versions/{v}.json" for v in self.uploads)
+            expected.update(("deploy/current.json", f"deploy/{self.name}/current.json"))
+            if self.objects() != expected:
+                raise Fail("Worker namespace object inventory mismatch")
+            self.guard()
+        except Exception as exc:
+            failure = exc
+        finally:
+            if self.owned:
+                try:
+                    self.cleanup()
+                except Exception as exc:
+                    if failure is None:
+                        failure = exc
+                    else:
+                        self.ctx.note(str(exc))
+                        failure = Fail(f"{failure}; {exc}")
+        if failure is not None:
+            raise failure
+        self.guard()  # Cleanup or cancellation cannot turn incomplete work into a pass.
+        self.ctx.metric("worker_lifecycle_verified", True)
+
+
+@check("workers.lifecycle_under_load", "workers", cost="heavy")
+def lifecycle_under_load(ctx):
+    """Owned A/B upload, byte-exact storage/manifest/index, activation, enumeration and proven deletion; no guest execution."""
+    mutating(ctx)
+    WorkerLifecycle(ctx).run()

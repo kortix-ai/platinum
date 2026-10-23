@@ -219,7 +219,7 @@ class Ctx:
         self.reserved = 0            # counted against the run budget by reserve()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
-    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None, _defer_born=False):
+    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None, _defer_born=False, data=None, headers=None, base_url=None):
         """retry_503=False shows a check the platform's real refusals; a 429 is still retried,
         because the org's rate limit is never the contract under test (a release gate FAILed
         train 3 on a 429 where a 404 was expected, 2026-10-16). Load and concurrency checks,
@@ -228,24 +228,35 @@ class Ctx:
         _observe is an internal per-call sink for payload-free attempt/wait records;
         records are delivered when each attempt or wait finishes, not at logical completion.
         Allocating fixtures may defer birth notification until independent ownership
-        inventory verifies the returned ID; they must then register verified IDs."""
+        inventory verifies the returned ID; they must then register verified IDs.
+        Raw/multipart data and explicit headers use the same attempt observer.
+        base_url supports the API-issued Worker storage origin; callers must
+        supply that endpoint's authorization, never forward the bearer token."""
         if method.upper() == "POST" and path.split("?")[0].rstrip("/") == "/v1/sandboxes":
             body = tag_create(body, self.run_id)
+        extra = {}
+        if data is not None or headers is not None or base_url is not None:
+            extra = {"data": data, "headers": headers, "base_url": base_url}
         if _observe is None:
-            code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429)
+            code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, **extra)
         else:
-            code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, _observe=_observe)
+            code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, _observe=_observe, **extra)
         self.calls.append((method.upper(), path.split('?')[0], code))
         if not _defer_born:
             note_born(self, method, path, code, b)
         return code, b, ms
 
-    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None):
-        data = json.dumps(body).encode() if body is not None else None
+    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None, data=None, headers=None, base_url=None):
+        if data is not None and body is not None:
+            raise ValueError("request accepts JSON body or raw data, not both")
+        if data is None:
+            data = json.dumps(body).encode() if body is not None else None
+        h = {"Content-Type": "application/json", "User-Agent": "giga-eval/1"}
+        if base_url is None:
+            h["Authorization"] = f"Bearer {self.t.key}"
+        h.update(headers or {})
         for attempt in range(6):
-            r = urllib.request.Request(self.t.api + path, data=data, method=method,
-                                       headers={"Authorization": f"Bearer {self.t.key}", "Content-Type": "application/json",
-                                                "User-Agent": "giga-eval/1"})
+            r = urllib.request.Request((base_url or self.t.api) + path, data=data, method=method, headers=h)
             started = time.time() if _observe is not None else None
             t0 = time.perf_counter()
             try:
@@ -363,8 +374,11 @@ class Ctx:
         self.notes.append(str(msg)[:300])
 
 
-def run_check(chk: Check, target: Target, run_id: str) -> dict:
+def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=None, prepare=None) -> dict:
     ctx = Ctx(target, run_id)
+    ctx.deadline, ctx.stop = deadline, stop
+    if prepare is not None:
+        prepare(ctx)
     t0 = time.time()
     status, detail, failure_category = "pass", "", None
     na = target.not_applicable(chk.id)

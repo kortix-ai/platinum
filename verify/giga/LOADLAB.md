@@ -68,6 +68,75 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 - **`recovery_s`** (optional): integer 0–300, default 0. After requested generators have stopped and stress workers have joined, continuous victims remain alive for a distinct `recovering` window. Fresh checks and workflow repetitions have independent counters/grades; they cannot backfill stress evidence or erase an earlier FAIL. Missing/late probes, incomplete workers, zero continuous samples, unverified shutdown or unavailable C0 make recovery INVALID; demonstrated mismatches remain FAIL.
 - **`scenario_id`** (optional): a known reviewed scenario starting point. Actual normalized configuration, not its label, is SHA256-fingerprinted. Workflow/check/generator order is preserved because startup and sequential probe order affect admission and finite-window coverage. Edited settings are explicitly `customized`; legacy/incomplete configurations have unavailable identity, not invented defaults.
 
+### Worker lifecycle under declared load
+
+Select `workers.lifecycle_under_load` in the existing `checks` array, for
+example with `load: [{"gen": "C6", "intensity": 0.5}]` on a permitted target.
+It is a registered heavy correctness check, not a new workflow/case model,
+native-bank row, achieved-load generator, or performance comparison. The
+target must permit heavy checks and provide Worker object storage. Missing or
+refused operations fail rather than being retried, reduced, or scored as passes.
+
+Each repetition validates a random `giga-wl-<run digest>-<128-bit nonce>` name,
+requires GET/versions/list absence and an independently signed empty storage
+LIST before ownership, and touches only that namespace. It uploads nonempty,
+deterministic A and B bundles with different metadata, computes each expected
+version as SHA256(bundle)[:16], and independently reads exact bundle bytes,
+the complete celld manifest, version index and both activation pointers through
+the public Worker-scoped storage credential endpoint. It checks active GET/list
+identity and the exact ordered versions listing, proves uploading B leaves A
+active, activates B, and requires the exact eight-object namespace inventory.
+JSON comparisons preserve number/boolean types; index timestamps must be valid
+UTC millisecond timestamps and cannot change without another upload.
+
+Multipart uploads and SigV4 reads use `Ctx.req` and its attempt observer, not
+the legacy raw helper. Timed stress/recovery checks receive the engine's stop
+event and deadline, and their requests are tapped under the existing `case`
+source, never added to achieved load-source RPS. No credential or authorization
+header is retained in the payload-free request evidence. A storage endpoint
+on a different API-issued origin receives its own signature, not the bearer
+token. Every request is single-attempt, bounded by 15 seconds and the
+120-second lifecycle/engine deadline.
+
+Cleanup has an independent 30-second budget, still runs after cancellation or
+a failed/lost acknowledgement, and DELETEs only the preflight-owned name.
+GET, versions, enumeration and signed storage LIST must independently prove
+absence. A lost upload/activation acknowledgement also needs its final storage
+write barrier (version index/root pointer) before cleanup can be certified:
+an empty instantaneous listing cannot disprove a future in-flight write.
+Unproved late writes, refused deletion, residue or malformed absence evidence
+remain failures with the owned name retained in result metrics/diagnostics.
+Cleanup cannot erase an earlier failure or turn interrupted work into a pass.
+Abrupt process death is not certified: the existing sandbox sweep does not
+claim to recover Worker namespaces after SIGKILL.
+
+This is the complete reachable **deployment API/storage tier**. It creates no
+cell and does not claim celld polling/adoption, live requests on A/B, Durable
+Object migrations, guest persistence, or fleet correctness. Those require real
+Worker guests and the dedicated Development QA/fleet tier; no public REST route
+alone proves them. No fake celld, execution response or guest success is used.
+
+Local 2026-10-23 HTTP smoke used the real Hono Worker and Worker-storage
+handlers, pinned Linux Bun 1.4.2, private PostgreSQL 16 with both migration
+lanes (35 operational SQL files, excluding `bauth_cutover.sql`), and an
+authenticated verified MinIO bucket on an owned disk volume, with no published
+ports. Two independent lanes completed 1,024 256-KiB S3 write/read and exact
+DB write/read rounds. All eight lifecycle/fault windows overlapped completed
+load checkpoints: healthy, wrong version, wrong bundle, false activation,
+lost upload ACK, cancellation after upload, wrong bytes received during
+cancellation, and request deadline. Only the healthy case passed (51 observed
+requests); all seven faults failed, all eight proved owned cleanup, and a
+non-owned sentinel retained SHA256
+`1d28a08fc87464f263be9d8fc2506583149048a948d782181a19911c6e749f35`.
+These finite detector receipts do not qualify a live guest/fleet or lower times.
+
+Permanent focused detector command (run by the integration owner):
+
+```bash
+cd verify/giga
+python3 -m unittest test_workers_lifecycle test_loadlab_attempts test_loadlab_metrics test_loadlab_recovery test_loadlab_verdict
+```
+
 ### Distinct bounded stress and recovery conditions
 
 `loadlab_scenarios.py` supplies eight lane-only `pt-base` starting points in

@@ -309,7 +309,7 @@ class RunnerIntegrationTests(unittest.TestCase):
         result = {"status": "fail", "detail": "wrong bytes", "wall_ms": 4000,
                   "metrics": {"verified_checkpoints": 2, "verified_logical_bytes": 128, "verification_failures": 1}}
 
-        def completed(*_args):
+        def completed(*_args, **_kwargs):
             self.run.stop.set()
             return result
 
