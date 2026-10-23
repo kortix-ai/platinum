@@ -228,6 +228,21 @@ Re-run the whole claim set on an environment with
 `verify/workers-parity/live.sh` (deploy, cell, every claim through the edge,
 stop/start, durability across the cold boot).
 
+`verify/workers-parity/dist.sh` covers where a Worker's objects live. On Dev
+on 2026-10-23, it ran with three cells, idle eviction at 30 s, and 300 objects
+created through one cell:
+
+- The objects started 301/0/0 and spread to 178/64/92 in 63 s.
+- A fourth cell took its share in 21 s (83/64/76/80).
+- The cell holding the most was killed. Every object answered again with its
+  state within 9.1 s of the kill command returning.
+- Afterwards, all 300 objects read correctly through every surviving cell.
+
+Durable writes measured from the host took 27 ms (p50) on one cell, where the
+bucket confirms them, and 28 ms (p50, 84 ms p99) on four cells, where a
+follower does. The floor is the follower's fsync inside the guest: celld's
+`log_append_serve` line shows `entry_fsync_us` at a 12 ms median.
+
 See [RUNBOOK.md](RUNBOOK.md) for the failure modes and what each one looks like
 from the outside.
 
