@@ -47,24 +47,120 @@ def _read(path):
     return copy.deepcopy(value)
 
 
-def _sets(spec, bank, summary):
+def _cohort_cases(root, manifest, definitions):
+    """Recover saved membership only; historical records never define an oracle."""
+    source = manifest.get("benchmark_source")
+    if source is None:
+        return definitions, None
+    if not isinstance(source, dict):
+        raise ValueError("malformed saved case authority")
+    identity = (source.get("case_set_id"), source.get("case_set_sha256"))
+    if (not isinstance(identity[0], str) or not identity[0]
+            or not isinstance(identity[1], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity[1])):
+        raise ValueError("missing saved case authority")
+    if identity == (dynamic_cases.CASE_SET_ID, dynamic_cases.bank_sha256()):
+        return definitions, None
+    members, counts = {}, set()
+    for job in manifest["jobs"]:
+        rid = job.get("id")
+        if not isinstance(rid, str) or not _RUN.fullmatch(rid):
+            raise ValueError("historical run identity unavailable")
+        spec = _read(root / rid / "spec.json")
+        policies = [(spec.get("dynamic_cases") or {}), ((job.get("spec") or {}).get("dynamic_cases") or {})]
+        for policy in policies:
+            if ((policy.get("case_set_id"), policy.get("case_set_sha256")) != identity
+                    or policy.get("selection") != "all"):
+                raise ValueError("ambiguous historical case authority")
+        pin_id = spec.get("benchmark_pin_id")
+        if pin_id is not None:
+            pin = benchmark_receipts.load_pin(root, pin_id)["manifest"]
+            pinned_source = pin.get("source") or {}
+            required = pin.get("required_cases")
+            if ((pinned_source.get("case_set_id"), pinned_source.get("case_set_sha256")) != identity
+                    or not isinstance(required, list) or not required
+                    or benchmark_receipts.decision.content_sha256(required) != identity[1]):
+                raise ValueError("historical pinned membership differs from saved authority")
+            counts.add(len(required))
+            pinned_ids = set()
+            for row in required:
+                cid = row.get("case_id") if isinstance(row, dict) else None
+                if (not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", cid)
+                        or cid in pinned_ids or set(row) != {"case_id", "oracle_id", "definition_sha256"}
+                        or not isinstance(row.get("oracle_id"), str)
+                        or not isinstance(row.get("definition_sha256"), str)
+                        or not re.fullmatch(r"sha256:[0-9a-f]{64}", row["definition_sha256"])
+                        or cid in members and members[cid] != row):
+                    raise ValueError("ambiguous pinned case membership")
+                pinned_ids.add(cid)
+                members[cid] = row
+        try:
+            bank = _read(root / rid / "dynamic-cases.json")
+        except FileNotFoundError:
+            continue
+        if (bank.get("case_set_id"), bank.get("case_set_sha256")) != identity:
+            raise ValueError("historical bank differs from saved authority")
+        rows, coverage = bank.get("results"), bank.get("coverage")
+        if (not isinstance(rows, list) or not isinstance(coverage, dict)
+                or type(coverage.get("selected", coverage.get("required"))) is not int
+                or coverage.get("selected", coverage.get("required")) <= 0
+                or type(coverage.get("completed")) is not int or coverage["completed"] != len(rows)):
+            raise ValueError("historical selection accounting unavailable")
+        counts.add(coverage.get("selected", coverage.get("required")))
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("malformed historical case record")
+            cid = row.get("case_id")
+            if (not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", cid)
+                    or cid in seen or row.get("status") not in ("pass", "fail", "error", "skip")
+                    or type(row.get("executed")) is not bool
+                    or type(row.get("rep")) is not int or row["rep"] != 0
+                    or not isinstance(row.get("oracle_id"), str)
+                    or not isinstance(row.get("definition_sha256"), str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", row["definition_sha256"])):
+                raise ValueError("ambiguous historical case record")
+            seen.add(cid)
+            member = {key: row[key] for key in ("case_id", "oracle_id", "definition_sha256")}
+            if cid in members and members[cid] != member:
+                raise ValueError("conflicting historical case identities")
+            members[cid] = member
+    if len(counts) != 1 or len(members) > next(iter(counts)):
+        raise ValueError("ambiguous historical membership count")
+    count = next(iter(counts))
+    # Sparse receipts recover IDs and saved identity references, not parameters,
+    # oracle validity, family attribution, or definitions of unrecorded cases.
+    membership = {"kind": "historical", "case_set_id": identity[0], "case_set_sha256": identity[1],
+                  "required_cases": count, "recovered_case_ids": len(members),
+                  "availability": "available" if len(members) == count else "partial",
+                  "definitions_availability": "unavailable",
+                  "scope": "Saved manifest/spec/bank membership only; recorded identity references are not executable definitions or verified oracles. Unrecovered IDs remain unknown."}
+    return list(members.values()), membership
+
+
+def _sets(spec, bank, summary, *, historical=False):
     window = summary.get("running_window")
     start, end = window if isinstance(window, list) and len(window) == 2 else (None, None)
-    evidence = loadlab_metrics.dynamic_case_evidence(spec, bank, start, end)
-    definitions = {row["case_id"]: row for row in dynamic_cases.catalog()}
+    evidence = None if historical else loadlab_metrics.dynamic_case_evidence(spec, bank, start, end)
+    definitions = {} if historical else {row["case_id"]: row for row in dynamic_cases.catalog()}
     rows = bank.get("results", [])
     if not isinstance(rows, list):
         raise ValueError("dynamic results are not an array")
     executed, passed, failed, local_passed = set(), set(), set(), set()
-    duplicates = set(evidence["duplicate_case_ids"])
+    duplicates = set(evidence["duplicate_case_ids"]) if evidence is not None else set()
     for row in rows:
         if not isinstance(row, dict):
             continue
         cid = row.get("case_id")
-        if not isinstance(cid, str) or cid not in definitions:
+        if not isinstance(cid, str):
             continue
         if row.get("status") == "fail":
             failed.add(cid)
+        if historical:
+            if row.get("executed") is True:
+                executed.add(cid)
+            continue
+        if cid not in definitions:
+            continue
         definition = definitions[cid]
         if any(row.get(key) != definition[key] for key in ("oracle_id", "definition_sha256")):
             continue
@@ -90,7 +186,7 @@ def _sets(spec, bank, summary):
     local_passed -= failed | duplicates
     # The authoritative whole-bank helper owns qualifications. Never credit a
     # locally projected set if its accounting diverges as that helper evolves.
-    if len(passed) != evidence["passed"] or not evidence["identity_matches"] or not evidence["cleanup_verified"]:
+    if evidence is None or len(passed) != evidence["passed"] or not evidence["identity_matches"] or not evidence["cleanup_verified"]:
         passed.clear()
     return executed, passed, failed, local_passed
 
@@ -189,7 +285,8 @@ _FAMILIES = {
 }
 
 
-def _case_observations(bank, observed, *, load_id, run_id, qualified, definitions, blockers=None, scope_reason=None):
+def _case_observations(bank, observed, *, load_id, run_id, qualified, definitions, blockers=None, scope_reason=None,
+                       historical=False):
     """Project bounded facts, not another qualification or raw receipt payload."""
     grouped = {}
     for record in bank.get("results", []):
@@ -200,6 +297,8 @@ def _case_observations(bank, observed, *, load_id, run_id, qualified, definition
             continue
         definition = definitions[cid]
         matched = all(record.get(key) == definition[key] for key in ("oracle_id", "definition_sha256"))
+        if historical:
+            matched = True  # saved identity reference, never oracle verification
         # Coverage conservatively retains known-ID failures even with a stale
         # definition. Expose that fact without copying any foreign metadata.
         if matched or cid in observed[2]:
@@ -217,6 +316,9 @@ def _case_observations(bank, observed, *, load_id, run_id, qualified, definition
             statuses = {record.get("status") for record, matched in records if matched and isinstance(record.get("status"), str)}
             status = "error" if "error" in statuses else "skip" if "skip" in statuses else "unproven"
             detail = "Recorded outcome does not establish a qualified pass; prior oracle outcome is unknown unless explicitly recorded."
+        if historical:
+            status = "fail" if cid in observed[2] else records[0][0]["status"]
+            detail = "Saved historical outcome only; definition and oracle validity unavailable; no passing credit."
         if blockers is not None:
             if cid in blockers["prior_pass_cleanup"]:
                 detail = "Explicit prior oracle pass; cleanup blocked passing qualification."
@@ -242,18 +344,18 @@ def _case_inventory(definitions, required, coverage, sets, sources, observations
     available = coverage["available"]
     rows = []
     for definition in definitions:
-        cid, family = definition["case_id"], definition["family"]
+        cid, family = definition["case_id"], definition.get("family")
         observed = [lid for lid in required if cid in sets[lid][0]]
         passed = [lid for lid in required if cid in sets[lid][1] and cid not in sets[lid][2]]
         failed = [lid for lid in required if cid in sets[lid][2]]
         facts = observations.get(cid, [])
         known = available and (bool(facts or observed or passed or failed) or complete)
-        params = definition["params"]
-        inputs = "; ".join(f"{key}={format(value, '04o') if key == 'mode' else value}"
-                           for key, value in params.items())
-        rows.append({"id": cid, "name": _FAMILIES[family][0] + ": " + inputs,
-                     "family_id": family, "family_name": _FAMILIES[family][0],
-                     "feature_id": definition["feature_id"], "oracle": _FAMILIES[family][1],
+        params = definition.get("params")
+        inputs = ("; ".join(f"{key}={format(value, '04o') if key == 'mode' else value}"
+                            for key, value in params.items()) if params is not None else None)
+        rows.append({"id": cid, "name": _FAMILIES[family][0] + ": " + inputs if family else cid,
+                     "family_id": family, "family_name": _FAMILIES[family][0] if family else None,
+                     "feature_id": definition.get("feature_id"), "oracle": _FAMILIES[family][1] if family else None,
                      "inputs": inputs, "status": "FAIL" if available and failed else
                      "PASS" if available and len(passed) == len(required) else "UNPROVEN",
                      "execution": "observed" if observed else "unexecuted" if available and complete else
@@ -265,10 +367,14 @@ def _case_inventory(definitions, required, coverage, sets, sources, observations
     result = {"schema_version": 1, "availability": "available" if available and complete else
               "partial" if available or observations else "unavailable",
               "cohort_id": coverage["cohort_id"], "required_load_ids": list(required), "rows": rows,
-              "scope": "All canonical definitions; status and load counts project the same exact-manifest sets as coverage. FAIL takes precedence; PASS requires every required load. Local passes are not cohort passes. Sparse observations are recorded facts, not synthesized executions; absent ledgers and historical prior oracle outcomes remain unknown. Historical producer identities are never migrated or re-certified by this reader."}
+              "scope": "Selected cohort membership, separate from current executable definitions. Status and load counts project the same exact-manifest sets as coverage. FAIL takes precedence; PASS requires every required load. Sparse observations are saved facts, not synthesized executions or validated historical oracles. Historical producer identities are never migrated or re-certified by this reader."}
     if not available:
         result["reason"] = coverage["unavailable_reason"]
-    elif not complete:
+    if available and coverage.get("membership"):
+        result["membership"] = coverage["membership"]
+        result["availability"] = "partial" if available else "unavailable"
+        result["reason"] = "Historical definitions are unavailable; rows contain only recovered saved case IDs and unqualified outcomes."
+    elif available and not complete:
         result["reason"] = "Complete authoritative case ledgers are not recorded for every required load; missing observations are unknown, not zero or never-run."
     return result
 
@@ -365,9 +471,12 @@ def _coverage(root, catalog, definitions):
     details = {"loads": list(load_rows.values()), "failures": []}
     blocker_sources = dict.fromkeys(required)
     ambiguous = False
+    membership = None
+    required_count = len(ids)
     coverage = {"available": True, "defined_cases": len(ids), "required_loads": len(required),
                 "required_observations": len(ids) * len(required), "cohort_id": None, "run_ids": [], "updated_at": None,
                 "scope": "Exact latest correctness-first-tail-v1 nightly manifest; unique cases require all eight canonical loads; standalone suite refs are not live execution."}
+    coverage.update(definitions_scope="current", current_defined_cases=len(ids))
     sets = {lid: (set(), set(), set()) for lid in required}
     case_observations, workflow_observations = {}, {}
     try:
@@ -386,6 +495,19 @@ def _coverage(root, catalog, definitions):
             jobs = manifest.get("jobs")
             if not isinstance(jobs, list) or any(not isinstance(job, dict) for job in jobs):
                 raise ValueError("malformed benchmark manifest jobs")
+            if manifest.get("benchmark_source") is not None:
+                coverage.update(definitions_scope="saved_authority", defined_cases=None, required_observations=None)
+            definitions, membership = _cohort_cases(root, manifest, definitions)
+            ids = {row["case_id"] for row in definitions}
+            by_case = {row["case_id"]: row for row in definitions}
+            required_count = membership["required_cases"] if membership else len(ids)
+            coverage.update(definitions_scope="historical" if membership else "current",
+                            defined_cases=required_count, required_observations=required_count * len(required))
+            if membership:
+                coverage["membership"] = membership
+                coverage["scope"] = "Exact saved eight-load manifest; historical selection count and recovered IDs only, not current executable definitions, oracle validity or qualification."
+                for row in load_rows.values():
+                    row.update(unproven_cases=required_count, passed_cases=None)
             counts = Counter(job.get("preset") for job in jobs)
             run_counts = Counter(job.get("id") for job in jobs if isinstance(job.get("id"), str))
             fixed = benchmark_plan.fixed_load_payloads((manifest.get("benchmark_profile") or {}).get("feature_ids", []))
@@ -413,7 +535,13 @@ def _coverage(root, catalog, definitions):
                 if counts[lid] == 1:
                     row.update(run_id=rid, state=status.get("state", "unknown"), verdict=summary.get("verdict", "UNPROVEN"),
                                reason=str(status.get("error") or "Full load, case, source and cleanup qualification is required.")[:240])
-                observed = _sets(spec, bank, summary)
+                if (bank and membership is None
+                        and (bank.get("case_set_id"), bank.get("case_set_sha256")) !=
+                        (dynamic_cases.CASE_SET_ID, dynamic_cases.bank_sha256())):
+                    raise ValueError("bank identity lacks matching saved membership authority")
+                observed = _sets(spec, bank, summary, historical=membership is not None)
+                if not (observed[0] | observed[2]) <= ids:
+                    raise ValueError("recorded case IDs are outside selected membership")
                 canonical = (spec.get("scenario_id") == lid and counts[lid] == 1 and run_counts[rid] == 1
                              and loadlab_variations.payload_sha256(spec) == loadlab_variations.payload_sha256(fixed[lid]))
                 blocker_sources[lid] = _blocker_sets(
@@ -431,7 +559,7 @@ def _coverage(root, catalog, definitions):
                              and archive.removeprefix("sha256:") == declared_archive.removeprefix("sha256:"))
                 pin = manifest.get("expected_runtime_identity")
                 qualified = False
-                if (not ambiguous and summary and canonical and job.get("state") in ("submitted", "done", "finished") and status.get("state") == "done"
+                if (membership is None and not ambiguous and summary and canonical and job.get("state") in ("submitted", "done", "finished") and status.get("state") == "done"
                         and isinstance(pin, str) and spec.get("expected_runtime_identity") == pin and authority):
                     checked = benchmark_receipts.engine.apply_verdict(copy.deepcopy(summary), spec, status.get("state"), status.get("error"))
                     qualified = checked.get("verdict") == "PASS"
@@ -439,7 +567,7 @@ def _coverage(root, catalog, definitions):
                 sets[lid] = (previous[0] | observed[0], previous[1] | (observed[1] if qualified else set()), previous[2] | observed[2])
                 for cid, fact in _case_observations(
                         bank, observed, load_id=lid, run_id=rid, qualified=qualified, definitions=by_case,
-                        blockers=blocker_sources[lid],
+                        blockers=blocker_sources[lid], historical=membership is not None,
                         scope_reason="Run or manifest identity differs from this required load." if not canonical else
                         "Stored producer identity is absent or differs from this observer; historical results are not re-certified."
                         if summary and not authority else None).items():
@@ -452,9 +580,10 @@ def _coverage(root, catalog, definitions):
                         continue
                     definition = by_case[record["case_id"]]
                     if len(details["failures"]) < 8:
-                        family = definition["family"]
+                        family = definition.get("family")
                         details["failures"].append({"case_id": record["case_id"], "family": family,
-                            "name": _FAMILIES[family][0] + " oracle", "detail": str(record.get("detail") or "No detailed comparison was recorded.")[:240],
+                            "name": _FAMILIES[family][0] + " oracle" if family else "Saved historical failure",
+                            "detail": str(record.get("detail") or "No detailed comparison was recorded.")[:240],
                             "run_id": rid, "load_id": lid})
                 if counts[lid] == 1:
                     progress = status.get("dynamic_progress") or {}
@@ -462,8 +591,8 @@ def _coverage(root, catalog, definitions):
                     unique_counts_pending |= provisional and progress["executed"] > 0
                     row.update(executed_cases=progress["executed"] if provisional else len(observed[0]),
                                failed_cases=progress.get("failed") if provisional else len(observed[2]),
-                               passed_cases=progress.get("oracle_pass", progress.get("passed")) if provisional else len(observed[3]),
-                               unproven_cases=progress.get("unproven") if provisional else len(ids - observed[3] - observed[2]),
+                               passed_cases=None if membership else progress.get("oracle_pass", progress.get("passed")) if provisional else len(observed[3]),
+                               unproven_cases=progress.get("unproven") if provisional else required_count - len(observed[3] | observed[2]),
                                qualified=qualified, provisional=provisional, metrics=_metrics(spec, summary) if summary else [],
                                cleanup=bank.get("cleanup"), source={key: source.get(key) for key in ("product_identity", "catalog_sha256", "instrument_sha256", "source_sha256")})
                     if provisional and type(progress.get("failed")) is int and progress["failed"] > 0 and len(details["failures"]) < 8:
@@ -484,7 +613,7 @@ def _coverage(root, catalog, definitions):
         executed = set().union(*(row[0] for row in sets.values()))
         failed = set().union(*(row[2] for row in sets.values()))
         passed = set.intersection(*(row[1] for row in sets.values())) - failed
-        coverage.update(executed_cases=len(executed), passed_cases=len(passed), failed_cases=len(failed), unproven_cases=len(ids - passed - failed),
+        coverage.update(executed_cases=len(executed), passed_cases=len(passed), failed_cases=len(failed), unproven_cases=required_count - len(passed | failed),
                         executed_observations=sum(len(row[0]) for row in sets.values()), passed_observations=sum(len(row[1] - row[2]) for row in sets.values()))
         return coverage, (executed, passed, failed), details
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -497,7 +626,7 @@ def _coverage(root, catalog, definitions):
         sources = [None] if ambiguous else list(blocker_sources.values())
         details["case_blockers"] = _case_blockers(sources, ids)
         details["family_case_blockers"] = {
-            family: _case_blockers(sources, {row["case_id"] for row in definitions if row["family"] == family})
+            family: _case_blockers(sources, {row["case_id"] for row in definitions if row.get("family") == family})
             for family in _FAMILIES}
         for lid, row in load_rows.items():
             row["case_blockers"] = _case_blockers([blocker_sources[lid]], ids)
@@ -525,7 +654,7 @@ def inventory(root, registry):
         row = {"id": family, "name": name, "description": description, "defined": len(ids),
                "executed": None, "passed": None, "failed": None, "unproven": None,
                "case_blockers": details["family_case_blockers"][family]}
-        if measured is not None:
+        if measured is not None and coverage["definitions_scope"] == "current":
             executed, passed, failed = measured
             row.update(executed=len(ids & executed), passed=len(ids & passed), failed=len(ids & failed), unproven=len(ids - passed - failed))
         families.append(row)
@@ -534,7 +663,7 @@ def inventory(root, registry):
         refs = benchmark_catalog.resolve([entry["id"]], checks=registry, scenarios=scenarios)
         ids = {row["case_id"] for row in definitions if row["feature_id"] == entry["id"]}
         observed = {"defined": len(ids), "executed": None, "passed": None, "failed": None, "unproven": None}
-        if measured is not None:
+        if measured is not None and coverage["definitions_scope"] == "current":
             executed, passed, failed = measured
             observed.update(executed=len(ids & executed), passed=len(ids & passed), failed=len(ids & failed),
                             unproven=len(ids - passed - failed))

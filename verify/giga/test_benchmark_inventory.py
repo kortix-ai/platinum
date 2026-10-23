@@ -8,6 +8,7 @@ from pathlib import Path
 import benchmark_catalog
 import benchmark_inventory
 import benchmark_plan
+import benchmark_receipts
 import dynamic_cases
 
 
@@ -251,6 +252,164 @@ class PartialBankInventoryTests(unittest.TestCase):
         self.assertEqual(len(projected["rows"]), 16)
         self.assertTrue(all(row["status"] == "UNPROVEN" for row in projected["rows"]))
         self.assertNotIn("foreign-secret", json.dumps(projected))
+
+
+class HistoricalMembershipInventoryTests(unittest.TestCase):
+    """Saved membership survives reader drift without becoming current proof."""
+
+    def _fixture(self, root, *, pinned=False):
+        catalog = benchmark_catalog.describe()
+        # One ID still exists today, one has disappeared, and one old definition
+        # shares an ID with a current definition. None gains current parameters.
+        current = dynamic_cases.catalog()
+        required = [
+            {key: row[key] for key in ("case_id", "oracle_id", "definition_sha256")}
+            for row in current[:6]]
+        required[1] = {"case_id": "retired.case.unknown", "oracle_id": "retired/oracle",
+                       "definition_sha256": "sha256:" + "1" * 64}
+        required[2]["definition_sha256"] = "sha256:" + "2" * 64
+        digest = benchmark_receipts.decision.content_sha256(required)
+        source = {"case_set_id": dynamic_cases.CASE_SET_ID, "case_set_sha256": digest,
+                  "catalog_sha256": catalog["catalog_sha256"],
+                  "instrument_sha256": benchmark_plan.instrument_sha256(),
+                  "source_sha256": "sha256:" + "3" * 64}
+        pin_id = None
+        if pinned:
+            pin_manifest = {"source": source, "required_cases": required}
+            pin_hash = benchmark_receipts.decision.content_sha256(pin_manifest)
+            pin_id = pin_hash.removeprefix("sha256:")
+            folder = root / "benchmarks" / "pins"
+            folder.mkdir(parents=True)
+            (folder / (pin_id + ".json")).write_text(json.dumps(
+                {"manifest": pin_manifest, "manifest_sha256": pin_hash}))
+        jobs = []
+        for index, (lid, payload) in enumerate(benchmark_plan.fixed_load_payloads().items()):
+            spec = {**payload, "dynamic_cases": {**payload["dynamic_cases"], "case_set_sha256": digest}}
+            if pin_id:
+                spec["benchmark_pin_id"] = pin_id
+            rid = f"ll-historical-{index}"
+            folder = root / rid
+            folder.mkdir()
+            records = [PartialBankInventoryTests._record(row, status="fail" if i == 1 else "pass",
+                                                        oracle_verified=i != 1)
+                       for i, row in enumerate(required[:3])]
+            bank = {"case_set_id": dynamic_cases.CASE_SET_ID, "case_set_sha256": digest,
+                    "results": records, "coverage": {"selected": 6, "completed": 3}}
+            for name, value in (("spec", spec), ("status", {"state": "done"}),
+                                ("dynamic-cases", bank), ("summary", {"verdict": "PASS",
+                                 "running_window": [100, 110], "evidence": {"source": source}})):
+                (folder / (name + ".json")).write_text(json.dumps(value))
+            jobs.append({"id": rid, "preset": lid, "state": "done", "spec": spec})
+        nightly = root / "nightly"
+        nightly.mkdir()
+        manifest = {"id": "historical-cohort", "cohort_kind": catalog["decision"]["id"],
+                    "jobs": jobs, "benchmark_profile": {"feature_ids": []}, "benchmark_source": source}
+        path = nightly / "2026-10-23-manifest.json"
+        path.write_text(json.dumps(manifest))
+        return path, manifest, required
+
+    def test_sparse_history_preserves_unknown_failures_without_current_definitions_or_credit(self):
+        import loadlab_engine
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _path, _manifest, required = self._fixture(root)
+            value = benchmark_inventory.inventory(root, loadlab_engine._load_all())
+        coverage, cases = value["coverage"], value["case_inventory"]
+        self.assertTrue(coverage["available"])
+        self.assertEqual(coverage["definitions_scope"], "historical")
+        self.assertEqual(coverage["defined_cases"], 6)
+        self.assertEqual(coverage["current_defined_cases"], len(dynamic_cases.catalog()))
+        self.assertEqual(coverage["required_observations"], 48)
+        self.assertEqual((coverage["executed_cases"], coverage["failed_cases"], coverage["passed_cases"],
+                          coverage["unproven_cases"], coverage["executed_observations"],
+                          coverage["passed_observations"]), (3, 1, 0, 5, 24, 0))
+        self.assertEqual(cases["membership"]["availability"], "partial")
+        self.assertEqual(cases["membership"]["definitions_availability"], "unavailable")
+        self.assertEqual(cases["membership"]["recovered_case_ids"], 3)
+        by_id = {row["id"]: row for row in cases["rows"]}
+        self.assertEqual(set(by_id), {row["case_id"] for row in required[:3]})
+        self.assertEqual(by_id["retired.case.unknown"]["status"], "FAIL")
+        for row in by_id.values():
+            for field in ("family_id", "family_name", "feature_id", "inputs", "oracle"):
+                self.assertIsNone(row[field])
+            self.assertEqual(row["execution"], "observed")
+            self.assertFalse(any(fact["qualified"] for fact in row["observations"]))
+            self.assertEqual(row["passed_loads"], 0)
+        self.assertFalse(any(row["qualified"] for row in value["loads"]))
+        self.assertTrue(all(row["passed_cases"] is None for row in value["loads"]))
+        self.assertTrue(all(row["executed"] is None and row["failed"] is None
+                            for row in value["case_families"]))
+        self.assertTrue(all(row["coverage"]["executed"] is None for row in value["features"]))
+        self.assertEqual(value["case_set"]["required_cases"], len(dynamic_cases.catalog()))
+        self.assertFalse(value["optimization"]["eligible"])
+        self.assertIsNone(value["optimization"]["metric"])
+
+    def test_linked_immutable_pin_recovers_unobserved_ids_not_historical_definitions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _path, _manifest, required = self._fixture(root, pinned=True)
+            coverage, measured, details = benchmark_inventory._coverage(
+                root, benchmark_catalog.describe(), dynamic_cases.catalog())
+        self.assertTrue(coverage["available"])
+        self.assertEqual(coverage["membership"]["availability"], "available")
+        self.assertEqual(coverage["membership"]["recovered_case_ids"], 6)
+        self.assertEqual(tuple(map(len, measured)), (3, 0, 1))
+        rows = {row["id"]: row for row in details["case_inventory"]["rows"]}
+        self.assertEqual(set(rows), {row["case_id"] for row in required})
+        self.assertTrue(all(rows[row["case_id"]]["execution"] == "not_recorded"
+                            and rows[row["case_id"]]["observed_loads"] is None for row in required[3:]))
+        self.assertTrue(all(row["oracle"] is None for row in rows.values()))
+
+    def test_malformed_or_ambiguous_history_is_unavailable_not_reinterpreted_as_current(self):
+        mutations = ("missing_source", "invalid_source", "bank_identity", "spec_identity",
+                     "manifest_spec", "selected_count", "duplicate", "conflicting_definition",
+                     "completed_count", "malformed_status", "corrupt_pin")
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                path, manifest, _required = self._fixture(root, pinned=mutation == "corrupt_pin")
+                folder = root / manifest["jobs"][0]["id"]
+                bank_path = folder / "dynamic-cases.json"
+                bank = json.loads(bank_path.read_text())
+                if mutation == "missing_source":
+                    manifest.pop("benchmark_source")
+                elif mutation == "invalid_source":
+                    manifest["benchmark_source"]["case_set_sha256"] = "invalid"
+                elif mutation == "bank_identity":
+                    bank["case_set_sha256"] = "sha256:" + "4" * 64
+                elif mutation == "spec_identity":
+                    spec_path = folder / "spec.json"
+                    spec = json.loads(spec_path.read_text())
+                    spec["dynamic_cases"]["case_set_sha256"] = "sha256:" + "4" * 64
+                    spec_path.write_text(json.dumps(spec))
+                elif mutation == "manifest_spec":
+                    manifest["jobs"][0]["spec"]["dynamic_cases"]["selection"] = "subset"
+                elif mutation == "selected_count":
+                    bank["coverage"]["selected"] = 7
+                elif mutation == "duplicate":
+                    bank["results"].append(bank["results"][0])
+                    bank["coverage"]["completed"] = 4
+                elif mutation == "conflicting_definition":
+                    bank["results"][0]["definition_sha256"] = "sha256:" + "4" * 64
+                elif mutation == "completed_count":
+                    bank["coverage"]["completed"] = 4
+                elif mutation == "malformed_status":
+                    bank["results"][0]["status"] = "maybe"
+                elif mutation == "corrupt_pin":
+                    pin_path = next((root / "benchmarks" / "pins").iterdir())
+                    pin = json.loads(pin_path.read_text())
+                    pin["manifest"]["required_cases"].pop()
+                    pin_path.write_text(json.dumps(pin))
+                path.write_text(json.dumps(manifest))
+                bank_path.write_text(json.dumps(bank))
+                coverage, measured, details = benchmark_inventory._coverage(
+                    root, benchmark_catalog.describe(), dynamic_cases.catalog())
+                self.assertFalse(coverage["available"])
+                self.assertIsNone(measured)
+                self.assertTrue(all(coverage[key] is None for key in benchmark_inventory._MEASUREMENTS))
+                self.assertFalse(any(row["qualified"] for row in details["loads"]))
+                self.assertTrue(all(row["status"] == "UNPROVEN" and row["passed_loads"] is None
+                                    for row in details["case_inventory"]["rows"]))
 
 
 if __name__ == "__main__":

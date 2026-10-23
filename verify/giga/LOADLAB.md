@@ -562,6 +562,39 @@ other required loads. Missing or malformed source data is unavailable, not zero.
 Historical journey identity is reconstructed from the recorded producer
 instrument; upgrading a viewer does not silently bind old samples to its code.
 
+The benchmark catalog keeps current executable definitions separate from the
+selected saved cohort. `case_set`, family definition counts and feature definition
+counts describe the current reader. `coverage.definitions_scope` is `current` or
+`historical` for available evidence; `coverage.current_defined_cases` always names
+the reader's count. Historical `coverage.defined_cases` is the consistently saved
+whole-selection count, not a claim that those definitions were recovered.
+`coverage.membership` and `case_inventory.membership` report the saved case-set
+identity, `required_cases`, `recovered_case_ids`, membership `availability`, and
+`definitions_availability: "unavailable"`.
+
+Historical membership must agree across the manifest source, each embedded and
+persisted all-case spec, and available banks, including selection accounting.
+Recorded IDs, including retired IDs and failures, remain visible even when absent
+from today's bank. An explicitly linked, integrity-checked immutable pin can recover
+the entire original `required_cases` membership; a bank hash or numeric count alone
+cannot recover missing IDs or definitions. Sparse history exposes only recovered
+IDs. Those case rows have null family/feature, inputs and oracle descriptions,
+never today's parameters borrowed by ID. Saved statuses remain unqualified facts;
+per-load `passed_cases` is null, cohort passing credit is zero, and current-family
+and feature execution measurements are null rather than mixed with old results.
+Historical blocker diagnostics remain unavailable under the current instrument.
+Missing, malformed or conflicting authority makes measurements unavailable, not
+a fabricated zero or a fallback to the current bank.
+
+A standalone read-only viewer against the owned 74-file frozen-C8 subset
+previously substituted the current 549-case bank and showed 213 observed/57 failed.
+With saved authority it reports the original 528 selected cases, 242 recovered
+and observed IDs, 59 failures, 469 unproven, zero qualified loads/case passes, and
+a null optimization metric. The other 286 IDs and all historical definitions are
+unavailable in that subset. Both catalog requests left all 74 source files
+unchanged; this is a reader regression proof, not the full frozen-tree hash proof
+or a new native qualification.
+
 Status-only progress is provisional: local reported outcomes may be shown, but
 unique cohort totals remain unavailable until their per-case IDs are persisted.
 Missing or duplicate required-load intent makes the cohort unavailable while
