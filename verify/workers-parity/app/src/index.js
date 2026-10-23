@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import util from "node:util";
+// (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+import addModule from "./add.wasm";
 
 function suite() {
   const checks = [];
@@ -357,7 +359,9 @@ export class ParityFlow extends WorkflowEntrypoint {
     const a = await step.do("first", async () => event.payload.start + 1);
     await step.sleep("nap", event.payload.nap ?? "1 second");
     const b = await step.do("second", { retries: { limit: 2, delay: "1 second" } }, async () => a * 10);
-    return { a, b, self: typeof self };
+    // Created with wait: then it waits for an "approve" event (run.mjs).
+    const approved = event.payload.wait ? (await step.waitForEvent("approval", { type: "approve", timeout: "5 minutes" })).payload : undefined;
+    return { a, b, self: typeof self, approved };
   }
 }
 
@@ -469,6 +473,34 @@ async function testWeb(env) {
     check("self is defined", typeof self === "object");
     check("URLPattern", typeof URLPattern === "function" ? new URLPattern({ pathname: "/u/:id" }).exec("https://x/u/7")?.pathname.groups.id === "7" : false);
   });
+  // The rest of upstream's runtime-API table (docs/cloudflare-compat.md) that
+  // no other check touched.
+  await step("WebAssembly (an imported module, as in Wrangler)", async () => {
+    check("instance runs", new WebAssembly.Instance(addModule).exports.add(2, 3) === 5);
+  });
+  await step("MessageChannel, AbortController, EventSource", async () => {
+    const { port1, port2 } = new MessageChannel();
+    const got = new Promise((r) => { port2.onmessage = (e) => r(e.data); });
+    port1.postMessage({ n: 7 });
+    check("MessageChannel delivers", (await got)?.n === 7);
+    const ac = new AbortController(); ac.abort();
+    check("AbortController aborts", ac.signal.aborted && ac.signal.reason?.name === "AbortError", ac.signal.reason?.name);
+    check("AbortSignal.timeout", typeof AbortSignal.timeout === "function");
+    const sse = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("data: hello\n\n")); c.close(); } });
+    const es = EventSource.from(sse);
+    const msg = await new Promise((r) => { es.onmessage = (e) => r(e.data); setTimeout(() => r(null), 2000); });
+    es.close();
+    check("EventSource.from reads an event", msg === "hello", msg);
+  });
+  await step("compression, FormData, Blob", async () => {
+    const gz = new Blob(["ab".repeat(500)]).stream().pipeThrough(new CompressionStream("gzip"));
+    const back = await new Response(gz.pipeThrough(new DecompressionStream("gzip"))).text();
+    check("gzip round trip", back === "ab".repeat(500));
+    const fd = new FormData(); fd.append("f", new Blob(["x"], { type: "text/plain" }), "x.txt"); fd.append("k", "v");
+    const parsed = await new Response(fd).formData();
+    check("FormData round trip", parsed.get("k") === "v" && (await parsed.get("f").text()) === "x");
+    check("Blob slice", (await new Blob(["hello"]).slice(1, 3).text()) === "el");
+  });
   await step("env", async () => {
     check("vars", env.PARITY_VAR === "parity-v1", env.PARITY_VAR);
     const leaked = Object.keys(env).filter((k) => /AWS_|S3_|SECRET|PT_S3/i.test(k));
@@ -573,10 +605,17 @@ export default {
       case "/t/q/send": return queueSend(env, run, Number(url.searchParams.get("n") ?? 5), url.searchParams.get("fail") === "1");
       case "/t/q/status": return queueStatus(env, run);
       case "/t/wf/create": {
-        const inst = await env.WF.create({ params: { start: 4, nap: url.searchParams.get("nap") ?? undefined } });
+        const inst = await env.WF.create({ params: { start: 4, nap: url.searchParams.get("nap") ?? undefined, wait: url.searchParams.get("wait") === "1" } });
         return Response.json({ id: inst.id });
       }
       case "/t/wf/status": return Response.json(await (await env.WF.get(url.searchParams.get("id"))).status());
+      case "/t/wf/op": {
+        const inst = await env.WF.get(url.searchParams.get("id")), op = url.searchParams.get("op");
+        if (op === "event") await inst.sendEvent({ type: "approve", payload: Number(url.searchParams.get("v")) });
+        else if (["pause", "resume", "terminate", "restart"].includes(op)) await inst[op]();
+        else return new Response("op is event, pause, resume, terminate or restart", { status: 400 });
+        return Response.json(await inst.status());
+      }
       case "/t/tail": return Response.json(JSON.parse((await env.KV.get(`tail/${run}`)) ?? "null"));
       case "/t/cron": return Response.json({ last: Number((await env.KV.get("cron/last")) ?? 0), now: Date.now() });
       case "/t/waituntil": {

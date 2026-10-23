@@ -100,6 +100,27 @@ if (want("workflow")) {
   const st = await poll(async () => { const s = (await getJSON("/t/wf/status", { id: c.body?.id })).body; return { ...s, done: s?.status === "complete" || s?.status === "errored" }; }, 90000, 2000);
   claim("workflow", "an instance with a sleep completes", st?.status === "complete", JSON.stringify(st));
   claim("workflow", "its steps' results compose", st?.output?.a === 5 && st?.output?.b === 50, JSON.stringify(st?.output));
+  // Events, pause, terminate, restart: upstream's "events, pause and restart".
+  const status = async (id) => (await getJSON("/t/wf/status", { id })).body;
+  const until = (id, want, ms = 60000) => poll(async () => { const s = await status(id); return { ...s, done: want.includes(s?.status) }; }, ms, 1000);
+  const op = (id, o, v) => getJSON("/t/wf/op", { id, op: o, ...(v === undefined ? {} : { v }) });
+  const w = (await getJSON("/t/wf/create", { wait: "1" })).body?.id;
+  claim("workflow", "waitForEvent waits for its event", (await until(w, ["waiting"]))?.status === "waiting");
+  await op(w, "event", "42");
+  const ev = await until(w, ["complete", "errored"]);
+  claim("workflow", "sendEvent delivers its payload", ev?.status === "complete" && ev?.output?.approved === 42, JSON.stringify(ev));
+  await op(w, "restart");
+  claim("workflow", "restart runs it again from the start (waiting for its event again)", (await until(w, ["waiting"]))?.status === "waiting");
+  await op(w, "terminate");
+  claim("workflow", "terminate stops it", (await until(w, ["terminated"]))?.status === "terminated");
+  const p = (await getJSON("/t/wf/create", { nap: "6 seconds" })).body?.id;
+  await op(p, "pause");
+  claim("workflow", "pause pauses it", (await until(p, ["paused"]))?.status === "paused");
+  await sleep(9000);
+  claim("workflow", "a paused instance does not run on", (await status(p))?.status === "paused");
+  await op(p, "resume");
+  const r = await until(p, ["complete", "errored"], 90000);
+  claim("workflow", "resume finishes it", r?.status === "complete" && r?.output?.b === 50, JSON.stringify(r));
 }
 
 if (want("waituntil")) {
