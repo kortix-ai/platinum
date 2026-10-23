@@ -600,7 +600,12 @@ def long_lived_agent(ctx, cycles=3):
         sid = fl.make(c)
         steps["create_to_first_exec"] = (clock() - t) * 1000
         sha, pid = lk.arm_state(c, sid, mb)
-        c.exec(sid, "setsid sh -c 'i=0; while :; do i=$((i+1)); echo $i > /run/giga.counter; sleep 0.2; done' "
+        # Written to a temp file and renamed: `echo > file` truncates first, and a probe that
+        # lands between the truncate and the write reads an empty file. Under an aggressor the
+        # writer can be descheduled right there (dev 20261023T175032-c87383, W8×C2: an empty
+        # read was graded SEVERITY-1 "1 -> 0" though the RAM, the pid and the clock all matched).
+        c.exec(sid, "setsid sh -c 'i=0; while :; do i=$((i+1)); echo $i > /run/giga.counter.t; "
+                    "mv /run/giga.counter.t /run/giga.counter; sleep 0.2; done' "
                     "</dev/null >/dev/null 2>&1 & " + g.sh_wait_file("/run/giga.counter"))
         for k in range(1, cycles + 1):
             sample = c.exec(sid, "cat /run/giga.counter")[0].strip()
