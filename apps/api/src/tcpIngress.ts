@@ -138,11 +138,15 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     // signed is left off: the edge then sends PROXY UNKNOWN, and refuses only
     // when told to.
     const client = `${plainIp(s.remoteAddress)} ${s.remotePort}`, dst = `${plainIp(s.localAddress)} ${s.localPort}`;
-    const secret = deps.proxyClaimSecret ?? previewTokenSecret(), edgeHost = u.headers.host ?? new URL(u.url).host;
-    const [claim, tunnelClaim] = await Promise.all([
-      signProxyClaim(secret, edgeHost, client, dst).catch(() => null),
-      signTcpClaim(secret, edgeHost, client, dst).catch(() => null),
-    ]);
+    // Inside the async body so a throw here (a URL that will not parse) is a
+    // missing claim, not an unhandled rejection out of connect().
+    const [claim, tunnelClaim] = await (async () => {
+      const secret = deps.proxyClaimSecret ?? previewTokenSecret(), edgeHost = u.headers.host ?? new URL(u.url).host;
+      return Promise.all([
+        signProxyClaim(secret, edgeHost, client, dst).catch(() => null),
+        signTcpClaim(secret, edgeHost, client, dst).catch(() => null),
+      ]);
+    })().catch(() => [null, null] as const);
     if (c.socket.data.closed) return;
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
