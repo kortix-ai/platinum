@@ -316,6 +316,11 @@ sudo env -u PT_GUESTFS_JAIL -u PT_SKIP_JAIL \
 A restricted-container refusal proves fail-closed behavior, not successful
 isolation or a working cold boot. Keep those evidence tiers separate.
 
+Classifier fixtures inject the existing subprocess boundary for controlled exit
+codes and long diagnostic output. They do not create images or prove isolation;
+keep them independent of namespace availability and retain the real-root tests
+above as the isolation/repair evidence.
+
 Snapshot physical-sharing checks need FICLONE and usable FIEMAP extents. Their
 byte-copy negative control must explicitly disable reflinks
 (`cp --reflink=never`): plain `cp` can also CoW-clone by default. Unsupported
