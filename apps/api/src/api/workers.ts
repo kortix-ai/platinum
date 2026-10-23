@@ -147,6 +147,22 @@ export async function workerVersions(orgId: string, name: string) {
     if (!token) break;
     page = await client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000, continuationToken: token });
   }
+  // A version celld deployed straight to the bucket (`celld deploy --bucket`,
+  // upstream's own deploy, or one from before /v1/worker-storage indexed them)
+  // has only celld's manifest, deploy/<script>/<version>/manifest.json. Without
+  // it the ACTIVE version could be missing from the list (c62-counter on dev).
+  const indexed = new Set(versions.map((v) => v.version));
+  let token: string | undefined;
+  do {
+    const p: any = await client.list({ prefix: root(orgId, name) + 'deploy/', maxKeys: 1000, continuationToken: token });
+    for (const o of (p.contents ?? []) as { key: string; lastModified?: string | Date }[]) {
+      const m = /\/deploy\/([a-z0-9-]+)\/([0-9a-f]{16})\/manifest\.json$/.exec(o.key);
+      if (!m || indexed.has(m[2])) continue;
+      indexed.add(m[2]);
+      versions.push({ version: m[2], script_name: m[1], bytes: null, uploaded_at: o.lastModified ? new Date(o.lastModified).toISOString() : null, active: cur?.version === m[2] });
+    }
+    token = p.isTruncated ? p.nextContinuationToken : undefined;
+  } while (token);
   versions.sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
   return { active: (cur?.version as string | undefined) ?? null, versions };
 }
