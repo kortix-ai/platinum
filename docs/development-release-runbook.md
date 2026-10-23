@@ -316,6 +316,11 @@ sudo env -u PT_GUESTFS_JAIL -u PT_SKIP_JAIL \
 A restricted-container refusal proves fail-closed behavior, not successful
 isolation or a working cold boot. Keep those evidence tiers separate.
 
+Snapshot physical-sharing checks need FICLONE and usable FIEMAP extents. Their
+byte-copy negative control must explicitly disable reflinks
+(`cp --reflink=never`): plain `cp` can also CoW-clone by default. Unsupported
+cloning or ambiguous physical evidence is unqualified, not a sharing proof.
+
 ## Failure and rollback
 
 If a deploy fails, do not advance the next lane. Read the exact downstream
