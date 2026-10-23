@@ -123,17 +123,6 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if bs == 0 {
 		return vold.IndexResult{}, errors.New("pt-volfs reported no block size")
 	}
-	seen := map[uint64]bool{}
-	var blocks []uint64
-	for _, e := range r.Dirty {
-		for b := uint64(e.Off) / bs; b*bs < uint64(e.Off+e.Len); b++ {
-			if !seen[b] {
-				seen[b] = true
-				blocks = append(blocks, b)
-			}
-		}
-	}
-	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	var ops []volimg.EntryOp
 	var stats volimg.DeltaStats
 	if base == nil {
@@ -141,8 +130,21 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 			return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
 		}
 		stats.ChangedPaths = len(ops)
-	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
-		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
+	} else {
+		seen := map[uint64]bool{}
+		var blocks []uint64
+		for _, e := range r.Dirty {
+			for b := uint64(e.Off) / bs; b*bs < uint64(e.Off+e.Len); b++ {
+				if !seen[b] {
+					seen[b] = true
+					blocks = append(blocks, b)
+				}
+			}
+		}
+		sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+		if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
+			return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
+		}
 	}
 	ops = volDropTransient(ops)
 	adopted := volAdoptOps(ops, r.Adopt)
