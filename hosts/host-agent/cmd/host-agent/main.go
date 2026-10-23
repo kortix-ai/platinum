@@ -1912,6 +1912,11 @@ func heartbeatLoop(ctx context.Context) {
 			// earlier. So the guard passed on a host that was 95% gone. The
 			// COUNT is what discriminates, and it is nearly free to collect.
 			//
+			// What empties /dev was found on the same host, 2026-10-21: a
+			// SIGKILLed template build leaked a bind of /dev under build-tmp,
+			// and the build-scratch reaper's os.RemoveAll deleted through it
+			// (nocross.go).
+			//
 			// Reported raw, with no threshold here: the CP decides, so the
 			// judgement can be tuned without rolling the fleet. A CP that never
 			// sees this key must treat it as UNKNOWN, never as degraded.
