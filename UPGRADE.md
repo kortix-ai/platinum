@@ -139,7 +139,7 @@ constraint. Do not substitute `runtime = 'cell'` or replace the upstream
 `0152` records metadata only; run the concurrent hand lane before deployment and
 verify `pg_index.indisvalid`.
 
-Local qualification on 2026-10-23 used the actual Workers HTTP router, a migrated
+The initial local experiment on 2026-10-23 used the actual Workers HTTP router, a migrated
 PostgreSQL 16 database with 200,000 wide sandbox rows/current indexes, real
 MinIO, and isolated Linux arm64 Bun 1.4.2. The target org had 50,000
 unassociated rows and 200 associated rows across four states and both
@@ -164,6 +164,37 @@ indexed state column. The write guard covers unassociated updates, not the
 worst-case association churn rate. Raw preregistration, every arrival, plans,
 oracles and verdict are retained in the run artifact
 `pt-worker-association-20261023`; Darwin native HTTP remains unqualified.
+That first experiment is **INVALID for strict acceptance**: its preregistered
+zero-owned-row cleanup readback was not obtained before physical teardown.
+The timed-out DELETE and correctly refused TRUNCATE remain in the raw record;
+resource destruction does not retroactively satisfy that missing assertion.
+
+A fresh preregistered replication, `pt-worker-association-20261023-v2`, preserved
+the dataset, objective, arrival rates, A/A and ABBA sizes, API oracles and
+performance guards; only fixture cleanup changed. It passed strict acceptance:
+A/A p95 ratio 1.041, all 3,200 ABBA responses and 640 competing writes accounted
+exactly once, zero oracle/write errors and maximum dispatch lag 14.55 ms.
+Queue-inclusive HTTP p95 was A1 5,784.73 ms / B1 3.70 ms / B2 3.68 ms /
+A2 6,281.40 ms; writer p95 was A 11.10/13.44 ms versus B 7.25/7.34 ms.
+The same saturation, sparse-workload and non-fleet limits apply. Diagnostic
+count plans used 33,410 versus 8 buffers; the candidate remained 16 KiB.
+
+V2 cleanup committed 400 normal DELETE batches of 500 sandbox rows, retaining
+the production hard-delete trigger and all 200,003 audit/tombstone rows
+(200,000 distinct hard deletions). Independent readbacks proved zero owned
+sandbox/Worker-association/template/organization rows and missing recorded
+storage keys **before** destroying the dedicated database. All owned containers,
+network and three provenance-recorded data volumes were then independently
+absent; private credential files were removed. No TRUNCATE, disabled trigger
+or retained-audit deletion was used. Initial prefixture readiness/setup failures
+remain in the V2 artifact, separate from the admitted timing epochs.
+
+A cleanup-only `parent_id` FK-support index was created **after** the final
+comparative epoch; it is not part of this candidate or any measured HTTP epoch.
+Its separate diagnostic plans and source references are retained with the
+cleanup record. The unindexed self-FK probe scanned 33,373 buffers versus 2
+after indexing; this identifies a future investigation, not an additional
+production index or a qualified hard-delete performance claim.
 
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)
