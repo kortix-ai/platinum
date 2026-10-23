@@ -38,6 +38,11 @@ correctness proof, workload, metrics and qualification limits. Correctness,
 measurement and presentation fixes have no invented speedup. The initial
 backfill contains eleven improvements from PRs #1899–#1902, not eleven
 independent experiments.
+The next two entries retain PR #1905's historical-evidence authority repair and
+complete Worker/version enumeration under competing load. Their artifact
+includes the failed-before observations, fixed-load proof, cleanup checks,
+exact-main Development rollout and live panel readback. These are scoped
+correctness/measurement repairs, not speedups or fleet qualification.
 
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Both measured
