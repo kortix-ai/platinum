@@ -120,6 +120,37 @@ async function cellsOf(orgId: string, name: string) {
   return rows;
 }
 
+/**
+ * Every uploaded version of a Worker, newest first, the active one marked; null
+ * without object storage. The Workers API and the admin Workers view both read it.
+ */
+export async function workerVersions(orgId: string, name: string) {
+  const client = store();
+  if (!client) return null;
+  const [cur, firstPage] = await Promise.all([
+    readJson(client, root(orgId, name) + 'deploy/current.json'),
+    client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000 }),
+  ]);
+  const versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[] = [];
+  let page = firstPage;
+  while (true) {
+    const keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    for (let i = 0; i < keys.length; i += 32) {
+      versions.push(...await Promise.all(keys.slice(i, i + 32).map(async (k) => {
+        const version = k.slice(-21, -5);
+        const idx = await readJson(client, k);
+        return { version, script_name: idx?.script_name ?? null, bytes: idx?.bytes ?? null, uploaded_at: idx?.uploaded_at ?? null, active: cur?.version === version };
+      })));
+    }
+    const token = page.isTruncated ? page.nextContinuationToken : undefined;
+    if (page.isTruncated && !token) throw new Error('worker version listing is truncated without a continuation token');
+    if (!token) break;
+    page = await client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000, continuationToken: token });
+  }
+  versions.sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
+  return { active: (cur?.version as string | undefined) ?? null, versions };
+}
+
 export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
@@ -180,32 +211,10 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const name = c.req.param('name');
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
-    const client = store();
-    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
-    const [cur, firstPage, cells] = await Promise.all([
-      readJson(client, root(auth.orgId, name) + 'deploy/current.json'),
-      client.list({ prefix: root(auth.orgId, name) + 'versions/', maxKeys: 1000 }),
-      cellsOf(auth.orgId, name),
-    ]);
-    const versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[] = [];
-    let page = firstPage;
-    while (true) {
-      const keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
-      for (let i = 0; i < keys.length; i += 32) {
-        versions.push(...await Promise.all(keys.slice(i, i + 32).map(async (k) => {
-          const version = k.slice(-21, -5);
-          const idx = await readJson(client, k);
-          return { version, script_name: idx?.script_name ?? null, bytes: idx?.bytes ?? null, uploaded_at: idx?.uploaded_at ?? null, active: cur?.version === version };
-        })));
-      }
-      const token = page.isTruncated ? page.nextContinuationToken : undefined;
-      if (page.isTruncated && !token) throw new Error('worker version listing is truncated without a continuation token');
-      if (!token) break;
-      page = await client.list({ prefix: root(auth.orgId, name) + 'versions/', maxKeys: 1000, continuationToken: token });
-    }
-    if (versions.length === 0 && !cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
-    versions.sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
-    return c.json({ name, active: cur?.version ?? null, versions });
+    const [v, cells] = await Promise.all([workerVersions(auth.orgId, name), cellsOf(auth.orgId, name)]);
+    if (!v) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    if (v.versions.length === 0 && !v.active && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    return c.json({ name, active: v.active, versions: v.versions });
   })
   .post('/:name/versions', async (c) => {
     const auth = c.get('auth');
