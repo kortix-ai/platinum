@@ -264,7 +264,21 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       const lease = await acquireBodyBudget(XML_RESPONSE_MAX).catch(() => null);
       if (!lease) { await upstream.body?.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
       try {
-        const raw = await readCapped(upstream.body, XML_RESPONSE_MAX);
+        // Objects retain their stored encoding, but protocol XML must be decoded
+        // before namespace translation. S3 may gzip a listing independently of
+        // object metadata; decoding it as UTF-8 corrupts the signed S3 response.
+        let protocolBody = upstream.body;
+        const encoding = upstream.headers.get('content-encoding')?.toLowerCase();
+        if (!viaCloudflare && encoding && encoding !== 'identity') {
+          if (encoding !== 'gzip' && encoding !== 'deflate') {
+            await protocolBody?.cancel();
+            return s3Error(502, 'InternalError', 'unsupported upstream listing encoding');
+          }
+          protocolBody = protocolBody?.pipeThrough(new DecompressionStream(encoding)) ?? null;
+        }
+        let raw: Uint8Array | null;
+        try { raw = await readCapped(protocolBody, XML_RESPONSE_MAX); }
+        catch { return s3Error(502, 'InternalError', 'unreadable upstream listing'); }
         if (!raw) return s3Error(502, 'InternalError', 'upstream listing is too large');
         let out: string;
         try { out = unscopeWorkerXml(new TextDecoder().decode(raw), root); }
@@ -272,6 +286,7 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
           console.warn(`[worker-storage] refusing a listing for ${grant.orgId}/${grant.worker}: ${e?.message}`);
           return s3Error(502, 'InternalError', 'unreadable upstream listing');
         }
+        resHeaders.delete('content-encoding');
         resHeaders.set('content-length', String(Buffer.byteLength(out)));
         return new Response(req.method === 'HEAD' ? null : out, { status: upstream.status, headers: resHeaders });
       } finally { lease(); }

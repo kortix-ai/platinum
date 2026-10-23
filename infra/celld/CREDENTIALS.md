@@ -384,3 +384,33 @@ would land where no node looks. Its credential is minted per WORKER, not per
 sandbox (`POST /v1/workers/:name/storage-credentials`): stateless, short-lived,
 naming its org, worker and expiry, and it dies with the API key that minted it.
 
+Revocation is checked against PostgreSQL with a 30-second key-status cache;
+credential expiry is checked on every signed request. Bucket names cannot select
+another Worker, and a different organization's credential sees only its own
+Worker root, even when the Worker name is identical.
+
+Protocol XML (LIST, DeleteObjects and S3 errors) is decoded before namespace
+translation, with the 8 MiB cap applied to decoded bytes. Unsupported or corrupt
+compression fails closed. Translated XML carries a new Content-Length and no
+Content-Encoding; ordinary stored objects still retain their exact encoded bytes
+and metadata off the Cloudflare path.
+
+The isolated `apps/api/src/workerStorage.load.int.test.ts` regression exercises
+real bearer-authenticated credential minting and signed HTTP against owned
+PostgreSQL/S3 fixtures. It overlaps 16 independent 256 KiB writes for two rounds,
+checks exact HEAD/GET/range/LIST contracts, requires exactly one of eight
+conditional creates to win, then verifies expiry, DB revocation and scoped
+deletion without deleting an unrelated sentinel. Run it in its own Bun process
+(other storage suites intentionally replace the key-status lookup):
+
+```sh
+cd apps/api
+# DATABASE_URL and PT_INT_S3_* must name owned disposable fixtures with a
+# pre-created authenticated bucket; apply both migration lanes first.
+bun --no-env-file test src/workerStorage.load.int.test.ts
+```
+
+This is API/storage correctness coverage, not a latency comparison, live
+`celld deploy`, guest execution or fleet qualification. Those require the
+separate Development QA credentials and real guest/fleet fixtures.
+
