@@ -974,6 +974,13 @@
       "when": 1792705703200,
       "tag": "0147_auth_invalidations",
       "breakpoints": true
+    },
+    {
+      "idx": 148,
+      "version": "7",
+      "when": 1792719097621,
+      "tag": "0148_bauth_invitation_created_at",
+      "breakpoints": true
     }
   ]
 }
