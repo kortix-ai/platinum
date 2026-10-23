@@ -224,6 +224,24 @@ cleanup record. The unindexed self-FK probe scanned 33,373 buffers versus 2
 after indexing; this identifies a future investigation, not an additional
 production index or a qualified hard-delete performance claim.
 
+`2026-10-24-sandboxes-parent-fk-index.sql` builds
+`sandboxes_parent_fk_idx` on `(parent_id) WHERE parent_id IS NOT NULL`.
+The self-FK's `ON DELETE SET NULL` action must find **all** children, including
+soft-deleted rows and rows in other organizations; the existing
+`sandboxes_parent_idx` on `(org_id, parent_id)` with a live-row predicate cannot
+cover that check. Keep both indexes: child inventory and referential integrity
+have different predicates. The sparse FK index adds no organization, state,
+runtime or deletion-state restriction, and changes no 30/90-day retention,
+failed-start retention, or deletion-audit behavior.
+
+Drizzle `0153` records metadata only. Build the index in the direct-endpoint
+concurrent hand lane before deploying, outside the transactional migrator, and
+verify `pg_index.indisvalid` and `indisready`. If an interrupted build leaves an
+invalid index, drop only that invalid index concurrently and rerun the hand
+file; `IF NOT EXISTS` alone will not repair it. Non-null parent inserts,
+reparenting, and parent deletion pay the additional B-tree maintenance cost;
+root rows do not occupy index entries.
+
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)
 as the first statement of the migration transaction. It bounds how long a
