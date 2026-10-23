@@ -20,6 +20,8 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
 import { createDirectTcp, type DirectBinding } from './directTcp';
+import { makePeerGate } from './peerGate';
+import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -76,6 +78,8 @@ type Route = {
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
   autoResume?: boolean;
+  /** sandboxes.host_id: set on a route from this edge's own database only. */
+  hostId?: string | null;
 };
 const cache = new Map<string, { route: Route | null; until: number }>();
 
@@ -132,7 +136,7 @@ async function lookup(shortId: string): Promise<Route | null> {
 async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   const fullPattern = `sbx_${shortId}`;
   const rows = await DB`
-    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata,
+    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata, host_id,
            to_jsonb(s) -> 'auto_resume' AS auto_resume
       FROM sandboxes s
      WHERE lower(id) = lower(${fullPattern})
@@ -149,6 +153,7 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
       deleted: !!rows[0].deleted_at,
       exposures: rows[0].metadata?.exposures ?? {},
       autoResume: rows[0].auto_resume !== false,
+      hostId: rows[0].host_id ?? null,
     };
   }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
@@ -193,6 +198,19 @@ const TCP_REQUIRE_CLAIM = process.env.EDGE_TCP_REQUIRE_CLAIM === '1';
 const TCP_CLAIM_WINDOW_MS = maxAgeMsFromEnv(process.env.EDGE_TCP_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS);
 const verifyTcpClaim = makeTcpClaimVerifier(HMAC_SECRET, { maxAgeMs: TCP_CLAIM_WINDOW_MS });
 console.log(`[edge-tcp] tunnel claim ${TCP_REQUIRE_CLAIM ? 'REQUIRED' : 'logged, not required (EDGE_TCP_REQUIRE_CLAIM unset)'}, window ${TCP_CLAIM_WINDOW_MS} ms`);
+
+// Only the CP and this host may use :80 (peerGate.ts). EDGE_PEER_GATE unset is
+// off; audit logs untrusted peers and serves them; enforce refuses them.
+const peerGate = makePeerGate({ mode: process.env.EDGE_PEER_GATE, trusted: process.env.EDGE_TRUSTED_PEERS });
+for (const p of peerGate.problems) console.error(`[edge-peer] ${p}`);
+console.log(`[edge-peer] peer gate ${peerGate.summary}`);
+
+// A route from this edge's own database must name a sandbox placed on this
+// host (hostBinding.ts): internal IPs repeat across hosts.
+const EDGE_HOST_ID = resolveEdgeHostId(process.env);
+const { mode: HOST_CHECK, ok: HOST_CHECK_OK } = parseHostCheckMode(process.env.EDGE_HOST_CHECK);
+if (!HOST_CHECK_OK) console.error(`[edge] EDGE_HOST_CHECK=${JSON.stringify(process.env.EDGE_HOST_CHECK)} is not off|audit|enforce: enforcing`);
+console.log(`[edge] host check ${!EDGE_HOST_ID ? 'OFF: no EDGE_HOST_ID (render-edge-env.sh writes it), database routes are not bound to this host' : `${HOST_CHECK} for ${EDGE_HOST_ID}`}`);
 
 // In-memory revocation set. Refreshed on startup + whenever the CP emits a
 // `pt_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
@@ -359,6 +377,9 @@ const server = Bun.serve<WSData>({
     // absolute URLs keep their own origin.
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.get('host') ?? '';
+    // Before anything else: a peer that is neither this host nor its CP gets no
+    // route lookup, no wake and no guest (peerGate.ts).
+    if (peerGate.check(srv.requestIP(req)?.address, host) === 'refuse') return notFound('peer-not-trusted');
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');
 
@@ -380,7 +401,16 @@ const server = Bun.serve<WSData>({
       req.headers.get('x-pt-route-sig'),
       parsed.shortId,
     );
-    if (!route) route = await lookup(parsed.shortId);
+    if (!route) {
+      route = await lookup(parsed.shortId);
+      // Our own database knows every sandbox in the region, not only ours: one
+      // placed on another host is that host's to dial (hostBinding.ts). Refused
+      // before the gate, so it is never woken from here either.
+      if (route && !route.deleted && hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
+        console.log(`[edge] ${host} placed on ${route.hostId ?? 'no host'}, not ${EDGE_HOST_ID}: ${HOST_CHECK === 'enforce' ? 'refused' : 'served (EDGE_HOST_CHECK=audit)'}`);
+        if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');
+      }
+    }
     if (!route || route.deleted) return notFound('no-such-sandbox');
     // A raw TCP tunnel from the CP's ingress reaches tcp exposures only, and is
     // refused before the gate so it can never wake a sandbox for an http port.

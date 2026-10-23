@@ -31,6 +31,15 @@ need a migrated database, and host tests need Linux capabilities.
     from the corrected clock without negative token debt. The preview protocol
     and token-bucket regressions use local servers/injected clocks, not fleet
     certification.
+12. Native HTTP streaming needs its own runtime/OS calibration, not just a
+    version floor. Run `bun --no-env-file tests/test.ts run native-http-calibration`
+    or `bun --cwd apps/edge run calibrate:runtime`. The integration suite uses
+    two competing processes and 32 complete 64 MiB downloads, without retries.
+    CI runs it separately on its pinned Bun; failed/missing/partial responses
+    produce `FAIL` and a nonzero exit, not a skipped test or passing benchmark.
+    Local Darwin arm64 runs captured `InvalidHTTPResponse` on Bun 1.4.2 and
+    independently inspected malformed chunk framing on 1.4.3/1.4.4. A passing
+    cohort on another runtime/OS cannot erase those failures or certify a fleet.
 
 ## Running everything against a region
 

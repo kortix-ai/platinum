@@ -242,6 +242,26 @@ every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
 | `EDGE_TCP_CLAIM_MAX_AGE_MS` | 30000 | how far either side of the edge's clock a tunnel claim (and the older v1 PROXY claim) may be issued; each claim is accepted once |
 | `EDGE_HINT_MAX_AGE_MS` | 30000 | how old a CP route hint (`x-pt-route`) may be. Was 5 min. |
 | `EDGE_HINT_REQUIRE_IAT` | unset (off) | `1` = refuse a route hint with no issue time |
+| `EDGE_PEER_GATE` | unset (off) | Who may use the edge's `:80` (`apps/edge/src/peerGate.ts`). Previews reach a host only through its CP (`*.sbx` DNS points at the CP; the CP dials `hosts.public_ip:80`), but `:80` answers the internet, and a request sent straight to it skips the CP's meter, caps and cookie stripping. `audit` = serve everyone, log each peer that is neither loopback nor in `EDGE_TRUSTED_PEERS` as `[edge-peer] untrusted peer …` (once a minute per peer). `enforce` = refuse those with a 404 `peer-not-trusted` before any route lookup. Enforce with no usable trusted address runs as audit. Direct TCP is not affected. |
+| `EDGE_TRUSTED_PEERS` | empty | The lane's CP addresses, as the host sees them (commas or spaces; addresses or CIDRs). Loopback is always trusted. Dev `151.115.144.133`, EU prod `51.158.243.127`, US prod `23.227.187.215` (2026-10-23: `ss` on every Dev/EU/US host and 15 min of request capture on every EU/US prod host saw no other legitimate peer, only scanners). A new or moved CP must be added here before it serves previews. |
+| `EDGE_HOST_ID` | written by `render-edge-env.sh` | This host's id. A route the edge reads from its own database for a sandbox placed on another host is refused (404 `sandbox-not-on-this-host`): guest addresses repeat across hosts (`apps/edge/src/hostBinding.ts`). Without it the edge logs `host check OFF` at start and routes as before. |
+| `EDGE_HOST_CHECK` | unset (enforce) | Break-glass for the above: `audit` logs and serves, `off` skips it. |
+
+**Turning on `EDGE_PEER_GATE`, per lane.** Nothing on the CP changes, so
+there is no deploy order, but a wrong address refuses the CP and takes every
+preview on the host down. So audit first:
+
+1. On each host, add `EDGE_TRUSTED_PEERS=<the lane's CP address>` and
+   `EDGE_PEER_GATE=audit` to the edge env, then restart the edge. Its start
+   line must read `[edge-peer] peer gate audit (logged, not refused): loopback + <address>`.
+2. Open a preview through its URL. Then let real traffic run for a day.
+3. `journalctl -u platinum-edge-proxy | grep 'untrusted peer'` must not name
+   the CP. What it does name is what enforcing will refuse: scanners, and
+   anyone using the host address directly.
+4. Set `EDGE_PEER_GATE=enforce` and restart the edge. Prove it from outside:
+   `curl -s -o /dev/null -w '%{http_code} %header{x-pt-edge-verdict}\n' -H 'Host: 1-x.sbx.example' http://<host>/`
+   prints `404 peer-not-trusted`, and a preview through its URL still loads.
+5. Before moving or adding a CP, add its address on every host first.
 
 **Turning on `EDGE_TCP_REQUIRE_CLAIM`, per lane.** The CP signs the claim, so
 the order is fixed. A host flipped before its CP signs refuses every tunnel.

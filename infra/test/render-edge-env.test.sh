@@ -56,6 +56,29 @@ OUT=$(HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host
 OUT=$(HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host-legacy.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
 [ $RC -eq 0 ] && ! grep -q '^HOST_ID=' "$T/edge-proxy.env" \
   && pass "per-host key: no HOST_ID is written, the edge polls as self" || fail "per-host key still wrote HOST_ID: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+# EDGE_HOST_ID: the edge binds routes from its own database to THIS host
+# (apps/edge/src/hostBinding.ts), so it needs its id whatever the bearer —
+# EU prod hosts all hold a per-host key, and their id lives in host.env and in
+# /etc/platinum/host-id, which the edge's user cannot read.
+OUT=$(HOST_ID_FILE="$T/no-such-host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host-legacy.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+HOST_ID_FILE="$T/no-such-host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host-legacy.env" "$T/edge-proxy.env" "$T/host-api-key" >/dev/null 2>&1
+[ $RC -eq 0 ] && [ "$(grep -cx 'EDGE_HOST_ID=host_LEGACYENVID' "$T/edge-proxy.env")" = "1" ] && ! grep -q '^HOST_ID=' "$T/edge-proxy.env" \
+  && pass "per-host key: EDGE_HOST_ID comes from host.env HOST_ID, once, and HOST_ID stays unset" || fail "EDGE_HOST_ID from host.env: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+printf 'host_01FROMNAMEDFILE\n' > "$T/named-host-id"
+printf 'CONTROL_PLANE_URL=https://api-dev.example\nADMIN_TOKEN=pt_live_hostkey_test\nHOST_ID_FILE=%s\n' "$T/named-host-id" > "$T/host-named.env"
+OUT=$(HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host-named.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -qx 'EDGE_HOST_ID=host_01FROMNAMEDFILE' "$T/edge-proxy.env" && [ "$(grep -c '^EDGE_HOST_ID=' "$T/edge-proxy.env")" = "1" ] \
+  && pass "no HOST_ID in host.env: the file host.env's HOST_ID_FILE names wins over the default, as in the agent" || fail "HOST_ID_FILE precedence: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+OUT=$(HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -qx 'EDGE_HOST_ID=host_01TESTHOSTID' "$T/edge-proxy.env" \
+  && pass "neither: the agent's default host-id file names the host (Dev 51.159.221.6's layout)" || fail "default file: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+OUT=$(HOST_ID_FILE="$T/no-such-host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+[ $RC -eq 0 ] && ! grep -q '^EDGE_HOST_ID=' "$T/edge-proxy.env" \
+  && pass "a host that has not registered gets no EDGE_HOST_ID (a stale one is dropped) and still renders" || fail "unregistered: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+printf 'host_X; PT_PRODUCTION=0\n' > "$T/bad-host-id"
+OUT=$(HOST_ID_FILE="$T/bad-host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+[ $RC -eq 0 ] && ! grep -q '^EDGE_HOST_ID=' "$T/edge-proxy.env" && ! grep -q 'PT_PRODUCTION=0' "$T/edge-proxy.env" \
+  && pass "a host-id file that does not hold an id is ignored, never spliced into the env" || fail "bad id: exit $RC $OUT / $(grep -E 'HOST_ID|PT_PRODUCTION' "$T/edge-proxy.env")"
 # H5: PT_PRODUCTION reaches the edge. The edge's guard against verifying preview
 # tokens with the source-published default secret keys on it, and no writer of
 # edge-proxy.env ever set it (read-only audit 2026-10-22: 0 of 9 Dev/Prod/US
@@ -89,6 +112,6 @@ order_ok "$HERE/scripts/host-install.sh" 'cat > /etc/platinum/edge-proxy.env' 'r
   && order_ok "$HERE/deploy-hosts.sh" 'bun install' 'render-edge-env.sh' 'systemctl restart platinum-edge-proxy' \
   && pass "host-install.sh, the CP one-command installer and the deploy-hosts roll all render before starting the edge" \
   || fail "an edge-env writer starts the edge without rendering first"
-EXPECTED_PASSES=22
+EXPECTED_PASSES=27
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  render-edge-env: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
