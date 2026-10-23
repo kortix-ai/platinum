@@ -24,6 +24,36 @@ The two halves are deliberately on different infrastructure: the bench is
 built to be driven until it breaks, and the loop that watches it has to survive
 that. Nothing destructive ever runs against a customer lane.
 
+## Shipped improvement history
+
+[`improvement_history.jsonl`](improvement_history.jsonl) is the append-only,
+git-versioned journal of shipped fixes and observed component improvements.
+It is separate from the evaluator leaderboard and `ship.py`'s operational
+Production rollout state. Adding a journal entry cannot authorize a rating,
+promotion, rollout or certified `WIN`.
+
+Each line records a stable ID, improvement kind, exact source/main commits,
+PR and Development deployment receipts, before/after behavior, scoped
+correctness proof, workload, metrics and qualification limits. Correctness,
+measurement and presentation fixes have no invented speedup. The initial
+backfill contains eleven improvements from PRs #1899–#1902, not eleven
+independent experiments.
+
+`improvement-evidence/` retains content-hashed raw samples, comparison/fixture
+sources, correctness observations and release receipts. Both measured
+component improvements retain raw durations so their p95 can be recomputed;
+failed guards and invalid producer attempts remain alongside the accepted
+experiment. Machine-local paths inside captured receipts are historical
+metadata, not the sole evidence location. Journal evidence paths are relative
+to the repository root, with SHA256 and JSON Pointer selectors.
+
+Append new results after verifying their evidence. Record later corrections
+or retractions as new entries referencing the earlier ID; do not rewrite an
+old observation to make it pass. Keep statistical certification, live/fleet
+qualification and measured Production impact explicit. A verified
+Development deployment is not Production impact, and a local component
+improvement does not repair unrelated historical failures.
+
 ## The eval: one exam, any candidate, one leaderboard
 
 Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its own exam).
