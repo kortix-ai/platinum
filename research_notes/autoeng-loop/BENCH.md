@@ -78,6 +78,32 @@ credit. The admitted setup preserves the offered rate and byte count,
 preallocates sufficient independent slots, and verifies fresh payload
 revisions without relaxing the original delivery deadline.
 
+### Worker and native-inventory correctness under load
+
+The [governing correctness evidence](improvement-evidence/2026-10-23-worker-load-correctness.json)
+retains failed-before observations, exact returned membership and timestamps,
+independent load checkpoints, fault-detector outcomes and cleanup readbacks.
+
+| Consumer-visible defect | Before | After |
+| --- | --- | --- |
+| Worker storage errors or corrupt JSON hidden as missing state | 7 wrong HTTP outcomes | 0 |
+| Native microsecond timestamps lost before regional pagination | 12 failing inventory walks | 0 |
+| Observed wrong bytes or HTTP 429 erased by cancellation | Cancellation-only result | Original failure retained |
+| Direct compressed storage LIST response | `ZlibError` | Exact scoped listing and bytes |
+
+Final real HTTP/S3/PostgreSQL Worker lifecycle proof passed the healthy flow
+and rejected all seven fault cases while two independent lanes completed
+1,024 byte-verified 256-KiB cycles. Every case overlapped load and independently
+verified cleanup. This exercises API/storage lifecycle, not guest execution.
+
+The permanent timestamp fixture also binds its six-digit input through text:
+the driver's inferred timestamp serializer otherwise rounds it through `Date`
+before PostgreSQL can store it. Failed fixture assertions and the real binding
+diagnostic are retained; expected timestamps and order checks were not weakened.
+These are local correctness observations, not a benchmark score or a certified
+performance WIN. Journal entries require separate source and deployment proof.
+
+
 ## The eval: one exam, any candidate, one leaderboard
 
 Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its own exam).
