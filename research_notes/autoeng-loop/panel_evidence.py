@@ -196,15 +196,17 @@ function eligibleObjective(b){
  }
  function provenance(b,options){
   const c=object(b.coverage),o=object(b.optimization),baseline=object(b.baseline),cases=object(b.case_set),space=object(b.load_space),decision=object(b.decision);
+  const historical=c.definitions_scope==='historical',membership=object(c.membership);
   const observed=key=>c.available===true?count(c[key]):'unavailable';
   return disclosure('baseline-refs','Evidence & method',
    '<h3>Definitions are not completed work</h3>'+
-   table(['Definition / observation','Recorded count'],[...(options.view==='loads'?[]:[['Load configuration definitions',count(space.planned_payloads)]]),['Native consumed-input variations',count(c.defined_cases??cases.required_cases)],['Required loads',count(c.required_loads??(list(decision.required_load_ids).length||null))],['Required case/load observations',count(c.required_observations)],['Executed case/load observations',observed('executed_observations')],['Passed case/load observations',observed('passed_observations')]])+
+   table(['Definition / observation','Recorded count'],[...(options.view==='loads'?[]:[['Load configuration definitions',count(space.planned_payloads)]]),['Current native definitions',count(c.current_defined_cases??cases.required_cases)],...(historical?[['Historical selected cases',count(c.defined_cases)],['Recovered historical IDs',count(membership.recovered_case_ids)]]:[]),['Required loads',count(c.required_loads??(list(decision.required_load_ids).length||null))],['Required case/load observations',count(c.required_observations)],['Executed case/load observations',observed('executed_observations')],['Passed case/load observations',observed('passed_observations')]])+
    '<p>Cases are unique across the cohort; case/load observations count the same case separately in each load. Local passes do not become all-load case passes.</p>'+
-   (options.view==='overview'?'<p>One atlas square represents one native definition in inventory order; failures take precedence. Observation coverage is not passing coverage. Empty gauges are measured zero; dashed gauges are unavailable. Full blocks and one-decimal percentages are truncated hints; exact counts are authoritative. Failure excerpts are examples, not the complete ledger.</p>':'')+
+   (options.view==='overview'?'<p>'+(historical?'One atlas square represents one recovered historical ID; unrecovered IDs are not synthesized. Historical definitions and family attribution remain unavailable.':'One atlas square represents one native definition in inventory order; failures take precedence.')+' Observation coverage is not passing coverage. Empty gauges are measured zero; dashed gauges are unavailable. Full blocks and one-decimal percentages are truncated hints; exact counts are authoritative. Failure excerpts are examples, not the complete ledger.</p>':'')+
    '<h3>Recorded identities</h3><p>Baseline: '+esc(typeof baseline.name==='string'?baseline.name:'unavailable')+'</p><p>'+esc(typeof baseline.description==='string'?baseline.description:'Baseline description unavailable.')+'</p>'+
    (typeof options.sourceLabel==='string'?'<p>Evidence source: '+esc(options.sourceLabel)+'</p>':'')+
-   '<p>Catalog SHA256: <code>'+esc(text(b.catalog_sha256))+'</code></p><p>Case bank: <code>'+esc(text(cases.id))+'</code> · <code>'+esc(text(cases.case_set_sha256))+'</code></p>'+
+   '<p>Current catalog SHA256: <code>'+esc(text(b.catalog_sha256))+'</code></p><p>Current case bank: <code>'+esc(text(cases.id))+'</code> · <code>'+esc(text(cases.case_set_sha256))+'</code></p>'+
+   (historical?'<p>Historical case bank: <code>'+esc(text(membership.case_set_id))+'</code> · <code>'+esc(text(membership.case_set_sha256))+'</code></p>':'')+
    '<p>Cohort: <code>'+esc(text(c.cohort_id))+'</code> · decision: <code>'+esc(text(o.decision_id))+'</code> · backend verdict: '+esc(text(o.verdict))+'</p>'+
    '<p>Evidence file updated: '+stamp(c.updated_at)+' (file update, not system-under-test capture time).</p>'+
    '<p>'+esc(typeof c.scope==='string'?c.scope:'Coverage scope unavailable.')+' '+esc(typeof o.scope==='string'?o.scope:'Optimization scope unavailable.')+'</p>'+
@@ -238,12 +240,13 @@ function eligibleObjective(b){
  function directorOverview(b,options){
   const c=object(b.coverage),available=c.available===true,loads=benchmarkLoads(b),required=c.required_loads;
   const cases=available?c.defined_cases:null,known=key=>available?c[key]:null,blockers=object(b.case_blockers),optimization=object(b.optimization);
+  const historical=c.definitions_scope==='historical',membership=object(c.membership);
   const recordedLoads=Array.isArray(b.loads)&&loads.length>0;
   const done=recordedLoads&&loads.every(load=>typeof load.state==='string'&&load.state!=='unavailable')?loads.filter(load=>load.state==='done').length:null;
   const loadPasses=recordedLoads&&loads.every(load=>typeof load.qualified==='boolean')?loads.filter(load=>loadVerdict(load)==='PASS'&&load.qualified===true).length:null;
   const gauges=[['Observed cases',known('executed_cases'),cases,'observed','Observed native variants; execution is not qualification'],['Qualified cases',known('passed_cases'),cases,'mint','Native variants qualified across all required loads'],['Known failures',known('failed_cases'),cases,'coral','Native variants with recorded failures'],['Unproven cases',known('unproven_cases'),cases,'amber','Native variants not qualified across all required loads'],['Completed loads',done,required,'observed','Completed load runs; completion is not qualification'],['Qualified loads',loadPasses,required,'mint','Load runs with a qualified PASS']];
   const gaugeRows=gauges.map(([label,value,total,tone,description])=>'<div class=director-gauge><span>'+esc(label)+'</span>'+meter(value,total,tone,description)+'<b title="'+esc(count(value)+' / '+count(total))+'">'+meterCount(value)+'<span class=dim>/'+meterCount(total)+'</span></b></div>').join('');
-  const cohortRows=[['Recorded cohort','<code class=director-clip title="'+esc(text(c.cohort_id))+'">'+esc(text(c.cohort_id))+'</code>'],['Case/load observations',count(known('executed_observations'))+' / '+count(c.required_observations)],['Unexecuted variants',count(blockers.unexecuted_cases)],['Record completeness',esc(blockers.availability||'unavailable')],['File updated',stamp(c.updated_at)],['Source',esc(options.sourceLabel||'Selected evidence source')]];
+  const cohortRows=[['Recorded cohort','<code class=director-clip title="'+esc(text(c.cohort_id))+'">'+esc(text(c.cohort_id))+'</code>'],['Case/load observations',count(known('executed_observations'))+' / '+count(c.required_observations)],historical?['Recovered case IDs',count(membership.recovered_case_ids)+' / '+count(c.defined_cases)]:['Unexecuted variants',count(blockers.unexecuted_cases)],['Record completeness',historical?esc(membership.availability||'unavailable'):esc(blockers.availability||'unavailable')],['File updated',stamp(c.updated_at)],['Source',esc(options.sourceLabel||'Selected evidence source')]];
   const eligible=eligibleObjective(b),scoreRows=[['Comparison',eligible?'<strong class=director-mint>'+num(optimization.metric)+'×</strong>':'<strong class=director-amber>BLOCKED</strong>'],['Objective','worst-load W1 p95'],['Direction','lower · candidate/reference'],['Correctness gate','100% · both pinned arms'],['Decision',esc(optimization.decision_id||'not recorded')],['Statistical claim','not a certified WIN']];
   const loadRows=loads.map(load=>['<a href="'+esc('/loadlab'+(typeof options.sourceId==='string'?'?source='+encodeURIComponent(options.sourceId):'')+(load.run_id?(typeof options.sourceId==='string'?'&':'?')+'run='+encodeURIComponent(load.run_id):'')+'#selected-run')+'">'+esc(load.name||load.id)+'</a>',esc(statusLabel(load.state)),count(load.passed_cases),count(load.failed_cases),count(load.unproven_cases),outcome(loadVerdict(load))]);
   const savedFailures=list(b.failures).map(object),failureRows=savedFailures.map(failure=>[
@@ -252,7 +255,7 @@ function eligibleObjective(b){
    '<span class=director-diagnostic title="'+esc(text(failure.detail))+'">'+esc(failureSummary(failure.detail))+'</span>'
   ]);
   const inventory=object(b.case_inventory),caseRows=list(inventory.rows).map(object);
-  const atlas=caseRows.length?'<div class=director-atlas role=group aria-label="'+esc('Native case atlas: '+count(caseRows.length)+' linked definitions in inventory order. One square per case; observed execution is not qualification. Recorded failures take precedence.')+'" aria-description="One Tab stop. Use arrow keys to move between cases, Home or End for the first or last case, and Enter to open its evidence.">'+caseRows.map((row,index)=>{
+  const atlas=caseRows.length?'<div class=director-atlas role=group aria-label="'+esc((historical?'Saved case IDs: ':'Native case atlas: ')+count(caseRows.length)+(historical?' recovered IDs; missing historical IDs are not invented.':' linked definitions in inventory order.')+' One square per case; observed execution is not qualification. Recorded failures take precedence.')+'" aria-description="One Tab stop. Use arrow keys to move between cases, Home or End for the first or last case, and Enter to open its evidence.">'+caseRows.map((row,index)=>{
    const status=nativeStatus(row,b),tone=status==='PASS'?'mint':status==='FAIL'?'coral':row.execution==='observed'?'observed':'unknown';
    const description=row.id+' · '+(status==='PASS'?'qualified across required loads':status==='FAIL'?'failed':'unproven')+' · execution '+(typeof row.execution==='string'?row.execution:'unmeasured');
    return '<a class="'+tone+'" data-atlas-index="'+index+'" tabindex="'+(index===0?'0':'-1')+'" href="'+esc(viewLink(options,'tests',{test_query:row.id}))+'" title="'+esc(description)+'" aria-label="'+esc(description)+'"></a>';
@@ -268,8 +271,8 @@ function eligibleObjective(b){
    pane('Required loads · '+count(loads.length),table(['Load condition','State','Local pass','Failed','Unproven','Gate'],loadRows)+'<p class=director-caption><a href="/loadlab'+(typeof options.sourceId==='string'?'?source='+esc(encodeURIComponent(options.sourceId)):'')+'">All runs →</a></p>','director-loads')+
    pane('Failure excerpts · '+count(savedFailures.length),failureRows.length?table(['Case family','Load','Recorded reason'],failureRows)+'<p class=director-caption><a href="'+esc(viewLink(options,'tests'))+'">All case evidence →</a></p>':'<p class=benchmark-empty>No individual diagnostics recorded.</p>','director-failures')+
    '</div><div class=director-bottom>'+
-   pane('Native case atlas · '+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-observed>observed / unproven</span><span>unexecuted / unknown</span></div>','director-atlas-pane')+
-   pane('Oracle observation coverage',familyRows)+
+   pane((historical?'Saved case IDs · ':'Native case atlas · ')+count(caseRows.length),atlas+'<div class=director-atlas-legend><span class=director-mint>qualified</span><span class=director-coral>failed</span><span class=director-observed>observed / unproven</span><span>unexecuted / unknown</span></div>','director-atlas-pane')+
+   pane(historical?'Current family coverage':'Oracle observation coverage',familyRows)+
    pane('End-to-end registry · '+(journeys.availability==='available'?count(journeyRows.length):'unavailable'),journeyPreview+'<p class=director-caption><a href="'+esc(viewLink(options,'e2e'))+'">All journeys →</a></p>')+
    '</div></div>';
  }
@@ -289,6 +292,7 @@ const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',sur
  function noMatches(){return '<p class=benchmark-empty>No matches in this inventory. Clear the filters to see all definitions.</p>';}
  function inventoryOverview(b,options,state){
   const rows=list(object(b.case_inventory).rows).map(object),families=list(b.case_families).map(object),checks=list(options.checks).map(object),c=object(b.coverage);
+  const historical=c.definitions_scope==='historical';
   const groups=[
    ['files','Files','Exact bytes, partial reads, edits, names and permissions.',['ranges','mutations','metadata','transactions'],['files']],
    ['execution','Commands & agent jobs','Correct output, exit codes, environments and job artifacts.',['execution','pipeline'],['exec','env','workers','flow','journey']],
@@ -320,7 +324,7 @@ const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',sur
     cs.some(row=>matching([row.id,row.what,row.category].join(' '),state.query));
    if(!matches)return '';
    const defined=fs.every(f=>valid(f.defined))?sum(fs,'defined'):null;
-   const counts=[fs.length?count(defined)+' load cases':'',cs.length?count(cs.length)+' feature checks':''].filter(Boolean).join(' · ');
+   const counts=[fs.length?count(defined)+(historical?' current definitions':' load cases'):'',cs.length?count(cs.length)+' feature checks':''].filter(Boolean).join(' · ');
    let result='<span class=dim>No run results</span>';
    if(fs.length){
     if(measured(fs)){
@@ -329,41 +333,42 @@ const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',sur
      result='<span><strong class="'+(failed?'director-coral':passed===defined?'director-mint':'director-amber')+'">'+(failed?count(failed)+' failed':count(passed)+' / '+count(defined)+' passed')+'</strong><small>'+detail+'</small></span>';
     }else result='<span class=dim>Results unavailable</span>';
    }
-   const loadLinks=fs.map(f=>browse('native',text(f.id),familyLabels[f.id]||text(f.name),f.defined)).join('');
+   const loadLinks=fs.map(f=>historical?'<div class=benchmark-note>'+esc(familyLabels[f.id]||text(f.name))+' · '+count(f.defined)+'</div>':browse('native',text(f.id),familyLabels[f.id]||text(f.name),f.defined)).join('');
    const checkLinks=areas.map(area=>{const n=cs.filter(row=>row.category===area).length;return n?browse('checks',area,areaLabels[area]||name(area).replace(/^./,ch=>ch.toUpperCase()),n):'';}).join('');
    return '<details class=benchmark-feature data-benchmark-key="feature-'+esc(id)+'" data-feature="'+esc(id)+'"><summary><span class=benchmark-feature-name><strong>'+esc(title)+'</strong><small>'+esc(counts)+'</small></span><span class=benchmark-feature-goal>'+esc(goal)+'</span><span class=benchmark-feature-result>'+result+'</span></summary>'+
-    '<div class=benchmark-feature-tests>'+(loadLinks?'<section><h3>Under-load cases</h3>'+loadLinks+'</section>':'')+(checkLinks?'<section><h3>Feature checks</h3>'+checkLinks+'</section>':'')+'</div></details>';
+    '<div class=benchmark-feature-tests>'+(loadLinks?'<section><h3>'+(historical?'Current definitions · historical attribution unavailable':'Under-load cases')+'</h3>'+loadLinks+'</section>':'')+(checkLinks?'<section><h3>Feature checks</h3>'+checkLinks+'</section>':'')+'</div></details>';
   }).filter(Boolean);
   const coherent=c.available===true&&['defined_cases','passed_cases','failed_cases','unproven_cases','required_loads'].every(key=>valid(c[key]))&&c.defined_cases>0&&c.required_loads>0&&c.passed_cases+c.failed_cases+c.unproven_cases===c.defined_cases;
   const verdict=coherent?'<strong class="'+(c.failed_cases?'director-coral':completeCoverage(b)?'director-mint':'director-amber')+'">'+(c.failed_cases?count(c.failed_cases)+' failed':completeCoverage(b)?'All load cases passed':'Not yet proven')+'</strong><span>'+count(c.passed_cases)+' / '+count(c.defined_cases)+' passed every required load ('+count(c.required_loads)+').</span>':'<strong class=director-amber>No complete load result available</strong>';
-  return '<div class=benchmark-tests-verdict><span class=benchmark-tests-label>Saved load run</span>'+verdict+'</div>'+
-   '<p class=benchmark-note>'+(Array.isArray(options.checks)?'Load cases use different inputs. Feature checks have no linked run results here.':'Feature-check catalog unavailable.')+'</p>'+
+  return '<div class=benchmark-tests-verdict><span class=benchmark-tests-label>'+(historical?'Historical cohort':'Saved load run')+'</span>'+verdict+'</div>'+
+   '<p class=benchmark-note>'+(historical?count(rows.length)+' recovered IDs of '+count(c.defined_cases)+' selected · '+count(c.current_defined_cases)+' current definitions. Browse saved evidence in Individual load cases.':Array.isArray(options.checks)?'Load cases use different inputs. Feature checks have no linked run results here.':'Feature-check catalog unavailable.')+'</p>'+
    inventoryToolbar(state)+'<div class=benchmark-feature-head aria-hidden=true><span>Feature / available tests</span><span>What it checks</span><span>Saved load result</span></div>'+
    (features.length?features.join(''):families.length||checks.length?noMatches():'<p class=benchmark-empty>Test inventory unavailable from this source.</p>');
  }
  function nativeInventory(b,options,state){
   const inventory=object(b.case_inventory),rows=list(inventory.rows).map(object);
+  const historical=object(b.coverage).definitions_scope==='historical';
   if(inventory.schema_version!==1||!rows.length||rows.some(row=>typeof row.id!=='string'||!row.id))
    return '<p class=benchmark-empty>Individual case inventory unavailable from this reader. Family aggregates below remain inspectable; missing individual evidence is not zero tests or a pass.</p>';
   const families=[['all','All oracle families'],...list(b.case_families).map(f=>[text(f.id),text(f.name)])];
   const status=row=>nativeStatus(row,b);
-  const filtered=rows.filter(row=>(state.family==='all'||row.family_id===state.family)&&(state.status==='all'||status(row)===state.status)&&matching([row.id,row.name,row.family_name,row.feature_id,row.oracle,row.inputs].join(' '),state.query));
-  const page=inventoryPage(filtered,state,'native variants');
+  const filtered=rows.filter(row=>(historical||state.family==='all'||row.family_id===state.family)&&(state.status==='all'||status(row)===state.status)&&matching([row.id,row.name,row.family_name,row.feature_id,row.oracle,row.inputs].join(' '),state.query));
+  const page=inventoryPage(filtered,state,historical?'saved case IDs':'native variants');
   const body=page.rows.map(row=>{
    const observed=list(row.observations).map(object);
    const facts=observed.length?table(['Required load','Recorded outcome','Load qualified','Observed at','Saved run','Recorded detail'],observed.map(record=>[
     esc(text(record.load_id)),esc(statusLabel(record.status)),record.qualified===true?'yes':'no',stamp(record.observed_at),runLink(record.run_id,options),esc(text(record.detail))
    ])):'<p>No identity-matched observation is recorded for this definition. Missing evidence does not prove that a workload was executed.</p>';
    const execution={observed:'Observed',unexecuted:'Unexecuted',not_recorded:'Not recorded',unavailable:'Unavailable'}[row.execution]||'Unavailable';
-   return ['<strong title="'+esc(row.id)+'">'+esc(text(row.family_name))+'</strong>',
-    esc(text(row.inputs)),
+   return ['<strong class="'+(historical?'director-clip':'')+'" title="'+esc(row.id)+'">'+esc(historical?row.id:text(row.family_name))+'</strong>',
+    ...(historical?[]:[esc(text(row.inputs))]),
     '<span title="'+esc(execution)+'">'+count(row.observed_loads)+' / '+count(row.required_loads)+'</span>',
-    outcome(status(row))+' <span class=dim>'+count(row.passed_loads)+' qualified · '+count(row.failed_loads)+' failed</span>',
+    outcome(status(row))+' <span class=dim>'+(historical?(row.failed_loads>0?count(row.failed_loads)+' failed loads':'not qualified'):count(row.passed_loads)+' qualified · '+count(row.failed_loads)+' failed')+'</span>',
     disclosure('native-'+row.id,'Evidence','<p><code>'+esc(row.id)+'</code></p><p>'+esc(text(row.oracle))+'</p>'+facts+'<p>Local outcomes are not all-load qualification.</p>')];
   });
-  return '<p class=benchmark-note>'+count(rows.length)+' variants · '+count(families.length-1)+' families · '+count(benchmarkLoads(b).length)+' required loads</p>'+
-   inventoryToolbar(state,selectControl('family','Oracle family',families,state.family)+selectControl('status','Qualified outcome',[['all','All outcomes'],['FAIL','Failed'],['UNPROVEN','Unproven'],['PASS','Passed all loads']],state.status))+
-   (body.length?table(['Native test / oracle','Consumed inputs','Loads observed','Qualified outcome','Receipt'],body):noMatches())+page.footer;
+  return '<p class=benchmark-note>'+(historical?count(rows.length)+' recovered IDs of '+count(object(b.coverage).defined_cases)+' selected · historical definitions unavailable':count(rows.length)+' variants · '+count(families.length-1)+' families')+' · '+count(benchmarkLoads(b).length)+' required loads</p>'+
+   inventoryToolbar(state,(historical?'':selectControl('family','Oracle family',families,state.family))+selectControl('status','Qualified outcome',[['all','All outcomes'],['FAIL','Failed'],['UNPROVEN','Unproven'],['PASS','Passed all loads']],state.status))+
+   (body.length?table(historical?['Saved case ID','Loads observed','Qualified outcome','Receipt']:['Native test / oracle','Consumed inputs','Loads observed','Qualified outcome','Receipt'],body):noMatches())+page.footer;
  }
  function journeyInventory(b,options,state){
   const registry=object(b.journey_inventory),workflows=object(b.workflow_inventory);

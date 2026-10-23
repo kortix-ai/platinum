@@ -743,6 +743,12 @@ cohort and definition context available on demand rather than a manifest dump.
   failures dominate, missing historical outcomes remain unknown, and a local
   pass cannot qualify a case across all required loads. Missing ledgers do not
   establish that a case was unexecuted.
+  When the current bank differs from saved authority, historical selection
+  counts and recovered IDs are shown separately from current definitions.
+  Sparse history exposes only recovered IDs and recorded outcomes: no invented
+  placeholders, family links or oracle descriptions. The table omits the
+  uniformly unavailable input column; evidence details retain the qualification
+  limit. Current-definition browsing retains its ordinary family/input controls.
 - **End-to-end (`/#e2e`):** `journey_inventory` comes from the credential-free
   `bun --no-env-file tests/test.ts inventory` export, cached by source/tool identity.
   It includes canonical surfaces, suites, fixture gaps and actual recorder steps.

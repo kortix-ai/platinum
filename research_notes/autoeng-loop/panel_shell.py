@@ -242,7 +242,9 @@ window.BenchShell=(()=>{
   const mode=document.getElementById('sidebar-mode');if(mode)mode.title=readOnly===true?'Read-only evidence':readOnly===false?'Interactive source':'Read-only status unavailable';
   const selected=document.getElementById('sidebar-source');if(selected)selected.title=source?.id||'Source unavailable';
   setText('panel-source-cohort',benchmark?.coverage?.cohort_id||'Cohort unavailable');
-  const journeys=benchmark?.journey_inventory;setText('panel-definition-counts',count(benchmark?.coverage?.defined_cases)+' load cases · '+(journeys?.availability==='available'?count(journeys.rows?.length):'unavailable')+' journeys · '+count(catalog?.inventory?.registered_checks)+' feature checks');
+  const journeys=benchmark?.journey_inventory,coverage=benchmark?.coverage,historical=coverage?.definitions_scope==='historical';
+  setText('panel-definition-counts',(historical?count(coverage.defined_cases)+' selected · '+count(coverage.membership?.recovered_case_ids)+' saved IDs':count(coverage?.defined_cases)+' load cases')+' · '+(journeys?.availability==='available'?count(journeys.rows?.length):'unavailable')+' journeys · '+count(catalog?.inventory?.registered_checks)+' feature checks');
+  const counts=document.getElementById('panel-definition-counts');if(counts)counts.title=historical?'Historical selection and recovered IDs; current definitions are separate. Not a passing-test total.':'Definition counts, not a combined passing-test total';
   document.querySelectorAll('a[data-h]').forEach(link=>{link.href='/'+(sourceId?'?source='+encodeURIComponent(sourceId):'')+link.dataset.h;});
   const loads=document.getElementById('ll');if(loads)loads.href='/loadlab'+(sourceId?'?source='+encodeURIComponent(sourceId):'');
  }
