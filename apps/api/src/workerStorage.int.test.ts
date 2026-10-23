@@ -1,6 +1,7 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { AwsClient } from 'aws4fetch';
+import { Hono } from 'hono';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -258,6 +259,84 @@ s3Test('a listing is fenced to the worker and answered in its own namespace', as
   const all = await (await call(c, 'GET', '/shop?list-type=2')).text();
   expect(all).toContain('<Key>nodes/n1.json</Key>');
   expect(all).not.toContain('orgs/');
+});
+
+s3Test('HTTP lifecycle preserves orgs/ inside owned keys without crossing an org or worker', async () => {
+  // PUT/GET worked for these keys, but LIST and DeleteObjects answered 502:
+  // the XML backstop mistook a validated caller-owned suffix for a namespace
+  // leak. The delete had already committed despite its error response.
+  const otherOrg = await makeOrg(pg!);
+  const worker = 'namespace';
+  const objectName = 'r2/b/orgs/quarterly & 年.bin';
+  const escapedKey = objectName.replace('&', '&amp;');
+  const ownKey = `orgs/${orgId}/workers/${worker}/${objectName}`;
+  const foreignKeys = [`orgs/${orgId}/workers/namespace-other/${objectName}`, `orgs/${otherOrg}/workers/${worker}/${objectName}`];
+  const bytes = Uint8Array.from({ length: 4099 }, (_, i) => (i * 37 + 11) % 251);
+  const sentinel = Uint8Array.of(19, 0, 255, 71, 83);
+  const cfg = s3Cfg()!;
+  const provider = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3', retries: 0 });
+  const direct = (method: string, k: string, body?: Uint8Array) =>
+    provider.fetch(`${cfg.endpoint}/${encodeURIComponent(cfg.bucket)}/${k.split('/').map(encodeURIComponent).join('/')}`,
+      { method, body, headers: body ? { 'content-length': String(body.byteLength) } : {} });
+  const app = new Hono().all('/v1/worker-storage/*', (c) => handleWorkerStorage(c.req.raw));
+  const srv = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  const caller = new AwsClient({ ...cred(worker), region: WORKER_STORAGE_REGION, service: 's3', retries: 0 });
+  const endpoint = `http://127.0.0.1:${srv.port}/v1/worker-storage/${worker}`;
+  const objectUrl = `${endpoint}/${objectName.split('/').map(encodeURIComponent).join('/')}`;
+  try {
+    for (const k of foreignKeys) {
+      const put = await direct('PUT', k, sentinel);
+      expect(put.status).toBe(200);
+      await put.arrayBuffer();
+    }
+    const put = await caller.fetch(objectUrl, { method: 'PUT', body: bytes, headers: { 'content-length': String(bytes.byteLength) } });
+    expect(put.status).toBe(200);
+    await put.arrayBuffer();
+    expect(new Uint8Array(await (await direct('GET', ownKey)).arrayBuffer())).toEqual(bytes);
+    const get = await caller.fetch(objectUrl);
+    expect(get.status).toBe(200);
+    expect(get.headers.get('content-length')).toBe(String(bytes.length));
+    expect(new Uint8Array(await get.arrayBuffer())).toEqual(bytes);
+    const range = await caller.fetch(objectUrl, { headers: { range: 'bytes=31-180' } });
+    expect(range.status).toBe(206);
+    expect(range.headers.get('content-range')).toBe(`bytes 31-180/${bytes.length}`);
+    expect(new Uint8Array(await range.arrayBuffer())).toEqual(bytes.subarray(31, 181));
+    for (const [query, expected] of [
+      ['list-type=2&prefix=r2%2Fb%2Forgs%2F', `<Key>${escapedKey}</Key>`],
+      ['list-type=2&prefix=r2%2Fb%2F&delimiter=%2F', '<CommonPrefixes><Prefix>r2/b/orgs/</Prefix></CommonPrefixes>'],
+    ]) {
+      const listed = await caller.fetch(`${endpoint}?${query}`);
+      expect(listed.status).toBe(200);
+      const xml = await listed.text();
+      expect(xml).toContain(expected!);
+      expect(xml).not.toContain(orgId);
+      expect(xml).not.toContain(otherOrg);
+      expect(xml).not.toContain('namespace-other');
+    }
+    const deleted = await caller.fetch(`${endpoint}?delete`, {
+      method: 'POST', body: `<Delete><Object><Key>${escapedKey}</Key></Object></Delete>`, headers: { 'content-type': 'application/xml' },
+    });
+    expect(deleted.status).toBe(200);
+    const xml = await deleted.text();
+    expect(xml).toContain(`<Key>${escapedKey}</Key>`);
+    expect(xml).not.toContain(orgId);
+    expect((await direct('HEAD', ownKey)).status).toBe(404);
+    for (const k of foreignKeys) expect(new Uint8Array(await (await direct('GET', k)).arrayBuffer())).toEqual(sentinel);
+  } finally {
+    srv.stop(true);
+    try {
+      const cleanup = await Promise.allSettled([ownKey, ...foreignKeys].map(async (k) => {
+        const deleted = await direct('DELETE', k);
+        expect(deleted.ok).toBe(true);
+        await deleted.arrayBuffer();
+        expect((await direct('HEAD', k)).status).toBe(404);
+      }));
+      expect(cleanup.filter((r) => r.status === 'rejected')).toEqual([]);
+    } finally {
+      await cleanupOrg(pg!, otherOrg);
+      expect(await pg!`SELECT id FROM bauth_organization WHERE id = ${otherOrg}`).toHaveLength(0);
+    }
+  }
 });
 
 s3Test('DeleteObjects deletes the named keys inside the worker, and only those', async () => {

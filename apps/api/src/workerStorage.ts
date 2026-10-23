@@ -259,18 +259,22 @@ const KEY_ELEMENTS = ['Key', 'Prefix', 'KeyMarker', 'NextKeyMarker', 'StartAfter
 /**
  * Provider XML back into the caller's namespace. A key outside the worker's
  * root aborts the whole response — it can only mean the forward path failed to
- * scope something — and the backstop then asks whether ANYTHING still names
- * the platform's namespace, wherever the provider put it.
+ * scope something. The backstop checks untranslated XML, not validated keys:
+ * a tenant can store a key containing "orgs/" inside its own worker.
  */
 export function unscopeWorkerXml(xml: string, root: string): string {
-  let out = xml.replace(new RegExp(`<(${KEY_ELEMENTS.join('|')})>([^<]*)</\\1>`, 'g'), (whole, el: string, text: string) => {
+  const source = xml.replace(/<(Resource|Location)>([^<]*)<\/\1>/g, (_, el: string, text: string) => `<${el}>${text.split(root).join('')}</${el}>`);
+  let checkedThrough = 0;
+  const out = source.replace(new RegExp(`<(${KEY_ELEMENTS.join('|')})>([^<]*)</\\1>`, 'g'), (whole, el: string, text: string, offset: number) => {
+    const untranslated = source.indexOf('orgs/', checkedThrough);
+    if (untranslated >= 0 && untranslated < offset) throw new Error('an untranslated platform key survived the rewrite');
+    checkedThrough = offset + whole.length;
     const v = unescapeXml(text);
     if (v.trim() === '') return whole;
     if (!v.startsWith(root)) throw new Error('upstream returned a key outside the worker root');
     return `<${el}>${escapeXml(v.slice(root.length))}</${el}>`;
   });
-  out = out.replace(/<(Resource|Location)>([^<]*)<\/\1>/g, (_, el: string, text: string) => `<${el}>${text.split(root).join('')}</${el}>`);
-  if (out.includes('orgs/')) throw new Error('an untranslated platform key survived the rewrite');
+  if (source.includes('orgs/', checkedThrough)) throw new Error('an untranslated platform key survived the rewrite');
   return out;
 }
 

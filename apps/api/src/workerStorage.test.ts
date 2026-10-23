@@ -138,6 +138,25 @@ test('a listing comes back in the caller\'s namespace, and a foreign key aborts 
   expect(err).toBe('<Error><Code>NoSuchKey</Code><Key>k</Key><Resource>/bkt/k</Resource></Error>');
 });
 
+test('validated worker keys retain orgs/ in every translated XML key field', () => {
+  const key = 'r2/b/orgs/org_OTHER/workers/other/a&b.txt';
+  for (const field of ['Key', 'Prefix', 'KeyMarker', 'NextKeyMarker', 'StartAfter', 'Marker', 'NextMarker']) {
+    expect(unscopeWorkerXml(`<X><${field}>${ROOT}${key.replace('&', '&amp;')}</${field}></X>`, ROOT))
+      .toBe(`<X><${field}>${key.replace('&', '&amp;')}</${field}></X>`);
+  }
+  // Strip exactly the authenticated worker root, never a second occurrence in
+  // the caller-owned suffix.
+  expect(unscopeWorkerXml(`<X><Key>${ROOT}${ROOT}k</Key></X>`, ROOT)).toBe(`<X><Key>${ROOT}k</Key></X>`);
+  const owned = `<Key>${ROOT}${key.replace('&', '&amp;')}</Key>`;
+  const foreign = '<Key>orgs/org_OTHER/workers/other/secret</Key>';
+  expect(() => unscopeWorkerXml(`<X>${owned}${foreign}</X>`, ROOT)).toThrow('outside the worker root');
+  // Untranslated namespaces still fail before, between and after valid fields.
+  const unknown = `<Unlisted>${ROOT}secret</Unlisted>`;
+  for (const xml of [`<X>${unknown}${owned}</X>`, `<X>${owned}${unknown}${owned}</X>`, `<X>${owned}${unknown}</X>`, `<X>${unknown}</X>`]) {
+    expect(() => unscopeWorkerXml(xml, ROOT)).toThrow('untranslated platform key');
+  }
+});
+
 test('a DeleteObjects body is fenced key by key', () => {
   const body = `<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>` +
     `<Object><Key>r2/b/a b&amp;c.txt</Key></Object><Object><Key>log/n/bundle/e1</Key><VersionId>v1</VersionId></Object></Delete>`;
