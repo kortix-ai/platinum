@@ -132,9 +132,17 @@ Query params: `state`, `limit` (default 50, max 200), `offset`, and `paginated=t
 
 List and child-list responses never contain stored environment values.
 
+Inventory is ordered by creation time descending, then unique ID descending.
+List and child-list `createdAt` values are UTC ISO 8601 strings retaining the
+database's six fractional-second digits. Regional merging uses that same native
+precision, so distinct creation times within one millisecond do not become false
+ties that duplicate or omit rows across offset pages.
+
 For `paginated=true`, each region reads its local rows and `total` from one
-database snapshot. Separate pages or regions do not share a snapshot; concurrent
-writes can still move items between successive offset pages.
+database snapshot. With fixed matching membership, state or metadata changes do
+not change the creation order. Separate pages or regions do not share a snapshot:
+concurrent insertion, deletion, or changes to fields used by a filter can still
+move items between successive offset pages.
 
 ## Parent and child sandboxes
 

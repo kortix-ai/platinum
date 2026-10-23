@@ -320,6 +320,14 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
 // only env_vars is named.
 export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
 
+// Regional merging must retain PostgreSQL's microseconds. A Date rounds these
+// down to milliseconds, making distinct creation times look tied and allowing
+// an expanding regional prefix to duplicate or omit rows on later offset pages.
+const SANDBOX_INVENTORY_COLUMNS = {
+  ...SANDBOX_LIST_COLUMNS,
+  createdAt: sqlExpr<string>`to_char(${sandboxes.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+};
+
 /** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
 export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
   const page = sqlExpr`(
@@ -329,7 +337,7 @@ export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: S
     SELECT id FROM child_keys ORDER BY created_at DESC, id DESC
     LIMIT ${limit} OFFSET ${offset}
   )`;
-  return connection.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
+  return connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes)
     .where(inArray(sandboxes.id, page))
     .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
 }
@@ -4643,7 +4651,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
       const rows = await (!adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null'
         ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
-        : connection.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
+        : connection.select(SANDBOX_INVENTORY_COLUMNS).from(sandboxes).where(where)
           .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset));
       const total = paginated
         ? (await connection.execute<{ count: number }>(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`))[0].count
