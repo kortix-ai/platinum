@@ -50,6 +50,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/claimed-ips',
   // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
   'POST /internal/hosts/:hostId/net-usage',
+  // Each running cell's celld /state summary, for the admin Workers view (cellStates.ts).
+  'POST /internal/hosts/:hostId/cell-state',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.

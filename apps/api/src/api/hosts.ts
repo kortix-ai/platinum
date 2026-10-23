@@ -2815,6 +2815,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ acked });
   })
 
+  // POST /internal/hosts/:id/cell-state {cells: [{id, ok, error?, state?}]}
+  //
+  // Every running cell's celld /state summary, as this host read it
+  // (cellstate.go); replaces the host's previous report. See cellStates.ts.
+  .post('/:id/cell-state', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { CellStateBody, ingestCellStates } = await import('../cellStates');
+    const parsed = CellStateBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid cell-state body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    await ingestCellStates(id, parsed.data.cells);
+    return c.json({ ok: true });
+  })
+
   // POST /internal/hosts/:id/evictable-stop-snaps {olderThanMin, limit}
   //
   // Which of this host's stopped sandboxes may drop their LOCAL memory image.
