@@ -127,4 +127,11 @@ POST /v1/workers/<name>/activate      { "version": "…" }
 GET  /v1/workers · GET /v1/workers/<name> · GET /v1/workers/<name>/versions
 ```
 
+The Worker list and a Worker's version list include every object-storage page,
+including organizations with more than 1,000 Worker folders and Workers with
+more than 1,000 uploaded versions. Versions remain newest first (version ID
+ascending when upload timestamps tie), with the active version marked even
+when it is beyond the first storage page. A failed storage listing fails the
+request rather than returning or caching a partial list.
+
 It carries one built module and the bindings the manifest can express — Durable Objects, services and string `vars` (`manifestFromWrangler`, pinned against manifests celld 0.6.2 wrote). A config that declares anything else (`kv_namespaces`, `r2_buckets`, `queues`, `workflows`, `d1_databases`, `assets`, `triggers`, `worker_loaders`, `containers`, `define`, `rules`) is refused by name rather than deployed without it; use celld.

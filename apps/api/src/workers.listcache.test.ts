@@ -47,3 +47,68 @@ test('a failed listing is not remembered — the next call tries the bucket agai
   await expect(listWorkers(bad.client, 'org_cache_d')).rejects.toThrow('bucket down');
   expect(bad.calls.list).toBe(2);
 });
+
+test('worker enumeration follows native continuation tokens in order and bounds pointer reads', async () => {
+  const org = 'org_cache_pages';
+  const prefix = `orgs/${org}/workers/`;
+  const names = Array.from({ length: 73 }, (_, i) => `worker-${String(i).padStart(3, '0')}`);
+  const calls: { prefix: string; delimiter: string; maxKeys: number; continuationToken?: string }[] = [];
+  let inFlight = 0, peak = 0;
+  const client = {
+    async list(options: typeof calls[number]) {
+      calls.push(options);
+      const second = options.continuationToken === 'second-page';
+      return {
+        commonPrefixes: names.slice(second ? 70 : 0, second ? 73 : 70).map(name => ({ prefix: `${prefix}${name}/` })),
+        isTruncated: !second,
+        nextContinuationToken: second ? undefined : 'second-page',
+      };
+    },
+    file() {
+      return { text: async () => {
+        peak = Math.max(peak, ++inFlight);
+        await Promise.resolve();
+        inFlight--;
+        return JSON.stringify({ script_name: 'script', version: '0000000000000001' });
+      } };
+    },
+  };
+  try {
+    const rows = await listWorkers(client, org);
+    expect(rows.map(row => row.name)).toEqual(names);
+    expect(calls).toEqual([
+      { prefix, delimiter: '/', maxKeys: 1000, continuationToken: undefined },
+      { prefix, delimiter: '/', maxKeys: 1000, continuationToken: 'second-page' },
+    ]);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(32);
+    expect(await listWorkers(client, org)).toEqual(rows);
+    expect(calls.length).toBe(2);
+  } finally { forgetWorkerList(org); }
+});
+
+test('a later-page source failure never returns or caches a partial Worker list', async () => {
+  const org = 'org_cache_page_failure';
+  let attempts = 0;
+  const client = {
+    async list({ prefix, continuationToken }: { prefix: string; continuationToken?: string }) {
+      if (continuationToken) throw new Error('second page unavailable');
+      attempts++;
+      return { commonPrefixes: [{ prefix: `${prefix}shop/` }], isTruncated: true, nextContinuationToken: 'second-page' };
+    },
+    file() { return { text: async () => JSON.stringify({ script_name: 'shop', version: '0000000000000001' }) }; },
+  };
+  try {
+    await expect(listWorkers(client, org)).rejects.toThrow('second page unavailable');
+    await expect(listWorkers(client, org)).rejects.toThrow('second page unavailable');
+    expect(attempts).toBe(2);
+  } finally { forgetWorkerList(org); }
+});
+
+test('a truncated source without its continuation token is an error, not a complete Worker list', async () => {
+  const org = 'org_cache_missing_token';
+  const client = { list: async () => ({ commonPrefixes: [], isTruncated: true }) };
+  try {
+    await expect(listWorkers(client, org)).rejects.toThrow('truncated without a continuation token');
+  } finally { forgetWorkerList(org); }
+});

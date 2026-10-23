@@ -73,9 +73,6 @@ export function listWorkers(client: any, orgId: string): Promise<any[]> {
   const hit = listCache.get(orgId);
   if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.workers;
   const workers = (async () => {
-    const l = await client.list({ prefix: `orgs/${orgId}/workers/`, delimiter: '/' });
-    const names = ((l.commonPrefixes ?? []) as { prefix: string }[])
-      .map((p) => p.prefix.slice(`orgs/${orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
     // ONLY what the bucket says is cached. The cell count comes from the DB on
     // every request (one grouped query, below): a cell created or deleted through
     // /v1/sandboxes never passes through this file, so it can invalidate
@@ -87,11 +84,24 @@ export function listWorkers(client: any, orgId: string): Promise<any[]> {
     // is deleted — and that ghost stayed in the list (version null, cells 0)
     // forever (dev, 2026-09-05: shop-e2e-cellsonly). Live cells re-add a
     // deploy-less name below, for as long as they live.
-    const rows = await Promise.all(names.map(async (name) => {
-      const cur = await readJson(client, root(orgId, name) + 'deploy/current.json');
-      return cur ? { name, script_name: cur.script_name ?? null, version: cur.version ?? null } : null;
-    }));
-    return rows.filter((r): r is { name: string; script_name: any; version: any } => r !== null);
+    const rows: { name: string; script_name: unknown; version: unknown }[] = [];
+    let token: string | undefined;
+    do {
+      const page = await client.list({ prefix: `orgs/${orgId}/workers/`, delimiter: '/', maxKeys: 1000, continuationToken: token });
+      const names = ((page.commonPrefixes ?? []) as { prefix: string }[])
+        .map((p) => p.prefix.slice(`orgs/${orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
+      // Bound pointer reads even when a native page contains 1,000 workers.
+      for (let i = 0; i < names.length; i += 32) {
+        const batch = await Promise.all(names.slice(i, i + 32).map(async (name) => {
+          const cur = await readJson(client, root(orgId, name) + 'deploy/current.json');
+          return cur ? { name, script_name: cur.script_name ?? null, version: cur.version ?? null } : null;
+        }));
+        for (const row of batch) if (row) rows.push(row);
+      }
+      token = page.isTruncated ? page.nextContinuationToken : undefined;
+      if (page.isTruncated && !token) throw new Error('worker listing is truncated without a continuation token');
+    } while (token);
+    return rows;
   })();
   listCache.set(orgId, { at: Date.now(), workers });
   workers.catch(() => listCache.delete(orgId));   // a failed listing is not worth remembering
@@ -172,18 +182,29 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
     const client = store();
     if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
-    const [cur, l, cells] = await Promise.all([
+    const [cur, firstPage, cells] = await Promise.all([
       readJson(client, root(auth.orgId, name) + 'deploy/current.json'),
-      client.list({ prefix: root(auth.orgId, name) + 'versions/' }),
+      client.list({ prefix: root(auth.orgId, name) + 'versions/', maxKeys: 1000 }),
       cellsOf(auth.orgId, name),
     ]);
-    const keys = ((l.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
-    if (keys.length === 0 && !cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
-    const versions = (await Promise.all(keys.map(async (k) => {
-      const version = k.slice(-21, -5);
-      const idx = await readJson(client, k);
-      return { version, script_name: idx?.script_name ?? null, bytes: idx?.bytes ?? null, uploaded_at: idx?.uploaded_at ?? null, active: cur?.version === version };
-    }))).sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
+    const versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[] = [];
+    let page = firstPage;
+    while (true) {
+      const keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+      for (let i = 0; i < keys.length; i += 32) {
+        versions.push(...await Promise.all(keys.slice(i, i + 32).map(async (k) => {
+          const version = k.slice(-21, -5);
+          const idx = await readJson(client, k);
+          return { version, script_name: idx?.script_name ?? null, bytes: idx?.bytes ?? null, uploaded_at: idx?.uploaded_at ?? null, active: cur?.version === version };
+        })));
+      }
+      const token = page.isTruncated ? page.nextContinuationToken : undefined;
+      if (page.isTruncated && !token) throw new Error('worker version listing is truncated without a continuation token');
+      if (!token) break;
+      page = await client.list({ prefix: root(auth.orgId, name) + 'versions/', maxKeys: 1000, continuationToken: token });
+    }
+    if (versions.length === 0 && !cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    versions.sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
     return c.json({ name, active: cur?.version ?? null, versions });
   })
   .post('/:name/versions', async (c) => {
