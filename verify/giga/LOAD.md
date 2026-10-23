@@ -82,6 +82,16 @@ exceptions are harness rows; they do not inflate platform errors or disappear fr
 offered load. Consumers must reject generator-invalid measurements before interpreting
 latency/rate guardrails, retaining independently observed product failures.
 
+Open arrivals and closed-loop capacity deadlines use monotonic time; an observer
+wall-clock correction cannot compress or extend the declared load. Wall samples
+are bracketed by monotonic reads. A divergence over 1 ms beyond those sampling
+intervals records `clock_step_s` and invalidates the whole timing cohort, including
+a transient fault seen only by a worker. Raw timestamps remain unchanged: negative
+or inflated wall durations are evidence, not scoreable latency. Verified wrong
+responses/state loss still produce FAIL, not INVALID. Solo-control rows are saved
+before generator qualification and filtering, so an incomplete or clock-skewed
+control cannot silently become the benchmark baseline.
+
 The scored counters are operation cohorts, not HTTP attempt counts:
 
 | Field | Meaning |

@@ -18,6 +18,39 @@ def row(i, *, end=None, **fields):
     return out
 
 
+class Clock:
+    def __init__(self):
+        self.elapsed = 0.0
+        self.offset = 0.0
+
+    def time(self):
+        return 100.0 + self.elapsed + self.offset
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+
+class InlineExecutor:
+    def __init__(self, _workers):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        pass
+
+    def submit(self, fn):
+        result = fn()
+        return SimpleNamespace(result=lambda: result)
+
+    def map(self, fn, values):
+        return map(fn, values)
+
+
 class MeasurementTests(unittest.TestCase):
     def test_saturation_keeps_every_arrival_without_product_errors(self):
         now = [100.0]
@@ -39,6 +72,7 @@ class MeasurementTests(unittest.TestCase):
         loop.rng = SimpleNamespace(expovariate=Mock(side_effect=[0.1, 0.1, 0.1, 1.0]))
         with patch.object(lk.cf, "ThreadPoolExecutor", DeferredExecutor), \
              patch.object(lk.time, "time", side_effect=lambda: now[0]), \
+             patch.object(lk.time, "monotonic", side_effect=lambda: now[0]), \
              patch.object(lk.time, "sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
             rows = loop.run()
         self.assertEqual([r["i"] for r in rows], [0, 1, 2])
@@ -109,10 +143,116 @@ class MeasurementTests(unittest.TestCase):
     def test_retry_elapsed_time_is_not_last_request_latency(self):
         def retried(_i, _t):
             return {"code": 200, "ok": True, "request_ms": 1}
-        with patch.object(lk.time, "time", side_effect=[101.0, 106.0]):
+        with patch.object(lk.time, "time", side_effect=[101.0, 106.0]), \
+             patch.object(lk.time, "monotonic", side_effect=[1.0, 1.0, 6.0, 6.0]):
             result = lk._call(retried, 0, 100.0)
         self.assertEqual(result["ms"], 6000)
         self.assertEqual(result["service_ms"], 5000)
+
+    def test_clock_step_never_qualifies_success_or_hides_wrong_bytes(self):
+        for step in (-30.0, 30.0):
+            for broken in (False, True):
+                with self.subTest(step=step, broken=broken):
+                    clock = Clock()
+
+                    def operation(_i, _t):
+                        clock.sleep(0.02)
+                        clock.offset += step
+                        if broken:
+                            raise core.Fail("wrong bytes")
+                        return {"op": "read", "code": 200, "ok": True}
+
+                    with patch.object(lk, "time", clock):
+                        result = lk._call(operation, 0, clock.time())
+                    with self.assertRaisesRegex(core.Fail if broken else core.Skip,
+                                                "wrong bytes" if broken else "INVALID"):
+                        lk.require_generator([result])
+                    if broken:
+                        self.assertIn("wrong bytes", result["error"])
+                        self.assertFalse(result.get("harness", False))
+                    else:
+                        self.assertEqual(lk.summarize([result], warmup_s=0)["ops"], {})
+
+    def test_clock_steps_cannot_compress_or_extend_open_arrivals(self):
+        for step in (-30.0, 30.0):
+            with self.subTest(step=step):
+                clock, arrivals = Clock(), []
+
+                def operation(i, _t):
+                    arrivals.append(clock.elapsed)
+                    clock.sleep(0.01)
+                    if i == 0:
+                        clock.offset += step
+                    return {"code": 200, "ok": True}
+
+                loop = lk.OpenLoop(10, 0.4, operation, max_inflight=1)
+                loop.rng = SimpleNamespace(expovariate=Mock(side_effect=[0.1, 0.1, 0.1, 1.0]))
+                with patch.object(lk.cf, "ThreadPoolExecutor", InlineExecutor), patch.object(lk, "time", clock):
+                    rows = loop.run()
+                self.assertEqual(len(rows), 3)
+                for observed, intended in zip(arrivals, [0.1, 0.2, 0.3]):
+                    self.assertAlmostEqual(observed, intended)
+                with self.assertRaisesRegex(core.Skip, "INVALID"):
+                    lk.require_generator(rows)
+                summary = lk.summarize(rows, warmup_s=0)
+                self.assertEqual(summary["offered_n"], 3)
+                self.assertEqual(summary["harness_n"], 3)
+                self.assertEqual(summary["ops"], {})
+
+    def test_worker_clock_fault_invalidates_the_whole_load(self):
+        class PulseClock(Clock):
+            def time(self):
+                wall = super().time()
+                self.offset = 0.0
+                return wall
+
+        clock = PulseClock()
+
+        def operation(i, _t):
+            clock.sleep(0.01)
+            if i == 0:
+                clock.offset = -30.0
+            return {"op": "read", "code": 200, "ok": True}
+
+        loop = lk.OpenLoop(10, 0.4, operation, max_inflight=1)
+        loop.rng = SimpleNamespace(expovariate=Mock(side_effect=[0.1, 0.1, 0.1, 1.0]))
+        with patch.object(lk.cf, "ThreadPoolExecutor", InlineExecutor), patch.object(lk, "time", clock):
+            rows = loop.run()
+        summary = lk.summarize(rows, warmup_s=0)
+        self.assertEqual(summary["offered_n"], 3)
+        self.assertEqual(summary["harness_n"], 3)
+        self.assertEqual(summary["ops"], {})
+        with self.assertRaisesRegex(core.Skip, "INVALID"):
+            lk.require_generator(rows)
+
+    def test_clock_steps_do_not_change_capacity_window(self):
+        for step in (-30.0, 30.0):
+            with self.subTest(step=step):
+                clock = Clock()
+
+                def operation(i, _t):
+                    clock.sleep(0.1)
+                    if i == 0:
+                        clock.offset += step
+                    return {"code": 200, "ok": True}
+
+                with patch.object(lk.cf, "ThreadPoolExecutor", InlineExecutor), patch.object(lk, "time", clock):
+                    rows = lk.ClosedLoop(1, 0.25, operation).run()
+                self.assertEqual(len(rows), 3)
+                self.assertAlmostEqual(clock.elapsed, 0.3)
+                with self.assertRaisesRegex(core.Skip, "INVALID"):
+                    lk.require_generator(rows)
+
+    def test_descheduling_between_clock_samples_is_not_a_step(self):
+        # Each wall sample is inside its monotonic bracket, even if the process
+        # was descheduled for seconds between the two surrounding clock reads.
+        with patch.object(lk.time, "time", side_effect=[100.0, 125.0]), \
+             patch.object(lk.time, "monotonic", side_effect=[0.0, 10.0, 20.0, 30.0]):
+            result = lk._call(lambda *_: {"op": "read", "code": 200}, 0, 100.0)
+        lk.require_generator([result])
+        summary = lk.summarize([result], warmup_s=0)
+        self.assertEqual(summary["harness_n"], 0)
+        self.assertEqual(summary["ops"]["read"]["latency"]["p99"], 25000.0)
 
     def test_empty_summary_is_explicit_zero_evidence(self):
         result = lk.summarize([], warmup_s=0)

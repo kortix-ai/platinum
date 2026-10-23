@@ -501,6 +501,8 @@ def _solo(pool):
             rows.append(lk._call(lambda i, t: lm.op_start(pool, i, t), i, time.time()))
     pool.remote_fraction = keep
     rows += [lk._call(lambda i, t: lm.op_recreate(pool, i, t), i, time.time()) for i in range(3)]
+    lk.save_rows(rows, lk.load_dir(pool.ctx, "prod-mix-solo"))
+    lk.require_generator(rows)
     plat, harn = lm.finish_rows(rows)
     out = {}
     for op in sorted({r["op"] for r in plat}):

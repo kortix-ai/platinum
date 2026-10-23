@@ -60,8 +60,47 @@ def _row(base, i, intended, start, end):
     return r
 
 
+class _LoadClock:
+    """Monotonic deadlines; bracket wall samples so descheduling is not a clock step."""
+
+    def __init__(self):
+        self.before = time.monotonic()
+        self.wall = time.time()
+        self.after = time.monotonic()
+        self.observed_wall = self.wall
+        self.step = None
+
+    def sample(self):
+        before = time.monotonic()
+        wall = time.time()
+        after = time.monotonic()
+        lower = wall - self.wall - (after - self.before)
+        upper = wall - self.wall - (before - self.after)
+        # A millisecond outside both sampling intervals is observer discontinuity,
+        # not a fast/slow platform response. Preserve the last observed lower bound.
+        if lower > 0.001:
+            self.step = lower
+        elif upper < -0.001:
+            self.step = upper
+        self.observed_wall = wall
+        return after
+
+    def qualify(self, rows):
+        step = self.step
+        if step is None:
+            step = next((row["clock_step_s"] for row in rows if "clock_step_s" in row), None)
+        if step is not None:
+            for row in rows:
+                row.setdefault("clock_step_s", round(step, 6))
+                # Do not hide a separately observed wrong response or state loss.
+                if not row.get("contract") and (row.get("ok") or row.get("shed")):
+                    row["harness"] = True
+        return rows
+
+
 def _call(fn, i, intended):
-    start = time.time()
+    clock = _LoadClock()
+    start = clock.wall
     try:
         out = fn(i, intended)
     except Fail as e:  # a broken contract inside one op is an error row, not a dead run
@@ -69,7 +108,8 @@ def _call(fn, i, intended):
     except Exception as e:  # noqa: BLE001 — an unclassified runner exception is not product proof
         out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False,
                "harness": True, "error_kind": "runner_exception", "error": f"{type(e).__name__}: {e}"[:300]}
-    return _row(out, i, intended, start, time.time())
+    clock.sample()
+    return clock.qualify([_row(out, i, intended, start, clock.observed_wall)])[0]
 
 
 class OpenLoop:
@@ -93,16 +133,18 @@ class OpenLoop:
 
     def run(self):
         rows, lock, inflight = [], threading.Lock(), [0]
-        t0 = time.time()
-        end = t0 + self.duration
+        clock = _LoadClock()
+        t0 = clock.wall
+        end = clock.after + self.duration
         futures = []
         with cf.ThreadPoolExecutor(self.max_inflight) as ex:
-            t, i = t0, 0
+            t, i = clock.after, 0
             while True:
                 t += self.rng.expovariate(self.rate)
                 if t >= end:
                     break
-                delay = t - time.time()
+                intended = t0 + (t - clock.after)
+                delay = t - clock.sample()
                 if delay > 0:
                     time.sleep(delay)
                 with lock:
@@ -112,11 +154,11 @@ class OpenLoop:
                 if full:
                     now = time.time()
                     rows.append(_row({"op": "arrival", "code": 0, "ok": False, "shed": False,
-                                      "harness": True, "error": "client_saturated"}, i, t, now, now))
+                                      "harness": True, "error": "client_saturated"}, i, intended, now, now))
                     i += 1
                     continue
 
-                def go(i=i, intended=t):
+                def go(i=i, intended=intended):
                     try:
                         return _call(self.fn, i, intended)
                     finally:
@@ -128,9 +170,10 @@ class OpenLoop:
                 rows.append(f.result())
         for r in rows:
             r["loop"] = "open"
-            r.update(window_start=t0, window_end=end, target_per_s=self.rate)
+            r.update(window_start=t0, window_end=t0 + self.duration, target_per_s=self.rate)
+        clock.sample()
         rows.sort(key=lambda r: r["intended"])
-        return rows
+        return clock.qualify(rows)
 
 
 class ClosedLoop:
@@ -144,11 +187,12 @@ class ClosedLoop:
 
     def run(self):
         rows, lock, counter = [], threading.Lock(), [0]
-        end = time.time() + self.duration
+        clock = _LoadClock()
+        end = clock.after + self.duration
 
         def worker(w):
             out = []
-            while time.time() < end:
+            while clock.sample() < end:
                 with lock:
                     i = counter[0]
                     counter[0] += 1
@@ -161,8 +205,9 @@ class ClosedLoop:
                 rows.extend(part)
         for r in rows:
             r["loop"] = "closed"
+        clock.sample()
         rows.sort(key=lambda r: r["intended"])
-        return rows
+        return clock.qualify(rows)
 
 
 # ----------------------------------------------------------------------------- stats
@@ -297,13 +342,16 @@ def require_generator(rows, product_failures=()):
     generator saturation alone are not product failures; a wrong response still is.
     """
     harness = sum(bool(r.get("harness")) for r in rows)
-    if not harness:
+    clock_invalid = any("clock_step_s" in r for r in rows)
+    if not harness and not clock_invalid:
         return
     broken = [str(r.get("error") or r.get("contract") or f"http {r.get('code')}")[:160]
               for r in rows if not r.get("harness") and
               ((not r.get("ok") and not r.get("shed")) or r.get("contract"))]
     if broken or product_failures:
         raise Fail("; ".join([*product_failures, *broken])[:1400])
+    if clock_invalid:
+        raise Skip("INVALID: observer wall clock stepped; load timings are unqualified")
     raise Skip(f"INVALID: generator could not serve {harness}/{len(rows)} intended arrivals")
 
 
