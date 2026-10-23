@@ -43,10 +43,15 @@ complete Worker/version enumeration under competing load. Their artifact
 includes the failed-before observations, fixed-load proof, cleanup checks,
 exact-main Development rollout and live panel readback. These are scoped
 correctness/measurement repairs, not speedups or fleet qualification.
+Five further entries retain PR #1914's Worker read-error, native timestamp and
+storage protocol repairs, cancellation-oracle fix and executable Worker load
+flow. Its [release proof](improvement-evidence/2026-10-23-worker-load-release.json)
+records canonical PR/main checks, both exact-source Development nodes and
+fresh public plus authenticated smoke. None invents a speedup.
 
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
-sources, correctness observations and release receipts. Both measured
-component improvements retain raw durations so their p95 can be recomputed;
+sources, correctness observations and release receipts. Measured component
+improvements retain raw durations so their p95 can be recomputed;
 failed guards and invalid producer attempts remain alongside the accepted
 experiment. Machine-local paths inside captured receipts are historical
 metadata, not the sole evidence location. Journal evidence paths are relative
@@ -58,6 +63,23 @@ old observation to make it pass. Keep statistical certification, live/fleet
 qualification and measured Production impact explicit. A verified
 Development deployment is not Production impact, and a local component
 improvement does not repair unrelated historical failures.
+
+### Scoped Worker association experiment
+
+The [index evidence](improvement-evidence/2026-10-23-worker-association-index.json)
+retains every A/A and ABBA arrival, exact independent mutation readbacks,
+production-handler oracles, plans, programs and audited cleanup. V3 verifies
+4,000 HTTP responses and 800 mutations including calibration. V1's incomplete
+cleanup and V2's SQL-completion-only load attestation remain explicitly
+unaccepted, with their original samples.
+
+The runtime-cell index cannot cover these broader association predicates;
+production queries and their mixed-runtime results stay unchanged. See
+[UPGRADE.md](../../UPGRADE.md) for the concurrent migration and paired timings.
+This is a sparse synthetic workload with a warm storage-list cache and a
+saturated reference, not unsaturated latency, association-churn or fleet
+qualification. The benchmark score remains null.
+
 
 ### Rejected cold Worker inventory experiment
 
