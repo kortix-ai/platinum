@@ -17,6 +17,20 @@
 //      only bounds how long a captured hint can be replayed. Enforced only when
 //      `iat` is present, so an older CP that does not stamp it still works during
 //      a rollout (the edge still has the host-binding check and the signature).
+//      The window was 5 minutes: that long, a hint read off the plain-HTTP
+//      CP → edge leg routed a request to whatever its internal IP held next.
+//      It is 30 s now. CP and host clocks agree to within a few ms (every EU/US
+//      prod and Dev CP and host NTP-synchronised, measured 2026-10-23), and a
+//      hint is read once, on arrival, even when the edge then waits for a wake.
+
+export const HINT_MAX_AGE_MS_DEFAULT = 30 * 1000;
+
+/** A max-age knob from the environment: a positive number of ms, or the
+ *  default. Never NaN: `age > NaN` is false, which would accept any age. */
+export function maxAgeMsFromEnv(raw: string | undefined, dflt: number): number {
+  const n = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n > 0 ? n : dflt;
+}
 
 export type HintPayload = {
   id: string;
@@ -58,7 +72,7 @@ export async function decodeRouteHint(
   hintB64: string | null,
   sigB64u: string | null,
   expectShortId: string,
-  opts: { secret: string; nowMs?: number; maxAgeMs: number; requireIat?: boolean },
+  opts: { secret: string; nowMs?: number; maxAgeMs?: number; requireIat?: boolean },
 ): Promise<HintPayload | null> {
   if (!hintB64 || !sigB64u) return null;
   if (!(await verifyHintSig(hintB64, sigB64u, opts.secret))) return null;
@@ -68,7 +82,7 @@ export async function decodeRouteHint(
   // 1. host binding
   if (j.id.replace(/^sbx_/i, '').toLowerCase() !== expectShortId) return null;
   // 2. expiry (only when stamped; see module note on mixed-version rollout)
-  if (typeof j.iat === 'number' && (opts.nowMs ?? Date.now()) - j.iat * 1000 > opts.maxAgeMs) return null;
+  if (typeof j.iat === 'number' && (opts.nowMs ?? Date.now()) - j.iat * 1000 > (opts.maxAgeMs ?? HINT_MAX_AGE_MS_DEFAULT)) return null;
   // 3. strict mode: refuse an unstamped hint. A hint issued before the CP
   //    stamped iat can never expire, and host binding alone does not stop it
   //    being replayed against its own Host after that sandbox's internal IP has

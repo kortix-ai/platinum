@@ -28,7 +28,30 @@ test('LM2: the PROXY line comes only from the signed claim, never from raw reque
   expect(CODE).not.toMatch(/[^d]proxyV1Line\(/); // trustedProxyV1Line only
   expect(CODE).not.toContain("get('x-pt-client')");
   expect(CODE).not.toContain("get('x-pt-dst')");
-  at('trustedProxyV1Line(req.headers, host, HMAC_SECRET)');
+  // The verified tunnel claim rides along (it is the signature when it held);
+  // the call is otherwise the one LM2 pinned.
+  at('trustedProxyV1Line(req.headers, host, HMAC_SECRET, { claim: tcpClaim, maxAgeMs: TCP_CLAIM_WINDOW_MS })');
+});
+
+test('tunnel claim: judged before the route lookup and the gate, refused only under the flag', () => {
+  // An unsigned tunnel straight to :80 must cost no route lookup (Postgres on
+  // EU/US prod edges) and must never reach a wake.
+  const judged = at('const tcpClaim = tcpTunnel ? await verifyTcpClaim(req.headers, host) : undefined;');
+  expect(judged).toBeLessThan(at('let route = await routeFromHint('));
+  expect(judged).toBeLessThan(at('gatePreviewRequest({'));
+  expect(at('if (TCP_REQUIRE_CLAIM) return notFound(`tcp-claim-${tcpClaim.reason}`);')).toBeLessThan(at('let route = await routeFromHint('));
+  // Opt-in, so an edge rolled ahead of its CP keeps serving tunnels.
+  expect(CODE).toMatch(/const TCP_REQUIRE_CLAIM = process\.env\.EDGE_TCP_REQUIRE_CLAIM === '1';/);
+  // Same key the CP signs with; the window is never NaN.
+  at('makeTcpClaimVerifier(HMAC_SECRET, { maxAgeMs: TCP_CLAIM_WINDOW_MS })');
+  at('maxAgeMsFromEnv(process.env.EDGE_TCP_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS)');
+  // isTcpTunnelRequest is computed once, before the claim, and only once.
+  expect(CODE.split('isTcpTunnelRequest(req.headers)').length).toBe(2);
+});
+
+test('route hint window: the module default, never a literal or NaN', () => {
+  at('maxAgeMsFromEnv(process.env.EDGE_HINT_MAX_AGE_MS, HINT_MAX_AGE_MS_DEFAULT)');
+  expect(CODE).not.toContain('5 * 60 * 1000');
 });
 
 test('egress pin: every upstream is checked after the gate and before any dial', () => {
