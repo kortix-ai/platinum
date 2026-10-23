@@ -57,8 +57,10 @@ need a migrated database, and host tests need Linux capabilities.
     deadlines; calibrating a fixture must not change the production timeout.
 16. Child inventory uses the same total order as the flat list: creation time
     descending, then unique ID descending. State-only transitions must not
-    duplicate or skip children whose creation timestamps tie. The regression
-    exercises the actual route against owned PostgreSQL rows; local HTTP load
+    duplicate or skip children whose creation timestamps tie. Both child-list
+    forms select narrow, org-scoped member keys before fetching wide rows, so
+    newer unrelated siblings cannot dominate page reads. Regressions exercise
+    actual route/query builders against owned PostgreSQL rows; local HTTP load
     proof is not live guest lifecycle or fleet certification.
 
 ## Running everything against a region

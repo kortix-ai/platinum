@@ -14,10 +14,15 @@ import { join } from 'node:path';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { BUILDER_ORG_ID } from './seedBaker';
+import { db } from './db/client';
+import { sandboxes } from './db/schema';
+import { and, eq, isNull } from 'drizzle-orm';
+import { sandboxChildPage } from './api/sandboxes';
 
 const MIGRATIONS = [
   '2026-10-18-sandboxes-org-list-index.sql',
   '2026-10-23-sandboxes-org-live-count-index.sql',
+  '2026-07-26-sandbox-parent-index.sql',
 ].map(file => readFileSync(join(import.meta.dir, '../migrations', file), 'utf8'));
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -47,11 +52,12 @@ beforeAll(async () => {
   await pg`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, created_at, runtime)
            SELECT ${prefix} || 'q' || g, ${quietOrg}, ${tplId}, 'running', 1, 512, 2, now() - interval '2 days' + g * interval '1 second', 'microvm'
              FROM generate_series(1, 60) g`;
-  await pg`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, created_at, runtime)
+  await pg`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, created_at, runtime, parent_id)
            SELECT ${prefix} || 'b' || g, ${busyOrg}, ${tplId},
                   CASE g % 4 WHEN 0 THEN 'running' WHEN 1 THEN 'stopped'
                        WHEN 2 THEN 'archived' ELSE 'failed' END,
-                  1, 512, 2, now() - interval '1 day' + g * interval '1 second', 'microvm'
+                  1, 512, 2, now() - interval '1 day' + g * interval '1 second', 'microvm',
+                  CASE WHEN g BETWEEN 2 AND 61 THEN ${prefix + 'b1'} ELSE NULL END
              FROM generate_series(1, 8000) g`;
   await pg`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, deleted_at, runtime)
            SELECT ${prefix} || 'd' || g, ${busyOrg}, ${tplId}, 'stopped', 1, 512, 2, now(), 'microvm'
@@ -63,6 +69,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  await pg`DELETE FROM sandboxes WHERE org_id IN (${quietOrg}, ${busyOrg}) AND parent_id IS NOT NULL`;
   await pg`DELETE FROM sandboxes WHERE id LIKE ${prefix + '%'}`.catch(() => {});
   if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`.catch(() => {});
   for (const o of [quietOrg, busyOrg]) if (o) await cleanupOrg(pg, o).catch(() => {});
@@ -106,5 +113,20 @@ describe('an org list reads only that org', () => {
     // A heap scan or the wide ordered-page index exceeds this read budget.
     // Do not pin an index name or planner node: equivalent bounded plans are OK.
     expect(blocks).toBeLessThan(60);
+  });
+
+  dbTest('a child page does not scan newer siblings in the same org', async () => {
+    const statement = sandboxChildPage(db, and(
+      eq(sandboxes.orgId, busyOrg),
+      eq(sandboxes.parentId, prefix + 'b1'),
+      isNull(sandboxes.deletedAt),
+    )!, 50, 0);
+    const rows = await statement;
+    expect(rows.map(row => row.id)).toEqual(
+      Array.from({ length: 50 }, (_, i) => `${prefix}b${61 - i}`));
+    const query = statement.toSQL();
+    const { blocks } = await explain(query.sql, query.params);
+    // Sixty member keys plus fifty primary-key fetches, not 8,000 wide rows.
+    expect(blocks).toBeLessThan(300);
   });
 });

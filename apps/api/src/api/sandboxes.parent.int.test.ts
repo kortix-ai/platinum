@@ -91,6 +91,11 @@ dbTest('child pages do not duplicate or skip tied rows during lifecycle updates'
     expect(response.status).toBe(200);
     const rows = await response.json() as Array<{ id: string }>;
     seen.push(...rows.map(row => row.id));
+    const flat = await app.request(`/v1/sandboxes?parent_id=${parent}&limit=7&offset=${offset}&paginated=true`);
+    expect(flat.status).toBe(200);
+    const page = await flat.json() as { rows: Array<{ id: string }>; total: number };
+    expect(page.rows.map(row => row.id)).toEqual(rows.map(row => row.id));
+    expect(page.total).toBe(80);
     // A state transition cannot change membership or the creation-time order.
     // It does move an indexed heap tuple: physical tie order is not a cursor.
     if (rows.length) {

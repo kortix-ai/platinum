@@ -123,7 +123,7 @@ import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mo
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
-import { eq, and, sql as sqlExpr } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr, type SQL } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
@@ -319,6 +319,20 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
 // list responses with nothing failing. This way the default is "included" and
 // only env_vars is named.
 export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
+
+/** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
+export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number) {
+  const page = sqlExpr`(
+    WITH child_keys AS MATERIALIZED (
+      SELECT id, created_at FROM sandboxes WHERE ${where}
+    )
+    SELECT id FROM child_keys ORDER BY created_at DESC, id DESC
+    LIMIT ${limit} OFFSET ${offset}
+  )`;
+  return connection.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
+    .where(inArray(sandboxes.id, page))
+    .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
+}
 
 /**
  * The region of a fork or clone row. The child is placed on its source's host,
@@ -4627,8 +4641,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
     const readLocalPage = async (connection: Pick<typeof db, 'select' | 'execute'>) => {
-      const rows = await connection.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
-        .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset);
+      const rows = await (!adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null'
+        ? sandboxChildPage(connection, where!, prefix, peers.length ? 0 : offset)
+        : connection.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
+          .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset));
       const total = paginated
         ? (await connection.execute<{ count: number }>(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`))[0].count
         : 0;
@@ -4684,13 +4700,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
-      .where(and(
-        eq(sandboxes.parentId, id),
-        eq(sandboxes.orgId, sbx.orgId),
-        sqlExpr`deleted_at IS NULL`,
-      ))
-      .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(limit).offset(offset);
+    const rows = await sandboxChildPage(db, and(
+      eq(sandboxes.parentId, id),
+      eq(sandboxes.orgId, sbx.orgId),
+      sqlExpr`deleted_at IS NULL`,
+    )!, limit, offset);
     return c.json((rows as any[]).map(withPublicRegion));
   })
 
