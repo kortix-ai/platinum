@@ -35,7 +35,10 @@ async function template(days: number) {
 async function wanted(id: string, yes: boolean) {
   await refreshStatefulTemplates();
   expect((await desiredSnapshotNames()).includes(`stateful-${id}`)).toBe(yes);
-  expect(snapshotConfigForTemplate(id) !== undefined).toBe(yes);
+  // Stateful configs resolve by template ID now (templates.name is only per-org
+  // unique; cross-org same-named templates must not alias) — pass the id. The
+  // factory sets name === id, so the name arg is the id here too.
+  expect(snapshotConfigForTemplate(id, id) !== undefined).toBe(yes);
 }
 
 dbTest('idle stateful templates lose warm files without losing the catalogue entry', async () => {

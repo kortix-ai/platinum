@@ -74,6 +74,14 @@ type SnapshotConfig = {
   // Synthesized from a template with capture='stateful'; spawn-side
   // restore is gated on PT_STATEFUL_TEMPLATES (separate from ondemand_restore).
   stateful?: boolean;
+  // The id of the template this stateful snapshot belongs to. The resolution
+  // map AND the spawn-site restore gate key on THIS, never the shared template
+  // NAME: templates.name is only per-org unique (templates_org_name_live_idx), so
+  // two orgs' same-named ready stateful templates would otherwise alias in a
+  // by-name map and a spawn could restore the OTHER org's snapshot — its rootfs,
+  // guest RAM, and baked captureEnv (cross-org disclosure). Set for stateful
+  // configs only (statefulCfgFor); undefined for the static/dynamic pools.
+  templateId?: string;
   // Optional capture condition expressed as a shell command (alternative to
   // readyHttp): the builder is snapshotted once this exits 0. e.g.
   // "test -f /run/ready". Polled via /exec.
@@ -238,7 +246,7 @@ function effectiveSnapshotConfigs(): SnapshotConfig[] {
 // spawns restore_clone it. Resolved here so snapshotConfigForTemplate + the spawn
 // path treat it like any other snapshot template. Separate map from the
 // production pools so a bug here can't disturb the kortix warm pool.
-const statefulResolved = new Map<string, SnapshotConfig>(); // template name → cfg
+const statefulResolved = new Map<string, SnapshotConfig>(); // template ID → cfg (NOT name — see SnapshotConfig.templateId)
 // Consecutive aborted stateful captures per snapshot — 3 strikes marks the
 // template failed so a doomed capture condition can't churn builders forever.
 const captureAborts = new Map<string, number>();
@@ -250,6 +258,7 @@ function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; def
     cpu: tpl.defaultCpu, ramMb: tpl.defaultRamMb, diskGb: tpl.defaultDiskGb,
     snapshotName: `stateful-${tpl.id}`,
     stateful: true,
+    templateId: tpl.id,
     readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: cc.http.timeoutSec ?? 180 } : undefined,
     readyCmd: cc.cmd,
     readyCmdTimeoutSec: cc.timeoutSec,
@@ -280,7 +289,7 @@ export async function refreshStatefulTemplates(): Promise<void> {
     if (name.startsWith('stateful-') && !wanted.has(name)) snapshotsBuiltPerHost.delete(key);
   }
   statefulResolved.clear();
-  for (const t of rows) statefulResolved.set(t.name, statefulCfgFor(t as any));
+  for (const t of rows) statefulResolved.set(t.id, statefulCfgFor(t as any));
 }
 
 // invalidateStatefulSnapshot — a capture='stateful' template was REBUILT, so
@@ -321,14 +330,21 @@ export async function captureStatefulTemplate(tplId: string, targetHostId?: stri
     .where(and(eq(templates.id, tplId), eq(templates.state, 'ready'))).limit(1);
   if (!tpl || tpl.capture !== 'stateful') return false;
   const cfg = statefulCfgFor(tpl as any);
-  statefulResolved.set(tpl.name, cfg); // make spawn-side resolution immediate
+  statefulResolved.set(tpl.id, cfg); // make spawn-side resolution immediate (keyed by id)
   return await buildSnapshotTemplate(cfg, targetHostId);
 }
 
-export function snapshotConfigForTemplate(name: string): SnapshotConfig | undefined {
+// Resolve the warm-snapshot config for a spawn. Static + dynamic pools resolve
+// by template NAME (they are not per-org and carry no per-tenant state). The
+// stateful map resolves by template ID ONLY — passing the id is what keeps a
+// spawn off another org's same-named snapshot: templates.name is per-org unique
+// (templates_org_name_live_idx), ids are global and unforgeable. A caller that has
+// no id (older call site, a by-name probe) gets static/dynamic only, never a
+// by-name stateful guess.
+export function snapshotConfigForTemplate(name: string, id?: string): SnapshotConfig | undefined {
   return SNAPSHOT_CONFIGS.find(c => c.template === name)
       ?? [...dynamicResolved.values()].find(c => c.template === name)
-      ?? statefulResolved.get(name);
+      ?? (id !== undefined ? statefulResolved.get(id) : undefined);
 }
 
 // desiredSnapshotNames — the authoritative set of snapshot-template dir names
@@ -704,7 +720,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         .set({ capture: 'none', buildLogs: `stateful capture unmet ${aborts}x (${what}) — serving COLD (no warm snapshot, NOT failed)` })
         .where(eq(templates.id, tplId))
         .catch((e: any) => console.warn(`[seed-baker] failed to drop capture for ${tplId}: ${e?.message ?? e}`));
-      statefulResolved.delete(cfg.template);
+      statefulResolved.delete(tplId); // keyed by id, not cfg.template (name)
       captureAborts.delete(cfg.snapshotName);
       console.warn(`[seed-baker] stateful template ${tplId} → capture='none' (cold fallback) after ${aborts} unmet captures — NOT failed (would have poisoned session-start)`);
     }
