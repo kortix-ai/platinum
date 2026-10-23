@@ -91,10 +91,20 @@ describe('oauthConsentRequest reads the signed authorization query', () => {
     expect(r.oauthQuery).toBe(params.toString());
   });
 
-  test('is null when the page could not tell the user where the code goes', () => {
-    expect(oauth.oauthConsentRequest(q({ client_id: 'c1', sig: 'abc' }))).toBeNull();
-    expect(oauth.oauthConsentRequest(q({ client_id: 'c1', sig: 'abc', redirect_uri: 'not a url' }))).toBeNull();
+  test('is null without a client or a signature', () => {
     expect(oauth.oauthConsentRequest(q({ client_id: 'c1', redirect_uri: 'https://a.example/cb' }))).toBeNull();
     expect(oauth.oauthConsentRequest(q({ sig: 'abc', redirect_uri: 'https://a.example/cb' }))).toBeNull();
+  });
+
+  // A signed query without a readable redirect_uri still reaches the session
+  // check (401 "Sign in again" with no session), as it did before the
+  // destination was shown; it just shows no destination.
+  test('keeps a signed query whose redirect_uri is missing or unreadable, with no destination', () => {
+    for (const extra of [{}, { redirect_uri: 'not a url' }]) {
+      const r = oauth.oauthConsentRequest(q({ client_id: 'c1', sig: 'abc', ...extra }))!;
+      expect(r).not.toBeNull();
+      expect(r.redirectUri).toBe('');
+      expect(oauth.renderOAuthConsentHtml({ ...r, clientName: 'c1' })).not.toContain('the authorization code is sent to');
+    }
   });
 });

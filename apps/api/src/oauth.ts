@@ -167,21 +167,29 @@ export function describeOAuthRedirect(
 
 /**
  * The consent page's reading of the provider's signed authorization query
- * (GET /oauth/consent in server.ts), or null when it is not one: no client, no
- * signature, or no redirect URI the page can show. The provider always signs a
- * redirect_uri into this query, so a request without one did not come from it.
+ * (GET /oauth/consent in server.ts), or null when it is not one: no client or
+ * no signature.
+ *
+ * A missing or unreadable redirect_uri is NOT a refusal here. The provider
+ * always signs one into the query (better-auth refuses an authorize request
+ * without it), so a query lacking one is forged or truncated — but answering
+ * that with a 400 before the session check changed the page's contract: with
+ * no session it must answer 401 "Sign in again" whatever the query holds
+ * (giga oauth.pages_without_session, regressed by #1881). redirectUri is then
+ * '' and the page shows no destination; such a query cannot be approved, since
+ * POST re-verifies the signature.
  */
 export function oauthConsentRequest(params: URLSearchParams): {
   clientId: string; oauthQuery: string; scopes: string[]; redirectUri: string;
 } | null {
   const clientId = params.get('client_id') ?? '';
-  const redirectUri = params.get('redirect_uri') ?? '';
-  if (!clientId || !params.has('sig') || !describeOAuthRedirect(redirectUri)) return null;
+  if (!clientId || !params.has('sig')) return null;
+  const raw = params.get('redirect_uri') ?? '';
   return {
     clientId,
     oauthQuery: params.toString(),
     scopes: (params.get('scope') ?? '').split(/\s+/).filter(Boolean),
-    redirectUri,
+    redirectUri: describeOAuthRedirect(raw) ? raw : '',
   };
 }
 
