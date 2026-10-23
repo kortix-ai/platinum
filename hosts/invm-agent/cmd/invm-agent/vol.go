@@ -327,6 +327,12 @@ func doVolMount(r req) resp {
 	// restart and after a restore. Already mounted where asked is success.
 	// The answer names the view path only when the mount really is a view:
 	// a disk an older agent mounted read-only in place stays as it is.
+	//
+	// Nothing here touches the filesystem. After a restore the host sends this
+	// before it thaws what the stop froze (host-agent
+	// volEnsureMountedAfterRestore), so a grow here waited out the freeze:
+	// every start of a stopped sandbox with a volume took ~45 s (2026-10-23).
+	// A fork grows on its first mount, below.
 	if mps := mountPointsOf(mounts, d.dev); len(mps) > 0 {
 		hasView := false
 		for _, mp := range mps {
@@ -337,8 +343,6 @@ func doVolMount(r req) resp {
 				out := resp{OK: true, Device: d.node()}
 				if hasView {
 					out.ViewPath = view
-				} else if !r.ReadOnly {
-					growMountedVolume(r.Serial, r.MountPath)
 				}
 				return out
 			}
