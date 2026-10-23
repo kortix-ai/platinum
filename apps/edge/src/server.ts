@@ -8,7 +8,7 @@
 import postgres from 'postgres';
 import { extractPreviewToken, resolveEdgePreviewSecret, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { decodeRouteHint } from './routeHint';
+import { decodeRouteHint, HINT_MAX_AGE_MS_DEFAULT, maxAgeMsFromEnv } from './routeHint';
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
@@ -17,9 +17,11 @@ import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
-import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, trustedProxyV1Line } from './tcpTunnel';
+import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
 import { createDirectTcp, type DirectBinding } from './directTcp';
+import { makePeerGate } from './peerGate';
+import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -76,6 +78,8 @@ type Route = {
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
   autoResume?: boolean;
+  /** sandboxes.host_id: set on a route from this edge's own database only. */
+  hostId?: string | null;
 };
 const cache = new Map<string, { route: Route | null; until: number }>();
 
@@ -88,10 +92,12 @@ const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
 
 // How long a signed route hint stays usable after the CP issued it. A hint is
 // built per request and consumed on the next hop in milliseconds, so this only
-// bounds a captured/replayed one. Generous against clock skew and a slow hop;
-// it is enforced only when the hint carries an `iat` (an older CP omits it, so
-// a mixed-version fleet keeps working — see buildRouteHint on the CP side).
-const HINT_MAX_AGE_MS = Number.parseInt(process.env.EDGE_HINT_MAX_AGE_MS ?? String(5 * 60 * 1000));
+// bounds a captured/replayed one: 30 s (routeHint.ts HINT_MAX_AGE_MS_DEFAULT)
+// against clock skew of a few ms. It is enforced only when the hint carries an
+// `iat` (an older CP omits it, so a mixed-version fleet keeps working — see
+// buildRouteHint on the CP side). A value that is not a positive number keeps
+// the default: parsed as NaN it would compare false, and every hint be eternal.
+const HINT_MAX_AGE_MS = maxAgeMsFromEnv(process.env.EDGE_HINT_MAX_AGE_MS, HINT_MAX_AGE_MS_DEFAULT);
 // Refuse hints with no issue time (routeHint.ts, check 3). Only once the CP that
 // signs this host's hints stamps iat — otherwise every preview here would 404.
 const HINT_REQUIRE_IAT = process.env.EDGE_HINT_REQUIRE_IAT === '1';
@@ -130,7 +136,7 @@ async function lookup(shortId: string): Promise<Route | null> {
 async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   const fullPattern = `sbx_${shortId}`;
   const rows = await DB`
-    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata,
+    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata, host_id,
            to_jsonb(s) -> 'auto_resume' AS auto_resume
       FROM sandboxes s
      WHERE lower(id) = lower(${fullPattern})
@@ -147,6 +153,7 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
       deleted: !!rows[0].deleted_at,
       exposures: rows[0].metadata?.exposures ?? {},
       autoResume: rows[0].auto_resume !== false,
+      hostId: rows[0].host_id ?? null,
     };
   }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
@@ -180,6 +187,30 @@ if (HMAC_WARNING) {
   console.error(`[edge] ${HMAC_WARNING}`);
   if (!HMAC_SECRET) { try { captureException(new Error(HMAC_WARNING), { source: 'edge-hmac-secret' }); } catch {} }
 }
+
+// Raw TCP tunnels are the CP's to open: its ingress signs each one with a
+// single-use claim (tcpTunnel.ts, x-pt-tcp-claim) under the same key. Without
+// the flag an unsigned tunnel is still served, as before, and logged: an edge
+// rolled ahead of its CP must not refuse every tunnel. Turn it on per host once
+// that host's CP signs (OPS.md, host edge). The window also bounds the v1
+// PROXY-address claim an older CP sends.
+const TCP_REQUIRE_CLAIM = process.env.EDGE_TCP_REQUIRE_CLAIM === '1';
+const TCP_CLAIM_WINDOW_MS = maxAgeMsFromEnv(process.env.EDGE_TCP_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS);
+const verifyTcpClaim = makeTcpClaimVerifier(HMAC_SECRET, { maxAgeMs: TCP_CLAIM_WINDOW_MS });
+console.log(`[edge-tcp] tunnel claim ${TCP_REQUIRE_CLAIM ? 'REQUIRED' : 'logged, not required (EDGE_TCP_REQUIRE_CLAIM unset)'}, window ${TCP_CLAIM_WINDOW_MS} ms`);
+
+// Only the CP and this host may use :80 (peerGate.ts). EDGE_PEER_GATE unset is
+// off; audit logs untrusted peers and serves them; enforce refuses them.
+const peerGate = makePeerGate({ mode: process.env.EDGE_PEER_GATE, trusted: process.env.EDGE_TRUSTED_PEERS });
+for (const p of peerGate.problems) console.error(`[edge-peer] ${p}`);
+console.log(`[edge-peer] peer gate ${peerGate.summary}`);
+
+// A route from this edge's own database must name a sandbox placed on this
+// host (hostBinding.ts): internal IPs repeat across hosts.
+const EDGE_HOST_ID = resolveEdgeHostId(process.env);
+const { mode: HOST_CHECK, ok: HOST_CHECK_OK } = parseHostCheckMode(process.env.EDGE_HOST_CHECK);
+if (!HOST_CHECK_OK) console.error(`[edge] EDGE_HOST_CHECK=${JSON.stringify(process.env.EDGE_HOST_CHECK)} is not off|audit|enforce: enforcing`);
+console.log(`[edge] host check ${!EDGE_HOST_ID ? 'OFF: no EDGE_HOST_ID (render-edge-env.sh writes it), database routes are not bound to this host' : `${HOST_CHECK} for ${EDGE_HOST_ID}`}`);
 
 // In-memory revocation set. Refreshed on startup + whenever the CP emits a
 // `pt_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
@@ -346,8 +377,21 @@ const server = Bun.serve<WSData>({
     // absolute URLs keep their own origin.
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.get('host') ?? '';
+    // Before anything else: a peer that is neither this host nor its CP gets no
+    // route lookup, no wake and no guest (peerGate.ts).
+    if (peerGate.check(srv.requestIP(req)?.address, host) === 'refuse') return notFound('peer-not-trusted');
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');
+
+    // A raw TCP tunnel needs the CP's claim (tcpTunnel.ts). Judged before the
+    // route lookup, so an unsigned one costs no database query and never gets
+    // near a wake.
+    const tcpTunnel = isTcpTunnelRequest(req.headers);
+    const tcpClaim = tcpTunnel ? await verifyTcpClaim(req.headers, host) : undefined;
+    if (tcpClaim && !tcpClaim.ok) {
+      console.log(`[edge-tcp] ${host} claim ${tcpClaim.reason}${TCP_REQUIRE_CLAIM ? ': refused' : ' (served: EDGE_TCP_REQUIRE_CLAIM is off)'}`);
+      if (TCP_REQUIRE_CLAIM) return notFound(`tcp-claim-${tcpClaim.reason}`);
+    }
 
     // Prefer CP-signed hint header (avoids per-request Postgres roundtrip from
     // the host edge — Postgres is bound to the CP's localhost). Falls back to
@@ -357,11 +401,19 @@ const server = Bun.serve<WSData>({
       req.headers.get('x-pt-route-sig'),
       parsed.shortId,
     );
-    if (!route) route = await lookup(parsed.shortId);
+    if (!route) {
+      route = await lookup(parsed.shortId);
+      // Our own database knows every sandbox in the region, not only ours: one
+      // placed on another host is that host's to dial (hostBinding.ts). Refused
+      // before the gate, so it is never woken from here either.
+      if (route && !route.deleted && hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
+        console.log(`[edge] ${host} placed on ${route.hostId ?? 'no host'}, not ${EDGE_HOST_ID}: ${HOST_CHECK === 'enforce' ? 'refused' : 'served (EDGE_HOST_CHECK=audit)'}`);
+        if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');
+      }
+    }
     if (!route || route.deleted) return notFound('no-such-sandbox');
     // A raw TCP tunnel from the CP's ingress reaches tcp exposures only, and is
     // refused before the gate so it can never wake a sandbox for an http port.
-    const tcpTunnel = isTcpTunnelRequest(req.headers);
     if (tcpTunnel && !isTcpExposure(route.exposures, parsed.port)) return notFound('port-not-tcp');
     // Port, then token (default-private; public exposures skip it), then — only
     // for a request that has earned access — auto-resume: a stopped/archived
@@ -401,8 +453,12 @@ const server = Bun.serve<WSData>({
       // address instead of the host's (Paper/Velocity proxy-protocol) — but
       // only an address the CP signed. This :80 is internet-reachable, and the
       // raw headers let anyone hand the guest a made-up source (tcpTunnel.ts).
+      // The tunnel claim, when it held, is the signature; otherwise an older
+      // CP's v1 claim, inside the same window.
       const wantsProxy = (route.exposures[String(parsed.port)] as { proxy_protocol?: boolean } | undefined)?.proxy_protocol === true;
-      const proxyLine = wantsProxy ? await trustedProxyV1Line(req.headers, host, HMAC_SECRET) : undefined;
+      const proxyLine = wantsProxy
+        ? await trustedProxyV1Line(req.headers, host, HMAC_SECRET, { claim: tcpClaim, maxAgeMs: TCP_CLAIM_WINDOW_MS })
+        : undefined;
       // A sandbox this connection just woke may not be listening yet: retry a
       // refused dial for up to 15 s, as wakeRetry.ts does for a GET.
       const deadline = Date.now() + (justWoke ? 15_000 : 0);
@@ -421,7 +477,7 @@ const server = Bun.serve<WSData>({
         data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared },
       });
       if (!ok) { prepared.close(); return new Response('upgrade failed', { status: 500 }); }
-      console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms`);
+      console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms claim=${tcpClaim?.ok ? 'ok' : tcpClaim?.reason}`);
       return undefined as any;
     }
 

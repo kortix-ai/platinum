@@ -5,7 +5,7 @@
 // a hint signed for sandbox A was accepted on a request for sandbox B's Host.
 
 import { test, expect, describe } from 'bun:test';
-import { decodeRouteHint, verifyHintSig, type HintPayload } from './routeHint';
+import { decodeRouteHint, maxAgeMsFromEnv, verifyHintSig, HINT_MAX_AGE_MS_DEFAULT, type HintPayload } from './routeHint';
 
 const SECRET = 'route-hint-test-secret';
 const SHORT = '01m5cj7thefw06b513q5sejpgq';
@@ -77,6 +77,23 @@ describe('the hint expires', () => {
   test('a fresh hint is accepted', async () => {
     const [b, s] = await sign(base());
     expect(await decode(b, s, SHORT)).not.toBeNull();
+  });
+  test('REPLAY: at the edge default, a hint read off the CP → edge leg a minute ago is refused', async () => {
+    // The CP builds a hint per request and the edge reads it on arrival, in
+    // milliseconds. 5 minutes was how long a captured one kept routing to
+    // whatever its internal IP held next. CP and host clocks agree to a few ms
+    // (every EU/US prod and Dev CP and host NTP-synced, measured 2026-10-23).
+    const now = Date.now();
+    const [b, s] = await sign(base({ iat: Math.floor(now / 1000) - 60 }));
+    expect(await decodeRouteHint(b, s, SHORT, { secret: SECRET, nowMs: now })).toBeNull();
+    const [b2, s2] = await sign(base({ iat: Math.floor(now / 1000) - 20 }));
+    expect(await decodeRouteHint(b2, s2, SHORT, { secret: SECRET, nowMs: now })).not.toBeNull();
+    expect(HINT_MAX_AGE_MS_DEFAULT).toBe(30_000);
+  });
+  test('a max-age knob that is not a positive number keeps the default instead of making hints eternal', () => {
+    // `age > NaN` is false: a typo in EDGE_HINT_MAX_AGE_MS would disable expiry.
+    for (const bad of [undefined, '', ' ', 'abc', '5m', '0', '-1', 'NaN', 'Infinity']) expect(maxAgeMsFromEnv(bad, 30_000)).toBe(30_000);
+    expect(maxAgeMsFromEnv('60000', 30_000)).toBe(60_000);
   });
   test('ROLLOUT: a hint with no iat (older CP) is still accepted — only the signature and Host bind it', async () => {
     const p = base(); delete p.iat;

@@ -54,6 +54,36 @@ export function decrypt(enc: EncryptedSecret): string {
   return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
 }
 
+// Wire format v2: { v: 2, n, c }, the same nonce and ciphertext||tag layout,
+// sealed with caller-supplied associated data. The AAD is not stored: the
+// reader rebuilds it from the row the ciphertext sits in, so a ciphertext
+// copied into another row fails the tag. encrypt()/decrypt() above stay
+// context-free and byte-for-byte unchanged; they are what a control plane
+// built before v2 reads with, and what every other column still uses. The
+// one caller today is webhookSecret.ts, which owns the AAD layout.
+export type EncryptedSecretV2 = { v: 2; n: string; c: string };
+
+export function encryptWithAad(plaintext: string, aad: Buffer): EncryptedSecretV2 {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key(), nonce);
+  cipher.setAAD(aad);
+  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return { v: 2, n: nonce.toString('base64'), c: Buffer.concat([ct, tag]).toString('base64') };
+}
+
+export function decryptWithAad(enc: { n: string; c: string }, aad: Buffer): string {
+  const nonce = Buffer.from(enc.n, 'base64');
+  const buf   = Buffer.from(enc.c, 'base64');
+  if (buf.length < 16) throw new Error('ciphertext shorter than its tag');
+  const tag   = buf.subarray(buf.length - 16);
+  const ct    = buf.subarray(0, buf.length - 16);
+  const decipher = createDecipheriv('aes-256-gcm', key(), nonce);
+  decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+}
+
 // Convenience for JSON-shaped credentials (most callers).
 export function encryptJson(obj: unknown): EncryptedSecret { return encrypt(JSON.stringify(obj)); }
 export function decryptJson<T = unknown>(enc: EncryptedSecret): T { return JSON.parse(decrypt(enc)) as T; }

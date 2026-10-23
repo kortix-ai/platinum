@@ -37,6 +37,24 @@ if [ "$SRC" = "host.env ADMIN_TOKEN" ]; then
   HID=$(val HOST_ID)
   if [ -z "$HID" ] && [ -s "$HOST_ID_FILE" ]; then HID=$(tr -d '[:space:]' < "$HOST_ID_FILE"); fi
 fi
+# THE HOST THIS EDGE SERVES, whatever the bearer. A route the edge reads from
+# its own database must name a sandbox placed on this host: guest addresses
+# repeat across hosts, so dialling another host's sandbox here reaches nobody,
+# or another tenant (apps/edge/src/hostBinding.ts). Resolved exactly as the
+# agent registers: host.env HOST_ID, then host.env's HOST_ID_FILE (EU prod
+# names /etc/platinum/host-id, a directory the edge's user cannot read), then
+# the default file. Unresolved (a host not registered yet) writes nothing and
+# the edge says at start that the check is off; edge-env-sync re-renders once
+# the agent has registered.
+EHID=$(val HOST_ID)
+HIDF=$(val HOST_ID_FILE); HIDF=${HIDF:-$HOST_ID_FILE}
+# Never fails the render: the id only arms a check, the rest of the env is what serves.
+for f in "$HIDF" "$HOST_ID_FILE"; do
+  if [ -z "$EHID" ] && [ -r "$f" ] && [ -s "$f" ]; then EHID=$(tr -d '[:space:]' < "$f" || true); fi
+done
+if [ -n "$EHID" ] && ! printf '%s' "$EHID" | grep -qE '^[A-Za-z0-9_-]+$'; then
+  echo "render-edge-env: ignoring a host id that is not an id ($(printf '%s' "$EHID" | wc -c | tr -d ' ') bytes)" >&2; EHID=""
+fi
 # THE PREVIEW-TOKEN SECRET MUST BE REAL BEFORE THIS EDGE IS TOLD IT IS PRODUCTION.
 # The edge verifies every private preview token with EDGE_HMAC_SECRET. Unset,
 # it used to fall back to the dev default published in the source, so anyone
@@ -58,7 +76,7 @@ if [ -z "$HMAC" ] || [ "$HMAC" = "$PUBLISHED_DEV_SECRET" ]; then
 fi
 HMAC=""
 TMP="$EDGE_ENV.new"
-{ [ -f "$EDGE_ENV" ] && grep -vE '^(CONTROL_PLANE_URL|ADMIN_TOKEN|EDGE_PORT|HOST_ID|PT_PRODUCTION)=' "$EDGE_ENV" || true
+{ [ -f "$EDGE_ENV" ] && grep -vE '^(CONTROL_PLANE_URL|ADMIN_TOKEN|EDGE_PORT|HOST_ID|EDGE_HOST_ID|PT_PRODUCTION)=' "$EDGE_ENV" || true
   echo "EDGE_PORT=${EDGE_PORT:-80}"
   echo "CONTROL_PLANE_URL=$CP"
   echo "ADMIN_TOKEN=$TOK"
@@ -66,6 +84,7 @@ TMP="$EDGE_ENV.new"
   # bench/load lanes): never the dev fallbacks. The check above is what makes
   # this safe to write.
   echo "PT_PRODUCTION=1"
-  if [ -n "$HID" ]; then echo "HOST_ID=$HID"; fi; } > "$TMP"
+  if [ -n "$HID" ]; then echo "HOST_ID=$HID"; fi
+  if [ -n "$EHID" ]; then echo "EDGE_HOST_ID=$EHID"; fi; } > "$TMP"
 chmod 0600 "$TMP" && mv "$TMP" "$EDGE_ENV"
 echo "render-edge-env: $EDGE_ENV → control plane $CP, bearer from $SRC, $(grep -cE '^[A-Z_]+=' "$EDGE_ENV") keys"

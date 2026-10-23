@@ -99,6 +99,7 @@ _pt_total() {
 }
 log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 
+# >>> chroot-kfs
 # --- chroot kernel-filesystem mounts -------------------------------------
 # The package-manager step below runs inside `chroot $WORK/rfs`. Without
 # /proc mounted, apt cannot run gpgv to verify Release signatures ("gpgv …
@@ -109,32 +110,42 @@ log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 # and tolerates the missing mounts; apk works either way (the 60s alpine
 # stalls observed during diagnosis were an unrelated, intermittent network
 # wait inside apk's 60s io-timeout — they occur with and without these
-# mounts). We mount the kernel filesystems just for the install and tear
-# them down immediately after.
-# CRITICAL: a bind-mounted /dev under the `rm -rf "$WORK"` EXIT trap would
-# recursively delete host device nodes — so we track every mount and umount
-# (lazily, best-effort) BEFORE any rm. Mounts are best-effort: if one fails
-# the install still runs (just slow, as before), so this never makes a build
-# fail that would otherwise pass.
+# mounts). We mount the kernel filesystems just for the install.
+#
+# CRITICAL — the mounts live in a MOUNT NAMESPACE OF THEIR OWN, made for each
+# chroot run by `unshare --mount --propagation private`, never in the host's.
+# The host-agent kills a hung build with SIGKILL (buildio.go: the 45 min
+# active ceiling, template.build_cancel), and a SIGKILLed bash runs no EXIT
+# trap. With the mounts in the host's namespace (buildio.go launches this
+# script with Setpgid only, no CLONE_NEWNS) that left /proc, /sys and a bind
+# of the HOST's /dev at $WORK/rfs/dev, and six hours later the agent's
+# build-scratch reaper deleted the leaked $WORK recursively — through the
+# bind — emptying the host's /dev (prod node-4, 2026-10-21: ~219 entries to
+# 11, and again on every hourly GC; see hosts/host-agent/cmd/host-agent/
+# nocross.go). In a private namespace no other process on the host ever sees
+# the mounts, and the kernel unmounts them when the last process in the
+# namespace exits, however it exits. `mount --make-rslave` (2026-07-22) was the
+# earlier attempt: it only stops mount EVENTS from propagating. An unlink
+# through a bind is an unlink on the bound filesystem itself, so it never
+# protected the host's /dev.
+#
+# Where no namespace can be made (no unshare, no CAP_SYS_ADMIN) the mounts
+# fall back to the old in-place ones, tracked and lazily unmounted before any
+# rm. Mounts are best-effort either way: if one fails the install still runs
+# (just slow, as before), so this never makes a build fail that would
+# otherwise pass.
+_kfs_ns=0
+unshare --mount --propagation private -- true 2>/dev/null && _kfs_ns=1
 _kfs_mounted=""
 mount_chroot_kfs() {
   local rfs="$1"
   mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
-  # CRITICAL — sever mount propagation to the host BEFORE anything can leak back.
-  # This script runs in the host's ROOT mount namespace (buildio.go launches the
-  # build with only Setpgid, no CLONE_NEWNS). The host's /dev is `shared`
-  # propagation, so a plain `mount --bind /dev` joins that shared peer group and a
-  # later bind/unmount/delete inside the chroot propagates BACK to the real host
-  # /dev. A SIGKILLed build (unhandleable → EXIT trap skipped, mounts leak) then
-  # leaves a live host-/dev bind, and any recursive delete that walks into it
-  # corrupts the host's device nodes (the /dev-corruption incident). `mount
-  # --make-rslave` right after each bind detaches it from the shared peer group so
-  # events flow host→chroot but NEVER chroot→host: an unmount or delete inside the
-  # chroot can no longer reach the host /dev. Best-effort like the mounts
-  # themselves — if make-rslave fails the build still runs (|| true).
+  # Namespace mode: _chroot_sh mounts them per run, inside its namespace.
+  [ "$_kfs_ns" = 1 ] && return 0
   mount -t proc  proc  "$rfs/proc" 2>/dev/null && { mount --make-rslave "$rfs/proc" 2>/dev/null || true; _kfs_mounted="$rfs/proc $_kfs_mounted"; }
   mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && { mount --make-rslave "$rfs/sys"  2>/dev/null || true; _kfs_mounted="$rfs/sys $_kfs_mounted"; }
   mount --bind   /dev  "$rfs/dev"  2>/dev/null && { mount --make-rslave "$rfs/dev"  2>/dev/null || true; _kfs_mounted="$rfs/dev $_kfs_mounted"; }
+  return 0
 }
 umount_chroot_kfs() {
   # set -e–proof: this also runs inside the EXIT trap, where a single failing
@@ -145,15 +156,30 @@ umount_chroot_kfs() {
   for m in $_kfs_mounted; do umount -l "$m" 2>/dev/null || true; done
   _kfs_mounted=""
 }
-trap '_pt_total; umount_chroot_kfs; rm -rf "$WORK"' EXIT
+# _chroot_sh <script>: run `/bin/sh -c <script>` chrooted into $WORK/rfs, with
+# /proc, /sys and /dev mounted for that run. Every chroot of the build goes
+# through here.
+_chroot_sh() {
+  if [ "$_kfs_ns" = 1 ]; then
+    unshare --mount --propagation private -- /bin/sh -c '
+      mount -t proc  proc  "$1/proc" 2>/dev/null
+      mount -t sysfs sysfs "$1/sys"  2>/dev/null
+      mount --bind   /dev  "$1/dev"  2>/dev/null
+      exec chroot "$1" /bin/sh -c "$2"' pt-chroot "$WORK/rfs" "$1"
+  else
+    chroot "$WORK/rfs" /bin/sh -c "$1"
+  fi
+}
+# <<< chroot-kfs
+# --one-file-system: should a mount still sit under $WORK (legacy mode, a
+# failed lazy umount), rm skips it instead of deleting through it.
+trap '_pt_total; umount_chroot_kfs; rm -rf --one-file-system "$WORK"' EXIT
 # Route fatal signals through `exit` so the EXIT trap above actually runs:
 # bash does NOT reliably run EXIT traps when killed by an unhandled signal,
 # and the host-agent / timeout(1) deliver SIGTERM on build cancellation.
-# Without this, a cancelled build leaks the chroot mounts below — and a
-# leaked $WORK/dev bind is a live grenade for any later recursive delete.
-# (SIGKILL is unhandleable: it leaks the mounts AND skips rm -rf — nothing
-# under $WORK is deleted, so /dev is never recursed into; manual cleanup
-# must umount before removing.)
+# (SIGKILL is unhandleable: it skips the trap and leaks $WORK, which the
+# host-agent's build-scratch reaper removes after 6 h — detaching anything
+# still mounted there first, and never deleting across a mount.)
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -256,7 +282,7 @@ _pkg_retry() { # <label> <cmd...> — up to 3 attempts w/ backoff, tolerant of b
   local label="$1"; shift
   local i
   for i in 1 2 3; do
-    if chroot "$WORK/rfs" /bin/sh -c "$*" 2>&1 | tail -6; then return 0; fi
+    if _chroot_sh "$*" 2>&1 | tail -6; then return 0; fi
     log "  ↻ $label failed (attempt $i/3) — retrying after ${i}s"
     sleep "$i"
   done
@@ -283,7 +309,7 @@ case "$FAMILY" in
       "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 --error-on=any" || true
     _pkg_retry "apt-get install" \
       "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" || true
-    chroot "$WORK/rfs" /bin/sh -c "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
+    _chroot_sh "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
     ;;
   rhel)
     _pkg_retry "dnf install" "(microdnf install -y iproute kmod util-linux || dnf install -y iproute kmod util-linux)" || true

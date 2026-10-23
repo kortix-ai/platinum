@@ -41,6 +41,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -78,6 +79,16 @@ func gcBuildStore() {
 // are only ever created by template-from-docker.sh's mktemp; a live build's dir has
 // a fresh mtime and is skipped. On SIGKILL the script's EXIT trap doesn't run and
 // the dir leaks — this is the backstop.
+//
+// A dir leaked that way can still hold the build's chroot mounts: /proc, /sys and
+// a bind of the HOST'S /dev at <dir>/rfs/dev (scripts from before the chroot ran
+// in a mount namespace of its own leave them in the host's). os.RemoveAll walked
+// into that bind and unlinked every device node the host had (prod node-4,
+// 2026-10-21, see nocross.go), then failed EBUSY on the mount point, kept the dir,
+// and did it again every hour. So: detach whatever is mounted under the dir (it
+// is the debris of a build that died hours ago), refuse the dir if anything is
+// still mounted there, and delete with removeAllNoCross, which cannot descend
+// into another filesystem even if a mount appears after the check.
 func reapBuildScratch() {
 	root := buildScratchDir()
 	entries, err := os.ReadDir(root)
@@ -94,7 +105,17 @@ func reapBuildScratch() {
 		if time.Since(fi.ModTime()) < buildScratchGrace {
 			continue // possibly a live build — leave it
 		}
-		if err := os.RemoveAll(p); err != nil {
+		n, err := detachMountsUnder(p)
+		if n > 0 {
+			e := fmt.Errorf("detached %d mount(s) a killed build left under %s (its chroot /proc, /sys, /dev)", n, p)
+			log.Printf("[build-gc] WARNING %v", e)
+			captureErr(e, "build-gc", map[string]string{"host": hostID, "dir": p})
+		}
+		if err != nil {
+			log.Printf("[build-gc] scratch reap %s: NOT removed, a mount may remain under it: %v", p, err)
+			continue
+		}
+		if err := removeAllNoCross(p); err != nil {
 			log.Printf("[build-gc] scratch reap %s: %v", p, err)
 			continue
 		}

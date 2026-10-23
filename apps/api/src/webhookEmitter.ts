@@ -17,15 +17,21 @@ import { webhooks, webhookDeliveries } from './db/schema';
 import { eq, sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
-import { decrypt } from './secrets';
+import { openWebhookSecret } from './webhookSecret';
 
 // Resolve a webhook row's HMAC signing secret: prefer the encrypted column
 // (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
-// not yet backfilled. Handles both the raw-SQL (snake_case secret_enc) and
-// drizzle (camelCase secretEnc) row shapes.
+// not yet backfilled. Handles both the raw-SQL (snake_case secret_enc, org_id)
+// and drizzle (camelCase secretEnc, orgId) row shapes. The row's own id and org
+// are what a v2 ciphertext is bound to (webhookSecret.ts): one copied in from
+// another webhook does not open, and the delivery fails below instead of
+// signing with the other webhook's secret.
 function whSecret(sub: any): string {
   const enc = sub.secret_enc ?? sub.secretEnc;
-  if (enc) { try { return decrypt(enc); } catch { /* fall through to legacy */ } }
+  if (enc) {
+    try { return openWebhookSecret(enc, { webhookId: sub.id, orgId: sub.org_id ?? sub.orgId }); }
+    catch { /* fall through to legacy */ }
+  }
   return sub.secret ?? '';
 }
 
@@ -172,13 +178,14 @@ export async function assertDeliverableUrl(url: string): Promise<string[]> {
 }
 
 async function deliver(
-  webhookId: string, url: string, secret: string,
+  webhookId: string, deliveryId: string, url: string, secret: string,
   event: string, body: string,
 ): Promise<{ ok: true; code: number; body: string } | { ok: false; code: number | null; body: string; err: string }> {
   // Never sign with an empty key — that's a silent integrity downgrade (any
   // attacker knows the key ''). Happens if a row's secret_enc fails to decrypt
-  // (rotated/wrong PT_SECRETS_KEY) and there's no legacy plaintext to fall back
-  // on. Fail the delivery loudly instead so the misconfig surfaces.
+  // (rotated/wrong PT_SECRETS_KEY, or a v2 ciphertext copied in from another
+  // webhook) and there's no legacy plaintext to fall back on. Fail the delivery
+  // loudly instead so the misconfig surfaces.
   if (!secret) return { ok: false, code: null, body: '', err: 'no usable signing secret (decrypt failed?)' };
   const sig = createHmac('sha256', secret).update(body).digest('hex');
   const ctrl = new AbortController();
@@ -208,6 +215,9 @@ async function deliver(
         'content-type': 'application/json',
         'x-pt-event': event,
         'x-pt-delivery-webhook-id': webhookId,
+        // Also inside the signed body as delivery_id; the header is for routing
+        // and logging, the body copy is the one a receiver may trust.
+        'x-pt-delivery-id': deliveryId,
         'x-pt-signature': `sha256=${sig}`,
         ...extraHeaders,
       },
@@ -247,7 +257,7 @@ export async function enabledSubscriptions(orgId: string): Promise<any[]> {
   const hit = subsCache.get(orgId);
   if (hit && hit.expires > now) return hit.rows;
   const rows = await db.execute(sql`
-    SELECT id, url, secret, secret_enc, events FROM ${webhooks}
+    SELECT id, org_id, url, secret, secret_enc, events FROM ${webhooks}
      WHERE org_id = ${orgId} AND enabled = true
   `) as any;
   subsCache.set(orgId, { rows, expires: now + SUBS_TTL_MS });
@@ -272,6 +282,23 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
   })().catch(() => {});
 }
 
+// The signed envelope. `ts` is this attempt's time, re-stamped on every retry,
+// so a receiver can refuse a stale request without refusing a legitimate late
+// retry. `delivery_id` is the webhook_deliveries row id, the same on every
+// attempt of one delivery (and the id GET /:id/deliveries and the manual retry
+// use), so a receiver dedupes on it: a replay inside the freshness window, or
+// a retry of an attempt it already acted on, carries an id it has seen.
+//
+// It is inside the body, not only in a header, so x-pt-signature covers it: an
+// unsigned id could be renamed by whoever replays the request. Adding a field
+// is additive for receivers: the signature is still HMAC-SHA-256 over the raw
+// body bytes (docs/webhooks.md), so a verifier written against the old
+// envelope keeps verifying (webhookEmitter.deliveryid.int.test.ts runs the
+// documented snippet verbatim). The old fields keep their names and order.
+function deliveryBody(deliveryId: string, event: string, orgId: string, payload: unknown): string {
+  return JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), delivery_id: deliveryId, data: payload });
+}
+
 // Insert one 'pending' delivery row, POST it, and record the outcome. Shared by
 // fireWebhook's fan-out and the "send test" endpoint. Returns the delivery id
 // (or null if the row couldn't be inserted, e.g. the hook was just deleted).
@@ -279,14 +306,14 @@ export async function deliverToHook(
   sub: any, orgId: string, event: string, payload: Record<string, unknown>,
 ): Promise<string | null> {
   const dlvId = `whd_${ulid()}`;
-  const body = JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), data: payload });
+  const body = deliveryBody(dlvId, event, orgId, payload);
   try {
     await dbGlobal.insert(webhookDeliveries).values({
       id: dlvId, webhookId: sub.id, orgId, event, payload,
       status: 'pending', attempt: 0,
     });
   } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
-  const r = await deliver(sub.id, sub.url, whSecret(sub), event, body);
+  const r = await deliver(sub.id, dlvId, sub.url, whSecret(sub), event, body);
   if (r.ok) {
     await dbGlobal.update(webhookDeliveries).set({
       status: 'success', responseCode: r.code,
@@ -317,6 +344,8 @@ export function startWebhookRetryLoop(): void {
     }
   })().catch((e) => console.error(`[webhooks] retry loop dead: ${e?.message}`));
 }
+
+export const __retryDueOnceForTests = (): Promise<void> => retryDueOnce();
 
 // Lease window for a claimed row: long enough to cover the per-attempt request
 // timeout with margin, short enough that a crashed delivery re-arms quickly.
@@ -368,8 +397,8 @@ async function retryDueOnce(): Promise<void> {
       continue;
     }
     const nextAttempt = (d.attempt ?? 0) + 1;
-    const body = JSON.stringify({ event: d.event, org_id: d.org_id, ts: new Date().toISOString(), data: d.payload });
-    const r = await deliver(sub.id, sub.url, whSecret(sub), d.event, body);
+    const body = deliveryBody(d.id, d.event, d.org_id, d.payload);
+    const r = await deliver(sub.id, d.id, sub.url, whSecret(sub), d.event, body);
     if (r.ok) {
       await dbGlobal.update(webhookDeliveries).set({
         status: 'success', attempt: nextAttempt, responseCode: r.code,

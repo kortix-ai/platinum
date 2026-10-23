@@ -31,6 +31,8 @@ Two connection strings:
 Reads never change. Writes to global tables are the whole job:
 
 - `db/ownership.lint.test.ts` fails on any `db.insert|update|delete(<globalTable>)` in source that is not `dbGlobal`, minus a shrinking allowlist (the billing settlement paths that mix regional and global writes in one transaction — see *Open*).
+- Better Auth's drizzle adapter takes one handle for reads and writes, so it is given `routeGlobalWrites(db, dbGlobal)` (`db/globalWrites.ts`): reads on `db`, writes to global tables through `dbGlobal`. Without it every sign-in, sign-up, org change and the day-old session refresh inside `getSession` failed 42501 on us-east.
+- A regional row and its global credential (host delete, cache-node disable/delete/register) write the credential through `inGlobalHalf(tx, fn)` (`db/global.ts`): the caller's own transaction in one database; on a regional control plane its own `dbGlobal` transaction, committed before the regional one, so a partial failure leaves a revoked key on a live row (retryable), never a live key on a deleted row.
 - On a regional database the global copies carry REVOKEd write grants for the application role (`bun scripts/regional-grants.ts revoke <role> | psql <regional>`), so a misrouted write fails loudly instead of forking the data. The application role must not be the table owner or a superuser for this to bite (on the rig: `platinum_app`, not `platinum_admin`).
 
 ## Replication

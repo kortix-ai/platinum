@@ -30,7 +30,7 @@
 export const GUEST_CONTRACT = 1;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'cca71aa5ef81cb4026abc124f3e5a8220b93a9df0d127af2fdeb7dc11f4edf7c';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '048f7ce3ba8ddadb72c94ebc37f1f702294fc5fa72458c0c10bc2c3d11c8e9ad';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

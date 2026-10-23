@@ -94,7 +94,7 @@ const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
 import { volumeInOtherRegion } from '../vol/directory';
-import { scopedSandboxIds } from '../sandboxScope';
+import { scopedSandboxIds, confinementRoots, confinedCopyParent } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
@@ -1562,6 +1562,12 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
     metadata: { [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
   };
   if (sbx.region) body.region = sbx.region;
+  // The same parent a memory fork/clone gets (confinedCopyParent). Left to the
+  // create below, a `sandbox:<id>` key's copy went under its FIRST scope root,
+  // which for a key scoped to two sandboxes is not the one it was copied from.
+  // Unconfined callers send no parent, as before.
+  const copyParent = confinedCopyParent(sbx, confinementRoots(auth));
+  if (copyParent) body.parent_id = copyParent;
   // Same host-pool request as the source, so a fork of a pooled box is placed
   // like the box was.
   const srcPool = poolPlacementOf(sbx);
@@ -7684,6 +7690,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
+    // A `sandbox:<id>` key's clone is born a child of its scope root, as its
+    // create would be — otherwise the key cannot read or delete what it just
+    // made (confinedCopyParent). Null for every unconfined caller: no change.
+    const cloneParent = confinedCopyParent(sbx, confinementRoots(auth));
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
     // clone (or a fork loop) can't overcommit the source host into OOM.
     const ok = await reserveCapacity(sbx.hostId!, {
@@ -7718,6 +7728,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           lifecycleClaimedAt: sqlExpr`NOW()`,
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           vsockCid: cid,
+          ...(cloneParent ? { parentId: cloneParent } : {}),
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         await enqueueHostCommand({
@@ -7866,6 +7877,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // 2. clone into a new sandbox (same shape, same host for now).
     const newId = `sbx_${ulid()}`;
+    // Born a child of the caller's scope root when the caller is a
+    // `sandbox:<id>` key — see the clone route above.
+    const forkParent = confinedCopyParent(sbx, confinementRoots(auth));
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
     // rather than overcommitting the host into OOM.
@@ -7888,6 +7902,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           region: childRegion(sbx),
           state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
           forkedFromId: id,
+          ...(forkParent ? { parentId: forkParent } : {}),
           language: sbx.language ?? null,
           envVars: (sbx as any).envVars ?? {},
           lastActivityAt: new Date(),

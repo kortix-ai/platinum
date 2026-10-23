@@ -231,6 +231,57 @@ and no minted credential.
 | `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
 | `PT_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
 
+### host edge (`/etc/platinum/edge-proxy.env`)
+
+`render-edge-env.sh` keeps keys it does not own, so a value set here survives
+every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
+
+| Env | Default | What |
+|---|---|---|
+| `EDGE_TCP_REQUIRE_CLAIM` | unset (off) | `1` = open a raw TCP tunnel (`x-pt-tcp`) only for the CP's single-use signed claim (`x-pt-tcp-claim`, `apps/edge/src/tcpTunnel.ts`); anything else is a 404 `tcp-claim-<reason>`. Off, an unsigned tunnel is served as before and logged `claim missing (served: …)`. Without it anyone can open a tunnel straight to the edge's `:80`, past the CP's connection caps and request meter. |
+| `EDGE_TCP_CLAIM_MAX_AGE_MS` | 30000 | how far either side of the edge's clock a tunnel claim (and the older v1 PROXY claim) may be issued; each claim is accepted once |
+| `EDGE_HINT_MAX_AGE_MS` | 30000 | how old a CP route hint (`x-pt-route`) may be. Was 5 min. |
+| `EDGE_HINT_REQUIRE_IAT` | unset (off) | `1` = refuse a route hint with no issue time |
+| `EDGE_PEER_GATE` | unset (off) | Who may use the edge's `:80` (`apps/edge/src/peerGate.ts`). Previews reach a host only through its CP (`*.sbx` DNS points at the CP; the CP dials `hosts.public_ip:80`), but `:80` answers the internet, and a request sent straight to it skips the CP's meter, caps and cookie stripping. `audit` = serve everyone, log each peer that is neither loopback nor in `EDGE_TRUSTED_PEERS` as `[edge-peer] untrusted peer …` (once a minute per peer). `enforce` = refuse those with a 404 `peer-not-trusted` before any route lookup. Enforce with no usable trusted address runs as audit. Direct TCP is not affected. |
+| `EDGE_TRUSTED_PEERS` | empty | The lane's CP addresses, as the host sees them (commas or spaces; addresses or CIDRs). Loopback is always trusted. Dev `151.115.144.133`, EU prod `51.158.243.127`, US prod `23.227.187.215` (2026-10-23: `ss` on every Dev/EU/US host and 15 min of request capture on every EU/US prod host saw no other legitimate peer, only scanners). A new or moved CP must be added here before it serves previews. |
+| `EDGE_HOST_ID` | written by `render-edge-env.sh` | This host's id. A route the edge reads from its own database for a sandbox placed on another host is refused (404 `sandbox-not-on-this-host`): guest addresses repeat across hosts (`apps/edge/src/hostBinding.ts`). Without it the edge logs `host check OFF` at start and routes as before. |
+| `EDGE_HOST_CHECK` | unset (enforce) | Break-glass for the above: `audit` logs and serves, `off` skips it. |
+
+**Turning on `EDGE_PEER_GATE`, per lane.** Nothing on the CP changes, so
+there is no deploy order, but a wrong address refuses the CP and takes every
+preview on the host down. So audit first:
+
+1. On each host, add `EDGE_TRUSTED_PEERS=<the lane's CP address>` and
+   `EDGE_PEER_GATE=audit` to the edge env, then restart the edge. Its start
+   line must read `[edge-peer] peer gate audit (logged, not refused): loopback + <address>`.
+2. Open a preview through its URL. Then let real traffic run for a day.
+3. `journalctl -u platinum-edge-proxy | grep 'untrusted peer'` must not name
+   the CP. What it does name is what enforcing will refuse: scanners, and
+   anyone using the host address directly.
+4. Set `EDGE_PEER_GATE=enforce` and restart the edge. Prove it from outside:
+   `curl -s -o /dev/null -w '%{http_code} %header{x-pt-edge-verdict}\n' -H 'Host: 1-x.sbx.example' http://<host>/`
+   prints `404 peer-not-trusted`, and a preview through its URL still loads.
+5. Before moving or adding a CP, add its address on every host first.
+
+**Turning on `EDGE_TCP_REQUIRE_CLAIM`, per lane.** The CP signs the claim, so
+the order is fixed. A host flipped before its CP signs refuses every tunnel.
+
+1. Deploy the CP, then roll the hosts (`infra/ci/phases.ts` DEPLOY_ORDER).
+2. Check that the CP and host clocks are synchronised, since the window is
+   30 s. `timedatectl show -p NTPSynchronized --value` should print `yes` on
+   each machine. On 2026-10-23 every EU/US prod and Dev CP and host agreed to
+   within a few ms.
+3. Open a tunnel through the region address. The edge's line must read
+   `[edge-tcp] … open … claim=ok`.
+4. `journalctl -u platinum-edge-proxy | grep 'claim missing'` should be empty
+   for tunnels since the roll. Anything there did not come from a current CP:
+   either an outsider or a CP colour that is still on the old build.
+5. Add `EDGE_TCP_REQUIRE_CLAIM=1` to the edge env and restart the edge.
+6. Before rolling a CP back below this change, remove the flag first.
+
+Direct TCP (`direct: true`, `apps/edge/src/directTcp.ts`) does not use this
+path. Neither do HTTP and WebSocket previews. The flag does not affect them.
+
 ### Admission control (rate limits + concurrency caps)
 
 Every knob is read **per request**, so an incident dial can be turned with
@@ -244,6 +295,10 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_PREAUTH_BURST` | 200 | default tier burst |
 | `PT_PREAUTH_LOGIN_RATE_PER_S` | 5 | `POST /api/auth/*` sustained req/s per client IP |
 | `PT_PREAUTH_LOGIN_BURST` | 30 | login tier burst |
+| `PT_OAUTH_REGISTER_IP_BURST` | 20 | `POST /api/auth/oauth2/register` (anonymous OAuth client registration) burst per client IP. Always enforced, independent of `PT_PREAUTH_MODE`; `0` or junk keeps the default. 429 `error: "rate_limited"`; `/metrics` reason `oauth_register_ip`. |
+| `PT_OAUTH_REGISTER_IP_PER_HOUR` | 60 | sustained registrations per hour per client IP |
+| `PT_OAUTH_REGISTER_GLOBAL_BURST` | 100 | process-wide registration burst (per CP process). The per-IP key is rotatable behind the proxy, so this ceiling is what bounds a flood. `/metrics` reason `oauth_register_global`. |
+| `PT_OAUTH_REGISTER_GLOBAL_PER_HOUR` | 1200 | process-wide sustained registrations per hour |
 | `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
