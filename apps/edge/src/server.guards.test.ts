@@ -62,3 +62,28 @@ test('egress pin: every upstream is checked after the gate and before any dial',
   expect(CODE).toMatch(/isGuestUpstream\(b\.internal_ip\)/);
   expect(CODE).toMatch(/isGuestUpstream\(woke\.internalIp\)/);
 });
+
+test('peer gate: the first judgement on every request — before the host parse, the tunnel claim and any route lookup', () => {
+  // HTTP, WebSocket and tunnel requests all enter through fetch(); an outside
+  // peer must cost no database query and reach no wake (peerGate.ts).
+  const gate = at("if (peerGate.check(srv.requestIP(req)?.address, host) === 'refuse') return notFound('peer-not-trusted');");
+  for (const later of ['const parsed = parseHost(host);', 'isTcpTunnelRequest(req.headers)', 'let route = await routeFromHint(', 'route = await lookup(parsed.shortId);', 'gatePreviewRequest({']) {
+    expect(gate).toBeLessThan(at(later));
+  }
+  at('makePeerGate({ mode: process.env.EDGE_PEER_GATE, trusted: process.env.EDGE_TRUSTED_PEERS })');
+  expect(CODE.split('peerGate.check(').length).toBe(2);
+});
+
+test('host binding: a route from our own database is refused when it names another host, before the gate can wake it', () => {
+  const lookup = at('route = await lookup(parsed.shortId);');
+  const check = at("hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere'");
+  const refuse = at("if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');");
+  expect(lookup).toBeLessThan(check);
+  expect(check).toBeLessThan(refuse);
+  expect(refuse).toBeLessThan(at('gatePreviewRequest({'));
+  // Only the database branch: a CP hint was signed for the host the CP dialled.
+  expect(refuse).toBeGreaterThan(at('let route = await routeFromHint('));
+  expect(CODE).toMatch(/SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata, host_id,/);
+  at('hostId: rows[0].host_id ?? null');
+  at('const EDGE_HOST_ID = resolveEdgeHostId(process.env);');
+});
