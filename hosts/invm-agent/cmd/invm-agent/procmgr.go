@@ -1102,12 +1102,15 @@ func doProcLogs(r req) resp {
 	if limit > maxLogsLimit {
 		limit = maxLogsLimit
 	}
-	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
-	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	p.mu.Lock()
 	running, code, timedOut, sig := p.running, p.exitCode, p.timedOut, p.exitSignal
 	drained := p.stdoutEOF && p.stderrEOF
 	p.mu.Unlock()
+	// Sample EOF before reading the rings. A pump appends its final bytes before
+	// setting EOF; sampling it afterwards could certify an earlier, empty read
+	// as drained and make a tail stop before collecting those final bytes.
+	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
+	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	out := resp{
 		OK: true,
 		// Both bools go out EXPLICITLY, including when false. A caller tailing

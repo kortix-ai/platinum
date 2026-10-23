@@ -117,9 +117,15 @@ recoverable.
 - `running` and `timed_out` are ALWAYS present, including when false — see
   "Booleans that mean false" below. `signal` appears only for a signal death.
 - `drained` is always present on new agents and becomes true only after both
-  output pumps reached EOF. A tail must not infer that one quiet read after
-  `running:false` means the final bytes have arrived. Older agents omit it, so
-  callers retain the quiet-read fallback only for backward compatibility.
+  output pumps reached EOF. The agent samples this state before reading the
+  rings, so `drained:true` cannot certify a read taken before the final bytes
+  arrived. A concurrent exit may instead leave a reply conservatively reporting
+  `running:true` or `drained:false`; continue from its returned offsets.
+  `drained:true` does not mean this page contains every retained byte: keep
+  reading capped pages until both streams return empty with
+  `running:false, drained:true`. A tail must not infer completion from one quiet
+  read after `running:false`. Older agents omit `drained`, so callers retain the
+  quiet-read fallback only for backward compatibility.
 
 ### `proc_stdin`
 
