@@ -995,6 +995,13 @@
       "when": 1792773270640,
       "tag": "0150_cell_states",
       "breakpoints": true
+    },
+    {
+      "idx": 151,
+      "version": "7",
+      "when": 1792780086556,
+      "tag": "0151_sandbox_cells",
+      "breakpoints": true
     }
   ]
 }
