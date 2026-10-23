@@ -74,6 +74,9 @@ on:
       - 'infra/test/deploy-hosts-cas-env.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/pt-migrate-rsync-guard.sh'          # the migration rsync forced-command guard
+      - 'infra/scripts/apply-migrate-rsync-guard.sh'
+      - 'infra/test/pt-migrate-rsync-guard.test.sh'
       - 'infra/scripts/verify-fleet-list.sh'
       - 'infra/test/verify-fleet-list.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'

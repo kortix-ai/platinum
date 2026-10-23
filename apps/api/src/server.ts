@@ -753,10 +753,13 @@ echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null
   const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
 # ONE shared cluster keypair is the whole-fleet migration identity. The private
 # half (below, base64) is root's OUTBOUND rsync id; its public half goes in root
-# authorized_keys behind a forced command that permits ONLY \`rsync --server\`
-# (restrict blocks pty/forwarding) so a leaked key can rsync sandbox bytes but
-# never get a shell. Mirrors infra/scripts/host-install.sh's block.
-stage "6b/10 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
+# authorized_keys behind a CONFINED forced command (apply-migrate-rsync-guard.sh,
+# the one source of truth) that permits ONLY the \`rsync --version\` probe and a
+# receiver-side \`rsync --server … . <dir under the data root>\`. restrict blocks
+# pty/forwarding; the guard stops the old "first token is rsync → exec it"
+# behaviour from accepting \`rsync --server … . /etc\` (arbitrary root read/write
+# on a peer over the shared key). Mirrors infra/scripts/host-install.sh's block.
+stage "6b/10 host↔host migration SSH key (root rsync identity + confined rsync-only authorized_keys)"
 install -d -m 0700 -o root -g root /root/.ssh
 MIG_KEY=\$(printf %s '${migrateKeyB64}' | base64 -d 2>/dev/null || true)
 if [ -n "\$MIG_KEY" ]; then
@@ -765,12 +768,9 @@ if [ -n "\$MIG_KEY" ]; then
   chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
   MIG_PUB=\$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print \$1" "\$2}')
   if [ -n "\$MIG_PUB" ]; then
-    touch /root/.ssh/authorized_keys
-    grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
-    printf 'command="if [ \\\\"\${SSH_ORIGINAL_COMMAND%%%% *}\\\\" = rsync ]; then exec \$SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\\n' "\$MIG_PUB" >> /root/.ssh/ak.tmp
-    mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
-    chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
-    echo "[install] migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+    bash "$INSTALL_DIR/infra/scripts/apply-migrate-rsync-guard.sh" "\$MIG_PUB" \\
+      && echo "[install] migration key installed (id_ed25519 + confined rsync-only authorized_keys entry)" \\
+      || echo "[install] WARN migration key written but the rsync guard failed to install — inbound migration rsync may be refused"
   else
     echo "[install] WARN could not derive public key from migration key — inbound migration rsync will fail"
   fi
