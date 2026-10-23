@@ -4,7 +4,7 @@ import { bunAtLeast } from './bunRuntime';
 
 // Bun.serve's idleTimeout counts a proxied response that is write-blocked on a
 // slow but progressing reader as idle. Runs the fixture in a child process with
-// a 4 s idleTimeout and real `curl --limit-rate` readers. Needs curl, no database.
+// a 4 s idleTimeout and real curl readers with fixture-paced stdout demand.
 const hasCurl = Bun.which('curl') !== null;
 
 test.skipIf(!bunAtLeast() || !hasCurl)('a slow guest download outlives the server idle timeout, a client that stops reading is cut at the stall limit, and a silent upstream at the idle limit', async () => {
@@ -17,15 +17,20 @@ test.skipIf(!bunAtLeast() || !hasCurl)('a slow guest download outlives the serve
     const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
     expect(code, stderr).toBe(0);
     const r = JSON.parse(stdout.trim().split('\n').at(-1)!);
+    const curlDiagnostics = JSON.stringify(r.curl);
     // `plain` (no idle control) is informational only: whether it is cut depends
     // on how much the kernel send buffer absorbs (Linux autotunes it past the
     // whole body). With the idle control the reader gets every byte; the timer
     // is restored once.
-    expect(r.exempt).toEqual({ exit: 0, bytes: r.total });
+    expect(r.exempt, curlDiagnostics).toEqual({ exit: 0, bytes: r.total });
     expect(r.exemptSettled).toBe(true);
     expect(r.exemptRestored).toBe(1);
     expect(r.exemptFailedRestore).toBe(false);
-    expect(r.exemptDownloadMs).toBeGreaterThan(8_000);
+    // Check actual consumer bytes and both observed lifetimes. --limit-rate
+    // alone is not a portable pacing guarantee (curl 8.5 can burst on loopback).
+    expect(r.exemptConsumerBytes, curlDiagnostics).toBe(r.total);
+    expect(r.exemptDownloadMs, curlDiagnostics).toBeGreaterThan(8_000);
+    expect(r.exemptConsumerMs, curlDiagnostics).toBeGreaterThan(8_000);
     // A client that stops reading outlives the server timer...
     expect(r.stall.at6s.settled).toBe(false);
     // ...but not the 8 s stall limit, counted from its last pull (2 s tick).
