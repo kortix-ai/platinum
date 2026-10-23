@@ -359,7 +359,9 @@ export class ParityFlow extends WorkflowEntrypoint {
     const a = await step.do("first", async () => event.payload.start + 1);
     await step.sleep("nap", event.payload.nap ?? "1 second");
     const b = await step.do("second", { retries: { limit: 2, delay: "1 second" } }, async () => a * 10);
-    return { a, b, self: typeof self };
+    // Created with wait: then it waits for an "approve" event (run.mjs).
+    const approved = event.payload.wait ? (await step.waitForEvent("approval", { type: "approve", timeout: "5 minutes" })).payload : undefined;
+    return { a, b, self: typeof self, approved };
   }
 }
 
@@ -603,10 +605,17 @@ export default {
       case "/t/q/send": return queueSend(env, run, Number(url.searchParams.get("n") ?? 5), url.searchParams.get("fail") === "1");
       case "/t/q/status": return queueStatus(env, run);
       case "/t/wf/create": {
-        const inst = await env.WF.create({ params: { start: 4, nap: url.searchParams.get("nap") ?? undefined } });
+        const inst = await env.WF.create({ params: { start: 4, nap: url.searchParams.get("nap") ?? undefined, wait: url.searchParams.get("wait") === "1" } });
         return Response.json({ id: inst.id });
       }
       case "/t/wf/status": return Response.json(await (await env.WF.get(url.searchParams.get("id"))).status());
+      case "/t/wf/op": {
+        const inst = await env.WF.get(url.searchParams.get("id")), op = url.searchParams.get("op");
+        if (op === "event") await inst.sendEvent({ type: "approve", payload: Number(url.searchParams.get("v")) });
+        else if (["pause", "resume", "terminate", "restart"].includes(op)) await inst[op]();
+        else return new Response("op is event, pause, resume, terminate or restart", { status: 400 });
+        return Response.json(await inst.status());
+      }
       case "/t/tail": return Response.json(JSON.parse((await env.KV.get(`tail/${run}`)) ?? "null"));
       case "/t/cron": return Response.json({ last: Number((await env.KV.get("cron/last")) ?? 0), now: Date.now() });
       case "/t/waituntil": {
