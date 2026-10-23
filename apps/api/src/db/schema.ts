@@ -838,7 +838,9 @@ export const webhooks = pgTable('webhooks', {
   // secrets.ts) — kept nullable for the migration window; new rows store only
   // secretEnc and leave this null. Drop in a follow-up once all rows backfilled.
   secret:    text('secret'),
-  secretEnc: jsonb('secret_enc').$type<{ n: string; c: string }>(),
+  // `{n,c}` (legacy, context-free) or `{v:2,n,c}` (bound to this row's id and
+  // org through the AAD). Read and written only through webhookSecret.ts.
+  secretEnc: jsonb('secret_enc').$type<{ v?: 2; n: string; c: string }>(),
   events:    jsonb('events').$type<string[]>().notNull().default([]),
   enabled:   boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),

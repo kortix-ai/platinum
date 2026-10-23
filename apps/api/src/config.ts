@@ -701,6 +701,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
   'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
+  'flags.webhook_secret_aad': { type: 'boolean', default: false, category: 'flags', description: 'New webhook signing secrets are stored as format v2, whose AES-GCM associated data binds the ciphertext to its webhook id and org, so a database writer cannot copy one webhook\'s secret into another webhook and have it sign for him (security review; webhookSecret.ts). Every build since this flag existed READS both formats; the flag only switches the WRITER. Turn on only when every control plane that reads the global database (all regions) runs such a build and a rollback past it is no longer needed: an older build cannot open v2 and fails those deliveries with "no usable signing secret". After turning it on, run scripts/backfill-webhook-enc.ts on a control plane to re-encrypt existing rows (idempotent). To roll back past this build afterwards: turn it off, then run the backfill with --downgrade. OFF writes the legacy shape byte for byte.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
@@ -1084,6 +1085,7 @@ export const K = {
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
   INLINE_GUEST_CONTRACT: 'flags.inline_guest_contract',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
+  WEBHOOK_SECRET_AAD: 'flags.webhook_secret_aad',
   GITHUB_APP_ID:          'github.app_id',
   GITHUB_APP_SLUG:        'github.app_slug',
   GITHUB_APP_PRIVATE_KEY: 'github.app_private_key',
