@@ -1965,6 +1965,20 @@ export const auditEvents = pgTable('audit_events', {
 // phantom_reap, disk_pressure_archive, warm_pool_fail, invm_unreachable).
 // Retention via the reconciler: rows older than PT_HOST_EVENTS_RETENTION_DAYS
 // (default 7) are purged each cycle. Cost: ~14 MB at 10k events/day.
+// Each running cell's celld /state, as its host last read it (host-agent
+// cellstate.go). One row per cell, replaced by every report, and gone once the
+// host stops reporting the cell. The admin Workers view reads it (cellStates.ts).
+export const cellStates = pgTable('cell_states', {
+  sandboxId:  text('sandbox_id').primaryKey(),
+  hostId:     text('host_id').notNull(),
+  ok:         boolean('ok').notNull(),
+  error:      text('error'),
+  state:      jsonb('state'),
+  reportedAt: timestamp('reported_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  hostIdx: index('cell_states_host_idx').on(t.hostId),
+}));
+
 export const hostEvents = pgTable('host_events', {
   id:         text('id').primaryKey(),
   ts:         timestamp('ts', { withTimezone: true }).defaultNow().notNull(),
