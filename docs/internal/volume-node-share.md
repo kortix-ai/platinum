@@ -643,6 +643,9 @@ database or one of its sidecars, `.git`, and a file that is still open after
   version it replaced: the host's own table first, then the change log's
   record, then the replica's committed index. When none of these knows, the
   change is not streamed.
+- Flushes serialize filesystem snapshots through queue publication. An older,
+  paused read cannot queue after a newer read or break its base-version chain.
+  Guest change notes still take only the short state lock, never the I/O lock.
 - Ops are keyed by (replica, epoch, boot, clientSeq) and stay queued until the
   control plane acknowledges them.
 
@@ -780,6 +783,9 @@ guest touched it (`TestCrashReplayWithoutFsync`).
 
 The host's share of a cross-node change on the runner's ext4 disk went from
 12 / 54 ms (p50 / p99) to 1.6 / 6.2 ms (`TestStreamHostShareLatency`).
+The current opt-in benchmark verifies all 300 destination payloads byte-for-byte
+before reporting p50/p90/p95/p99/max. It measures the local host component,
+not network, control-plane, guest, or fleet latency; one wrong payload fails it.
 
 **The commit hold.** The tail stayed after the fsync went (cross p99 212–352
 ms; single-entry pushes taking 105–456 ms, one 2.5 s). The cause was the

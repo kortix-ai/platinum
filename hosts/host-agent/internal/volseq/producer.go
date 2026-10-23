@@ -88,6 +88,9 @@ type ProducerStats struct {
 // Producer turns one replica's guest changes into ops.
 type Producer struct {
 	cfg ProducerConfig
+	// Timer.Reset may start another callback before its previous one returns.
+	// Serialize snapshots through queue publication, without blocking Note on I/O.
+	flushMu sync.Mutex
 
 	mu      sync.Mutex
 	dirty   map[string]time.Time // path -> first noted since its last read
@@ -146,8 +149,11 @@ func (p *Producer) armLocked(d time.Duration) {
 
 // Flush reads every dirty path now and queues its ops.
 func (p *Producer) Flush() {
+	p.flushMu.Lock()
+	defer p.flushMu.Unlock()
+
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || len(p.dirty) == 0 {
 		p.mu.Unlock()
 		return
 	}
