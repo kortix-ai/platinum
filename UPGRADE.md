@@ -123,6 +123,13 @@ connection for its whole duration. If a concurrent build is interrupted it leave
 an **INVALID** index behind, which `IF NOT EXISTS` then skips forever: the remedy
 is `DROP INDEX CONCURRENTLY <name>;` and a rebuild, never a new drizzle migration.
 
+`2026-10-23-sandboxes-org-live-count-index.sql` adds the compact
+`sandboxes_org_live_count_idx` for exact paginated totals. The ordered-page
+index stays in place; stopped, archived and failed rows still count until
+soft-deleted. Drizzle `0149` records its metadata, while the hand lane performs
+the concurrent build. Verify the hand lane completed before attributing a count
+latency change to this release; no query or API response contract changes.
+
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)
 as the first statement of the migration transaction. It bounds how long a

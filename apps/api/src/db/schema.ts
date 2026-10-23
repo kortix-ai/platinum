@@ -1113,6 +1113,10 @@ export const sandboxes = pgTable('sandboxes', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   orgStateIdx:    index('sbx_org_state_idx').on(t.orgId, t.state),
+  // Exact paginated totals include undeleted stopped/archived history. A
+  // count-only key deduplicates repeated org IDs instead of scanning the wide
+  // (org_id, created_at, id) page index. Built CONCURRENTLY in the hand lane.
+  orgLiveCountIdx: index('sandboxes_org_live_count_idx').on(t.orgId).where(sql`${t.deletedAt} is null`),
   hostStateIdx:   index('sbx_host_state_idx').on(t.hostId, t.state),
   forkedFromIdx:  index('sbx_forked_from_idx').on(t.forkedFromId),
   // The heartbeat template-warm feed (hosts.ts) runs two correlated subqueries

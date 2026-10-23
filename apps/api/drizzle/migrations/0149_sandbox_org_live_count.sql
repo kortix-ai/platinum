@@ -1,0 +1,3 @@
+-- Metadata records sandboxes_org_live_count_idx; the hot-table index is built
+-- CONCURRENTLY outside this transaction by
+-- migrations/2026-10-23-sandboxes-org-live-count-index.sql.
