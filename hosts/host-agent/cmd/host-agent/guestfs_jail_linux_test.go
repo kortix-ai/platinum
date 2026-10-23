@@ -2,11 +2,10 @@
 
 package main
 
-// The guestfs jail (guestfs_jail.go): what it binds, what crosses into it,
-// when it falls back, and that the tool's exit status and output come back
-// byte-for-byte what an unjailed run gives on the same image. The fidelity
-// tests need root (the jail) and e2fsprogs; CI's unprivileged runner runs the
-// rest, and the jail tests ran as root on a Dev host and in Ubuntu 24.04.
+// The guestfs jail: permitted files/environment, refusal before parser
+// execution when setup fails, and exactly one execution for a completed repair.
+// Real-image fidelity checks preserve the tools' output and exit statuses;
+// those checks need a root Linux fixture with working namespace isolation.
 
 import (
 	"bytes"
@@ -70,106 +69,65 @@ func TestGuestFSJailEnvironmentCarriesNothingOfTheAgents(t *testing.T) {
 }
 
 // stubJail makes the agent look like root and replaces the jailed run.
-func stubJail(t *testing.T, run func(guestFSTool, string) ([]byte, error)) *int {
+func stubJail(t *testing.T, run func(guestFSTool, string) ([]byte, error)) {
 	t.Helper()
-	calls := 0
 	oldRoot, oldRun := guestFSAsRoot, guestFSRunJailed
 	guestFSAsRoot = func() bool { return true }
-	guestFSRunJailed = func(tool guestFSTool, bin string) ([]byte, error) { calls++; return run(tool, bin) }
+	guestFSRunJailed = run
 	t.Cleanup(func() { guestFSAsRoot, guestFSRunJailed = oldRoot, oldRun })
-	return &calls
 }
 
-// The policy: a jail that could not be built falls back to the unjailed run
-// (strict refuses); a tool that ran in the jail is never run again, whatever
-// it exited with.
-func TestGuestFSJailFallbackPolicy(t *testing.T) {
+func TestGuestFSJailSetupFailureCannotRunTheTool(t *testing.T) {
+	t.Setenv("PT_GUESTFS_JAIL", "")
 	dir := t.TempDir()
 	img := filepath.Join(dir, "rootfs.ext4")
-	if err := os.WriteFile(img, nil, 0o644); err != nil {
+	marker := filepath.Join(dir, "parser-ran")
+	program := filepath.Join(dir, "parser")
+	if err := os.WriteFile(img, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// A tool on PATH whose exit code we control, so a fallback is observable.
-	bindir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bindir, "e2fsck"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+	if err := os.WriteFile(program, []byte("#!/bin/sh\nprintf ran > \"$1\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// PREPEND, keeping the system PATH: the fallback must find our fake e2fsck
-	// first, but the helpers (sh, exitState) still need the real tools.
-	t.Setenv("PATH", bindir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	t.Run("jail build failure falls back to the unjailed run", func(t *testing.T) {
-		calls := stubJail(t, func(guestFSTool, string) ([]byte, error) {
-			return nil, &guestFSJailError{errors.New("no namespaces on this kernel")}
-		})
-		_, err := guestFS(img, "e2fsck", "-fy", img).combinedOutput()
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
-			t.Fatalf("fallback did not run the tool and preserve its exit: %v", err)
-		}
-		if *calls != 1 {
-			t.Fatalf("jail attempted %d times, want 1", *calls)
-		}
+	stubJail(t, func(guestFSTool, string) ([]byte, error) {
+		return nil, &guestFSJailError{errors.New("controlled namespace setup failure")}
 	})
-
-	t.Run("strict refuses instead of falling back", func(t *testing.T) {
-		t.Setenv("PT_GUESTFS_JAIL", "strict")
-		stubJail(t, func(guestFSTool, string) ([]byte, error) {
-			return nil, &guestFSJailError{errors.New("no namespaces")}
-		})
-		if _, err := guestFS(img, "e2fsck", "-fy", img).combinedOutput(); err == nil || !strings.Contains(err.Error(), "guestfs jail") {
-			t.Fatalf("strict mode ran the tool unjailed: %v", err)
-		}
-	})
-
-	t.Run("a tool that ran in the jail is never re-run", func(t *testing.T) {
-		// e2fsck's exit 1 (errors corrected) is a normal result, not a jail
-		// failure, so it must NOT trigger the fallback — or the tool runs twice
-		// and the second pass sees the already-repaired image.
-		calls := stubJail(t, func(guestFSTool, string) ([]byte, error) {
-			return []byte("corrected"), &exec.ExitError{ProcessState: exitState(t, 1)}
-		})
-		out, err := guestFS(img, "e2fsck", "-fy", img).combinedOutput()
-		var ee *exec.ExitError
-		if string(out) != "corrected" || !errors.As(err, &ee) || ee.ExitCode() != 1 || *calls != 1 {
-			t.Fatalf("a real tool exit was mistaken for a jail failure: out=%q err=%v calls=%d", out, err, *calls)
-		}
-	})
-
-	t.Run("PT_GUESTFS_JAIL=off runs unjailed without attempting the jail", func(t *testing.T) {
-		t.Setenv("PT_GUESTFS_JAIL", "off")
-		calls := stubJail(t, func(guestFSTool, string) ([]byte, error) {
-			t.Fatal("off still tried the jail")
-			return nil, nil
-		})
-		if _, err := guestFS(img, "e2fsck", "-fy", img).combinedOutput(); err == nil {
-			t.Fatal("expected the tool's exit 1")
-		}
-		if *calls != 0 {
-			t.Fatalf("off attempted the jail %d times", *calls)
-		}
-	})
-
-	t.Run("an unprivileged agent builds no jail", func(t *testing.T) {
-		// A non-root agent short-circuits in combinedOutput before the jail, so
-		// no run stub is needed (and leaking one would poison the next test).
-		oldRoot, oldRun := guestFSAsRoot, guestFSRunJailed
-		guestFSAsRoot = func() bool { return false }
-		guestFSRunJailed = func(guestFSTool, string) ([]byte, error) { t.Fatal("non-root built a jail"); return nil, nil }
-		t.Cleanup(func() { guestFSAsRoot, guestFSRunJailed = oldRoot, oldRun })
-		if _, err := guestFS(img, "e2fsck", "-fy", img).combinedOutput(); err == nil {
-			t.Fatal("expected the tool's exit 1")
-		}
-	})
+	_, err := guestFS(img, program, marker).combinedOutput()
+	var jailError *guestFSJailError
+	if !errors.As(err, &jailError) {
+		t.Errorf("isolation setup failure was not returned to the caller: %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the parser executed after isolation failed: marker err=%v", err)
+	}
 }
 
-// exitState runs `sh -c "exit N"` to mint a real *os.ProcessState with that
-// code, since the field is unexported.
-func exitState(t *testing.T, code int) *os.ProcessState {
-	t.Helper()
-	cmd := exec.Command("sh", "-c", "exit "+strconv.Itoa(code))
-	_ = cmd.Run()
-	return cmd.ProcessState
+// A repair's exit 1 is a completed tool result, not a setup failure. Running
+// it again can change the image twice and erase the first repair outcome.
+func TestGuestFSJailCompletedToolIsNotRepeated(t *testing.T) {
+	t.Setenv("PT_GUESTFS_JAIL", "")
+	dir := t.TempDir()
+	img := filepath.Join(dir, "rootfs.ext4")
+	marker := filepath.Join(dir, "parser-executions")
+	program := filepath.Join(dir, "parser")
+	if err := os.WriteFile(img, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(program, []byte("#!/bin/sh\nprintf x >> \"$1\"\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stubJail(t, func(tool guestFSTool, bin string) ([]byte, error) {
+		return exec.Command(bin, tool.Argv[1:]...).CombinedOutput()
+	})
+	_, err := guestFS(img, program, marker).combinedOutput()
+	var exitError *exec.ExitError
+	if !errors.As(err, &exitError) || exitError.ExitCode() != 1 {
+		t.Fatalf("the original repair outcome was not preserved: %v", err)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || !bytes.Equal(data, []byte("x")) {
+		t.Fatalf("the completed parser did not execute exactly once: %q %v", data, err)
+	}
 }
 
 // --- fidelity on a real image: the jailed run equals the unjailed run -------

@@ -298,6 +298,24 @@ cd hosts/host-agent
 CGO_ENABLED=1 GOMAXPROCS=2 go test -race -p 2 -count=1 ./...
 ```
 
+Root filesystem parsers fail closed if the jail cannot be constructed. That
+failure refuses the backup, restore or cold boot; it must not run the parser
+unjailed. `PT_GUESTFS_JAIL=off` is an explicit unsafe operator override, not an
+automatic recovery path.
+
+Verify successful root-tool isolation separately on an inactive-agent Linux VM
+with working mount/PID/network/IPC/UTS namespaces and e2fsprogs:
+
+```bash
+sudo env -u PT_GUESTFS_JAIL -u PT_SKIP_JAIL \
+  CGO_ENABLED=1 GOMAXPROCS=2 go test -race -count=1 \
+  -run '^TestGuestFS(ToolCannotReachTheHost|JailPreservesExitCodeAndOutput|JailRealE2fsckCorrectsAndClassifies)$' \
+  ./cmd/host-agent
+```
+
+A restricted-container refusal proves fail-closed behavior, not successful
+isolation or a working cold boot. Keep those evidence tiers separate.
+
 ## Failure and rollback
 
 If a deploy fails, do not advance the next lane. Read the exact downstream

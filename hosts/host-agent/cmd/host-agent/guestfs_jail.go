@@ -57,17 +57,14 @@ package main
 // (fd 3, close-on-exec) that a successful execve closes unwritten, and only a
 // non-empty status pipe (or a failed spawn) is a jail failure.
 //
-// WHEN THE JAIL CANNOT BE BUILT, the tool runs as it did before, loudly. These
-// runs gate backups, restores and every cold boot; a host whose kernel or unit
-// stopped allowing the namespaces would otherwise refuse all of them at once.
-// Building the jail reads no byte of the image and takes no guest input, so a
-// guest cannot steer a run onto that path. Every fallback logs, and pages at
-// most once per 10 minutes per host. PT_GUESTFS_JAIL=strict refuses the run
-// instead (for after the fleet has shown the jail builds everywhere);
-// PT_GUESTFS_JAIL=off runs every tool unjailed (an emergency switch, should
-// the jail ever change a tool's behaviour). An agent not running as root
-// builds no jail: the tool then has only the agent's own unprivileged rights,
-// which is what CI's tests run with.
+// WHEN THE JAIL CANNOT BE BUILT, the root tool does not run. Backups, restores
+// and cold boots must report that setup failure instead of parsing guest bytes
+// with the agent's filesystem, credentials and privileges. Failures still log
+// and page at most once per 10 minutes per host.
+//
+// PT_GUESTFS_JAIL=off remains an explicit, unsafe operator override; it is
+// never selected automatically after a failed jailed launch. Non-root agents
+// retain their existing direct execution path.
 //
 // Measured on a Dev host (Ubuntu 24.04, 6.8, e2fsprogs 1.47.0): see the PR.
 
@@ -136,8 +133,7 @@ func (t guestFSTool) combinedOutput() ([]byte, error) {
 	if len(t.Argv) == 0 {
 		return nil, errors.New("guestfs: empty command")
 	}
-	mode := os.Getenv("PT_GUESTFS_JAIL")
-	if mode == "off" || !guestFSAsRoot() {
+	if os.Getenv("PT_GUESTFS_JAIL") == "off" || !guestFSAsRoot() {
 		return t.direct()
 	}
 	bin, err := exec.LookPath(t.Argv[0])
@@ -149,12 +145,8 @@ func (t guestFSTool) combinedOutput() ([]byte, error) {
 	if !errors.As(err, &je) {
 		return out, err
 	}
-	strict := mode == "strict"
-	noteGuestFSJailFailure(t.Argv[0], je, !strict)
-	if strict {
-		return nil, err
-	}
-	return t.direct()
+	noteGuestFSJailFailure(t.Argv[0], je)
+	return nil, err
 }
 
 // direct is the run as it was before the jail.
@@ -289,18 +281,14 @@ var guestFSJailLastPage atomic.Int64
 
 // noteGuestFSJailFailure logs every jail failure and pages the first in any
 // 10 minutes: one broken host is one alert, not one per backup.
-func noteGuestFSJailFailure(tool string, err error, fellBack bool) {
-	what := "refused (PT_GUESTFS_JAIL=strict)"
-	if fellBack {
-		what = "ran UNJAILED"
-	}
-	log.Printf("[guestfs-jail] %s: %v; the tool %s", tool, err, what)
+func noteGuestFSJailFailure(tool string, err error) {
+	log.Printf("[guestfs-jail] %s: %v; refusing unjailed execution", tool, err)
 	now := time.Now().UnixNano()
 	last := guestFSJailLastPage.Load()
 	if now-last < int64(10*time.Minute) || !guestFSJailLastPage.CompareAndSwap(last, now) {
 		return
 	}
-	captureErr(err, "guestfs-jail", map[string]string{"tool": tool, "fellBack": fmt.Sprint(fellBack)})
+	captureErr(err, "guestfs-jail", map[string]string{"tool": tool})
 }
 
 // guestFSJailEtcFiles are the only host /etc files the jail can read: the
