@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- Managed-process `stream()` accepts SSE CRLF and CR line endings as well as LF,
+  including CRLF split across reads. Valid streams no longer lose stdout,
+  stderr and the terminal exit/error event solely because of their framing.
 - A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
   https (http only for loopback or an `http://` API you configured), carries no credentials, and
   sits under the configured API host's parent domain (`api.platinum.dev` ↔ `us-east.api.platinum.dev`).

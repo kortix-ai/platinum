@@ -158,7 +158,11 @@ API-key management, audit-log queries, billing.
 
 ## Testing
 
-`bun test` runs the offline unit suite (mocked fetch, no network). The live e2e is
+`bun test` runs unit tests with injected fetch and local loopback HTTP/SSE fixtures;
+it needs no external service or credentials. `test/process-transport.test.ts` checks
+LF, CRLF, CR and split-CRLF framing against byte-exact stdout/stderr and terminal
+exit/error oracles, with bounded connections and teardown. This is SDK transport
+proof, not guest execution or native-runtime/fleet qualification. The live e2e is
 opt-in: `PT_E2E=1 PT_API_URL=… PT_TOKEN=… bun test test/sdk.test.ts`.
 
 ## Examples
