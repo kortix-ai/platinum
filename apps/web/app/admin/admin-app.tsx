@@ -6716,6 +6716,63 @@ const MetricsView = ({ token }) => {
 // request in inference_requests. Upstream identity is internal — it is shown
 // here and nowhere a customer can see. The capacity panel is THIS node's
 // live in-flight count; utilization is busy time / window, all nodes.
+// Workers: every Worker with a running cell, as celld itself reports each cell
+// (host-agent cellstate.go → /internal/admin/workers.json), worst first. A row
+// opens that Worker's cells.
+const WorkersView = ({ token }) => {
+  const [open, setOpen] = useState(null);
+  const { data, err, loading } = useFetch('/internal/admin/workers.json', token, 15000);
+  const detail = useFetch(open ? `/internal/admin/workers.json?org=${encodeURIComponent(open.orgId)}&worker=${encodeURIComponent(open.worker ?? '')}` : null, token, 15000);
+  const th = 'px-3 py-2 text-left text-[10px] uppercase tracking-wider text-zinc-500 font-normal';
+  const td = 'px-3 py-2 text-[12px] text-zinc-300 tabular-nums';
+  const age = (s) => (s == null ? 'never' : s < 120 ? s + 's' : Math.round(s / 60) + 'm');
+  const flag = (f) => html`<span key=${f} class=${'badge mr-1 ' + (/unreachable|split|failed/.test(f) ? 'b-err' : 'b-stop')}>${f}</span>`;
+  const table = (heads, rows) => html`
+    <div class="overflow-x-auto"><table class="w-full">
+      <thead><tr class="border-b border-zinc-800">${heads.map((h) => html`<th key=${h} class=${th}>${h}</th>`)}</tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  if (loading && !data) return html`<${SkelTable} heads=${['worker', 'cells', 'objects', 'flags']} cols=${[{ w: 220 }, { w: 80 }, { w: 120 }, { w: 240 }]} n=${6} />`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  const workers = data?.workers || [];
+  return html`<div class="space-y-6">
+    ${table(['worker', 'cells', 'objects owned · min–max', 'in memory', 'websockets', 'peak RSS', 'version', 'oldest report', 'flags'],
+      workers.length ? workers.map((w) => html`<tr key=${w.orgId + w.worker} onClick=${() => setOpen(w)}
+          class=${'border-b border-zinc-900 cursor-pointer hover:bg-white/[0.03] ' + (open && open.orgId === w.orgId && open.worker === w.worker ? 'bg-white/[0.05]' : '')}>
+        <td class=${td}><span class="font-mono">${w.worker ?? '(org root)'}</span><div class="text-[11px] text-zinc-600">${w.orgName ?? w.orgId}</div></td>
+        <td class=${td}>${w.running}/${w.cells}${w.hosts.length > 1 ? html` · ${w.hosts.length} hosts` : ''}</td>
+        <td class=${td}>${w.owned}${w.ownedMin == null ? '' : html` <span class="text-zinc-600">· ${w.ownedMin}–${w.ownedMax}</span>`}</td>
+        <td class=${td}>${w.residents}</td>
+        <td class=${td}>${w.websockets}</td>
+        <td class=${td}>${w.rssMaxPct == null ? '—' : w.rssMaxPct + '%'}</td>
+        <td class=${td + ' font-mono'}>${w.versions.join(', ') || '—'}</td>
+        <td class=${td}>${age(w.oldestReportS)}</td>
+        <td class=${td}>${w.flags.length ? w.flags.map(flag) : html`<span class="text-zinc-600">ok</span>`}</td>
+      </tr>`) : html`<tr><td colspan="9" class="px-3 py-6 text-center text-[12px] text-zinc-600">no Worker has a running cell</td></tr>`)}
+    ${open && html`<div>
+      <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">${open.worker ?? '(org root)'} · every cell</div>
+      ${table(['cell', 'state', 'host · ip', 'version', 'owned', 'in memory', 'RSS', 'cpu', 'handed off · rebalanced', 'shed', 'failed', 'report'],
+        (detail.data?.cells || []).map((c) => {
+          const s = c.celld || {};
+          return html`<tr key=${c.id} class="border-b border-zinc-900">
+            <td class=${td + ' font-mono'}>${c.id}</td>
+            <td class=${td}><${Badge} state=${c.state} /></td>
+            <td class=${td + ' font-mono'}>${c.hostId ?? '—'}<div class="text-[11px] text-zinc-600">${c.internalIp ?? ''}</div></td>
+            <td class=${td + ' font-mono'}>${s.version ?? '—'}${s.draining ? html` <span class="text-amber-400">+${s.draining} draining</span>` : ''}</td>
+            <td class=${td}>${s.owned ?? '—'}</td>
+            <td class=${td}>${s.residents ?? '—'}</td>
+            <td class=${td}>${s.rssBytes == null ? '—' : fmtBytes(s.rssBytes)}${s.pressured ? html` <span class="text-red-400">pressured</span>` : ''}</td>
+            <td class=${td}>${s.cpuPct == null ? '—' : s.cpuPct + '%'}</td>
+            <td class=${td}>${s.handedOff ?? '—'} · ${s.rebalanced ?? '—'}</td>
+            <td class=${td}>${s.shed ?? '—'}</td>
+            <td class=${td}>${(s.handoffFailed || 0) + (s.rebalanceFailed || 0)}</td>
+            <td class=${td}>${c.ok === false ? html`<span class="text-red-400">${c.error}</span>` : age(c.ageS)}</td>
+          </tr>`;
+        }))}
+    </div>`}
+  </div>`;
+};
+
 const InferenceAdminView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [hours, setHours] = useState(24);
@@ -6929,6 +6986,7 @@ const NAV = [
     { id: 'hosts',     label: 'hosts' },
     { id: 'cache-nodes', label: 'cache nodes' },
     { id: 'templates', label: 'templates' },
+    { id: 'workers', label: 'workers' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'metrics',       label: 'metrics',       icon: Activity },
@@ -7072,6 +7130,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
       case 'fleet':
         if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
+        if (activeSub === 'workers') return html`<${Card} title="workers · what celld reports for every cell"><${WorkersView} token=${token} /><//>`;
         if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} onAdd=${() => setShowAddCache(true)} /><//>`;
         return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
