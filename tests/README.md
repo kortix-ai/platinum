@@ -41,12 +41,16 @@ need a migrated database, and host tests need Linux capabilities.
     Healthy buffered drains retain their long timeout; failed bodies get a
     short finite teardown timeout. Neither these checks nor local runtime
     preflights certify a live fleet.
-14. A runtime floor is a prerequisite, not qualification. The unresolved native
-    HTTP contention regression is preserved separately in draft
-    [#1879](https://github.com/kortix-ai/platinum/pull/1879), including the
-    captured Bun 1.4.2/1.4.3/1.4.4 failures. A green focused lifecycle fix does
-    not qualify that runtime or erase a captured correctness failure. Runtime
-    pins stay unchanged until a replacement is independently proved.
+14. Native HTTP streaming needs its own runtime/OS calibration, not just a
+    version floor. Run `bun --no-env-file tests/test.ts run native-http-calibration`
+    or `bun --cwd apps/edge run calibrate:runtime`. The integration suite uses
+    two competing processes and 32 complete 64 MiB downloads, without retries.
+    CI runs it separately on its pinned Bun; failed/missing/partial responses
+    produce `FAIL` and a nonzero exit, not a skipped test or passing benchmark.
+    Local Darwin arm64 runs captured `InvalidHTTPResponse` on Bun 1.4.2 and
+    independently inspected malformed chunk framing on 1.4.3/1.4.4. A passing
+    cohort on another runtime/OS cannot erase those failures or certify a fleet.
+    Runtime pins stay unchanged until a replacement is independently proved.
 15. Healthy rate-limited fixtures need a finite no-demand budget longer than
     their complete planned drain: native/socket buffering can hide application
     pulls while the reader progresses. Failure routes retain their accelerated
