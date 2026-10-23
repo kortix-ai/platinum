@@ -333,7 +333,8 @@ class _BoundCtx:
             self.fixture.validate_response(pending)
         elif pending is None and method == "POST" and (code == 0 or code >= 500):
             self.fixture.uncertain_mutation(path, operation or "exec")
-        self.guard.check()
+        # Complete responses must reach their oracle even if cancellation arrived
+        # in flight. The next dispatch and final case guard still forbid success.
         if code == 0:
             raise Incomplete("transport")
         return code, value, ms
@@ -675,7 +676,8 @@ class OwnedFixture:
                       "range" if "&offset=" in suffix else "read_all", "method": method, "status": code,
                       "body_sha256": hashlib.sha256(body).hexdigest(),
                       "headers": _header_summary(headers), "api_code": _error_code(body) if code >= 400 else None})
-        self.guard.check()
+        # Compare complete bytes/headers before cancellation can hide a mismatch.
+        # Pre-dispatch and final case guards still keep interrupted work unproven.
         return code, body, headers
 
     def put(self, sid, path, data, mode=0o640):

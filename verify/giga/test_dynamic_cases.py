@@ -626,6 +626,47 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertFalse(self.fixture.owned)
         self.assertFalse(self.ctx.sandboxes)
 
+    def test_complete_wrong_bytes_remain_failed_when_cancellation_arrives_with_response(self):
+        for fault, status, category in ((None, "error", "cancelled"), ("bytes", "fail", "file_bytes")):
+            with self.subTest(fault=fault):
+                fixture = dynamic.OwnedFixture(self.ctx, cleanup_s=3)
+                self.addCleanup(fixture.close)
+                self.platform.root = fixture.root
+                self.platform.fault = fault
+                cancel = threading.Event()
+                self.platform.cancel_on_read = cancel
+                before = len(self.platform.traces)
+                started = time.time()
+                result = dynamic.run_cases(self.ctx, [self.case("ranges")["case_id"]], fixture=fixture,
+                                           cancel=cancel, per_case_s=15, cleanup_s=3)
+                evidence = metrics.dynamic_case_evidence(
+                    {"dynamic_cases": {"case_set_sha256": dynamic.bank_sha256()}},
+                    result, started, time.time())
+                row = result["results"][0]
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(row["status"], status, row)
+                self.assertEqual(row["failure_category"], category)
+                self.assertEqual(row["oracle_outcome"], status)
+                self.assertFalse(row["oracle_verified"])
+                self.assertEqual(evidence["failed"], int(fault == "bytes"))
+                self.assertEqual(evidence["observed_failures"], int(fault == "bytes"))
+                self.assertEqual(evidence["passed"], 0)
+                if fault == "bytes":
+                    proof = row["failure_evidence"]
+                    self.assertEqual(proof["operation"], "read_all")
+                    self.assertNotEqual(proof["expected"]["body"]["sha256"], proof["observed"]["body"]["sha256"])
+                # Only independent cleanup may dispatch after the first read's
+                # cancellation; the next range request must never be issued.
+                reads = [trace for trace in self.platform.traces[before:]
+                         if trace[0] == "GET" and trace[1].endswith("/files")]
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(result["cleanup"]["status"], "pass")
+                self.assertFalse(fixture.owned)
+                self.assertFalse(self.ctx.sandboxes)
+                self.assertFalse(self.platform.disks)
+        self.platform.cancel_on_read = None
+        self.platform.fault = None
+
     def test_single_attempt_socket_deadline_is_unproven_not_wrong_bytes(self):
         self.assert_pass(self.run_one(self.case("ranges")))
         # request_timeout bounds cleanup's requests too: at 0.2 s with 1 s of
@@ -684,10 +725,11 @@ class DynamicCasesTests(unittest.TestCase):
                     self.assertFalse(run.worker_errors)
                     if cancelled:
                         self.assertEqual([(row["case_id"], row["status"], row["failure_category"]) for row in rows],
-                                         [(ids[0], "error", "cancelled")])
+                                         [(ids[0], "fail", "create_contract")])
                         self.assertEqual(raw["coverage"]["completed"], 1)
                         self.assertEqual(evidence["observed"], 1)
-                        self.assertEqual(evidence["unproven"], evidence["defined"])
+                        self.assertEqual(evidence["failed"], 1)
+                        self.assertEqual(evidence["unproven"], evidence["defined"] - 1)
                         self.assertTrue(run.stop.is_set())
                     else:
                         self.assertEqual({row["case_id"] for row in rows}, set(ids))

@@ -183,6 +183,14 @@ cannot qualify just because its mapped endpoint appears inside. Native bank
 rows also require their pinned feature identity and explicit passing prior
 oracle outcome; contradictory oracle failures remain failures.
 
+The dynamic client oracle compares a complete response before honoring
+cancellation that arrived in flight: received wrong bytes, invalid headers or
+HTTP refusals remain known failures, not merely `cancelled` errors. A healthy
+response cannot authorize another case request after cancellation, and the final
+case guard prevents interrupted work from passing. Independent bounded cleanup
+still runs. Socket/transport failures remain unproven rather than fabricated
+byte mismatches.
+
 Achieved-load progress uses distinct actual checkpoint timestamps. An increment
 visible only between duplicate timestamps cannot prove progress over time.
 Long-running worker plateaus remain recorded; this does not invent per-checkpoint
