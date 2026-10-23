@@ -171,9 +171,14 @@ resource destruction does not retroactively satisfy that missing assertion.
 
 A fresh preregistered replication, `pt-worker-association-20261023-v2`, preserved
 the dataset, objective, arrival rates, A/A and ABBA sizes, API oracles and
-performance guards; only fixture cleanup changed. It passed strict acceptance:
-A/A p95 ratio 1.041, all 3,200 ABBA responses and 640 competing writes accounted
-exactly once, zero oracle/write errors and maximum dispatch lag 14.55 ms.
+performance guards; only fixture cleanup changed. Its strict acceptance is
+**held**: A/A p95 ratio was 1.041, all 3,200 ABBA responses and 640 competing
+UPDATE completions were accounted exactly once, with maximum dispatch lag
+14.55 ms, but each writer recorded SQL completion without checking affected
+rows or independently reading back the expected value. That is not verified
+mutation/state proof; the original timing and successful cleanup remain
+retained without rescoring. The old producer also lacked a no-premature-
+dispatch guard against timer rounding.
 Queue-inclusive HTTP p95 was A1 5,784.73 ms / B1 3.70 ms / B2 3.68 ms /
 A2 6,281.40 ms; writer p95 was A 11.10/13.44 ms versus B 7.25/7.34 ms.
 The same saturation, sparse-workload and non-fleet limits apply. Diagnostic
@@ -188,6 +193,29 @@ network and three provenance-recorded data volumes were then independently
 absent; private credential files were removed. No TRUNCATE, disabled trigger
 or retained-audit deletion was used. Initial prefixture readiness/setup failures
 remain in the V2 artifact, separate from the admitted timing epochs.
+
+V3, `pt-worker-association-20261023-v3`, corrected that owning measurement gap
+without changing source/index, dataset, HTTP workload, rates, phase sizes or
+acceptance thresholds. Every scheduled writer required exactly one
+`UPDATE ... RETURNING id,error_message` row and an independent SELECT through
+a separate pool matching the exact ID and epoch-qualified value. The same
+extra verification reads ran in every arm and count toward writer latency.
+Timer delays round upward and recheck the monotonic deadline before dispatch;
+fixed original deadlines remain, and any premature dispatch is rejected.
+
+V3 passed strict scoped acceptance: A/A p95 ratio 1.223; all 3,200 ABBA HTTP
+responses and 640 independently verified mutations accounted exactly once
+(800 additional HTTP / 160 verified mutations in A/A), zero oracle errors,
+no premature dispatch and maximum dispatch lag 31.60 ms. Queue-inclusive
+HTTP p95 was A1 5,594.07 ms / B1 5.54 ms / B2 5.52 ms / A2 5,550.68 ms.
+Writer p95, including independent readback, was A 20.81/16.85 ms versus
+B 10.05/10.71 ms. Diagnostic count buffers remained 33,410 versus 8; the
+index stayed 16 KiB. Baseline saturation and all non-fleet limits still apply.
+V3 also repeated the complete bounded/audited cleanup above: exact zero owned
+model/key readbacks before teardown, 200,003 audit/tombstones retained until
+database destruction, then independent absence of all owned containers,
+network and three volumes, with private credential files removed. V1/V2
+remain retained with their original qualification failures, not rescored.
 
 A cleanup-only `parent_id` FK-support index was created **after** the final
 comparative epoch; it is not part of this candidate or any measured HTTP epoch.
