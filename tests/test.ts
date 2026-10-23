@@ -206,22 +206,22 @@ export const flows: Flow[] = [
   {
     id: "worker-deploy",
     journey: "Upload a Worker version without activating it, or explicitly move its active pointer",
-    surfaces: ["cli", "rest"], suites: ["cli", "api-unit", "api-integration"],
-    edgeCases: ["fresh and existing Worker upload-only deploy preserves the active pointer", "Unicode module bytes survive upload", "celld upload-only refusal precedes credential minting or process spawn", "native multi-page Worker/version lists retain every expected row and beyond-first-page active marking", "timestamp ties keep stable ordering; ghost and foreign-org rows are excluded", "pointer/index reads stay bounded", "later-page source failure cannot return or cache a partial list; recovery returns the complete inventory"],
-    gap: "Local CLI and private PostgreSQL/MinIO HTTP fixtures do not prove a live celld rollout; MCP has no Worker deployment tool.",
+    surfaces: ["cli", "rest"], suites: ["cli", "api-unit", "api-integration", "giga-harness"],
+    edgeCases: ["fresh and existing Worker upload-only deploy preserves the active pointer", "Unicode module bytes survive upload", "celld upload-only refusal precedes credential minting or process spawn", "native multi-page Worker/version lists retain every expected row and beyond-first-page active marking", "timestamp ties keep stable ordering; ghost and foreign-org rows are excluded", "pointer/index reads stay bounded", "later-page source failure cannot return or cache a partial list; recovery returns the complete inventory", "denied object reads and corrupt JSON never become absent Workers, inactive versions or replaceable immutable manifests", "observed A/B upload, activation, signed byte verification and deletion remain correct under declared load", "lost acknowledgements require final-write barriers; cancellation never erases known wrong bytes", "storage origins never receive the API bearer credential"],
+    gap: "Local CLI and private PostgreSQL/MinIO HTTP fixtures do not prove a live celld rollout; registered workers.lifecycle_under_load requires an explicitly selected live load cohort. MCP has no Worker deployment tool.",
   },
   {
     id: "worker-storage",
     journey: "Write, read, range, list and delete an owned Worker's objects",
     surfaces: ["rest"], suites: ["api-unit", "api-integration"],
-    edgeCases: ["opaque owned keys may contain orgs/ and XML characters", "list keys and common prefixes retain exact Unicode", "foreign keys and untranslated namespaces fail closed", "successful deletion does not return a false 502 after committing", "other org and Worker objects survive cleanup"],
+    edgeCases: ["opaque owned keys may contain orgs/ and XML characters", "list keys and common prefixes retain exact Unicode", "foreign keys and untranslated namespaces fail closed", "successful deletion does not return a false 502 after committing", "other org and Worker objects survive cleanup", "concurrent 256 KiB writes retain exact HEAD, full GET and range bytes", "conditional creates elect one winner without overwriting its bytes", "protocol gzip is decoded before namespace rewriting; corrupt, unsupported and oversized decoded XML fails closed", "revoked or expired credentials cannot read, write or delete"],
     gap: "Private PostgreSQL/MinIO and real Hono HTTP prove the local storage path, not a live celld fleet.",
   },
   {
     id: "sandbox-lifecycle",
     journey: "Inspect, rename, stop, start, pause, resume, resize, and delete a sandbox",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "lifecycle-races", "host-reliability", "sdk-ts", "sdk-py", "cli", "mcp", "rest-live", "deep-live"],
-    edgeCases: ["repeated transition", "transition race", "list rows and total share a snapshot during concurrent insert/delete; tied child pages retain every row across state-only updates", "flat, paginated and child lists never expose environment values", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop", "cold-boot parser refuses execution when root isolation setup fails"],
+    edgeCases: ["repeated transition", "transition race", "list rows and total share a snapshot during concurrent insert/delete; tied child pages retain every row across state-only updates", "regional prefix merging preserves PostgreSQL microseconds across state and metadata writes", "flat, paginated and child lists never expose environment values", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop", "cold-boot parser refuses execution when root isolation setup fails"],
     recorder: dashboard("Sandboxes"),
   },
   {
