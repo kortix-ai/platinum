@@ -46,6 +46,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/claimed-ips': 'machine channel — a read-only query (the guest IPs claimed on this host by resumable rows, including archived ones the host cannot see); POST only so the agent can send the hash it holds for diffing (claimedGuestIps.ts). Added with #1533 without its exemption, which failed this test and blocked deploys.',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
+  'hosts.ts:POST:/:id/cell-state': 'machine channel: every running cell\'s celld /state summary every 30 s, replacing the host\'s previous report (cellStates.ts)',
   'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
