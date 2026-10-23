@@ -97,10 +97,12 @@ const deploy = defineCommand({
     const { config: wrangler } = readWrangler(dir);
     const name = String(args.name ?? wrangler.name ?? '');
     if (!name) throw new CliError('no worker name', 'pass --name or set `name` in wrangler config');
+    // citty parses --no-activate as activate=false, not no-activate=true.
+    const noActivate = args['no-activate'] === true || args.activate === false;
     const client = sdk(ctx);
     const celld = findCelld();
     if (celld) {
-      if (args['no-activate'] || args.bundle) throw new CliError('--no-activate/--bundle are for the upload without celld', '`celld deploy` builds from the project and moves the pointer itself');
+      if (noActivate || args.bundle) throw new CliError('--no-activate/--bundle are for the upload without celld', '`celld deploy` builds from the project and moves the pointer itself');
       const cred = await client.workers.storageCredentials(name);
       note(ctx, paint.dim(`celld deploy → worker ${name} (${cred.endpoint})`));
       const code = await runCelldDeploy(celld, dir, cred, args['dry-run'] ? ['--dry-run'] : []);
@@ -121,7 +123,7 @@ const deploy = defineCommand({
     const bundle = new Uint8Array(readFileSync(bundlePath));
     const { manifestFromWrangler } = await import('@platinum-dev/sdk');
     const v = await client.workers.deployVersion(name, { bundle, manifest: manifestFromWrangler(wrangler) });
-    if (args['no-activate']) return render(v, ctx.output);
+    if (noActivate) return render(v, ctx.output);
     render(await client.workers.activate(name, v.version), ctx.output);
   }),
 });

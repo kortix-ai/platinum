@@ -49,6 +49,14 @@ pt sandbox get <id> -o yaml     # YAML
 | `pt api <METHOD> <path>` | authenticated passthrough to **any** endpoint |
 | `pt completion bash\|zsh\|fish` | shell completion |
 
+### Worker deployment
+
+`pt worker deploy <project>` uploads and activates the project. Without celld,
+`pt worker deploy <project> --no-activate` uploads only and prints the version,
+whether newly created or already present; it leaves the active version unchanged.
+Activate it later with `pt worker activate <name> <version>`.
+`--no-activate` is refused when celld is installed because celld activates its own deployment.
+
 ### Waiters
 
 The sandbox lifecycle is async, so `pt` waits for you:
