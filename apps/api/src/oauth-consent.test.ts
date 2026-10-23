@@ -100,7 +100,8 @@ describe('oauthConsentRequest reads the signed authorization query', () => {
   // check (401 "Sign in again" with no session), as it did before the
   // destination was shown; it just shows no destination.
   test('keeps a signed query whose redirect_uri is missing or unreadable, with no destination', () => {
-    for (const extra of [{}, { redirect_uri: 'not a url' }]) {
+    const extras: Record<string, string>[] = [{}, { redirect_uri: 'not a url' }];
+    for (const extra of extras) {
       const r = oauth.oauthConsentRequest(q({ client_id: 'c1', sig: 'abc', ...extra }))!;
       expect(r).not.toBeNull();
       expect(r.redirectUri).toBe('');
