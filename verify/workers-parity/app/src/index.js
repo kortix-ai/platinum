@@ -276,6 +276,9 @@ export class Probe extends DurableObject {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS tally (k TEXT PRIMARY KEY, n INTEGER NOT NULL)");
     return Object.fromEntries(this.ctx.storage.sql.exec("SELECT k, n FROM tally ORDER BY k").toArray().map((r) => [r.k, r.n]));
   }
+  // DISTRIBUTION (../dist.sh). Reads only: the rows append() wrote, so an
+  // object that moved proves its state moved with it.
+  async ping() { return this.ctx.storage.sql.exec("SELECT count(*) AS n FROM log").one().n; }
 }
 
 // Hibernatable WebSocket echo: the count lives in storage, so it survives the
@@ -522,6 +525,37 @@ async function persistRead(env, run, want) {
   return done();
 }
 
+// ---------------------------------------------------------------- distribution
+// (../dist.sh) Objects dist-<p>-<i>, i in [from, to), each written once, 32 at
+// a time. Answers {i: id}.
+async function distTouch(env, url) {
+  const p = url.searchParams.get("p"), from = Number(url.searchParams.get("from") ?? 0), to = Number(url.searchParams.get("to"));
+  const ids = {};
+  for (let i = from; i < to; i += 32) {
+    await Promise.all(Array.from({ length: Math.min(32, to - i) }, async (_, k) => {
+      const name = `dist-${p}-${i + k}`;
+      await env.PROBE.getByName(name).append(0);
+      ids[i + k] = env.PROBE.idFromName(name).toString();
+    }));
+  }
+  return Response.json(ids);
+}
+// n sequential reads of one object, timed in the calling node: no client
+// network in the number. (A write timed here is not its durable latency: celld
+// holds a reply for its writes only when the reply leaves the node.)
+async function distLat(env, url) {
+  const stub = env.PROBE.getByName(`dist-${url.searchParams.get("o")}`);
+  const n = Number(url.searchParams.get("n") ?? 200), ms = [];
+  for (let i = 0; i < n; i++) {
+    const t = performance.now();
+    await stub.ping();
+    ms.push(performance.now() - t);
+  }
+  ms.sort((a, b) => a - b);
+  const q = (f) => +ms[Math.min(n - 1, Math.floor(f * n))].toFixed(2);
+  return Response.json({ n, p50: q(0.5), p90: q(0.9), p99: q(0.99), max: q(1) });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -576,6 +610,9 @@ export default {
       }
       case "/t/fleet/q": return Response.json(await env.PROBE.getByName(`queue-${run}`).tallies());
       case "/t/fleet/cron": return Response.json(await env.PROBE.getByName("cron").tallies());
+      case "/t/dist/touch": return distTouch(env, url);
+      case "/t/dist/lat": return distLat(env, url);
+      case "/t/dist/ping": return new Response(`ok ${await env.PROBE.getByName(`dist-${url.searchParams.get("o")}`).ping()}`);
       default: return new Response("parity: unknown route " + url.pathname, { status: 404 });
     }
   },
