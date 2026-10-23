@@ -11,12 +11,21 @@
 # same way would end there on its next reboot.
 #
 # An entry is dropped only when it names its device by UUID= or LABEL=, that
-# device is absent, and it is neither a root mount (/, /boot, /boot/efi) nor
-# already `nofail`. The file is backed up first and rewritten only when
-# something changed. Prints one line per dropped entry.
+# device is absent, its mountpoint is not mounted right now, and it is neither
+# a root mount (/, /boot, /boot/efi) nor already `nofail`. The file is backed
+# up first and rewritten only when something changed. Prints one line per
+# dropped entry.
+#
+# blkid answers from /dev. Prod 2026-10-23, node-4 (51.158.248.124): a wiped
+# devtmpfs left no /dev/md2 and no /dev/disk, so `blkid -L pt-data` failed and
+# a host roll commented out the live 6.8 TB data array; the next reboot came up
+# with /var/platinum/data on the root disk. So a mounted entry is never stale,
+# and without /dev/disk/by-uuid nothing is judged at all.
 #
 # Test seams: FSTAB (path), PT_FSTAB_HAS (a command that exits 0 when its
-# argument, `UUID=x` or `LABEL=x`, names a present device).
+# argument, `UUID=x` or `LABEL=x`, names a present device), PT_FSTAB_MOUNTED
+# (a command that exits 0 when its argument is a mounted mountpoint),
+# PT_FSTAB_DEVDIR (the by-uuid directory that proves /dev can answer).
 set -euo pipefail
 fstab="${FSTAB:-/etc/fstab}"
 has() {
@@ -27,7 +36,16 @@ has() {
     *) return 0 ;;
   esac
 }
+mounted() {
+  if [ -n "${PT_FSTAB_MOUNTED:-}" ]; then "$PT_FSTAB_MOUNTED" "$1"; return; fi
+  mountpoint -q "$1" 2>/dev/null
+}
 [ -f "$fstab" ] || exit 0
+devdir="${PT_FSTAB_DEVDIR:-/dev/disk/by-uuid}"
+if [ ! -d "$devdir" ]; then
+  echo "fstab: $devdir is missing, so device presence cannot be judged; left as it is"
+  exit 0
+fi
 tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
 changed=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -35,7 +53,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$dev" in
     UUID=*|LABEL=*)
       case "$mp" in /|/boot|/boot/efi) ;; *)
-        if [[ ",$opts," != *,nofail,* ]] && ! has "$dev"; then
+        if [[ ",$opts," != *,nofail,* ]] && ! has "$dev" && ! mounted "$mp"; then
           printf '# stale: %s is absent, so a boot would hang on it (fstab-drop-stale.sh): %s\n' "$dev" "$line" >>"$tmp"
           echo "fstab: dropped stale $dev $mp"
           changed=1
