@@ -905,6 +905,54 @@ func TestAChangeIsReadByItselfAfterTheDebounce(t *testing.T) {
 	}
 }
 
+func TestNotedSameMetadataRewriteCarriesNewBytes(t *testing.T) {
+	root := t.TempDir()
+	fs := HostFS{Root: root}
+	p := NewProducer(ProducerConfig{
+		ReplicaID: "vnr_A", Epoch: 1, Boot: "b", FS: fs, Versions: NewVersions(),
+		Hooks: hooks{}, Debounce: time.Hour, MaxDelay: time.Hour,
+	})
+	defer p.Close()
+	full := filepath.Join(root, "f")
+	if err := os.WriteFile(full, []byte("48"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.Note("f")
+	p.Flush()
+	first := p.Pending(10, 1<<20)
+	if len(first) != 1 || string(first[0].Data) != "48" {
+		t.Fatalf("initial snapshot: %+v", first)
+	}
+	previous := first[0]
+	p.Ack(previous.ClientSeq)
+	before, err := fs.Lstat("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("49"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// In-place tools may preserve mtime; rapid writes can also share a
+	// filesystem timestamp tick. Neither makes same-size bytes unchanged.
+	stamp := time.Unix(0, before.MtimeNs)
+	if err := os.Chtimes(full, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	after, err := fs.Lstat("f")
+	if err != nil || !before.Same(after) {
+		t.Fatalf("fixture must retain the cached metadata: before=%+v after=%+v err=%v", before, after, err)
+	}
+	p.Note("f")
+	p.Flush()
+	ops := p.Pending(10, 1<<20)
+	if len(ops) != 1 || string(ops[0].Data) != "49" {
+		t.Fatalf("noted rewrite was lost behind unchanged metadata: %+v", ops)
+	}
+	if ops[0].ClientSeq != previous.ClientSeq+1 || ops[0].BaseVid != previous.Vid {
+		t.Fatalf("rewrite does not replace the acknowledged version: %+v", ops[0])
+	}
+}
+
 // Pause only the first completed real filesystem snapshot, not subsequent reads.
 // This lets a competing flush finish first unless the producer orders its reads.
 type pausedProducerSnapshotFS struct {

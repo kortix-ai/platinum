@@ -646,6 +646,9 @@ database or one of its sidecars, `.git`, and a file that is still open after
 - Flushes serialize filesystem snapshots through queue publication. An older,
   paused read cannot queue after a newer read or break its base-version chain.
   Guest change notes still take only the short state lock, never the I/O lock.
+- A guest note resnapshots regular-file bytes even if inode, size and mtime
+  match the previous version. A same-size rewrite within one timestamp tick,
+  or an in-place tool restoring mtime, must not disappear behind cached metadata.
 - Ops are keyed by (replica, epoch, boot, clientSeq) and stay queued until the
   control plane acknowledges them.
 

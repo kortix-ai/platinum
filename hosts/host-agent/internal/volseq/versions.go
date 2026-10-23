@@ -4,9 +4,8 @@ import (
 	"sync"
 )
 
-// Stat is what the stream knows of one path on the replica's host
-// filesystem: enough to tell whether a file is still exactly a version this
-// host recorded.
+// Stat records one observed filesystem object. Metadata identifies a copy for
+// sync/rename guards, but cannot prove byte freshness after a guest change note.
 type Stat struct {
 	Exists  bool
 	Type    uint32 // S_IFMT bits
@@ -30,10 +29,9 @@ const (
 func (s Stat) IsReg() bool { return s.Exists && s.Type == typeReg }
 func (s Stat) IsDir() bool { return s.Exists && s.Type == typeDir }
 
-// Same reports whether two stats describe one unchanged object: the same
-// inode with the same size and mtime, what the replica's syncs compare a
-// copy by (vol_sync.go's stat line). Not ctime: renaming a copy into place
-// changes it, and nothing else does that a write would not.
+// Same compares structural metadata: the same inode, size and mtime, as the
+// replica's syncs compare a copy (vol_sync.go's stat line). Not ctime: renaming
+// a copy into place changes it. Matching stats do not prove matching file bytes.
 func (s Stat) Same(o Stat) bool {
 	if !s.Exists || !o.Exists {
 		return s.Exists == o.Exists

@@ -311,8 +311,11 @@ func (p *Producer) readOne(rel string, dirty map[string]time.Time, now time.Time
 		return nil, false
 	}
 	cur, hasRec := p.cfg.Versions.Get(rel)
-	if hasRec && !cur.Unknown && !cur.Gone && st.Exists && cur.At.Same(st) {
-		return nil, false // what this host already knows to be there
+	// A guest note can change same-size bytes within one timestamp tick, or
+	// restore mtime explicitly. Matching metadata cannot skip a regular-file
+	// snapshot; sync/apply still use Stat.Same for their guarded renames.
+	if hasRec && !cur.Unknown && !cur.Gone && st.Exists && !st.IsReg() && cur.At.Same(st) {
+		return nil, false
 	}
 	if hasRec && cur.Gone && !st.Exists {
 		return nil, false
