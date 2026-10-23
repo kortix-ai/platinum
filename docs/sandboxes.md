@@ -93,6 +93,26 @@ Only `running` bills compute. `stopped` bills local storage. `archived` bills no
 
 These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
 
+These lifecycle timers are separate from final disposal of an already-deleted
+sandbox. A user-deleted record is eligible for hard deletion after **30 days**.
+If the platform deleted a sandbox with a completed backup or an archive, that
+recovery data is retained for **90 days** instead. The extension is bounded:
+after 90 days it is eligible for disposal too. An incomplete backup alone does
+not qualify, and a customer-configured archive-retention policy expiring does
+not become a platform-caused deletion because an old error message remains.
+
+Final disposal removes the expired record and schedules deletion of its own
+archive, backup, snapshot-manifest/sidecar, and immutable-generation descriptor
+objects in their recorded buckets. Object deletion is asynchronous; a
+purged-row count is not proof that storage cleanup has finished. Identical
+keys in different buckets identify different objects.
+Shared content-addressed chunks are not deleted by this
+step, so disposing of one sandbox's manifests must not break another sandbox's
+snapshot. Hard deletion records the owning organization and archive, backup,
+and manifest/sidecar keys in the internal deletion ledger. Surviving children,
+including younger deleted children, lose only their `parent_id` link when the
+parent is purged; their data and retention windows are unchanged.
+
 ### Auto-resume
 
 A request to one of a stopped or archived sandbox's [preview URLs](networking.md#use-preview-urls) starts it, then forwards the request. Only a request that passes the token check can start it.

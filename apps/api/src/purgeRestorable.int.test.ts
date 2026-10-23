@@ -21,7 +21,7 @@
 // exemption that is too WIDE is an unbounded storage leak and one that is too
 // NARROW loses the data it was written for.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, spyOn } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
@@ -181,6 +181,103 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
     await purgeSoftDeletedSandboxes();
     expect(await alive(user)).toBe(true);
     expect(await alive(sys)).toBe(true);
+  });
+
+  dbTest('purging a parent detaches live AND younger tombstoned children without changing their data', async () => {
+    const parent = await tombstoned({ ageDays: 31, cause: null });
+    const live = await makeSandbox(pg!, { orgId, templateId: tplId, hostId }, { state: 'archived' });
+    made.push(live);
+    const deleted = await tombstoned({ ageDays: 5, cause: null });
+    const children = [live, deleted];
+    const linked = await pg!`
+      UPDATE sandboxes SET parent_id = ${parent},
+             metadata = jsonb_build_object('purgeChild', id),
+             env_vars = '{"KEEP":"child data"}'::jsonb
+       WHERE id IN ${pg!(children)} RETURNING id`;
+    expect(linked.map((r) => r.id).sort()).toEqual([...children].sort());
+    const before = await pg!`
+      SELECT id, parent_id, to_jsonb(s) - 'parent_id' AS data
+        FROM sandboxes s WHERE id IN ${pg!(children)} ORDER BY id`;
+    expect(before.map((r) => r.parent_id)).toEqual([parent, parent]);
+
+    await purgeSoftDeletedSandboxes();
+
+    expect(await alive(parent)).toBe(false);
+    const after = await pg!`
+      SELECT id, parent_id, to_jsonb(s) - 'parent_id' AS data
+        FROM sandboxes s WHERE id IN ${pg!(children)} ORDER BY id`;
+    expect(after.map((r) => r.id)).toEqual(before.map((r) => r.id));
+    expect(after.map((r) => r.parent_id)).toEqual([null, null]);
+    expect(after.map((r) => r.data)).toEqual(before.map((r) => r.data));
+    for (const child of children) {
+      const hardDeletes = await pg!`
+        SELECT id FROM sandbox_deletions WHERE sandbox_id = ${child} AND hard_deleted`;
+      expect(hardDeletes.length, 'detaching a child is not deleting it').toBe(0);
+    }
+    const hardDeletes = await pg!`
+      SELECT org_id, backup_s3_key, hard_deleted FROM sandbox_deletions
+       WHERE sandbox_id = ${parent} AND hard_deleted`;
+    expect(hardDeletes.length).toBe(1);
+    expect(hardDeletes[0].org_id).toBe(orgId);
+    expect(hardDeletes[0].backup_s3_key).toBe(`prod/backups/${parent}.tar.zst`);
+  });
+
+  dbTest('the immutable resume descriptor is dispatched for disposal with its own manifests, never CAS chunks', async () => {
+    const id = await tombstoned({ ageDays: 31, cause: null, backup: null });
+    const bucket = `purge-${crypto.randomUUID()}`;
+    const prefix = `test/vms/${id}/generations/1792792872081-0123456789abcdef0123456789abcdef`;
+    const keys = ['rootfs.manifest', 'memory.manifest', 'sidecar.tar', 'resume-v2.json']
+      .map((name) => `${prefix}/${name}`);
+    const assigned = await pg!`
+      UPDATE sandboxes SET snap_refs_rootfs_key = ${keys[0]},
+             snap_refs_mem_key = ${keys[1]}, snap_refs_sidecar_key = ${keys[2]},
+             snap_refs_descriptor_key = ${keys[3]}, snap_refs_bucket = ${bucket}
+       WHERE id = ${id} RETURNING id`;
+    expect(assigned.map((r) => r.id)).toEqual([id]);
+    const [published] = await pg!`
+      SELECT snap_refs_descriptor_key FROM sandboxes WHERE id = ${id}`;
+    expect(published.snap_refs_descriptor_key).toBe(keys[3]);
+
+    const paths: string[] = [];
+    let complete: (() => void) | undefined;
+    const reaped = new Promise<void>((resolve) => { complete = resolve; });
+    // A request-capture boundary, not an object-durability oracle. The real
+    // PostgreSQL/MinIO smoke separately checks final object bytes and absence.
+    const server = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch(request) {
+        const path = decodeURIComponent(new URL(request.url).pathname);
+        if (request.method !== 'DELETE') return new Response(null, { status: 405 });
+        if (path.startsWith(`/${bucket}/${prefix}/`)) paths.push(path);
+        return new Response(null, { status: 204 });
+      },
+    });
+    const settings: Record<string, string> = {
+      PT_S3_BUCKET: bucket, PT_S3_ENDPOINT: `http://127.0.0.1:${server.port}`,
+      PT_S3_ACCESS_KEY: 'test-access', PT_S3_SECRET_KEY: 'test-secret',
+      PT_S3_REGION: 'us-east-1',
+    };
+    const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+    const log = console.log.bind(console);
+    const reaperLog = spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      log(...args);
+      // This is emitted only after every native delete in this bucket settles.
+      if (typeof args[0] === 'string' && args[0].startsWith(`[reconciler] s3-reap ${bucket}:`)) complete?.();
+    });
+    try {
+      Object.assign(process.env, settings);
+      await purgeSoftDeletedSandboxes();
+      await reaped;
+      expect(await alive(id)).toBe(false);
+      expect(paths.sort()).toEqual(keys.map((key) => `/${bucket}/${key}`).sort());
+    } finally {
+      reaperLog.mockRestore();
+      await server.stop();
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });
 

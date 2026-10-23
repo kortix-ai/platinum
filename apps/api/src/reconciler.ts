@@ -936,7 +936,7 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket
   `);
   if ((reapedSbxs as any[]).length > 100) {
     console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
@@ -966,12 +966,13 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     // orphan immediately when the sandbox row is hard-deleted. The CHUNKS they
     // reference are shared across sandboxes (CAS keyed by content hash), so
     // deleting them here would silently break other sandboxes' snap restores —
-    // that's why we only reap the manifests + sidecar. Chunk-level GC is a
-    // separate sweeper (refcount walk).
+    // that's why we only reap the manifests + sidecar + immutable generation
+    // descriptor. Chunk-level GC is a separate sweeper (refcount walk).
     const snapBucket = (r.snap_refs_bucket as string | null) ?? null;
     if (r.snap_refs_rootfs_key)  s3Objects.push({ key: r.snap_refs_rootfs_key  as string, bucket: snapBucket });
     if (r.snap_refs_mem_key)     s3Objects.push({ key: r.snap_refs_mem_key     as string, bucket: snapBucket });
     if (r.snap_refs_sidecar_key) s3Objects.push({ key: r.snap_refs_sidecar_key as string, bucket: snapBucket });
+    if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
