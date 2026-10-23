@@ -48,43 +48,53 @@ test('a failed listing is not remembered — the next call tries the bucket agai
   expect(bad.calls.list).toBe(2);
 });
 
-test('worker enumeration follows native continuation tokens in order and bounds pointer reads', async () => {
+test('out-of-order pointer completions preserve every page, metadata identity and the read budget', async () => {
   const org = 'org_cache_pages';
   const prefix = `orgs/${org}/workers/`;
   const names = Array.from({ length: 73 }, (_, i) => `worker-${String(i).padStart(3, '0')}`);
-  const calls: { prefix: string; delimiter: string; maxKeys: number; continuationToken?: string }[] = [];
-  let inFlight = 0, peak = 0;
+  const pending: (() => void)[] = [];
+  let pages = 0, inFlight = 0, peak = 0, settled = false;
   const client = {
-    async list(options: typeof calls[number]) {
-      calls.push(options);
-      const second = options.continuationToken === 'second-page';
+    async list({ continuationToken }: { continuationToken?: string }) {
+      pages++;
+      const second = continuationToken === 'second-page';
       return {
         commonPrefixes: names.slice(second ? 70 : 0, second ? 73 : 70).map(name => ({ prefix: `${prefix}${name}/` })),
         isTruncated: !second,
         nextContinuationToken: second ? undefined : 'second-page',
       };
     },
-    file() {
-      return { text: async () => {
+    file(key: string) {
+      const name = key.slice(prefix.length, key.indexOf('/', prefix.length));
+      const version = String(Number(name.slice(-3)) + 1).padStart(16, '0');
+      return { text: () => new Promise<string>(resolve => {
         peak = Math.max(peak, ++inFlight);
-        await Promise.resolve();
-        inFlight--;
-        return JSON.stringify({ script_name: 'script', version: '0000000000000001' });
-      } };
+        pending.push(() => {
+          inFlight--;
+          resolve(JSON.stringify({ script_name: name, version }));
+        });
+      }) };
     },
   };
+  const listing = listWorkers(client, org);
+  void listing.then(() => { settled = true; }, () => { settled = true; });
   try {
-    const rows = await listWorkers(client, org);
-    expect(rows.map(row => row.name)).toEqual(names);
-    expect(calls).toEqual([
-      { prefix, delimiter: '/', maxKeys: 1000, continuationToken: undefined },
-      { prefix, delimiter: '/', maxKeys: 1000, continuationToken: 'second-page' },
-    ]);
+    for (let turn = 0; !settled && turn < names.length + 2; turn++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      while (pending.length) pending.pop()!();
+    }
+    expect(settled).toBe(true);
+    const rows = await listing;
+    expect(rows).toEqual(names.map((name, i) => ({ name, script_name: name, version: String(i + 1).padStart(16, '0') })));
+    expect(inFlight).toBe(0);
     expect(peak).toBeGreaterThan(1);
     expect(peak).toBeLessThanOrEqual(32);
     expect(await listWorkers(client, org)).toEqual(rows);
-    expect(calls.length).toBe(2);
-  } finally { forgetWorkerList(org); }
+    expect(pages).toBe(2);
+  } finally {
+    while (pending.length) pending.pop()!();
+    forgetWorkerList(org);
+  }
 });
 
 test('a later-page source failure never returns or caches a partial Worker list', async () => {
@@ -112,3 +122,4 @@ test('a truncated source without its continuation token is an error, not a compl
     await expect(listWorkers(client, org)).rejects.toThrow('truncated without a continuation token');
   } finally { forgetWorkerList(org); }
 });
+
