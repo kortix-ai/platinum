@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "PT_EDGE_ALLOW_DEV_SECRET=1 bun --watch src/server.ts",
-    "start": "bun src/server.ts"
+    "start": "bun src/server.ts",
+    "calibrate:runtime": "bun --no-env-file src/bunRuntimeCalibration.ts"
   },
   "dependencies": {
     "@sentry/bun": "^10.65.0",
