@@ -21,7 +21,7 @@
   "qualification": {
     "all_latencies_lower": false,
     "darwin_native_bun_1_4_2": "blocked_unqualified",
-    "direct_live_web_visual": "Unavailable: Development Vercel SSO302; no personal/Production QA fallback; identical production surface exercised locally.",
+    "direct_live_web_visual": "Unavailable: Development Vercel SSO302; no personal/Production QA fallback; the same tracked font/layout source was production-built and exercised locally. No byte-identical whole-build or live visual equivalence claim.",
     "fleet_qualified": false,
     "frozen_c8": {
       "failed": 59,
