@@ -3,18 +3,30 @@
 //! Everything a person reads goes to stderr; stdout carries data (tables of
 //! results, `-o json`). One renderer owns the terminal while it runs
 //! ([`Screen`]): the animated brand field, a title, finished steps and the
-//! active task, redrawing only the rows that changed. Off a terminal, under
+//! active tasks, redrawing only the rows that changed. Off a terminal, under
 //! `NO_COLOR` or `TERM=dumb`, the same calls print plain lines: no color, no
 //! animation, no carriage returns, ASCII glyphs.
 //!
 //! No heavy init: nothing here runs before the first call, and [`caps`] is a
 //! few `isatty`/env reads.
-#![allow(unused_variables, dead_code)] // skeleton: remove once implemented
 
 use std::fmt;
 use std::io;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+pub mod brand;
+mod demo;
+pub mod prompt;
+mod screen;
+mod step;
+mod table;
+mod term;
+
+pub use demo::{demo, gallery};
+pub use screen::{eprintln_above, spinner, Screen, ScreenOpts, Task};
+pub use step::{bar, error, error_line, header, note, note_line, warn, warn_line, Lines, Quiet, Sink, Status, Step};
+pub use table::{Align, Table};
 
 // ── capabilities ─────────────────────────────────────────────────────────────
 
@@ -40,7 +52,36 @@ pub struct Caps {
 impl Caps {
     /// Reads the environment and the terminal. Pure apart from `isatty` and `ioctl(TIOCGWINSZ)`.
     pub fn detect() -> Caps {
-        todo!()
+        Caps::from_env(&|k| std::env::var(k).ok(), term::isatty(2), term::isatty(0), term::size(2).map(|s| s.0))
+    }
+
+    /// [`Caps::detect`] over an explicit environment (tests).
+    pub fn from_env(get: &dyn Fn(&str) -> Option<String>, tty: bool, stdin_tty: bool, cols: Option<u16>) -> Caps {
+        let set = |k: &str| get(k).is_some_and(|v| !v.is_empty());
+        let on = |k: &str| get(k).is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+        let term = get("TERM").unwrap_or_default();
+        let dumb = term == "dumb";
+        // no-color.org: present and not empty. FORCE_COLOR lets a recorder
+        // (vhs, asciinema over a pipe) keep color without a terminal.
+        let color = !dumb && !set("NO_COLOR") && (tty || on("FORCE_COLOR"));
+        let unicode = (tty || color) && !dumb && unicode_locale(get, &term);
+        let program = get("TERM_PROGRAM").unwrap_or_default();
+        let colorterm = get("COLORTERM").unwrap_or_default().to_ascii_lowercase();
+        let truecolor = color
+            && (colorterm == "truecolor"
+                || colorterm == "24bit"
+                || term.contains("direct")
+                || term.contains("truecolor")
+                || term == "xterm-kitty"
+                || term == "xterm-ghostty"
+                || set("KITTY_WINDOW_ID")
+                || matches!(program.as_str(), "iTerm.app" | "WezTerm" | "ghostty" | "vscode" | "Hyper" | "zed"));
+        let animate = tty && color && !on("CI") && !set("PTXP_NO_ANIM");
+        let width = cols
+            .filter(|w| *w > 0)
+            .or_else(|| get("COLUMNS").and_then(|c| c.trim().parse().ok()).filter(|w: &u16| *w > 0))
+            .unwrap_or(80);
+        Caps { tty, stdin_tty, color, truecolor, unicode, animate, width }
     }
 
     /// Pipes, `NO_COLOR`, `TERM=dumb`: lines only.
@@ -52,6 +93,29 @@ impl Caps {
     pub const fn rich(width: u16) -> Caps {
         Caps { tty: true, stdin_tty: true, color: true, truecolor: true, unicode: true, animate: true, width }
     }
+
+    /// Lines are rewritten in place (spinners, the field, bars).
+    pub const fn live(&self) -> bool {
+        self.tty && self.animate
+    }
+
+    /// These caps at `width` columns.
+    pub const fn at_width(mut self, width: u16) -> Caps {
+        self.width = width;
+        self
+    }
+}
+
+/// UTF-8 locale (LC_ALL, then LC_CTYPE, then LANG). No locale at all: a
+/// modern terminal is assumed, except the Linux console.
+fn unicode_locale(get: &dyn Fn(&str) -> Option<String>, term: &str) -> bool {
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(v) = get(k).filter(|v| !v.is_empty()) {
+            let v = v.to_ascii_lowercase();
+            return v.contains("utf-8") || v.contains("utf8");
+        }
+    }
+    cfg!(target_os = "macos") || term != "linux"
 }
 
 static CAPS: OnceLock<Caps> = OnceLock::new();
@@ -100,16 +164,48 @@ pub struct Painted<T> {
 
 impl<T: fmt::Display> fmt::Display for Painted<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        let start = sgr(self.tone, caps());
+        if start.is_empty() {
+            write!(f, "{}", self.inner)
+        } else {
+            write!(f, "{start}{}{RESET}", self.inner)
+        }
     }
 }
 
 /// The SGR sequence that starts `tone` under `caps` ("" without color).
 pub fn sgr(tone: Tone, caps: &Caps) -> &'static str {
-    todo!()
+    if !caps.color {
+        return "";
+    }
+    match (tone, caps.truecolor) {
+        (Tone::Text, _) => "",
+        (Tone::Strong, _) => "\x1b[1m",
+        (Tone::Dim, true) => "\x1b[38;2;140;140;150m",
+        (Tone::Dim, false) => "\x1b[38;5;245m",
+        (Tone::Faint, true) => "\x1b[38;2;82;82;91m",
+        (Tone::Faint, false) => "\x1b[38;5;239m",
+        (Tone::Accent, true) => "\x1b[38;2;110;190;255m",
+        (Tone::Accent, false) => "\x1b[38;5;75m",
+        (Tone::Warn, true) => "\x1b[38;2;245;180;80m",
+        (Tone::Warn, false) => "\x1b[38;5;215m",
+        (Tone::Err, true) => "\x1b[38;2;248;113;113m",
+        (Tone::Err, false) => "\x1b[38;5;203m",
+    }
 }
 
 pub const RESET: &str = "\x1b[0m";
+
+/// `s` in `tone` under explicit caps (components render for any caps, not
+/// just the process's).
+pub(crate) fn tint(tone: Tone, s: &str, caps: &Caps) -> String {
+    let start = sgr(tone, caps);
+    if start.is_empty() || s.is_empty() {
+        s.to_string()
+    } else {
+        format!("{start}{s}{RESET}")
+    }
+}
 
 /// Glyphs in Unicode or ASCII.
 #[derive(Clone, Copy, Debug)]
@@ -127,12 +223,14 @@ pub struct Glyphs {
     pub spinner: &'static [&'static str],
 }
 
+#[rustfmt::skip]
 pub const UNICODE: Glyphs = Glyphs {
     ok: "✓", fail: "✗", warn: "!", skip: "–", on: "●", off: "○", arrow: "→", dot: "·",
     bar_full: "█", bar_empty: "░",
     spinner: &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
 };
 
+#[rustfmt::skip]
 pub const ASCII: Glyphs = Glyphs {
     ok: "ok", fail: "x", warn: "!", skip: "-", on: "*", off: "o", arrow: "->", dot: ".",
     bar_full: "#", bar_empty: ".",
@@ -140,406 +238,215 @@ pub const ASCII: Glyphs = Glyphs {
 };
 
 pub fn glyphs() -> &'static Glyphs {
-    if caps().unicode { &UNICODE } else { &ASCII }
+    glyphs_for(caps())
 }
 
-// ── the brand ────────────────────────────────────────────────────────────────
-
-/// The PTXP mark and its procedural field (DESIGN.md "The brand").
-pub mod brand {
-    use super::Caps;
-    use std::io;
-    use std::time::Duration;
-
-    /// The mark, half-block pixel art: P T X P, 36 columns by 4 rows.
-    pub const MARK: [&str; 4] = [
-        "██▀▀▀▀▄  ▀▀▀██▀▀▀  ▀█▄  ▄█▀  ██▀▀▀▀▄",
-        "██▄▄▄▄▀     ██       ▀██▀    ██▄▄▄▄▀",
-        "██          ██       ▄██▄    ██     ",
-        "██          ██     ▄█▀  ▀█▄  ██     ",
-    ];
-    pub const MARK_W: usize = 36;
-    /// The field band: one row of air above and below the mark.
-    pub const BAND_H: usize = MARK.len() + 2;
-    /// Columns left of the mark.
-    pub const INDENT: usize = 3;
-    /// Below this width the band is skipped and only the wordmark line shows.
-    pub const MIN_WIDTH: usize = 48;
-    /// One tick of the field.
-    pub const TICK: Duration = Duration::from_millis(80);
-
-    /// What a cell of the field is, which picks its tone.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Layer {
-        Empty,
-        /// Ambient dots (Faint).
-        Dust,
-        /// The contour wave (Faint).
-        Contour,
-        /// The horizon dashes (Dim, every third Accent).
-        Horizon,
-        /// Scan columns right of the mark (Dim).
-        Scan,
-        /// The three particle traces (Accent; sparks Strong).
-        Trace,
-        Spark,
-        /// The mark itself (Strong).
-        Mark,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Cell {
-        pub ch: char,
-        pub layer: Layer,
-        /// Higher wins when two layers land on one cell.
-        pub pri: u8,
-    }
-
-    /// Frame `frame` of the field, `width` × [`BAND_H`] cells. Deterministic in
-    /// (frame, width): the same frame at the same width is the same canvas.
-    pub fn field(frame: u32, width: usize) -> Vec<Vec<Cell>> {
-        todo!()
-    }
-
-    /// One frame as `BAND_H` printable rows (SGR per tone run, RESET at the end).
-    pub fn rows(frame: u32, width: usize, caps: &Caps) -> Vec<String> {
-        todo!()
-    }
-
-    /// The still mark for plain output and narrow terminals: `PTXP · tagline`.
-    pub fn wordmark(caps: &Caps) -> String {
-        todo!()
-    }
-
-    /// The first-run splash: animates the field over `title` for `dur` on
-    /// stderr (or until a key is pressed), then freezes on the last frame.
-    /// Plain mode prints the wordmark once and returns at once.
-    pub fn splash(title: &str, subtitle: &str, dur: Duration) -> io::Result<()> {
-        todo!()
-    }
-}
-
-// ── components ───────────────────────────────────────────────────────────────
-
-/// The outcome glyph of a finished line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Ok,
-    Warn,
-    Fail,
-    Skip,
-    /// A dim note with no glyph.
-    Info,
-}
-
-/// One finished line: `  ✓ label   detail   1.2s`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Step {
-    pub status: Status,
-    pub label: String,
-    pub detail: Option<String>,
-    pub took: Option<Duration>,
-}
-
-impl Step {
-    pub fn new(status: Status, label: impl Into<String>) -> Step {
-        Step { status, label: label.into(), detail: None, took: None }
-    }
-    pub fn ok(label: impl Into<String>) -> Step {
-        Step::new(Status::Ok, label)
-    }
-    pub fn warn(label: impl Into<String>) -> Step {
-        Step::new(Status::Warn, label)
-    }
-    pub fn fail(label: impl Into<String>) -> Step {
-        Step::new(Status::Fail, label)
-    }
-    pub fn detail(mut self, d: impl Into<String>) -> Step {
-        self.detail = Some(d.into());
-        self
-    }
-    pub fn took(mut self, d: Duration) -> Step {
-        self.took = Some(d);
-        self
-    }
-    /// The line, label padded to `label_w`, truncated to `caps.width`.
-    pub fn render(&self, caps: &Caps, label_w: usize) -> String {
-        todo!()
-    }
-}
-
-/// Where a library reports what it is doing. Libraries take `&dyn Sink`, so
-/// they never draw: the binary passes a [`Task`], tests a recorder, `-o json`
-/// a [`Quiet`].
-pub trait Sink: Send + Sync {
-    /// The active line's detail ("uploading 12 files").
-    fn status(&self, msg: &str);
-    /// Bytes or items done of a known total; draws a bar.
-    fn progress(&self, done: u64, total: u64) {
-        let _ = (done, total);
-    }
-    /// A finished sub-step worth keeping on screen.
-    fn step(&self, s: Step) {
-        let _ = s;
-    }
-}
-
-/// Reports nothing.
-pub struct Quiet;
-impl Sink for Quiet {
-    fn status(&self, _msg: &str) {}
-}
-
-/// Plain stderr lines, one per distinct status (the daemon's log, pipes).
-pub struct Lines;
-impl Sink for Lines {
-    fn status(&self, msg: &str) {
-        todo!()
-    }
-}
-
-/// How a [`Screen`] starts.
-#[derive(Clone, Debug, Default)]
-pub struct ScreenOpts {
-    /// Draw the animated field band on top (onboarding, the installer).
-    pub banner: bool,
-    /// The title row under the band.
-    pub title: Option<String>,
-}
-
-/// The one renderer that owns stderr while it lives. A thread redraws the
-/// rows that changed every [`brand::TICK`]; finished steps scroll up as
-/// ordinary lines. Dropping it (or [`Screen::finish`]) freezes the last
-/// frame and shows the cursor again. Cheap to clone; all clones draw on the
-/// same region.
-#[derive(Clone)]
-pub struct Screen {
-    inner: std::sync::Arc<std::sync::Mutex<ScreenState>>,
-}
-
-struct ScreenState;
-
-impl Screen {
-    pub fn start(opts: ScreenOpts) -> Screen {
-        todo!()
-    }
-    /// A finished line above the active tasks.
-    pub fn step(&self, s: Step) {
-        todo!()
-    }
-    /// A plain line above the active tasks (verbatim, no glyph).
-    pub fn line(&self, s: &str) {
-        todo!()
-    }
-    /// A new active line with a spinner. Several may be active at once (scale N).
-    pub fn task(&self, label: impl Into<String>) -> Task {
-        todo!()
-    }
-    /// Stop drawing: the region stays as last drawn, the cursor returns.
-    pub fn finish(&self) {
-        todo!()
-    }
-    /// Suspend drawing while `f` owns the terminal (a prompt, a child process).
-    pub fn pause<R>(&self, f: impl FnOnce() -> R) -> R {
-        todo!()
-    }
-}
-
-/// An active line: spinner, label, detail or a progress bar. Ends as a
-/// [`Step`] via `ok`/`warn`/`fail`; dropped unfinished, it disappears.
-#[derive(Clone)]
-pub struct Task {
-    screen: Screen,
-    id: u64,
-}
-
-impl Task {
-    pub fn set(&self, detail: &str) {
-        todo!()
-    }
-    pub fn set_label(&self, label: &str) {
-        todo!()
-    }
-    pub fn bar(&self, done: u64, total: u64) {
-        todo!()
-    }
-    pub fn ok(&self, detail: Option<&str>) {
-        todo!()
-    }
-    pub fn warn(&self, detail: &str) {
-        todo!()
-    }
-    pub fn fail(&self, detail: &str) {
-        todo!()
-    }
-    /// Time since the task started.
-    pub fn elapsed(&self) -> Duration {
-        todo!()
-    }
-}
-
-impl Sink for Task {
-    fn status(&self, msg: &str) {
-        self.set(msg)
-    }
-    fn progress(&self, done: u64, total: u64) {
-        self.bar(done, total)
-    }
-    fn step(&self, s: Step) {
-        self.screen.step(s)
-    }
-}
-
-/// A lone spinner: a [`Screen`] with no banner holding one task.
-pub fn spinner(label: impl Into<String>) -> Task {
-    Screen::start(ScreenOpts::default()).task(label)
-}
-
-/// `██████░░░░  12.0 MB / 40.1 MB` style bar of `cells` cells.
-pub fn bar(done: u64, total: u64, cells: usize, caps: &Caps) -> String {
-    todo!()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    Left,
-    Right,
-}
-
-/// A borderless table: a dim header row, columns two spaces apart, the last
-/// column free to run long. Plain mode: the same without color.
-#[derive(Clone, Debug, Default)]
-pub struct Table {
-    pub headers: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-    pub align: Vec<Align>,
-}
-
-impl Table {
-    pub fn new<I: IntoIterator<Item = S>, S: Into<String>>(headers: I) -> Table {
-        let headers: Vec<String> = headers.into_iter().map(Into::into).collect();
-        let align = vec![Align::Left; headers.len()];
-        Table { headers, rows: Vec::new(), align }
-    }
-    pub fn align(mut self, col: usize, a: Align) -> Table {
-        self.align[col] = a;
-        self
-    }
-    pub fn row<I: IntoIterator<Item = S>, S: Into<String>>(&mut self, cells: I) -> &mut Table {
-        self.rows.push(cells.into_iter().map(Into::into).collect());
-        self
-    }
-    /// Display-width aware (CJK, emoji), cells may carry SGR.
-    pub fn render(&self, caps: &Caps) -> String {
-        todo!()
-    }
-}
-
-// ── prompts ──────────────────────────────────────────────────────────────────
-
-/// Questions on stderr, answers from the terminal. Every prompt fails with
-/// [`PromptError::NoInput`] when stdin is not a terminal or `--no-input` is
-/// set, so callers choose the default explicitly instead of hanging.
-pub mod prompt {
-    use std::io;
-
-    #[derive(Debug)]
-    pub enum PromptError {
-        NoInput,
-        /// Ctrl-C or Esc.
-        Interrupted,
-        Io(io::Error),
-    }
-
-    impl std::fmt::Display for PromptError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                PromptError::NoInput => f.write_str("a question needs a terminal (pass --yes, or the flags it asks for)"),
-                PromptError::Interrupted => f.write_str("interrupted"),
-                PromptError::Io(e) => write!(f, "{e}"),
-            }
-        }
-    }
-    impl std::error::Error for PromptError {}
-
-    /// Forbid prompts for the rest of the process (`--no-input`).
-    pub fn disable() {
-        todo!()
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct Choice {
-        pub label: String,
-        pub hint: Option<String>,
-    }
-
-    impl Choice {
-        pub fn new(label: impl Into<String>) -> Choice {
-            Choice { label: label.into(), hint: None }
-        }
-        pub fn hint(mut self, h: impl Into<String>) -> Choice {
-            self.hint = Some(h.into());
-            self
-        }
-    }
-
-    /// `? question (Y/n)`; Enter takes `default`.
-    pub fn confirm(question: &str, default: bool) -> Result<bool, PromptError> {
-        todo!()
-    }
-
-    /// A line of text; Enter takes `default` when there is one.
-    pub fn ask(question: &str, default: Option<&str>) -> Result<String, PromptError> {
-        todo!()
-    }
-
-    /// One of `choices` (arrows, j/k or its number; Enter), starting at `initial`.
-    pub fn select(question: &str, choices: &[Choice], initial: usize) -> Result<usize, PromptError> {
-        todo!()
-    }
-
-    /// Toggle each of `choices` (space), starting from `on`; Enter accepts.
-    pub fn multi(question: &str, choices: &[Choice], on: &[bool]) -> Result<Vec<bool>, PromptError> {
-        todo!()
+pub(crate) fn glyphs_for(caps: &Caps) -> &'static Glyphs {
+    if caps.unicode {
+        &UNICODE
+    } else {
+        &ASCII
     }
 }
 
 // ── formatting ───────────────────────────────────────────────────────────────
 
-/// `512 B`, `1.2 KB`, `34 MB`, `10.7 GB` (1024-based, one decimal under 10).
+const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+
+/// `512 B`, `1.2 KB`, `34 MB`, `10.7 GB` (1024-based; one decimal under 10,
+/// and under 100 from GB up, where the tenth is still a real difference).
 pub fn fmt_bytes(n: u64) -> String {
-    todo!()
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let (v, u) = scaled(n);
+    if v < 9.95 || (u >= 3 && v < 99.95) {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
 }
 
-/// `340ms`, `1.2s`, `12s`, `3m04s`.
+/// Always one decimal, so a bar's numbers keep their width while they grow.
+pub(crate) fn fmt_bytes_fixed(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let (v, u) = scaled(n);
+    format!("{v:.1} {}", UNITS[u])
+}
+
+fn scaled(n: u64) -> (f64, usize) {
+    let mut v = n as f64;
+    let mut u = 0;
+    // Round first, so 1023.97 KB reads 1.0 MB and never "1024.0 KB".
+    while v >= 1023.95 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    (v, u)
+}
+
+/// `340ms`, `1.2s`, `12s`, `3m04s`, `1h02m`.
 pub fn fmt_duration(d: Duration) -> String {
-    todo!()
+    let ms = d.as_millis();
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    if ms < 9950 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    let s = (ms + 500) / 1000;
+    if s < 60 {
+        return format!("{s}s");
+    }
+    if s < 3600 {
+        return format!("{}m{:02}s", s / 60, s % 60);
+    }
+    format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+}
+
+/// Escape sequences in a string: (start, end) byte ranges of CSI (`ESC [`),
+/// OSC (`ESC ]` … BEL or `ESC \`, e.g. hyperlinks) and two-byte escapes.
+fn escape_len(s: &str, i: usize) -> usize {
+    let b = s.as_bytes();
+    if b.get(i) != Some(&0x1b) {
+        return 0;
+    }
+    match b.get(i + 1) {
+        Some(b'[') => {
+            let mut j = i + 2;
+            while j < b.len() && !(0x40..=0x7e).contains(&b[j]) {
+                j += 1;
+            }
+            (j + 1).min(b.len()) - i
+        }
+        Some(b']') => {
+            let mut j = i + 2;
+            while j < b.len() {
+                if b[j] == 0x07 {
+                    return j + 1 - i;
+                }
+                if b[j] == 0x1b && b.get(j + 1) == Some(&b'\\') {
+                    return j + 2 - i;
+                }
+                j += 1;
+            }
+            b.len() - i
+        }
+        Some(_) => 2,
+        None => 1,
+    }
+}
+
+fn char_w(c: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 /// Display width of `s`, ignoring SGR sequences.
 pub fn width(s: &str) -> usize {
-    todo!()
+    let mut w = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let e = escape_len(s, i);
+        if e > 0 {
+            i += e;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        w += char_w(c);
+        i += c.len_utf8();
+    }
+    w
 }
 
 /// `s` cut to `w` display columns with `…`, SGR kept intact.
 pub fn truncate(s: &str, w: usize) -> String {
-    todo!()
+    if width(s) <= w {
+        return s.to_string();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let room = w - 1;
+    let mut out = String::with_capacity(s.len());
+    let mut used = 0;
+    let mut styled = false;
+    let mut i = 0;
+    while i < s.len() {
+        let e = escape_len(s, i);
+        if e > 0 {
+            out.push_str(&s[i..i + e]);
+            styled = true;
+            i += e;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        let cw = char_w(c);
+        if used + cw > room {
+            break;
+        }
+        out.push(c);
+        used += cw;
+        i += c.len_utf8();
+    }
+    out.push('…');
+    if styled {
+        out.push_str(RESET);
+    }
+    out
 }
 
-/// Write `s` and a newline to stderr above any active [`Screen`] region.
-pub fn eprintln_above(s: &str) -> io::Result<()> {
-    todo!()
+/// `s` padded with spaces to `w` display columns.
+pub(crate) fn pad(s: &str, w: usize) -> String {
+    let n = width(s);
+    if n >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - n))
+    }
+}
+
+/// SGR and other escapes removed (plain logs, tests).
+pub fn strip(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let e = escape_len(s, i);
+        if e > 0 {
+            i += e;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Restore the cursor, autowrap and cooked mode if ptxp-ui left them
+/// changed. Safe to call any time (a panic hook, an exit path).
+pub fn restore_terminal() {
+    term::restore();
 }
 
 #[cfg(test)]
-mod tests {
-    use super::brand::*;
-
-    #[test]
-    fn mark_is_rectangular() {
-        for row in MARK {
-            assert_eq!(row.chars().count(), MARK_W);
-        }
-        assert!(INDENT + MARK_W < MIN_WIDTH);
-    }
+thread_local! {
+    /// Tests: what this thread wrote to stderr, instead of writing it.
+    pub(crate) static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
+
+/// Write `s` to stderr unbuffered.
+pub(crate) fn write_err(s: &str) -> io::Result<()> {
+    use io::Write;
+    #[cfg(test)]
+    if CAPTURE.with(|c| c.borrow_mut().as_mut().map(|b| b.push_str(s)).is_some()) {
+        return Ok(());
+    }
+    let mut e = io::stderr().lock();
+    e.write_all(s.as_bytes())?;
+    e.flush()
+}
+
+#[cfg(test)]
+mod tests;

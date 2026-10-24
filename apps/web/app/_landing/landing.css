@@ -991,3 +991,7 @@
 .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.55); }
 [data-pt-theme='light'] .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.12); }
 .landing-root .pt-nf-art svg { display: block; width: 100%; height: auto; }
+
+/* a tab that only fits a wide bar (the PTXP link): the phone bar keeps its
+ * five; the README band carries the same link there */
+@media (max-width: 639px) { .landing-root .pt-tabbar .pt-tab-wide { display: none !important; } }

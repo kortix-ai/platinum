@@ -46,8 +46,31 @@ native() {
   check_size "ptxp-$triple"
 }
 
+# On an arm64 host, x86_64 under emulation takes ~14 min; a native arm64
+# container with a musl cross toolchain builds the same target in ~2.
+cross_image="${PTXP_X86_CROSS_IMAGE:-messense/rust-musl-cross:x86_64-musl}"
+
+linux_cross_x86() {
+  local triple=x86_64-unknown-linux-musl
+  docker run --rm --platform linux/arm64 \
+    -v "$repo:/src:ro" \
+    -v "ptxp-cargo-registry-cross:/root/.cargo/registry" \
+    -v "$here/target/docker-cross-x86_64:/target" \
+    -e CARGO_TARGET_DIR=/target \
+    -w /src/ptxp \
+    "$cross_image" \
+    cargo build --release --locked -p ptxp --target $triple
+  cp "$here/target/docker-cross-x86_64/$triple/release/ptxp" "$dist/ptxp-$triple"
+  sha "ptxp-$triple"
+  check_size "ptxp-$triple"
+}
+
 linux() {
   local arch="$1" platform triple
+  if [ "$arch" = x86_64 ] && [ "$(uname -m)" = arm64 ] && [ -z "${PTXP_NO_CROSS:-}" ]; then
+    linux_cross_x86
+    return
+  fi
   case "$arch" in
     x86_64) platform=linux/amd64 ;;
     aarch64) platform=linux/arm64 ;;

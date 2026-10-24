@@ -1,0 +1,297 @@
+//! Box setup: the box's name, this binary at /usr/local/bin/ptxp, the
+//! bootstrap (DESIGN.md "How the box gets the binary").
+//!
+//! One round trip when the box already has this build: the exec that reads
+//! the arch and the binary's sha256 also runs the bootstrap when the sha
+//! matches the build we would send. Otherwise the static binary goes up
+//! through the sandbox files API (atomic: a running `ptxp agent` makes an
+//! in-place write fail with ETXTBSY) and a second exec runs the bootstrap.
+//! What keeps running (dockerd, the link agent) starts last as a managed
+//! process: the box reaps an exec's children when it answers.
+
+use crate::image;
+use anyhow::Context as _;
+use ptxp_api::boxes::DevBox;
+use ptxp_api::{exec, sandbox, spec, Bytes, CliError, Ctx, Value};
+use serde_json::json;
+use ptxp_ui::Sink;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Release archives: `<base>/ptxp-v<version>/ptxp-<target>.tar.gz` and
+/// `.sha256` (DESIGN.md "Releases"). `PTXP_RELEASE_BASE` or
+/// `PTXP_DOWNLOAD_BASE` (the installer's) point at a mirror.
+pub const RELEASE_BASE: &str = "https://platinum.dev/ptxp/releases";
+/// The files API takes a single PUT below this.
+pub const MAX_BINARY: usize = 16 << 20;
+/// Hosts are amd64 (docs "The box image"): the first guess, so a current
+/// box needs one exec.
+const LIKELY_TARGET: &str = "x86_64-unknown-linux-musl";
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SetupReport {
+    /// The box already had this build: nothing uploaded.
+    pub binary_current: bool,
+    pub arch: String,
+    pub ms: u64,
+}
+
+/// `x86_64` → `x86_64-unknown-linux-musl`, `aarch64` → `aarch64-unknown-linux-musl`.
+pub fn target_for(uname_m: &str) -> Option<&'static str> {
+    match uname_m.trim() {
+        "x86_64" | "amd64" => Some("x86_64-unknown-linux-musl"),
+        "aarch64" | "arm64" => Some("aarch64-unknown-linux-musl"),
+        _ => None,
+    }
+}
+
+fn sha_hex(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The first exec: name, arch and the installed binary's sha256; the
+/// bootstrap too when that sha is `expected`.
+pub fn probe_script(box_name: &str, expected: Option<&str>) -> String {
+    let mut s = format!(
+        "install -d -m 755 /etc/pt-experience && printf %s {name} > {file} && chmod 644 {file}\n\
+         echo \"arch=$(uname -m)\"\n\
+         s=$(sha256sum {bin} 2>/dev/null | cut -d' ' -f1)\n\
+         echo \"sha=$s\"\n",
+        name = exec::sh_quote(box_name),
+        file = spec::BOX_NAME_FILE,
+        bin = spec::BOX_BIN,
+    );
+    if let Some(e) = expected {
+        s.push_str(&format!("if [ \"$s\" = {} ]; then\n(\n{}\n)\nfi\n", exec::sh_quote(e), image::bootstrap_script()));
+    }
+    s
+}
+
+fn field<'a>(out: &'a str, k: &str) -> &'a str {
+    out.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("").trim()
+}
+
+/// Name, binary, bootstrap. Idempotent; runs on create, fork, resize and up.
+pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result<SetupReport> {
+    let t0 = Instant::now();
+    let mut span = ptxp_metrics::span("box.setup");
+    span.event().box_name = Some(b.name.clone());
+    span.event().sandbox_id = Some(b.id.clone());
+    let r = async {
+        sink.status("setting up the box");
+        // The build we would send, hashed first (~15 ms) so the probe can
+        // bootstrap a box that already has it in the same round trip.
+        let likely = tokio::task::spawn_blocking(|| local_binary(LIKELY_TARGET).ok().flatten().map(|(bytes, _)| (sha_hex(&bytes), bytes)));
+        let likely = likely.await.ok().flatten();
+        let probe = exec::exec(ctx, b, &probe_script(&b.name, likely.as_ref().map(|(s, _)| s.as_str())), Duration::from_secs(80)).await?;
+        let arch = field(&probe.stdout, "arch").to_string();
+        let have = field(&probe.stdout, "sha").to_string();
+        let target = target_for(&arch).ok_or_else(|| CliError::new(format!("box {} runs on {arch:?}: no ptxp build for it", b.name)))?;
+        let ran = probe.stdout.lines().last().map(str::trim) == Some("ok");
+        if !probe.ok() {
+            anyhow::bail!(CliError::new(format!("box setup failed on {}: {}", b.name, probe.tail(400))).hint(format!("ptxp doctor {}", b.name)));
+        }
+        if ran && target == LIKELY_TARGET {
+            exec::spawn(ctx, b, &image::daemons_script(), Duration::from_secs(60)).await?;
+            return Ok(SetupReport { binary_current: true, arch, ms: t0.elapsed().as_millis() as u64 });
+        }
+        let (bytes, sha) = match likely.filter(|_| target == LIKELY_TARGET) {
+            Some((sha, bytes)) => (bytes, sha),
+            None => {
+                sink.status(&format!("fetching ptxp for {arch}"));
+                let bytes = linux_binary(target).await?;
+                let sha = sha_hex(&bytes);
+                (bytes, sha)
+            }
+        };
+        let current = have == sha;
+        if !current {
+            sink.status(&format!("installing ptxp on {} ({})", b.name, ptxp_ui::fmt_bytes(bytes.len() as u64)));
+            sandbox::put_file(ctx, b, spec::BOX_BIN, Bytes::from(bytes), 0o755, true).await?;
+        }
+        sink.status("setting up the box");
+        let r = exec::exec(ctx, b, &image::bootstrap_script(), Duration::from_secs(80)).await?;
+        if !r.ok() || r.stdout.lines().last().map(str::trim) != Some("ok") {
+            anyhow::bail!(CliError::new(format!("box setup failed on {}: {}", b.name, r.tail(400))).hint(format!("ptxp doctor {}", b.name)));
+        }
+        exec::spawn(ctx, b, &image::daemons_script(), Duration::from_secs(60)).await?;
+        Ok(SetupReport { binary_current: current, arch, ms: t0.elapsed().as_millis() as u64 })
+    }
+    .await;
+    if let Ok(rep) = &r {
+        span.event().attrs.insert("binary_current".into(), rep.binary_current.into());
+    }
+    span.result(r)
+}
+
+/// Pull a running box's home mount, so a write through the files API shows
+/// at once (a private mount does not see new commits by itself).
+pub async fn pull_home(c: &Ctx, b: &DevBox) {
+    if !b.is_running() {
+        return;
+    }
+    if let Ok(ms) = ptxp_api::sandbox::mounts(c, b).await {
+        if let Some(m) = ms.iter().find(|m| m.mount_path == spec::HOME_MOUNT) {
+            let _ = c.client.for_origin(b.api_url.as_deref()).post(format!("/v1/sandboxes/{}/volumes/{}/pull", b.id, m.id)).json(&json!({})).send::<Value>().await;
+        }
+    }
+}
+
+/// The linux binary for `target`: `PTXP_LINUX_BIN` (one file), else
+/// `PTXP_LINUX_BIN_DIR/ptxp-<target>`, else a build beside this one (this
+/// binary itself on a box of that arch; `ptxp/dist` in a checkout), else
+/// this version's release archive (SHA256 checked). Must stay < 16 MiB.
+pub async fn linux_binary(target: &str) -> anyhow::Result<Vec<u8>> {
+    let t = target.to_string();
+    if let Some((bytes, _)) = tokio::task::spawn_blocking(move || local_binary(&t)).await?? {
+        return Ok(bytes);
+    }
+    let bytes = download(target).await?;
+    check_size(&bytes, target)?;
+    Ok(bytes)
+}
+
+fn check_size(b: &[u8], what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(b.len() < MAX_BINARY, "the ptxp build for {what} is {} (box setup sends < 16 MiB)", ptxp_ui::fmt_bytes(b.len() as u64));
+    anyhow::ensure!(b.starts_with(b"\x7fELF"), "the ptxp build for {what} is not a linux binary");
+    Ok(())
+}
+
+/// A linux build on this computer, and where it came from.
+pub fn local_binary(target: &str) -> anyhow::Result<Option<(Vec<u8>, PathBuf)>> {
+    let read = |p: PathBuf| -> anyhow::Result<Option<(Vec<u8>, PathBuf)>> {
+        let b = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+        check_size(&b, target)?;
+        Ok(Some((b, p)))
+    };
+    if let Some(p) = std::env::var_os("PTXP_LINUX_BIN").filter(|v| !v.is_empty()) {
+        return read(PathBuf::from(p));
+    }
+    let file = format!("ptxp-{target}");
+    if let Some(d) = std::env::var_os("PTXP_LINUX_BIN_DIR").filter(|v| !v.is_empty()) {
+        return read(Path::new(&d).join(&file));
+    }
+    let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    if cfg!(target_os = "linux") && target.starts_with(std::env::consts::ARCH) {
+        if let Some(e) = &exe {
+            return read(e.clone());
+        }
+    }
+    if let Some(dir) = exe.as_deref().and_then(Path::parent) {
+        // dist/ptxp-<target> beside an installed build, or ptxp/dist in a
+        // checkout (…/ptxp/target/{release,debug}/ptxp).
+        let mut cands = vec![dir.join(&file)];
+        if let Some(root) = dir.ancestors().find(|a| a.file_name().is_some_and(|n| n == "target")).and_then(Path::parent) {
+            cands.push(root.join("dist").join(&file));
+        }
+        if let Some(p) = cands.into_iter().find(|p| p.is_file()) {
+            return read(p);
+        }
+    }
+    Ok(None)
+}
+
+fn release_base() -> String {
+    ["PTXP_RELEASE_BASE", "PTXP_DOWNLOAD_BASE"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| RELEASE_BASE.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// This version's archive for `target` (cached in ~/.cache/ptxp), its
+/// `.sha256` checked, `ptxp` taken out with tar.
+async fn download(target: &str) -> anyhow::Result<Vec<u8>> {
+    let ver = env!("CARGO_PKG_VERSION");
+    let cache = ptxp_api::paths::hash_cache().with_file_name(format!("ptxp-{ver}-{target}"));
+    if let Ok(b) = std::fs::read(&cache) {
+        if check_size(&b, target).is_ok() {
+            return Ok(b);
+        }
+    }
+    let base = release_base();
+    let url = format!("{base}/ptxp-v{ver}/ptxp-{target}.tar.gz");
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
+    let get = |u: String| {
+        let http = http.clone();
+        async move {
+            let r = http.get(&u).send().await?.error_for_status()?;
+            anyhow::Ok(r.bytes().await?)
+        }
+    };
+    let (tgz, sum) = tokio::try_join!(get(url.clone()), get(format!("{url}.sha256"))).map_err(|e| {
+        CliError::new(format!("no ptxp {ver} build for {target} at {base}: {e}"))
+            .hint("set PTXP_LINUX_BIN_DIR to a folder with ptxp-<target> (ptxp/build.sh linux makes them)")
+    })?;
+    let want = String::from_utf8_lossy(&sum).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    anyhow::ensure!(sha_hex(&tgz) == want, "the ptxp archive for {target} does not match its sha256");
+    let bin = tokio::task::spawn_blocking(move || untar_ptxp(&tgz)).await??;
+    if let Some(d) = cache.parent() {
+        let _ = std::fs::create_dir_all(d);
+        let _ = ptxp_api::config::write_atomic(&cache, &bin, 0o644);
+    }
+    Ok(bin)
+}
+
+fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("tar")
+        .args(["-xzOf", "-", "ptxp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("running tar")?;
+    let mut stdin = child.stdin.take().context("tar stdin")?;
+    let data = tgz.to_vec();
+    let w = std::thread::spawn(move || stdin.write_all(&data));
+    let out = child.wait_with_output()?;
+    let _ = w.join();
+    anyhow::ensure!(out.status.success() && !out.stdout.is_empty(), "the ptxp archive has no ptxp in it");
+    Ok(out.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets() {
+        assert_eq!(target_for("x86_64\n"), Some("x86_64-unknown-linux-musl"));
+        assert_eq!(target_for("aarch64"), Some("aarch64-unknown-linux-musl"));
+        assert_eq!(target_for("riscv64"), None);
+    }
+
+    #[test]
+    fn the_probe_is_shell_and_quotes_the_name() {
+        let s = probe_script("it's", Some("abc"));
+        assert!(s.contains(r"printf %s 'it'\''s'"));
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &s).unwrap();
+        for sh in ["bash", "sh"] {
+            let o = std::process::Command::new(sh).arg("-n").arg(tmp.path()).output().unwrap();
+            assert!(o.status.success(), "{sh} -n: {}", String::from_utf8_lossy(&o.stderr));
+        }
+        assert_eq!(field("arch=x86_64\nsha=\n", "arch"), "x86_64");
+        assert_eq!(field("arch=x86_64\nsha=\n", "sha"), "");
+        assert!(!probe_script("m", None).contains("echo ok"));
+    }
+
+    #[test]
+    fn a_local_build_is_found_and_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("ptxp-x86_64-unknown-linux-musl");
+        std::fs::write(&p, b"\x7fELF....").unwrap();
+        assert!(check_size(&std::fs::read(&p).unwrap(), "x").is_ok());
+        assert!(check_size(b"#!/bin/sh", "x").is_err());
+        let tar = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("cd \"$0\" && cp ptxp-x86_64-unknown-linux-musl ptxp && tar -czf a.tgz ptxp && cat a.tgz")
+            .arg(tmp.path())
+            .output()
+            .unwrap();
+        assert_eq!(untar_ptxp(&tar.stdout).unwrap(), b"\x7fELF....");
+    }
+}

@@ -1,0 +1,134 @@
+name: ptxp release
+
+# Builds ptxp for every release target and publishes the archives on the
+# GitHub release of the tag ptxp-v<X.Y.Z>, the layout ptxp/install.sh reads
+# (ptxp/DESIGN.md "Releases"):
+#
+#   ptxp-aarch64-apple-darwin.tar.gz        ptxp-x86_64-apple-darwin.tar.gz
+#   ptxp-x86_64-unknown-linux-musl.tar.gz   ptxp-aarch64-unknown-linux-musl.tar.gz
+#   each with .sha256, and SHA256SUMS over all four
+#
+# Release flow:
+#   1. bump [workspace.package] version in ptxp/Cargo.toml, merge to main,
+#   2. git tag ptxp-v<X.Y.Z> <sha> && git push origin ptxp-v<X.Y.Z>
+# The tag's <X.Y.Z> must equal the Cargo version or the run fails. Re-running
+# a published tag replaces its assets (--clobber), so a retry is safe.
+#
+# Where it runs: the Platinum CI controller polls tags and runs every workflow
+# whose on.push names them, on a Linux guest (act, ubuntu-latest =
+# self-hosted; repository Actions are off), with the Release environment and
+# a GITHUB_TOKEN that must be able to write releases (infra/ci/README.md,
+# "Release tags publish packages"). There is no macOS runner, so one job
+# builds all four targets with cargo-zigbuild (ptxp/release.sh); zig links and
+# ad-hoc signs the macOS binaries.
+#
+# Dry run: dispatch with publish=false (the default) to build, package and
+# smoke-test the installer without touching the release.
+
+on:
+  push:
+    tags:
+      - 'ptxp-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, e.g. ptxp-v0.1.0 (its version must match ptxp/Cargo.toml)
+        required: true
+        type: string
+      publish:
+        description: Upload the archives to the tag's GitHub release
+        type: boolean
+        default: false
+
+concurrency:
+  group: ptxp-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      PUBLISH: ${{ github.event_name == 'push' || github.event.inputs.publish == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve — the tag names the Cargo version
+        id: v
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            ptxp-v*) ver="${TAG#ptxp-v}" ;;
+            *) echo "::error::not a ptxp tag: $TAG"; exit 1 ;;
+          esac
+          have="$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' ptxp/Cargo.toml)"
+          [ "$have" = "$ver" ] || { echo "::error::ptxp/Cargo.toml version $have != tag version $ver"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "stage=$RUNNER_TEMP/ptxp-release" >> "$GITHUB_OUTPUT"
+          echo "→ tag=$TAG version=$ver publish=$PUBLISH"
+
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --proto '=https' https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build and package every target
+        run: ptxp/release.sh "${{ steps.v.outputs.stage }}/ptxp-v${{ steps.v.outputs.version }}"
+
+      - name: Smoke — the binaries are what they claim
+        run: |
+          set -euo pipefail
+          dir="${{ steps.v.outputs.stage }}/ptxp-v${{ steps.v.outputs.version }}"
+          (cd "$dir" && sha256sum -c SHA256SUMS)
+          check() { # <target> <file(1) pattern>
+            mkdir -p "$RUNNER_TEMP/smoke/$1"
+            tar -xzf "$dir/ptxp-$1.tar.gz" -C "$RUNNER_TEMP/smoke/$1"
+            [ "$(tar -tzf "$dir/ptxp-$1.tar.gz")" = ptxp ] || { echo "::error::$1 archive must hold only ptxp"; exit 1; }
+            file "$RUNNER_TEMP/smoke/$1/ptxp" | tee /dev/stderr | grep -q "$2" || { echo "::error::$1 is not $2"; exit 1; }
+          }
+          check aarch64-apple-darwin 'Mach-O 64-bit.* arm64'
+          check x86_64-apple-darwin 'Mach-O 64-bit.* x86_64'
+          check x86_64-unknown-linux-musl 'ELF 64-bit.*x86-64.*statically linked'
+          check aarch64-unknown-linux-musl 'ELF 64-bit.*aarch64.*statically linked'
+
+      - name: Smoke — install.sh installs this release
+        run: |
+          set -euo pipefail
+          home="$(mktemp -d)"
+          HOME="$home" PTXP_DOWNLOAD_BASE="file://${{ steps.v.outputs.stage }}" \
+            sh ptxp/install.sh --version "${{ steps.v.outputs.version }}"
+          got="$("$home/.local/bin/ptxp" --version </dev/null)"
+          [ "$got" = "ptxp ${{ steps.v.outputs.version }}" ] || { echo "::error::installed ptxp says '$got'"; exit 1; }
+          ptxp/test-install.sh
+
+      - name: Publish to the GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.v.outputs.version }}
+          DIR: ${{ steps.v.outputs.stage }}/ptxp-v${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          files=("$DIR"/ptxp-*.tar.gz "$DIR"/ptxp-*.tar.gz.sha256 "$DIR/SHA256SUMS")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+          else
+            # --latest=false: ptxp releases never become the repository's
+            # "Latest"; install.sh finds the newest ptxp-v tag itself.
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+              --title "ptxp $VERSION" \
+              --notes "Install: \`curl -fsSL https://platinum.dev/ptxp/install.sh | sh -s -- --version $VERSION\`" \
+              "${files[@]}"
+          fi
+          echo "→ published $TAG: $(printf '%s ' "${files[@]##*/}")"
+
+      - name: Dry-run summary
+        if: env.PUBLISH != 'true'
+        run: echo "DRY RUN — built, packaged and smoke-tested $TAG; the release was not touched."

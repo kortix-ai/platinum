@@ -1,0 +1,612 @@
+//! This computer's side, one process per box (`ptxp link <box> --daemon`).
+//!
+//! Keeps /ports and /link connected to the box's agent through its private
+//! preview, binds every box port here, and answers the box's requests within
+//! the policy, re-read per request so `ptxp link --allow-…` applies at once.
+//! The pidfile is held with flock: a stale pid (the daemon crashed, the pid
+//! was reused) never reads as running, and two daemons for one box cannot start.
+use super::answer::{self, PortMap};
+use super::protocol::{
+    ws_config, Request, Response, AGENT_LOG, AGENT_PIDFILE, AGENT_PORT, PREVIEW_TOKEN_HEADER, SECRET_HEADER, SECRET_PATH, SECRET_PROTOCOL,
+};
+use super::{clock, policy, tunnel, LinkPolicy};
+use futures_util::{SinkExt, StreamExt};
+use ptxp_api::boxes::{self, BoxState, DevBox};
+use ptxp_api::{CliError, Ctx, Secret};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+/// Next free port tries when the box's port is taken here.
+pub const PORT_TRIES: u16 = 20;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_EVERY: Duration = Duration::from_secs(20);
+/// No frame for this long (pongs included): the connection is dead, redial.
+const IDLE_LIMIT: Duration = Duration::from_secs(50);
+const PREVIEW_TTL: Duration = Duration::from_secs(7 * 86_400);
+const LOG_MAX: u64 = 1 << 20;
+
+pub(crate) type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+// ── the pidfile ──────────────────────────────────────────────────────────────
+
+/// Is the daemon for `box_name` alive (pidfile + `kill(pid, 0)`)?
+pub fn running(box_name: &str) -> bool {
+    running_at(&ptxp_api::paths::link_pid(box_name))
+}
+
+fn flock(f: &File, op: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a valid open fd; flock has no memory effects.
+    if unsafe { libc::flock(f.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Someone holds the pidfile's lock (a probe takes it shared for an instant).
+pub(crate) fn running_at(pidfile: &Path) -> bool {
+    let Ok(f) = File::open(pidfile) else { return false };
+    flock(&f, libc::LOCK_SH).is_err()
+}
+
+pub(crate) struct Pidlock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Pidlock {
+    /// The lock and our pid in the file, or None when another daemon holds it.
+    /// Retried briefly: a [`running_at`] probe may hold it shared right now.
+    pub(crate) fn acquire(path: &Path) -> io::Result<Option<Pidlock>> {
+        use std::io::Write;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        for _ in 0..8 {
+            if flock(&f, libc::LOCK_EX).is_ok() {
+                f.set_len(0)?;
+                writeln!(f, "{}", std::process::id())?;
+                return Ok(Some(Pidlock { _file: f, path: path.to_path_buf() }));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for Pidlock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Spawn `<this exe> link <box> --daemon` detached (setsid, stdio to the
+/// link log) unless one runs. True when it started one. Never blocks attach.
+pub fn ensure(box_name: &str) -> io::Result<bool> {
+    ensure_with(box_name, None)
+}
+
+/// [`ensure`] for a profile other than the environment's (`--profile`).
+pub fn ensure_with(box_name: &str, profile: Option<&str>) -> io::Result<bool> {
+    if running(box_name) {
+        return Ok(false);
+    }
+    let log = ptxp_api::paths::link_log(box_name);
+    spawn_daemon(&std::env::current_exe()?, box_name, profile, &log)?;
+    Ok(true)
+}
+
+pub(crate) fn spawn_daemon(exe: &Path, box_name: &str, profile: Option<&str>, log: &Path) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    if let Some(d) = log.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::remove_file(log);
+    }
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["link", box_name, "--daemon"]).env("PT_LINK_DAEMON", "1");
+    if let Some(p) = profile {
+        cmd.env("PLATINUM_PROFILE", p);
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    // SAFETY: setsid is async-signal-safe; the child leaves the terminal's
+    // session, so closing the window (SIGHUP) does not end the link.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// SIGTERM the daemon. False when none ran.
+pub fn stop(box_name: &str) -> io::Result<bool> {
+    stop_at(&ptxp_api::paths::link_pid(box_name))
+}
+
+pub(crate) fn stop_at(pidfile: &Path) -> io::Result<bool> {
+    if !running_at(pidfile) {
+        return Ok(false);
+    }
+    let pid: libc::pid_t = std::fs::read_to_string(pidfile)?.trim().parse().map_err(|_| io::Error::other("unreadable pidfile"))?;
+    // SAFETY: plain syscall.
+    if pid <= 1 || unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Wait for the lock to go so an `ensure` right after starts a fresh one.
+    let until = Instant::now() + Duration::from_secs(3);
+    while running_at(pidfile) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(true)
+}
+
+// ── prepare ──────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct Transport {
+    /// `wss://47000-<sbx>.sbx.platinum.dev`, no trailing slash.
+    pub base: String,
+    pub token: Secret,
+    pub secret: Secret,
+}
+
+/// A preview URL as the WebSocket base: query and trailing slashes dropped.
+pub(crate) fn ws_base(url: &str) -> String {
+    let u = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    if let Some(r) = u.strip_prefix("https://") {
+        format!("wss://{r}")
+    } else if let Some(r) = u.strip_prefix("http://") {
+        format!("ws://{r}")
+    } else {
+        u.to_string()
+    }
+}
+
+/// Root on the box: the secret (already on disk at `tmp`, root 0600) moved
+/// into place root:dev 0640; the agent started as dev unless one runs this
+/// binary. One whose binary was replaced (`/proc/<pid>/exe … (deleted)`,
+/// box setup swaps it atomically) is restarted, so a new version takes over.
+pub(crate) fn prepare_script(tmp: &str) -> String {
+    let dir = Path::new(SECRET_PATH).parent().and_then(Path::to_str).unwrap_or("/run/pt-link");
+    let bin = ptxp_api::spec::BOX_BIN;
+    let start = format!("setsid {bin} agent >>{AGENT_LOG} 2>&1 </dev/null &");
+    format!(
+        r#"set -e
+install -d -m 750 -o root -g dev {dir}
+chown root:dev {tmp} && chmod 640 {tmp} && mv -f {tmp} {SECRET_PATH}
+pidf={AGENT_PIDFILE}
+pid=$(cat "$pidf" 2>/dev/null || true)
+alive=
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  case "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" in
+    *" (deleted)") kill "$pid" 2>/dev/null || true
+      for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done ;;
+    */ptxp) alive=1 ;;
+  esac
+fi
+if [ -n "$alive" ]; then exit 0; fi
+rm -f "$pidf"
+su - dev -s /bin/sh -c {start}
+for i in $(seq 1 50); do
+  p=$(cat "$pidf" 2>/dev/null || true)
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then exit 0; fi
+  sleep 0.1
+done
+tail -n 5 {AGENT_LOG} >&2 2>/dev/null || true
+exit 1
+"#,
+        start = ptxp_api::exec::sh_quote(&start),
+    )
+}
+
+/// A fresh secret on the box (files API, then chown/chmod/mv over exec),
+/// the agent started when it is not answering, the private preview minted.
+pub async fn prepare(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Transport> {
+    use ptxp_api::{exec, sandbox, util};
+    let secret = Secret::new(util::rand_token(24));
+    // Never in a command line: the box's process list would show it.
+    let tmp = format!("/run/.pt-link-secret-{}", util::rand_hex(6));
+    let agent = async {
+        sandbox::put_file(ctx, b, &tmp, ptxp_api::Bytes::from(secret.expose().to_owned()), 0o600, false).await?;
+        // A managed process, not an exec: the box reaps whatever an exec
+        // started (setsid or not) when it answers, the agent included.
+        let r = exec::run_long(ctx, b, &prepare_script(&tmp), &|_| {}, Duration::from_secs(30)).await?;
+        if !r.ok() {
+            return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, r.tail(300)))));
+        }
+        Ok(())
+    };
+    let preview = async { anyhow::Ok(sandbox::expose(ctx, b, AGENT_PORT, PREVIEW_TTL).await?) };
+    let ((), preview) = tokio::try_join!(agent, preview)?;
+    Ok(Transport { base: ws_base(&preview.url), token: preview.token, secret })
+}
+
+// ── the session ──────────────────────────────────────────────────────────────
+
+pub(crate) enum DialError {
+    /// 401/403/404 from the preview or the agent: the transport is stale.
+    Refused(u16),
+    Other(String),
+}
+
+struct Forward {
+    local: u16,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+type PolicyFn = Arc<dyn Fn() -> LinkPolicy + Send + Sync>;
+
+/// One link to one box, without the API: tests run it against a local agent.
+pub(crate) struct Session {
+    pub label: String,
+    transport: watch::Sender<Option<Transport>>,
+    forwards: Mutex<BTreeMap<u16, Forward>>,
+    policy: PolicyFn,
+    home: PathBuf,
+    pub notify: bool,
+}
+
+pub(crate) fn log(s: &str) {
+    eprintln!("{} {s}", clock());
+}
+
+fn backoff(n: u32, base_ms: u64, cap: Duration) -> Duration {
+    Duration::from_millis(base_ms.saturating_mul(1 << n.min(10))).min(cap)
+}
+
+impl Session {
+    pub fn new(label: impl Into<String>, policy: PolicyFn, home: PathBuf, notify: bool) -> Arc<Session> {
+        Arc::new(Session { label: label.into(), transport: watch::channel(None).0, forwards: Mutex::default(), policy, home, notify })
+    }
+
+    pub fn set_transport(&self, t: Option<Transport>) {
+        self.transport.send_replace(t);
+    }
+
+    /// The transport, once there is one.
+    pub async fn current(&self) -> Transport {
+        let mut rx = self.transport.subscribe();
+        let t = rx.wait_for(Option::is_some).await.expect("sender lives in self");
+        t.clone().expect("waited for Some")
+    }
+
+    /// Drop `t` (only if it is still the current one) so the preparer makes a new one.
+    pub fn invalidate(&self, t: &Transport) {
+        self.transport.send_if_modified(|cur| {
+            if cur.as_ref().is_some_and(|c| c.secret == t.secret) {
+                *cur = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn port_map(&self) -> PortMap {
+        self.forwards.lock().unwrap().iter().map(|(b, f)| (*b, f.local)).collect()
+    }
+
+    pub async fn dial(&self, t: &Transport, path: &str) -> Result<Ws, DialError> {
+        use tokio_tungstenite::tungstenite::Error as E;
+        let mut req = format!("{}{path}", t.base).into_client_request().map_err(|e| DialError::Other(e.to_string()))?;
+        let h = req.headers_mut();
+        for (k, v) in [(PREVIEW_TOKEN_HEADER, &t.token), (SECRET_HEADER, &t.secret)] {
+            if !v.expose().is_empty() {
+                h.insert(k, HeaderValue::from_str(v.expose()).map_err(|_| DialError::Other("a header that is not text".into()))?);
+            }
+        }
+        if !t.secret.expose().is_empty() {
+            let p = format!("{SECRET_PROTOCOL}{}", t.secret.expose());
+            h.insert("sec-websocket-protocol", HeaderValue::from_str(&p).map_err(|_| DialError::Other("a secret that is not a token".into()))?);
+        }
+        match tokio::time::timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), true)).await {
+            Err(_) => Err(DialError::Other(format!("{path}: timed out"))),
+            Ok(Ok((ws, _))) => Ok(ws),
+            Ok(Err(E::Http(r))) if matches!(r.status().as_u16(), 401 | 403 | 404) => Err(DialError::Refused(r.status().as_u16())),
+            Ok(Err(E::Http(r))) => Err(DialError::Other(format!("{path}: {}", r.status()))),
+            Ok(Err(e)) => Err(DialError::Other(format!("{path}: {e}"))),
+        }
+    }
+
+    /// `/ports` and `/link`, each reconnecting on its own.
+    pub fn spawn_channels(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        ["/ports", "/link"].into_iter().map(|p| tokio::spawn(self.clone().channel(p))).collect()
+    }
+
+    async fn channel(self: Arc<Self>, path: &'static str) {
+        let mut fails = 0u32;
+        loop {
+            let t = self.current().await;
+            match self.dial(&t, path).await {
+                Ok(ws) => {
+                    fails = 0;
+                    log(&format!("{path} connected"));
+                    let why = self.drive(path, ws).await;
+                    log(&format!("{path} disconnected: {why}"));
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                Err(DialError::Refused(code)) => {
+                    log(&format!("{path}: {code}, preparing the link again"));
+                    self.invalidate(&t);
+                    fails += 1;
+                    tokio::time::sleep(backoff(fails, 250, Duration::from_secs(5))).await;
+                }
+                Err(DialError::Other(e)) => {
+                    fails += 1;
+                    log(&format!("link: {e}"));
+                    // An agent that died answers 502 through the preview: after
+                    // a few misses, prepare again (which restarts it).
+                    if fails.is_multiple_of(3) {
+                        self.invalidate(&t);
+                    }
+                    tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
+                }
+            }
+        }
+    }
+
+    /// One connection until it drops; pings keep proxies from idling it out.
+    async fn drive(self: &Arc<Self>, path: &str, ws: Ws) -> String {
+        let (mut tx, mut rx) = ws.split();
+        let (out, mut queue) = mpsc::unbounded_channel::<Message>();
+        let mut ping = tokio::time::interval(PING_EVERY);
+        ping.tick().await;
+        let mut last = Instant::now();
+        loop {
+            tokio::select! {
+                m = rx.next() => {
+                    let m = match m {
+                        None => return "closed".into(),
+                        Some(Err(e)) => return e.to_string(),
+                        Some(Ok(m)) => m,
+                    };
+                    last = Instant::now();
+                    let text = match m {
+                        Message::Text(t) => t.to_string(),
+                        Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Message::Close(f) => return f.map(|f| format!("{} {}", f.code, f.reason)).unwrap_or_else(|| "closed".into()),
+                        _ => continue,
+                    };
+                    if path == "/ports" {
+                        if let Ok(ports) = serde_json::from_str::<Vec<u16>>(&text) {
+                            self.on_ports(ports).await;
+                        }
+                    } else {
+                        self.on_request(text, out.clone());
+                    }
+                }
+                Some(m) = queue.recv() => {
+                    if let Err(e) = tx.send(m).await {
+                        return e.to_string();
+                    }
+                }
+                _ = ping.tick() => {
+                    if last.elapsed() > IDLE_LIMIT {
+                        return "no answer to pings".into();
+                    }
+                    if let Err(e) = tx.send(Message::Ping(Vec::new().into())).await {
+                        return e.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>) {
+        let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
+        tokio::spawn(async move {
+            let res = match serde_json::from_str::<Request>(&text) {
+                Ok(q) => match answer::answer(&policy, &q, &ports, &home).await {
+                    Ok(v) => Response::ok(q.id, v),
+                    Err(e) => Response::err(q.id, e),
+                },
+                // A newer box asking for something this ptxp does not know.
+                Err(_) => {
+                    let id = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("id")?.as_u64()).unwrap_or(0);
+                    Response::err(id, "this computer's ptxp does not know that request: update ptxp here")
+                }
+            };
+            if let Ok(s) = serde_json::to_string(&res) {
+                let _ = out.send(Message::Text(s.into()));
+            }
+        });
+    }
+
+    /// Bind what is new, unbind what closed, one notification for the batch.
+    pub async fn on_ports(self: &Arc<Self>, want: Vec<u16>) {
+        let want: std::collections::BTreeSet<u16> = want.into_iter().filter(|p| !super::protocol::not_forwarded(*p)).collect();
+        let (new, gone): (Vec<u16>, Vec<u16>) = {
+            let f = self.forwards.lock().unwrap();
+            (want.iter().filter(|p| !f.contains_key(p)).copied().collect(), f.keys().filter(|p| !want.contains(p)).copied().collect())
+        };
+        for p in gone {
+            if let Some(f) = self.forwards.lock().unwrap().remove(&p) {
+                f.tasks.iter().for_each(JoinHandle::abort);
+                log(&format!("stopped forwarding box port {p}"));
+            }
+        }
+        let mut ready = Vec::new();
+        for p in new {
+            let Some((local, listeners)) = bind_local(p).await else {
+                log(&format!("box port {p}: no free port here from {p} to {}", p.saturating_add(PORT_TRIES - 1)));
+                continue;
+            };
+            let tasks = listeners.into_iter().map(|l| tokio::spawn(self.clone().accept(l, p))).collect();
+            self.forwards.lock().unwrap().insert(p, Forward { local, tasks });
+            let s = if local == p { format!("localhost:{local}") } else { format!("localhost:{local} (box port {p}; {p} is busy here)") };
+            log(&format!("forwarding {s}"));
+            ready.push(s);
+        }
+        if self.notify && !ready.is_empty() {
+            let body = if ready.len() == 1 { format!("{} is ready", ready[0]) } else { format!("{} are ready", ready.join(", ")) };
+            answer::notify(&format!("Platinum · {}", self.label), &body);
+        }
+    }
+
+    async fn accept(self: Arc<Self>, l: TcpListener, box_port: u16) {
+        loop {
+            let Ok((sock, _)) = l.accept().await else {
+                // Out of fds and the like: do not spin.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let _ = sock.set_nodelay(true);
+            tokio::spawn(self.clone().tunnel(sock, box_port));
+        }
+    }
+
+    /// Bytes read before the WebSocket opens wait in the socket: nothing is lost.
+    async fn tunnel(self: Arc<Self>, sock: TcpStream, box_port: u16) {
+        let Ok(t) = tokio::time::timeout(Duration::from_secs(30), self.current()).await else { return };
+        match self.dial(&t, &format!("/tcp?port={box_port}")).await {
+            Ok(ws) => tunnel::pump(ws, sock).await,
+            Err(DialError::Refused(_)) => self.invalidate(&t),
+            Err(DialError::Other(_)) => {}
+        }
+    }
+
+    pub fn stop_all(&self) {
+        for (_, f) in std::mem::take(&mut *self.forwards.lock().unwrap()) {
+            f.tasks.iter().for_each(JoinHandle::abort);
+        }
+    }
+}
+
+/// `addr` bound and listening. SO_REUSEADDR so a port we just let go (its
+/// connections in TIME_WAIT) binds again; [`busy`] keeps it from shadowing.
+fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    let s = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    s.set_reuseaddr(true)?;
+    s.bind(addr)?;
+    s.listen(1024)
+}
+
+/// Something here answers on `port` already (a wildcard listener included,
+/// which macOS would otherwise let a 127.0.0.1 bind shadow).
+async fn busy(port: u16) -> bool {
+    for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+        let c = TcpStream::connect(SocketAddr::new(ip, port));
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(200), c).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// The box's port here on 127.0.0.1 and ::1, the same port when free, else
+/// the next one free on both (20 tries). No IPv6 loopback: 127.0.0.1 alone.
+pub(crate) async fn bind_local(box_port: u16) -> Option<(u16, Vec<TcpListener>)> {
+    for i in 0..PORT_TRIES {
+        let Some(p) = box_port.checked_add(i) else { break };
+        if busy(p).await {
+            continue;
+        }
+        let Ok(v4) = listen(SocketAddr::from((Ipv4Addr::LOCALHOST, p))) else { continue };
+        match listen(SocketAddr::from((Ipv6Addr::LOCALHOST, p))) {
+            Ok(v6) => return Some((p, vec![v4, v6])),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(_) => return Some((p, vec![v4])),
+        }
+    }
+    None
+}
+
+// ── run ──────────────────────────────────────────────────────────────────────
+
+/// Run until killed: write the pidfile, keep /ports and /link connected
+/// (each reconnects on its own with backoff; a 401/403/404 re-prepares),
+/// bind every box port on 127.0.0.1 and ::1 (same port, else the next
+/// free one, 20 tries) with a notification, unbind ports that close.
+///
+/// A box that went to sleep is not woken (that would keep it up forever):
+/// the daemon waits for it to run again (the next attach wakes it). A
+/// deleted box ends the daemon.
+pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
+    let Some(_lock) = Pidlock::acquire(&ptxp_api::paths::link_pid(&b.name))? else {
+        log(&format!("the link to {} is already running", b.name));
+        return Ok(());
+    };
+    let home = ptxp_api::paths::home();
+    let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
+    log(&format!("link to {} ({})", b.name, b.id));
+    let channels = s.spawn_channels();
+
+    let id = b.id.clone();
+    let preparer = async {
+        let mut rx = s.transport.subscribe();
+        let mut waiting_for: Option<BoxState> = None;
+        loop {
+            let _ = rx.wait_for(Option::is_none).await;
+            let mut tries = 0u32;
+            loop {
+                let b = match boxes::get(ctx, &id).await {
+                    Err(e) if e.is_not_found() => return anyhow::Ok(()),
+                    Err(e) => {
+                        log(&format!("link: {e}"));
+                        tries += 1;
+                        tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                        continue;
+                    }
+                    Ok(b) if b.state.is_dead() => return Ok(()),
+                    Ok(b) if b.state != BoxState::Running => {
+                        if waiting_for.as_ref() != Some(&b.state) {
+                            log(&format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));
+                            waiting_for = Some(b.state.clone());
+                        }
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        continue;
+                    }
+                    Ok(b) => b,
+                };
+                waiting_for = None;
+                let started = Instant::now();
+                match prepare(ctx, &b).await {
+                    Ok(t) => {
+                        log(&format!("prepared in {} ms", started.elapsed().as_millis()));
+                        s.set_transport(Some(t));
+                        break;
+                    }
+                    Err(e) => {
+                        log(&format!("link: {e:#}"));
+                        tries += 1;
+                        tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                    }
+                }
+            }
+        }
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let gone = tokio::select! {
+        r = preparer => { r?; true }
+        _ = term.recv() => false,
+        _ = tokio::signal::ctrl_c() => false,
+        _ = async { loop { hup.recv().await; } } => false,
+    };
+    if gone {
+        log(&format!("{} is gone: the link stops", b.name));
+    }
+    channels.iter().for_each(JoinHandle::abort);
+    s.stop_all();
+    Ok(())
+}

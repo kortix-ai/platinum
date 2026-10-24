@@ -203,7 +203,7 @@ within one tick of any wait.
    `/etc/pt-experience/box`;
 2. when the version differs: `setup::linux_binary(target)` — `PTXP_LINUX_BIN`
    (a file), else `PTXP_LINUX_BIN_DIR/ptxp-<target>` (e.g. `ptxp/dist`), else
-   `<PTXP_RELEASE_BASE or https://platinum.dev/ptxp/releases>/<version>/ptxp-<target>.tar.gz`
+   `<PTXP_RELEASE_BASE or PTXP_DOWNLOAD_BASE or https://platinum.dev/ptxp/releases>/ptxp-v<version>/ptxp-<target>.tar.gz`
    with its `.sha256` checked — then `PUT /v1/sandboxes/:id/files/atomic?path=/usr/local/bin/ptxp&mode=0755`.
    Atomic (temp file + rename) because a running `ptxp agent` would make an
    in-place write fail with ETXTBSY. The binary is < 16 MiB;
@@ -214,6 +214,37 @@ Onboarding also writes the box's own `~/.config/platinum/{config.toml,credential
 (a new scoped API key, 0600) and the skill into the home volume, so `ptxp` on
 every box is signed in. On the box, `BROWSER` and `xdg-open` are
 `ptxp local open`.
+
+## Releases
+
+A release is the GitHub release of tag `ptxp-v<version>` (the
+`[workspace.package]` version), built by `.github/workflows/ptxp-release.yml`
+with `release.sh` (cargo-zigbuild: every target from one Linux guest, the
+macOS ones ad-hoc signed by zig's linker) and packaged by `package.sh`:
+
+```text
+<base>/ptxp-v<version>/ptxp-<target>.tar.gz          one file, `ptxp` (0755), at the root
+<base>/ptxp-v<version>/ptxp-<target>.tar.gz.sha256
+<base>/ptxp-v<version>/SHA256SUMS                    `<sha256>  ptxp-<target>.tar.gz` per target
+targets: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+```
+
+`<base>` is `https://github.com/kortix-ai/platinum/releases/download`, or a
+mirror of the same layout (`PTXP_DOWNLOAD_BASE`), which names its newest
+version in `<base>/latest`. On GitHub the newest is the first non-prerelease
+`ptxp-v*` in the releases listing; releases are created `--latest=false`.
+
+`install.sh` (served at `platinum.dev/ptxp/install.sh` by
+`apps/web/app/ptxp/install.sh/route.ts`, prerendered from this file): detect
+the target (Rosetta → arm64), resolve the version, fetch the archive and
+`SHA256SUMS` in parallel, check the hash, unpack, run the new binary's
+`--version` from a staging file beside the target, rename it over
+`~/.local/bin/ptxp` (`PTXP_INSTALL_DIR`), print PATH advice (never edits an rc
+file). `--version`, `--force`, `--uninstall` (runs `ptxp hook uninstall` first
+when an rc file holds the hook; keeps `~/.config/platinum`). Its renderer is
+the field above in awk, 120 ms a frame; `--dump-field <width> <frame>` prints
+one frame as `chars<TAB>tones` (tone letters S D F A, `.` blank) for a parity
+test against `brand::field`. `test-install.sh` runs it against fake releases.
 
 ## Commands
 
@@ -319,3 +350,21 @@ Fixed in the port (the prototype got these wrong):
     two files): one upload for all kinds. [move]
 23. The scan probed gh with `gh auth status` (a GitHub round trip): use the
     local `gh auth token` exit status. [move]
+
+Found live while integrating the Rust binary:
+
+24. The box reaps everything an exec started when the exec answers,
+    `setsid … &` included: the link agent, dockerd, the context watcher and
+    reopened tmux sessions start as managed processes (`exec::spawn`,
+    `run_long`), and `setsid` goes outside `runuser` (runuser forwards the
+    group's SIGHUP to its child). [api, link, bin]
+25. The preview proxy forwards only an allowlist of headers on a WebSocket
+    upgrade (cookie, origin, sec-websocket-protocol, …): `x-pt-link-secret`
+    never reached the agent (101, then close 1011). The secret also rides as
+    the subprotocol `ptxp-link.<secret>`, echoed in the agent's 101. [link]
+26. A template its boxes use cannot be deleted, and a build under its name
+    answers with the existing one: one template per image rev
+    (`pt-experience-3`), so a rebuild never strands a box. [api, bin]
+27. Sandbox names are unique per org: the first `ptxp save` boots the box on
+    the machine volume under a temporary name and renames it once the old
+    box is gone. [bin]

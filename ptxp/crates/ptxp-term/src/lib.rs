@@ -3,25 +3,42 @@
 //!
 //! The same transport as the dashboard's Tabs: raw bytes over the
 //! `/terminal` WebSocket, one hop. The PTY is sized from the guest side
-//! (`stty` before tmux starts, then `tmux resize-window` over exec on every
-//! SIGWINCH, debounced), so a resize never injects bytes into the stream.
+//! (`stty` before tmux starts, then `stty` on tmux's tty and `tmux
+//! resize-window` over exec on every SIGWINCH, debounced), so a resize never
+//! injects bytes into the stream.
 //!
 //! Each window is a tmux session `tab-<id>` owned by dev. A dropped
 //! connection reconnects to the same session; closing the window (SIGHUP)
 //! ends it, like a local terminal; `--keep` leaves it for `--tab`.
-#![allow(unused_variables, dead_code)] // skeleton: remove once implemented
 
-use ptxp_api::boxes::DevBox;
-use ptxp_api::Ctx;
+use ptxp_api::boxes::{self, BoxState, DevBox};
+use ptxp_api::{cache, exec, sandbox, ws, ApiError, Ctx};
+use std::time::Duration;
+
+mod reveal;
+mod session;
+
+pub mod hook;
+pub mod raw;
+
+pub use reveal::Reveal;
+pub use session::Timings;
 
 /// tmux on the box, on dev's socket (uid 1000).
 pub const TMUX: &str = "tmux -S /tmp/tmux-1000/default";
-/// tmux takes the screen with this; the bytes before it are the init line's echo.
+/// A program taking the alternate screen. tmux itself never sends it (the
+/// box's tmux.conf has `smcup@`), so [`READY`] is what normally ends the hold.
 pub const ALT_SCREEN_ON: &[u8] = b"\x1b[?1049h";
+/// The init line prints `ESC _ptxp;<tty> ESC \` right before `exec su`: the
+/// end of the echo, and the tty tmux's client will run on (for resizes). The
+/// echoed line shows only the printf's source text, never these bytes.
+pub const READY: &[u8] = b"\x1b_ptxp;";
 /// Coalesce SIGWINCH bursts (a window drag) into one resize exec.
 pub const RESIZE_DEBOUNCE_MS: u64 = 120;
 /// Reconnect attempts before giving up (backoff 300 ms × n, cap 5 s).
 pub const MAX_RECONNECTS: u32 = 30;
+/// Output held while waiting for [`READY`] before showing it anyway.
+pub const REVEAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default)]
 pub struct AttachOpts {
@@ -39,165 +56,241 @@ pub struct AttachOpts {
 /// Wakes a sleeping box, remembers it in the box cache, and restores the
 /// terminal on every path (panic included: see [`raw::install_panic_restore`]).
 /// A cached box that never connects is looked up once, woken, and retried.
+///
+/// 0: the session ended, was detached, or the window closed. 130: Ctrl-C
+/// before the box answered (the hook then stays local). A failure the user
+/// should read is a `CliError` (e.g. "lost main", hint `ptxp attach main --tab …`).
 pub async fn attach(ctx: &Ctx, b: DevBox, opts: AttachOpts) -> anyhow::Result<i32> {
-    todo!()
+    raw::install_panic_restore();
+    let session = session_name(opts.tab.as_deref());
+    let mut b = b;
+    if b.state != BoxState::Running {
+        let note = !opts.quiet && raw::is_tty(2);
+        if note {
+            eprint!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("waking {}…", b.name)));
+        }
+        let woke = boxes::wake(ctx, b).await;
+        if note {
+            eprint!("\r\x1b[K");
+        }
+        b = woke?;
+    }
+    cache::remember(&b);
+    if !opts.quiet {
+        eprintln!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("⬡ {} · {session}", b.name)));
+    }
+    let remote = ApiRemote { ctx, connect_timeout: if opts.from_hook { HOOK_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT } };
+    let term = session::Term::stdio()?;
+    session::run(&remote, b, &session, &opts, term, session::Tuning::default()).await
+}
+
+/// TCP + TLS + upgrade. A new window with no network falls back to the local
+/// shell after [`HOOK_CONNECT_TIMEOUT`] (Ctrl-C does it at once).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The timings of the last [`attach`] in this process (for metrics events).
+pub fn last_timings() -> Option<Timings> {
+    session::last_timings()
 }
 
 /// 6 hex chars.
 pub fn new_tab_id() -> String {
-    todo!()
+    let mut b = [0u8; 3];
+    if getrandom::fill(&mut b).is_err() {
+        // No entropy source: the clock is unique enough for a tab name.
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        b = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// `tab-<id>`, `[A-Za-z0-9_-]` only; a new id when `tab` is None.
+/// `tab-<id>`, `[A-Za-z0-9_-]` only; a new id when `tab` is None (or empty once cleaned).
 pub fn session_name(tab: Option<&str>) -> String {
-    todo!()
+    let id: String = tab
+        .map(|t| t.strip_prefix("tab-").unwrap_or(t))
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    format!("tab-{}", if id.is_empty() { new_tab_id() } else { id })
 }
 
-/// The first line sent on the socket: TERM, the PTY size, then
-/// `exec su - dev -c "tmux new-session -A -s <session> …"`.
+/// The first line sent on the socket, typed into the box's root `bash -l`:
+/// TERM; the PTY size, no echo and no signals (keys typed while tmux starts
+/// can neither show twice nor ^C the startup); [`READY`] with the tty; then
+/// `exec su - dev -c "tmux -u new-session -A -s <session> …"` (`-u`: UTF-8
+/// whatever the box's locale says).
 pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
-    todo!()
+    format!(
+        "export TERM=xterm-256color; stty cols {cols} rows {rows} -echo -icanon -isig -ixon 2>/dev/null; \
+         printf '\\033_ptxp;%s\\033\\\\' \"$(tty)\"; \
+         exec su - dev -c \"tmux -u new-session -A -s {session} \\; set -g status off \\; set -w window-size manual \\; resize-window -x {cols} -y {rows}\"\n"
+    )
+}
+
+/// `stty` on the tmux client's tty (else on every client of `session`), then
+/// `resize-window`. Without the stty the client keeps the old size and clips
+/// the window (the TS prototype only ran resize-window: a wider window drew
+/// its old width).
+pub fn resize_script(session: &str, cols: u16, rows: u16, tty: Option<&str>) -> String {
+    let stty = match tty.filter(|t| is_pts(t)) {
+        Some(t) => format!("stty -F {t} cols {cols} rows {rows} 2>/dev/null; "),
+        None => format!(
+            "for t in $({TMUX} list-clients -t {session} -F '#{{client_tty}}' 2>/dev/null); do stty -F \"$t\" cols {cols} rows {rows} 2>/dev/null; done; "
+        ),
+    };
+    format!("{stty}{TMUX} resize-window -t {session} -x {cols} -y {rows} 2>/dev/null; true")
+}
+
+pub fn kill_script(session: &str) -> String {
+    format!("{TMUX} kill-session -t {session} 2>/dev/null; true")
+}
+
+/// Prints `yes` while `session` exists.
+pub fn has_session_script(session: &str) -> String {
+    format!("{TMUX} has-session -t {session} 2>/dev/null && echo yes || echo no")
+}
+
+pub fn list_script() -> String {
+    format!("{TMUX} ls -F '#{{session_name}}' 2>/dev/null || true")
+}
+
+/// `/dev/pts/<n>`: the only thing [`READY`] may put into a script.
+fn is_pts(t: &str) -> bool {
+    t.strip_prefix("/dev/pts/").is_some_and(|n| !n.is_empty() && n.len() < 8 && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// The `tab-*` sessions in `ls` output.
+pub fn parse_tabs(stdout: &str) -> Vec<String> {
+    stdout.lines().map(str::trim).filter(|s| s.starts_with("tab-")).map(String::from).collect()
 }
 
 /// The `tab-*` sessions running on the box.
 pub async fn list_tabs(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<String>> {
-    todo!()
+    let r = exec::exec(ctx, b, &list_script(), Duration::from_secs(15)).await?;
+    Ok(parse_tabs(&r.stdout))
 }
 
-/// `tmux resize-window` for `session` (best effort).
+/// `stty` + `tmux resize-window` for `session` (best effort).
 pub async fn resize(ctx: &Ctx, b: &DevBox, session: &str, cols: u16, rows: u16) {
-    todo!()
+    let _ = exec::exec(ctx, b, &resize_script(session, cols, rows, None), EXEC_TIMEOUT).await;
 }
 
 /// `tmux kill-session` (closing the window ends its session).
 pub async fn kill(ctx: &Ctx, b: &DevBox, session: &str) {
-    todo!()
+    let _ = exec::exec(ctx, b, &kill_script(session), EXEC_TIMEOUT).await;
 }
 
-/// Hides the init line's echo: holds output until tmux takes the screen
-/// ([`ALT_SCREEN_ON`]) or the reveal timeout passes, then passes everything.
-#[derive(Debug, Default)]
-pub struct Reveal {
-    held: Vec<u8>,
-    open: bool,
+/// The platform, as a session sees it.
+struct ApiRemote<'a> {
+    ctx: &'a Ctx,
+    connect_timeout: Duration,
 }
 
-impl Reveal {
-    pub fn new() -> Reveal {
-        Reveal::default()
+impl session::Remote for ApiRemote<'_> {
+    async fn connect(&self, b: &DevBox) -> Result<ws::Ws, ApiError> {
+        let url = sandbox::terminal_ws_url(self.ctx, b);
+        let auth = format!("Bearer {}", self.ctx.client.token().expose());
+        ws::connect(&url, &[("authorization", auth.as_str())], self.connect_timeout).await
     }
-    /// Bytes to write now (from the alt-screen sequence on, once seen).
-    pub fn push(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        todo!()
+    async fn exec(&self, b: &DevBox, script: String) -> Option<String> {
+        exec::exec(self.ctx, b, &script, EXEC_TIMEOUT).await.ok().filter(|r| r.ok()).map(|r| r.stdout)
     }
-    /// The timeout passed: everything held, and pass-through from now on.
-    pub fn flush(&mut self) -> Vec<u8> {
-        todo!()
+    async fn lookup(&self, b: &DevBox) -> anyhow::Result<DevBox> {
+        let cur = boxes::get(self.ctx, &b.id).await?;
+        if cur.state == BoxState::Running {
+            return Ok(cur);
+        }
+        boxes::wake(self.ctx, cur).await
     }
-    pub fn is_open(&self) -> bool {
-        self.open
+    fn remember(&self, b: &DevBox) {
+        cache::remember(b);
+    }
+    fn forget(&self, b: &DevBox) {
+        cache::forget(&b.name);
+    }
+    fn dim(&self, s: &str) -> String {
+        ptxp_ui::paint(ptxp_ui::Tone::Dim, s).to_string()
     }
 }
 
-/// The local terminal.
-pub mod raw {
-    use std::io;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// Raw mode until dropped: restores the saved termios, SGR reset, cursor shown.
-    pub struct RawGuard {
-        _private: (),
+    #[test]
+    fn session_names_are_clean() {
+        assert_eq!(session_name(Some("abc123")), "tab-abc123");
+        assert_eq!(session_name(Some("tab-abc123")), "tab-abc123");
+        assert_eq!(session_name(Some("tab-tab-x")), "tab-tab-x");
+        assert_eq!(session_name(Some("a b;$(rm -rf /)")), "tab-abrm-rf");
+        let fresh = session_name(None);
+        assert!(fresh.starts_with("tab-") && fresh.len() == 10, "{fresh}");
+        assert_eq!(session_name(Some(";;")).len(), 10);
     }
 
-    impl RawGuard {
-        pub fn enter() -> io::Result<RawGuard> {
-            todo!()
+    #[test]
+    fn tab_ids_are_six_hex() {
+        let a = new_tab_id();
+        assert_eq!(a.len(), 6);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!((0..20).map(|_| new_tab_id()).any(|b| b != a));
+    }
+
+    #[test]
+    fn init_line_sizes_hides_and_marks() {
+        let l = init_line("tab-abc", 120, 40);
+        assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
+        assert!(l.contains("stty cols 120 rows 40 -echo -icanon -isig -ixon"));
+        assert!(l.contains("tmux -u new-session -A -s tab-abc"));
+        assert!(l.contains("resize-window -x 120 -y 40"));
+        assert!(l.contains("exec su - dev -c"));
+        // The echo of the line never contains the marker's bytes.
+        assert!(!l.as_bytes().windows(READY.len()).any(|w| w == READY));
+        assert!(!l.contains('\x1b'));
+    }
+
+    /// The line is valid bash, and running it prints exactly the marker (with
+    /// the stty/su/tmux parts stubbed out).
+    #[test]
+    fn init_line_runs_in_bash() {
+        let l = init_line("tab-x", 80, 24);
+        let stubbed = format!("stty() {{ :; }}; tty() {{ echo /dev/pts/7; }}; su() {{ echo \"su:$*\"; }}; {}", l.replacen("exec su", "su", 1));
+        let Ok(out) = std::process::Command::new("bash").arg("--norc").arg("-c").arg(&stubbed).output() else { return };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let o = out.stdout;
+        assert!(o.starts_with(b"\x1b_ptxp;/dev/pts/7\x1b\\"), "{:?}", String::from_utf8_lossy(&o));
+        let rest = String::from_utf8_lossy(&o[READY.len() + 12..]).to_string();
+        assert_eq!(rest.trim(), "su:- dev -c tmux -u new-session -A -s tab-x \\; set -g status off \\; set -w window-size manual \\; resize-window -x 80 -y 24");
+    }
+
+    #[test]
+    fn resize_targets_the_known_tty_only() {
+        let s = resize_script("tab-a", 100, 30, Some("/dev/pts/3"));
+        assert!(s.starts_with("stty -F /dev/pts/3 cols 100 rows 30"));
+        assert!(s.contains("resize-window -t tab-a -x 100 -y 30"));
+        assert!(!s.contains("list-clients"));
+        // Anything but a pts path never reaches the script.
+        for bad in ["/dev/pts/3; rm -rf /", "/etc/passwd", "/dev/pts/", "not a tty"] {
+            let s = resize_script("tab-a", 100, 30, Some(bad));
+            assert!(s.contains("list-clients -t tab-a") && !s.contains(bad), "{s}");
+        }
+        assert!(resize_script("tab-a", 1, 1, None).contains("for t in"));
+    }
+
+    #[test]
+    fn scripts_are_valid_sh() {
+        for s in [resize_script("tab-a", 10, 10, Some("/dev/pts/1")), resize_script("tab-a", 10, 10, None), kill_script("tab-a"), has_session_script("tab-a"), list_script()] {
+            let Ok(out) = std::process::Command::new("sh").arg("-n").arg("-c").arg(&s).output() else { return };
+            assert!(out.status.success(), "{s}: {}", String::from_utf8_lossy(&out.stderr));
         }
     }
 
-    impl Drop for RawGuard {
-        fn drop(&mut self) {}
-    }
-
-    /// The release build aborts on panic (no Drop): this hook restores the
-    /// terminal first, then runs the previous hook.
-    pub fn install_panic_restore() {
-        todo!()
-    }
-
-    /// (cols, rows) of the terminal on stdout, at least 2×2 (80×24 unknown).
-    pub fn size() -> (u16, u16) {
-        todo!()
-    }
-}
-
-/// The shell hook: new terminal windows open on the box. A guarded block in
-/// `~/.zshrc` (and `~/.bashrc` when bash is the login shell) that costs one
-/// `[[ ]]` when it does not apply and can never lock the user out: any
-/// failure, Ctrl-C while connecting, or no network falls through to the
-/// local shell.
-pub mod hook {
-    use std::io;
-    use std::path::{Path, PathBuf};
-
-    pub const BEGIN: &str = "# >>> platinum experience >>>";
-    pub const END: &str = "# <<< platinum experience <<<";
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Shell {
-        Zsh,
-        Bash,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-    #[serde(rename_all = "lowercase")]
-    pub enum HookState {
-        On,
-        Off,
-        Absent,
-    }
-
-    /// The block. Skips: non-interactive, `PT_LOCAL`, `PT_INSIDE`, SSH, tmux,
-    /// Claude Code / Codex subshells, Emacs, JetBrains, VS Code/Cursor,
-    /// `SHLVL > 1`, `hook-off`, no `ptxp` on PATH. Runs `ptxp attach --from-hook`
-    /// and `exit`s only when it succeeded.
-    pub fn block(shell: Shell) -> String {
-        todo!()
-    }
-
-    /// `text` without any block (and the blank line before it).
-    pub fn strip(text: &str) -> String {
-        todo!()
-    }
-
-    /// `.zshrc` always; `.bashrc` too when `shell_env` ($SHELL) ends in bash.
-    pub fn rc_files(home: &Path, shell_env: &str) -> Vec<(PathBuf, Shell)> {
-        todo!()
-    }
-
-    /// The block at the END of each rc file (after anything that sets PATH),
-    /// replacing an older one; clears `hook-off`. The files written.
-    pub fn install_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
-        todo!()
-    }
-    pub fn uninstall_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
-        todo!()
-    }
-    pub fn state_in(home: &Path, shell_env: &str) -> HookState {
-        todo!()
-    }
-
-    /// [`install_in`] on `$HOME` and `$SHELL`.
-    pub fn install() -> io::Result<Vec<PathBuf>> {
-        todo!()
-    }
-    pub fn uninstall() -> io::Result<Vec<PathBuf>> {
-        todo!()
-    }
-    pub fn state() -> HookState {
-        todo!()
-    }
-    /// `ptxp hook on|off`: removes or creates `~/.config/platinum/hook-off`.
-    pub fn set_enabled(on: bool) -> io::Result<()> {
-        todo!()
+    #[test]
+    fn tabs_parse() {
+        assert_eq!(parse_tabs("tab-a\nmain\n tab-b \n\n"), vec!["tab-a", "tab-b"]);
+        assert!(parse_tabs("").is_empty());
     }
 }

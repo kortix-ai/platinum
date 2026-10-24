@@ -8,6 +8,7 @@ members = [
   "crates/ptxp-term",
   "crates/ptxp-link",
   "crates/ptxp-move",
+  "crates/ptxp-metrics",
   "crates/ptxp",
 ]
 
@@ -28,6 +29,7 @@ ptxp-api = { path = "crates/ptxp-api" }
 ptxp-term = { path = "crates/ptxp-term" }
 ptxp-link = { path = "crates/ptxp-link" }
 ptxp-move = { path = "crates/ptxp-move" }
+ptxp-metrics = { path = "crates/ptxp-metrics" }
 
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync", "fs", "process"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }

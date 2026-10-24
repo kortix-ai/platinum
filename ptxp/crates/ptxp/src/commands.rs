@@ -1,0 +1,1555 @@
+//! One fn per command; [`run`] dispatches the networked ones on the one
+//! runtime, [`run_local`] the rest with no runtime and no token.
+
+use crate::cli::*;
+use crate::onboard::{self, OnboardOpts};
+use crate::output::{json, out, Output};
+use crate::ui::{short, Ui};
+use crate::{doctor, image, machine, setup, skill};
+use anyhow::Context as _;
+use ptxp_api::boxes::{self, DevBox};
+use ptxp_api::config::{self, Lane, Overrides};
+use ptxp_api::{auth, cache, exec, spec, CliError, Ctx, Value};
+use ptxp_move::kinds::HistoryWindow;
+use ptxp_move::KindId;
+use ptxp_ui::{paint, Step, Table, Tone};
+use serde_json::json;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+// ── context ──────────────────────────────────────────────────────────────────
+
+pub fn overrides(g: &Global) -> anyhow::Result<Overrides> {
+    let lane = match g.lane.as_deref() {
+        Some(l) => Some(Lane::parse(l).ok_or_else(|| CliError::new(format!("{l:?} is not a lane")).hint("--lane dev|staging|prod").code(2))?),
+        None => None,
+    };
+    Ok(Overrides { profile: g.profile.clone(), api_url: g.api_url.clone(), lane })
+}
+
+/// The signed-in context, timing every call into the metrics log.
+pub fn ctx(g: &Global) -> anyhow::Result<Ctx> {
+    let ctx = Ctx::from_env(&overrides(g)?)?;
+    Ok(instrument(ctx))
+}
+
+pub fn instrument(ctx: Ctx) -> Ctx {
+    let mut c = ptxp_metrics::Context::for_api(ctx.client.api_url(), ctx.region());
+    if let Some(l) = ctx.settings.lane() {
+        c.lane = Some(l.as_str().into());
+    }
+    ptxp_metrics::set_context(c);
+    match ptxp_metrics::api::api_recorder() {
+        Some(r) => ctx.with_recorder(r),
+        None => ctx,
+    }
+}
+
+fn silent(g: &Global) -> bool {
+    g.output == Output::Json || g.quiet
+}
+
+/// Tables on stdout: colored only when stdout is a terminal.
+fn out_caps() -> ptxp_ui::Caps {
+    let c = *ptxp_ui::caps();
+    if ptxp_term::raw::is_tty(1) {
+        c
+    } else {
+        ptxp_ui::Caps::plain().at_width(c.width)
+    }
+}
+
+/// The JSON a box is in every command's output (the TS CLI's keys).
+pub fn pub_box(b: &DevBox) -> Value {
+    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region })
+}
+
+pub fn box_table(boxes: &[DevBox]) -> String {
+    let mut t = Table::new(["name", "state", "size", "region", "id"]);
+    for b in boxes {
+        t.row([b.name.clone(), b.state.to_string(), b.size_label(), b.region.clone().unwrap_or_default(), b.id.clone()]);
+    }
+    nl(t.render(&out_caps()))
+}
+
+/// A rendered table ends its last row.
+fn nl(mut s: String) -> String {
+    if !s.is_empty() && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+fn history(s: &Option<String>) -> anyhow::Result<Option<HistoryWindow>> {
+    match s {
+        None => Ok(None),
+        Some(v) => HistoryWindow::parse(v).map(Some).ok_or_else(|| CliError::new("--history is a number of days, all, or none").code(2).into()),
+    }
+}
+
+fn kinds(v: &[String]) -> anyhow::Result<Vec<KindId>> {
+    v.iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| KindId::parse(s.trim()).ok_or_else(|| CliError::new(format!("{s:?} is not a kind")).hint("ptxp scan   (lists them)").code(2).into()))
+        .collect()
+}
+
+fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
+    if silent(g) {
+        return;
+    }
+    let mut s = Step::ok(label).detail(detail);
+    if let Some(t) = took {
+        s = s.took(t);
+    }
+    let _ = ptxp_ui::eprintln_above(&s.render(ptxp_ui::caps(), 20));
+}
+
+fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
+    if g.no_input || !ptxp_ui::prompt::possible() {
+        return Err(CliError::new(format!("{q} (needs an answer)")).hint("pass --yes").code(2).into());
+    }
+    Ok(ptxp_ui::prompt::confirm(q, default)?)
+}
+
+// ── no runtime ───────────────────────────────────────────────────────────────
+
+/// Commands that need no runtime ([`Command::is_local`]).
+pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
+    let g = &cli.global;
+    let Some(cmd) = &cli.command else { return Ok(0) };
+    match cmd {
+        Command::Version => {
+            out(&format!("ptxp {} ({}-{})\n", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, std::env::consts::OS))?;
+        }
+        Command::UiDemo => ptxp_ui::demo()?,
+        Command::Scan { history: h } => scan(g, history(h)?)?,
+        Command::Repos { folder, worktrees } => repos(g, folder, *worktrees)?,
+        Command::Plan(a) => {
+            let opts = OnboardOpts { history: history(&a.history)?, repos: a.repos.clone(), all_repos: a.all_repos, no_repos: a.no_repos, worktrees: a.worktrees, hook: true, ..Default::default() };
+            let settings = config::resolve(&overrides(g)?);
+            let p = onboard::plan(&opts, settings.region.as_deref());
+            if g.output == Output::Json {
+                json(&p)?;
+            } else {
+                let caps = *ptxp_ui::caps();
+                for l in onboard::plan_lines(&p, &caps, None, None) {
+                    if !l.contains("Enter to start") {
+                        let _ = ptxp_ui::eprintln_above(&l);
+                    }
+                }
+            }
+        }
+        Command::Hook { action } => return hook(g, *action),
+        Command::Skill { action } => match action {
+            SkillCmd::Print => out(skill::SKILL_MD)?,
+            SkillCmd::Install => {
+                let agents = ptxp_move::agents::local();
+                let agents = if agents.is_empty() { ptxp_move::agents::AGENTS[..1].to_vec() } else { agents };
+                for p in skill::install_locally(&agents, &ptxp_api::paths::home())? {
+                    step_ok(g, "Skill", p.display().to_string(), None);
+                }
+            }
+        },
+        Command::Migrate { print: true, .. } => out(skill::MIGRATE_MD)?,
+        Command::Config { action } => return config_cmd(g, action.as_ref()),
+        Command::Metrics(m) => return metrics(g, m),
+        _ => unreachable!("not a local command"),
+    }
+    Ok(0)
+}
+
+fn scan(g: &Global, h: Option<HistoryWindow>) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let found = ptxp_move::scan::scan(&ptxp_api::paths::home(), h.unwrap_or_default());
+    let ms = t0.elapsed().as_millis() as u64;
+    ptxp_metrics::record(ptxp_metrics::Event::new("scan", ms, true).attr("files", found.iter().map(|f| f.files).sum::<u64>()).attr("kinds", found.len() as u64));
+    let agents: Vec<&str> = ptxp_move::agents::local().iter().map(|a| a.id.as_str()).collect();
+    if g.output == Output::Json {
+        let rows: Vec<Value> = found
+            .iter()
+            .map(|f| json!({ "kind": f.kind, "label": f.label, "default": f.default_on, "secret": f.secret, "files": f.files, "bytes": f.bytes, "size": ptxp_ui::fmt_bytes(f.bytes), "paths": f.present }))
+            .collect();
+        return Ok(json(&json!({ "kinds": rows, "agents": agents, "ms": ms }))?);
+    }
+    let gl = if out_caps().unicode { &ptxp_ui::UNICODE } else { &ptxp_ui::ASCII };
+    let mut t = Table::new(["", "kind", "files", "size", "what"]).align(2, ptxp_ui::Align::Right).align(3, ptxp_ui::Align::Right);
+    for f in &found {
+        let mark = if f.default_on { gl.on } else { gl.off };
+        t.row([mark.to_string(), f.kind.as_str().to_string(), f.files.to_string(), ptxp_ui::fmt_bytes(f.bytes), f.label.to_string()]);
+    }
+    out(&nl(t.render(&out_caps())))?;
+    if !g.quiet {
+        ptxp_ui::note(&format!("scanned in {} · local agents: {}", ptxp_ui::fmt_duration(t0.elapsed()), if agents.is_empty() { "none".into() } else { agents.join(", ") }));
+    }
+    Ok(())
+}
+
+fn repos(g: &Global, folder: &str, worktrees: bool) -> anyhow::Result<()> {
+    let root = ptxp_move::resolve_folder(folder, &ptxp_api::paths::home());
+    if !root.is_dir() {
+        return Err(CliError::new(format!("{folder} is not a folder")).code(2).into());
+    }
+    let plans = ptxp_move::repos::plan_folder(&root, worktrees);
+    if g.output == Output::Json {
+        let rows: Vec<Value> = plans
+            .iter()
+            .map(|p| json!({ "name": p.name, "worktree_of": p.worktree_of, "dest": p.dest, "branch": p.branch, "remote": p.remote, "local_only_commits": p.local_only_commits, "uncommitted": p.dirty, "untracked": p.untracked.len(), "env_files": p.env_files, "stashes": p.stashes }))
+            .collect();
+        return Ok(json(&rows)?);
+    }
+    let mut t = Table::new(["name", "branch", "local commits", "uncommitted", "untracked", "env", "dest"]);
+    for c in 2..=5 {
+        t = t.align(c, ptxp_ui::Align::Right);
+    }
+    for p in &plans {
+        t.row([p.name.clone(), p.branch.clone(), p.local_only_commits.to_string(), p.dirty.to_string(), p.untracked.len().to_string(), p.env_files.len().to_string(), p.dest.clone()]);
+    }
+    out(&nl(t.render(&out_caps())))?;
+    Ok(())
+}
+
+fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
+    use ptxp_term::hook;
+    let tilde = |p: &std::path::Path| {
+        let h = ptxp_api::paths::home();
+        p.strip_prefix(&h).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| p.display().to_string())
+    };
+    match a {
+        HookCmd::Install => {
+            for f in hook::install()? {
+                step_ok(g, "Shell hook", tilde(&f), None);
+            }
+        }
+        HookCmd::Uninstall => {
+            for f in hook::uninstall()? {
+                step_ok(g, "Removed", tilde(&f), None);
+            }
+        }
+        HookCmd::On => {
+            hook::set_enabled(true)?;
+            step_ok(g, "Shell hook", "new windows open on your box", None);
+        }
+        HookCmd::Off => {
+            hook::set_enabled(false)?;
+            step_ok(g, "Shell hook", "new windows stay local (ptxp hook on to undo)", None);
+        }
+        HookCmd::Status => {
+            let s = hook::state();
+            let word = match s {
+                hook::HookState::On => "on",
+                hook::HookState::Off => "off",
+                hook::HookState::Absent => "absent",
+            };
+            if g.output == Output::Json {
+                json(&json!({ "hook": word }))?;
+            } else {
+                out(&format!("{word}\n"))?;
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn config_cmd(g: &Global, a: Option<&ConfigCmd>) -> anyhow::Result<i32> {
+    let s = config::resolve(&overrides(g)?);
+    match a {
+        None => {
+            let keys = [config::Key::Profile, config::Key::ApiUrl, config::Key::WebUrl, config::Key::Region, config::Key::Lane];
+            if g.output == Output::Json {
+                let m: serde_json::Map<String, Value> = keys.iter().map(|k| (k.as_str().to_string(), Value::from(config::get(&s, *k)))).collect();
+                json(&m)?;
+            } else {
+                for k in keys {
+                    out(&format!("{:<9} {}\n", k.as_str(), config::get(&s, k)))?;
+                }
+            }
+        }
+        Some(ConfigCmd::Get { key }) => {
+            let k = config::Key::parse(key).ok_or_else(|| CliError::new(format!("{key:?} is not a setting")).hint(config::Key::NAMES).code(2))?;
+            out(&format!("{}\n", config::get(&s, k)))?;
+        }
+        Some(ConfigCmd::Set { key, value }) => {
+            let k = config::Key::parse(key).ok_or_else(|| CliError::new(format!("{key:?} is not a setting")).hint(config::Key::NAMES).code(2))?;
+            config::set(&s.profile, k, value)?;
+            let s2 = config::resolve(&overrides(g)?);
+            step_ok(g, k.as_str(), config::get(&s2, k), None);
+        }
+    }
+    Ok(0)
+}
+
+fn metrics(g: &Global, m: &MetricsArgs) -> anyhow::Result<i32> {
+    use ptxp_metrics::query;
+    let now = ptxp_metrics::time::now_ms();
+    let since_ms = match &m.since {
+        Some(s) => Some(query::parse_since(s, now).ok_or_else(|| CliError::new(format!("--since {s:?}: use 24h, 7d or a date")).code(2))?),
+        None => None,
+    };
+    let f = query::Filter { op: m.op.clone(), since_ms, lane: g.lane.clone(), region: m.region.clone(), box_name: m.box_name.clone() };
+    let events = query::load(&ptxp_metrics::metrics_file(), &f);
+    let stats = query::summarize(&events);
+    if m.json || g.output == Output::Json {
+        json(&query::json(&stats))?;
+        return Ok(0);
+    }
+    if stats.is_empty() {
+        ptxp_ui::note("no timings recorded yet (they appear as you use ptxp)");
+        return Ok(0);
+    }
+    out(&nl(query::table(&stats).render(&out_caps())))?;
+    Ok(0)
+}
+
+// ── the runtime ──────────────────────────────────────────────────────────────
+
+/// Everything else, on the one runtime.
+pub async fn run(cli: Cli) -> anyhow::Result<i32> {
+    let g = cli.global.clone();
+    let Some(cmd) = cli.command else { return bare(&cli.global, cli.no_agent, cli.agent.as_deref()).await };
+    let op = cmd.op();
+    let networked = cmd.needs_auth();
+    let span = ptxp_metrics::span(op);
+    let r = dispatch(&g, cmd).await;
+    let r = span.result(r);
+    if networked {
+        crate::ship_later();
+    }
+    r
+}
+
+async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
+    match cmd {
+        Command::Status => status(g).await,
+        Command::Up(a) => up(g, a).await,
+        Command::Attach(a) => attach(g, a).await,
+        Command::Tabs { name } => tabs(g, name).await,
+        Command::Fork { from, to } => fork(g, &from, &to).await,
+        Command::Scale { n, from } => scale(g, n, from).await,
+        Command::Resize(a) => resize(g, a).await,
+        Command::Stop { name } => {
+            let c = ctx(g)?;
+            let b = boxes::must(&c, name.as_deref()).await?;
+            let t0 = Instant::now();
+            boxes::stop(&c, &b).await?;
+            if g.output == Output::Json {
+                json(&json!({ "name": b.name, "state": "stopped", "ms": t0.elapsed().as_millis() as u64 }))?;
+            }
+            step_ok(g, &b.name, "asleep: its disk is saved (ptxp up wakes it)", Some(t0.elapsed()));
+            Ok(0)
+        }
+        Command::Rm { name, yes } => {
+            let c = ctx(g)?;
+            let b = boxes::must(&c, Some(&name)).await?;
+            if !yes && !confirm(g, &format!("delete {} and everything under /work on it?", b.name), false)? {
+                return Ok(1);
+            }
+            let _ = ptxp_link::daemon::stop(&b.name);
+            let t0 = Instant::now();
+            boxes::delete(&c, &b).await?;
+            if g.output == Output::Json {
+                json(&json!({ "name": b.name, "deleted": true }))?;
+            }
+            step_ok(g, &b.name, "deleted (your home volume is untouched)", Some(t0.elapsed()));
+            Ok(0)
+        }
+        Command::Move { path, box_name, worktrees } => move_cmd(g, &path, box_name.as_deref(), worktrees).await,
+        Command::MoveFile { path } => move_file(g, &path).await,
+        Command::Exec { name, command } => exec_cmd(g, &name, &command).await,
+        Command::Onboard(a) => onboard_cmd(g, a).await,
+        Command::Migrate { agent, .. } => {
+            let a = onboard::pick_agent(agent.as_deref())?.ok_or_else(|| CliError::new("no coding agent here (claude, codex, opencode, pi)").hint("ptxp --no-agent   (onboards here)"))?;
+            skill::install_locally(&[a], &ptxp_api::paths::home())?;
+            Ok(onboard::launch_agent(&a))
+        }
+        Command::Link(a) => link(g, a).await,
+        Command::Local { action } => local(g, action).await,
+        Command::Open => {
+            let s = config::resolve(&overrides(g)?);
+            let url = format!("{}/ptxp/app", s.web_url.trim_end_matches('/'));
+            auth::open_browser(&url);
+            out(&format!("{url}\n"))?;
+            Ok(0)
+        }
+        Command::Image { rebuild } => image_cmd(g, rebuild).await,
+        Command::Doctor { name } => doctor_cmd(g, name).await,
+        Command::Save { name, list } => save(g, name, list).await,
+        Command::Restore { version, name, yes } => restore(g, &version, name, yes).await,
+        Command::Login(a) => login(g, a).await,
+        Command::Logout { everywhere } => logout(g, everywhere).await,
+        Command::Whoami => {
+            let c = ctx(g)?;
+            let w = auth::whoami(&c).await?;
+            if g.output == Output::Json {
+                json(&w)?;
+            } else {
+                out(&format!(
+                    "{} · {} ({})\n{} · {} · {}\n",
+                    w.user,
+                    w.org,
+                    w.role,
+                    w.api_url,
+                    w.lane,
+                    if w.scopes.is_empty() { w.auth.clone() } else { format!("{} · {}", w.auth, w.scopes.join(" ")) }
+                ))?;
+            }
+            Ok(0)
+        }
+        Command::Metrics(m) => {
+            // --push: ship what is new to the org's store (spawned in the background).
+            let c = ctx(g)?;
+            let r = tokio::time::timeout(Duration::from_secs(60), ptxp_metrics::share::ship(&c.client, None)).await.unwrap_or_else(|_| Ok(Default::default()))?;
+            if m.json || g.output == Output::Json {
+                json(&r)?;
+            }
+            Ok(0)
+        }
+        Command::Bench(a) => bench(g, a).await,
+        Command::Update => update(g),
+        Command::Context { watch } => {
+            let c = ctx(g).ok();
+            if watch {
+                crate::context::watch(c).await?;
+            } else {
+                out(&crate::context::render(c.as_ref()).await)?;
+            }
+            Ok(0)
+        }
+        Command::Agent => {
+            ptxp_link::agent::run().await?;
+            Ok(0)
+        }
+        _ => unreachable!("local commands run without the runtime"),
+    }
+}
+
+// ── bare ptxp ────────────────────────────────────────────────────────────────
+
+/// `ptxp`: signed in if needed, then your boxes (and "attach now?"), or
+/// onboarding when you have none.
+async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result<i32> {
+    let interactive = ptxp_ui::prompt::possible() && g.output == Output::Table && !g.no_input;
+    if !interactive {
+        return status(g).await;
+    }
+    let c = match ctx(g) {
+        Ok(c) => c,
+        Err(e) if e.downcast_ref::<CliError>().is_some_and(|c| c.message.starts_with("not signed in")) => {
+            sign_in(g).await?;
+            ctx(g)?
+        }
+        Err(e) => return Err(e),
+    };
+    let tk = Ui::new(false, false, None).task("Your boxes");
+    let list = boxes::list(&c).await;
+    tk.clear();
+    let list = list?;
+    if !list.is_empty() {
+        out(&box_table(&list))?;
+        ptxp_ui::note(&format!("home {} → {} on every box · hook {}", spec::home_volume(), spec::HOME_MOUNT, hook_word()));
+        let b = boxes::pick(&list, None).cloned().unwrap_or_else(|| list[0].clone());
+        if ptxp_ui::prompt::confirm(&format!("Open a terminal on {} now?", b.name), true)? {
+            if std::env::var("PT_LINK").as_deref() != Ok("0") {
+                let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
+            }
+            return attach_box(&c, b, ptxp_term::AttachOpts::default()).await;
+        }
+        return Ok(0);
+    }
+    onboard_interactive(g, &c, OnboardOpts { hook: true, ..Default::default() }, no_agent, agent).await
+}
+
+fn hook_word() -> &'static str {
+    match ptxp_term::hook::state() {
+        ptxp_term::hook::HookState::On => "on",
+        ptxp_term::hook::HookState::Off => "off",
+        ptxp_term::hook::HookState::Absent => "not installed",
+    }
+}
+
+/// The browser login, inline in the first run.
+async fn sign_in(g: &Global) -> anyhow::Result<auth::LoginResult> {
+    let s = config::resolve(&overrides(g)?);
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task("Signing in");
+    let o = auth::LoginOpts { no_input: g.no_input, remember_urls: g.api_url.is_some() || g.lane.is_some(), recorder: ptxp_metrics::api::api_recorder(), ..Default::default() };
+    let paste = |q: &str| ptxp_ui::prompt::secret(q).map_err(|e| std::io::Error::other(e.to_string()));
+    let r = auth::login(&s, &o, &tk, &paste).await;
+    match &r {
+        Ok(l) => tk.ok(Some(&format!("{} · {}", l.user, l.org))),
+        Err(e) => tk.fail(&short(e)),
+    }
+    ui.finish();
+    r
+}
+
+async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agent: bool, agent: Option<&str>) -> anyhow::Result<i32> {
+    let ui = Ui::new(false, true, None);
+    let tw = ui.task("Signed in");
+    let ts = ui.task("Scanning this computer");
+    let o2 = opts.clone();
+    let region = c.region().map(String::from);
+    let (who, plan) = tokio::join!(auth::whoami(c), tokio::task::spawn_blocking(move || onboard::plan(&o2, region.as_deref())));
+    let mut plan = plan?;
+    let org = match &who {
+        Ok(w) => {
+            tw.ok(Some(&format!("{} · {}", w.user, w.org)));
+            Some(w.org.clone())
+        }
+        Err(e) => {
+            tw.warn(&short(e));
+            None
+        }
+    };
+    ts.ok(Some(&format!("{} kinds, {} repositories in {}", plan.kinds.iter().filter(|k| k.files > 0).count(), plan.repos.len(), ptxp_ui::fmt_duration(Duration::from_millis(plan.scan_ms)))));
+    ui.finish();
+    let consent = ptxp_metrics::share::Consent::load(&ptxp_metrics::state_dir());
+    let mut share = Some(consent.share.unwrap_or_else(|| org.as_deref().is_some_and(ptxp_metrics::share::default_on)));
+    let a = if no_agent { None } else { onboard::pick_agent(agent)? };
+    match onboard::ask_plan(&mut plan, a.as_ref(), &mut share)? {
+        onboard::Answer::Cancel => {
+            ptxp_ui::note("nothing changed");
+            return Ok(130);
+        }
+        onboard::Answer::Agent => {
+            let a = a.expect("agent answer needs an agent");
+            skill::install_locally(&ptxp_move::agents::local(), &ptxp_api::paths::home())?;
+            let mut cs = consent;
+            cs.share = share;
+            let _ = cs.save(&ptxp_metrics::state_dir());
+            return Ok(onboard::launch_agent(&a));
+        }
+        _ => {}
+    }
+    opts.hook = plan.hook;
+    opts.share_metrics = share;
+    if !ptxp_api::paths::link_policy().exists() {
+        opts.link = Some(plan.link.clone());
+    }
+    let ui = Ui::new(false, false, None);
+    let res = onboard::run(c, &plan, &opts, &ui).await;
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            ui.finish();
+            return Err(e);
+        }
+    };
+    onboard::print_result(&res, &ui);
+    ui.finish();
+    let _ = g;
+    Ok(if res.repos.iter().all(|r| r.ok) { 0 } else { 1 })
+}
+
+async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let mut policy = None;
+    if a.link_files.is_some() || a.link_write || a.link_exec {
+        let mut p = if ptxp_api::paths::link_policy().exists() { ptxp_link::policy::read() } else { onboard::default_link() };
+        if let Some(f) = &a.link_files {
+            p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+        }
+        p.write = a.link_write || (p.write && a.link_files.is_none());
+        p.exec = a.link_exec;
+        policy = Some(p);
+    } else if !ptxp_api::paths::link_policy().exists() {
+        policy = Some(onboard::default_link());
+    }
+    let opts = OnboardOpts {
+        only: kinds(&a.only)?,
+        skip: kinds(&a.skip)?,
+        repos: a.plan.repos.clone(),
+        all_repos: a.plan.all_repos,
+        no_repos: a.plan.no_repos,
+        worktrees: a.plan.worktrees,
+        history: history(&a.plan.history)?,
+        box_name: a.box_name.clone(),
+        hook: !a.no_hook,
+        cpu: a.size.cpu,
+        ram_mb: a.size.ram,
+        disk_gb: a.size.disk,
+        link: policy,
+        share_metrics: None,
+    };
+    if !a.yes {
+        if !ptxp_ui::prompt::possible() || g.no_input {
+            return Err(CliError::new("onboarding asks one question here").hint("ptxp onboard --yes   (the defaults, or exactly what the flags say)").code(2).into());
+        }
+        return onboard_interactive(g, &c, opts, a.no_agent, a.agent.as_deref()).await;
+    }
+    let region = c.region().map(String::from);
+    let o2 = opts.clone();
+    let plan = tokio::task::spawn_blocking(move || onboard::plan(&o2, region.as_deref())).await?;
+    let ui = Ui::new(silent(g), true, None);
+    if !opts.repos.is_empty() && plan.repos.is_empty() {
+        ui.warn(&format!("no git repositories under {}", opts.repos.join(", ")));
+    }
+    let res = onboard::run(&c, &plan, &opts, &ui).await;
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            ui.finish();
+            return Err(e);
+        }
+    };
+    if g.output == Output::Json {
+        ui.finish();
+        json(&res)?;
+    } else {
+        onboard::print_result(&res, &ui);
+        ui.finish();
+    }
+    Ok(if res.repos.iter().all(|r| r.ok) { 0 } else { 1 })
+}
+
+// ── boxes ────────────────────────────────────────────────────────────────────
+
+async fn status(g: &Global) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    // The cached list at once; the live one replaces it (DESIGN.md "Performance").
+    let cached = cache::all();
+    let live_tty = g.output == Output::Table && ptxp_term::raw::is_tty(1) && !cached.is_empty();
+    let mut drawn = 0;
+    if live_tty {
+        let mut cb = cached.clone();
+        boxes::sort(&mut cb);
+        let t = box_table(&cb);
+        drawn = t.lines().count();
+        out(&t)?;
+    }
+    let tk = Ui::new(silent(g) || g.output == Output::Json, false, None).task("refreshing");
+    let list = boxes::list(&c).await;
+    tk.clear();
+    let list = list?;
+    if g.output == Output::Json {
+        let hook = match ptxp_term::hook::state() {
+            ptxp_term::hook::HookState::On => "on",
+            ptxp_term::hook::HookState::Off => "off",
+            ptxp_term::hook::HookState::Absent => "absent",
+        };
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(pub_box).collect::<Vec<_>>() }))?;
+        return Ok(0);
+    }
+    if drawn > 0 {
+        out(&format!("\x1b[{drawn}F\x1b[J"))?;
+    }
+    if list.is_empty() {
+        ptxp_ui::note("no boxes yet: run ptxp to move your development onto Platinum");
+        return Ok(0);
+    }
+    out(&box_table(&list))?;
+    if !g.quiet {
+        ptxp_ui::note(&format!("home {} → {} on every box · hook {}", spec::home_volume(), spec::HOME_MOUNT, hook_word()));
+    }
+    Ok(0)
+}
+
+fn size_of(s: &Size, base: spec::Size) -> spec::Size {
+    spec::Size { cpu: s.cpu.unwrap_or(base.cpu), ram_mb: s.ram.unwrap_or(base.ram_mb), disk_gb: s.disk.unwrap_or(base.disk_gb) }
+}
+
+async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let name = a.name.clone().unwrap_or_else(spec::default_box);
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task(format!("Box {name}"));
+    let t0 = Instant::now();
+    let r = async {
+        let b = match boxes::find(&c, Some(&name)).await?.filter(|b| b.name == name) {
+            Some(b) => {
+                tk.set(if b.is_running() { "running" } else { "waking" });
+                boxes::wake(&c, b).await?
+            }
+            None => {
+                tk.set("checking the box image and the home");
+                let spec_ = image::template_spec();
+                let (t, h) = tokio::join!(boxes::ensure_template(&c, &spec_, false, &tk), boxes::ensure_home(&c));
+                t?;
+                h?;
+                tk.set("booting");
+                let size = size_of(&a.size, spec::DEFAULT_SIZE);
+                let from_ref = if a.fresh { None } else { machine::create_from_reference(&c, &name, size).await? };
+                match from_ref {
+                    Some(b) => b,
+                    None => boxes::create(&c, &name, size).await?,
+                }
+            }
+        };
+        setup::setup_box(&c, &b, &tk).await?;
+        anyhow::Ok(b)
+    }
+    .await;
+    let b = match r {
+        Ok(b) => b,
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+    };
+    tk.ok(Some(&format!("running · {} · ptxp attach {}", b.size_label(), b.name)));
+    ui.finish();
+    if g.output == Output::Json {
+        let mut v = pub_box(&b);
+        v["ms"] = json!(t0.elapsed().as_millis() as u64);
+        json(&v)?;
+    }
+    Ok(0)
+}
+
+async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
+    if a.from_hook {
+        // The hook path never prints a stack or waits on a broken setup:
+        // exit 1 and the local shell takes over.
+        let r = async {
+            let c = ctx(g)?;
+            // The fast path: the remembered box, no listing (a stale entry costs one failed connect).
+            let b = match cache::cached(a.name.as_deref()) {
+                Some(b) => b,
+                None => boxes::find(&c, a.name.as_deref()).await?.ok_or_else(|| anyhow::anyhow!("no box yet"))?,
+            };
+            if std::env::var("PT_LINK").as_deref() != Ok("0") {
+                let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
+            }
+            attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab.clone(), keep: a.keep, quiet: true, from_hook: true }).await
+        }
+        .await;
+        return Ok(match r {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("{}", paint(Tone::Dim, format!("ptxp: {}", short(&e))));
+                1
+            }
+        });
+    }
+    if !ptxp_term::raw::is_tty(0) {
+        return Err(CliError::new("attach needs a terminal").hint("ptxp exec <box> -- <command>   (for scripts)").code(2).into());
+    }
+    let c = ctx(g)?;
+    let b = boxes::must(&c, a.name.as_deref()).await?;
+    if std::env::var("PT_LINK").as_deref() != Ok("0") {
+        let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
+    }
+    attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false }).await
+}
+
+/// Attach, and its timings as events (`attach.connect`, `attach.first_byte`, `attach.prompt`).
+pub async fn attach_box(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts) -> anyhow::Result<i32> {
+    let (name, id, region) = (b.name.clone(), b.id.clone(), b.region.clone());
+    let r = ptxp_term::attach(c, b, o).await;
+    if let Some(t) = ptxp_term::last_timings() {
+        for (op, ms) in [("attach.connect", t.connect_ms), ("attach.first_byte", t.first_byte_ms), ("attach.prompt", t.drawn_ms.or(t.ready_ms))] {
+            if let Some(ms) = ms {
+                ptxp_metrics::record(ptxp_metrics::Event::new(op, ms, true).on_box(&name, &id, region.as_deref()).attr("reconnects", t.reconnects).attr("lookups", t.lookups));
+            }
+        }
+    }
+    ptxp_metrics::flush(Duration::from_millis(300));
+    r
+}
+
+async fn tabs(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let b = boxes::must(&c, name.as_deref()).await?;
+    let t = if b.is_running() { ptxp_term::list_tabs(&c, &b).await? } else { Vec::new() };
+    if g.output == Output::Json {
+        json(&t)?;
+        return Ok(0);
+    }
+    if t.is_empty() {
+        ptxp_ui::note(&format!("no terminal sessions on {}{}", b.name, if b.is_running() { "" } else { " (it is asleep)" }));
+        return Ok(0);
+    }
+    let mut tb = Table::new(["tab", "reattach"]);
+    for s in &t {
+        tb.row([s.clone(), format!("ptxp attach {} --tab {}", b.name, s.trim_start_matches("tab-"))]);
+    }
+    out(&nl(tb.render(&out_caps())))?;
+    Ok(0)
+}
+
+async fn fork(g: &Global, from: &str, to: &str) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    check_name(to)?;
+    let src = boxes::must(&c, Some(from)).await?;
+    if boxes::find(&c, Some(to)).await?.is_some_and(|b| b.name == to) {
+        return Err(CliError::new(format!("a box named {to} exists")).hint(format!("ptxp rm {to}   (or pick another name)")).into());
+    }
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task(format!("{} → {to}", src.name));
+    let t0 = Instant::now();
+    let r = async {
+        let src = boxes::wake(&c, src).await?;
+        tk.set("saving the disk and forking");
+        let b = boxes::fork(&c, &src, to).await?;
+        setup::setup_box(&c, &b, &tk).await?;
+        anyhow::Ok(b)
+    }
+    .await;
+    let b = match r {
+        Ok(b) => b,
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+    };
+    tk.ok(Some(&format!("same home, a copy of /work · ptxp attach {to}")));
+    ui.finish();
+    if g.output == Output::Json {
+        let mut v = pub_box(&b);
+        v["ms"] = json!(t0.elapsed().as_millis() as u64);
+        json(&v)?;
+    }
+    Ok(0)
+}
+
+/// Box names become sandbox names (`box-<name>`) and file names.
+fn check_name(n: &str) -> anyhow::Result<()> {
+    let ok = !n.is_empty() && n.len() <= 48 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && n.as_bytes()[0].is_ascii_alphanumeric();
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::new(format!("{n:?} is not a box name")).hint("letters, digits, - and _ (up to 48)").code(2).into())
+    }
+}
+
+/// Spawns in flight at once: below the smallest tier's in-flight cap (10).
+const SCALE_CONCURRENCY: usize = 8;
+
+async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> {
+    use futures_util::StreamExt;
+    if !(1..=100).contains(&n) {
+        return Err(CliError::new("scale takes 1 to 100 boxes").code(2).into());
+    }
+    let c = ctx(g)?;
+    let ui = Ui::new(silent(g), false, None);
+    let t0 = Instant::now();
+    let have: Vec<String> = boxes::list(&c).await?.into_iter().map(|b| b.name).collect();
+    // The source: the box named (its live disk, committed once for every
+    // copy), else your saved machine, else main's live disk.
+    let saved = if from.is_none() { machine::read(&c).await?.filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
+    let (vol, at, base, size, what) = match saved {
+        Some(m) => {
+            let size = match boxes::find(&c, None).await? {
+                Some(b) => spec::Size { cpu: b.cpu.max(1), ram_mb: b.ram_mb.max(1024), disk_gb: b.disk_gb.max(1) },
+                None => spec::DEFAULT_SIZE,
+            };
+            (m.volume, machine::REF.to_string(), spec::default_box(), size, "your saved machine".to_string())
+        }
+        None => {
+            let src = boxes::wake(&c, boxes::must(&c, from.as_deref()).await?).await?;
+            let tk = ui.task(format!("Saving {}'s disk", src.name));
+            let root = machine::root_volume(&c, &src).await?.ok_or_else(|| CliError::new(format!("{} has no root volume", src.name)))?;
+            let commit = commit_volume(&c, &root).await.inspect_err(|e| tk.fail(&short(e)))?;
+            tk.ok(Some("one commit for every copy"));
+            let size = spec::Size { cpu: src.cpu.max(1), ram_mb: src.ram_mb.max(1024), disk_gb: src.disk_gb.max(1) };
+            (root, commit, src.name.clone(), size, format!("{}'s disk", src.name))
+        }
+    };
+    let names: Vec<String> = (1..=n).map(|i| format!("{base}-{i}")).filter(|x| !have.contains(x)).collect();
+    let skipped = n as usize - names.len();
+    if names.is_empty() {
+        ui.note(&format!("{base}-1…{base}-{n} exist already"));
+    }
+    let results: Vec<Value> = futures_util::stream::iter(names.into_iter().map(|name| {
+        let (c, ui, vol, at, what) = (&c, &ui, &vol, &at, &what);
+        async move {
+            let tk = ui.task(name.clone());
+            tk.set(&format!("from {what}"));
+            let t = Instant::now();
+            let r = async {
+                let b = machine::boot_from(c, vol, at, &name, size, "scale").await?;
+                tk.set("setting up");
+                setup::setup_box(c, &b, &tk).await?;
+                anyhow::Ok(b)
+            }
+            .await;
+            match r {
+                Ok(b) => {
+                    tk.ok(Some(&b.id));
+                    json!({ "name": name, "ok": true, "id": b.id, "ms": t.elapsed().as_millis() as u64 })
+                }
+                Err(e) => {
+                    tk.fail(&short(&e));
+                    json!({ "name": name, "ok": false, "error": short(&e), "ms": t.elapsed().as_millis() as u64 })
+                }
+            }
+        }
+    }))
+    .buffer_unordered(SCALE_CONCURRENCY)
+    .collect()
+    .await;
+    let ok = results.iter().filter(|r| r["ok"] == true).count();
+    ptxp_metrics::record(ptxp_metrics::Event::new("scale", t0.elapsed().as_millis() as u64, ok == results.len()).attr("boxes", results.len() as u64).attr("ok", ok as u64));
+    ui.line("");
+    ui.note(&format!("{ok}/{} running in {}{}", results.len(), ptxp_ui::fmt_duration(t0.elapsed()), if skipped > 0 { format!(" · {skipped} existed") } else { String::new() }));
+    ui.finish();
+    if g.output == Output::Json {
+        let mut rs = results.clone();
+        rs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        json(&json!({ "ms": t0.elapsed().as_millis() as u64, "boxes": rs }))?;
+    }
+    Ok(if ok == results.len() { 0 } else { 1 })
+}
+
+/// Commit a volume's live writers; the commit id (the head when none runs).
+async fn commit_volume(c: &Ctx, vol: &str) -> anyhow::Result<String> {
+    let seg = ptxp_api::volumes::volume_segment(vol)?;
+    for attempt in 0..4 {
+        match c.client.post(format!("/v1/volumes/{seg}/commit")).json(&json!({})).timeout(Duration::from_secs(150)).send::<Value>().await {
+            Ok(v) => {
+                if let Some(id) = v.get("commit_id").or_else(|| v.get("head_commit_id")).and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    return Ok(id.to_string());
+                }
+                break;
+            }
+            Err(e) if attempt < 3 && e.is_commit_failed() => tokio::time::sleep(e.retry_wait(attempt)).await,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok("head".into())
+}
+
+/// tmux sessions (`name\tcwd`) and the boot id, to tell a live resize from a
+/// restart and to reopen the sessions after one.
+const SESSIONS: &str = "cat /proc/sys/kernel/random/boot_id; T=$(printf \'\\t\'); runuser -u dev -- tmux -S /tmp/tmux-1000/default list-panes -a -F \"#{session_name}${T}#{pane_current_path}\" 2>/dev/null | sort -u -t \"$T\" -k1,1";
+
+fn reopen_script(sessions: &[(String, String)]) -> String {
+    // dev's default socket (/tmp/tmux-1000/default, made by tmux itself);
+    // started as a managed process: an exec's children (the tmux server) are
+    // reaped when it answers.
+    let mut s = String::new();
+    for (n, cwd) in sessions {
+        s.push_str(&format!(
+            "runuser -l dev -c {}\n",
+            exec::sh_quote(&format!("tmux has-session -t {n} 2>/dev/null || tmux new-session -d -s {n} -c {}", exec::sh_quote(cwd)))
+        ));
+    }
+    s.push_str("true\n");
+    s
+}
+
+fn parse_sessions(stdout: &str) -> (String, Vec<(String, String)>) {
+    let mut lines = stdout.lines();
+    let boot = lines.next().unwrap_or("").trim().to_string();
+    let sessions = lines
+        .filter_map(|l| {
+            let (n, cwd) = l.split_once('\t')?;
+            let ok = n.starts_with("tab-") && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            ok.then(|| (n.to_string(), cwd.to_string()))
+        })
+        .collect();
+    (boot, sessions)
+}
+
+async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
+    if a.disk.is_some() {
+        return Err(CliError::new("a box's disk cannot grow yet: root disks keep their size on Platinum today")
+            .hint("ptxp resize --cpu/--ram; for more disk, ptxp up <name> --disk N makes a bigger box")
+            .into());
+    }
+    if a.cpu.is_none() && a.ram.is_none() {
+        return Err(CliError::new("pass --cpu and/or --ram").hint("ptxp resize main --cpu 8 --ram 16g").code(2).into());
+    }
+    let c = ctx(g)?;
+    let b = boxes::must(&c, a.name.as_deref()).await?;
+    let running = b.is_running();
+    if running && !a.yes && !confirm(g, &format!("{} restarts unless it can grow live; its terminal sessions come back. Continue?", b.name), true)? {
+        return Ok(1);
+    }
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task(format!("Resizing {}", b.name));
+    let t0 = Instant::now();
+    let r = async {
+        let before = if running { exec::exec(&c, &b, SESSIONS, Duration::from_secs(20)).await.map(|r| parse_sessions(&r.stdout)).unwrap_or_default() } else { Default::default() };
+        tk.set(&format!("{} → {}c/{}g", b.size_label(), a.cpu.unwrap_or(b.cpu), a.ram.unwrap_or(b.ram_mb) / 1024));
+        let nb = boxes::resize(&c, &b, a.cpu, a.ram).await?;
+        let mut live = false;
+        if nb.is_running() {
+            let after = exec::exec(&c, &nb, "cat /proc/sys/kernel/random/boot_id", Duration::from_secs(20)).await.map(|r| r.stdout.trim().to_string()).unwrap_or_default();
+            live = running && !before.0.is_empty() && after == before.0;
+            if !live {
+                tk.set("setting up");
+                setup::setup_box(&c, &nb, &tk).await?;
+                if !before.1.is_empty() {
+                    tk.set(&format!("reopening {} terminal sessions", before.1.len()));
+                    let _ = exec::spawn(&c, &nb, &reopen_script(&before.1), Duration::from_secs(60)).await;
+                }
+            }
+        }
+        anyhow::Ok((nb, live, before.1.len()))
+    }
+    .await;
+    let (nb, live, sessions) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+    };
+    let how = if live {
+        "live, nothing restarted".to_string()
+    } else if running {
+        format!("restarted; {sessions} session{} reopened, open windows reconnect", if sessions == 1 { "" } else { "s" })
+    } else {
+        "applies at its next start".to_string()
+    };
+    tk.ok(Some(&format!("{} · {how}", nb.size_label())));
+    ui.finish();
+    if g.output == Output::Json {
+        let mut v = pub_box(&nb);
+        v["ms"] = json!(t0.elapsed().as_millis() as u64);
+        v["live"] = json!(live);
+        json(&v)?;
+    }
+    Ok(0)
+}
+
+async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let root = ptxp_move::resolve_folder(path, &ptxp_api::paths::home());
+    let plans = tokio::task::spawn_blocking(move || ptxp_move::repos::plan_folder(&root, worktrees)).await?;
+    if plans.is_empty() {
+        return Err(CliError::new(format!("no git repositories under {path}")).code(2).into());
+    }
+    let b = boxes::wake(&c, boxes::must(&c, box_name).await?).await?;
+    let ui = Ui::new(silent(g), false, None);
+    let mut rows = Vec::new();
+    let mut moved = Vec::new();
+    for p in &plans {
+        let tk = ui.task(p.name.clone());
+        match ptxp_move::repos::move_repo(&c, &b, p, &tk).await {
+            Ok(r) => {
+                let ok = r.result.ok();
+                if ok {
+                    tk.ok(Some(&format!("{} · {}", r.dest, p.branch)));
+                    moved.push(ptxp_move::repos::Moved { from: p.path.clone(), to: r.dest.clone() });
+                } else {
+                    tk.fail(&format!("exit {}: {}", r.result.code, r.result.tail(200).lines().last().unwrap_or("")));
+                }
+                rows.push(json!({ "name": p.name, "dest": r.dest, "ok": ok, "stage_ms": r.stage_ms, "restore_ms": r.restore_ms, "staged_bytes": r.staged_bytes }));
+            }
+            Err(e) => {
+                tk.fail(&short(&e));
+                rows.push(json!({ "name": p.name, "dest": p.dest, "ok": false, "error": short(&e) }));
+            }
+        }
+    }
+    if !moved.is_empty() {
+        let _ = ptxp_move::repos::rekey(&c, &b, &moved).await;
+        if let Ok(vol) = ptxp_api::volumes::Volume::open(&c.client, &b.home_volume()).await {
+            let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
+            let ok: Vec<ptxp_move::RepoPlan> = plans.iter().filter(|p| moved.iter().any(|m| m.from == p.path)).cloned().collect();
+            let name = b.name.clone();
+            let _ = ptxp_move::manifest::update(&vol, move |m| {
+                for p in &ok {
+                    m.record_repo(p, &name, &now);
+                }
+            })
+            .await;
+        }
+    }
+    ui.finish();
+    if g.output == Output::Json {
+        json(&rows)?;
+    }
+    Ok(if rows.iter().all(|r| r["ok"] == true) { 0 } else { 1 })
+}
+
+async fn move_file(g: &Global, path: &str) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let home = ptxp_api::paths::home();
+    let p = ptxp_move::resolve_folder(path, &home);
+    let rel = p.strip_prefix(&home).map_err(|_| CliError::new(format!("{path} is not under your home folder")).hint("ptxp local cp mac:… on the box copies anything else").code(2))?;
+    let data = std::fs::read(&p).with_context(|| p.display().to_string())?;
+    anyhow::ensure!(data.len() <= 100 << 20, "{path} is over 100 MB: move-file is for credentials and configs");
+    let dst = format!("/{}", rel.display());
+    let vol = ptxp_api::volumes::Volume::open(&c.client, &spec::home_volume()).await?;
+    let mut up = ptxp_api::volumes::Uploader::new();
+    up.bytes(ptxp_api::Bytes::from(data), &dst, 0o600);
+    vol.upload(up, Default::default(), &ptxp_ui::Quiet).await?;
+    // Ownership and the fresh commit on a running box.
+    if let Some(b) = boxes::find(&c, None).await?.filter(DevBox::is_running) {
+        setup::pull_home(&c, &b).await;
+        let _ = exec::exec(&c, &b, &format!("f=/home/dev{}; [ -e \"$f\" ] && chown dev:dev \"$f\" && chmod 600 \"$f\"; true", exec::sh_quote(&dst)), Duration::from_secs(20)).await;
+    }
+    if g.output == Output::Json {
+        json(&json!({ "path": format!("~{dst}"), "mode": "0600" }))?;
+    }
+    step_ok(g, "Moved", format!("~{dst} → your home volume (0600)"), None);
+    Ok(0)
+}
+
+async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let b = boxes::wake(&c, boxes::must(&c, Some(name)).await?).await?;
+    // One argument is a script; several are a command line (each word as given).
+    let script = if command.len() == 1 { command[0].clone() } else { command.iter().map(|w| if w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b)) { w.clone() } else { exec::sh_quote(w) }).collect::<Vec<_>>().join(" ") };
+    let print = |l: &str| {
+        let _ = out(&format!("{l}\n"));
+    };
+    let r = exec::run_long(&c, &b, &exec::as_dev(&script), &print, Duration::from_secs(6 * 3600)).await?;
+    if !r.stderr.is_empty() {
+        eprint!("{}", r.stderr);
+        if !r.stderr.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    Ok(r.code)
+}
+
+// ── link ─────────────────────────────────────────────────────────────────────
+
+async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
+    let changes = a.allow_files.is_some() || a.allow_write || a.deny_write || a.allow_exec || a.deny_exec;
+    if changes {
+        let mut p = ptxp_link::policy::read();
+        if let Some(f) = &a.allow_files {
+            p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+        }
+        if a.allow_write {
+            p.write = true;
+        }
+        if a.deny_write {
+            p.write = false;
+        }
+        if a.allow_exec {
+            p.exec = true;
+        }
+        if a.deny_exec {
+            p.exec = false;
+        }
+        ptxp_link::policy::write(&p)?;
+    }
+    if a.daemon {
+        let c = ctx(g)?;
+        // The remembered box first: a box on another home (the bench's) is
+        // not in this home's listing.
+        let b = match cache::cached(a.name.as_deref()) {
+            Some(cb) => match boxes::get(&c, &cb.id).await {
+                Ok(b) => DevBox { name: cb.name, ..b },
+                Err(_) => boxes::must(&c, a.name.as_deref()).await?,
+            },
+            None => boxes::must(&c, a.name.as_deref()).await?,
+        };
+        ptxp_link::daemon::run(&c, b).await?;
+        return Ok(0);
+    }
+    let name = match &a.name {
+        Some(n) => n.clone(),
+        None => cache::cached(None).map(|b| b.name).unwrap_or_else(spec::default_box),
+    };
+    if a.stop {
+        let stopped = ptxp_link::daemon::stop(&name)?;
+        step_ok(g, "Link", if stopped { format!("stopped the link to {name}") } else { format!("no link to {name} was running") }, None);
+        return Ok(0);
+    }
+    if changes || a.status {
+        let v = json!({ "box": name, "running": ptxp_link::daemon::running(&name), "policy": ptxp_link::policy::read() });
+        if g.output == Output::Json {
+            json(&v)?;
+        } else {
+            let p = ptxp_link::policy::read();
+            out(&format!(
+                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {}\nopen       {}\nclipboard  {}\nexec       {}\n",
+                ptxp_link::daemon::running(&name),
+                if p.files.is_empty() { "none".into() } else { p.files.join(", ") },
+                p.write,
+                p.open,
+                p.clipboard,
+                p.exec
+            ))?;
+        }
+        return Ok(0);
+    }
+    let c = ctx(g)?;
+    let b = boxes::must(&c, Some(&name)).await?;
+    let started = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref())?;
+    step_ok(g, "Link", if started { format!("{}'s ports on your localhost; it can reach this computer", b.name) } else { format!("the link to {} is running", b.name) }, None);
+    Ok(0)
+}
+
+async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
+    use ptxp_link::local as l;
+    let j = g.output == Output::Json;
+    match a {
+        LocalCmd::Info => json(&l::info().await?)?,
+        LocalCmd::Status => {
+            let v = l::status().await?;
+            if j {
+                json(&v)?;
+            } else {
+                let on = v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ports: Vec<String> = v.get("ports").and_then(|p| p.as_array()).map(|a| a.iter().map(|p| p.to_string()).collect()).unwrap_or_default();
+                out(&format!("{}{}\n", if on { "connected" } else { "not connected" }, if ports.is_empty() { String::new() } else { format!(" · ports {}", ports.join(", ")) }))?;
+            }
+        }
+        LocalCmd::Ls { path } => {
+            let es = l::ls(path.as_deref().unwrap_or("~")).await?;
+            if j {
+                json(&es)?;
+            } else {
+                for e in es {
+                    out(&format!("{}\n", serde_json::to_value(&e).ok().and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from)).unwrap_or_default()))?;
+                }
+            }
+        }
+        LocalCmd::Cat { path } => {
+            use std::io::Write;
+            let b = l::cat(&path).await?;
+            let mut o = std::io::stdout().lock();
+            o.write_all(&b)?;
+            o.flush()?;
+        }
+        LocalCmd::Cp { src, dst } => {
+            let to = l::cp(&src, &dst).await?;
+            if j {
+                json(&json!({ "path": to }))?;
+            } else {
+                out(&format!("{to}\n"))?;
+            }
+        }
+        LocalCmd::Open { url } => l::open(&url).await?,
+        LocalCmd::Copy => {
+            use std::io::Read;
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            l::copy(&s).await?;
+        }
+        LocalCmd::Paste => out(&l::paste().await?)?,
+        LocalCmd::Notify { message, title } => l::notify(&message, title.as_deref()).await?,
+        LocalCmd::Exec { cwd, command } => {
+            let r = l::exec(&command.join(" "), cwd.as_deref()).await?;
+            out(&r.stdout)?;
+            eprint!("{}", r.stderr);
+            return Ok(r.code);
+        }
+    }
+    Ok(0)
+}
+
+// ── image, doctor, machine ───────────────────────────────────────────────────
+
+/// What the box image carries (`ptxp image -o json`), from docs "The box image".
+pub const BAKED: &[&str] = &[
+    "ubuntu 26.04", "node 24", "bun", "pnpm", "go", "uv", "python 3", "rust", "build-essential", "clang", "cmake", "docker", "git", "git-lfs", "gh", "delta",
+    "ripgrep", "fd", "fzf", "bat", "eza", "zoxide", "jq", "tmux", "zsh", "neovim", "aws", "postgresql-client", "redis-tools", "playwright deps", "claude", "codex", "opencode", "pi",
+];
+
+async fn image_cmd(g: &Global, rebuild: bool) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task("Box image");
+    let list: Value = c.client.get("/v1/templates").query("name", spec::TEMPLATE).query("limit", 200).send().await?;
+    let rows: Vec<Value> = list.get("rows").or_else(|| list.get("data")).or_else(|| list.get("templates")).and_then(|r| r.as_array()).cloned().or_else(|| list.as_array().cloned()).unwrap_or_default();
+    let ready = rows.iter().filter(|t| t["name"] == spec::TEMPLATE).find(|t| t["state"] == "ready").cloned();
+    let detail = match &ready {
+        Some(t) => c.client.get(format!("/v1/templates/{}", t["id"].as_str().unwrap_or(""))).send::<Value>().await.ok(),
+        None => None,
+    };
+    let rev = detail.as_ref().and_then(image::template_rev);
+    let stale = rev.as_deref() != Some(image::TEMPLATE_REV);
+    if rebuild {
+        tk.set("building (a few minutes)");
+        if let Err(e) = boxes::ensure_template(&c, &image::template_spec(), true, &tk).await {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+        tk.ok(Some(&format!("{} rev {} ready", spec::TEMPLATE, image::TEMPLATE_REV)));
+    } else {
+        match (&ready, stale) {
+            (None, _) => tk.warn("not built yet (onboarding builds it, or ptxp image --rebuild)"),
+            (Some(_), true) => tk.warn(&format!("rev {} is older than this ptxp's rev {}: ptxp image --rebuild", rev.as_deref().unwrap_or("?"), image::TEMPLATE_REV)),
+            (Some(_), false) => tk.ok(Some(&format!("{} rev {} ready", spec::TEMPLATE, image::TEMPLATE_REV))),
+        }
+    }
+    ui.finish();
+    if g.output == Output::Json {
+        let base = detail.as_ref().and_then(|d| d.get("image").cloned()).unwrap_or(Value::Null);
+        json(&json!({ "template": spec::TEMPLATE, "ready": ready.is_some() || rebuild, "rev": if rebuild { Some(image::TEMPLATE_REV.to_string()) } else { rev }, "current_rev": image::TEMPLATE_REV, "stale": stale && !rebuild, "base_image": base, "baked": BAKED }))?;
+    }
+    Ok(0)
+}
+
+async fn doctor_cmd(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task("Checking");
+    let r = async {
+        let b = boxes::wake(&c, boxes::must(&c, name.as_deref()).await?).await?;
+        tk.set(&format!("{}: every check in one round trip", b.name));
+        doctor::run(&c, &b).await
+    }
+    .await;
+    tk.clear();
+    ui.finish();
+    let rows = r?;
+    if g.output == Output::Json {
+        json(&rows)?;
+    } else {
+        let caps = ptxp_ui::caps();
+        for r in &rows {
+            let s = if r.ok { Step::ok(r.check.clone()).detail(r.detail.clone()) } else { Step::fail(r.check.clone()).detail(format!("{} → {}", r.detail, r.fix)) };
+            let _ = ptxp_ui::eprintln_above(&s.render(caps, 16));
+        }
+    }
+    Ok(if rows.iter().all(|r| r.ok) { 0 } else { 1 })
+}
+
+async fn save(g: &Global, name: Option<String>, list: bool) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    if list {
+        let m = machine::read(&c).await?;
+        let versions = m.as_ref().map(|m| m.versions.clone()).unwrap_or_default();
+        if g.output == Output::Json {
+            json(&json!({ "volume": machine::machine_volume(), "versions": versions }))?;
+        } else if versions.is_empty() {
+            ptxp_ui::note("nothing saved yet: ptxp save keeps your box's whole disk as your machine");
+        } else {
+            let mut t = Table::new(["version", "saved", "", "commit"]);
+            for v in &versions {
+                t.row([v.version.clone(), v.at.clone().unwrap_or_default().chars().take(16).collect(), if v.current { "← new boxes start here".into() } else { String::new() }, v.commit_id.chars().take(12).collect()]);
+            }
+            out(&nl(t.render(&out_caps())))?;
+        }
+        return Ok(0);
+    }
+    let b = boxes::must(&c, name.as_deref()).await?;
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task(format!("Saving {}", b.name));
+    let r = machine::save(&c, &b, &tk).await;
+    let (s, nb) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+    };
+    if s.first {
+        tk.set("setting up");
+        if let Err(e) = setup::setup_box(&c, &nb, &tk).await {
+            tk.warn(&short(&e));
+        }
+    }
+    tk.ok(Some(&format!("{} · new boxes and scale start from it", s.version)));
+    ui.finish();
+    if g.output == Output::Json {
+        json(&s)?;
+    }
+    Ok(0)
+}
+
+async fn restore(g: &Global, version: &str, name: Option<String>, yes: bool) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let target = match &name {
+        Some(n) => Some(boxes::must(&c, Some(n)).await?),
+        None => None,
+    };
+    if !yes && !confirm(g, &format!("reset {} to {version}? what it installed since is gone (the home is kept)", target.as_ref().map_or("your machine's box", |b| b.name.as_str())), false)? {
+        return Ok(1);
+    }
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task(format!("Restoring {version}"));
+    let r = machine::restore(&c, version, target, &tk).await;
+    let (v, b) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+    };
+    if let Some(b) = &b {
+        tk.set("setting up");
+        let _ = setup::setup_box(&c, b, &tk).await;
+    }
+    tk.ok(Some(&match &b {
+        Some(b) => format!("{} is at {}; new boxes start from it", b.name, v.version),
+        None => format!("new boxes start from {}", v.version),
+    }));
+    ui.finish();
+    if g.output == Output::Json {
+        json(&json!({ "version": v.version, "tag": v.tag, "box": b.as_ref().map(|b| b.name.clone()) }))?;
+    }
+    Ok(0)
+}
+
+// ── login ────────────────────────────────────────────────────────────────────
+
+async fn login(g: &Global, a: LoginArgs) -> anyhow::Result<i32> {
+    let s = config::resolve(&overrides(g)?);
+    let token = match a.token.as_deref() {
+        Some("-") => Some(auth::read_token_stdin()?),
+        Some(_) => return Err(CliError::new("a key is never an argument").hint("ptxp login --token -   (reads it from stdin)").code(2).into()),
+        None => None,
+    };
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task("Signing in");
+    let o = auth::LoginOpts {
+        org: a.org,
+        no_browser: a.no_browser,
+        token,
+        no_input: g.no_input,
+        remember_urls: g.api_url.is_some() || g.lane.is_some(),
+        recorder: ptxp_metrics::api::api_recorder(),
+        ..Default::default()
+    };
+    let paste = |q: &str| ui.pause(|| ptxp_ui::prompt::secret(q)).map_err(|e| std::io::Error::other(e.to_string()));
+    let r = auth::login(&s, &o, &tk, &paste).await;
+    match &r {
+        Ok(l) => tk.ok(Some(&format!("{} · {} · {}", l.user, l.org, l.api_url))),
+        Err(e) => tk.fail(&short(e)),
+    }
+    ui.finish();
+    let l = r?;
+    if g.output == Output::Json {
+        json(&l)?;
+    }
+    Ok(0)
+}
+
+async fn logout(g: &Global, everywhere: bool) -> anyhow::Result<i32> {
+    let s = config::resolve(&overrides(g)?);
+    let mut box_key = None;
+    if everywhere {
+        // The boxes' own key, revoked with ours and removed from the home.
+        if let Ok(c) = ctx(g) {
+            if let Ok(vol) = ptxp_api::volumes::Volume::get(&c.client, &spec::home_volume()).await {
+                if let Ok(Some(b)) = vol.read_opt("/.config/platinum/credentials").await {
+                    let map = config::parse_credentials(&String::from_utf8_lossy(&b));
+                    if let Some(t) = map.get("default") {
+                        box_key = Some(auth::revoke_token(&c.client, &ptxp_api::Secret::new(t.clone())).await.map(|_| "revoked").unwrap_or("not revoked"));
+                        let _ = vol.remove("/.config/platinum/credentials", false).await;
+                    }
+                }
+            }
+        }
+    }
+    let r = auth::logout(&s, true).await?;
+    if g.output == Output::Json {
+        let mut v = serde_json::to_value(&r)?;
+        v["box_key"] = json!(box_key);
+        json(&v)?;
+    } else {
+        let what = match (&r.revoked, r.removed) {
+            (Some(_), true) => "this computer's key revoked and removed".to_string(),
+            (None, true) => format!("key removed{}", r.revoke_error.as_deref().map(|e| format!(" (not revoked: {e})")).unwrap_or_default()),
+            _ => "no key stored for this profile".to_string(),
+        };
+        step_ok(g, "Signed out", what, None);
+        if let Some(k) = box_key {
+            step_ok(g, "Box key", k, None);
+        }
+        if r.env_key {
+            ptxp_ui::note("PLATINUM_API_KEY is still set in this shell");
+        }
+    }
+    Ok(0)
+}
+
+// ── bench, update ────────────────────────────────────────────────────────────
+
+struct Hooks;
+impl ptxp_metrics::bench::Hooks for Hooks {
+    fn setup<'a>(&'a self, ctx: &'a Ctx, b: &'a DevBox) -> Option<ptxp_metrics::bench::BoxFut<'a, anyhow::Result<()>>> {
+        Some(Box::pin(async move { setup::setup_box(ctx, b, &ptxp_ui::Quiet).await.map(drop) }))
+    }
+    fn link<'a>(&'a self, _ctx: &'a Ctx, b: &'a DevBox) -> Option<ptxp_metrics::bench::BoxFut<'a, anyhow::Result<()>>> {
+        Some(Box::pin(async move {
+            // The daemon finds the box by name in the cache (it is on the bench's home).
+            cache::remember(b);
+            ptxp_link::daemon::ensure(&b.name)?;
+            Ok(())
+        }))
+    }
+    fn unlink<'a>(&'a self, _ctx: &'a Ctx, b: &'a DevBox) -> Option<ptxp_metrics::bench::BoxFut<'a, anyhow::Result<()>>> {
+        Some(Box::pin(async move {
+            ptxp_link::daemon::stop(&b.name)?;
+            Ok(())
+        }))
+    }
+    fn scan<'a>(&'a self) -> Option<ptxp_metrics::bench::BoxFut<'a, anyhow::Result<ptxp_metrics::bench::ScanStat>>> {
+        Some(Box::pin(async move {
+            let f = tokio::task::spawn_blocking(|| ptxp_move::scan::scan(&ptxp_api::paths::home(), HistoryWindow::default())).await?;
+            Ok(ptxp_metrics::bench::ScanStat { files: f.iter().map(|k| k.files).sum(), kinds: f.len() as u64 })
+        }))
+    }
+}
+
+async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
+    use ptxp_metrics::bench;
+    let c = ctx(g)?;
+    let suite = bench::Suite::parse(&a.suite).ok_or_else(|| CliError::new(format!("{:?} is not a suite", a.suite)).hint("--suite quick|full").code(2))?;
+    let opts = bench::BenchOpts { suite, boxes: a.boxes, prefix: a.prefix, home: a.home, keys: a.keys, keep: a.keep, ..Default::default() };
+    opts.check()?;
+    let ui = Ui::new(silent(g), true, Some(format!("bench · {} · {}", suite.as_str(), c.client.api_url())));
+    let tk = ui.task("Benchmark");
+    let r = bench::run(&c, &opts, &Hooks, &tk).await;
+    let report = match r {
+        Ok(r) => r,
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            return Err(e);
+        }
+    };
+    tk.ok(Some(&format!("{} rows · {} failed", report.rows.len(), report.failed())));
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let dir = a.out.map(PathBuf::from).or_else(|| bench::reports_dir(&cwd)).unwrap_or_else(|| ptxp_metrics::state_dir().join("reports"));
+    let md = bench::write_report(&dir, &report)?;
+    let trend = a.trend.map(PathBuf::from).unwrap_or_else(|| dir.join("trend.md"));
+    let regressions = ptxp_metrics::trend::append(&trend, &report)?;
+    ui.note(&format!("report {} · {} regression{}", md.display(), regressions.len(), if regressions.len() == 1 { "" } else { "s" }));
+    ui.finish();
+    if g.output == Output::Json {
+        json(&bench::json(&report, &regressions))?;
+    } else {
+        out(&bench::markdown(&report))?;
+    }
+    Ok(if !regressions.is_empty() { 3 } else if report.failed() > 0 { 1 } else { 0 })
+}
+
+fn update(g: &Global) -> anyhow::Result<i32> {
+    let url = std::env::var("PTXP_INSTALL_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "https://platinum.dev/ptxp/install.sh".into());
+    if !silent(g) {
+        ptxp_ui::note(&format!("installing the newest ptxp from {url}"));
+    }
+    let st = std::process::Command::new("sh").arg("-c").arg("curl -fsSL \"$0\" | sh").arg(&url).status().context("running the installer")?;
+    Ok(st.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_parse_and_reopen() {
+        let (boot, s) = parse_sessions("abc-123\ntab-a1\t/work/x\nweird name\t/x\ntab-b2\t/home/dev\n");
+        assert_eq!(boot, "abc-123");
+        assert_eq!(s, [("tab-a1".to_string(), "/work/x".to_string()), ("tab-b2".to_string(), "/home/dev".to_string())]);
+        let sc = reopen_script(&s);
+        let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap();
+        assert!(o.status.success());
+        assert!(sc.contains("new-session -d -s tab-a1 -c '\\''/work/x'\\''"), "{sc}");
+    }
+
+    #[test]
+    fn names() {
+        assert!(check_name("main-1").is_ok() && check_name("e2e_x").is_ok());
+        assert!(check_name("-x").is_err() && check_name("a b").is_err() && check_name("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    #[test]
+    fn the_session_listing_is_shell() {
+        let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(super::SESSIONS).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(super::SESSIONS.contains("${T}"));
+    }
+}

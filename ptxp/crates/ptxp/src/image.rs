@@ -1,0 +1,330 @@
+//! The box image and box setup, as text (port of box/spec.ts, rebuilt on
+//! docs/internal/ptxp.md "The box image"). The image is `ptxp/image/setup.sh`
+//! run once at template build; box setup always runs THIS binary's
+//! [`bootstrap_script`], not the image's copy, so a setup change reaches
+//! existing boxes.
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+/// Bumped whenever the image steps change (`ptxp image --rebuild`). Matches
+/// `REV` in ptxp/image/setup.sh.
+pub const TEMPLATE_REV: &str = ptxp_api::spec::IMAGE_REV;
+
+/// The image build: Ubuntu 26.04 + the stack, idempotent (also `sudo bash` on a box).
+pub const SETUP_SH: &str = include_str!("../../../image/setup.sh");
+
+/// Ubuntu 26.04, pinned by digest (the platform takes no floating tags).
+/// `PTXP_BASE_IMAGE` overrides it (the 24.04 fallback: `ubuntu:24.04`).
+pub const BASE_IMAGE: &str = "docker.io/library/ubuntu:resolute-20261006@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944";
+
+/// The first line of the build step; `ptxp image` reads it back from the
+/// live template to tell whether it is current.
+pub fn rev_marker() -> String {
+    format!("# ptxp image rev {TEMPLATE_REV}")
+}
+
+/// The `POST /v1/templates/from-spec` body: the base, one step that runs
+/// setup.sh, and the template's minimum size (a box below it is refused:
+/// 2 vCPU / 4 GiB keep small test boxes possible; ptxp always sends a size).
+pub fn template_spec() -> Value {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(SETUP_SH);
+    let base = std::env::var("PTXP_BASE_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| BASE_IMAGE.to_string());
+    let cmd = format!(
+        "{}\nset -e\necho {b64} | base64 -d > /tmp/pt-box-setup.sh\nPT_IMAGE_BUILD=1 bash /tmp/pt-box-setup.sh\nrm -f /tmp/pt-box-setup.sh",
+        rev_marker()
+    );
+    json!({
+        "name": ptxp_api::spec::TEMPLATE,
+        "base_image": base,
+        "default_cpu": 2,
+        "default_ram_mb": 4096,
+        "default_disk_gb": ptxp_api::spec::DEFAULT_SIZE.disk_gb,
+        "size_mb": 12288,
+        "steps": [{ "op": "run", "cmd": cmd }],
+    })
+}
+
+/// The rev a template's build spec was made from ("1" for the TS
+/// prototype's, which wrote `/etc/pt-experience/rev`), or None.
+pub fn template_rev(tpl: &Value) -> Option<String> {
+    let spec = tpl.get("buildSpec").or_else(|| tpl.get("build_spec"))?;
+    let cmd = spec.pointer("/steps/0/cmd")?.as_str()?;
+    if let Some(rest) = cmd.strip_prefix("# ptxp image rev ") {
+        return rest.lines().next().map(|s| s.trim().to_string());
+    }
+    let i = cmd.rfind("> /etc/pt-experience/rev")?;
+    let head = cmd[..i].trim_end();
+    let q = head.trim_end_matches(['"', '\'']);
+    let start = q.rfind(['"', '\'', ' ']).map_or(0, |j| j + 1);
+    Some(q[start..].to_string()).filter(|s| !s.is_empty())
+}
+
+/// Box setup as root (idempotent; create, fork, resize, up): dev holds uid
+/// 1000, /work owned by dev, the home's ownership and credential modes,
+/// ~/code → /work, Desktop, .pt, /etc/tmux.conf, the zsh defaults,
+/// `gh auth setup-git`, BROWSER and xdg-open → `ptxp local open`. Prints
+/// `ok` last. What keeps running is [`daemons_script`].
+pub fn bootstrap_script() -> String {
+    format!(
+        r#"set -e
+H=/home/dev
+B={bin}
+as_dev() {{ runuser -u dev -- env HOME=$H sh -c "$1"; }}
+# dev holds uid 1000: tmux's socket path depends on it, and Ubuntu's image
+# gives it to `ubuntu` (lesson 3).
+if ! id -u dev >/dev/null 2>&1; then
+  u=$(getent passwd 1000 | cut -d: -f1)
+  if [ -n "$u" ]; then userdel "$u" 2>/dev/null || usermod -u 1999 "$u"; fi
+  g=$(getent group 1000 | cut -d: -f1)
+  if [ -n "$g" ] && [ "$g" != dev ]; then groupdel "$g" 2>/dev/null || groupmod -g 1999 "$g" 2>/dev/null || true; fi
+  getent group dev >/dev/null || groupadd -g 1000 dev 2>/dev/null || groupadd dev
+  useradd -M -d $H -s "$(command -v zsh || echo /bin/bash)" -u 1000 -g dev dev
+fi
+echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev && chmod 440 /etc/sudoers.d/dev
+if getent group docker >/dev/null; then usermod -aG docker dev 2>/dev/null || true; fi
+install -d -m 755 /work /work/.cache /work/.cache/zsh /etc/pt-experience
+chown dev:dev /work /work/.cache /work/.cache/zsh
+chown dev:dev $H 2>/dev/null || true
+# Files written through the volume files API arrive owned by root and
+# without their local modes (lesson 4): the credentials now, the rest of the
+# home in the background (a walk of a big home over FUSE takes seconds).
+for f in .claude/.credentials.json .codex/auth.json .aws/credentials .config/gh/hosts.yml .local/share/opencode/auth.json .npmrc .netrc .docker/config.json .config/platinum/credentials; do
+  if [ -f "$H/$f" ]; then chown dev:dev "$H/$f" 2>/dev/null || true; chmod 600 "$H/$f" 2>/dev/null || true; fi
+done
+if [ -d $H/.ssh ]; then
+  chown -R dev:dev $H/.ssh 2>/dev/null || true; chmod 700 $H/.ssh 2>/dev/null || true
+  find $H/.ssh -type f ! -name '*.pub' -exec chmod 600 {{}} + 2>/dev/null || true
+fi
+find $H -maxdepth 2 -xdev ! -user dev ! -path "$H/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null || true
+for d in Desktop .pt .local/bin .config; do [ -e "$H/$d" ] || as_dev "mkdir -p '$H/$d'"; done
+[ -e $H/code ] || [ -L $H/code ] || as_dev "ln -s /work $H/code"
+# ~/.pt/context.md is this box's own (the home is shared): a link to /run.
+install -d -o dev -g dev -m 755 {ctx_dir}
+[ -e $H/.pt/context.md ] || [ -L $H/.pt/context.md ] || as_dev "ln -s {ctx_file} $H/.pt/context.md"
+# The environment: rev 3 images have /etc/pt-experience/env.sh (profile.d
+# links to it: never write through that link); older ones get it here.
+if [ ! -f /etc/pt-experience/env.sh ]; then
+  base64 -d > /etc/profile.d/pt-experience.sh <<'PTXP_B64'
+{profile}
+PTXP_B64
+  grep -q profile.d/pt-experience.sh /etc/zsh/zshenv 2>/dev/null || echo '. /etc/profile.d/pt-experience.sh' >> /etc/zsh/zshenv
+fi
+base64 -d > /etc/pt-experience/zshrc <<'PTXP_B64'
+{zshrc}
+PTXP_B64
+if [ ! -e $H/.zshrc ]; then
+  as_dev "printf '%s\n' '# Your zsh config, on the home every box shares. The box defaults: /etc/pt-experience/zshrc.' '[ -f /etc/pt-experience/zshrc ] && . /etc/pt-experience/zshrc' '[ -f ~/.zshrc.local ] && . ~/.zshrc.local' > $H/.zshrc"
+fi
+base64 -d > /etc/tmux.conf <<'PTXP_B64'
+{tmux}
+PTXP_B64
+# Links and logins open in the browser of the computer you work from.
+printf '#!/bin/sh\nexec {bin} local open "$@"\n' > /usr/local/bin/pt-open && chmod 755 /usr/local/bin/pt-open
+ln -sf /usr/local/bin/pt-open /usr/local/bin/xdg-open
+if [ -f $H/.config/gh/hosts.yml ] && command -v gh >/dev/null 2>&1; then as_dev "gh auth setup-git >/dev/null 2>&1 || true"; fi
+echo ok
+"#,
+        bin = ptxp_api::spec::BOX_BIN,
+        ctx_dir = crate::context::DIR,
+        ctx_file = crate::context::FILE,
+        profile = b64(profile()),
+        zshrc = b64(zshrc()),
+        tmux = b64(tmux_conf()),
+    )
+}
+
+/// What keeps running after setup, started as a managed process by
+/// [`crate::setup::setup_box`] (an exec's children are reaped when it
+/// answers): dockerd (no systemd on a box: pt-init), the link agent, and
+/// the ownership walk of the rest of the home.
+pub fn daemons_script() -> String {
+    format!(
+        r#"B={bin}
+if command -v dockerd >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null 2>&1; then
+  setsid dockerd >/var/log/dockerd.log 2>&1 </dev/null &
+fi
+# Running on a binary that setup replaced: stopped, so the new one takes over.
+live() {{
+  p=$(cat "$1" 2>/dev/null || true)
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  case "$(readlink /proc/$p/exe 2>/dev/null)" in
+    *" (deleted)") kill "$p" 2>/dev/null; sleep 0.2; return 1 ;;
+  esac
+}}
+if [ -x $B ] && ! live {agent_pid}; then
+  install -d -m 750 -o root -g dev /run/pt-link
+  setsid runuser -u dev -- $B agent >>{agent_log} 2>&1 </dev/null &
+fi
+if [ -x $B ] && ! live {ctx_pid}; then
+  install -d -o dev -g dev -m 755 {ctx_dir}
+  setsid runuser -u dev -- $B context --watch >/dev/null 2>&1 </dev/null &
+fi
+setsid sh -c 'find /home/dev -xdev ! -user dev ! -path "/home/dev/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null' >/dev/null 2>&1 </dev/null &
+sleep 0.2
+"#,
+        bin = ptxp_api::spec::BOX_BIN,
+        agent_pid = ptxp_link::protocol::AGENT_PIDFILE,
+        agent_log = ptxp_link::protocol::AGENT_LOG,
+        ctx_pid = crate::context::PID,
+        ctx_dir = crate::context::DIR,
+    )
+}
+
+fn b64(s: &str) -> String {
+    let e = base64::engine::general_purpose::STANDARD.encode(s);
+    // Heredoc lines of 76: base64 -d takes them, a log reads them.
+    e.as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+/// /etc/tmux.conf: no alternate screen, escape-time 0, extended keys
+/// (csi-u: Shift+Enter in agents), truecolor, OSC 52, focus events, titles,
+/// no status bar.
+pub fn tmux_conf() -> &'static str {
+    r##"# Platinum Experience: tmux that feels like your local terminal, not like tmux.
+set -g default-terminal "tmux-256color"
+set -ga terminal-features ",*:RGB:clipboard:extkeys:focus:title:usstyle:sync"
+set -g escape-time 0
+set -g status off
+set -g history-limit 100000
+set -g set-clipboard on
+set -g allow-passthrough on
+set -g focus-events on
+set -g extended-keys always
+set -gq extended-keys-format csi-u
+set -g set-titles on
+set -g set-titles-string "#{?PT_BOX,#{PT_BOX},box} · #{b:pane_current_path} — #{pane_current_command}"
+set -g mouse off
+set -g bell-action any
+setw -g aggressive-resize on
+# No alternate screen: output scrolls into your own terminal's scrollback,
+# so trackpad scrolling, search and selection work exactly as they do locally.
+set -ga terminal-overrides ",*:smcup@:rmcup@"
+"##
+}
+
+/// The box's zsh defaults (/etc/pt-experience/zshrc). `~/.zshrc` lives on
+/// the home volume and sources it; user additions go in ~/.zshrc.local.
+pub fn zshrc() -> &'static str {
+    r#"# Platinum Experience: the box's zsh defaults. Box setup rewrites this file;
+# yours go in ~/.zshrc and ~/.zshrc.local (on the home every box shares).
+typeset -U path
+path=("$HOME/.local/bin" $path)
+HISTFILE=~/.zsh_history HISTSIZE=200000 SAVEHIST=200000
+setopt SHARE_HISTORY INC_APPEND_HISTORY HIST_IGNORE_ALL_DUPS HIST_REDUCE_BLANKS AUTO_CD INTERACTIVE_COMMENTS
+# -C: the dump is reused without the audit (530 ms → 30 ms per prompt).
+[ -d /work/.cache/zsh ] || mkdir -p /work/.cache/zsh 2>/dev/null
+autoload -Uz compinit && compinit -C -d /work/.cache/zsh/zcompdump
+[ -f /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ] && . /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+[ -f /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ] && . /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+(( $+commands[zoxide] )) && eval "$(zoxide init zsh)"
+autoload -Uz vcs_info; precmd() { vcs_info }
+zstyle ':vcs_info:git:*' formats ' %F{244}%b%f'
+setopt PROMPT_SUBST
+PROMPT='%F{white}%B${PT_BOX:-box}%b%f %F{244}%~%f${vcs_info_msg_0_} %F{white}›%f '
+alias ll='ls -lah' g=git c=claude cx=codex
+[[ $PWD == $HOME ]] && cd /work 2>/dev/null
+true
+"#
+}
+
+/// /etc/profile.d/pt-experience.sh for images before rev 3 (rev 3 has
+/// /etc/pt-experience/env.sh): caches on /work/.cache, BROWSER, PT_BOX.
+pub fn profile() -> &'static str {
+    r#"# Platinum Experience: caches on the root disk, never on the shared home volume.
+export XDG_CACHE_HOME=/work/.cache
+export npm_config_cache=/work/.cache/npm
+export BUN_INSTALL_CACHE_DIR=/work/.cache/bun
+export UV_CACHE_DIR=/work/.cache/uv
+export PIP_CACHE_DIR=/work/.cache/pip
+export GOMODCACHE=/work/.cache/go/mod GOCACHE=/work/.cache/go/build
+export CARGO_HOME=/work/.cache/cargo
+export TURBO_CACHE_DIR=/work/.cache/turbo
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+# Links and logins open in the browser of the computer you are working from.
+export BROWSER=/usr/local/bin/pt-open
+export IS_SANDBOX=1
+export COLORTERM=truecolor
+export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+[ -f /etc/pt-env ] && . /etc/pt-env
+[ -f /etc/pt-experience/box ] && export PT_BOX="$(cat /etc/pt-experience/box)"
+"#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bash_n(script: &str) {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), script).unwrap();
+        let o = std::process::Command::new("bash").arg("-n").arg(tmp.path()).output().unwrap();
+        assert!(o.status.success(), "bash -n: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn scripts_are_valid_shell() {
+        bash_n(&bootstrap_script());
+        bash_n(&daemons_script());
+        bash_n(SETUP_SH);
+        bash_n(template_spec()["steps"][0]["cmd"].as_str().unwrap());
+        assert!(bootstrap_script().trim_end().ends_with("echo ok"));
+    }
+
+    #[test]
+    fn the_spec_carries_setup_and_its_rev() {
+        let s = template_spec();
+        assert_eq!(s["name"], ptxp_api::spec::TEMPLATE);
+        assert!(ptxp_api::spec::TEMPLATE.ends_with(&format!("-{TEMPLATE_REV}")), "one template name per image rev");
+        let cmd = s["steps"][0]["cmd"].as_str().unwrap();
+        assert!(cmd.starts_with(&rev_marker()));
+        assert!(SETUP_SH.contains(&format!("REV={TEMPLATE_REV}\n")), "setup.sh REV and TEMPLATE_REV drifted");
+        assert_eq!(template_rev(&json!({"buildSpec": s})).as_deref(), Some(TEMPLATE_REV));
+        // The TS prototype's template wrote its rev at the end.
+        let ts = json!({"buildSpec":{"steps":[{"op":"run","cmd":"set -e\napt-get update\necho \"1\" > /etc/pt-experience/rev\napt-get clean"}]}});
+        assert_eq!(template_rev(&ts).as_deref(), Some("1"));
+        assert_eq!(template_rev(&json!({})), None);
+    }
+
+    #[test]
+    fn box_files_carry_the_fixes() {
+        // The prompt names the box: no escaped `\$` (the TS String.raw kept it).
+        assert!(zshrc().contains("${PT_BOX:-box}") && !zshrc().contains("\\$"));
+        // ~/.bun/bin must not lead PATH; the TS updater switch is gone.
+        assert!(!zshrc().contains(".bun/bin") && !profile().contains("DISABLE_AUTOUPDATER"));
+        assert!(tmux_conf().contains("smcup@:rmcup@") && tmux_conf().contains("extended-keys-format csi-u"));
+        let b = bootstrap_script();
+        assert!(b.contains("useradd -M -d $H") && b.contains("-u 1000"));
+        assert!(b.contains("/usr/local/bin/ptxp local open"));
+        assert!(!b.contains("echo ok\necho"));
+    }
+
+    #[test]
+    fn bootstrap_runs_in_a_fake_root() {
+        // The heredocs decode to exactly the files.
+        let tmp = tempfile::tempdir().unwrap();
+        let script = bootstrap_script();
+        for (name, body) in [("tmux.conf", tmux_conf()), ("zshrc", zshrc())] {
+            let start = script.find(&format!("> /etc/{}", if name == "zshrc" { "pt-experience/zshrc" } else { name })).unwrap();
+            let rest = &script[start..];
+            let a = rest.find("<<'PTXP_B64'\n").unwrap() + "<<'PTXP_B64'\n".len();
+            let e = rest[a..].find("\nPTXP_B64").unwrap();
+            let p = tmp.path().join(name);
+            std::fs::write(&p, &rest[a..a + e]).unwrap();
+            let o = std::process::Command::new("sh").arg("-c").arg("base64 -d < \"$0\"").arg(&p).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout), body, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dump {
+    /// `PTXP_DUMP=<file> cargo test -p ptxp dump_bootstrap -- --ignored`: the script, for a look on a box.
+    #[test]
+    #[ignore]
+    fn dump_bootstrap() {
+        if let Ok(p) = std::env::var("PTXP_DUMP") {
+            std::fs::write(p, super::bootstrap_script()).unwrap();
+        }
+    }
+}
