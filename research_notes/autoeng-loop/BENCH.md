@@ -109,6 +109,14 @@ losslessly retained. Fresh integer-budget controls cover exact/+1-byte limits
 without floating admission or claims of huge physical allocations. The index
 was removed, no timing receives credit, and no missing samples are inferred.
 
+Entry twenty-four retains this coverage contract with empty metrics. The
+[release receipt](improvement-evidence/2026-10-24-purge-native-release.json)
+binds 26 successful PR checks and main's 23 successful checks plus one
+source-authorized informational coverage-report skip to both exact-source
+Development control planes, authenticated smoke and fresh public TLS checks.
+The skipped push-only report is not counted as a passed test. Hosts, web and
+routing are unchanged; no Production promotion or impact is claimed.
+
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
 improvements retain raw durations so their p95 can be recomputed;
