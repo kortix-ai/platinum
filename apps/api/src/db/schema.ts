@@ -1123,9 +1123,6 @@ export const sandboxes = pgTable('sandboxes', {
   // other orgs; the live-child inventory index cannot cover the self-FK probe.
   // Built CONCURRENTLY by migrations/2026-10-24-sandboxes-parent-fk-index.sql.
   parentFkIdx: index('sandboxes_parent_fk_idx').on(t.parentId).where(sql`${t.parentId} is not null`),
-  // Retention eligibility still applies the unchanged 30/90-day CASE predicate;
-  // scan only tombstones before evaluating it. Built CONCURRENTLY in the hand lane.
-  deletedAtIdx: index('sandboxes_deleted_at_idx').on(t.deletedAt).where(sql`${t.deletedAt} is not null`),
   // The heartbeat template-warm feed (hosts.ts) runs two correlated subqueries
   // per ready template — `count(*) ... WHERE template_id = t.id` and
   // `max(created_at) ... WHERE template_id = t.id`. The latter has no other
