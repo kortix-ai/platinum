@@ -51,7 +51,7 @@ type Suite = {
 export const suites: Suite[] = [
   { id: "flow-contract", tier: "offline", command: ["bun", "tests/test.ts", "validate"], description: "Flow-map invariants and referenced-file checks" },
   { id: "catalog-contract", tier: "offline", command: ["bun", "test", "tests/catalog.test.ts"], description: "Real baseline/feature selection, inherited offline coverage, tier exclusions and live-execution safety" },
-  { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs", "infra/ci/lanes.test.ts"], description: "One-guest CI allocation, isolated execution lanes, cancellation, durable cleanup and exact-SHA deployment dispatch" },
+  { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs", "infra/ci/lanes.test.ts", "infra/ci/expr.test.ts"], description: "One-guest CI allocation, isolated execution lanes, label-filter concurrency, cancellation, durable cleanup and exact-SHA deployment dispatch" },
   { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
   { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
   { id: "giga-harness", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "verify/giga", "-p", "test_*.py"], description: "Load measurement, independent durability oracles, evidence validity and non-green failure/skip verdicts" },
@@ -113,7 +113,7 @@ export const flows: Flow[] = [
     id: "ci-ephemeral-jobs",
     journey: "Run a CI job from a shared image and reclaim its sandbox on completion, failure, cancellation or controller restart",
     surfaces: ["rest", "sdk-ts", "host"], suites: ["ci-lifecycle", "ci-lifecycle-live", "ci-expiry", "api-unit", "api-integration"],
-    edgeCases: ["unlabelled and draft PRs allocate nothing", "ready-for-test admits an existing head", "label removal and draft conversion cancel active checks", "re-adding the label retries the same SHA", "unrelated labels do not restart checks", "PR results are advisory; deployment tests remain mandatory", "create committed but its response was lost", "failed boot after idempotency key eviction", "definite admission refusal must not allocate during cleanup", "PR closed or superseded", "controller SIGTERM and SIGKILL", "delete retries exhausted must keep a red status and durable retry record", "ordinary sandboxes retain their backup default; CI disables periodic backups explicitly", "promotion leaves capacity for the deployment it waits for", "fresh job services and a clean checkout inside a shared guest"],
+    edgeCases: ["unlabelled and draft PRs allocate nothing", "ready-for-test admits an existing head", "unadmitted opening events cannot cancel admitted checks", "label removal and draft conversion cancel active checks", "re-adding the label retries the same SHA", "unrelated labels do not restart checks", "PR results are advisory; deployment tests remain mandatory", "create committed but its response was lost", "failed boot after idempotency key eviction", "definite admission refusal must not allocate during cleanup", "PR closed or superseded", "controller SIGTERM and SIGKILL", "delete retries exhausted must keep a red status and durable retry record", "ordinary sandboxes retain their backup default; CI disables periodic backups explicitly", "promotion leaves capacity for the deployment it waits for", "fresh job services and a clean checkout inside a shared guest", "every integration file receives a fresh migrated database under its worker lease", "invalid slot ownership or clone failure starts no test and releases its lease"],
     gap: "Public DELETE acknowledges a tombstone and queued host command, not physical teardown. Operator readback must prove deleted state, completed host deletion and absence of VM disks/processes/mounts. A permanently lost controller disk needs operator recovery; the 15-minute idle stop bounds compute but does not erase storage.",
   },
   {
@@ -307,7 +307,7 @@ export const flows: Flow[] = [
     journey: "Inspect usage and credits, set spend limits, pay, refund, and auto-top-up",
     surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "cli"],
     edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race", "scoped settlement ignores and preserves fleet rotation cursor"],
-    recorder: dashboard("Billing"), gap: "Recorder is read-only; payment provider mutation needs fixtures.",
+    recorder: dashboard("Billing"), gap: "Recorder is read-only; payment provider mutation needs fixtures. Local native cutover and fixture-isolation proof does not certify live charging.",
   },
   {
     id: "apps-git",
