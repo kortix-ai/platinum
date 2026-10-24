@@ -114,6 +114,10 @@ primary's.
 
 ### What does not move by default
 
+Superseded by R23 (2026-10-24): everything moves by default, classified and
+marked in the plan; `--secrets dev+staging` (`--skip-prod`) or `--secrets dev`
+holds the rows below back. The table is what `--secrets dev` holds.
+
 | Held | Why | How to release |
 |---|---|---|
 | `DOTENV_PRIVATE_KEY_STAGING` (suna api/web), platinum staging key, suna `tests/.env.staging` | shared staging data plane | explicit `--allow staging-keys` (second confirmation, not the one Enter); company precedent ships staging to sandboxes |
@@ -164,19 +168,25 @@ ignores `mise.local.toml`, so a per-repo file would dirty `git status`.
 `--deep` for the full suites, `--no-stack` to skip servers). PASS/FAIL/WARN/SKIP
 per item, then a summary; exit 0 only when no FAIL.
 
+The checklist is for a box migrated with the dev-lane secrets: `ptxp onboard
+--secrets dev` (or `--skip-prod`, which also moves staging). The default
+(`--secrets all`, R23) moves production-grade keys too, so B12, S05 and P03
+fail on such a box by design.
+
 | ID | Capability | Verification |
 |---|---|---|
 | B01 | Linux, `dev` uid 1000, `HOME=/home/dev` | `uname -s`, `id -u`, `$HOME` |
 | B02 | no Mach-O on PATH | `head -c4` magic of every PATH executable |
 | B03 | node 22, bun ≥ 1.4.2 (1.4.3), pnpm 8.11.0 in suna, go ≥ 1.24 | `node -v`, `bun --version`, `(cd suna && pnpm -v)`, `go version` |
-| B04 | tools | `command -v git git-lfs gh jq lsof psql python3 curl cloudflared gitleaks` |
+| B04 | tools | `command -v git git-lfs gh jq lsof psql pg_isready python3 curl cloudflared gitleaks dotenvx` and the shims `pbcopy pbpaste security pt-open pt-postgres` |
 | B05 | Docker as dev | `docker info`, `docker compose version`, `docker run --rm hello-world` |
 | B06 | `~/.docker/config.json` portable | no `credsStore: desktop`, no `currentContext` |
 | B07 | worktree registry per box | `${KORTIX_HOME:-~/.kortix}` not under `$HOME` |
 | B08 | pnpm store on `/work` | `pnpm store path` on the same device as `/work` |
-| B09 | inotify limits | `sysctl fs.inotify.max_user_watches` ≥ 524288 |
+| B09 | inotify and open-files limits | `sysctl fs.inotify.max_user_watches` ≥ 524288, `ulimit -n` ≥ 65536 |
 | B10 | GitHub works | `gh auth status`, `git ls-remote https://github.com/kortix-ai/suna.git HEAD` |
 | B11 | `~/.gitconfig` portable | no `safe.directory` under `/Users` or `/var/folders`, no `osxkeychain` |
+| B13 | user namespaces | `unshare -Ur true` as dev |
 | B12 | no prod/armor secrets on the box | no `DOTENV_PRIVATE_KEY_PROD` in any `.env.keys`; no `.vercel/.env.production.local`; no `DOTENV_ARMOR_TOKEN` in env or repo env files |
 | S01 | suna checkout | origin `kortix-ai/suna`, `git status` |
 | S02 | hooks | `core.hooksPath` exists with `pre-commit commit-msg pre-push`, no `/Users`; `git hook run pre-commit` exit 0 |
@@ -197,7 +207,7 @@ per item, then a summary; exit 0 only when no FAIL.
 | P03 | dev key only | `apps/api/.env.keys` 0600 with only `DOTENV_PRIVATE_KEY_DEV` |
 | P04 | env check | `PT_ENV_NO_ARMOR=1 bun run env:check` exit 0, `ok   dev`, staging/prod do not decrypt |
 | P05 | dev profile materialized | `apps/api/.env.local` 0600, `PT_PUBLIC_API_URL` host `api-dev.platinum.dev` |
-| P06 | local Postgres + migrate | loopback `DATABASE_URL` answers (`pg_isready`), else a throwaway `postgres:16`; `bun run db:migrate` |
+| P06 | local Postgres + migrate | `pt-postgres up --env-file apps/api/.env.local` (the loopback `DATABASE_URL` as `postgres:16` in Docker, kept as the box's dev DB; a throwaway container only as fallback), `pg_isready`, `bun run db:migrate` |
 | P07 | API runs | `bun run dev`, `curl :PORT/health` 200, stop |
 | P08 | tests | `bun tests/test.ts validate`, two `apps/api` files, `apps/edge` `bun test`, `apps/web` `bun test test` |
 | P09 | web | `bun run lint`, `bun run typecheck`, `bun run dev` → `:3000` < 500 |

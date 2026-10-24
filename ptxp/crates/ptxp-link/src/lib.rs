@@ -18,6 +18,7 @@
 pub use protocol::{LinkPolicy, Op, Request, Response};
 
 pub mod agent;
+pub mod agent_context;
 pub mod answer;
 pub mod daemon;
 pub mod local;

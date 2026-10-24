@@ -23,12 +23,14 @@ echo "${PT_BOX:-not a box}"
 cat ~/.pt/context.md 2>/dev/null || ptxp status -o json
 ```
 
-`~/.pt/context.md` exists only on a box and is refreshed continuously: this
-box's name and size (CPU, RAM, disk), its load and memory pressure, the other
-boxes and their state, the saved-machine version, whether the user's computer
-is linked and which ports it forwards. It is a snapshot: read it again before
-anything heavy, not just once per session. Without it, `ptxp status -o json`
-lists the boxes and `nproc; free -m; uptime` shows this one.
+`~/.pt/context.md` exists only on a box and is rewritten every 15 s by the box
+itself: this box's name and size (CPU, RAM, disk), its load and CPU and memory
+pressure, whether it is busy or has headroom, its terminal sessions, the other
+boxes on the same home and their state, the saved-machine version, whether the
+user's computer is linked and which ports it forwards. Claude Code gets it at
+session start; it is still a snapshot: read it again before anything heavy.
+Without it, `ptxp status -o json` lists the boxes and `nproc; free -m; uptime`
+shows this one.
 
 Not on a box (no `$PT_BOX`) means you are on the user's computer: see Onboarding.
 
@@ -40,8 +42,8 @@ The box the user is typing in must stay responsive. Before a heavy job, check
 | Situation | Do |
 |---|---|
 | Light work (edits, a single test, git) | run it here |
-| A build, full test suite, big install, or a second agent, and this box has headroom (load below its CPU count, memory pressure low) | run it here |
-| The same, but the box is busy or short of memory | run it on another box: `ptxp fork main exp-1` (a copy of this disk, `/work` included), then `ptxp exec exp-1 -- 'cd /work/<repo> && <cmd>'` |
+| A build, full test suite, big install, or a second agent, and the context says "This box has headroom" | run it here |
+| The same, but it says "This box is busy" (load at or above its CPU count, CPU or memory pressure, RAM short) | run it on another box: `ptxp fork main exp-1` (a copy of this disk, `/work` included), then `ptxp exec exp-1 -- 'cd /work/<repo> && <cmd>'` |
 | N parallel agents or a test matrix | `ptxp scale <n>` creates `main-1`…`main-<n>` from the saved machine, in parallel; give each one task with `ptxp exec main-<i> -- '<cmd>'` |
 | The work itself needs a bigger machine | ask the user, then `ptxp resize <box> --cpu 8 --ram 16g --yes` |
 
@@ -121,8 +123,10 @@ What boxes may do on the computer is the user's choice:
 Desktop and Downloads), `--allow-exec` only if they say yes, `ptxp link --status`
 to show it.
 
-Cost: `ptxp usage -o json` (this period, per box and kind, the run rate, the
-month at this pace). `ptxp scale` shows the hourly rate before it creates boxes.
+Cost: `ptxp usage -o json` (this period, per box and kind, volumes, the run
+rate, the month at this pace, the spend limit; `--box <name>`, `--since 7d`,
+`--series day|hour`). `ptxp scale` shows the hourly rate before it creates
+boxes and creates none once a spend limit is reached.
 
 ## Rules
 

@@ -18,6 +18,18 @@
 //! any failure the rest of the rc runs as before. The window's `$PWD` rides
 //! along (`--cwd`), so a new tab opens where the last one was.
 //!
+//! Installing REPLACES every earlier block wherever it is (an older build
+//! appended it at the END, after the user's init: there an instant prompt
+//! (Powerlevel10k redirects the terminal while init runs), an `exec tmux`,
+//! an early `return` or a plugin that sets `$TMUX` keeps it from ever
+//! firing), whatever marker that build used ([`LEGACY_MARKERS`]). With
+//! `ZDOTDIR` set zsh reads `$ZDOTDIR/.zshrc`, not `~/.zshrc`: the block goes
+//! there, and a stale one in `~/.zshrc` is removed. A bash login shell
+//! (macOS Terminal) reads `~/.bash_profile` (or `~/.bash_login`) instead of
+//! `~/.bashrc`: an existing one gets the block too (one run per shell:
+//! `__PTXP_HOOK`). A profile that does not exist is never created (bash
+//! would then stop reading `~/.profile`).
+//!
 //! `attach` exits 0 only for a session the user ended; a box shell that
 //! ended at once (a broken `~/.zshrc` on the shared home) is non-zero, so a
 //! bad box rc can never close every new local window.
@@ -28,6 +40,14 @@ use std::path::{Path, PathBuf};
 
 pub const BEGIN: &str = "# >>> platinum experience >>>";
 pub const END: &str = "# <<< platinum experience <<<";
+/// Every marker pair a ptxp build ever wrote (the current one first): an
+/// install replaces any of them, an uninstall removes any of them.
+pub const LEGACY_MARKERS: [(&str, &str); 4] = [
+    (BEGIN, END),
+    ("# >>> ptxp >>>", "# <<< ptxp <<<"),
+    ("# >>> platinum-experience >>>", "# <<< platinum-experience <<<"),
+    ("# >>> pt box >>>", "# <<< pt box <<<"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell {
@@ -84,20 +104,31 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
 pub fn strip(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(i) = rest.find(BEGIN) {
-        let Some(j) = rest[i..].find(END) else { break };
+    // The earliest complete block of any marker pair, again and again.
+    let next = |rest: &str| {
+        LEGACY_MARKERS
+            .iter()
+            .filter_map(|(b, e)| {
+                let i = rest.find(b)?;
+                let j = rest[i..].find(e)?;
+                Some((i, j, e.len()))
+            })
+            .min_by_key(|(i, _, _)| *i)
+    };
+    while let Some((i, j, end_len)) = next(rest) {
         let mut head = &rest[..i];
         // The newline that led into the block (and one blank line before it).
         head = head.strip_suffix('\n').unwrap_or(head);
         head = head.strip_suffix('\n').unwrap_or(head);
         out.push_str(head);
-        let mut after = &rest[i + j + END.len()..];
+        let mut after = &rest[i + j + end_len..];
         after = after.strip_prefix('\n').unwrap_or(after);
         if out.is_empty() && head.is_empty() {
             // A block at the top: the blank line after it was ours too.
             after = after.strip_prefix('\n').unwrap_or(after);
         }
-        if !out.is_empty() && !after.is_empty() {
+        // Adjacent blocks: one line break between what is left, never two.
+        if !out.is_empty() && !out.ends_with('\n') && !after.is_empty() {
             out.push('\n');
         }
         rest = after;
@@ -111,11 +142,70 @@ pub fn strip(text: &str) -> String {
 
 /// `.zshrc` always; `.bashrc` too when `shell_env` ($SHELL) ends in bash.
 pub fn rc_files(home: &Path, shell_env: &str) -> Vec<(PathBuf, Shell)> {
-    let mut v = vec![(home.join(".zshrc"), Shell::Zsh)];
+    rc_files_at(home, shell_env, None)
+}
+
+/// [`rc_files`], with zsh's `ZDOTDIR` (its `.zshrc` instead of `~/.zshrc`),
+/// and bash's login profile when one exists.
+pub fn rc_files_at(home: &Path, shell_env: &str, zdotdir: Option<&Path>) -> Vec<(PathBuf, Shell)> {
+    let zdir = zdotdir.filter(|d| d.is_absolute()).unwrap_or(home);
+    let mut v = vec![(zdir.join(".zshrc"), Shell::Zsh)];
     if shell_env.ends_with("bash") {
         v.push((home.join(".bashrc"), Shell::Bash));
+        // Login shells read the first of these; only an existing one is touched.
+        if let Some(p) = [".bash_profile", ".bash_login"].iter().map(|f| home.join(f)).find(|p| p.exists()) {
+            v.push((p, Shell::Bash));
+        }
     }
     v
+}
+
+/// Every file a block may be in (the ones written now, and `~/.zshrc` when
+/// `ZDOTDIR` moved zsh's elsewhere): what uninstall and status look at.
+fn all_rc_files(home: &Path, shell_env: &str, zdotdir: Option<&Path>) -> Vec<(PathBuf, Shell)> {
+    let mut v = rc_files_at(home, shell_env, zdotdir);
+    let plain = home.join(".zshrc");
+    if !v.iter().any(|(p, _)| *p == plain) {
+        v.push((plain, Shell::Zsh));
+    }
+    v
+}
+
+/// zsh's `ZDOTDIR`: the environment's, else a plain `ZDOTDIR=…` /
+/// `export ZDOTDIR=…` line in `~/.zshenv` (`$HOME`, `${HOME}`, `~` expanded;
+/// anything else, such as `$XDG_CONFIG_HOME`, only when that is set here).
+pub fn zdotdir(home: &Path, env_zdotdir: Option<&str>, env_xdg: Option<&str>) -> Option<PathBuf> {
+    let expand = |v: &str| -> Option<PathBuf> {
+        let v = v.trim().trim_matches(['"', '\'']);
+        let h = home.to_string_lossy();
+        let mut s = v.to_string();
+        if let Some(x) = env_xdg.filter(|x| x.starts_with('/')) {
+            for f in ["${XDG_CONFIG_HOME:-$HOME/.config}", "${XDG_CONFIG_HOME:-${HOME}/.config}", "${XDG_CONFIG_HOME}", "$XDG_CONFIG_HOME"] {
+                s = s.replace(f, x);
+            }
+        }
+        for f in ["${XDG_CONFIG_HOME:-$HOME/.config}", "${XDG_CONFIG_HOME:-${HOME}/.config}"] {
+            s = s.replace(f, &format!("{h}/.config"));
+        }
+        s = s.replace("${HOME}", &h).replace("$HOME", &h);
+        if let Some(r) = s.strip_prefix("~/") {
+            s = format!("{h}/{r}");
+        }
+        let p = PathBuf::from(s.trim_end_matches('/'));
+        (p.is_absolute() && !p.to_string_lossy().contains('$')).then_some(p)
+    };
+    if let Some(z) = env_zdotdir.filter(|z| !z.is_empty()) {
+        return expand(z);
+    }
+    let text = fs::read_to_string(home.join(".zshenv")).ok()?;
+    text.lines().rev().find_map(|l| {
+        let l = l.trim();
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        let v = l.strip_prefix("ZDOTDIR=")?;
+        // `ZDOTDIR=x # comment`, `ZDOTDIR=x; …`
+        let v = v.split(['#', ';']).next()?.trim();
+        expand(v)
+    })
 }
 
 /// `text` with the block at the top (any older one removed).
@@ -132,11 +222,18 @@ pub fn with_block(text: &str, shell: Shell, exe: Option<&Path>) -> String {
 /// The block at the TOP of each rc file, replacing an older one; clears
 /// `hook-off`. The files written. Tests: no absolute ptxp (PATH finds it).
 pub fn install_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
-    install_at(home, shell_env, &off_in(home), None)
+    install_at(home, shell_env, &off_in(home), None, None)
+}
+/// [`install_in`] with a `ZDOTDIR` (tests: a fixture's).
+pub fn install_in_zdotdir(home: &Path, shell_env: &str, zdotdir: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+    install_at(home, shell_env, &off_in(home), None, zdotdir)
 }
 pub fn uninstall_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
+    uninstall_at(home, shell_env, None)
+}
+fn uninstall_at(home: &Path, shell_env: &str, zdotdir: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let mut done = Vec::new();
-    for (path, _) in rc_files(home, shell_env) {
+    for (path, _) in all_rc_files(home, shell_env, zdotdir) {
         let Some(cur) = read_opt(&path)? else { continue };
         let next = strip(&cur);
         if next != cur {
@@ -147,19 +244,26 @@ pub fn uninstall_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
     Ok(done)
 }
 pub fn state_in(home: &Path, shell_env: &str) -> HookState {
-    state_at(home, shell_env, &off_in(home))
+    state_at(home, shell_env, &off_in(home), None)
 }
 
 /// [`install_in`] on `$HOME` and `$SHELL`.
 pub fn install() -> io::Result<Vec<PathBuf>> {
     let exe = std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok());
-    install_at(&ptxp_api::paths::home(), &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref())
+    let home = ptxp_api::paths::home();
+    install_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref(), env_zdotdir(&home).as_deref())
 }
 pub fn uninstall() -> io::Result<Vec<PathBuf>> {
-    uninstall_in(&ptxp_api::paths::home(), &shell_env())
+    let home = ptxp_api::paths::home();
+    uninstall_at(&home, &shell_env(), env_zdotdir(&home).as_deref())
 }
 pub fn state() -> HookState {
-    state_at(&ptxp_api::paths::home(), &shell_env(), &ptxp_api::paths::hook_off())
+    let home = ptxp_api::paths::home();
+    state_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), env_zdotdir(&home).as_deref())
+}
+
+fn env_zdotdir(home: &Path) -> Option<PathBuf> {
+    zdotdir(home, std::env::var("ZDOTDIR").ok().as_deref(), std::env::var("XDG_CONFIG_HOME").ok().as_deref())
 }
 /// `ptxp hook on|off`: removes or creates `~/.config/platinum/hook-off`.
 pub fn set_enabled(on: bool) -> io::Result<()> {
@@ -191,22 +295,35 @@ fn shell_env() -> String {
     std::env::var("SHELL").unwrap_or_default()
 }
 
-fn install_at(home: &Path, shell_env: &str, off: &Path, exe: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+fn install_at(home: &Path, shell_env: &str, off: &Path, exe: Option<&Path>, zdotdir: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let mut done = Vec::new();
-    for (path, shell) in rc_files(home, shell_env) {
-        let cur = read_opt(&path)?.unwrap_or_default();
-        let next = with_block(&cur, shell, exe);
+    let now = rc_files_at(home, shell_env, zdotdir);
+    for (path, shell) in &now {
+        let cur = read_opt(path)?.unwrap_or_default();
+        let next = with_block(&cur, *shell, exe);
         if next != cur {
-            write_atomic(&path, &next)?;
+            if let Some(d) = path.parent() {
+                fs::create_dir_all(d)?;
+            }
+            write_atomic(path, &next)?;
         }
-        done.push(path);
+        done.push(path.clone());
+    }
+    // A block where zsh no longer looks (ZDOTDIR moved it) never fires: gone.
+    for (path, _) in all_rc_files(home, shell_env, zdotdir).into_iter().filter(|(p, _)| !now.iter().any(|(q, _)| q == p)) {
+        if let Some(cur) = read_opt(&path)? {
+            let next = strip(&cur);
+            if next != cur {
+                write_atomic(&path, &next)?;
+            }
+        }
     }
     set_enabled_at(off, true)?;
     Ok(done)
 }
 
-fn state_at(home: &Path, shell_env: &str, off: &Path) -> HookState {
-    let installed = rc_files(home, shell_env).iter().any(|(p, _)| read_opt(p).ok().flatten().is_some_and(|t| t.contains(BEGIN)));
+fn state_at(home: &Path, shell_env: &str, off: &Path, zdotdir: Option<&Path>) -> HookState {
+    let installed = rc_files_at(home, shell_env, zdotdir).iter().any(|(p, _)| read_opt(p).ok().flatten().is_some_and(|t| LEGACY_MARKERS.iter().any(|(b, _)| t.contains(b))));
     if !installed {
         HookState::Absent
     } else if off.exists() {

@@ -356,13 +356,26 @@ pub async fn nearest_region(ctx: &Ctx) -> Option<String> {
     (names.len() == 1).then(|| names.into_iter().next()).flatten()
 }
 
-/// The org's largest box (`/v1/billing/tier` limits), or None when this key
-/// may not read it (owner/admin only) or the API does not say.
+/// The org's largest box: `/v1/billing/tier` limits (owner/admin), else the
+/// plan caps every member may read (`/v1/auth/orgs/quota` `perSandbox`);
+/// None when neither answers in time. Never an error: onboarding goes on
+/// with its own default. `disk_gb` is the cap (callers clamp to it).
 pub async fn box_cap(ctx: &Ctx) -> Option<Size> {
-    let v: Value = ctx.client.get("/v1/billing/tier").timeout(std::time::Duration::from_secs(4)).send().await.ok()?;
-    let l = v.get("limits")?;
-    let n = |k: &str| l.get(k).and_then(|x| x.as_u64()).filter(|x| *x > 0);
-    Some(Size { cpu: n("maxCpu")? as u32, ram_mb: n("maxRamMb")? as u32, disk_gb: spec::DEFAULT_SIZE.disk_gb })
+    let t = std::time::Duration::from_secs(4);
+    let tier = ctx.client.get("/v1/billing/tier").timeout(t).no_retry().send::<Value>();
+    let quota = ctx.client.get("/v1/auth/orgs/quota").timeout(t).no_retry().send::<Value>();
+    let (tier, quota) = tokio::join!(tier, quota);
+    tier.ok().as_ref().and_then(super::billing::cap_from_tier).or_else(|| quota.ok().as_ref().and_then(super::billing::cap_from_quota))
+}
+
+/// The idle window before a box sleeps (R28 "Pay for use"): 60 min for
+/// `main`, 30 for every extra box (fork, scale, `up <name>`).
+pub fn auto_stop_minutes(name: &str) -> u32 {
+    if name == "main" {
+        60
+    } else {
+        30
+    }
 }
 
 pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> Value {
@@ -380,7 +393,7 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> 
         // file"). The name reaches its shells through /etc/pt-experience/box.
         // A box sleeps when left (stop = a final commit of its root volume) and
         // is never archived or deleted for it.
-        "auto_stop_minutes": 60,
+        "auto_stop_minutes": auto_stop_minutes(name),
         "auto_archive_days": 0,
         "auto_delete_days": 0,
     });
@@ -392,7 +405,7 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> 
 
 /// A new box: template `pt-experience`, `root_volume: true`, the home at
 /// `/home/dev` with `share: "node"`, the three metadata keys, auto-stop
-/// 60 min, never archived or deleted. No env (Known issues).
+/// 60 min for `main` and 30 for extra boxes, never archived or deleted. No env (Known issues).
 pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox> {
     let mut span = Span::start("box.create");
     span.attr("cpu", size.cpu).attr("ram_mb", size.ram_mb).attr("disk_gb", size.disk_gb);
@@ -779,6 +792,8 @@ mod tests {
         assert_eq!(b["metadata"], json!({"pt.experience":"box","pt.box":"main","pt.home":"home-e2e-1"}));
         assert_eq!(b["region"], "eu-west");
         assert_eq!(b["auto_archive_days"], 0);
+        assert_eq!(b["auto_stop_minutes"], 60, "main sleeps after an hour");
+        assert_eq!(create_body("main-2", Size::default(), "h", None)["auto_stop_minutes"], 30, "an extra box after half an hour");
         // Known issue: env on a root-volume box breaks its boot.
         assert!(b.get("env").is_none() && b.get("envVars").is_none() && b.get("env_vars").is_none());
         assert!(create_body("x", Size::default(), "h", None).get("region").is_none());

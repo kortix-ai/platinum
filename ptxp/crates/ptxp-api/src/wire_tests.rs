@@ -568,3 +568,22 @@ async fn a_running_box_is_found_without_the_cache() {
     assert_eq!(boxes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["main", "old"]);
     assert_eq!(gone, ["gone"]);
 }
+
+/// R28: a member's key may not read the tier (403); the plan caps every
+/// member reads stand in, and a slow or broken answer is no cap, never an error.
+#[tokio::test]
+async fn the_box_cap_falls_back_to_the_quota() {
+    let m = Mock::start(|r: &Req| match r.path.as_str() {
+        "/v1/billing/tier" => Resp::json(403, json!({"error": "owner/admin only", "code": "forbidden"})),
+        "/v1/auth/orgs/quota" => Resp::json(200, json!({"tier": "t2", "perSandbox": {"maxCpu": 8, "maxRamMb": 16384, "maxDiskGb": 50}})),
+        _ => Resp::json(404, json!({"error": "no such route", "code": "not_found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    assert_eq!(crate::boxes::box_cap(&ctx).await, Some(crate::spec::Size { cpu: 8, ram_mb: 16384, disk_gb: 50 }));
+    let down = Mock::start(|_: &Req| Resp::json(503, json!({"error": "database unavailable, retry", "code": "unavailable"}))).await;
+    let (ctx, _) = ctx_for(&down);
+    let t = std::time::Instant::now();
+    assert_eq!(crate::boxes::box_cap(&ctx).await, None);
+    assert!(t.elapsed() < Duration::from_secs(5), "never waits out a refusal: {:?}", t.elapsed());
+}

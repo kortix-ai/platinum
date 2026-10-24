@@ -3,7 +3,8 @@
 //! and never in an argument, a log or the screen. On the box the
 //! `security` shim answers `find-generic-password … -w` from
 //! `~/.pt/secrets/keychain/`, and login shells export `~/.pt/secrets/env/*`
-//! ([`crate::image::secrets_sh`]).
+//! ([`crate::image::security_shim`], [`crate::image::env_extra`], written by
+//! box setup). `ptxp move-file` is here too: one file, as a credential.
 
 use ptxp_api::boxes::{self, DevBox};
 use ptxp_api::volumes::{Uploader, Volume};
@@ -91,6 +92,41 @@ fn strip_nl(mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
+/// `ptxp move-file <path>`: (its path on the home volume, what lands there).
+/// One file under the home, made to work on a box: a config naming this
+/// home rewritten to /home/dev, `~/.docker/config.json` without Docker
+/// Desktop's helpers and context; never a macOS binary or what never moves
+/// (Docker Desktop's state, the kortix worktree registry, toolchains).
+pub fn file_for_box(home: &std::path::Path, path: &str) -> anyhow::Result<(String, Vec<u8>)> {
+    use ptxp_move::portable;
+    let p = ptxp_move::resolve_folder(path, home);
+    let rel = p.strip_prefix(home).ok().filter(|r| !r.as_os_str().is_empty()).ok_or_else(|| CliError::new(format!("{path} is not a file under your home folder")).hint("ptxp local cp mac:… on the box copies anything else").code(2))?;
+    let rel_s = rel.to_string_lossy().into_owned();
+    let m = std::fs::metadata(&p).map_err(|e| CliError::new(format!("{path}: {e}")).code(2))?;
+    if !m.is_file() {
+        return Err(CliError::new(format!("{path} is not a file")).hint("move-file takes one file; ptxp move takes a repository").code(2).into());
+    }
+    if m.len() > 100 << 20 {
+        return Err(CliError::new(format!("{path} is over 100 MB: move-file is for credentials and configs")).code(2).into());
+    }
+    let docker = rel_s == ".docker/config.json";
+    if ptxp_move::scan::never_moves(&rel_s) && !docker {
+        return Err(CliError::new(format!("{path} stays on this computer: it only works here")).hint("a box keeps its own (Docker, the kortix worktree registry, toolchains)").code(2).into());
+    }
+    if portable::is_macho_file(&p) {
+        return Err(CliError::new(format!("{path} is a macOS binary: it cannot run on a box")).hint("install the Linux build there (ptxp exec main -- …)").code(2).into());
+    }
+    let data = std::fs::read(&p).map_err(|e| CliError::new(format!("{path}: {e}")))?;
+    let local_home = home.to_string_lossy();
+    let data = match String::from_utf8(data) {
+        Ok(t) if docker => portable::docker_config(&t).ok_or_else(|| CliError::new(format!("{path} is not JSON")).code(2))?.into_bytes(),
+        Ok(t) if m.len() <= portable::REWRITE_MAX && portable::is_text_config(&rel_s) => portable::rewrite_home(&t, &local_home).into_bytes(),
+        Ok(t) => t.into_bytes(),
+        Err(e) => e.into_bytes(),
+    };
+    Ok((format!("/{rel_s}"), data))
+}
+
 /// A 0600 file on the home volume; on a running box, owned by dev and visible now.
 pub async fn put_home_file(c: &Ctx, dst: &str, data: Vec<u8>) -> anyhow::Result<()> {
     let vol = Volume::open(&c.client, &spec::home_volume()).await?;
@@ -147,7 +183,7 @@ pub async fn list(c: &Ctx) -> anyhow::Result<Vec<(String, &'static str)>> {
             } else if rel.starts_with("keychain/") {
                 "Keychain"
             } else {
-                "file"
+                "repository"
             };
             Some((rel, src))
         })
@@ -184,6 +220,32 @@ mod tests {
         assert!(keychain_name("a/b", None).is_err() && keychain_name("", None).is_err() && keychain_name("s", Some("a@b")).is_err());
         assert!(env_name_ok("OPENAI_API_KEY") && env_name_ok("_x1"));
         assert!(!env_name_ok("1X") && !env_name_ok("A-B") && !env_name_ok("") && !env_name_ok("A;rm"));
+    }
+
+    #[test]
+    fn move_file_makes_one_file_work_on_a_box() {
+        let h = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(h.path()).unwrap();
+        let w = |rel: &str, data: &[u8]| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        w(".kube/config", format!("certificate: {}/.kube/ca.crt\n", home.display()).as_bytes());
+        w(".docker/config.json", br#"{"auths":{"r":{"auth":"ZmFrZQ=="}},"credsStore":"desktop"}"#);
+        w(".docker/contexts/meta.json", b"{}");
+        w(".kortix/worktrees/registry.json", b"{}");
+        w("bin/tool", &[0xcf, 0xfa, 0xed, 0xfe, 1, 2]);
+        w(".pgpass", b"localhost:5432:*:me:fake\n");
+        let (dst, data) = file_for_box(&home, "~/.kube/config").unwrap();
+        assert_eq!((dst.as_str(), String::from_utf8(data).unwrap()), ("/.kube/config", "certificate: /home/dev/.kube/ca.crt\n".to_string()));
+        let (_, d) = file_for_box(&home, &home.join(".docker/config.json").display().to_string()).unwrap();
+        let d = String::from_utf8(d).unwrap();
+        assert!(d.contains("ZmFrZQ==") && !d.contains("credsStore"));
+        assert_eq!(file_for_box(&home, "~/.pgpass").unwrap().1, b"localhost:5432:*:me:fake\n");
+        for no in ["~/.docker/contexts/meta.json", "~/.kortix/worktrees/registry.json", "~/bin/tool", "~/.kube", "~/missing", "/etc/hosts", "~"] {
+            assert!(file_for_box(&home, no).is_err(), "{no}");
+        }
     }
 
     /// The variable comes from a login shell, between markers, whatever the rc prints.

@@ -925,12 +925,15 @@ async fn a_box_gone_behind_a_live_edge_is_redialled() {
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
     let t0 = std::time::Instant::now();
-    while dials.load(std::sync::atomic::Ordering::SeqCst) < 3 && t0.elapsed() < Duration::from_secs(4) {
+    // ~1.2 s when idle; a loaded test machine (the whole workspace at once)
+    // stretches it, so the bound is the idle timeout's third, not the ideal:
+    // what matters is that the heartbeat, not the 30 s idle, redials.
+    while dials.load(std::sync::atomic::Ordering::SeqCst) < 3 && t0.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     ch.iter().for_each(|c| c.abort());
     assert!(dials.load(std::sync::atomic::Ordering::SeqCst) >= 3, "a silent connection was never redialled: {} dials", dials.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < live.idle / 3, "{:?}", t0.elapsed());
 }
 
 // ── the daemon's process and the box script ──────────────────────────────────
