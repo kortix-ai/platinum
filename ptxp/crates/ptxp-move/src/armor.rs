@@ -80,7 +80,7 @@ pub fn candidates(repo: &Path, files: &[String]) -> Vec<EnvFile> {
             let keys: Vec<EnvKey> = keys.into_iter().map(|n| EnvKey { class: key_class(&n), name: n }).collect();
             let class = keys.iter().map(|k| k.class).max().unwrap_or(SecretClass::Dev);
             let path = if dir.is_empty() { ".env.keys".to_string() } else { format!("{dir}/.env.keys") };
-            EnvFile { path, class, keys, armor: true }
+            EnvFile { path, class, keys, armor: true, unused: None }
         })
         .collect()
 }
@@ -231,7 +231,7 @@ mod tests {
         let seen = r.path().join("seen");
         std::fs::write(&fake, format!("#!/bin/sh\nls -A > {}\nprintf 'DOTENV_PRIVATE_KEY_DEV=\"devkey\"\\nDOTENV_PRIVATE_KEY_PROD=\"prodkey\"\\n' > .env.keys\n", seen.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let f = EnvFile { path: "apps/api/.env.keys".into(), class: SecretClass::Dev, keys: vec![EnvKey { name: "DOTENV_PRIVATE_KEY_DEV".into(), class: SecretClass::Dev }], armor: true };
+        let f = EnvFile { path: "apps/api/.env.keys".into(), class: SecretClass::Dev, keys: vec![EnvKey { name: "DOTENV_PRIVATE_KEY_DEV".into(), class: SecretClass::Dev }], armor: true, unused: None };
         let text = pull(r.path(), &f).unwrap();
         assert!(text.contains("DOTENV_PRIVATE_KEY_DEV=\"devkey\""));
         assert!(!text.contains("prodkey"));
