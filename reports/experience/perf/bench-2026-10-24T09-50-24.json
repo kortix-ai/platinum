@@ -1,0 +1,677 @@
+{
+  "report": {
+    "api_sha": "c05ecfb57f9c",
+    "api_url": "https://api.platinum.dev",
+    "boxes": 2,
+    "lane": "prod",
+    "region": null,
+    "rows": [
+      {
+        "attrs": {
+          "files": 17286,
+          "kinds": 8
+        },
+        "ms": 194,
+        "ok": true,
+        "op": "scan",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-2",
+        "ms": 7249,
+        "ok": true,
+        "op": "spawn",
+        "phases": {
+          "accept": 1269,
+          "exec": 94,
+          "provisioning": 1442,
+          "setup": 4443
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 7451,
+        "ok": true,
+        "op": "spawn",
+        "phases": {
+          "accept": 2049,
+          "exec": 412,
+          "provisioning": 1799,
+          "setup": 3189
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "n": 2,
+          "ok": 2
+        },
+        "ms": 7451,
+        "ok": true,
+        "op": "spawn_all",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 1264,
+        "ok": true,
+        "op": "attach",
+        "phases": {
+          "connect": 194,
+          "first_byte": 45,
+          "shell": 1024
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "keys": 200,
+          "lost": 0,
+          "max": 614.7,
+          "n": 200,
+          "p50": 44.5,
+          "p90": 59.3,
+          "p99": 117.4
+        },
+        "box_name": "perf-25d1-1",
+        "ms": 45,
+        "ok": true,
+        "op": "echo",
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "host": "api.platinum.dev",
+          "min": 7.8,
+          "n": 15,
+          "p50": 9.2,
+          "p90": 17.9
+        },
+        "ms": 10,
+        "ok": true,
+        "op": "rtt_edge",
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "host": "*.eu-west.sbx.platinum.dev",
+          "min": 50.0,
+          "n": 15,
+          "p50": 58.8,
+          "p90": 311.5
+        },
+        "ms": 59,
+        "ok": true,
+        "op": "rtt_box",
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "min": 43.8,
+          "n": 15,
+          "p50": 47.8,
+          "p90": 72.9
+        },
+        "ms": 48,
+        "ok": true,
+        "op": "rtt_origin",
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "link_ms": 11,
+          "port": 38181
+        },
+        "box_name": "perf-25d1-1",
+        "ms": 909,
+        "ok": true,
+        "op": "port",
+        "phases": {
+          "forward": 614,
+          "listen": 294
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 384,
+        "ok": true,
+        "op": "window",
+        "phases": {
+          "first_byte": 277
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "keys": 200,
+          "lost": 0,
+          "max": 1224.4,
+          "n": 200,
+          "p50": 54.5,
+          "p90": 71.7,
+          "p99": 198.5
+        },
+        "box_name": "perf-25d1-1",
+        "ms": 55,
+        "ok": true,
+        "op": "echo_window",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 414,
+        "ok": true,
+        "op": "window",
+        "phases": {
+          "first_byte": 311
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 419,
+        "ok": true,
+        "op": "window",
+        "phases": {
+          "first_byte": 317
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 380,
+        "ok": true,
+        "op": "window_api",
+        "phases": {
+          "first_byte": 273
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 421,
+        "ok": true,
+        "op": "window_api",
+        "phases": {
+          "first_byte": 337
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 375,
+        "ok": true,
+        "op": "window_api",
+        "phases": {
+          "first_byte": 278
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 743,
+        "ok": true,
+        "op": "window_uncached",
+        "phases": {
+          "first_byte": 639
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 767,
+        "ok": true,
+        "op": "window_uncached",
+        "phases": {
+          "first_byte": 649
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 888,
+        "ok": true,
+        "op": "window_uncached",
+        "phases": {
+          "first_byte": 787
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-f",
+        "ms": 4721,
+        "ok": true,
+        "op": "fork",
+        "phases": {
+          "box": 4468,
+          "exec": 76,
+          "setup": 176
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "wall_ms": 1293,
+          "writer": "perf-25d1-2"
+        },
+        "box_name": "perf-25d1-1",
+        "ms": 1096,
+        "ok": true,
+        "op": "home_visible",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-f",
+        "ms": 2295,
+        "ok": true,
+        "op": "stop",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-f",
+        "ms": 2706,
+        "ok": true,
+        "op": "start",
+        "phases": {
+          "accept": 735,
+          "exec": 63,
+          "provisioning": 1907
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "cpu": 8,
+          "live": false,
+          "ram_mb": 16384
+        },
+        "box_name": "perf-25d1-f",
+        "ms": 5735,
+        "ok": true,
+        "op": "resize",
+        "phases": {
+          "exec": 65,
+          "provisioning": 2444,
+          "resize": 422,
+          "stop": 2734
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "first": true
+        },
+        "box_name": "perf-25d1-1",
+        "ms": 13234,
+        "ok": true,
+        "op": "save",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-1",
+        "ms": 4224,
+        "ok": true,
+        "op": "save_again",
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-r",
+        "ms": 3469,
+        "ok": true,
+        "op": "from_ref",
+        "phases": {
+          "box": 3179,
+          "exec": 114,
+          "setup": 175
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-s2",
+        "ms": 2957,
+        "ok": true,
+        "op": "scale",
+        "phases": {
+          "box": 2688,
+          "exec": 65,
+          "setup": 203
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-s3",
+        "ms": 4193,
+        "ok": true,
+        "op": "scale",
+        "phases": {
+          "box": 3946,
+          "exec": 76,
+          "setup": 170
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-s4",
+        "ms": 5640,
+        "ok": true,
+        "op": "scale",
+        "phases": {
+          "box": 5403,
+          "exec": 66,
+          "setup": 171
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-s1",
+        "ms": 6720,
+        "ok": true,
+        "op": "scale",
+        "phases": {
+          "box": 6464,
+          "exec": 63,
+          "setup": 192
+        },
+        "skipped": false
+      },
+      {
+        "box_name": "perf-25d1-s5",
+        "ms": 7886,
+        "ok": true,
+        "op": "scale",
+        "phases": {
+          "box": 7652,
+          "exec": 66,
+          "setup": 167
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "from": "reference",
+          "n": 5,
+          "ok": 5
+        },
+        "ms": 7886,
+        "ok": true,
+        "op": "scale_all",
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 16,
+          "mib_s": 3.5,
+          "sent_bytes": 67108864,
+          "wire_bytes": 67108864
+        },
+        "bytes": 67108864,
+        "ms": 18268,
+        "ok": true,
+        "op": "upload",
+        "phases": {
+          "blocks": 16774,
+          "commit": 738,
+          "hash": 18,
+          "plan": 736
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 16,
+          "mib_s": 48.1,
+          "sent_bytes": 0,
+          "wire_bytes": 0
+        },
+        "bytes": 67108864,
+        "ms": 1330,
+        "ok": true,
+        "op": "upload_warm",
+        "phases": {
+          "blocks": 0,
+          "commit": 614,
+          "hash": 15,
+          "plan": 701
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 17286,
+          "mib_s": 79.0,
+          "sent_bytes": 0,
+          "wire_bytes": 0,
+          "wire_mib_s": 0.0
+        },
+        "bytes": 2242916710,
+        "ms": 27084,
+        "ok": true,
+        "op": "upload_home",
+        "phases": {
+          "blocks": 0,
+          "commit": 20444,
+          "hash": 947,
+          "plan": 5048
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 17286,
+          "mib_s": 67.4,
+          "sent_bytes": 0,
+          "wire_bytes": 0,
+          "wire_mib_s": 0.0
+        },
+        "bytes": 2242916710,
+        "ms": 31749,
+        "ok": true,
+        "op": "upload_home_warm",
+        "phases": {
+          "blocks": 0,
+          "commit": 27407,
+          "hash": 323,
+          "plan": 3804
+        },
+        "skipped": false
+      }
+    ],
+    "run": "25d1",
+    "started": "2026-10-24T09:50:24.962Z",
+    "suite": "full",
+    "wall_ms": 176684
+  },
+  "summary": [
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "scan",
+      "p50": 194,
+      "p90": 194
+    },
+    {
+      "failed": 0,
+      "n": 2,
+      "op": "spawn",
+      "p50": 7249,
+      "p90": 7451
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "spawn_all",
+      "p50": 7451,
+      "p90": 7451
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "attach",
+      "p50": 1264,
+      "p90": 1264
+    },
+    {
+      "failed": 0,
+      "n": 200,
+      "op": "echo",
+      "p50": 45,
+      "p90": 60
+    },
+    {
+      "failed": 0,
+      "n": 15,
+      "op": "rtt_edge",
+      "p50": 10,
+      "p90": 18
+    },
+    {
+      "failed": 0,
+      "n": 15,
+      "op": "rtt_box",
+      "p50": 59,
+      "p90": 312
+    },
+    {
+      "failed": 0,
+      "n": 15,
+      "op": "rtt_origin",
+      "p50": 48,
+      "p90": 73
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "port",
+      "p50": 909,
+      "p90": 909
+    },
+    {
+      "failed": 0,
+      "n": 3,
+      "op": "window",
+      "p50": 414,
+      "p90": 419
+    },
+    {
+      "failed": 0,
+      "n": 200,
+      "op": "echo_window",
+      "p50": 55,
+      "p90": 72
+    },
+    {
+      "failed": 0,
+      "n": 3,
+      "op": "window_api",
+      "p50": 380,
+      "p90": 421
+    },
+    {
+      "failed": 0,
+      "n": 3,
+      "op": "window_uncached",
+      "p50": 767,
+      "p90": 888
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "fork",
+      "p50": 4721,
+      "p90": 4721
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "home_visible",
+      "p50": 1096,
+      "p90": 1096
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "stop",
+      "p50": 2295,
+      "p90": 2295
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "start",
+      "p50": 2706,
+      "p90": 2706
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "resize",
+      "p50": 5735,
+      "p90": 5735
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "save",
+      "p50": 13234,
+      "p90": 13234
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "save_again",
+      "p50": 4224,
+      "p90": 4224
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "from_ref",
+      "p50": 3469,
+      "p90": 3469
+    },
+    {
+      "failed": 0,
+      "n": 5,
+      "op": "scale",
+      "p50": 5640,
+      "p90": 7886
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "scale_all",
+      "p50": 7886,
+      "p90": 7886
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload",
+      "p50": 18268,
+      "p90": 18268
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload_warm",
+      "p50": 1330,
+      "p90": 1330
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload_home",
+      "p50": 27084,
+      "p90": 27084
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload_home_warm",
+      "p50": 31749,
+      "p90": 31749
+    }
+  ]
+}

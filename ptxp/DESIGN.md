@@ -182,11 +182,12 @@ Every budget from the contract, and how it is met. Each is measured by
 | cold start → first output | < 15 ms | static binary, no runtime/TLS/config before the first write; `caps()` is env + `isatty`; bare `ptxp` prints the cached `boxes.json` list at once, then the live one replaces it in place |
 | install, warm CDN | < 5 s | one archive (a few MB), one SHA256, no post-install network |
 | `ptxp scan`, 20k files | < 1 s | a thread per kind, `walkdir` with `lstat` only, skip lists pruned at the directory, probes in parallel and local (`gh auth token`, `security` without `-w`; never `gh auth status`, which calls GitHub) |
-| home upload | link speed | all kinds in ONE upload (one plan, one commit); hashing on every core while walking; a hash cache keyed `(dev, ino, size, mtime)` so a re-run hashes only changed files; only missing blocks are sent, 16 in flight, paced to the link |
-| new window → prompt | < 1 s | the hook runs `ptxp attach --from-hook`: the cached box (no listing), one WebSocket, the init line sent on open, the link daemon spawned detached without waiting, the first resize sent with the first output (not a timer) |
-| keystroke echo | RTT + ≤ 10 ms | each stdin read is one binary frame at once (no batching), TCP_NODELAY, no permessage-deflate, output written straight to fd 1 unbuffered |
-| box port → localhost | < 1 s | the agent re-reads `/proc/net/tcp{,6}` every 250 ms and pushes changes; the daemon binds on the message; the notification never blocks the bind |
-| fork / start | platform floor | one API call with `wait_for_state`; setup is two execs, and the binary upload is skipped when the box has this version; the platform's time is reported separately from ours |
+| home upload | link speed | all kinds in ONE upload (one plan, one commit); hashing on every core while walking; a hash cache keyed `(dev, ino, size, mtime)` so a re-run hashes only changed files; only missing blocks are sent, 16 in flight (up to 64 while they are small), paced to the link; a block that deflates by 10 % goes `deflate-raw` when the plan names the codec; a re-run leaves out files the home has at the same size and mtime (one listing, no commit) |
+| new window → prompt | < 1 s | the hook runs `ptxp attach --from-hook`: the cached box (no listing), one WebSocket, the init line sent on open, the link daemon spawned detached without waiting, the first resize sent with the first output (not a timer); uncached, a running box is found from the home's mounts and the running list alone, stale cache entries are bounded and forgotten |
+| keystroke echo | RTT + ≤ 10 ms | each stdin read is one binary frame at once (no batching), TCP_NODELAY, no permessage-deflate, output written straight to fd 1 unbuffered; each session times its echoes per route (`attach.echo`) and the next window leads with the faster route (`ptxp-term::paths`) |
+| box port → localhost | < 1 s | the agent re-reads `/proc/net/tcp{,6}` every 250 ms and pushes changes (a new subscriber gets a fresh list, never the poller's stale one); the daemon binds on the message; the notification never blocks the bind; `GET /ready` on the daemon's endpoint says when ports forward |
+| fork / start | platform floor | one API call with `wait_for_state`; setup is two execs, and the binary upload is skipped when the box has this version (else it goes gzipped); the platform's time is reported separately from ours (`box.setup` phases probe · gzip · upload · bootstrap · daemons) |
+| save | platform floor | a first save tags the fork of the stopped disk while the box boots on it (no commit after the boot), and renames beside the manifest write; later saves tag both names at once beside the manifest write |
 | home write → other box | instant with node share | mounts ask for `share: "node"`; without it the time is reported |
 
 Rules that keep it that way: no network call on a path that can be served
@@ -204,11 +205,13 @@ within one tick of any wait.
 2. when the version differs: `setup::linux_binary(target)` — `PTXP_LINUX_BIN`
    (a file), else `PTXP_LINUX_BIN_DIR/ptxp-<target>` (e.g. `ptxp/dist`), else
    `<PTXP_RELEASE_BASE or PTXP_DOWNLOAD_BASE or https://platinum.dev/ptxp/releases>/ptxp-v<version>/ptxp-<target>.tar.gz`
-   with its `.sha256` checked — then `PUT /v1/sandboxes/:id/files/atomic?path=/usr/local/bin/ptxp&mode=0755`.
-   Atomic (temp file + rename) because a running `ptxp agent` would make an
-   in-place write fail with ETXTBSY. The binary is < 16 MiB;
-3. one exec: this binary's `image::bootstrap_script()` (not the image's copy,
-   so a setup change reaches existing boxes).
+   with its `.sha256` checked — gzipped (7.4 MB → 3.5 MB, cached by sha in
+   `~/.cache/ptxp`) to `/usr/local/bin/.ptxp.gz` through the files API, or as
+   is when the box has no `gzip`. The binary is < 16 MiB;
+3. one exec: unpack beside the binary, check its sha256, rename it into place
+   (a running `ptxp agent` makes an in-place write fail with ETXTBSY), then
+   this binary's `image::bootstrap_script()` (not the image's copy, so a
+   setup change reaches existing boxes).
 
 Onboarding also writes the box's own `~/.config/platinum/{config.toml,credentials}`
 (a new scoped API key, 0600) and the skill into the home volume, so `ptxp` on

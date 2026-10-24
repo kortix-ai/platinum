@@ -4,8 +4,11 @@
 //! One round trip when the box already has this build: the exec that reads
 //! the arch and the binary's sha256 also runs the bootstrap when the sha
 //! matches the build we would send. Otherwise the static binary goes up
-//! through the sandbox files API (atomic: a running `ptxp agent` makes an
-//! in-place write fail with ETXTBSY) and a second exec runs the bootstrap.
+//! through the sandbox files API, gzipped (7.2 MB → ~2.6 MB: on a home
+//! uplink of ~5 MB/s that is a second of every new box), and a second exec
+//! unpacks it beside the old one, checks its sha256, renames it into place
+//! (a running `ptxp agent` makes an in-place write fail with ETXTBSY) and
+//! runs the bootstrap.
 //! What keeps running (dockerd, the link agent) starts last as a managed
 //! process: the box reaps an exec's children when it answers.
 
@@ -57,7 +60,8 @@ pub fn probe_script(box_name: &str, expected: Option<&str>) -> String {
         "install -d -m 755 /etc/pt-experience && printf %s {name} > {file} && chmod 644 {file}\n\
          echo \"arch=$(uname -m)\"\n\
          s=$(sha256sum {bin} 2>/dev/null | cut -d' ' -f1)\n\
-         echo \"sha=$s\"\n",
+         echo \"sha=$s\"\n\
+         command -v gzip >/dev/null 2>&1 && echo gz=yes\n",
         name = exec::sh_quote(box_name),
         file = spec::BOX_NAME_FILE,
         bin = spec::BOX_BIN,
@@ -79,12 +83,14 @@ pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result
     span.event().box_name = Some(b.name.clone());
     span.event().sandbox_id = Some(b.id.clone());
     let r = async {
+        let span = &mut span;
         sink.status("setting up the box");
         // The build we would send, hashed first (~15 ms) so the probe can
         // bootstrap a box that already has it in the same round trip.
         let likely = tokio::task::spawn_blocking(|| local_binary(LIKELY_TARGET).ok().flatten().map(|(bytes, _)| (sha_hex(&bytes), bytes)));
         let likely = likely.await.ok().flatten();
         let probe = exec::exec(ctx, b, &probe_script(&b.name, likely.as_ref().map(|(s, _)| s.as_str())), Duration::from_secs(80)).await?;
+        span.phase("probe");
         let arch = field(&probe.stdout, "arch").to_string();
         let have = field(&probe.stdout, "sha").to_string();
         let target = target_for(&arch).ok_or_else(|| CliError::new(format!("box {} runs on {arch:?}: no ptxp build for it", b.name)))?;
@@ -94,6 +100,7 @@ pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result
         }
         if ran && target == LIKELY_TARGET {
             exec::spawn(ctx, b, &image::daemons_script(), Duration::from_secs(60)).await?;
+            span.phase("daemons");
             return Ok(SetupReport { binary_current: true, arch, ms: t0.elapsed().as_millis() as u64 });
         }
         let (bytes, sha) = match likely.filter(|_| target == LIKELY_TARGET) {
@@ -106,16 +113,32 @@ pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result
             }
         };
         let current = have == sha;
+        let mut script = image::bootstrap_script();
         if !current {
-            sink.status(&format!("installing ptxp on {} ({})", b.name, ptxp_ui::fmt_bytes(bytes.len() as u64)));
-            sandbox::put_file(ctx, b, spec::BOX_BIN, Bytes::from(bytes), 0o755, true).await?;
+            let gz = field(&probe.stdout, "gz") == "yes";
+            span.event().attrs.insert("binary_bytes".into(), (bytes.len() as u64).into());
+            if gz {
+                let (packed, sum) = (bytes, sha.clone());
+                let packed = tokio::task::spawn_blocking(move || gzipped(&packed, &sum)).await?;
+                span.phase("gzip");
+                span.event().attrs.insert("sent_bytes".into(), (packed.len() as u64).into());
+                sink.status(&format!("installing ptxp on {} ({})", b.name, ptxp_ui::fmt_bytes(packed.len() as u64)));
+                sandbox::put_file(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600, true).await?;
+                script = format!("{}\n{script}", unpack_script(&sha));
+            } else {
+                sink.status(&format!("installing ptxp on {} ({})", b.name, ptxp_ui::fmt_bytes(bytes.len() as u64)));
+                sandbox::put_file(ctx, b, spec::BOX_BIN, Bytes::from(bytes), 0o755, true).await?;
+            }
+            span.phase("upload");
         }
         sink.status("setting up the box");
-        let r = exec::exec(ctx, b, &image::bootstrap_script(), Duration::from_secs(80)).await?;
+        let r = exec::exec(ctx, b, &script, Duration::from_secs(80)).await?;
         if !r.ok() || r.stdout.lines().last().map(str::trim) != Some("ok") {
             anyhow::bail!(CliError::new(format!("box setup failed on {}: {}", b.name, r.tail(400))).hint(format!("ptxp doctor {}", b.name)));
         }
+        span.phase("bootstrap");
         exec::spawn(ctx, b, &image::daemons_script(), Duration::from_secs(60)).await?;
+        span.phase("daemons");
         Ok(SetupReport { binary_current: current, arch, ms: t0.elapsed().as_millis() as u64 })
     }
     .await;
@@ -123,6 +146,38 @@ pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result
         span.event().attrs.insert("binary_current".into(), rep.binary_current.into());
     }
     span.result(r)
+}
+
+/// Where the gzipped build lands before it is unpacked.
+const BOX_BIN_GZ: &str = "/usr/local/bin/.ptxp.gz";
+
+/// Unpacks [`BOX_BIN_GZ`] beside the binary, checks it is the build that was
+/// sent, and renames it into place (never a write into a running binary).
+pub fn unpack_script(sha: &str) -> String {
+    format!(
+        "z={gz}; n={bin}.new; gzip -dc $z > $n && [ \"$(sha256sum $n | cut -d' ' -f1)\" = {sha} ] && chmod 755 $n && mv -f $n {bin}; rc=$?; rm -f $z $n; \
+         [ $rc = 0 ] || {{ echo 'the ptxp upload did not unpack' >&2; exit 1; }}",
+        gz = BOX_BIN_GZ,
+        bin = spec::BOX_BIN,
+        sha = exec::sh_quote(sha),
+    )
+}
+
+/// The build gzipped, kept in the cache by its sha (the box checks the
+/// unpacked sha, so a cache file that is not what it says only fails setup).
+fn gzipped(bytes: &[u8], sha: &str) -> Vec<u8> {
+    let path = ptxp_api::paths::hash_cache().with_file_name(format!("ptxp-{sha}.gz"));
+    if let Ok(b) = std::fs::read(&path) {
+        if b.len() > 18 && b.starts_with(&[0x1f, 0x8b]) {
+            return b;
+        }
+    }
+    let gz = ptxp_api::util::gzip(bytes, 6);
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+        let _ = ptxp_api::config::write_atomic(&path, &gz, 0o644);
+    }
+    gz
 }
 
 /// Pull a running box's home mount, so a write through the files API shows
@@ -277,6 +332,33 @@ mod tests {
         assert_eq!(field("arch=x86_64\nsha=\n", "arch"), "x86_64");
         assert_eq!(field("arch=x86_64\nsha=\n", "sha"), "");
         assert!(!probe_script("m", None).contains("echo ok"));
+    }
+
+    /// The gzipped build unpacks into place only with the sha it was sent as.
+    #[test]
+    fn the_unpack_renames_a_checked_build() {
+        let have = |c: &str| std::process::Command::new("sh").arg("-c").arg(format!("command -v {c}")).output().is_ok_and(|o| o.status.success());
+        if !have("sha256sum") || !have("gzip") {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("ptxp");
+        let gz = d.path().join(".ptxp.gz");
+        let data = b"\x7fELF a build".repeat(1000);
+        let run = |sha: &str| {
+            std::fs::write(&bin, b"old").unwrap();
+            std::fs::write(&gz, ptxp_api::util::gzip(&data, 6)).unwrap();
+            let sc = unpack_script(sha).replace(BOX_BIN_GZ, gz.to_str().unwrap()).replace(spec::BOX_BIN, bin.to_str().unwrap());
+            std::process::Command::new("sh").arg("-c").arg(format!("{sc}\necho ok")).output().unwrap()
+        };
+        let o = run(&sha_hex(&data));
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read(&bin).unwrap(), data);
+        assert!(!gz.exists());
+        let o = run(&"0".repeat(64));
+        assert!(!o.status.success());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("did not unpack"));
     }
 
     #[test]

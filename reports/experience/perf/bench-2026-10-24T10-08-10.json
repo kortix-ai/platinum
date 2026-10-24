@@ -1,0 +1,140 @@
+{
+  "report": {
+    "api_sha": "c05ecfb57f9c",
+    "api_url": "https://api.platinum.dev",
+    "boxes": 0,
+    "lane": "prod",
+    "region": null,
+    "rows": [
+      {
+        "attrs": {
+          "files": 17286,
+          "kinds": 8
+        },
+        "ms": 133,
+        "ok": true,
+        "op": "scan",
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 16,
+          "mib_s": 4.1,
+          "sent_bytes": 67108864,
+          "wire_bytes": 67108864
+        },
+        "bytes": 67108864,
+        "ms": 15719,
+        "ok": true,
+        "op": "upload",
+        "phases": {
+          "blocks": 14297,
+          "commit": 634,
+          "hash": 16,
+          "plan": 770
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 16,
+          "mib_s": 65.1,
+          "sent_bytes": 0,
+          "wire_bytes": 0
+        },
+        "bytes": 67108864,
+        "ms": 983,
+        "ok": true,
+        "op": "upload_warm",
+        "phases": {
+          "blocks": 0,
+          "commit": 500,
+          "hash": 15,
+          "plan": 467
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 17286,
+          "mib_s": 5.4,
+          "sent_bytes": 2242949902,
+          "wire_bytes": 2242949902,
+          "wire_mib_s": 5.4
+        },
+        "bytes": 2243074418,
+        "ms": 397740,
+        "ok": true,
+        "op": "upload_home",
+        "phases": {
+          "blocks": 377244,
+          "commit": 14961,
+          "hash": 1053,
+          "plan": 3932
+        },
+        "skipped": false
+      },
+      {
+        "attrs": {
+          "files": 17286,
+          "mib_s": 61.2,
+          "sent_bytes": 0,
+          "wire_bytes": 0,
+          "wire_mib_s": 0.0
+        },
+        "bytes": 2243074418,
+        "ms": 34981,
+        "ok": true,
+        "op": "upload_home_warm",
+        "phases": {
+          "blocks": 0,
+          "commit": 29938,
+          "hash": 314,
+          "plan": 4393
+        },
+        "skipped": false
+      }
+    ],
+    "run": "148d",
+    "started": "2026-10-24T10:08:10.733Z",
+    "suite": "home",
+    "wall_ms": 450600
+  },
+  "summary": [
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "scan",
+      "p50": 133,
+      "p90": 133
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload",
+      "p50": 15719,
+      "p90": 15719
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload_warm",
+      "p50": 983,
+      "p90": 983
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload_home",
+      "p50": 397740,
+      "p90": 397740
+    },
+    {
+      "failed": 0,
+      "n": 1,
+      "op": "upload_home_warm",
+      "p50": 34981,
+      "p90": 34981
+    }
+  ]
+}

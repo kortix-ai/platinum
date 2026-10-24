@@ -25,6 +25,7 @@ thiserror.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
 libc.workspace = true
+miniz_oxide.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

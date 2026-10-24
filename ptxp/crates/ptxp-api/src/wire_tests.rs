@@ -23,10 +23,19 @@ struct Store {
     next: u32,
     // Faults, each fired once.
     fail_block: HashSet<String>,
+    /// A block answered 404 volume_not_found (the volume is there).
+    vanish_block: HashSet<String>,
     refuse_plan: u32,
     lose_plan: bool,
     gc_block: Option<String>,
     cancelled: Vec<String>,
+    /// Plans name the deflate-raw codec (a current gateway).
+    codecs: bool,
+    /// A control plane that predates the codec: a tagged block is a 400.
+    refuse_codec: bool,
+    /// Blocks that arrived deflated.
+    deflated: u32,
+    mtimes: HashMap<String, u64>,
 }
 
 fn sha(b: &[u8]) -> String {
@@ -59,18 +68,31 @@ fn volume_server(st: Arc<Mutex<Store>>) -> impl Fn(&Req) -> Resp + Send + Sync +
                 s.next += 1;
                 let id = format!("upl_{}", s.next);
                 s.plans.insert(id.clone(), plan);
-                Resp::json(200, json!({"upload_id": id, "missing": missing}))
+                let codecs: Vec<&str> = if s.codecs { vec!["deflate-raw"] } else { vec![] };
+                Resp::json(200, json!({"upload_id": id, "missing": missing, "codecs": codecs}))
             }
             ("PUT", ["v1", "volumes", VOL, "files", "upload", id, "blocks", h]) => {
                 if !s.plans.contains_key(*id) {
                     return Resp::json(404, json!({"error": "no such upload", "code": "not_found"}));
                 }
+                if s.vanish_block.remove(*h) {
+                    return Resp::json(404, json!({"error": "volume not found", "code": "volume_not_found"}));
+                }
                 if s.fail_block.remove(*h) {
                     return Resp::json(503, json!({"error": "gateway restarting", "code": "unavailable"})).header("retry-after", "0");
                 }
-                assert_eq!(sha(&r.body), *h, "block body matches its name");
+                let body = match r.headers.get("x-pt-block-codec").map(String::as_str) {
+                    None => r.body.clone(),
+                    Some(_) if s.refuse_codec => return Resp::json(400, json!({"error": "block name must be a lowercase sha256", "code": "bad_request"})),
+                    Some("deflate-raw") => {
+                        s.deflated += 1;
+                        miniz_oxide::inflate::decompress_to_vec(&r.body).expect("a raw deflate stream")
+                    }
+                    Some(c) => panic!("codec {c}"),
+                };
+                assert_eq!(sha(&body), *h, "block body matches its name");
                 assert!(r.body.len() <= BLOCK_SIZE);
-                s.blocks.insert(h.to_string(), r.body.clone());
+                s.blocks.insert(h.to_string(), body);
                 Resp::empty(204)
             }
             ("POST", ["v1", "volumes", VOL, "files", "upload", id, "commit"]) => {
@@ -96,12 +118,13 @@ fn volume_server(st: Arc<Mutex<Store>>) -> impl Fn(&Req) -> Resp + Send + Sync +
                         }
                     }
                     assert_eq!(data.len() as u64, f["size"].as_u64().unwrap());
-                    out.push((f["path"].as_str().unwrap().to_string(), data));
+                    out.push((f["path"].as_str().unwrap().to_string(), data, f["mtime"].as_u64().unwrap_or(0)));
                 }
                 if !missing.is_empty() {
                     return Resp::json(400, json!({"error": "blocks missing", "code": "blocks_missing", "missing": missing}));
                 }
-                for (p, d) in out {
+                for (p, d, mt) in out {
+                    s.mtimes.insert(p.clone(), mt);
                     s.files.insert(p, d);
                 }
                 for d in plan["dirs"].as_array().unwrap() {
@@ -117,6 +140,12 @@ fn volume_server(st: Arc<Mutex<Store>>) -> impl Fn(&Req) -> Resp + Send + Sync +
                 s.plans.remove(*id);
                 Resp::json(200, json!({"upload_id": id}))
             }
+            ("GET", ["v1", "volumes", VOL, "files"]) => {
+                // The store keeps whole seconds.
+                let entries: Vec<Value> = s.files.iter().map(|(p, d)| json!({"path": p, "type": "file", "size": d.len(), "mtime": s.mtimes.get(p).copied().unwrap_or(0) / 1000 * 1000})).collect();
+                Resp::json(200, json!({"entries": entries, "next_cursor": null, "commit_id": "c9"}))
+            }
+            ("GET", ["v1", "volumes", VOL]) => Resp::json(200, json!({"id": VOL, "name": "home-e2e-mock", "head_commit_id": "c9"})),
             ("PUT", ["v1", "volumes", VOL, "files", "content"]) => {
                 let p = r.q("path").unwrap().to_string();
                 s.files.insert(p.clone(), r.body.clone());
@@ -194,6 +223,7 @@ async fn upload_sends_only_missing_blocks_and_survives_faults() {
         s.refuse_plan = 1;
         s.lose_plan = true;
         s.gc_block = Some(sha(&big[..BLOCK_SIZE]));
+        s.vanish_block.insert(sha(&big[2 * BLOCK_SIZE..]));
     }
     let opts = UploadOpts { hash_cache: Some(cache.clone()), ..Default::default() };
     let r = vol.upload(mk(), opts.clone(), &ptxp_ui::Quiet).await.unwrap();
@@ -219,7 +249,7 @@ async fn upload_sends_only_missing_blocks_and_survives_faults() {
     // A re-upload sends nothing: every block is already there.
     let r2 = vol.upload(mk(), opts, &ptxp_ui::Quiet).await.unwrap();
     assert_eq!((r2.uploaded_blocks, r2.uploaded_bytes), (0, 0));
-    assert_eq!(m.count("PUT", "/blocks/"), 5 + 1, "one refused PUT, no PUT on the second run");
+    assert_eq!(m.count("PUT", "/blocks/"), 5 + 2, "a refused PUT and a vanished volume once, no PUT on the second run");
 
     // The same path twice in one upload is refused before anything is sent.
     let mut dup = Uploader::new();
@@ -232,6 +262,73 @@ async fn upload_sends_only_missing_blocks_and_survives_faults() {
         assert_eq!(r.headers.get("authorization").map(String::as_str), Some("Bearer pt_live_test_secret"));
         assert!(!r.path.contains("pt_live") && !r.query.values().any(|v| v.contains("pt_live")));
     }
+}
+
+/// Text goes deflated when the plan's gateway names the codec, noise raw;
+/// a control plane that refuses the codec gets the rest of the upload raw.
+#[tokio::test]
+async fn blocks_go_deflated_when_the_gateway_takes_it() {
+    let line = b"{\"type\":\"assistant\",\"message\":\"w0042 w1337 w0007\"}\n";
+    let text: Vec<u8> = (0..2 * BLOCK_SIZE + 999).map(|i| line[i % line.len()]).collect();
+    let text2: Vec<u8> = text.iter().map(|b| b.wrapping_add(1)).collect();
+    let noise = data(BLOCK_SIZE, 9);
+    for refuse in [false, true] {
+        let st = Arc::new(Mutex::new(Store { codecs: true, refuse_codec: refuse, ..Store::default() }));
+        let m = Mock::start(volume_server(st.clone())).await;
+        let vol = Volume::open(&client(&m), "home-e2e-mock").await.unwrap();
+        let mut up = Uploader::new();
+        up.bytes(Bytes::from(if refuse { text2.clone() } else { text.clone() }), "/s.jsonl", 0o644).bytes(Bytes::from(noise.clone()), "/n.bin", 0o644);
+        let r = vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await.unwrap();
+        let s = st.lock().unwrap();
+        assert_eq!(s.files["/n.bin"], noise);
+        assert_eq!(r.uploaded_bytes as usize, text.len() + noise.len());
+        if refuse {
+            assert_eq!((s.deflated, r.deflated_blocks), (0, 0));
+            assert_eq!(r.wire_bytes, r.uploaded_bytes);
+            // Four blocks raw, after one to three refused deflated (those in flight at once).
+            let puts = m.count("PUT", "/blocks/");
+            assert!((5..=7).contains(&puts), "{puts} block PUTs");
+        } else {
+            assert_eq!(s.files["/s.jsonl"], text);
+            // Its three text blocks deflated (two distinct shas + the tail), the noise raw.
+            assert_eq!(s.deflated as u64, r.deflated_blocks);
+            assert!(r.deflated_blocks >= 2);
+            assert!(r.wire_bytes < (noise.len() + text.len() / 5) as u64, "{} on the wire", r.wire_bytes);
+        }
+    }
+}
+
+/// An unchanged file (same size, same mtime to the second) is left out, so
+/// an unchanged home makes no plan and no commit at all.
+#[tokio::test]
+async fn unchanged_files_are_left_out() {
+    let st = Arc::new(Mutex::new(Store::default()));
+    let m = Mock::start(volume_server(st.clone())).await;
+    let vol = Volume::open(&client(&m), "home-e2e-mock").await.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("s.jsonl");
+    std::fs::write(&f, b"one session").unwrap();
+    let mk = |mtime: u64| {
+        let mut up = Uploader::new();
+        up.walked(f.clone(), "/.claude/s.jsonl", 11, 0o644, mtime);
+        up
+    };
+    let opts = UploadOpts { skip_unchanged: true, ..UploadOpts::default() };
+    let r = vol.upload(mk(1_761_300_000_123), opts.clone(), &ptxp_ui::Quiet).await.unwrap();
+    assert_eq!((r.files, r.skipped), (1, 0));
+    let plans = m.count("POST", "/files/upload");
+    let r = vol.upload(mk(1_761_300_000_123), opts.clone(), &ptxp_ui::Quiet).await.unwrap();
+    assert_eq!((r.files, r.skipped, r.uploaded_bytes), (1, 1, 0));
+    assert_eq!(r.head_commit_id, "c9");
+    assert_eq!(m.count("POST", "/files/upload"), plans, "no plan, no commit");
+    // Touched since: planned again.
+    let r = vol.upload(mk(1_761_300_005_000), opts, &ptxp_ui::Quiet).await.unwrap();
+    assert_eq!(r.skipped, 0);
+    assert!(m.count("POST", "/files/upload") > plans);
+    assert!(crate::volumes::unchanged(Some(&(5, 1_761_300_000_000)), 5, 1_761_300_000_999));
+    assert!(!crate::volumes::unchanged(Some(&(5, 1_761_300_000_000)), 6, 1_761_300_000_000));
+    assert!(!crate::volumes::unchanged(Some(&(5, 1_761_300_000_001)), 5, 1_761_300_000_002));
+    assert!(!crate::volumes::unchanged(None, 5, 1));
 }
 
 #[tokio::test]
@@ -443,4 +540,30 @@ async fn hashing_a_missing_source_fails_the_upload() {
     up.files.push(crate::volumes::Planned { dst: "/gone".into(), size: 3, mode: 0o644, mtime_ms: 0, source: Source::Path { path: "/nonexistent/ptxp-test".into(), nofollow: true } });
     assert!(vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await.is_err());
     assert_eq!(m.count("POST", "/files/upload"), 0, "nothing planned");
+}
+
+/// A window looking for a running box reads the mounts and the running
+/// boxes only; a full listing reads the cache's other ids too, and names the
+/// gone ones (forgotten by the caller).
+#[tokio::test]
+async fn a_running_box_is_found_without_the_cache() {
+    let m = Mock::start(|r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/v1/volumes/home/mounts") => Resp::json(200, json!({"mounts": [{"sandbox_id": "sbx_main", "mount_path": "/home/dev"}]})),
+        ("GET", "/v1/sandboxes") => Resp::json(200, json!([{"id": "sbx_main", "name": "box-main", "state": "running", "metadata": {"pt.experience": "box", "pt.box": "main", "pt.home": "home"}}])),
+        ("GET", "/v1/sandboxes/sbx_stopped") => Resp::json(200, json!({"id": "sbx_stopped", "name": "box-old", "state": "stopped", "metadata": {"pt.experience": "box", "pt.box": "old", "pt.home": "home"}})),
+        _ => Resp::json(404, json!({"error": "sandbox not found", "code": "not_found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let cache = [
+        DevBox::from_sandbox(&json!({"id": "sbx_gone", "name": "box-gone", "state": "running"})).unwrap(),
+        DevBox::from_sandbox(&json!({"id": "sbx_stopped", "name": "box-old", "state": "running"})).unwrap(),
+    ];
+    let (boxes, gone) = crate::boxes::list_from(&ctx, Some("main"), &cache).await.unwrap();
+    assert_eq!(boxes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["main"]);
+    assert!(gone.is_empty());
+    assert_eq!(m.count("GET", "/v1/sandboxes/sbx_"), 0, "no cached id was read");
+    let (boxes, gone) = crate::boxes::list_from(&ctx, None, &cache).await.unwrap();
+    assert_eq!(boxes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["main", "old"]);
+    assert_eq!(gone, ["gone"]);
 }

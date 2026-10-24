@@ -296,6 +296,9 @@ pub(crate) struct Session {
     /// The agent sends heartbeats: from then on a connection that carries
     /// none within the limit is dead from its start.
     beating: std::sync::atomic::AtomicBool,
+    /// The current `/ports` connection has delivered the box's list: ports
+    /// forward from here on (`/ready` on the terminal endpoint).
+    pub ports_live: std::sync::atomic::AtomicBool,
     /// Where `port.forward` goes (the daemon's; tests record nothing).
     metrics: OnceLock<Metrics>,
 }
@@ -306,6 +309,21 @@ struct Metrics {
     /// The sandbox now behind the name (a first `ptxp save` makes a new one).
     id: Mutex<String>,
     region: Option<String>,
+}
+
+/// The running daemon for `box_name` forwards the box's ports (its
+/// terminal endpoint answers `/ready`): what to wait on after [`ensure`].
+pub async fn ports_live(box_name: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(t) = ptxp_api::ws::LinkTerm::read(box_name) else { return false };
+    let ask = async {
+        let mut c = TcpStream::connect(("127.0.0.1", t.port)).await?;
+        c.write_all(format!("GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n", t.token).as_bytes()).await?;
+        let mut head = [0u8; 12];
+        c.read_exact(&mut head).await?;
+        Ok::<bool, io::Error>(head.starts_with(b"HTTP/1.1 200"))
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(2), ask).await, Ok(Ok(true)))
 }
 
 pub(crate) fn log(s: &str) {
@@ -332,6 +350,7 @@ impl Session {
             live,
             boot: Mutex::default(),
             beating: Default::default(),
+            ports_live: Default::default(),
             metrics: OnceLock::new(),
         })
     }
@@ -411,6 +430,9 @@ impl Session {
                 Ok(ws) => {
                     log(&format!("{path} connected"));
                     let (why, answered) = self.drive(path, ws).await;
+                    if path == "/ports" {
+                        self.ports_live.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                     log(&format!("{path} disconnected: {why}"));
                     if answered {
                         fails = 0;
@@ -487,6 +509,7 @@ impl Session {
                     } else if path == "/ports" {
                         if let Ok(ports) = serde_json::from_str::<Vec<u16>>(&text) {
                             self.on_ports(ports).await;
+                            self.ports_live.store(true, Relaxed);
                         }
                     } else {
                         self.on_request(text, out.clone());

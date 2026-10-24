@@ -210,7 +210,21 @@ pub struct Timings {
     pub reconnects: u32,
     /// A connection went over the link rather than the platform's terminal.
     pub link: bool,
+    /// Keystroke → the next output, µs, per path (`attach.echo`; and which
+    /// path new windows lead with, `paths`).
+    #[serde(skip)]
+    pub echo_link_us: Vec<u64>,
+    #[serde(skip)]
+    pub echo_api_us: Vec<u64>,
 }
+
+/// Echo samples kept per session.
+const ECHO_SAMPLES_MAX: usize = 100_000;
+/// A keystroke is a small write; its echo a small frame soon after. Larger
+/// input (a paste) or output (a program printing) is not a sample.
+const ECHO_KEY_MAX: usize = 4;
+const ECHO_OUT_MAX: usize = 512;
+const ECHO_WAIT_MAX: Duration = Duration::from_secs(2);
 
 static LAST: Mutex<Option<Timings>> = Mutex::new(None);
 
@@ -272,6 +286,7 @@ pub(crate) async fn run_timed<R: Remote>(
         stdin_ended: false,
         slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
         slow_shown: false,
+        echo_at: None,
     };
     let r = s.run().await;
     // Raw mode off before the caller prints anything (the error, the shell).
@@ -298,9 +313,22 @@ struct Session<'a, R: Remote> {
     /// When to say "connecting to <box>…", until the first connection is ready.
     slow_at: Option<tokio::time::Instant>,
     slow_shown: bool,
+    /// The keystroke whose echo is awaited (one at a time: typing faster
+    /// than the round trip samples every other key).
+    echo_at: Option<Instant>,
 }
 
 impl<R: Remote> Session<'_, R> {
+    /// Output arrived: the awaited keystroke's echo, when it is one.
+    fn echoed(&mut self, out_len: usize, link: bool) {
+        let Some(t) = self.echo_at.take() else { return };
+        let d = t.elapsed();
+        let v = if link { &mut self.times.echo_link_us } else { &mut self.times.echo_api_us };
+        if d < ECHO_WAIT_MAX && out_len <= ECHO_OUT_MAX && v.len() < ECHO_SAMPLES_MAX {
+            v.push(d.as_micros() as u64);
+        }
+    }
+
     fn ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
     }
@@ -472,6 +500,7 @@ impl<R: Remote> Session<'_, R> {
         if link {
             self.times.link = true;
         }
+        self.echo_at = None;
         if ws.send(Message::Text(init_line_via(self.session, size.0, size.1, link).into())).await.is_err() {
             return End::Dropped;
         }
@@ -532,6 +561,7 @@ impl<R: Remote> Session<'_, R> {
                         first = false;
                         self.times.first_byte_ms.get_or_insert(self.ms());
                     }
+                    self.echoed(data.len(), link);
                     if idle_at.is_some() {
                         idle_at = Some(tokio::time::Instant::now() + tune.idle);
                     }
@@ -562,8 +592,12 @@ impl<R: Remote> Session<'_, R> {
                 i = self.term.input.recv(), if !self.stdin_ended => match i {
                     Some(Input::Data(d)) => {
                         if reveal.is_open() {
+                            let key = d.len() <= ECHO_KEY_MAX;
                             if ws.send(Message::Binary(d)).await.is_err() {
                                 return End::Dropped;
+                            }
+                            if key && self.echo_at.is_none() {
+                                self.echo_at = Some(Instant::now());
                             }
                         } else if self.held.len() + d.len() <= HOLD_INPUT_MAX {
                             self.held.extend_from_slice(&d);

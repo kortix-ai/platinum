@@ -3,8 +3,9 @@
 //!
 //! An upload hashes every file in 1 MiB blocks (on every core, with a hash
 //! cache so a re-run reads only changed files), plans the batch, sends the
-//! blocks the server names missing (16 in flight, fewer on a slow link, each
-//! retried on its own), and commits. A lost plan (a gateway restart) is
+//! blocks the server names missing (16 in flight, fewer on a slow link, up
+//! to 4× as many while they are small; each retried on its own, deflated when
+//! the plan's gateway takes it and that saves 10 %), and commits. A lost plan (a gateway restart) is
 //! planned again while it makes progress; blocks named missing at commit are
 //! resent; a failed upload cancels its plan so it holds no slot.
 use super::metrics::Span;
@@ -29,6 +30,8 @@ pub const BLOCK_PUT_CONCURRENCY: usize = 16;
 /// Attempts per block (and per refused plan or commit call) before an upload gives up.
 pub const UPLOAD_RETRIES: u32 = 8;
 pub const COMMIT_RETRIES: u32 = 3;
+/// Tries of a block the API says has no volume (it had one at plan time).
+const VANISHED_RETRIES: u32 = 4;
 /// How long a plan waits, in all, for one of the org's upload slots.
 pub const PLAN_WAIT_BUDGET: Duration = Duration::from_secs(600);
 /// Blocks in flight before the link's speed is known.
@@ -40,6 +43,13 @@ pub const BLOCK_TIMEOUT_MAX: Duration = Duration::from_secs(300);
 const LONG_CALL: Duration = Duration::from_secs(180);
 /// Files hashed at once when the machine does not say how many cores it has.
 const HASH_THREADS: usize = 8;
+/// Small blocks (a home's session logs and configs) are a round trip each,
+/// not bytes: up to this many times the width while they average under 1 MiB.
+pub const SMALL_BLOCK_WIDTH: usize = 4;
+/// The block encoding a plan may name (`codecs`), as apps/web sends it.
+pub const CODEC_DEFLATE_RAW: &str = "deflate-raw";
+/// Blocks below this go raw: the round trip, not the bytes, is their cost.
+const DEFLATE_MIN: usize = 4096;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct VolumeData {
@@ -308,6 +318,8 @@ impl Volume {
                 .get(&route)
                 .query("path", path)
                 .query_opt("recursive", recursive.then_some("true"))
+                // The server's largest page: a home of 17k files in two.
+                .query("limit", 10_000)
                 .query_opt("at", at.as_deref())
                 .query_opt("cursor", cursor.as_deref())
                 .send()
@@ -363,8 +375,32 @@ impl Volume {
         r
     }
 
-    async fn upload_inner(&self, up: Uploader, opts: UploadOpts, sink: &dyn Sink, span: &mut Span) -> anyhow::Result<UploadResult> {
+    async fn upload_inner(&self, mut up: Uploader, opts: UploadOpts, sink: &dyn Sink, span: &mut Span) -> anyhow::Result<UploadResult> {
         let base = self.base()?;
+        let planned_files = up.files.len();
+        let mut t_list = Duration::ZERO;
+        if opts.skip_unchanged && !up.files.is_empty() {
+            let tl = Instant::now();
+            sink.status(&format!("comparing {} files with {}", up.files.len(), self.name()));
+            // A listing that fails costs nothing: everything is planned.
+            if let Ok(entries) = self.list("/", true).await {
+                let have: HashMap<&str, (u64, u64)> = entries.iter().filter(|e| e.kind == "file").map(|e| (e.path.as_str(), (e.size, e.mtime))).collect();
+                up.files.retain(|f| !matches!(f.source, Source::Path { .. }) || !unchanged(have.get(f.dst.as_str()), f.size, f.mtime_ms));
+            }
+            t_list = tl.elapsed();
+            span.attr("skipped", (planned_files - up.files.len()) as u64);
+            if up.files.is_empty() && up.dirs.is_empty() {
+                span.phase_took("list", t_list);
+                let head = Volume::get(&self.client, self.id()).await.map(|v| v.data.head_commit_id).unwrap_or_default();
+                return Ok(UploadResult {
+                    files: planned_files,
+                    skipped: planned_files,
+                    phases: UploadPhases { list_ms: t_list.as_millis() as u64, ..UploadPhases::default() },
+                    head_commit_id: head,
+                    ..UploadResult::default()
+                });
+            }
+        }
         let mut seen = HashSet::with_capacity(up.files.len());
         for f in &up.files {
             abs_path(&f.dst, "dst")?;
@@ -381,6 +417,7 @@ impl Volume {
         let cache = Arc::new(Mutex::new(opts.hash_cache.as_deref().map(HashCache::load).unwrap_or_default()));
         let sent_blocks = AtomicU64::new(0);
         let sent_bytes = AtomicU64::new(0);
+        let wire = Wire::default();
         let mut missing_total = 0u64;
         let mut commits = Vec::new();
         let (mut t_hash, mut t_plan, mut t_blocks, mut t_commit) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
@@ -443,13 +480,16 @@ impl Volume {
                 t_plan += tp.elapsed();
                 let upload_id = id_segment(plan.get("upload_id").and_then(|u| u.as_str()).unwrap_or(""), "upload_id")?;
                 let missing: Vec<String> = plan.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                // An older gateway names no codec: its blocks go raw.
+                let deflate = plan.get("codecs").and_then(|c| c.as_array()).is_some_and(|a| a.iter().any(|c| c.as_str() == Some(CODEC_DEFLATE_RAW)));
+                wire.deflate.store(deflate && !wire.refused.load(Ordering::Relaxed), Ordering::Relaxed);
                 stale = if missing.len() < left { 0 } else { stale + 1 };
                 left = missing.len();
                 missing_total += missing.iter().filter_map(|s| where_.get(s)).map(|w| w.2 as u64).sum::<u64>();
 
                 let attempt: Result<CommitResult> = async {
                     let tb = Instant::now();
-                    self.put_blocks(&base, &upload_id, &missing, &files, &where_, &pacer, &sent_blocks, &sent_bytes, missing_total, sink).await?;
+                    self.put_blocks(&base, &upload_id, &missing, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, sink).await?;
                     t_blocks += tb.elapsed();
                     let tc = Instant::now();
                     let mut resent = 0;
@@ -473,7 +513,7 @@ impl Volume {
                                     break Err(e);
                                 }
                                 resent += 1;
-                                self.put_blocks(&base, &upload_id, &again, &files, &where_, &pacer, &sent_blocks, &sent_bytes, missing_total, sink).await?;
+                                self.put_blocks(&base, &upload_id, &again, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, sink).await?;
                             }
                             Err(e) => break Err(e),
                         }
@@ -504,12 +544,19 @@ impl Volume {
             };
             commits.push(result);
         }
-        span.phase_took("hash", t_hash).phase_took("plan", t_plan).phase_took("blocks", t_blocks).phase_took("commit", t_commit);
+        span.phase_took("list", t_list).phase_took("hash", t_hash).phase_took("plan", t_plan).phase_took("blocks", t_blocks).phase_took("commit", t_commit);
+        let wire_bytes = wire.bytes.load(Ordering::Relaxed);
+        span.attr("wire_bytes", wire_bytes).attr("deflated", wire.deflated.load(Ordering::Relaxed));
         let head = commits.last().map(|c| c.head_commit_id.clone()).unwrap_or_default();
+        let ms = |d: Duration| d.as_millis() as u64;
         Ok(UploadResult {
-            files: files.len(),
+            files: planned_files,
+            skipped: planned_files - files.len(),
             uploaded_blocks: sent_blocks.load(Ordering::Relaxed),
             uploaded_bytes: sent_bytes.load(Ordering::Relaxed),
+            wire_bytes,
+            deflated_blocks: wire.deflated.load(Ordering::Relaxed),
+            phases: UploadPhases { list_ms: ms(t_list), hash_ms: ms(t_hash), plan_ms: ms(t_plan), blocks_ms: ms(t_blocks), commit_ms: ms(t_commit) },
             commits,
             head_commit_id: head,
         })
@@ -529,6 +576,7 @@ impl Volume {
         pacer: &Shared,
         sent_blocks: &AtomicU64,
         sent_bytes: &AtomicU64,
+        wire: &Wire,
         total: u64,
         sink: &dyn Sink,
     ) -> Result<()> {
@@ -541,11 +589,11 @@ impl Volume {
         let first: Mutex<Option<ApiError>> = Mutex::new(None);
         futures_util::stream::iter(todo)
             .take_while(|_| std::future::ready(!failed.load(Ordering::Relaxed)))
-            .for_each_concurrent(pacer.max, |sha| {
+            .for_each_concurrent(pacer.max * SMALL_BLOCK_WIDTH, |sha| {
                 let failed = &failed;
                 let first = &first;
                 async move {
-                    if let Err(e) = self.put_block(base, upload_id, sha, files, where_, pacer, sent_blocks, sent_bytes, total, sink).await {
+                    if let Err(e) = self.put_block(base, upload_id, sha, files, where_, pacer, sent_blocks, sent_bytes, wire, total, sink).await {
                         failed.store(true, Ordering::Relaxed);
                         first.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                     }
@@ -569,6 +617,7 @@ impl Volume {
         pacer: &Shared,
         sent_blocks: &AtomicU64,
         sent_bytes: &AtomicU64,
+        wire: &Wire,
         total: u64,
         sink: &dyn Sink,
     ) -> Result<()> {
@@ -581,18 +630,47 @@ impl Volume {
         loop {
             pacer.acquire().await;
             let timeout = pacer.block_timeout(len);
-            let r: Result<()> = async {
+            let deflate = wire.deflate.load(Ordering::Relaxed);
+            let r: Result<bool> = async {
                 let src = files[idx].source.clone();
-                let bytes = tokio::task::spawn_blocking(move || read_slice(&src, off, len))
-                    .await
-                    .map_err(|e| ApiError::Invalid(e.to_string()))?
-                    .map_err(|e| ApiError::Invalid(e.to_string()))?;
-                self.client.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await
+                let (bytes, packed) = tokio::task::spawn_blocking(move || {
+                    let b = read_slice(&src, off, len)?;
+                    let p = if deflate { deflate_if_smaller(&b) } else { None };
+                    Ok::<_, std::io::Error>((b, p))
+                })
+                .await
+                .map_err(|e| ApiError::Invalid(e.to_string()))?
+                .map_err(|e| ApiError::Invalid(e.to_string()))?;
+                let Some(p) = packed else {
+                    self.client.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
+                    wire.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    return Ok(false);
+                };
+                let n = p.len() as u64;
+                match self.client.put(&route).bytes(Bytes::from(p)).header("x-pt-block-codec", CODEC_DEFLATE_RAW).timeout(timeout).no_retry().send_unit().await {
+                    Ok(()) => {
+                        wire.bytes.fetch_add(n, Ordering::Relaxed);
+                        Ok(true)
+                    }
+                    // A control plane mid-deploy may predate the codec: this
+                    // upload goes raw from here on (as apps/web does).
+                    Err(e) if e.status() == Some(400) => {
+                        wire.refused.store(true, Ordering::Relaxed);
+                        wire.deflate.store(false, Ordering::Relaxed);
+                        self.client.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
+                        wire.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                        Ok(false)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             .await;
             pacer.release(r.is_ok().then_some(len));
             match r {
-                Ok(()) => {
+                Ok(packed) => {
+                    if packed {
+                        wire.deflated.fetch_add(1, Ordering::Relaxed);
+                    }
                     sent_blocks.fetch_add(1, Ordering::Relaxed);
                     let done = sent_bytes.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
                     sink.progress(done, total.max(done));
@@ -600,7 +678,12 @@ impl Volume {
                 }
                 Err(e) => {
                     attempt += 1;
-                    if !e.is_transient() || attempt >= UPLOAD_RETRIES {
+                    // The plan found this volume; a block answered "volume not
+                    // found" for it mid-upload (live 2026-10-24, 7 min into a
+                    // 2 GB home: the upload died, the volume was there). Blocks
+                    // are idempotent: a few more tries, then it stands.
+                    let vanished = e.status() == Some(404) && e.code() == Some("volume_not_found") && attempt < VANISHED_RETRIES;
+                    if !(e.is_transient() || vanished) || attempt >= UPLOAD_RETRIES {
                         return Err(e);
                     }
                     if matches!(e, ApiError::Timeout(_) | ApiError::Connection(..)) {
@@ -718,22 +801,79 @@ pub struct UploadOpts {
     pub concurrency: usize,
     /// Reuse block hashes of files whose (dev, ino, size, mtime) did not change.
     pub hash_cache: Option<PathBuf>,
+    /// Leave out files from disk the volume already has at the same size and
+    /// mtime (rsync's quick check): an unchanged home is one listing, not a
+    /// commit of every file (17k files: 30 s → ~1 s, live 2026-10-24).
+    pub skip_unchanged: bool,
 }
 
 impl Default for UploadOpts {
     fn default() -> UploadOpts {
-        UploadOpts { overwrite: true, concurrency: BLOCK_PUT_CONCURRENCY, hash_cache: None }
+        UploadOpts { overwrite: true, concurrency: BLOCK_PUT_CONCURRENCY, hash_cache: None, skip_unchanged: false }
     }
+}
+
+/// The volume's file at `dst` has this size and mtime. The volume may keep
+/// whole seconds: a stored mtime on a second boundary matches within it.
+pub fn unchanged(have: Option<&(u64, u64)>, size: u64, mtime_ms: u64) -> bool {
+    have.is_some_and(|&(sz, mt)| sz == size && mtime_ms > 0 && (mt == mtime_ms || (mt % 1000 == 0 && mt / 1000 == mtime_ms / 1000)))
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct UploadResult {
     pub files: usize,
+    /// Of those, left out as unchanged ([`UploadOpts::skip_unchanged`]).
+    pub skipped: usize,
     /// Blocks and bytes the server did not have. Zero on a re-upload.
     pub uploaded_blocks: u64,
     pub uploaded_bytes: u64,
+    /// What those blocks took on the wire (deflated ones smaller).
+    pub wire_bytes: u64,
+    pub deflated_blocks: u64,
+    pub phases: UploadPhases,
     pub commits: Vec<CommitResult>,
     pub head_commit_id: String,
+}
+
+/// Where an upload's time went, summed over its plans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UploadPhases {
+    pub list_ms: u64,
+    pub hash_ms: u64,
+    pub plan_ms: u64,
+    pub blocks_ms: u64,
+    pub commit_ms: u64,
+}
+
+/// One upload's codec state and wire bytes, shared by its block tasks.
+#[derive(Default)]
+struct Wire {
+    /// The current plan's gateway takes deflate-raw.
+    deflate: AtomicBool,
+    /// A block was refused deflated (400): raw for the rest of the upload.
+    refused: AtomicBool,
+    bytes: AtomicU64,
+    deflated: AtomicU64,
+}
+
+/// The block as a raw DEFLATE stream (RFC 1951) when that saves at least
+/// 10 %, else None. A 64 KiB sample from the middle is tried first, so media,
+/// archives and random bytes cost one small compression per block. Port of
+/// apps/web/lib/volumes.ts deflateIfSmaller.
+pub fn deflate_if_smaller(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < DEFLATE_MIN {
+        return None;
+    }
+    const SAMPLE: usize = 64 << 10;
+    if b.len() > 2 * SAMPLE {
+        let at = b.len() / 2 - SAMPLE / 2;
+        let s = &b[at..at + SAMPLE];
+        if miniz_oxide::deflate::compress_to_vec(s, 1).len() * 10 > s.len() * 9 {
+            return None;
+        }
+    }
+    let p = miniz_oxide::deflate::compress_to_vec(b, 6);
+    (p.len() * 10 <= b.len() * 9).then_some(p)
 }
 
 /// Consecutive index ranges of `files` that fit one plan (≤10k files, ≤1M blocks).
@@ -943,6 +1083,8 @@ pub struct Pacer {
     max: usize,
     cap: usize,
     bytes: u64,
+    /// Blocks landed: the average block is `bytes / blocks`.
+    blocks: u64,
     started: std::time::Instant,
     in_flight: usize,
     /// The clock starts with the first block, not at hashing.
@@ -952,7 +1094,7 @@ pub struct Pacer {
 impl Pacer {
     pub fn new(max: usize) -> Pacer {
         let max = max.max(1);
-        Pacer { max, cap: max.min(SLOW_START_BLOCKS), bytes: 0, started: std::time::Instant::now(), in_flight: 0, begun: false }
+        Pacer { max, cap: max.min(SLOW_START_BLOCKS), bytes: 0, blocks: 0, started: std::time::Instant::now(), in_flight: 0, begun: false }
     }
     /// Bytes per ms landed so far.
     fn rate(&self) -> f64 {
@@ -961,10 +1103,24 @@ impl Pacer {
         }
         self.bytes as f64 / (self.started.elapsed().as_millis().max(1) as f64)
     }
+    /// The average landed block (1 MiB until one lands).
+    fn avg_block(&self) -> f64 {
+        if self.blocks == 0 { BLOCK_SIZE as f64 } else { (self.bytes as f64 / self.blocks as f64).max(1.0) }
+    }
+    /// Most blocks in flight: `max` for 1 MiB blocks, up to
+    /// [`SMALL_BLOCK_WIDTH`]× while they are small (each is then a round
+    /// trip, not bytes on the link).
+    fn ceiling(&self) -> usize {
+        let small = (BLOCK_SIZE as f64 / self.avg_block()).floor() as usize;
+        self.max * small.clamp(1, SMALL_BLOCK_WIDTH)
+    }
+    /// Blocks in flight now: as many as land in [`TARGET_BLOCK`] at the
+    /// measured speed (in blocks of the size landing, not 1 MiB: 8 KiB
+    /// session logs at 1 MB/s are 120 a second), capped by slow start.
     pub fn width(&self) -> usize {
         let r = self.rate();
-        let by_speed = if r > 0.0 { ((r * TARGET_BLOCK.as_millis() as f64) / BLOCK_SIZE as f64).floor() as usize } else { self.cap };
-        by_speed.max(1).min(self.max).min(self.cap).max(1)
+        let by_speed = if r > 0.0 { ((r * TARGET_BLOCK.as_millis() as f64) / self.avg_block()).floor() as usize } else { self.cap };
+        by_speed.max(1).min(self.ceiling()).min(self.cap).max(1)
     }
     pub fn block_timeout(&self, len: usize) -> Duration {
         let r = self.rate();
@@ -973,7 +1129,8 @@ impl Pacer {
     }
     pub fn landed(&mut self, len: usize) {
         self.bytes += len as u64;
-        if self.cap < self.max {
+        self.blocks += 1;
+        if self.cap < self.ceiling() {
             self.cap += 1;
         }
     }
@@ -1164,6 +1321,39 @@ mod tests {
         assert_eq!(crawl.width(), 1);
         assert_eq!(crawl.block_timeout(BLOCK_SIZE), BLOCK_TIMEOUT_MAX);
         assert_eq!(Pacer::new(0).width(), 1);
+    }
+
+    /// 8 KiB session logs at ~1 MB/s: the width counts blocks of the size
+    /// landing (not 1 MiB, which pinned it near 2), up to 4× the max.
+    #[test]
+    fn small_blocks_run_wider() {
+        let mut p = Pacer::new(16);
+        p.begun = true;
+        p.started -= Duration::from_secs(1);
+        for _ in 0..200 {
+            p.landed(8 << 10);
+        }
+        assert_eq!(p.width(), 16 * SMALL_BLOCK_WIDTH);
+        // Whole blocks again: back to the max.
+        for _ in 0..2000 {
+            p.landed(BLOCK_SIZE);
+        }
+        assert!(p.width() <= 16, "{}", p.width());
+    }
+
+    #[test]
+    fn deflate_only_when_it_pays() {
+        let line = b"{\"type\":\"assistant\",\"message\":\"w0042 w1337\"}\n";
+        let text: Vec<u8> = (0..BLOCK_SIZE).map(|i| line[i % line.len()]).collect();
+        let p = deflate_if_smaller(&text).expect("text deflates");
+        assert!(p.len() * 10 < text.len());
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec(&p).unwrap(), text);
+        // Random bytes, and blocks under 4 KiB, go raw.
+        let mut noise = vec![0u8; BLOCK_SIZE];
+        getrandom::fill(&mut noise).unwrap();
+        assert!(deflate_if_smaller(&noise).is_none());
+        assert!(deflate_if_smaller(&text[..4000]).is_none());
+        assert!(deflate_if_smaller(&text[..5000]).is_some());
     }
 
     #[test]

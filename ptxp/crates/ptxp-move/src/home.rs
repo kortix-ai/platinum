@@ -156,7 +156,9 @@ pub async fn migrate(ctx: &Ctx, chosen: &[Found], window: HistoryWindow, sink: &
     }
     let total: u64 = items.iter().map(Item::size).sum();
     sink.status(&format!("uploading {} files, {}", items.len(), ptxp_ui::fmt_bytes(total)));
-    let opts = UploadOpts { overwrite: true, hash_cache: Some(ptxp_api::paths::hash_cache()), ..UploadOpts::default() };
+    // A re-run sends only what changed here since: files the home already
+    // has at the same size and mtime are left out.
+    let opts = UploadOpts { overwrite: true, hash_cache: Some(ptxp_api::paths::hash_cache()), skip_unchanged: true, ..UploadOpts::default() };
     let r = vol.upload(uploader(items), opts, sink).await?;
     Ok(HomeResult { kinds, uploaded_bytes: r.uploaded_bytes, ms: t0.elapsed().as_millis() as u64 })
 }

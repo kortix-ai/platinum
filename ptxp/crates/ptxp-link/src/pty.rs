@@ -2,10 +2,14 @@
 //!
 //! The same contract as the platform's `/terminal` WebSocket (raw bytes both
 //! ways, the first text frame typed into a fresh shell, close 1000 when the
-//! shell exits) one hop shorter: the private preview lands on the box's own
-//! Caddy, so neither the API edge nor the API relays the keystrokes (live,
-//! eu-west from Berlin: echo RTT + 1.5 ms over the link, RTT + 8 ms through
-//! `/terminal`). The shell is `/bin/sh` as the agent's user (dev) with a clean
+//! shell exits) on another route: the private preview goes straight to the
+//! region's preview edge (DNS only), whose Caddy hands it to the API's
+//! preview proxy and on to the host's edge; `/terminal` goes through the
+//! API's Cloudflare edge. Which one echoes faster depends on where the user
+//! is (eu-west from Berlin: link RTT + 1.5 ms, `/terminal` RTT + 8 ms; from
+//! Belgrade: link 55 ms, `/terminal` 38 ms, the edge's backbone beating the
+//! public route), so attach measures both and leads with the faster
+//! (ptxp-term `paths`). The shell is `/bin/sh` as the agent's user (dev) with a clean
 //! login environment, like `su - dev`; attach's init line then execs the
 //! login shell into tmux. A dropped connection hangs up the shell (the tmux
 //! client detaches, the session stays), as the platform's terminal does.

@@ -50,6 +50,8 @@ base64 = "0.22.1"
 walkdir = "2.5.0"
 libc = "0.2.186"
 getrandom = "0.3.4"
+# Upload blocks go deflated when they shrink (pure Rust, no C).
+miniz_oxide = "0.8.9"
 # Tests: fixture HOMEs and repos.
 tempfile = "3.27.0"
 

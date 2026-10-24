@@ -128,19 +128,29 @@ pub struct Saved {
     pub ms: u64,
 }
 
-/// `ptxp save`: the box's whole disk becomes the next version.
+/// `ptxp save`: the box's whole disk becomes the next version. Phases:
+/// first save `stop` → `fork` → `boot` (tags beside it) → `delete` →
+/// `rename` (the manifest beside it); later ones `commit` → `tag` (the
+/// manifest beside it).
 pub async fn save(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result<(Saved, DevBox)> {
     let t0 = std::time::Instant::now();
     let mut span = ptxp_metrics::span("save");
     span.event().box_name = Some(b.name.clone());
-    let r = save_inner(ctx, b, sink, t0).await;
+    let r = save_inner(ctx, b, sink, t0, &mut span).await;
     if let Ok((s, _)) = &r {
         span.event().attrs.insert("first".into(), s.first.into());
     }
     span.result(r)
 }
 
-async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Instant) -> anyhow::Result<(Saved, DevBox)> {
+/// `ref-v<n>` and `ref` on `commit`, at once.
+async fn tag(ctx: &Ctx, seg: &str, tag: &str, commit: &str) -> anyhow::Result<()> {
+    let put = |t: String| async move { ctx.client.put(format!("/v1/volumes/{seg}/tags/{t}")).json(&json!({ "commit": commit })).send_unit().await };
+    tokio::try_join!(put(tag.to_string()), put(REF.to_string()))?;
+    Ok(())
+}
+
+async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Instant, span: &mut ptxp_metrics::Span) -> anyhow::Result<(Saved, DevBox)> {
     let name = machine_volume();
     let seg = volume_segment(&name)?.to_string();
     let existing = read(ctx).await?;
@@ -152,7 +162,10 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
     if unfinished {
         ctx.client.delete(format!("/v1/volumes/{seg}")).send_unit().await?;
     }
-    let (first, nb) = match existing.as_ref().filter(|_| !unfinished) {
+    let n = existing.as_ref().filter(|_| !unfinished).and_then(|m| m.versions.iter().filter_map(|v| tag_number(&v.tag)).max()).unwrap_or(0) + 1;
+    let tag_name = format!("ref-v{n}");
+    span.phase("read");
+    let (first, nb, commit_id) = match existing.as_ref().filter(|_| !unfinished) {
         None => {
             // First save: the box's disk forked into the machine volume, and the
             // box moved onto it (no delete flag: the volume outlives the box).
@@ -161,6 +174,7 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
             if was_running {
                 boxes::stop(ctx, b).await?;
             }
+            span.phase("stop");
             sink.status("copying the disk into your machine");
             let fork: Value = ctx
                 .client
@@ -169,15 +183,23 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
                 .timeout(Duration::from_secs(120))
                 .send()
                 .await?;
-            let _ = fork;
+            // The fork of a stopped disk IS the version: tagged now, beside the
+            // boot (the box booting on it writes a few files that are not the
+            // saved machine; committing after the boot cost 4.8 s, live).
+            let head = match fork.get("head_commit_id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                Some(h) => h.to_string(),
+                None => volume_head(ctx, &seg).await?,
+            };
+            span.phase("fork");
             sink.status(&format!("starting {} on your machine", b.name));
             let size = spec::Size { cpu: b.cpu.max(1), ram_mb: b.ram_mb.max(1024), disk_gb: b.disk_gb.max(1) };
             // Sandbox names are unique: the new box boots under a temporary
             // one (it is `pt.box` = the name already) and takes the name once
             // the old box is gone.
             let tmp = format!("{}-m{}", spec::sandbox_name(&b.name), ptxp_api::util::rand_hex(2));
-            let made = boot_on_as(ctx, &b.name, &tmp, size, &json!({ "volume": name }), &b.home_volume(), "machine").await;
-            let nb = match made {
+            let (root_spec, home) = (json!({ "volume": name }), b.home_volume());
+            let (made, tagged) = tokio::join!(boot_on_as(ctx, &b.name, &tmp, size, &root_spec, &home, "machine"), tag(ctx, &seg, &tag_name, &head));
+            let nb = match made.and_then(|nb| tagged.map(|_| nb)) {
                 Ok(nb) => nb,
                 Err(e) => {
                     // The old box is untouched: back as it was; the machine stays
@@ -188,10 +210,13 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
                     return Err(e);
                 }
             };
+            span.phase("boot");
             boxes::delete(ctx, b).await?;
-            rename(ctx, &nb).await;
+            span.phase("delete");
+            tokio::join!(rename(ctx, &nb), record(ctx, &name, &tag_name, &nb.name));
+            span.phase("rename");
             ptxp_api::cache::remember(&nb);
-            (true, nb)
+            (true, nb, head)
         }
         Some(_) => {
             if !on_machine {
@@ -200,18 +225,27 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
                     .hint(format!("ptxp save {on}   (or ptxp rm {} && ptxp up {})", b.name, b.name))
                     .into());
             }
-            (false, b.clone())
+            sink.status("committing the disk");
+            let commit_id = commit_head(ctx, &seg, b).await?;
+            span.phase("commit");
+            let (tagged, _) = tokio::join!(tag(ctx, &seg, &tag_name, &commit_id), record(ctx, &name, &tag_name, &b.name));
+            tagged?;
+            span.phase("tag");
+            (false, b.clone(), commit_id)
         }
     };
-    sink.status("committing the disk");
-    let commit_id = commit_head(ctx, &seg, &nb).await?;
-    let n = existing.as_ref().and_then(|m| m.versions.iter().filter_map(|v| tag_number(&v.tag)).max()).unwrap_or(0) + 1;
-    let tag = format!("ref-v{n}");
-    for t in [tag.as_str(), REF] {
-        ctx.client.put(format!("/v1/volumes/{seg}/tags/{t}")).json(&json!({ "commit": commit_id })).send_unit().await?;
-    }
-    record(ctx, &name, &tag, &nb.name).await;
-    Ok((Saved { version: format!("v{n}"), tag, volume: name, commit_id, box_name: nb.name.clone(), first, ms: t0.elapsed().as_millis() as u64 }, nb))
+    Ok((Saved { version: format!("v{n}"), tag: tag_name, volume: name, commit_id, box_name: nb.name.clone(), first, ms: t0.elapsed().as_millis() as u64 }, nb))
+}
+
+/// A volume's head commit.
+async fn volume_head(ctx: &Ctx, seg: &str) -> anyhow::Result<String> {
+    let v: Value = ctx.client.get(format!("/v1/volumes/{seg}")).send().await?;
+    v.get("head_commit_id")
+        .or_else(|| v.get("headCommitId"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("the machine volume has no head commit"))
 }
 
 async fn is_machine_id(ctx: &Ctx, root: &str, name: &str) -> bool {
@@ -239,12 +273,7 @@ async fn commit_head(ctx: &Ctx, seg: &str, b: &DevBox) -> anyhow::Result<String>
             }
         }
     }
-    let v: Value = ctx.client.get(format!("/v1/volumes/{seg}")).send().await?;
-    v.get("head_commit_id")
-        .or_else(|| v.get("headCommitId"))
-        .and_then(|x| x.as_str())
-        .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("the machine volume has no head commit"))
+    volume_head(ctx, seg).await
 }
 
 /// The manifest's `machine` entry: the volume, the current tag, its box.

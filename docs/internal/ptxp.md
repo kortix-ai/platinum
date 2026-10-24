@@ -596,6 +596,7 @@ per running hour, 8c/16g ≈ $0.43.
 | New window → prompt, running box (link terminal · `/terminal`) | 0.4–0.6 s · ~0.5–0.9 s; the first window of a new box 0.66 s once box setup prebuilds zsh's completion dump (2.1 s before: 0.56 s dump, cold page cache, and a box listing before the WebSocket) |
 | Keystroke echo p50, zsh with plugins (link · `/terminal`), region RTT 31 ms from Berlin | 38 ms · 42–44 ms; zsh's plugins cost 3 ms of it (measured on the box) |
 | Keystroke echo p90 | ~100–120 ms on either path: the Wi-Fi of the measuring Mac (ICMP to the host: p50 31 ms, p90 101 ms) |
+| Budget pass from Belgrade (`reports/experience/perf.md`, 2026-10-24) | window → prompt 0.33–0.43 s cached, 0.55–0.61 s uncached; echo through `ptxp attach` p50 38 ms / p90 39 ms on the faster route (`/terminal`; the link 55 ms, region RTT 53 ms); port → localhost 0.46 s after listening; a 2.2 GB, 17k-file home in 306 s at 4.6 MiB/s on the wire (7.0 MiB/s of files), unchanged in 2.1 s; first `ptxp save` 8.1 s |
 
 ## Objects
 
@@ -750,10 +751,17 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   on `ws://127.0.0.1:<port>/pty` with a bearer from the 0600
   `~/.config/platinum/link-<box>.term`, dialling the agent before it answers
   the upgrade and refusing it unless the box's shell sent data first.
-  `ptxp attach` tries it first; `/terminal` joins the race after 400 ms and
-  the first open socket wins (`PT_LINK_TERM=0` skips the link): one hop
-  shorter, with neither the API edge nor the API relaying keystrokes, and a
-  stale link costs at most the head start.
+  `ptxp attach` races it with `/terminal`: the route that echoed faster on
+  this box before (`attach.echo`, kept per box in
+  `~/.config/platinum/term-paths.json`) starts first, the other joins after
+  400 ms or a failure, and the first open socket wins (`PT_LINK_TERM=0`
+  skips the link); a route never measured, or a loser measured over a day
+  ago, leads one window. Neither route is a hop shorter: the private
+  preview reaches the region's preview edge directly (DNS only), whose Caddy
+  hands it to the API's preview proxy and the host's edge, while
+  `/terminal` goes through the API's Cloudflare edge, whose backbone can
+  beat the public route (from Belgrade: `/terminal` 38 ms, the link 55 ms,
+  region RTT 53 ms).
 - **Liveness.** The agent sends `{"hb":"<boot id>"}` every 15 s on `/ports`
   and `/link`; no heartbeat for 45 s (pings alone are not enough: the edge
   answers them for a box that restarted) and the daemon redials; a

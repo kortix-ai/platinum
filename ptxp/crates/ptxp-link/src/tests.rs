@@ -837,6 +837,28 @@ fn heartbeats_round_trip_and_nothing_else_reads_as_one() {
     }
 }
 
+/// A port that opened while nobody watched is listed once, never followed by
+/// the stale list from before (that unbound and rebound it here).
+#[tokio::test]
+async fn a_new_subscriber_never_gets_the_stale_list() {
+    let rig = agent_rig().await;
+    // The agent has read its (empty) list; then a server starts.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    *rig.ports.lock().unwrap() = vec![3000];
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let mut ws = s.dial(&transport(rig.addr, SECRET), "/ports").await.ok().unwrap();
+    let mut lists = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_millis(3 * PORTS_POLL_MS);
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, ws.next()).await {
+        if let Message::Text(t) = m {
+            if t.starts_with('[') {
+                lists.push(t.to_string());
+            }
+        }
+    }
+    assert_eq!(lists, ["[3000]"]);
+}
+
 #[tokio::test]
 async fn the_agent_beats_on_ports_and_at_once_on_link() {
     let rig = agent_rig_beating(Duration::from_millis(60)).await;
@@ -1110,4 +1132,30 @@ async fn an_edge_that_answers_for_a_gone_agent_gets_the_link_prepared_again() {
     }
     ch.iter().for_each(|c| c.abort());
     assert!(rx_gone, "the transport was never invalidated");
+}
+
+/// `/ready` on the terminal endpoint: 503 until `/ports` delivered the box's
+/// list (ports forward from then on), 200 after; the bearer is required.
+#[tokio::test]
+async fn the_endpoint_says_when_ports_forward() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = agent_rig().await;
+    let (s, t, _dir, h) = term_rig(&rig, true).await;
+    let ask = |bearer: String| async move {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await.unwrap();
+        c.write_all(format!("GET /ready HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        c.read_exact(&mut head).await.unwrap();
+        String::from_utf8_lossy(&head[9..12]).into_owned()
+    };
+    assert_eq!(ask(t.token.clone()).await, "503");
+    assert_eq!(ask("wrong".into()).await, "401");
+    let ch = tokio::spawn(s.clone().channel_for_tests("/ports"));
+    let t0 = std::time::Instant::now();
+    while ask(t.token.clone()).await != "200" {
+        assert!(t0.elapsed() < Duration::from_secs(3), "never ready");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ch.abort();
+    h.abort();
 }
