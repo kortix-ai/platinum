@@ -80,6 +80,10 @@ pub fn checks() -> Vec<Check> {
         c("Supabase", cli!("supabase", "o=$(supabase projects list 2>&1 >/dev/null); s=$?; if [ $s != 0 ]; then echo \"$o\" | grep -v \"^ *$\" | head -1; exit $s; fi; echo projects listed"), "on the box: supabase login   (ptxp attach <box>)", Some(KindId::Supabase)),
         c("Shell", dev!("test -f ~/.zsh_history -o -f ~/.zshrc.local && echo history and aliases"), "ptxp onboard --yes --only shell", Some(KindId::Shell)),
         c("Desktop", dev!("test -d ~/Desktop && echo $(ls ~/Desktop | wc -l) items"), "ptxp onboard --yes --only desktop", Some(KindId::Desktop)),
+        // The managed SessionStart hook parses (a broken one stops Claude Code
+        // from starting), opencode's instructions entry, a fresh ~/.pt/context.md.
+        c("Agent context", dev!("ptxp skill check --only context"), "ptxp up   (re-runs box setup; ptxp agent refreshes the context)", None),
+        c("Agent configs", dev!("ptxp skill check --only tokens"), "on the box: replace each named value with an env reference (${NAME}, {env:NAME}) and store it with ptxp move-secret --env", None),
         c("Link agent", "curl -s -o /dev/null -m 3 -w '%{http_code}\\n' http://127.0.0.1:47000/health | grep -q 200 && echo answering on :47000", "ptxp up   (re-runs setup, which starts it)", None),
         c("Your computer", dev!("ptxp local status -o json | grep -Eq \"connected.{1,3}true\" && echo connected"), "ptxp attach, or ptxp link <box> on your computer", None),
     ]

@@ -117,8 +117,14 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
     (`.env.keys`, `DOTENV_PRIVATE_KEY*`, dotenvx Armor login), service tokens
     and local `.env*` files its dev flow needs, and where each comes from on
     this computer (a file, the Keychain, a password manager CLI such as `op`).
-    `ptxp plan` already classifies repo env files key by key; add whatever
-    the repo needs that lives elsewhere.
+    `ptxp plan` already classifies repo env files key by key (`env`: each
+    file and key `dev`, `staging` or `prod`; `env_held`: what `--secrets` /
+    `--skip-prod` keeps here). Every class moves by default, production-grade
+    marked; on the box each lands at `~/.pt/secrets/<repo path>/…` (0600) and
+    the repo file is a link to it. Add whatever the repo needs that lives
+    elsewhere (platinum's dev key is a dotenvx Armor login in the Keychain:
+    `ptxp move-secret --keychain dotenvx --account DOTENVX_ARMOR_TOKEN` is
+    production-grade, say so in the plan).
   - *Agents:* Claude Code, Codex, opencode, pi, Cursor logins (ptxp moves
     these), and MCP server configs whose headers or env carry tokens.
   - *Password managers:* if the user's tools fetch secrets through `op`,
@@ -174,11 +180,12 @@ Their answer covers the repos and approves the plan.
 ## 4. Do it
 
 ```bash
-ptxp onboard --yes -o json [--only …] [--skip …] [--history 30] [--repos <path,path,…>] [--worktrees] [--cpu N --ram MiB]
-ptxp move <other repo or folder> -o json          # repos outside the code folder
+ptxp onboard --yes -o json [--only …] [--skip …] [--history 30] [--repos <path,path,…>] [--worktrees] [--skip-prod | --secrets dev+staging|dev] [--cpu N --ram MiB]
+ptxp move <other repo or folder> -o json          # repos outside the code folder (same --secrets / --skip-prod)
 ptxp move-file <path> -o json                     # an extra credential/config file
 ptxp move-secret --keychain <service> [--account <a>] -o json   # a Keychain item a tool reads
 ptxp move-secret --env <NAME> -o json             # an exported variable from the user's shell
+ptxp move-secret --list -o json                   # what moved (names and sources, never values); --rm <name> takes one back
 ptxp exec main -- '<install commands>'            # the Linux equivalents you planned, as dev
 ptxp exec main -- 'cd /work/<repo> && <setup>'    # per repo: install deps, start compose services
 ptxp save -o json                                 # the box with everything installed becomes the reference

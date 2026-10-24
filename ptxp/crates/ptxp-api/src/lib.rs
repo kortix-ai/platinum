@@ -53,9 +53,9 @@ pub mod spec {
     /// boxes still use cannot be rebuilt in place (the platform refuses to
     /// delete it, and a same-name build would rewrite the rootfs they share),
     /// so a new rev is a new name and older boxes keep theirs.
-    pub const TEMPLATE: &str = "pt-experience-3";
+    pub const TEMPLATE: &str = "pt-experience-4";
     /// The image rev [`TEMPLATE`] is built from (ptxp/image/setup.sh `REV`).
-    pub const IMAGE_REV: &str = "3";
+    pub const IMAGE_REV: &str = "4";
     pub const HOME_MOUNT: &str = "/home/dev";
     pub const WORK: &str = "/work";
     pub const BOX_PREFIX: &str = "box-";

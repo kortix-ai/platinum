@@ -337,14 +337,15 @@ fn no_ptxp_is_silent_and_local_bin_is_found() {
 }
 
 /// The block is at the top: a window that goes to the box never runs the
-/// user's own init below it (oh-my-zsh, nvm, compinit: here a 2 s stand-in).
+/// user's own init below it (oh-my-zsh, nvm, compinit: here a 5 s stand-in,
+/// long enough that a loaded test machine never mistakes the two).
 #[test]
 fn a_window_going_to_the_box_skips_the_local_init() {
     if !have("zsh") {
         return;
     }
     let h = fixture();
-    fs::write(h.path().join(".zshrc"), "sleep 2  # a heavy local init\necho LOCAL-INIT-RAN\n").unwrap();
+    fs::write(h.path().join(".zshrc"), "sleep 5  # a heavy local init\necho LOCAL-INIT-RAN\n").unwrap();
     install_in(h.path(), "/bin/zsh").unwrap();
     let bin = fake_ptxp(h.path(), 0);
     let home = h.path().to_str().unwrap();
@@ -352,6 +353,162 @@ fn a_window_going_to_the_box_skips_the_local_init() {
     let t = Instant::now();
     let out = in_pty(&["zsh", "-i"], &shell_env(home, &path));
     assert!(!out.contains("LOCAL-INIT-RAN"), "{out}");
-    assert!(t.elapsed() < Duration::from_secs(2), "the local init ran first: {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(4), "the local init ran first: {:?}", t.elapsed());
     assert_eq!(runs(h.path()).len(), 1);
+}
+
+/// The block an older build appended at the END of ~/.zshrc (the author's
+/// Mac has exactly this: no `--cwd`, no absolute path), after the user's init.
+const OLD_BUILD_BLOCK: &str = r#"# >>> platinum experience >>>
+# New terminal windows open on your Platinum box. Local shell: PT_LOCAL=1, or `ptxp hook off`.
+if [[ -o interactive && -t 0 && -t 1 && -z "$__PTXP_HOOK" && -z "$PT_LOCAL" && -z "$PT_INSIDE" \
+      && -z "$SSH_CONNECTION$SSH_CLIENT$SSH_TTY" && -z "$TMUX$STY" && -z "$CLAUDECODE$CODEX_SANDBOX" \
+      && -z "$INSIDE_EMACS$TERMINAL_EMULATOR$NVIM$VIM_TERMINAL$ZED_TERM" && "$TERM_PROGRAM" != "vscode" \
+      && "$TERM" != "dumb" && "${SHLVL:-1}" -le 1 && ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/platinum/hook-off" ]]; then
+  __PTXP_HOOK=1
+  __ptxp="$HOME/.local/bin/ptxp"
+  command -v ptxp >/dev/null 2>&1 && __ptxp=ptxp
+  if [[ "$__ptxp" == ptxp || -x "$__ptxp" ]]; then
+    if PT_INSIDE=1 "$__ptxp" attach --from-hook; then exit; fi
+    printf '\033[2mptxp: staying local\033[0m\n'
+  fi
+  unset __ptxp
+fi
+# <<< platinum experience <<<
+"#;
+
+/// A user's init with its own marked blocks (which must stay byte for
+/// byte), then a blank line and the old build's block at the very end.
+fn users_rc_with_old_block_at_the_end() -> (String, String) {
+    let users = "# >>> mac-awake >>>\nalias awake='caffeinate -dimsu'\n# <<< mac-awake <<<\n\n# >>> terminal file nav (fzf/fd/bat/eza/zoxide) >>>\nexport FZF_DEFAULT_COMMAND='fd --type f'\n# <<< terminal file nav <<<\nexport AGENT_BROWSER_IDLE_TIMEOUT_MS=600000\n";
+    (users.to_string(), format!("{users}\n{OLD_BUILD_BLOCK}"))
+}
+
+#[test]
+fn an_old_builds_block_at_the_end_is_replaced_by_one_at_the_top() {
+    let h = fixture();
+    let rc = h.path().join(".zshrc");
+    let (users, with_old) = users_rc_with_old_block_at_the_end();
+    fs::write(&rc, &with_old).unwrap();
+    assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::On, "the old block counts as installed");
+    install_in(h.path(), "/bin/zsh").unwrap();
+    let t = fs::read_to_string(&rc).unwrap();
+    assert_eq!(t.matches(BEGIN).count(), 1, "{t}");
+    assert!(t.starts_with(BEGIN), "{t}");
+    assert!(t.contains("attach --from-hook --cwd \"$PWD\""), "the current block, not the old one");
+    assert!(!t.contains("attach --from-hook; then"), "the old block is gone");
+    assert_eq!(t, format!("{}\n\n{users}", block(Shell::Zsh, None)), "the user's text (and their own marked blocks) byte for byte");
+    // Again: nothing changes. Uninstall: exactly the user's text.
+    install_in(h.path(), "/bin/zsh").unwrap();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), t);
+    uninstall_in(h.path(), "/bin/zsh").unwrap();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), users);
+}
+
+/// Why the end was wrong: anything in the user's init that stops it (here
+/// an early `return`, as a guard or an `exec tmux` would) kept the old
+/// block from ever firing. Replaced at the top, it fires.
+#[test]
+fn the_replaced_block_fires_where_the_old_one_never_did() {
+    if !have("zsh") {
+        return;
+    }
+    let h = fixture();
+    let rc = h.path().join(".zshrc");
+    let (users, _) = users_rc_with_old_block_at_the_end();
+    fs::write(&rc, format!("{users}[[ -n \"$NO_SUCH_VAR\" ]] || return 0\n\n{OLD_BUILD_BLOCK}")).unwrap();
+    let bin = fake_ptxp(h.path(), 1);
+    let home = h.path().to_str().unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let out = in_pty(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, &path));
+    assert!(out.contains("still-local"), "{out}");
+    assert!(runs(h.path()).is_empty(), "the old block at the end never ran: {:?}", runs(h.path()));
+    install_in(h.path(), "/bin/zsh").unwrap();
+    let out = in_pty(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, &path));
+    assert!(out.contains("still-local") && out.contains("staying local"), "a failing attach still falls through: {out}");
+    let r = runs(h.path());
+    assert!(r.len() == 1 && r[0].starts_with("ran attach --from-hook --cwd /"), "{r:?}");
+}
+
+#[test]
+fn every_marker_an_older_build_used_is_replaced() {
+    for (b, e) in LEGACY_MARKERS {
+        let h = fixture();
+        let rc = h.path().join(".zshrc");
+        fs::write(&rc, format!("x=1\n{b}\nold\n{e}\ny=2\n")).unwrap();
+        assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::On, "{b}");
+        install_in(h.path(), "/bin/zsh").unwrap();
+        let t = fs::read_to_string(&rc).unwrap();
+        assert!(!t.contains("\nold\n") && t.starts_with(BEGIN) && t.ends_with("x=1\ny=2\n"), "{b}: {t}");
+        uninstall_in(h.path(), "/bin/zsh").unwrap();
+        assert_eq!(fs::read_to_string(&rc).unwrap(), "x=1\ny=2\n", "{b}");
+    }
+    // Two old blocks of different builds: both go.
+    let s = strip(&format!("a\n{}\n{BEGIN}\n1\n{END}\nb\n# >>> ptxp >>>\n2\n# <<< ptxp <<<\n", LEGACY_MARKERS[3].0.to_string() + "\nz\n" + LEGACY_MARKERS[3].1));
+    assert_eq!(s, "a\nb\n");
+}
+
+#[test]
+fn zdotdir_gets_the_block_and_a_stale_one_in_home_goes() {
+    let h = fixture();
+    let z = h.path().join(".config/zsh");
+    fs::create_dir_all(&z).unwrap();
+    fs::write(h.path().join(".zshrc"), format!("plain=1\n\n{OLD_BUILD_BLOCK}")).unwrap();
+    fs::write(z.join(".zshrc"), "zd=1\n").unwrap();
+    let files = install_in_zdotdir(h.path(), "/bin/zsh", Some(&z)).unwrap();
+    assert_eq!(files, [z.join(".zshrc")]);
+    assert!(fs::read_to_string(z.join(".zshrc")).unwrap().starts_with(BEGIN));
+    assert_eq!(fs::read_to_string(h.path().join(".zshrc")).unwrap(), "plain=1\n", "a block zsh no longer reads is removed");
+    if have("zsh") {
+        let bin = fake_ptxp(h.path(), 1);
+        let home = h.path().to_str().unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let mut env = shell_env(home, &path);
+        let zs = z.to_str().unwrap();
+        env.push(("ZDOTDIR", zs));
+        let out = in_pty(&["zsh", "-i", "-c", "echo still-local"], &env);
+        assert!(out.contains("still-local") && runs(h.path()).len() == 1, "{out}");
+    }
+}
+
+#[test]
+fn zdotdir_from_the_environment_or_zshenv() {
+    let h = fixture();
+    let home = h.path();
+    let hs = home.to_str().unwrap();
+    assert_eq!(zdotdir(home, None, None), None);
+    assert_eq!(zdotdir(home, Some("/opt/zsh"), None), Some(PathBuf::from("/opt/zsh")));
+    fs::write(home.join(".zshenv"), "# mine\nexport ZDOTDIR=\"$HOME/.config/zsh\"  # xdg\n").unwrap();
+    assert_eq!(zdotdir(home, None, None), Some(home.join(".config/zsh")));
+    fs::write(home.join(".zshenv"), "ZDOTDIR=${XDG_CONFIG_HOME:-$HOME/.config}/zsh\n").unwrap();
+    assert_eq!(zdotdir(home, None, None), Some(home.join(".config/zsh")));
+    assert_eq!(zdotdir(home, None, Some("/x/cfg")), Some(PathBuf::from("/x/cfg/zsh")));
+    fs::write(home.join(".zshenv"), "ZDOTDIR=$SOMETHING_ELSE/zsh\n").unwrap();
+    assert_eq!(zdotdir(home, None, None), None, "what it cannot expand it does not guess");
+    fs::write(home.join(".zshenv"), "ZDOTDIR=~/dots; export ZDOTDIR\n").unwrap();
+    assert_eq!(zdotdir(home, None, None), Some(PathBuf::from(format!("{hs}/dots"))));
+}
+
+#[test]
+fn a_bash_login_profile_gets_the_block_only_when_it_exists() {
+    let h = fixture();
+    let files = install_in(h.path(), "/bin/bash").unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(!h.path().join(".bash_profile").exists(), "never created: bash would stop reading ~/.profile");
+    fs::write(h.path().join(".bash_profile"), "[ -f ~/.bashrc ] && . ~/.bashrc\n").unwrap();
+    let files = install_in(h.path(), "/bin/bash").unwrap();
+    assert_eq!(files.len(), 3);
+    let p = fs::read_to_string(h.path().join(".bash_profile")).unwrap();
+    assert!(p.starts_with(BEGIN) && p.ends_with("[ -f ~/.bashrc ] && . ~/.bashrc\n"), "{p}");
+    if have("bash") {
+        // A login shell (macOS Terminal) reads the profile, which sources .bashrc: one attach.
+        let bin = fake_ptxp(h.path(), 1);
+        let home = h.path().to_str().unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = in_pty(&["bash", "-l", "-i", "-c", "echo still-local"], &shell_env(home, &path));
+        assert!(out.contains("still-local"), "{out}");
+        assert_eq!(runs(h.path()).len(), 1, "{:?}", runs(h.path()));
+    }
+    uninstall_in(h.path(), "/bin/bash").unwrap();
+    assert_eq!(fs::read_to_string(h.path().join(".bash_profile")).unwrap(), "[ -f ~/.bashrc ] && . ~/.bashrc\n");
 }

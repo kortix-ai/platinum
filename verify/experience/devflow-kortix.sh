@@ -17,8 +17,11 @@
 # before a tail is shown. Side effects, all on this box and undone where
 # possible: package installs, forward-only migrations of the LOCAL Supabase and
 # Postgres, a throwaway suna worktree (ptxp-parity-<id>) and platinum worktree,
-# both removed with their branches; a throwaway postgres:16 container only when
-# nothing serves platinum's loopback DATABASE_URL (removed at the end).
+# both removed with their branches. When nothing serves platinum's loopback
+# DATABASE_URL, the box's own dev Postgres is started with the image's
+# `pt-postgres up` (postgres:16 in Docker, data on /work/.data, kept: it is the
+# box's dev DB, as launchd's postgres is the Mac's); on an image without it, a
+# throwaway postgres:16 removed at the end.
 set -uo pipefail
 
 ONLY=(); DEEP=0; STACK=1
@@ -62,8 +65,10 @@ tail_log() { echo "     ── last lines of $1 (redacted) ──"; tail -n "${2
 # run <id> <text> <log-name> <cmd…>: PASS on exit 0, FAIL with a redacted tail otherwise.
 run() {
   local id=$1 text=$2 log="$LOGS/$3.log"; shift 3
-  if "$@" >"$log" 2>&1; then res PASS "$id" "$text"; return 0; fi
-  res FAIL "$id" "$text (exit $?, log $log)"; tail_log "$log"; return 1
+  local rc=0
+  "$@" >"$log" 2>&1 || rc=$?
+  if [ "$rc" = 0 ]; then res PASS "$id" "$text"; return 0; fi
+  res FAIL "$id" "$text (exit $rc, log $log)"; tail_log "$log"; return 1
 }
 have() { command -v "$1" >/dev/null 2>&1; }
 ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; } # ver_ge have want
@@ -165,8 +170,10 @@ if want base; then
   if [ -n "$gv" ] && ver_ge "$gv" 1.24; then res PASS B03 "go $gv"; else res WARN B03 "go '${gv:-missing}' < 1.24 (suna app runtime skips)"; fi
 
   missing=""
-  for t in git git-lfs gh jq lsof psql python3 curl ss setsid cloudflared gitleaks; do have "$t" || missing="$missing $t"; done
-  [ -z "$missing" ] && res PASS B04 "tools present" || res FAIL B04 "missing:$missing"
+  for t in git git-lfs gh jq lsof psql pg_isready python3 curl ss setsid cloudflared gitleaks dotenvx; do have "$t" || missing="$missing $t"; done
+  [ -z "$missing" ] && res PASS B04 "tools present (cloudflared $(cloudflared --version 2>/dev/null | awk '{print $3}'), dotenvx $(dotenvx --version 2>/dev/null))" || res FAIL B04 "missing:$missing"
+  shims=""; for t in pbcopy pbpaste security pt-open pt-postgres; do have "$t" || shims="$shims $t"; done
+  [ -z "$shims" ] && res PASS B04 "box shims: pbcopy pbpaste security pt-open pt-postgres" || res FAIL B04 "box shims missing:$shims (box setup writes them)"
   have stripe && res PASS B04 "stripe CLI (optional)" || res SKIP B04 "stripe CLI absent (optional: pnpm stripe:listen, worktree --stripe)"
   have agent-browser && res PASS B04 "agent-browser $(agent-browser --version 2>/dev/null | awk '{print $2}')" || res WARN B04 "agent-browser absent (suna browser verification)"
 
@@ -194,6 +201,11 @@ if want base; then
 
   iw=$(sysctl -n fs.inotify.max_user_watches 2>/dev/null || echo 0)
   [ "$iw" -ge 524288 ] && res PASS B09 "inotify max_user_watches $iw" || res FAIL B09 "inotify max_user_watches $iw < 524288 (Next/Turbopack ENOSPC)"
+
+  if unshare -Ur true 2>/dev/null; then res PASS B13 "unprivileged user namespaces (bubblewrap, Chromium sandbox)"
+  else res FAIL B13 "unshare -Ur fails as $(id -un) (kernel.apparmor_restrict_unprivileged_userns)"; fi
+  nf=$(ulimit -n 2>/dev/null || echo 0)
+  [ "$nf" = unlimited ] || [ "$nf" -ge 65536 ] && res PASS B09 "open files limit $nf" || res WARN B09 "open files limit $nf < 65536 (watchers and dev servers)"
 
   run B10 "gh auth status" gh-auth gh auth status || true
   run B10 "git reaches a private-capable remote over HTTPS" git-ls-remote timeout 60 git ls-remote https://github.com/kortix-ai/suna.git HEAD || true
@@ -407,6 +419,9 @@ PY
 )"
     if [ "${PGLOOP:-0}" = 1 ]; then
       if pg_isready -q -h 127.0.0.1 -p "$PGPORT_" 2>/dev/null; then res PASS P06 "a Postgres serves the loopback DATABASE_URL (:$PGPORT_)"
+      elif have pt-postgres && docker info >/dev/null 2>&1; then
+        # The image's helper: the role, password and db from the file, through docker's env.
+        run P06 "pt-postgres up: the box's dev Postgres (postgres:16, data on /work/.data)" plat-pg env -u POSTGRES_PASSWORD -u DATABASE_URL pt-postgres up --env-file "$el" || true
       elif docker info >/dev/null 2>&1; then
         PGC="ptxp-devflow-pg-$ID"
         CLEANUPS+=("docker rm -f '$PGC'")

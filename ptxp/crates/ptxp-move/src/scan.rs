@@ -95,6 +95,18 @@ fn under(rel: &str, prefix: &str) -> bool {
     rel == prefix || (rel.len() > prefix.len() && rel.starts_with(prefix) && rel.as_bytes()[prefix.len()] == b'/')
 }
 
+/// Never moved, whatever a kind or `move-file` names: Docker Desktop's
+/// contexts and helpers (every `docker` call on a box would fail), kortix's
+/// worktree slot registry (bound to this computer's ports and paths; a box
+/// keeps its own in `$KORTIX_HOME`), and toolchains built for this computer.
+pub const HOME_NEVER: &[&str] = &[".docker", ".kortix/worktrees", ".bun", ".nvm", ".pyenv", ".opencode/bin", ".local/bin"];
+
+/// `rel` (from the home) is under [`HOME_NEVER`].
+pub fn never_moves(rel: &str) -> bool {
+    let rel = rel.trim_start_matches('/');
+    HOME_NEVER.iter().any(|n| under(rel, n))
+}
+
 fn skipped(kind: &Kind, rel: &str, name: &str) -> bool {
     DEFAULT_SKIP.contains(&name)
         || kind.skip.iter().any(|s| match s.strip_prefix("**/") {
@@ -112,7 +124,10 @@ pub fn walk_kind(home: &Path, kind: &Kind, window: HistoryWindow, visit: &mut dy
 
 pub fn walk_kind_at(home: &Path, kind: &Kind, window: HistoryWindow, now_ms: u64, visit: &mut dyn FnMut(&Path, &str, u64, u32, u64)) {
     for item in &kind.paths {
-        let w = Walk { kind, window, now_ms, dst: item.dst() };
+        if never_moves(item.rel) {
+            continue;
+        }
+        let w = Walk { kind, window, now_ms, dst: item.dst(), src: item.rel };
         let mut seen = HashSet::new();
         w.entry(&home.join(item.rel), "", true, &mut seen, visit);
     }
@@ -123,6 +138,8 @@ struct Walk<'a> {
     window: HistoryWindow,
     now_ms: u64,
     dst: &'a str,
+    /// The path item, from the home.
+    src: &'a str,
 }
 
 fn mtime_ms(m: &std::fs::Metadata) -> u64 {
@@ -133,6 +150,11 @@ impl Walk<'_> {
     fn file(&self, abs: &Path, rel: &str, m: &std::fs::Metadata, visit: &mut dyn FnMut(&Path, &str, u64, u32, u64)) {
         let t = mtime_ms(m);
         if !keep_file(self.kind, rel, t, self.now_ms, self.window) {
+            return;
+        }
+        // A macOS binary cannot run on the box (`exec format error` for every
+        // `claude`, `kortix`, `bunx` on PATH). Only executables are read.
+        if m.mode() & 0o111 != 0 && super::portable::is_macho_file(abs) {
             return;
         }
         let dst = if rel.is_empty() { format!("/{}", self.dst) } else { format!("/{}/{rel}", self.dst) };
@@ -172,6 +194,10 @@ impl Walk<'_> {
         for (name, path, ft) in ents {
             let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             if skipped(self.kind, &r, &name) {
+                continue;
+            }
+            // Every [`HOME_NEVER`] entry is a folder: files need no check.
+            if !ft.is_file() && never_moves(&format!("{}/{r}", self.src)) {
                 continue;
             }
             if ft.is_file() {
@@ -345,5 +371,34 @@ mod tests {
         eprintln!("scan of 20k files: {ms} ms");
         assert_eq!(found.iter().map(|f| f.files).sum::<u64>(), 20_000);
         assert!(ms < 1000, "scan took {ms} ms");
+    }
+
+    #[test]
+    fn mac_binaries_and_never_moved_folders_stay_here() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let now = super::super::sys::now_ms();
+        let c = home.join(".claude");
+        touch(&c.join("settings.json"), "{}", 0, now);
+        touch(&c.join("bin/tool.sh"), "#!/bin/sh\n", 0, now);
+        fs::write(c.join("bin/native"), [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]).unwrap();
+        fs::write(c.join("bin/data.bin"), [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        for f in ["bin/tool.sh", "bin/native"] {
+            fs::set_permissions(c.join(f), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut got = files(home, &kind(KindId::Claude), HistoryWindow::All, now);
+        got.sort();
+        // Not executable: data that happens to start like Mach-O still moves.
+        assert_eq!(got, ["/.claude/bin/data.bin", "/.claude/bin/tool.sh", "/.claude/settings.json"]);
+        assert!(never_moves(".docker/config.json") && never_moves("/.kortix/worktrees/registry.json") && never_moves(".local/bin"));
+        assert!(!never_moves(".kortix/config.json") && !never_moves(".dockerx"));
+        // A kind that names a never-moved folder walks nothing there.
+        let mut k = kind(KindId::Pi);
+        k.paths = vec![PathItem { rel: ".kortix", to: None }, PathItem { rel: ".docker", to: None }];
+        touch(&home.join(".kortix/config.json"), "{}", 0, now);
+        touch(&home.join(".kortix/worktrees/registry.json"), "{}", 0, now);
+        touch(&home.join(".docker/config.json"), "{}", 0, now);
+        assert_eq!(files(home, &k, HistoryWindow::All, now), ["/.kortix/config.json"]);
     }
 }

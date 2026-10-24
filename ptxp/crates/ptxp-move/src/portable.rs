@@ -55,6 +55,10 @@ pub fn gitconfig(text: &str) -> String {
             || k == "gpgsign" || k == "signingkey"
             // core.fsmonitor's daemon is macOS/Windows only.
             || k == "fsmonitor"
+            // Thousands of this machine's paths (`safe.directory`), and APFS
+            // facts that are wrong on ext4.
+            || section == "safe"
+            || (section == "core" && matches!(k.as_str(), "ignorecase" | "precomposeunicode"))
             // Pagers and diff filters the box may not have make `git diff`/`add -p` fail.
             || (matches!(k.as_str(), "pager" | "difffilter") && ["delta", "diff-so-fancy", "diff-highlight"].iter().any(|t| line.contains(t)))
             || names_machine(line);
@@ -92,6 +96,85 @@ pub fn gitconfig(text: &str) -> String {
         "\thelper = !gh auth git-credential\n",
     ));
     s
+}
+
+/// A repository's own `.git/config` for its box copy: identity, pull /
+/// push / merge / diff / rebase settings, merge drivers, extra remotes,
+/// lfs, a credential helper that works there, and `core.hooksPath`; this
+/// computer's paths rewritten (the repo to `box_repo`, the home to
+/// /home/dev), then anything still naming this machine dropped. Never the
+/// rest of `core` (`ignorecase`, `precomposeunicode`, `worktree`, `bare`:
+/// facts about this disk), `branch` (the move restores upstreams), `origin`
+/// (the box's clone has its own) or worktree and submodule state.
+pub fn repo_gitconfig(text: &str, local_repo: &str, box_repo: &str, local_home: &str) -> String {
+    let text = replace_home(text, local_repo, box_repo);
+    let text = replace_home(&text, local_home, HOME_MOUNT);
+    const KEEP: &[&str] = &["user", "author", "committer", "pull", "push", "merge", "diff", "rebase", "rerere", "gc", "fetch", "lfs", "credential", "remote", "alias", "commit", "tag", "status", "log"];
+    let mut out: Vec<&str> = Vec::new();
+    let mut keep = false;
+    let mut section = String::new();
+    for line in text.lines() {
+        if let Some(h) = header(line) {
+            section = h;
+            let name = section.split([' ', '.']).next().unwrap_or("");
+            keep = (KEEP.contains(&name) && !(name == "remote" && section.contains("\"origin\""))) || section == "core";
+            if keep {
+                out.push(line);
+            }
+            continue;
+        }
+        if !keep {
+            continue;
+        }
+        let k = key(line).unwrap_or_default();
+        if k.is_empty() {
+            continue;
+        }
+        let drop = (section == "core" && k != "hookspath") || k == "gpgsign" || k == "signingkey" || names_machine(line);
+        if !drop {
+            out.push(line);
+        }
+    }
+    let mut tidy: Vec<&str> = Vec::with_capacity(out.len());
+    for (i, line) in out.iter().enumerate() {
+        if header(line).is_some() && out.get(i + 1).is_none_or(|l| header(l).is_some()) {
+            continue;
+        }
+        tidy.push(line);
+    }
+    if tidy.is_empty() {
+        return String::new();
+    }
+    tidy.join("\n") + "\n"
+}
+
+/// `~/.docker/config.json` for a box: registry logins (`auths`) kept; Docker
+/// Desktop's credential store, helpers and context dropped (on a box they
+/// name a helper and a socket that are not there, so every `docker` call
+/// fails). None when it is not JSON.
+pub fn docker_config(text: &str) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let o = v.as_object_mut()?;
+    for k in ["credsStore", "credHelpers", "currentContext", "cliPluginsExtraDirs"] {
+        o.remove(k);
+    }
+    serde_json::to_string_pretty(&v).ok().map(|s| s + "\n")
+}
+
+/// A Mach-O binary (or a universal one) by its first bytes: it cannot run
+/// on a Linux box, so the home move leaves it here.
+pub fn is_macho(head: &[u8]) -> bool {
+    matches!(
+        head.get(..4),
+        Some([0xfe, 0xed, 0xfa, 0xce | 0xcf] | [0xce | 0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe | 0xbf])
+    )
+}
+
+/// [`is_macho`] of a file's first four bytes.
+pub fn is_macho_file(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && is_macho(&b)
 }
 
 /// [`gitconfig`] after this machine's home is written as `~`, so
@@ -323,5 +406,69 @@ mod tests {
         for no in ["s.jsonl", "a.png", "rc", "bin/tool", "x.json.gz", "file-history/abc@v2"] {
             assert!(!is_text_config(no), "{no}");
         }
+    }
+
+    #[test]
+    fn gitconfig_drops_safe_directories_and_apfs_facts() {
+        let text = "[core]\n\tignorecase = true\n\tprecomposeunicode = true\n\tautocrlf = input\n[safe]\n\tdirectory = /private/tmp/x\n\tdirectory = /srv/y\n\tdirectory = *\n[user]\n\tname = Dev\n";
+        let out = gitconfig(text);
+        assert!(!out.contains("ignorecase") && !out.contains("precomposeunicode") && !out.contains("directory"), "{out}");
+        assert!(out.contains("autocrlf = input") && out.contains("name = Dev"));
+    }
+
+    #[test]
+    fn a_repo_config_moves_portable_with_its_paths_rewritten() {
+        let text = [
+            "[core]", "\trepositoryformatversion = 0", "\tbare = false", "\tignorecase = true", "\tprecomposeunicode = true",
+            "\thooksPath = /Users/me/Projects/kortix/suna/.githooks",
+            "[remote \"origin\"]", "\turl = https://github.com/kortix-ai/suna.git", "\tfetch = +refs/heads/*:refs/remotes/origin/*",
+            "[remote \"github\"]", "\turl = git@github.com:kortix-ai/company.git",
+            "[branch \"main\"]", "\tremote = origin", "\tmerge = refs/heads/main",
+            "[user]", "\tname = marko", "\temail = m@k", "\tsigningkey = /Users/me/.ssh/id",
+            "[pull]", "\trebase = true",
+            "[merge \"i18n-catalog\"]", "\tdriver = node apps/web/x.mjs %A",
+            "[diff]", "\trenamelimit = 4000",
+            "[credential \"https://github.com\"]", "\thelper = !gh auth git-credential", "\thelper = osxkeychain",
+            "[worktree]", "\tguessRemote = true",
+            "[extensions]", "\tworktreeConfig = true",
+            "[lfs \"https://x\"]", "\taccess = basic",
+            "[commit]", "\tgpgsign = true", "\ttemplate = /Users/me/.gitmessage",
+        ]
+        .join("\n");
+        let out = repo_gitconfig(&text, "/Users/me/Projects/kortix/suna", "/work/Projects/kortix/suna", "/Users/me");
+        for want in ["hooksPath = /work/Projects/kortix/suna/.githooks", "[remote \"github\"]", "email = m@k", "rebase = true", "driver = node apps/web/x.mjs %A", "renamelimit = 4000", "helper = !gh auth git-credential", "access = basic", "template = /home/dev/.gitmessage"] {
+            assert!(out.contains(want), "{want} missing:\n{out}");
+        }
+        for gone in ["ignorecase", "precomposeunicode", "bare", "repositoryformatversion", "kortix-ai/suna.git", "[branch", "signingkey", "osxkeychain", "worktreeConfig", "guessRemote", "gpgsign", "/Users"] {
+            assert!(!out.contains(gone), "{gone} survived:\n{out}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("cfg");
+        std::fs::write(&f, &out).unwrap();
+        assert!(std::process::Command::new("git").args(["config", "--file"]).arg(&f).arg("--list").output().unwrap().status.success());
+        assert_eq!(repo_gitconfig("[core]\n\tbare = false\n", "/a", "/b", "/h"), "");
+    }
+
+    #[test]
+    fn docker_config_keeps_registry_logins_only() {
+        let t = r#"{"auths":{"ghcr.io":{"auth":"ZmFrZQ=="}},"credsStore":"desktop","currentContext":"desktop-linux","credHelpers":{"x":"osxkeychain"}}"#;
+        let v: serde_json::Value = serde_json::from_str(&docker_config(t).unwrap()).unwrap();
+        assert_eq!(v["auths"]["ghcr.io"]["auth"], "ZmFrZQ==");
+        assert!(v.get("credsStore").is_none() && v.get("currentContext").is_none() && v.get("credHelpers").is_none());
+        assert_eq!(docker_config("not json"), None);
+    }
+
+    #[test]
+    fn mach_o_by_magic() {
+        for m in [[0xcf, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xcf], [0xca, 0xfe, 0xba, 0xbe]] {
+            assert!(is_macho(&m), "{m:x?}");
+        }
+        for no in [&b"\x7fELF"[..], b"#!/bin/sh", b"\xcf\xfa", b""] {
+            assert!(!is_macho(no), "{no:x?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("bin");
+        std::fs::write(&f, [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]).unwrap();
+        assert!(is_macho_file(&f) && !is_macho_file(&tmp.path().join("missing")));
     }
 }

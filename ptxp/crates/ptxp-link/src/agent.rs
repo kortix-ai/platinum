@@ -9,6 +9,7 @@
 //!   /pty?cols=C&rows=R   a terminal: a new shell on a PTY (pty.rs)
 //! Every route but /health needs the link secret, re-read per request so a
 //! re-prepare rotates it without a restart, compared in constant time.
+//! It also keeps this box's `/run/pt/context.md` current (agent_context.rs).
 use super::protocol::{
     boot_id, heartbeat, not_forwarded, ws_config, Op, Request, Response, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_MS, PORTS_POLL_MS, SECRET_HEADER,
     SECRET_PATH, SECRET_PROTOCOL, SOCKET_PATH,
@@ -75,13 +76,19 @@ impl Default for Opts {
 /// Serve :47000 (WebSocket routes, the secret checked in constant time)
 /// and [`super::protocol::SOCKET_PATH`] (0600) until killed.
 pub async fn run() -> anyhow::Result<()> {
+    run_with(Some(super::agent_context::ContextOpts::default())).await
+}
+
+/// [`run`], with the context writer's options (the `ptxp` binary passes
+/// the API facts; None writes no context file).
+pub async fn run_with(context: Option<super::agent_context::ContextOpts>) -> anyhow::Result<()> {
     let agent = Agent::bind(Opts::default()).await?;
     eprintln!("{} link agent on :{AGENT_PORT} and {SOCKET_PATH}", super::clock());
     let pidfile = agent.opts.pidfile.clone();
     let socket = agent.opts.socket.clone();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        r = agent.serve() => r?,
+        r = agent.serve_with(context) => r?,
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -109,6 +116,8 @@ struct State {
     read: PortsFn,
     /// The heartbeat, with this boot's id.
     hb: String,
+    /// A link event: the context file is rewritten at once.
+    kick: Arc<tokio::sync::Notify>,
 }
 
 pub type PortsFn = Arc<dyn Fn() -> Vec<u16> + Send + Sync>;
@@ -155,6 +164,11 @@ impl Agent {
     }
 
     pub async fn serve(self) -> anyhow::Result<()> {
+        self.serve_with(None).await
+    }
+
+    /// [`Agent::serve`], and the context file kept current while it runs.
+    pub async fn serve_with(self, context: Option<super::agent_context::ContextOpts>) -> anyhow::Result<()> {
         let read: PortsFn = self.opts.ports.clone().unwrap_or_else(|| Arc::new(ports::read_ports));
         let (ptx, prx) = watch::channel(read());
         // One poller for every /ports subscriber; idle while none is connected
@@ -190,7 +204,16 @@ impl Agent {
             ports: prx,
             read,
             hb: heartbeat(&boot_id()),
+            kick: Arc::new(tokio::sync::Notify::new()),
         });
+        if let Some(o) = context {
+            let s3 = st.clone();
+            let link: Arc<dyn Fn() -> super::agent_context::Link + Send + Sync> = Arc::new(move || super::agent_context::Link {
+                connected: s3.hub.lock().unwrap().link.is_some(),
+                ports: (s3.read)().into_iter().filter(|p| !not_forwarded(*p)).collect(),
+            });
+            tokio::spawn(super::agent_context::run(o, link, st.kick.clone()));
+        }
         let (tcp, unix) = (self.tcp, self.unix);
         let s2 = st.clone();
         let local = async move {
@@ -426,6 +449,7 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     if let Some((_, old)) = old {
         let _ = old.send(Message::Close(Some(CloseFrame { code: CloseCode::Library(4000), reason: "replaced".into() })));
     }
+    st.kick.notify_one();
     let (mut tx, mut rx) = ws.split();
     let writer = async {
         while let Some(m) = queue.recv().await {
@@ -465,6 +489,7 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let mut hub = st.hub.lock().unwrap();
     if hub.link.as_ref().is_some_and(|(g, _)| *g == id) {
         hub.link = None;
+        st.kick.notify_one();
     }
     let gone: Vec<u64> = hub.pending.iter().filter(|(_, (g, _))| *g == id).map(|(k, _)| *k).collect();
     for k in gone {

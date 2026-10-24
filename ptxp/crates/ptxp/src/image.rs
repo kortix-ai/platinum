@@ -14,6 +14,11 @@ pub const TEMPLATE_REV: &str = ptxp_api::spec::IMAGE_REV;
 /// The image build: Ubuntu 26.04 + the stack, idempotent (also `sudo bash` on a box).
 pub const SETUP_SH: &str = include_str!("../../../image/setup.sh");
 
+/// `/usr/local/bin/pt-postgres`: a repo's loopback dev Postgres in Docker
+/// (platinum's `DATABASE_URL`; on the Mac a launchd postgres). Baked into the
+/// image and written by box setup, so older boxes have it too.
+pub const PT_POSTGRES: &str = include_str!("../../../image/pt-postgres");
+
 /// Ubuntu 26.04, pinned by digest (the platform takes no floating tags).
 /// `PTXP_BASE_IMAGE` overrides it (the 24.04 fallback: `ubuntu:24.04`).
 pub const BASE_IMAGE: &str = "docker.io/library/ubuntu:resolute-20261006@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944";
@@ -24,9 +29,13 @@ pub fn rev_marker() -> String {
     format!("# ptxp image rev {TEMPLATE_REV}")
 }
 
-/// The `POST /v1/templates/from-spec` body: the base, one step that runs
-/// setup.sh, and the template's minimum size (a box below it is refused:
-/// 2 vCPU / 4 GiB keep small test boxes possible; ptxp always sends a size).
+/// The `POST /v1/templates/from-spec` body: the base, the step that runs
+/// setup.sh (first: [`template_rev`] reads its marker), the inline helper
+/// files, the guest kernel's full module tree (`kernel_modules: container`:
+/// overlayfs, bridge, veth, nf_tables for dockerd; the default runtime
+/// profile carries only the transport modules), and the template's minimum
+/// size (a box below it is refused: 2 vCPU / 4 GiB keep small test boxes
+/// possible; ptxp always sends a size).
 pub fn template_spec() -> Value {
     let b64 = base64::engine::general_purpose::STANDARD.encode(SETUP_SH);
     let base = std::env::var("PTXP_BASE_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| BASE_IMAGE.to_string());
@@ -41,7 +50,11 @@ pub fn template_spec() -> Value {
         "default_ram_mb": 4096,
         "default_disk_gb": ptxp_api::spec::DEFAULT_SIZE.disk_gb,
         "size_mb": 12288,
-        "steps": [{ "op": "run", "cmd": cmd }],
+        "steps": [
+            { "op": "run", "cmd": cmd },
+            { "op": "copy", "content_b64": base64::engine::general_purpose::STANDARD.encode(PT_POSTGRES), "dst": "/usr/local/bin/pt-postgres", "mode": "755" },
+            { "op": "kernel_modules", "profile": "container" },
+        ],
     })
 }
 
@@ -92,10 +105,10 @@ chown dev:dev $H 2>/dev/null || true
 {own}
 for d in Desktop .pt .local/bin .config; do [ -e "$H/$d" ] || as_dev "mkdir -p '$H/$d'"; done
 [ -e $H/code ] || [ -L $H/code ] || as_dev "ln -s /work $H/code"
-# ~/.pt/context.md is this box's own (the home is shared): a link to /run.
-install -d -o dev -g dev -m 755 {ctx_dir}
-[ -e $H/.pt/context.md ] || [ -L $H/.pt/context.md ] || as_dev "ln -s {ctx_file} $H/.pt/context.md"
-# The environment: rev 3 images have /etc/pt-experience/env.sh (profile.d
+# ~/.pt/context.md is this box's own (the home is shared): a link to /run;
+# Claude Code's managed hook and opencode's system config put it in front
+# of every session.
+{agents}# The environment: rev 3 images have /etc/pt-experience/env.sh (profile.d
 # links to it: never write through that link); older ones get it here.
 if [ ! -f /etc/pt-experience/env.sh ]; then
   base64 -d > /etc/profile.d/pt-experience.sh <<'PTXP_B64'
@@ -112,6 +125,10 @@ fi
 base64 -d > /etc/tmux.conf <<'PTXP_B64'
 {tmux}
 PTXP_B64
+# zsh defaults from /etc/zsh (a ~/.zshrc without the line still gets them,
+# once); Ubuntu's global compinit would dump into the shared home.
+grep -q skip_global_compinit /etc/zsh/zshenv 2>/dev/null || echo 'skip_global_compinit=1' >> /etc/zsh/zshenv
+if [ -f /etc/zsh/zshrc ] || [ -d /etc/zsh ]; then grep -q pt-experience/zshrc /etc/zsh/zshrc 2>/dev/null || echo '[ -f /etc/pt-experience/zshrc ] && . /etc/pt-experience/zshrc' >> /etc/zsh/zshrc; fi
 # Every setup (so existing boxes get it too): the PATH order, the author's
 # repos' caches, moved secrets; the macOS names scripts call.
 base64 -d > /etc/pt-experience/env-extra.sh <<'PTXP_B64'
@@ -123,12 +140,17 @@ base64 -d > /usr/local/bin/security <<'PTXP_B64'
 {security}
 PTXP_B64
 chmod 755 /usr/local/bin/security
+base64 -d > /usr/local/bin/pt-postgres <<'PTXP_B64'
+{pg}
+PTXP_B64
+chmod 755 /usr/local/bin/pt-postgres
 printf '#!/bin/sh\nexec {bin} local copy\n' > /usr/local/bin/pbcopy && chmod 755 /usr/local/bin/pbcopy
 printf '#!/bin/sh\nexec {bin} local paste\n' > /usr/local/bin/pbpaste && chmod 755 /usr/local/bin/pbpaste
 # File watchers of big monorepos (dev servers, tsc --watch) on top of each other.
 printf 'fs.inotify.max_user_watches = 1048576\nfs.inotify.max_user_instances = 8192\n' > /etc/sysctl.d/61-ptxp-inotify.conf
 sysctl -q -p /etc/sysctl.d/61-ptxp-inotify.conf 2>/dev/null || true
-install -d -o dev -g dev /work/.kortix /work/.cache/pnpm-store
+install -d -o dev -g dev /work/.kortix /work/.cache/pnpm-store /work/.data
+[ -d /opt/pt ] && install -d -o dev -g dev /opt/pt/bin
 # Links and logins open in the browser of the computer you work from.
 printf '#!/bin/sh\nexec {bin} local open "$@"\n' > /usr/local/bin/pt-open && chmod 755 /usr/local/bin/pt-open
 ln -sf /usr/local/bin/pt-open /usr/local/bin/xdg-open
@@ -136,14 +158,14 @@ if [ -f $H/.config/gh/hosts.yml ] && command -v gh >/dev/null 2>&1; then as_dev 
 echo ok
 "#,
         bin = ptxp_api::spec::BOX_BIN,
-        ctx_dir = crate::context::DIR,
-        ctx_file = crate::context::FILE,
+        agents = crate::skill_box::setup_script(),
         profile = b64(profile()),
         zshrc = b64(zshrc()),
         tmux = b64(tmux_conf()),
         extra = b64(env_extra()),
         own = own_home_script().trim_end(),
         security = b64(security_shim()),
+        pg = b64(PT_POSTGRES),
     )
 }
 
@@ -186,7 +208,12 @@ else
   IFS=$__o; PATH="$__p:$HOME/.local/bin"; unset __p __o __d
   __l=1 # profile.d: a login shell
 fi
-export PATH PNPM_STORE_DIR=/work/.cache/pnpm-store KORTIX_HOME=/work/.kortix
+export PATH PNPM_STORE_DIR=/work/.cache/pnpm-store npm_config_store_dir=/work/.cache/pnpm-store KORTIX_HOME=/work/.kortix
+# corepack: a repo's packageManager, else its pinned default; never the latest pnpm.
+export COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+# dotenvx: keys come from the repo's .env.keys (moved secrets), never an Armor
+# login on a box (platinum's infra/env.sh honours this).
+export PT_ENV_NO_ARMOR=1
 # Moved secrets (ptxp move-secret --env): login shells only, never printed.
 if [ -n "$__l" ] && [ -d "$HOME/.pt/secrets/env" ]; then
   for __f in "$HOME"/.pt/secrets/env/*; do
@@ -220,6 +247,11 @@ while [ $# -gt 0 ]; do
 done
 d="$HOME/.pt/secrets/keychain"
 f="$d/$s"; [ -n "$a" ] && f="$d/$s@$a"
+# No -a: like macOS, the first item of that service, when only one is stored.
+if [ -z "$a" ] && [ -n "$s" ] && [ ! -f "$f" ]; then
+  set -- "$d/$s@"*
+  [ $# -eq 1 ] && [ -f "$1" ] && f=$1
+fi
 [ -n "$s" ] && [ -f "$f" ] || { echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }
 if [ -n "$w" ]; then cat "$f"; echo; else echo "keychain: "ptxp""; echo "    "svce"<blob>="$s""; fi
 "#
@@ -247,10 +279,8 @@ if [ -x $B ] && ! live {agent_pid}; then
   install -d -m 750 -o root -g dev /run/pt-link
   setsid runuser -u dev -- $B agent >>{agent_log} 2>&1 </dev/null &
 fi
-if [ -x $B ] && ! live {ctx_pid}; then
-  install -d -o dev -g dev -m 755 {ctx_dir}
-  setsid runuser -u dev -- $B context --watch >/dev/null 2>&1 </dev/null &
-fi
+# The agent writes the box context now: an older build's separate writer stops.
+if [ -f {old_ctx_pid} ]; then kill "$(cat {old_ctx_pid})" 2>/dev/null; rm -f {old_ctx_pid}; fi
 setsid sh -c 'find /home/dev -xdev ! -user dev ! -path "/home/dev/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null' >/dev/null 2>&1 </dev/null &
 # The first window pays for nothing: zsh's completion dump built (0.56 s on a
 # new box), zsh, its plugins and tmux read into the page cache.
@@ -260,8 +290,7 @@ sleep 0.2
         bin = ptxp_api::spec::BOX_BIN,
         agent_pid = ptxp_link::protocol::AGENT_PIDFILE,
         agent_log = ptxp_link::protocol::AGENT_LOG,
-        ctx_pid = crate::context::PID,
-        ctx_dir = crate::context::DIR,
+        old_ctx_pid = "/run/pt-experience/context.pid",
     )
 }
 
@@ -302,6 +331,9 @@ set -ga terminal-overrides ",*:smcup@:rmcup@"
 pub fn zshrc() -> &'static str {
     r#"# Platinum Experience: the box's zsh defaults. Box setup rewrites this file;
 # yours go in ~/.zshrc and ~/.zshrc.local (on the home every box shares).
+# /etc/zsh/zshrc sources it, and so does the ~/.zshrc box setup wrote: once.
+[[ -n $__PT_ZSHRC ]] && return 0
+__PT_ZSHRC=1
 typeset -U path
 HISTFILE=~/.zsh_history HISTSIZE=200000 SAVEHIST=200000
 setopt SHARE_HISTORY INC_APPEND_HISTORY HIST_IGNORE_ALL_DUPS HIST_REDUCE_BLANKS AUTO_CD INTERACTIVE_COMMENTS
@@ -369,6 +401,11 @@ mod tests {
         let o = run(&["find-generic-password", "-s", "svc", "-a", "me", "-w"]);
         assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout).trim()), (Some(0), "s3cret"));
         assert_eq!(run(&["find-generic-password", "-s", "nope", "-w"]).status.code(), Some(44));
+        // No -a: the service's one stored account (platinum's `dotenvx` Armor item).
+        let o = run(&["find-generic-password", "-s", "svc", "-w"]);
+        assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout).trim()), (Some(0), "s3cret"));
+        std::fs::write(d.join("svc@other"), "x").unwrap();
+        assert_eq!(run(&["find-generic-password", "-s", "svc", "-w"]).status.code(), Some(44), "two accounts: ambiguous, like a miss");
         let e = h.path().join(".pt/secrets/env");
         std::fs::create_dir_all(&e).unwrap();
         std::fs::write(e.join("MY_TOKEN"), "t0k").unwrap();
@@ -378,8 +415,8 @@ mod tests {
         let hb = h.path().join(".local/bin");
         let path = format!("{}:/opt/pt/npm/bin:/usr/bin:/bin", hb.display());
         for sh in ["sh", "bash"] {
-            let o = std::process::Command::new(sh).arg("-c").arg(format!(". {}; echo \"$PATH|$MY_TOKEN|$KORTIX_HOME\"", extra.display())).env("HOME", h.path()).env("PATH", &path).output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("/opt/pt/npm/bin:/usr/bin:/bin:{}|t0k|/work/.kortix", hb.display()), "{sh}");
+            let o = std::process::Command::new(sh).arg("-c").arg(format!(". {}; echo \"$PATH|$MY_TOKEN|$KORTIX_HOME|$PT_ENV_NO_ARMOR\"", extra.display())).env("HOME", h.path()).env("PATH", &path).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("/opt/pt/npm/bin:/usr/bin:/bin:{}|t0k|/work/.kortix|1", hb.display()), "{sh}");
         }
         if std::path::Path::new("/bin/zsh").exists() {
             let zsh = |login: bool| {
@@ -420,6 +457,61 @@ mod tests {
         let ts = json!({"buildSpec":{"steps":[{"op":"run","cmd":"set -e\napt-get update\necho \"1\" > /etc/pt-experience/rev\napt-get clean"}]}});
         assert_eq!(template_rev(&ts).as_deref(), Some("1"));
         assert_eq!(template_rev(&json!({})), None);
+    }
+
+    /// Rev 4: dockerd needs the full module tree; the Postgres helper is baked
+    /// in and written by setup; the R22 pins are in setup.sh, never `latest`.
+    #[test]
+    fn the_image_carries_the_dev_flow_needs() {
+        let s = template_spec();
+        let steps = s["steps"].as_array().unwrap();
+        assert!(steps.iter().any(|st| st["op"] == "kernel_modules" && st["profile"] == "container"));
+        let copy = steps.iter().find(|st| st["op"] == "copy").unwrap();
+        assert_eq!(copy["dst"], "/usr/local/bin/pt-postgres");
+        let raw = base64::engine::general_purpose::STANDARD.decode(copy["content_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(raw, PT_POSTGRES.as_bytes());
+        assert!(bootstrap_script().contains("/usr/local/bin/pt-postgres") && bootstrap_script().contains("skip_global_compinit"));
+        for pin in ["NODE_MAJOR=22", "BUN_VERSION=1.4.3", "PNPM_PIN=8.11.0", "CLOUDFLARED_VERSION=", "DOTENVX_VERSION=", "GITLEAKS_VERSION=", "coreutils-from-gnu", "@earendil-works/pi-coding-agent", "PNPM_STORE_DIR=/work/.cache/pnpm-store", "KORTIX_HOME=/work/.kortix", "COREPACK_DEFAULT_TO_LATEST=0", "max_user_watches", "usermod -aG docker dev", "/usr/local/bin/pbcopy"] {
+            assert!(SETUP_SH.contains(pin), "setup.sh lacks {pin}");
+        }
+        assert!(!SETUP_SH.contains("releases/latest") && !SETUP_SH.contains("pnpm = \"latest\"") && !SETUP_SH.contains("@mariozechner/pi-coding-agent"));
+        // /opt/pt leads PATH, ~/.local/bin trails it.
+        let path = SETUP_SH.lines().find(|l| l.starts_with("export PATH=\"$PT/bin")).unwrap();
+        assert!(path.trim_end_matches('"').ends_with(":$HOME/.local/bin"));
+    }
+
+    /// pt-postgres refuses what it must not run, and never shows the password.
+    #[test]
+    fn pt_postgres_takes_the_url_from_env_or_a_file() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("pt-postgres");
+        std::fs::write(&bin, PT_POSTGRES).unwrap();
+        let py = std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+        let py = String::from_utf8_lossy(&py.stdout).trim().to_string();
+        let run = |env: &[(&str, &str)], args: &[&str]| {
+            // PATH without docker: nothing here may start a container.
+            let mut c = std::process::Command::new(&py);
+            c.arg(&bin).args(args).env_remove("DATABASE_URL").env("PATH", d.path());
+            for (k, v) in env {
+                c.env(k, v);
+            }
+            c.output().unwrap()
+        };
+        assert_eq!(run(&[], &["up"]).status.code(), Some(2), "no DATABASE_URL");
+        let o = run(&[("DATABASE_URL", "postgres://u:hunter22@db.example.com:5432/x")], &["up"]);
+        assert_eq!(o.status.code(), Some(3), "not loopback");
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("hunter22"));
+        let f = d.path().join(".env.local");
+        std::fs::write(&f, "A=1\nDATABASE_URL=\"postgres://u:hunter22@127.0.0.1:5432/p\"\n").unwrap();
+        // A loopback URL from the file gets as far as docker (absent here).
+        let o = run(&[], &["up", "--env-file", f.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(1));
+        let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!all.contains("hunter22"), "{all}");
+        assert!(run(&[], &["--help"]).status.success());
     }
 
     #[test]

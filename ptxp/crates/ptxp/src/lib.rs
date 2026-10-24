@@ -15,7 +15,10 @@ pub mod output;
 pub mod secrets;
 pub mod setup;
 pub mod skill;
+pub mod skill_box;
 pub mod ui;
+pub mod usage;
+pub mod usage_size;
 pub mod window;
 
 use clap::Parser;

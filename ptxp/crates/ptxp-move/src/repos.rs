@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// One repository (or linked worktree) to move.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct RepoPlan {
     #[serde(skip)]
     pub path: PathBuf,
@@ -42,6 +42,17 @@ pub struct RepoPlan {
     /// Keys left out of a file that moves (`--skip-prod` on a mixed `.env.keys`).
     #[serde(skip)]
     pub env_drop: Vec<(String, Vec<String>)>,
+    /// What stays on this computer under `--secrets`/`--skip-prod`: whole
+    /// files, or the keys left out of one (names and classes, never values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_held: Vec<crate::envclass::EnvFile>,
+    /// The repo's own setup the box runs after the move ([`SETUP_STEPS`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<String>,
+    /// The repo has kortix's worktree CLI (`pnpm worktree create`): moved
+    /// worktrees are registered with it on the box.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub worktree_cli: bool,
     /// Stash entries (they move too).
     pub stashes: u64,
     /// Bytes of the untracked and env files.
@@ -53,12 +64,52 @@ const ENV_MAX: u64 = 1 << 20;
 
 // ── finding ──────────────────────────────────────────────────────────────────
 
+/// A git directory: `HEAD` and objects (or, for a linked worktree's,
+/// `commondir`). GUI clients leave `.git` folders that are none (GitKraken's
+/// `~/Projects/.git/{gk,info}`): the author's `ptxp plan` took `~/Projects`
+/// for a repository and found "0 repos in ~/Projects".
+pub fn is_git_dir(d: &Path) -> bool {
+    d.join("HEAD").is_file() && (d.join("objects").is_dir() || d.join("commondir").is_file())
+}
+
+/// `dir` is a repository's top: `.git` a git directory, or a `gitdir:` file
+/// (a linked worktree or a submodule).
+pub fn is_repo(dir: &Path) -> bool {
+    let g = dir.join(".git");
+    match std::fs::metadata(&g) {
+        Ok(m) if m.is_dir() => is_git_dir(&g),
+        Ok(m) if m.is_file() => is_gitdir_file(&g),
+        _ => false,
+    }
+}
+
+fn is_gitdir_file(g: &Path) -> bool {
+    std::fs::read(g).is_ok_and(|b| b.len() < 4096 && b.starts_with(b"gitdir:"))
+}
+
+/// The repository `dir` is in: its nearest ancestor that [`is_repo`],
+/// below `stop` (the home is never a repository to move).
+pub fn repo_root(dir: &Path, stop: &Path) -> Option<PathBuf> {
+    dir.ancestors().take_while(|a| !stop.starts_with(a)).find(|a| is_repo(a)).map(Path::to_path_buf)
+}
+
+/// The base a box path is made from: the home for a folder under it (so a
+/// repo lands at `/work/<path under ~>` whatever folder it was found from,
+/// the path `ptxp attach` opens windows in), else the folder's parent.
+pub fn box_base(root: &Path, home: &Path) -> PathBuf {
+    if root.starts_with(home) && root != home {
+        home.to_path_buf()
+    } else {
+        root.parent().unwrap_or(root).to_path_buf()
+    }
+}
+
 /// Git repositories at or below `root` (`.git` a directory), not inside a
 /// repo, node_modules or dot dirs, `depth` levels down. `root` itself may
 /// also be a linked worktree or a submodule (`.git` a file).
 pub fn find_repos(root: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if root.join(".git").is_file() {
+    if root.join(".git").is_file() && is_gitdir_file(&root.join(".git")) {
         return vec![root.to_path_buf()];
     }
     let mut seen = HashSet::new();
@@ -71,11 +122,13 @@ fn visit(dir: &Path, depth: usize, seen: &mut HashSet<(u64, u64)>, out: &mut Vec
     if !m.is_dir() || !seen.insert((m.dev(), m.ino())) {
         return;
     }
-    match std::fs::metadata(dir.join(".git")) {
-        Ok(g) if g.is_dir() => return out.push(dir.to_path_buf()),
+    let g = dir.join(".git");
+    match std::fs::metadata(&g) {
+        Ok(m) if m.is_dir() && is_git_dir(&g) => return out.push(dir.to_path_buf()),
         // A linked worktree belongs to its main repo: see find_worktrees.
-        Ok(_) => return,
-        Err(_) => {}
+        Ok(m) if m.is_file() && is_gitdir_file(&g) => return,
+        // A `.git` that is no repository: look inside like any folder.
+        _ => {}
     }
     if depth == 0 {
         return;
@@ -109,17 +162,40 @@ pub fn find_worktrees(main: &Path, root: &Path) -> Vec<PathBuf> {
 // ── planning ─────────────────────────────────────────────────────────────────
 
 /// Plans for every repo under `root`, mains first, then (with
-/// `worktrees`) their worktrees. Repos are planned in parallel.
+/// `worktrees`) their worktrees. Repos are planned in parallel; box paths
+/// are relative to this computer's home ([`box_base`]).
 pub fn plan_folder(root: &Path, worktrees: bool) -> Vec<RepoPlan> {
-    let base = root.parent().unwrap_or(root).to_path_buf();
-    let mains = parallel(find_repos(root, 4), |p| plan_repo(p, &base));
+    plan_folder_in(root, &ptxp_api::paths::home(), worktrees)
+}
+
+/// [`plan_folder`] against a given home.
+pub fn plan_folder_in(root: &Path, home: &Path, worktrees: bool) -> Vec<RepoPlan> {
+    plan_folders(std::slice::from_ref(&root.to_path_buf()), home, worktrees)
+}
+
+/// [`plan_folder`] over several folders (`~/Projects/kortix`, then
+/// `~/Projects`): each repo planned once, in the order found, mains first,
+/// then (with `worktrees`) their worktrees under the folder that found them.
+pub fn plan_folders(roots: &[PathBuf], home: &Path, worktrees: bool) -> Vec<RepoPlan> {
+    let mut seen = HashSet::new();
+    let found: Vec<(PathBuf, usize)> = roots
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| find_repos(r, 4).into_iter().map(move |p| (p, i)))
+        .filter(|(p, _)| seen.insert(canon(p)))
+        .collect();
+    let mains = parallel(found, |(p, i)| (plan_repo(p, &box_base(&roots[*i], home)), *i));
     if !worktrees {
-        return mains;
+        return mains.into_iter().map(|m| m.0).collect();
     }
-    let wts: Vec<(PathBuf, usize)> =
-        mains.iter().enumerate().flat_map(|(i, m)| find_worktrees(&m.path, root).into_iter().map(move |w| (w, i))).collect();
-    let planned = parallel(wts, |(w, i)| plan_worktree(w, &base, &mains[*i]));
-    mains.iter().cloned().chain(planned).collect()
+    let wts: Vec<(PathBuf, usize)> = mains
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (m, r))| find_worktrees(&m.path, &roots[*r]).into_iter().map(move |w| (w, i)))
+        .filter(|(w, _)| seen.insert(canon(w)))
+        .collect();
+    let planned = parallel(wts, |(w, i)| plan_worktree(w, &box_base(&roots[mains[*i].1], home), &mains[*i].0));
+    mains.into_iter().map(|m| m.0).chain(planned).collect()
 }
 
 /// `f` over `items` on up to 8 threads, order kept.
@@ -154,10 +230,8 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
     let (remote, head, branch, dirty, untracked, ignored, stashes) = std::thread::scope(|s| {
         let remote = s.spawn(|| {
             let r = remote_of(path);
-            let only = match &r {
-                Some((n, _)) => git(path, &["rev-list", "--count", "--branches", "--not", &format!("--remotes={n}")]).text(),
-                None => git(path, &["rev-list", "--count", "--branches"]).text(),
-            };
+            // On no remote at all (any remote has it: it exists elsewhere).
+            let only = git(path, &["rev-list", "--count", "--branches", "--not", "--remotes"]).text();
             (r, only.parse::<u64>().unwrap_or(0))
         });
         let head = s.spawn(|| git(path, &["rev-parse", "-q", "--verify", "HEAD"]).text());
@@ -181,8 +255,10 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
     }
     let env_files: Vec<String> = ignored
         .into_iter()
-        // --directory collapses an ignored directory to one entry (`dist/`): only files are candidates.
-        .filter(|f| !f.ends_with('/') && keeps_ignored(f) && !is_heavy(f))
+        // --directory collapses an ignored directory to one entry (`.vercel/`):
+        // a deploy tool's is looked into (its env files are secrets too).
+        .flat_map(|f| if f.ends_with('/') { ignored_dir_files(path, &f) } else { vec![f] })
+        .filter(|f| keeps_ignored(f) && !is_heavy(f))
         .filter(|f| match path.join(f).symlink_metadata() {
             Ok(m) if m.is_file() && m.len() < ENV_MAX => {
                 bytes += m.len();
@@ -192,6 +268,7 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         })
         .collect();
     let env = crate::envclass::classify_repo(path, &env_files);
+    let setup = SETUP_STEPS.iter().filter(|(_, marker, _)| path.join(marker).exists()).map(|(n, _, _)| n.to_string()).collect();
     RepoPlan {
         path: path.to_path_buf(),
         worktree_of: None,
@@ -206,30 +283,71 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         env_files,
         env,
         env_drop: Vec::new(),
+        env_held: Vec::new(),
+        setup,
+        worktree_cli: has_worktree_cli(path),
         stashes,
         bytes,
     }
 }
 
+/// The repo's own setup, run on the box after a move (as dev, in the repo,
+/// each best effort): (name, the file that says the repo has it, the command).
+/// A fresh clone has none of it: pnpm's `ignore-scripts` skips suna's
+/// `prepare`, and platinum's hooks are opt-in per clone.
+pub const SETUP_STEPS: &[(&str, &str, &str)] = &[
+    // Versioned hooks: relative, so every worktree runs its own checkout's.
+    ("githooks", ".githooks", "h=$(git config core.hooksPath || true); if [ -z \"$h\" ] || [ ! -d \"$h\" ] || [ \"$h\" = \"$D/.githooks\" ]; then git config core.hooksPath .githooks; fi"),
+    ("merge drivers", "scripts/register-merge-drivers.sh", "sh scripts/register-merge-drivers.sh"),
+    ("git hooks", "infra/install-git-hooks.sh", "bash infra/install-git-hooks.sh"),
+];
+
+/// kortix's `pnpm worktree` (suna): `scripts/worktree/cli.ts` and the script.
+fn has_worktree_cli(repo: &Path) -> bool {
+    repo.join("scripts/worktree/cli.ts").is_file() && std::fs::read_to_string(repo.join("package.json")).is_ok_and(|s| s.contains("\"worktree\""))
+}
+
+/// Where a repo's secrets live on the home volume: `/.pt/secrets/<its path
+/// under /work>` (the repo files are links to them). Never next to
+/// `move-secret`'s own `env/` and `keychain/`.
+pub fn secrets_dir(dest: &str) -> String {
+    let rel = dest.strip_prefix(WORK).unwrap_or(dest).trim_start_matches('/');
+    let first = rel.split('/').next().unwrap_or("");
+    if matches!(first, "env" | "keychain" | "") {
+        format!("/.pt/secrets/repo-{rel}")
+    } else {
+        format!("/.pt/secrets/{rel}")
+    }
+}
+
 impl RepoPlan {
-    /// `--skip-prod`: production-grade env files stay here; a file that is
-    /// production only through some keys (`.env.keys`) moves without them.
-    pub fn skip_prod(&mut self) {
-        use crate::envclass::{name_class, SecretClass};
+    /// `--secrets <level>`: env files over the level stay here; a file over
+    /// it only through some keys (`.env.keys`) moves rewritten without them.
+    /// What stays is in [`RepoPlan::env_held`].
+    pub fn limit_secrets(&mut self, level: crate::envclass::SecretLevel) {
         let mut keep = Vec::new();
         for f in std::mem::take(&mut self.env) {
-            if f.class < SecretClass::Prod {
-                keep.push(f);
-            } else if name_class(&f.path) < SecretClass::Prod {
-                let drop: Vec<String> = f.keys.iter().filter(|k| k.class == SecretClass::Prod).map(|k| k.name.clone()).collect();
-                self.env_drop.push((f.path.clone(), drop));
-                let keys = f.keys.into_iter().filter(|k| k.class < SecretClass::Prod).collect::<Vec<_>>();
-                let class = keys.iter().map(|k| k.class).max().unwrap_or(SecretClass::Dev).max(name_class(&f.path));
-                keep.push(crate::envclass::EnvFile { path: f.path, class, keys });
+            let (moves, held) = crate::envclass::limit(&f, level);
+            if let (Some(m), Some(h)) = (&moves, &held) {
+                self.env_drop.push((m.path.clone(), h.keys.iter().map(|k| k.name.clone()).collect()));
             }
+            keep.extend(moves);
+            self.env_held.extend(held);
         }
         self.env_files.retain(|p| keep.iter().any(|f| &f.path == p));
         self.env = keep;
+    }
+
+    /// `--skip-prod`: [`RepoPlan::limit_secrets`] at dev+staging.
+    pub fn skip_prod(&mut self) {
+        self.limit_secrets(crate::envclass::SecretLevel::DevStaging)
+    }
+
+    /// No env file moves (`ptxp move --no-env-files`).
+    pub fn no_env_files(&mut self) {
+        self.env_held.append(&mut self.env);
+        self.env_files.clear();
+        self.env_drop.clear();
     }
 }
 
@@ -249,6 +367,45 @@ fn status_count(z: &[u8]) -> u64 {
         }
     }
     n
+}
+
+/// Ignored folders whose env files are the repo's: deploy tools' links
+/// (`.vercel/.env.production.local` from `vercel env pull`). Any other
+/// ignored folder is data, agent worktrees or a scanner's copies: not looked into.
+const ENV_DIRS: &[&str] = &[".vercel", ".netlify", ".firebase"];
+
+/// Files under an ignored [`ENV_DIRS`] folder `rel`: up to 3 levels and 500 entries.
+fn ignored_dir_files(repo: &Path, rel: &str) -> Vec<String> {
+    let rel = rel.trim_end_matches('/');
+    if is_heavy(rel) || !ENV_DIRS.contains(&rel.rsplit('/').next().unwrap_or(rel)) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut budget = 500usize;
+    fn walk(repo: &Path, rel: &str, depth: usize, budget: &mut usize, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(repo.join(rel)) else { return };
+        let mut ents: Vec<(String, std::fs::FileType)> = rd.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.file_type().ok()?))).collect();
+        ents.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, ft) in ents {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let r = format!("{rel}/{name}");
+            if is_heavy(&r) {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth > 0 {
+                    walk(repo, &r, depth - 1, budget, out);
+                }
+            } else {
+                out.push(r);
+            }
+        }
+    }
+    walk(repo, rel, 2, &mut budget, &mut out);
+    out
 }
 
 const HEAVY: &[&str] = &[
@@ -405,7 +562,9 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
 
     // Untracked and env files as they are; symlinks as links.
     let mut links = Vec::new();
-    for f in plan.untracked.iter().chain(&plan.env_files) {
+    let n_untracked = plan.untracked.len();
+    for (i, f) in plan.untracked.iter().chain(&plan.env_files).enumerate() {
+        let is_env = i >= n_untracked;
         let src = p.join(f);
         let Ok(m) = src.symlink_metadata() else { continue };
         if m.file_type().is_symlink() {
@@ -415,22 +574,42 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
                 links.extend_from_slice(t.as_os_str().as_encoded_bytes());
                 links.push(0);
             }
+        } else if !m.is_file() {
+            continue;
+        } else if !is_env {
+            st.bytes += m.len();
+            st.files.push((format!("files/{f}"), src, m.permissions().mode() & 0o777));
         } else if let Some((_, drop)) = plan.env_drop.iter().find(|(p, _)| p == f) {
             // Rewritten key by key: the dropped keys never leave this computer.
             let text = std::fs::read_to_string(&src).unwrap_or_default();
             let kept = crate::envclass::without_keys(&text, drop);
             let name = format!("envf-{}", st.files.len());
             write(tmp, &name, kept.as_bytes())?;
+            std::fs::set_permissions(tmp.join(&name), std::fs::Permissions::from_mode(0o600))?;
             st.bytes += kept.len() as u64;
-            st.files.push((format!("files/{f}"), tmp.join(&name), m.permissions().mode() & 0o777));
-        } else if m.is_file() {
+            st.files.push((format!("secrets/{f}"), tmp.join(&name), 0o600));
+        } else {
+            // A secret: on the home (0600), the repo file a link to it.
             st.bytes += m.len();
-            st.files.push((format!("files/{f}"), src, m.permissions().mode() & 0o777));
+            st.files.push((format!("secrets/{f}"), src, 0o600));
         }
     }
     if !links.is_empty() {
         write(tmp, "symlinks", &links)?;
         add(&mut st, "symlinks", tmp.join("symlinks"), 0o644);
+    }
+
+    // The repo's own git config, portable (hooksPath, identity, pull/merge
+    // settings, extra remotes), with this computer's paths rewritten.
+    if main {
+        if let Some(cfg) = git_dir(p).and_then(|d| std::fs::read_to_string(d.join("config")).ok()) {
+            let local_home = ptxp_api::paths::home().to_string_lossy().into_owned();
+            let out = crate::portable::repo_gitconfig(&cfg, &p.to_string_lossy(), &plan.dest, &local_home);
+            if !out.trim().is_empty() {
+                write(tmp, "gitconfig", out.as_bytes())?;
+                add(&mut st, "gitconfig", tmp.join("gitconfig"), 0o644);
+            }
+        }
     }
 
     let mut meta = serde_json::to_value(plan)?;
@@ -467,6 +646,17 @@ fn remote_has(p: &Path, remote: &str) -> Option<Vec<String>> {
     Some(have)
 }
 
+/// The repo's git directory (`.git`, or where a `gitdir:` file points).
+fn git_dir(repo: &Path) -> Option<PathBuf> {
+    let g = repo.join(".git");
+    if g.is_dir() {
+        return Some(g);
+    }
+    let t = std::fs::read_to_string(&g).ok()?;
+    let d = PathBuf::from(t.strip_prefix("gitdir:")?.trim());
+    Some(if d.is_absolute() { d } else { repo.join(d) })
+}
+
 fn write(dir: &Path, name: &str, data: &[u8]) -> anyhow::Result<()> {
     std::fs::write(dir.join(name), data).map_err(|e| anyhow::anyhow!("writing {name}: {e}"))
 }
@@ -474,14 +664,16 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> anyhow::Result<()> {
 // ── the box side ─────────────────────────────────────────────────────────────
 
 /// The box-side rebuild for `plan`, reading the stage at `stage_dir`.
-/// Runs as dev under `set -e`: every optional step is an explicit `if`, and
-/// a failure names its step (bench run 4's moves exited 1 with no reason).
+/// Runs as dev under `set -e` for what the move is (the commits, HEAD, the
+/// uncommitted work); a failure there names its step (bench run 4's moves
+/// exited 1 with no reason). Optional pieces (stashes, links, secrets, the
+/// repo's config and setup) say what failed and carry on.
 pub fn restore_script(plan: &RepoPlan, stage_dir: &str) -> String {
     let clone = plan.remote.as_deref().filter(|u| cloneable(u));
-    script(plan, stage_dir, clone)
+    script(plan, stage_dir, clone, &format!("{HOME_MOUNT}{}", secrets_dir(&plan.dest)))
 }
 
-fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>) -> String {
+fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>, secrets_root: &str) -> String {
     let q = sh_quote;
     let mut s = String::new();
     let mut line = |l: &str| {
@@ -492,7 +684,9 @@ fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>) -> String {
     line("STEP=start");
     line("trap 'echo \"ptxp: $STEP failed (exit $?)\" >&2' ERR");
     line("step() { STEP=\"$1\"; echo \"$1\"; }");
-    line(&format!("D={}; S={}; HEAD_SHA={}; BRANCH={}", q(&plan.dest), q(stage), q(&plan.head), q(&plan.branch)));
+    // An optional piece that failed: said, and the move goes on.
+    line("warn() { echo \"ptxp: $1 failed, continuing\" >&2; }");
+    line(&format!("D={}; S={}; HEAD_SHA={}; BRANCH={}; SR={}", q(&plan.dest), q(stage), q(&plan.head), q(&plan.branch), q(secrets_root)));
     line("P=\"$(dirname \"$D\")\"");
     line("if [ ! -d \"$P\" ]; then mkdir -p \"$P\"; fi");
     line("if [ -e \"$D\" ] && [ ! -e \"$D/.git\" ] && [ -n \"$(ls -A \"$D\")\" ]; then echo \"ptxp: $D exists and is not a git repository\" >&2; exit 3; fi");
@@ -548,7 +742,7 @@ fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>) -> String {
         line("if [ -s \"$S/stashes\" ]; then");
         line("  step 'restoring stashes'");
         line("  while IFS=\"$(printf '\\t')\" read -r sha msg; do");
-        line("    if git cat-file -e \"$sha^{commit}\" 2>/dev/null; then git stash store -q -m \"$msg\" \"$sha\"; else echo \"ptxp: stash $sha is not on the box\" >&2; fi");
+        line("    if git cat-file -e \"$sha^{commit}\" 2>/dev/null; then git stash store -q -m \"$msg\" \"$sha\" || warn \"stash $sha\"; else echo \"ptxp: stash $sha is not on the box\" >&2; fi");
         // Oldest first, so the stash list ends up in the same order (no `tac` on macOS).
     line("  done < <(awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' \"$S/stashes\")");
         line("fi");
@@ -558,10 +752,35 @@ fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>) -> String {
     line("if [ -s \"$S/head.diff\" ]; then step 'applying uncommitted changes'; git apply --whitespace=nowarn \"$S/head.diff\"; fi");
     line("if [ -d \"$S/files\" ]; then step 'copying local files'; cp -R -p \"$S/files/.\" \"$D/\"; fi");
     line("if [ -s \"$S/symlinks\" ]; then");
-    line("  while IFS= read -r -d '' p && IFS= read -r -d '' t; do mkdir -p \"$(dirname \"$D/$p\")\"; ln -sfn \"$t\" \"$D/$p\"; done < \"$S/symlinks\"");
+    line("  while IFS= read -r -d '' p && IFS= read -r -d '' t; do { mkdir -p \"$(dirname \"$D/$p\")\" && ln -sfn \"$t\" \"$D/$p\"; } || warn \"the link $p\"; done < \"$S/symlinks\"");
     line("fi");
+    // Secrets: on the home (0700 folders, 0600 files), each repo file a link.
+    line("if [ -d \"$S/secrets\" ]; then");
+    line("  step 'placing secrets'");
+    line("  ( umask 077; mkdir -p \"$SR\" ) || warn \"creating $SR\"");
+    line("  ( cd \"$S/secrets\" && find . -type f -print0 ) | while IFS= read -r -d '' f; do");
+    line("    f=${f#./}");
+    line("    { ( umask 077; mkdir -p \"$(dirname \"$SR/$f\")\" ) && rm -f \"$SR/$f\" && cp \"$S/secrets/$f\" \"$SR/$f\" && chmod 600 \"$SR/$f\" && mkdir -p \"$(dirname \"$D/$f\")\" && { [ ! -e \"$D/$f\" ] || [ -L \"$D/$f\" ] || rm -f \"$D/$f\"; } && ln -sfn \"$SR/$f\" \"$D/$f\"; } || warn \"the secret $f\"");
+    line("  done || warn 'placing secrets'");
+    line("fi");
+    if plan.worktree_of.is_none() {
+        // `key\nvalue\0` per entry: every key replaced whole (a multi-valued
+        // one too), so moving again changes nothing.
+        line("if [ -s \"$S/gitconfig\" ]; then");
+        line("  step 'carrying the repository config'");
+        line("  if git config -z --file \"$S/gitconfig\" --list > \"$S/gitconfig.z\"; then");
+        line("    while IFS= read -r -d '' r; do git config --unset-all \"${r%%$'\\n'*}\" 2>/dev/null || true; done < \"$S/gitconfig.z\"");
+        line("    while IFS= read -r -d '' r; do k=${r%%$'\\n'*}; if [ \"$k\" = \"$r\" ]; then v=true; else v=${r#*$'\\n'}; fi; git config --add \"$k\" \"$v\" || warn \"git config $k\"; done < \"$S/gitconfig.z\"");
+        line("  else warn 'reading the repository config'; fi");
+        line("fi");
+        for name in &plan.setup {
+            if let Some((n, _, cmd)) = SETUP_STEPS.iter().find(|(n, _, _)| n == name) {
+                line(&format!("step {}; if ! ( {cmd} ) >/dev/null 2>&1; then warn {}; fi", q(&format!("setup: {n}")), q(n)));
+            }
+        }
+    }
     line("step 'cleaning up'");
-    line("git for-each-ref --format='delete %(refname)' refs/pt-local | git update-ref --stdin");
+    line("git for-each-ref --format='delete %(refname)' refs/pt-local | git update-ref --stdin || warn 'removing refs/pt-local'");
     line("NOW=\"$(git rev-parse -q --verify HEAD || true)\"");
     line("if [ \"$NOW\" != \"$HEAD_SHA\" ]; then echo \"ptxp: HEAD is ${NOW:-unborn}, expected $HEAD_SHA\" >&2; exit 5; fi");
     line("echo \"moved $(git rev-parse -q --short HEAD || echo unborn) $(git status --porcelain | wc -l | tr -d ' ') changed\"");
@@ -586,6 +805,44 @@ BEGIN {
   if (ref ~ /^refs\/heads\// && up != "" && (("refs/remotes/origin/" up) in k) && !(("cfg:" b) in k))
     printf "[branch \"%s\"]\n\tremote = origin\n\tmerge = \"refs/heads/%s\"\n", esc(b), esc(up) > cfg
 }"#;
+
+/// Where [`worktree_register_script`] logs on the box.
+pub const WORKTREE_LOG: &str = "/tmp/ptxp-worktrees.log";
+
+/// Moved linked worktrees of a repo with kortix's worktree CLI (suna),
+/// registered in their primary on the box: `pnpm worktree create --name
+/// <slug> --branch <branch> --no-start --yes` takes its idempotent reuse
+/// path (the slot registry under `$KORTIX_HOME`, `.kortix-worktree.json`,
+/// dependencies). Only `<primary>-<slug>` siblings on a branch: the CLI's
+/// own layout. A dev script, one worktree after another (each installs),
+/// logged to [`WORKTREE_LOG`]; None when there is nothing to register.
+pub fn worktree_register_script(plans: &[&RepoPlan]) -> Option<String> {
+    let q = sh_quote;
+    let mut s = String::new();
+    for main in plans.iter().filter(|p| p.worktree_of.is_none() && p.worktree_cli) {
+        let parent = main.dest.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let mut cmds = Vec::new();
+        for wt in plans.iter().filter(|w| w.worktree_of.as_deref() == Some(main.dest.as_str()) && w.branch != "HEAD" && !w.branch.is_empty()) {
+            let Some((wp, base)) = wt.dest.rsplit_once('/') else { continue };
+            let Some(slug) = base.strip_prefix(&format!("{}-", main.name)).filter(|s| !s.is_empty()) else { continue };
+            if wp != parent {
+                continue;
+            }
+            cmds.push(format!(
+                "  echo \"== {slug}\" >> \"$L\"; if ! pnpm worktree create --name {} --branch {} --no-start --yes >> \"$L\" 2>&1; then echo \"ptxp: registering {slug} failed\" >> \"$L\"; fi",
+                q(slug),
+                q(&wt.branch)
+            ));
+        }
+        if !cmds.is_empty() {
+            s.push_str(&format!("if cd {}; then\n{}\nfi\n", q(&main.dest), cmds.join("\n")));
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    Some(format!("L={WORKTREE_LOG}; touch /tmp/ptxp-worktrees.running\n{s}rm -f /tmp/ptxp-worktrees.running\n"))
+}
 
 /// As dev: clone `url` to `dest` unless something is there. Into a side
 /// directory first, so a clone cut short is never taken for the repository
@@ -614,6 +871,8 @@ pub fn transfer_script(plan: &RepoPlan, mount_stage: &str, id: &str) -> String {
         format!("if [ ! -f \"$M/plan.json\" ]; then echo 'ptxp: the staged state is not in the transfer mount' >&2; exit {STAGE_MISSING}; fi"),
         "mkdir -p \"$(dirname \"$T\")\" && rm -rf \"$T\" && cp -R -p \"$M\" \"$T\" && chown -R dev:dev \"$T\" || exit 6".into(),
         format!("P=\"$(dirname {})\"; if [ ! -d \"$P\" ]; then mkdir -p \"$P\" && chown dev:dev \"$P\"; fi", q(&plan.dest)),
+        // Secrets go to the home as dev: files the volume API wrote are root's.
+        format!("Z={HOME_MOUNT}/.pt/secrets; mkdir -p \"$Z\" && chown dev:dev {HOME_MOUNT}/.pt && chown -R dev:dev \"$Z\" && chmod 700 \"$Z\" || true"),
         format!("{}; rc=$?", as_dev(&restore_script(plan, &local))),
         "rm -rf \"$T\"".into(),
         "exit $rc".into(),
@@ -1019,7 +1278,8 @@ mod tests {
         }
         let dest = home.join("box/work/app");
         plan.dest = dest.to_string_lossy().into_owned();
-        let sh = script(&plan, stage.to_str().unwrap(), clone);
+        let sr = home.join("box/home/.pt/secrets/app");
+        let sh = script(&plan, stage.to_str().unwrap(), clone, sr.to_str().unwrap());
         let o = Command::new("bash").arg("-c").arg(&sh).envs(ID.iter().copied()).output().unwrap();
         let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         assert!(o.status.success(), "restore failed\nstdout:\n{out}\nstderr:\n{err}\nscript:\n{sh}");
@@ -1035,6 +1295,10 @@ mod tests {
         same(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]);
         same(&["stash", "list", "--format=%H %gs"]);
         assert_eq!(fs::read_to_string(dest.join(".env.local")).unwrap(), "K=v");
+        // The env file is a link to its 0600 copy on the home.
+        assert_eq!(fs::read_link(dest.join(".env.local")).unwrap(), sr.join(".env.local"));
+        assert_eq!(fs::metadata(sr.join(".env.local")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&sr).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(!dest.join("node_modules").exists() && !dest.join("dist").exists());
         assert_eq!(g(&dest, &["for-each-ref", "refs/pt-local"]), "");
         dest
@@ -1146,7 +1410,7 @@ mod tests {
         }
         let dest = home.join("box/fresh");
         plan.dest = dest.to_string_lossy().into_owned();
-        let o = Command::new("bash").arg("-c").arg(script(&plan, stage.to_str().unwrap(), None)).envs(ID.iter().copied()).output().unwrap();
+        let o = Command::new("bash").arg("-c").arg(script(&plan, stage.to_str().unwrap(), None, home.join("sr").to_str().unwrap())).envs(ID.iter().copied()).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(g(&dest, &["status", "--porcelain"]), g(&repo, &["status", "--porcelain"]));
         assert_eq!(g(&dest, &["symbolic-ref", "HEAD"]), "refs/heads/trunk");
@@ -1163,7 +1427,7 @@ mod tests {
         let stage = home.join("empty-stage");
         fs::create_dir_all(&stage).unwrap();
         let remote = home.join("remote.git");
-        let o = Command::new("bash").arg("-c").arg(script(&plan, stage.to_str().unwrap(), Some(remote.to_str().unwrap()))).output().unwrap();
+        let o = Command::new("bash").arg("-c").arg(script(&plan, stage.to_str().unwrap(), Some(remote.to_str().unwrap()), "/nonexistent/sr")).output().unwrap();
         assert_eq!(o.status.code(), Some(4));
         assert!(String::from_utf8_lossy(&o.stderr).contains("is not on the box"));
     }
@@ -1178,14 +1442,8 @@ mod tests {
             remote: Some("git@github.com:o/r.git".into()),
             branch: "HEAD".into(),
             head: "a".repeat(40),
-            local_only_commits: 0,
-            dirty: 0,
-            untracked: vec![],
-            env_files: vec![],
-            env: vec![],
-            env_drop: vec![],
-            stashes: 0,
-            bytes: 0,
+            setup: SETUP_STEPS.iter().map(|s| s.0.to_string()).collect(),
+            ..Default::default()
         };
         for p in [plan.clone(), RepoPlan { worktree_of: None, ..plan.clone() }, RepoPlan { worktree_of: None, remote: None, ..plan.clone() }] {
             for (shell, text) in [("bash", restore_script(&p, "/s")), ("sh", transfer_script(&p, "/mnt/x/.pt/transfer/y", "id"))] {
@@ -1236,5 +1494,178 @@ mod tests {
     fn cloneable_remotes() {
         assert!(cloneable("git@github.com:o/r.git") && cloneable("https://github.com/o/r"));
         assert!(!cloneable("/srv/r.git") && !cloneable("file:///r") && !cloneable("../r") && !cloneable(""));
+    }
+
+    #[test]
+    fn a_dot_git_that_is_no_repository_is_looked_inside() {
+        // GitKraken leaves ~/Projects/.git/{gk,info}: `ptxp plan` in
+        // ~/Projects/kortix found "0 repos in ~/Projects".
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let projects = home.join("Projects");
+        put(&projects.join(".git/gk/config"), "x");
+        put(&projects.join(".git/info/exclude"), "");
+        put(&home.join(".git/gk/config"), "x");
+        let suna = projects.join("kortix/suna");
+        let flat = projects.join("flat");
+        for r in [&suna, &flat] {
+            fs::create_dir_all(r).unwrap();
+            g(r, &["init", "-q", "-b", "main"]);
+        }
+        assert!(!is_repo(&projects) && !is_repo(&home) && is_repo(&suna));
+        assert_eq!(find_repos(&projects, 4), [flat.clone(), suna.clone()]);
+        // The repo you are in, never the fake one above it, never the home.
+        assert_eq!(repo_root(&suna.join("src/deep"), &home), Some(suna.clone()));
+        assert_eq!(repo_root(&projects.join("kortix"), &home), None);
+        assert_eq!(repo_root(&home, &home), None);
+        // Box paths are from the home, whatever folder found the repo.
+        assert_eq!(box_base(&projects.join("kortix"), &home), home);
+        assert_eq!(box_base(Path::new("/srv/code"), &home), Path::new("/srv"));
+        let from_kortix = plan_folder_in(&projects.join("kortix"), &home, false);
+        let from_projects = plan_folder_in(&projects, &home, false);
+        assert_eq!(from_kortix[0].dest, "/work/Projects/kortix/suna");
+        assert!(from_projects.iter().any(|p| p.dest == from_kortix[0].dest));
+        // A worktree's `.git` file counts; a stray file named .git does not.
+        put(&home.join("junk/.git"), "not a gitdir line");
+        assert!(!is_repo(&home.join("junk")) && find_repos(&home.join("junk"), 2).is_empty());
+    }
+
+    #[test]
+    fn local_only_commits_are_those_no_remote_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        // The local commit pushed to a second remote: on a remote, not local-only.
+        let other = home.join("other.git");
+        g(home, &["init", "-q", "--bare", other.to_str().unwrap()]);
+        g(&repo, &["remote", "add", "fork", other.to_str().unwrap()]);
+        assert_eq!(plan_repo(&repo, home).local_only_commits, 1);
+        g(&repo, &["push", "-q", "fork", "main"]);
+        assert_eq!(plan_repo(&repo, home).local_only_commits, 0);
+    }
+
+    #[test]
+    fn secrets_are_limited_by_class_and_held_ones_are_listed() {
+        use crate::envclass::{SecretClass, SecretLevel};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        put(&repo.join(".gitignore"), "node_modules\n.env.local\ndist\n.env.keys\n.vercel\n");
+        put(&repo.join(".env.keys"), "DOTENV_PRIVATE_KEY=fake-local\nDOTENV_PRIVATE_KEY_DEV=fake-dev\nDOTENV_PRIVATE_KEY_STAGING=fake-stg\nDOTENV_PRIVATE_KEY_PROD=fake-prod\n");
+        put(&repo.join(".vercel/.env.production.local"), "VERCEL_URL=fake\n");
+        let full = plan_repo(&repo, home);
+        let class = |p: &RepoPlan, f: &str| p.env.iter().find(|e| e.path == f).map(|e| e.class);
+        assert_eq!(class(&full, ".env.keys"), Some(SecretClass::Prod));
+        assert_eq!(class(&full, ".vercel/.env.production.local"), Some(SecretClass::Prod));
+        let mut dev = full.clone();
+        dev.limit_secrets(SecretLevel::Dev);
+        assert_eq!(dev.env_files, [".env.keys", ".env.local"]);
+        assert_eq!(dev.env_drop, [(".env.keys".to_string(), vec!["DOTENV_PRIVATE_KEY_STAGING".to_string(), "DOTENV_PRIVATE_KEY_PROD".to_string()])]);
+        let held: Vec<&str> = dev.env_held.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(held, [".env.keys", ".vercel/.env.production.local"]);
+        let mut sp = full.clone();
+        sp.skip_prod();
+        assert_eq!(sp.env_drop[0].1, ["DOTENV_PRIVATE_KEY_PROD"]);
+        assert_eq!(class(&sp, ".env.keys"), Some(SecretClass::Staging));
+        // The staged copy of the rewritten file has only the allowed keys.
+        let tmpd = home.join("t");
+        fs::create_dir_all(&tmpd).unwrap();
+        let st = stage_local(&dev, &tmpd, false).unwrap();
+        let (_, src, mode) = st.files.iter().find(|(n, _, _)| n == "secrets/.env.keys").unwrap();
+        assert_eq!(fs::read_to_string(src).unwrap(), "DOTENV_PRIVATE_KEY=fake-local\nDOTENV_PRIVATE_KEY_DEV=fake-dev\n");
+        assert_eq!(*mode, 0o600);
+        assert!(!st.files.iter().any(|(n, _, _)| n.contains("vercel")));
+        // The plan names held files and keys, never a value.
+        let json = serde_json::to_string(&dev).unwrap();
+        assert!(json.contains("DOTENV_PRIVATE_KEY_PROD") && !json.contains("fake-"));
+        let mut none = full.clone();
+        none.no_env_files();
+        assert!(none.env_files.is_empty() && none.env.is_empty() && none.env_held.len() == 3);
+    }
+
+    #[test]
+    fn repo_secrets_live_beside_move_secret_and_never_in_it() {
+        assert_eq!(secrets_dir("/work/Projects/kortix/suna"), "/.pt/secrets/Projects/kortix/suna");
+        assert_eq!(secrets_dir("/work/env"), "/.pt/secrets/repo-env");
+        assert_eq!(secrets_dir("/work/keychain/x"), "/.pt/secrets/repo-keychain/x");
+    }
+
+    /// suna's shape: an absolute hooksPath to its own .githooks, a merge
+    /// driver script, repo-local identity, APFS core settings.
+    #[test]
+    fn the_repo_config_and_its_hook_installers_come_along() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        put(&repo.join(".githooks/pre-commit"), "#!/bin/sh\nexit 0\n");
+        put(&repo.join("scripts/register-merge-drivers.sh"), "set -e\ngit config merge.i18n-catalog.driver 'echo hi %A'\n");
+        g(&repo, &["add", ".githooks", "scripts"]);
+        g(&repo, &["commit", "-qm", "hooks", "--no-verify"]);
+        g(&repo, &["config", "core.hooksPath", repo.join(".githooks").to_str().unwrap()]);
+        g(&repo, &["config", "core.ignorecase", "true"]);
+        g(&repo, &["config", "user.email", "me@repo"]);
+        g(&repo, &["config", "pull.rebase", "true"]);
+        g(&repo, &["config", "diff.renamelimit", "4000"]);
+        g(&repo, &["config", "safe.directory", "/var/folders/x"]);
+        let p = plan_repo(&repo, home);
+        assert_eq!(p.setup, ["githooks", "merge drivers"]);
+        let remote = home.join("remote.git");
+        let dest = round_trip(&repo, home, Some(remote.to_str().unwrap()));
+        let cfg = |k: &str| g(&dest, &["config", "--local", "--get", k]);
+        assert_eq!(cfg("core.hooksPath"), ".githooks");
+        assert_eq!(cfg("user.email"), "me@repo");
+        assert_eq!(cfg("pull.rebase"), "true");
+        assert_eq!(cfg("diff.renamelimit"), "4000");
+        assert_eq!(cfg("merge.i18n-catalog.driver"), "echo hi %A");
+        let all = g(&dest, &["config", "--local", "--list"]);
+        assert!(!all.contains("safe.directory"), "{all}");
+        // (a clone on APFS sets ignorecase itself; the carried config never does)
+        let carried = crate::portable::repo_gitconfig(&fs::read_to_string(repo.join(".git/config")).unwrap(), repo.to_str().unwrap(), "/work/app", "/nowhere");
+        assert!(!carried.contains("ignorecase") && carried.contains("hooksPath = /work/app/.githooks"), "{carried}");
+        assert_eq!(all.matches("user.email").count(), 1);
+    }
+
+    #[test]
+    fn optional_pieces_that_fail_do_not_fail_the_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        // A merge-driver script that fails, and a config the box cannot parse.
+        put(&repo.join("scripts/register-merge-drivers.sh"), "exit 7\n");
+        g(&repo, &["add", "scripts"]);
+        g(&repo, &["commit", "-qm", "broken setup", "--no-verify"]);
+        let mut plan = plan_repo(&repo, home);
+        let (stage, tmpd) = (home.join("stage"), home.join("tmp"));
+        fs::create_dir_all(&tmpd).unwrap();
+        for (name, src, _) in stage_local(&plan, &tmpd, false).unwrap().files {
+            fs::create_dir_all(stage.join(&name).parent().unwrap()).unwrap();
+            fs::copy(src, stage.join(name)).unwrap();
+        }
+        fs::write(stage.join("gitconfig"), "[broken\n").unwrap();
+        let dest = home.join("box/app");
+        plan.dest = dest.to_string_lossy().into_owned();
+        // The secrets folder cannot be made (a file is in the way).
+        put(&home.join("blocked"), "");
+        let sr = home.join("blocked/secrets");
+        let o = Command::new("bash").arg("-c").arg(script(&plan, stage.to_str().unwrap(), None, sr.to_str().unwrap())).envs(ID.iter().copied()).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{err}");
+        assert!(err.contains("merge drivers failed, continuing") && err.contains("the secret .env.local failed") && err.contains("repository config failed"), "{err}");
+        assert_eq!(g(&dest, &["rev-parse", "HEAD"]), g(&repo, &["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn suna_worktrees_are_registered_with_its_cli() {
+        let main = RepoPlan { name: "suna".into(), dest: "/work/Projects/kortix/suna".into(), worktree_cli: true, ..Default::default() };
+        let wt = |slug: &str, branch: &str| RepoPlan { name: format!("suna-{slug}"), dest: format!("/work/Projects/kortix/suna-{slug}"), branch: branch.into(), worktree_of: Some(main.dest.clone()), ..Default::default() };
+        let (a, detached) = (wt("fix-x", "fix-x"), wt("old", "HEAD"));
+        let elsewhere = RepoPlan { dest: "/work/tmp/suna-y".into(), ..wt("y", "y") };
+        let s = worktree_register_script(&[&main, &a, &detached, &elsewhere]).unwrap();
+        assert!(s.contains(&format!("cd {}", sh_quote("/work/Projects/kortix/suna"))), "{s}");
+        assert!(s.contains(&format!("pnpm worktree create --name {q} --branch {q} --no-start --yes", q = sh_quote("fix-x"))), "{s}");
+        assert!(!s.contains("old") && !s.contains("--name y"));
+        assert!(Command::new("bash").arg("-n").arg("-c").arg(&s).output().unwrap().status.success());
+        let plain = RepoPlan { worktree_cli: false, ..main.clone() };
+        assert_eq!(worktree_register_script(&[&plain, &a]), None);
     }
 }

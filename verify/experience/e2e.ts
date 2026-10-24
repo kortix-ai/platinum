@@ -898,8 +898,14 @@ async function r18Resize(): Promise<void> {
 async function r19Scale(): Promise<void> {
   const r = await ptxp(['scale', '2', '--from', BOX, '-o', 'json'], { timeoutMs: 15 * 60_000 });
   emit('R5', 'ptxp scale 2', r.code === 0, r.code ? tail(r) : '', r.ms);
+  emit('R28', 'scale shows the hourly run rate first', r.json?.cost?.usd_per_hour > 0 && /× .* ≈ .*\$[0-9.]+\/h while running/.test(r.json?.cost?.line ?? ''), r.json?.cost?.line ?? 'no cost in the answer');
   if (r.code !== 0) return;
   ran.add('scale');
+  await check('R28', 'an extra box sleeps after 30 idle minutes', async () => {
+    const v = await api('GET', `/v1/sandboxes/${(await mustBox(`${BOX}-1`)).id}`);
+    const m = v.auto_stop_minutes ?? v.autoStopMinutes ?? v.auto_stop_interval;
+    return { ok: m === 30, detail: `auto_stop ${m}` };
+  });
   for (const n of [`${BOX}-1`, `${BOX}-2`]) {
     await check('R5', `${n}: running, carries /work and the home`, async () => {
       const b = await mustBox(n);
@@ -920,6 +926,29 @@ async function r19Scale(): Promise<void> {
     const gone = rm.code === 0 && await until(async () => !(await box(n)), 60_000, 2000) !== null;
     emit('R5', `ptxp rm ${n} (home untouched)`, gone && !!(await api('GET', `/v1/volumes/${HOMEVOL}`).catch(() => null)), rm.code ? tail(rm) : '', rm.ms);
   }
+}
+
+// R28: `ptxp usage` totals equal /v1/billing/usage. The org accrues while
+// the binary runs, so a fixed window is read before and after it: before ≤
+// ptxp ≤ after, and its kinds add up to its total.
+async function r28Usage(): Promise<void> {
+  const since = new Date(Date.now() - 6 * 3600_000).toISOString().slice(0, 19) + 'Z';
+  const sinceMs = Date.parse(since);
+  const read = () => api('GET', '/v1/billing/usage', { query: { since_ms: sinceMs }, tries: 8 }).catch(() => null);
+  const before = await read();
+  const r = await ptxp(['usage', '--since', since, '-o', 'json'], { timeoutMs: 5 * 60_000 });
+  const after = await read();
+  const rep = r.json;
+  emit('R28', 'ptxp usage -o json', r.code === 0 && rep?.total_usd !== undefined, r.code ? tail(r) : '', r.ms);
+  ran.add('usage');
+  if (!rep || rep.total_usd === undefined) return;
+  if (before && after) {
+    const ok = rep.since_ms === sinceMs && before.total_usd <= rep.total_usd + 1e-9 && rep.total_usd <= after.total_usd + 1e-9;
+    emit('R28', 'usage total equals /v1/billing/usage (read before and after)', ok, `before ${before.total_usd.toFixed(4)} · ptxp ${rep.total_usd.toFixed(4)} · after ${after.total_usd.toFixed(4)}`);
+  } else emit('R28', 'usage total equals /v1/billing/usage (read before and after)', false, 'the API did not answer /v1/billing/usage');
+  const kinds = (rep.by_kind ?? []).reduce((x: number, l: any) => x + l.usd, 0);
+  emit('R28', 'usage: the kinds add up to the total', Math.abs(kinds - rep.total_usd) < 1e-6, `${kinds.toFixed(6)} vs ${rep.total_usd.toFixed(6)}`);
+  emit('R28', 'usage: run rate from the org\'s own rates, tier and box cap', typeof rep.running_usd_per_hour === 'number' && rep.rates?.usd_per_cpu_hour > 0 && (rep.tier?.box_cap?.cpu ?? 0) > 0, { rates: rep.rates, tier: rep.tier });
 }
 
 async function r5Fork(): Promise<void> {
@@ -1272,6 +1301,7 @@ async function main(): Promise<void> {
   if (want('R15') && ready) await r15Local();
   if (DRY) { log(`dry run: fixture at ${fx.root}${a.keep ? ' (kept)' : ''}`); return; }
   if (!ready || !(await setupLive())) return;
+  if (want('R28')) await r28Usage();
 
   const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16'];
   if (!boxReqs.some(want)) return;

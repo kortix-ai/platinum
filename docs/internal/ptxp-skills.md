@@ -1,6 +1,9 @@
 # PTXP skills: how each agent finds the `ptxp` skill and its context
 
-Status: research, 2026-10-24. Feeds R25 and "The skill" in
+Status: research, 2026-10-24; implemented the same day (`ptxp/crates/ptxp/src/skill.rs`,
+`skill_box.rs`, `ptxp/crates/ptxp-link/src/agent_context.rs`): the install plan
+below, `ptxp skill uninstall` and `ptxp skill check`, the pointer blocks, the
+managed hook and opencode entry (box setup and the image), and the context file. Feeds R25 and "The skill" in
 [`ptxp.md`](ptxp.md). Versions checked: Claude Code 2.1.310, Codex CLI 0.163.0,
 opencode 2.0.29, pi 0.87.1 (the author's Mac). Sources are the agents' own docs
 and, where the docs are silent, their source code; links at the end.

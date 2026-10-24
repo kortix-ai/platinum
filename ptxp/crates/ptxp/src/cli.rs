@@ -100,6 +100,12 @@ pub enum Command {
         /// Leave ignored env files (`.env*`, `*.local`) on this computer.
         #[arg(long)]
         no_env_files: bool,
+        /// Which repository secrets move: all (default), dev+staging or dev.
+        #[arg(long, value_name = "all|dev+staging|dev")]
+        secrets: Option<String>,
+        /// Leave production-grade repository secrets on this computer (= --secrets dev+staging).
+        #[arg(long)]
+        skip_prod: bool,
     },
     /// Copy one file from this computer's home to the same path on your home volume (treated as a credential).
     MoveFile { path: String },
@@ -337,9 +343,12 @@ pub struct PlanArgs {
     pub no_repos: bool,
     #[arg(long)]
     pub worktrees: bool,
-    /// Leave production-grade repository secrets on this computer.
+    /// Leave production-grade repository secrets on this computer (= --secrets dev+staging).
     #[arg(long)]
     pub skip_prod: bool,
+    /// Which repository secrets move: all (default), dev+staging or dev.
+    #[arg(long, value_name = "all|dev+staging|dev")]
+    pub secrets: Option<String>,
     /// The region for the box (default: the nearest).
     #[arg(long)]
     pub region: Option<String>,
@@ -390,6 +399,9 @@ pub struct UsageArgs {
     /// Only this box.
     #[arg(long = "box")]
     pub box_name: Option<String>,
+    /// Spend per day or per hour (`/v1/billing/usage?series=`).
+    #[arg(long, value_name = "day|hour")]
+    pub series: Option<String>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -495,12 +507,24 @@ pub enum LocalCmd {
 
 #[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillCmd {
-    /// Into ~/.claude/skills/ptxp and ~/.agents/skills/ptxp (Codex, opencode, pi).
+    /// Into ~/.claude/skills/ptxp and ~/.agents/skills/ptxp (Codex, opencode, pi); older copies elsewhere removed.
     Install,
-    /// Remove the copies install made.
+    /// Remove the copies install made (and, on a box, the pointer blocks).
     Uninstall,
     /// The SKILL.md on stdout.
     Print,
+    /// The skill copies, the box context wiring (on a box) and plaintext tokens in agent configs (names only).
+    Check {
+        /// One part: context (the skill and the box's agent wiring) or tokens.
+        #[arg(long, value_enum)]
+        only: Option<SkillCheckPart>,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillCheckPart {
+    Context,
+    Tokens,
 }
 
 #[derive(Subcommand, Debug)]

@@ -12,6 +12,7 @@ use ptxp_api::volumes::{UploadOpts, Uploader, Volume};
 use ptxp_api::{spec, Bytes, CliError, Ctx};
 use ptxp_link::LinkPolicy;
 use ptxp_move::agents::{Agent, AgentId, AGENTS};
+use ptxp_move::envclass::SecretLevel;
 use ptxp_move::kinds::HistoryWindow;
 use ptxp_move::repos::{Moved, RepoPlan};
 use ptxp_move::{Found, KindId};
@@ -45,8 +46,11 @@ pub struct OnboardOpts {
     pub link: Option<LinkPolicy>,
     /// Share timings with the org's ptxp-metrics store (None: leave as is).
     pub share_metrics: Option<bool>,
-    /// Production-grade repository secrets stay on this computer.
+    /// Production-grade repository secrets stay on this computer (`--skip-prod`:
+    /// `secrets` at dev+staging).
     pub skip_prod: bool,
+    /// Which repository secrets move (`--secrets`, default all).
+    pub secrets: SecretLevel,
     /// Where `ptxp` was started: its repo moves first (R26). None: not looked at.
     pub start: Option<PathBuf>,
     /// `--region`; None: the nearest.
@@ -98,6 +102,8 @@ pub struct Plan {
     /// The box path new windows open in after onboarding (R26).
     pub first_dir: Option<String>,
     pub skip_prod: bool,
+    /// Which repository secrets move: `all`, `dev+staging`, `dev`.
+    pub secrets: SecretLevel,
 }
 
 impl Plan {
@@ -116,6 +122,35 @@ fn home() -> PathBuf {
 /// `~/Projects` (the first [`CODE_FOLDERS`] that exists), as `~/…`.
 pub fn code_folder(home: &Path) -> Option<String> {
     CODE_FOLDERS.iter().find(|d| home.join(d).is_dir()).map(|d| format!("~/{d}"))
+}
+
+/// Where repositories are looked for (R26, "Starting where you are"): the
+/// folder `ptxp` started in when it is a folder of repositories (not the
+/// home, not inside a repository: that one is [`repos_for`]'s first), then
+/// every usual code folder that exists.
+pub fn code_roots(start: Option<&Path>, home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(s) = start.filter(|s| !home.starts_with(s) && ptxp_move::repos::repo_root(s, home).is_none()) {
+        if !ptxp_move::repos::find_repos(s, 3).is_empty() {
+            out.push(s.to_path_buf());
+        }
+    }
+    for d in CODE_FOLDERS {
+        let p = home.join(d);
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `/Users/me/Projects/kortix` → `~/Projects/kortix`.
+fn tilde_of(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(r) if !r.as_os_str().is_empty() => format!("~/{}", r.display()),
+        Ok(_) => "~".into(),
+        Err(_) => p.display().to_string(),
+    }
 }
 
 /// Days since the repo's index, HEAD or reflog last changed (a stat each).
@@ -194,9 +229,10 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
             found
         });
         let mut repos = if opts.no_repos { Vec::new() } else { repos_for(opts, &h) };
-        if opts.skip_prod {
+        let level = secret_level(opts);
+        if level != SecretLevel::All {
             for r in &mut repos {
-                r.plan.skip_prod();
+                r.plan.limit_secrets(level);
             }
         }
         (scan.join().unwrap_or_default(), repos)
@@ -204,9 +240,14 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
     let scan_ms = t0.elapsed().as_millis() as u64;
     let kinds = choose_kinds(&found, &opts.only, &opts.skip);
     let monorepo = repos.iter().filter(|r| r.selected).any(|r| is_monorepo(&r.plan.path));
-    let base = if monorepo { spec::Size { cpu: 8, ram_mb: 16384, disk_gb: 80 } } else { spec::DEFAULT_SIZE };
+    let base = crate::usage_size::default_size(None, monorepo, &crate::usage_size::personal());
     let size = spec::Size { cpu: opts.cpu.unwrap_or(base.cpu), ram_mb: opts.ram_mb.unwrap_or(base.ram_mb), disk_gb: opts.disk_gb.unwrap_or(base.disk_gb) };
-    let code = if opts.repos.is_empty() { code_folder(&h) } else { Some(opts.repos.join(",")) };
+    let code = if opts.repos.is_empty() {
+        let roots = code_roots(opts.start.as_deref(), &h);
+        (!roots.is_empty()).then(|| roots.iter().map(|r| tilde_of(r, &h)).collect::<Vec<_>>().join(", "))
+    } else {
+        Some(opts.repos.join(","))
+    };
     let start_repo = repos.first().filter(|r| r.reason == HERE).map(|r| r.plan.dest.clone());
     let first_dir = opts.start.as_deref().and_then(|d| ptxp_term::box_dir(d, &h)).filter(|_| start_repo.is_some());
     let mut link = opts.link.clone().unwrap_or_else(default_link);
@@ -233,7 +274,17 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
         scan_ms,
         start_repo,
         first_dir,
-        skip_prod: opts.skip_prod,
+        skip_prod: secret_level(opts) != SecretLevel::All,
+        secrets: secret_level(opts),
+    }
+}
+
+/// `--secrets`, with `--skip-prod` on top.
+pub fn secret_level(opts: &OnboardOpts) -> SecretLevel {
+    if opts.skip_prod && opts.secrets == SecretLevel::All {
+        SecretLevel::DevStaging
+    } else {
+        opts.secrets
     }
 }
 
@@ -245,19 +296,18 @@ pub fn place(plan: &mut Plan, opts: &OnboardOpts, region: Option<String>, cap: O
         plan.region_auto = opts.region.is_none() && region.is_some();
         plan.region = region;
     }
-    if let Some(c) = cap {
-        if opts.cpu.is_none() && opts.ram_mb.is_none() {
-            plan.size = spec::Size { cpu: c.cpu.min(16), ram_mb: c.ram_mb.min(32768), disk_gb: plan.size.disk_gb };
-        }
-    }
+    // R28: the flags, else ptxp.toml, else the plan's largest box (usage_size).
+    let base = crate::usage_size::default_size(cap, plan.monorepo, &crate::usage_size::personal());
+    plan.size = spec::Size { cpu: opts.cpu.unwrap_or(base.cpu), ram_mb: opts.ram_mb.unwrap_or(base.ram_mb), disk_gb: opts.disk_gb.unwrap_or(base.disk_gb) };
 }
 
 /// The reason of the repo `ptxp` was started in.
 pub const HERE: &str = "you are here";
 
-/// The repository `dir` is in: the nearest ancestor with `.git`.
+/// The repository `dir` is in: the nearest ancestor that is one (a `.git`
+/// a GUI client left in a folder is not), below the home.
 pub fn repo_root(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+    ptxp_move::repos::repo_root(dir, &home())
 }
 
 /// Ports forwarded, links open here, clipboard shared, boxes read `~` and
@@ -277,24 +327,22 @@ pub fn default_link() -> LinkPolicy {
 fn repos_for(opts: &OnboardOpts, h: &Path) -> Vec<RepoPick> {
     let now = SystemTime::now();
     let explicit = !opts.repos.is_empty();
-    let roots: Vec<String> = if explicit { opts.repos.clone() } else { code_folder(h).into_iter().collect() };
+    let roots: Vec<PathBuf> = if explicit {
+        opts.repos.iter().map(|r| ptxp_move::resolve_folder(r, h)).filter(|r| r.is_dir()).collect()
+    } else {
+        code_roots(opts.start.as_deref(), h)
+    };
     let mut out: Vec<RepoPick> = Vec::new();
-    for r in roots {
-        let root = ptxp_move::resolve_folder(&r, h);
-        if !root.is_dir() {
+    for p in ptxp_move::repos::plan_folders(&roots, h, opts.worktrees) {
+        if out.iter().any(|o| o.plan.dest == p.dest) {
             continue;
         }
-        for p in ptxp_move::repos::plan_folder(&root, opts.worktrees) {
-            if out.iter().any(|o| o.plan.dest == p.dest) {
-                continue;
-            }
-            let days = last_active_days(&p.path, now);
-            // Named on the command line: it moves whatever its state.
-            out.push(pick(p, days, opts.all_repos || explicit));
-        }
+        let days = last_active_days(&p.path, now);
+        // Named on the command line: it moves whatever its state.
+        out.push(pick(p, days, opts.all_repos || explicit));
     }
     // Started inside a repo: it moves, first (R26), even outside the code folder.
-    if let Some(root) = opts.start.as_deref().and_then(repo_root).filter(|r| r != h) {
+    if let Some(root) = opts.start.as_deref().and_then(|d| ptxp_move::repos::repo_root(d, h)) {
         let real = std::fs::canonicalize(&root).unwrap_or(root.clone());
         let at = out.iter().position(|o| std::fs::canonicalize(&o.plan.path).unwrap_or(o.plan.path.clone()) == real);
         let mut here = match at {
@@ -380,7 +428,7 @@ pub fn plan_lines(p: &Plan, caps: &ptxp_ui::Caps, agent: Option<&Agent>, share: 
             if !left.is_empty() {
                 l.push(sub(t(Tone::Dim, &format!("{} older, clean: not moved (ptxp move later)", left.len()))));
             }
-            if let Some(line) = secrets_line(&moving, p.skip_prod) {
+            if let Some(line) = secrets_line(&moving, p.secrets) {
                 let prod = line.contains("production");
                 l.push(sub(if prod { t(Tone::Warn, &line) } else { t(Tone::Dim, &line) }));
             }
@@ -437,11 +485,13 @@ pub fn link_text(p: &LinkPolicy) -> String {
     }
 }
 
-/// `env files: 4 dev · 1 staging · 1 production-grade (…)`, or None without any.
-fn secrets_line(repos: &[&RepoPick], skip_prod: bool) -> Option<String> {
+/// `3 env files: 1 dev, 1 with credentials, 1 production-grade (…)`, by
+/// class (never a value), what `--secrets` holds back said; None without any.
+pub fn secrets_line(repos: &[&RepoPick], level: SecretLevel) -> Option<String> {
     use ptxp_move::envclass::SecretClass;
     let files: Vec<&ptxp_move::envclass::EnvFile> = repos.iter().flat_map(|r| r.plan.env.iter()).collect();
-    if files.is_empty() {
+    let held: Vec<&ptxp_move::envclass::EnvFile> = repos.iter().flat_map(|r| r.plan.env_held.iter()).collect();
+    if files.is_empty() && held.is_empty() {
         return None;
     }
     let n = |c: SecretClass| files.iter().filter(|f| f.class == c).count();
@@ -451,12 +501,32 @@ fn secrets_line(repos: &[&RepoPick], skip_prod: bool) -> Option<String> {
             parts.push(format!("{} {what}", n(c)));
         }
     }
-    let tail = match (n(SecretClass::Prod) > 0, skip_prod) {
-        (true, _) => " (production access on every box; --skip-prod keeps them here)",
-        (false, true) => " (production-grade ones stay here)",
-        _ => "",
-    };
-    Some(format!("{}: {}{tail}", plural(files.len() as u64, "env file"), parts.join(", ")))
+    let mut tail = String::new();
+    if n(SecretClass::Prod) > 0 {
+        tail.push_str(" (production access on every box; --skip-prod keeps them here)");
+    }
+    if !held.is_empty() {
+        let (mut keys, mut whole) = (0usize, 0usize);
+        for r in repos {
+            for h in &r.plan.env_held {
+                if r.plan.env.iter().any(|f| f.path == h.path) {
+                    keys += h.keys.len();
+                } else {
+                    whole += 1;
+                }
+            }
+        }
+        let mut what = Vec::new();
+        if whole > 0 {
+            what.push(plural(whole as u64, "file"));
+        }
+        if keys > 0 {
+            what.push(plural(keys as u64, "key"));
+        }
+        tail.push_str(&format!("; {} stay here (--secrets {})", what.join(" and "), level.as_str()));
+    }
+    let lead = if files.is_empty() { "no env files move".to_string() } else { format!("{}: {}", plural(files.len() as u64, "env file"), parts.join(", ")) };
+    Some(format!("{lead}{tail}"))
 }
 
 fn login_name(k: KindId) -> &'static str {
@@ -824,7 +894,20 @@ async fn move_repos(ctx: &Ctx, b: &DevBox, plan: &Plan, ui: &Ui, ph: &Phases) ->
     let (mains, wts): (Vec<&RepoPlan>, Vec<&RepoPlan>) = rest.partition(|p| p.worktree_of.is_none());
     out.extend(futures_util::stream::iter(mains).map(one).buffer_unordered(MOVES_AT_ONCE).collect::<Vec<_>>().await);
     out.extend(futures_util::stream::iter(wts).map(one).buffer_unordered(MOVES_AT_ONCE).collect::<Vec<_>>().await);
+    let ok: Vec<&RepoPlan> = plan.moving().into_iter().filter(|p| out.iter().any(|o| o.ok && o.dest == p.dest)).collect();
+    register_worktrees(ctx, b, &ok, ui).await;
     out
+}
+
+/// Moved worktrees of a repo with kortix's worktree CLI (suna), registered
+/// with it on the box in the background: each `pnpm worktree create` installs.
+pub async fn register_worktrees(ctx: &Ctx, b: &DevBox, moved: &[&RepoPlan], ui: &Ui) {
+    let Some(s) = ptxp_move::repos::worktree_register_script(moved) else { return };
+    let script = format!("setsid {} >/dev/null 2>&1 </dev/null &\nsleep 0.1\n", ptxp_api::exec::as_dev(&s));
+    match ptxp_api::exec::spawn(ctx, b, &script, Duration::from_secs(3 * 3600)).await {
+        Ok(_) => ui.note(&format!("worktrees registering with pnpm worktree in the background ({})", ptxp_move::repos::WORKTREE_LOG)),
+        Err(e) => ui.warn(&format!("worktrees not registered with pnpm worktree: {}", short(&e.into()))),
+    }
 }
 
 /// Repo moves in flight at once (the org has two upload slots; the home may hold one).
@@ -938,8 +1021,19 @@ async fn box_cli(ctx: &Ctx, home: &str, tk: &Tk) -> anyhow::Result<bool> {
         up.bytes(Bytes::from_static(skill::SKILL_MD.as_bytes()), &p, 0o644);
     }
     vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await?;
-    for d in skill::volume_old_dirs() {
-        let _ = vol.remove(&d, true).await;
+    // Older copies, each only when its SKILL.md is ours (a user's own folder
+    // stays); the reads go at once.
+    let old = skill::volume_old_dirs();
+    let v = &vol;
+    let reads = futures_util::future::join_all(old.iter().map(|d| {
+        let p = format!("{d}/SKILL.md");
+        async move { v.read_opt(&p).await }
+    }))
+    .await;
+    for (d, r) in old.iter().zip(reads) {
+        if r.ok().flatten().is_some_and(|b| skill::is_ours_text(&String::from_utf8_lossy(&b))) {
+            let _ = vol.remove(d, true).await;
+        }
     }
     tk.set("checking your boxes' key");
     refresh_box_key_on(ctx, &vol, tk).await
@@ -1100,20 +1194,13 @@ mod tests {
     fn rp(local: u64, dirty: u64) -> RepoPlan {
         RepoPlan {
             path: PathBuf::from("/x/r"),
-            worktree_of: None,
             name: "r".into(),
             dest: "/work/x/r".into(),
-            remote: None,
             branch: "main".into(),
             head: "abc".into(),
             local_only_commits: local,
             dirty,
-            untracked: vec![],
-            env_files: vec![],
-            env: vec![],
-            env_drop: vec![],
-            stashes: 0,
-            bytes: 0,
+            ..Default::default()
         }
     }
 
@@ -1220,6 +1307,7 @@ mod tests {
             start_repo: None,
             first_dir: None,
             skip_prod: false,
+            secrets: SecretLevel::All,
         };
         let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
         let text = lines.join("\n");
@@ -1234,5 +1322,77 @@ mod tests {
         let agent = AGENTS[0];
         assert!(plan_lines(&p, &ptxp_ui::Caps::plain(), Some(&agent), None).join("\n").contains("Enter: let Claude Code do it"));
         assert!(agent_prompt().contains("ptxp plan -o json"));
+    }
+
+    fn git_init(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(dir).output().unwrap().status.success());
+    }
+
+    /// The author's Mac: GitKraken's `~/Projects/.git/{gk,info}` and `~/.git`,
+    /// repos in `~/Projects/kortix`. `ptxp plan` there said "0 repos in ~/Projects".
+    #[test]
+    fn the_folder_you_start_in_is_where_repos_are_found_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(tmp.path()).unwrap();
+        for fake in ["Projects/.git/gk", "Projects/.git/info", ".git/gk"] {
+            std::fs::create_dir_all(h.join(fake)).unwrap();
+        }
+        let kortix = h.join("Projects/kortix");
+        for r in ["suna", "platinum", "company"] {
+            git_init(&kortix.join(r));
+        }
+        git_init(&h.join("Projects/elsewhere"));
+        std::fs::create_dir_all(h.join("code")).unwrap();
+        assert_eq!(code_roots(Some(&kortix), &h), [kortix.clone(), h.join("Projects"), h.join("code")]);
+        // The home, or a folder with no repos, adds nothing of its own.
+        assert_eq!(code_roots(Some(&h), &h), [h.join("Projects"), h.join("code")]);
+        assert_eq!(code_roots(Some(&h.join("code")), &h), [h.join("Projects"), h.join("code")]);
+        let picks = repos_for(&OnboardOpts { start: Some(kortix.clone()), ..Default::default() }, &h);
+        let names: Vec<&str> = picks.iter().map(|p| p.plan.name.as_str()).collect();
+        assert_eq!(names, ["company", "platinum", "suna", "elsewhere"], "the start folder's repos first, each once");
+        assert!(picks.iter().all(|p| p.plan.dest.starts_with("/work/Projects/")), "box paths from the home");
+        assert!(picks.iter().all(|p| p.reason != HERE), "a folder is not a repo you are in");
+        // Inside one of them: that repo first, the fake `.git` above ignored.
+        let here = repos_for(&OnboardOpts { start: Some(kortix.join("suna/apps")), ..Default::default() }, &h);
+        assert_eq!((here[0].plan.name.as_str(), here[0].reason.as_str()), ("suna", HERE));
+        assert_eq!(here.iter().filter(|p| p.plan.name == "suna").count(), 1);
+        assert_eq!(here[0].plan.dest, "/work/Projects/kortix/suna");
+        // Named folders win over the start.
+        let named = repos_for(&OnboardOpts { start: Some(kortix.clone()), repos: vec![h.join("Projects/elsewhere").display().to_string()], ..Default::default() }, &h);
+        assert_eq!(named.iter().map(|p| p.plan.name.as_str()).collect::<Vec<_>>(), ["elsewhere"]);
+    }
+
+    #[test]
+    fn the_plan_names_secret_classes_and_what_stays() {
+        use ptxp_move::envclass::classify;
+        let mut r = rp(0, 0);
+        r.env_files = vec![".env.keys".into(), ".env.local".into(), ".vercel/.env.production.local".into()];
+        r.env = vec![
+            classify(".env.keys", "DOTENV_PRIVATE_KEY_DEV=x\nDOTENV_PRIVATE_KEY_PROD=y\n"),
+            classify(".env.local", "PORT=1\n"),
+            classify(".vercel/.env.production.local", "A=1\n"),
+        ];
+        let all = pick(r.clone(), Some(1), false);
+        let line = secrets_line(&[&all], SecretLevel::All).unwrap();
+        assert_eq!(line, "3 env files: 1 dev, 2 production-grade (production access on every box; --skip-prod keeps them here)");
+        r.skip_prod();
+        let sp = pick(r, Some(1), false);
+        let line = secrets_line(&[&sp], SecretLevel::DevStaging).unwrap();
+        assert_eq!(line, "2 env files: 2 dev; 1 file and 1 key stay here (--secrets dev+staging)");
+        let opts = OnboardOpts { skip_prod: true, ..Default::default() };
+        assert_eq!(secret_level(&opts), SecretLevel::DevStaging);
+        assert_eq!(secret_level(&OnboardOpts { skip_prod: true, secrets: SecretLevel::Dev, ..Default::default() }), SecretLevel::Dev);
+    }
+
+    /// The prompt the agent gets is the file the web serves (like the skill).
+    #[test]
+    fn the_embedded_migration_prompt_is_ptxp_prompts_migrate_md() {
+        let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../prompts/migrate.md")).unwrap();
+        assert_eq!(skill::MIGRATE_MD, file);
+        assert!(agent_prompt().ends_with(file.as_str()));
+        use clap::Parser;
+        let c = crate::cli::Cli::try_parse_from(["ptxp", "migrate", "--print"]).unwrap();
+        assert!(c.command.as_ref().is_some_and(|c| c.is_local()), "migrate --print needs no sign-in");
     }
 }

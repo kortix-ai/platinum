@@ -100,7 +100,7 @@ the fastest one within 1.5× of local, recorded here with its numbers.
 | R23 | **Everything moves, knowingly.** For a seamless switch every key and credential moves by default, repository env files and dotenvx keys included (dev, staging, production, Armor). Each is classified so the plan shows exactly what it is, production-grade ones marked; the one yes approves them; `--skip-prod` or editing the plan holds any back | the author's suna/platinum/company dev flows work with every profile they use locally; the plan lists every secret by class, never a value |
 | R24 | **Autopilot.** PTXP manages compute itself: a new terminal window lands on the right box (a new box `main-N` from the reference when the busy one is saturated, or on request), boxes resize up and down with load, idle extra boxes sleep, and nothing the user is running is interrupted to do it | see "Autopilot" |
 | R25 | **One PTXP skill, everywhere, with perfect context.** The skill is installed wherever each agent discovers skills (Claude Code, Codex, opencode, pi, the cross-agent `.agents/skills`, global and per-repo), and it is resource aware: it tells the agent the box it runs on, its size and load, the other boxes, and when to fork or scale instead of overloading | see "The skill" |
-| R26 | **Start where you are.** `ptxp` run inside a project directory makes that repo the first one moved and the first window's working directory, and the box can read that directory over the link from the start | `cd ~/Projects/kortix/suna && ptxp` → the first box window opens in `/work/kortix/suna` |
+| R26 | **Start where you are.** `ptxp` run inside a project directory makes that repo the first one moved and the first window's working directory, and the box can read that directory over the link from the start | `cd ~/Projects/kortix/suna && ptxp` → the first box window opens in `/work/Projects/kortix/suna` (box paths keep the path under the home) |
 | R27 | **One shared workspace.** `/work` is a shared volume every box mounts: all sessions work on the same repos and worktrees at once, across boxes and nodes, without copying code | a worktree created in one session is usable in another box's session immediately; git stays consistent under the swarm benchmark |
 | R28 | **Fat machines, charged only for use.** Boxes are big by default (the tier's maximum, today 16 vCPU / 32 GiB), billed per second only while running; idle boxes shrink (live resize) and sleep; `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
 | R17 | **Login and configuration are perfect.** `ptxp login` signs into the user's account in the browser (loopback flow, org choice, `--no-browser` paste fallback), `--api-url` / `--lane dev|staging|prod` / profiles, `ptxp whoami`, `ptxp logout`, `ptxp config`; shares `~/.config/platinum` with `pt`; onboarding starts with login when needed | a fresh computer → `ptxp` → signed in and onboarded without reading docs; switching lanes works |
@@ -245,13 +245,13 @@ scale throttles forks to the free slots.
 
 ## The box image
 
-Researched 2026-10-24; the script is `ptxp/image/setup.sh` (idempotent, passed
-twice in an Ubuntu 26.04 container; not yet booted on Platinum).
+Researched 2026-10-24; the script is `ptxp/image/setup.sh` (idempotent, rev 4,
+template `pt-experience-4`, built and booted on Platinum 2026-10-24).
 
 **Base: Ubuntu 26.04 LTS** (`docker.io/library/ubuntu:resolute-20261006`,
 pinned by digest), with GNU coreutils swapped back in (`coreutils-from-gnu`).
 Standard support to 2031 suits long-lived boxes; glibc 2.43 runs every
-prebuilt agent and toolchain; tmux 3.6a gives `extended-keys-format csi-u`
+prebuilt agent and toolchain; tmux 3.6 gives `extended-keys-format csi-u`
 (Shift+Enter in agents); GitHub's `ubuntu-latest` moves to 26.04. Fallback:
 24.04. Rejected: Debian 12 (tmux 3.3a segfaults), Fedora (13-month releases),
 Arch, NixOS (needs systemd), Alpine/Wolfi (musl, Playwright).
@@ -273,14 +273,15 @@ in `/work/.cache`.
 
 | Baked in | On demand |
 |---|---|
-| mise (node 24, bun, pnpm, go 1.27, uv, yq; user/project `mise.toml` override), rustup stable + clippy/rustfmt/rust-analyzer, Python 3.14, build-essential, clang, lld, cmake, ninja, common `-dev` libs | Postgres/Redis servers, deno, Java, gcloud, az, Homebrew (opt-in), Nix |
-| git, git-lfs, gh, delta, ripgrep, fd, fzf, bat, eza, zoxide, jq, tmux 3.6a, zsh + plugins, neovim, vim, nano | Vercel, Wrangler, Supabase CLIs (installed by onboarding for each moved credential kind) |
-| Docker CE + buildx + compose, Postgres 18 and Redis clients, Playwright's Chromium libraries, bubblewrap, socat, aws v2 | Playwright browsers per version (`/opt/pt/ms-playwright`) |
+| mise (node 22, bun 1.4.3, pnpm through corepack, go 1.27, uv, yq; user/project `mise.toml` override), rustup stable + clippy/rustfmt/rust-analyzer, Python 3.14, build-essential, clang, lld, cmake, ninja, common `-dev` libs | Postgres/Redis servers, deno, Java, gcloud, az, Homebrew (opt-in), Nix |
+| git, git-lfs, gh, delta, ripgrep, fd, fzf, bat, eza, zoxide, jq, tmux 3.6, zsh + plugins, neovim, vim, nano | Vercel, Wrangler, Supabase CLIs (installed by onboarding for each moved credential kind) |
+| Docker CE + buildx + compose, Postgres 18 and Redis clients, `pt-postgres` (a repo's loopback dev Postgres as `postgres:16` in Docker), cloudflared, gitleaks, dotenvx, Playwright's Chromium libraries, bubblewrap, socat, aws v2 | Playwright browsers per version (`/opt/pt/ms-playwright`) |
 | Claude Code, Codex, opencode, pi (`@earendil-works/pi-coding-agent`), npm -g into `/opt/pt/npm` | |
 
 Agents keep their own updaters (npm -g as dev, per box, no race on the shared
-home); `ptxp save` records the versions. Size ≈ 4.7 GB on a host, build
-≈ 5–6 min; re-run on a box ≈ 75 s (`ptxp upgrade`, v1.1: today
+home); `ptxp save` records the versions. Size ≈ 4.7 GB rootfs tar (≈ 6.8 GB as ext4), build
+≈ 25 min on Platinum (apt and the image export dominate; the setup steps
+after apt take under a minute); re-run on a box ≈ 75 s (`ptxp upgrade`, v1.1: today
 `sudo bash` the setup script). `ptxp save` also writes a
 manifest (extra apt packages, `mise ls`, `npm ls -g`,
 `/etc/pt-experience/versions.tsv`) so a reference machine can be rebuilt on a
@@ -307,16 +308,22 @@ installer runs; suna worktrees are re-registered with `pnpm worktree create
 --branch … --no-start --yes`; platinum's local Postgres runs in Docker.
 
 `ptxp/image/setup.sh` carries all of the above (node 22, bun 1.4.3, pnpm
-through corepack, cloudflared, gitleaks, the cache and slot variables, `/opt/pt`
-before `~/.local/bin`, inotify limits); the built template (rev 3) predates
-the tool additions until the next rebuild (Known issues). Box setup applies
-what does not need a rebuild to every box: the PATH order, `PNPM_STORE_DIR`,
-`KORTIX_HOME`, inotify limits, the `security`/`pbcopy`/`pbpaste` shims and
+8.11.0 through corepack with `COREPACK_DEFAULT_TO_LATEST=0`, cloudflared,
+gitleaks, dotenvx, the cache and slot variables, `MISE_TRUSTED_CONFIG_PATHS=/work`,
+`/opt/pt` before `~/.local/bin`, inotify and open-files limits), all in
+template rev 4. Box setup applies what does not need a rebuild to every box,
+older ones included: the PATH order, `PNPM_STORE_DIR`, `KORTIX_HOME`,
+`PT_ENV_NO_ARMOR=1`, inotify limits, `pt-postgres`, the
+`security`/`pbcopy`/`pbpaste` shims (`security` without `-a` answers from the
+service's one stored account, like macOS), the agents' managed context files and
 the moved login-shell variables (`/etc/pt-experience/env-extra.sh`).
 
-**Verify on a Development box before shipping:** 26.04 boots under pt-init,
-`docker run hello-world`, `unshare -Ur true` as dev, Playwright Chromium
-launches, Shift+Enter reaches Claude Code in a window.
+**Verified on rev 4 (2026-10-24, throwaway box):** 26.04.1 boots under
+pt-init in 13 s, `docker run hello-world` as dev (Docker 29.9, overlayfs,
+cgroup2; needs the template's `kernel_modules: container` step), `unshare -Ur
+true` and `bwrap` as dev, Playwright Chromium launches, tmux reports
+`extended-keys-format csi-u`. Not yet verified: Shift+Enter reaching Claude
+Code in a real window.
 
 ## The onboarding flow
 
@@ -381,7 +388,7 @@ Decisions it makes, each overridable by a flag:
 |---|---|---|
 | What moves | every kind found (Desktop and gcloud included when present); agent history 30 days; repository secrets by class (`--skip-prod` holds production-grade ones back) | `--only`, `--skip`, `--history`, `--skip-prod` |
 | Code | the code folder found (`~/Projects`, `~/code`, `~/src`, `~/dev`, `~/Developer`); **selected:** repos active in the last 30 days and every repo with local-only commits or uncommitted work; older clean repos listed, not moved (`ptxp move` later); worktrees as worktrees. The plan shows the selection; the one answer may change it (agent path) or `e` edits it | `--repos <path,…>`, `--all-repos`, `--no-repos` |
-| Box | `main`; the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, up to 16c/32g: R28); when the key may not read the tier, 4c/8g, 8c/16g for monorepos | `--box`, `--cpu`, `--ram` |
+| Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`; up to 16c/32g: R28); when neither answers, 4c/8g, 8c/16g for monorepos; idle stop after 60 min (`main`), 30 min (extra boxes) | `--box`, `--cpu`, `--ram` |
 | Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
 | Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
 | Terminal | shell hook installed (`ptxp hook off` undoes it) | `--no-hook` |
@@ -439,7 +446,7 @@ files and keys with their class (`dev`, `staging`, `prod`), never values.
 ## Autopilot
 
 v1.1: none of this is built yet (`ptxp new`, `ptxp autopilot off` and
-`ptxp.toml` included). Defaults (all configurable in
+`ptxp.toml`'s autopilot keys included; its `[box]` size default is v1). Defaults (all configurable in
 `~/.config/platinum/ptxp.toml`, `ptxp autopilot off`):
 
 | Situation | What PTXP does |
@@ -465,18 +472,21 @@ a skill loads only when a task matches it.
 
 | Where | What |
 |---|---|
-| Computer | `~/.agents/skills/ptxp/` (Codex, opencode, pi) and `~/.claude/skills/ptxp/` (Claude Code), real copies; no edits to the user's instruction files |
-| Home volume | the same two skill folders (copies an older ptxp left in `~/.codex/skills`, `~/.pi/agent/skills` or `~/.config/opencode/skills` are removed); `~/.pt/context.md` → symlink to `/run/pt-experience/context.md`; v1.1: a marked pointer block in `~/.codex/AGENTS.md` and `~/.pi/agent/AGENTS.md` |
-| Each box | `/run/pt-experience/context.md` written by `ptxp context --watch` (this box: size, load, PSI, other boxes, reference version, link, ports, when to fork/scale); v1.1: Claude Code's `/etc/claude-code/managed-settings.d/ptxp.json` SessionStart hook printing it, opencode's `/etc/opencode/opencode.json` `instructions` entry |
+| Computer | `~/.agents/skills/ptxp/` (Codex, opencode, pi) and `~/.claude/skills/ptxp/` (Claude Code), real copies, rewritten only when they differ; a `ptxp` folder whose SKILL.md is not ours is left alone; no edits to the user's instruction files |
+| Home volume | the same two skill folders (copies an older ptxp left in `~/.codex/skills`, `~/.pi/agent/skills` or `~/.config/opencode/skills`, or under the prototype's `platinum-experience/` name, are removed: only folders whose SKILL.md frontmatter names `ptxp` or `platinum-experience`); `~/.pt/context.md` → symlink to `/run/pt/context.md` (box setup re-points a link an older build made); a marked pointer block (`<!-- >>> ptxp >>> -->`) in Codex's `~/.codex/AGENTS.md` (`AGENTS.override.md` when that exists) and pi's `~/.pi/agent/AGENTS.md` (or the override / `CLAUDE.md` it reads), written idempotently by `ptxp agent` at its start, only for agents set up there |
+| Each box | `/run/pt/context.md` written by `ptxp agent` every 15 s and at once when the computer links or goes away (this box: name, size, load, CPU/memory PSI, busy or headroom, terminal sessions; other boxes on the same home; reference version; link and ports; the fork/scale rule), facts only, ≤ 2,000 chars; Claude Code's `/etc/claude-code/managed-settings.d/ptxp.json` SessionStart hook printing it and opencode's `/etc/opencode/opencode.json` `instructions` entry, both written by box setup (and the image) |
 | Per repo | nothing by default; on request, project skill folders listed in `.git/info/exclude`, never `.gitignore` |
 
 Never install to `~/.codex/skills` (deprecated; Codex then lists it twice),
 `~/.pi/agent/skills` (pi name-collision warning) or a folder not named `ptxp`
-(opencode takes the ID from the folder). `ptxp skill install|uninstall|print`;
-onboarding writes the home volume's copies. `ptxp doctor` checks
-the managed-settings file (a broken one stops Claude Code from starting) and
-flags plaintext tokens in migrated agent configs (e.g. MCP headers in
-`opencode.jsonc`).
+(opencode takes the ID from the folder). `ptxp skill install|uninstall|print|check`
+(uninstall removes only our folders and, on a box, the pointer blocks);
+onboarding writes the home volume's copies and `ptxp agent` keeps them
+current. `ptxp doctor` runs `ptxp skill check` on the box: "Agent context"
+(the managed-settings file parses — a broken one stops Claude Code from
+starting — opencode's file, a fresh `~/.pt/context.md`, current skill copies)
+and "Agent configs" (plaintext tokens in migrated agent configs, e.g. MCP
+headers in `opencode.jsonc`, named by file and key, never shown).
 
 ## Starting where you are
 
@@ -527,12 +537,15 @@ per running hour, 8c/16g ≈ $0.43.
   rates: µ$ charged ÷ units used), the month at this pace (period spend ÷ days
   × 30.4), the tier and its box cap (`/v1/billing/tier`, owner/admin), credits
   and the spend limit (`/v1/billing/account`, `/v1/billing/limits`). `--since`,
-  `--box`, `-o json`. Every number comes from the API; with no usage yet to
-  price from, the run rate says it uses the list rates above. v1.1: the
-  `?series=day|hour` view.
+  `--box`, `--series day|hour` (`?series=`), `-o json`; volumes from
+  `/v1/billing/volume-usage`; a member's tier and box cap from
+  `/v1/auth/orgs/quota`. Every number comes from the API; with no usage yet to
+  price from, the run rate says it uses the list rates above.
 - **Guard rails:** `ptxp scale N` shows `N × <size> ≈ $X/h while running ·
-  spend limit $Y ($Z spent)` and asks before creating (`-y` skips the
-  question); a spend limit set with `pt billing limits` is shown.
+  spend limit $Y ($Z spent, <time> at this rate)` and asks before creating
+  (`-y` skips the question); a spend limit set with `pt billing limits` is
+  shown, a reached one (the org's or your own) creates nothing, a passed alert
+  and more boxes than the org's pool holds are warned about.
 
 ## Login and configuration
 
@@ -617,9 +630,10 @@ per running hour, 8c/16g ≈ $0.43.
 | tmux redrew its grid and dropped frames when output outran the client: a burst never reached the local scrollback (`seq 1 3000` left ~300 lines) | fixed: a window is a held shell (`ptxp hold`), every byte passed through, a reconnect resumes at the byte it lost |
 | A box could write `~/.config/platinum/link.json`, `~/.local/bin/ptxp` or `~/.zshrc` on the computer under the default policy (code execution with exec off), and read the computer's operator key | fixed: a hard denylist in `allowed_path`; the default writes only to Desktop and Downloads; preview hosts are never pinnable API origins |
 | `platinum.dev/ptxp/releases` needs `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of the private repository) on the web deployment | needs the author's go-ahead (production config); until then `PTXP_DOWNLOAD_BASE` points elsewhere |
-| The template (rev 3) predates node 22, bun 1.4.3, corepack pnpm, cloudflared and gitleaks in `ptxp/image/setup.sh` | the next rebuild (`ptxp image --rebuild`, a new template rev) carries them |
+| A template build that fails stays `building` for 20+ minutes and DELETE answers 409 `build_in_progress` | platform backlog; `POST /v1/templates/<id>/cancel` gets out, `ptxp image --rebuild` cannot by itself |
+| `/v1/billing/usage` over a whole month, `?series=day` and `/v1/billing/limits` take ~30 s for the author's org and often answer 503 "database unavailable" | platform backlog; `ptxp usage` reads everything at once, falls back to the limits' month spend and lists what did not answer |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
-| Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), `devflow-kortix.sh` on a migrated box (R22), docker/`unshare -Ur` on a box (R20), `tmux -V` ≥ 3.6a (the E2E checks presence only) | open; each needs a deploy, a template rebuild or a test the platform can force |
+| Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), `devflow-kortix.sh` on a migrated box (R22), Shift+Enter into Claude Code in a real window (R20) | open; each needs a deploy, a template rebuild or a test the platform can force |
 | Deferred client perf: a pre-dialed spare `/pty` and lazy `/tcp` in the link (agent protocol change), pipelined upload batches (~3 % of a cold home), setup's bootstrap and daemons as one managed process | open; every R15 budget is met without them (`reports/experience/perf.md`) |
 | Platform hill-climb backlog: serialized creates per org (scale), 3.7–8.5 s 404 for a deleted sandbox, 25–30 s no-op upload commit, 2.6–4.8 s running-disk commit, link route off Cloudflare, home visibility without node share | `reports/experience/perf.md` "Platform hill-climb backlog"; two need production config (`limits.spawn_skip_lock_unlimited_orgs`, node share) |
 
@@ -658,7 +672,7 @@ Sources: `reports/experience/benchmark.md` (kortix benchmark, box 4c/8g,
 | Object | Name | What it is |
 |---|---|---|
 | Home volume | `home` (per org, override with `PT_HOME_VOLUME`) | `$HOME` of every box. Mounted with `share: "node"` |
-| Template | `pt-experience-<rev>` (`pt-experience-3`) | one per image rev ("The box image"): a template its boxes use cannot be rebuilt in place, so a new rev is a new name and older boxes keep theirs. The prototype's rev 1 is `pt-experience` |
+| Template | `pt-experience-<rev>` (`pt-experience-4`) | one per image rev ("The box image"): a template its boxes use cannot be rebuilt in place, so a new rev is a new name and older boxes keep theirs. The prototype's rev 1 is `pt-experience` |
 | Box | sandbox named `box-<name>` | `root_volume: true` (its whole disk is a volume: survives anything, forks by metadata, starts on any host) |
 
 Box sandbox metadata (every key a string):
@@ -754,7 +768,12 @@ local init), naming ptxp by its absolute path. It runs
 `ptxp attach --from-hook --cwd "$PWD"` for an interactive top-level shell and
 falls back to a local shell on any failure; it exits the window only when the
 user ended the session (a box shell that ends at once, untouched, exits 3:
-the window stays local). It skips: non-interactive shells, `PT_LOCAL=1`, SSH
+the window stays local). Installing replaces any earlier block wherever it
+is (an older build appended one at the end, where an instant prompt, an
+`exec tmux` or an early `return` in the user's init kept it from firing),
+under any marker a build used; with `ZDOTDIR` set it goes to
+`$ZDOTDIR/.zshrc` and a stale one in `~/.zshrc` is removed; for bash, an
+existing `~/.bash_profile` / `~/.bash_login` gets it too (never created). It skips: non-interactive shells, `PT_LOCAL=1`, SSH
 sessions, VS Code / Cursor / JetBrains terminals, tmux already inside, and
 Claude Code / Codex subshells.
 
@@ -889,10 +908,16 @@ commit against production with a fixture home).
 | R17 | Login and configuration | met | E2E R17 (7): `--token -`, lanes, config, whoami, logout revokes; loopback `/cli-auth` and `--no-browser` unit-tested |
 | R18 | Resize | v1 met; live is v1.1 | E2E R18 (6): stop-resize-start 6.1 s, sessions, link and ports back by themselves; live CPU/RAM on `feat/live-resize` (not deployed, not host-validated) |
 | R19 | Machine as a reference | met | E2E R19 (9): save, list, scale from the reference, restore |
-| R20 | The right Linux | partial | template `pt-experience` rev 3 (node 24, bun 1.4.4); `ptxp/image/setup.sh` has node 22, bun 1.4.3, corepack pnpm, cloudflared, gitleaks, cache vars, PATH order, inotify limits, waiting for the next rebuild; docker and `unshare -Ur` not checked |
+| R20 | The right Linux | met | template `pt-experience-4` (Ubuntu 26.04.1, node 22, bun 1.4.3, corepack pnpm 8.11.0, cloudflared, gitleaks, dotenvx, `pt-postgres`); docker, `unshare -Ur`, bwrap, Playwright Chromium verified on a live box; Shift+Enter in a real window not yet |
+
+Integration of the v1 tracks (migration secrets, image rev 4, skill/hook/context,
+usage/sizing), 2026-10-24: template `pt-experience-4` rebuilt from the final
+`setup.sh` (26 min 18 s); live smoke `e2e-2026-10-24T15-27-47.md` (R0 R1 R2 R3
+R7 R8 R9 R10 R12 R26 R28: 120 passed, 0 failed; box `e2e-int8fd0`, deleted).
+The full suite was not re-run on this commit.
 
 Beyond R1–R20: R26 met (E2E: the first window opens in the start repo's
-`/work` path); R28 `ptxp usage` built, default size the tier maximum; R22 not
+`/work` path); R28 met (E2E R28: `ptxp usage` equals `/v1/billing/usage`, default size the tier maximum, idle stop 60/30 min, `scale` shows the cost and refuses at a spend limit); R22 not
 yet run (`devflow-kortix.sh` needs the real migrated box); R21, R24, R27 are v1.1.
 
 | Piece | Status |

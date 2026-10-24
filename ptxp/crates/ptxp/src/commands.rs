@@ -45,12 +45,12 @@ pub fn instrument(ctx: Ctx) -> Ctx {
     }
 }
 
-fn silent(g: &Global) -> bool {
+pub(crate) fn silent(g: &Global) -> bool {
     g.output == Output::Json || g.quiet
 }
 
 /// Tables on stdout: colored only when stdout is a terminal.
-fn out_caps() -> ptxp_ui::Caps {
+pub(crate) fn out_caps() -> ptxp_ui::Caps {
     let c = *ptxp_ui::caps();
     if ptxp_term::raw::is_tty(1) {
         c
@@ -109,7 +109,7 @@ fn status_footer(list: &[DevBox]) -> String {
 }
 
 /// A rendered table ends its last row.
-fn nl(mut s: String) -> String {
+pub(crate) fn nl(mut s: String) -> String {
     if !s.is_empty() && !s.ends_with('\n') {
         s.push('\n');
     }
@@ -170,6 +170,7 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                 worktrees: a.worktrees,
                 hook: true,
                 skip_prod: a.skip_prod,
+                secrets: secret_level(a.secrets.as_deref(), a.skip_prod)?,
                 start: std::env::current_dir().ok(),
                 region: a.region.clone(),
                 ..Default::default()
@@ -191,10 +192,22 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Skill { action } => match action {
             SkillCmd::Print => out(skill::SKILL_MD)?,
             SkillCmd::Install => {
-                for p in skill::install_locally(&ptxp_api::paths::home())? {
-                    step_ok(g, "Skill", p.display().to_string(), None);
+                let r = skill::install_report(&ptxp_api::paths::home())?;
+                if g.output == Output::Json {
+                    json(&r)?;
+                } else {
+                    for p in &r.installed {
+                        step_ok(g, "Skill", p.display().to_string(), None);
+                    }
+                    for p in &r.removed {
+                        step_ok(g, "Removed", format!("{} (an older copy agents would list twice)", p.display()), None);
+                    }
+                    for p in &r.kept {
+                        step_ok(g, "Kept", format!("{} is not ptxp's: left alone", p.display()), None);
+                    }
                 }
             }
+            SkillCmd::Check { only } => return skill_check(g, *only),
             SkillCmd::Uninstall => {
                 let gone = skill::uninstall_locally(&ptxp_api::paths::home());
                 if gone.is_empty() {
@@ -261,6 +274,35 @@ fn repos(g: &Global, folder: &str, worktrees: bool) -> anyhow::Result<()> {
     }
     out(&nl(t.render(&out_caps())))?;
     Ok(())
+}
+
+/// `ptxp skill check`: the skill copies and, on a box, the agents' context
+/// wiring (the managed hook parses: a broken one stops Claude Code); and
+/// plaintext tokens in the agents' configs, by file and key, never a value.
+/// The first plain line is what `ptxp doctor` shows. Exit 1 when one fails.
+fn skill_check(g: &Global, only: Option<SkillCheckPart>) -> anyhow::Result<i32> {
+    use crate::skill_box as sb;
+    let home = ptxp_api::paths::home();
+    let on_box = std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists();
+    let mut f = Vec::new();
+    if only != Some(SkillCheckPart::Tokens) {
+        if on_box {
+            f.extend(sb::check_context(std::path::Path::new("/"), &home, std::time::SystemTime::now()));
+        } else {
+            // On the computer: only the skill copies (no context, no /etc files).
+            f.extend(sb::check_context(std::path::Path::new("/"), &home, std::time::SystemTime::now()).into_iter().filter(|x| x.what == "ptxp skill"));
+        }
+    }
+    if only != Some(SkillCheckPart::Context) {
+        f.extend(sb::check_tokens(&home));
+    }
+    let (ok, text) = sb::summary(&f);
+    if g.output == Output::Json {
+        json(&json!({ "ok": ok, "checks": f }))?;
+    } else {
+        out(&text)?;
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
@@ -380,7 +422,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         Command::Tabs { name } => tabs(g, name).await,
         Command::Fork { from, to } => fork(g, &from, &to).await,
         Command::Scale { n, from, yes } => scale(g, n, from, yes).await,
-        Command::Usage(a) => usage(g, a).await,
+        Command::Usage(a) => crate::usage::run(g, a).await,
         Command::Resize(a) => resize(g, a).await,
         Command::Stop { name } => {
             let c = ctx(g)?;
@@ -408,7 +450,10 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             step_ok(g, &b.name, "deleted (your home volume is untouched)", Some(t0.elapsed()));
             Ok(0)
         }
-        Command::Move { path, box_name, worktrees, no_env_files } => move_cmd(g, &path, box_name.as_deref(), worktrees, no_env_files).await,
+        Command::Move { path, box_name, worktrees, no_env_files, secrets, skip_prod } => {
+            let level = if no_env_files { None } else { Some(secret_level(secrets.as_deref(), skip_prod)?) };
+            move_cmd(g, &path, box_name.as_deref(), worktrees, level).await
+        }
         Command::MoveFile { path } => move_file(g, &path).await,
         Command::MoveSecret(a) => move_secret(g, a).await,
         Command::Exec { name, command } => exec_cmd(g, &name, &command).await,
@@ -472,7 +517,19 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Agent => {
-            ptxp_link::agent::run().await?;
+            // On a box only: the home's skill copies, the Codex/pi pointer
+            // blocks and the context link (never the computer's files).
+            if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
+                let r = crate::skill_box::refresh_home(&ptxp_api::paths::home());
+                eprintln!(
+                    "agents: skill {} current, {} old removed, {} pointer block(s) written{}",
+                    r.skill.installed.len(),
+                    r.skill.removed.len(),
+                    r.pointers.len(),
+                    if r.linked { ", ~/.pt/context.md linked" } else { "" }
+                );
+            }
+            ptxp_link::agent::run_with(Some(crate::context::opts())).await?;
             Ok(0)
         }
         _ => unreachable!("local commands run without the runtime"),
@@ -652,6 +709,7 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         link: policy,
         share_metrics: None,
         skip_prod: a.plan.skip_prod,
+        secrets: secret_level(a.plan.secrets.as_deref(), a.plan.skip_prod)?,
         start: std::env::current_dir().ok(),
         region: a.plan.region.clone(),
     };
@@ -766,7 +824,7 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
                 t?;
                 h?;
                 tk.set("booting");
-                let size = size_of(&a.size, spec::DEFAULT_SIZE);
+                let size = size_of(&a.size, crate::usage_size::resolve(&c, false).await);
                 let from_ref = if a.fresh { None } else { machine::create_from_reference(&c, &name, size).await? };
                 match from_ref {
                     Some(b) => b,
@@ -1005,22 +1063,21 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
     };
     let names: Vec<String> = (1..=n).map(|i| format!("{base}-{i}")).filter(|x| !have.contains(x)).collect();
     let skipped = n as usize - names.len();
+    let mut cost = Value::Null;
     if names.is_empty() {
         ui.note(&format!("{base}-1…{base}-{n} exist already"));
     } else {
-        // The guard rail: what these boxes cost while they run, before any exists.
-        // The org's rates from its last day (a quick read); the list rates when it is slow.
-        let day = ptxp_metrics::time::now_ms().saturating_sub(86_400_000);
-        let (u, lim) = tokio::join!(tokio::time::timeout(Duration::from_secs(6), ptxp_api::billing::usage(&c, Some(day))), ptxp_api::billing::limits(&c));
-        let rates = u.ok().and_then(|u| u.ok()).as_ref().map(ptxp_api::billing::rates_in).unwrap_or(ptxp_api::billing::FALLBACK);
-        let hourly = rates.hourly(size.cpu, size.ram_mb) * names.len() as f64;
-        let approx = if rates.measured { "≈" } else { "≈ (list rates)" };
-        let limit = lim.ok().and_then(|l| l.get("usage_limit_usd").and_then(|v| v.as_f64()).map(|x| (x, l.get("period_spend_usd").and_then(|v| v.as_f64()).unwrap_or(0.0))));
-        let lim_text = match limit {
-            Some((x, spent)) => format!(" · spend limit ${x:.2} (${spent:.2} spent)"),
-            None => " · no spend limit (pt billing limits)".into(),
-        };
-        ui.note(&format!("{} × {} {approx} ${hourly:.2}/h while running{lim_text}", names.len(), spec::size_text(size.cpu, size.ram_mb)));
+        // The guard rail: what these boxes cost while they run, before any exists (R28).
+        let guard = crate::usage::guard(&c, names.len(), size).await;
+        ui.note(&guard.line());
+        cost = json!({ "usd_per_hour": guard.usd_per_hour, "line": guard.line(), "rates": guard.rates });
+        for w in guard.warnings() {
+            ui.warn(&w);
+        }
+        if let Some(why) = guard.refusal() {
+            ui.finish();
+            return Err(crate::usage::refused(why));
+        }
         if !yes && g.output != Output::Json {
             let go = ui.pause(|| confirm(g, &format!("Create {}?", onboard::plural(names.len() as u64, "box")), true));
             if !go? {
@@ -1070,7 +1127,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
     if g.output == Output::Json {
         let mut rs = results.clone();
         rs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        json(&json!({ "ms": t0.elapsed().as_millis() as u64, "boxes": rs }))?;
+        json(&json!({ "ms": t0.elapsed().as_millis() as u64, "boxes": rs, "cost": cost }))?;
     }
     Ok(if ok == results.len() { 0 } else { 1 })
 }
@@ -1201,12 +1258,20 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool, no_env_files: bool) -> anyhow::Result<i32> {
+/// `--secrets` and `--skip-prod` as one level (a bad `--secrets` is a usage error).
+fn secret_level(secrets: Option<&str>, skip_prod: bool) -> anyhow::Result<ptxp_move::envclass::SecretLevel> {
+    ptxp_move::envclass::SecretLevel::from_flags(secrets, skip_prod).map_err(|e| CliError::new(e).code(2).into())
+}
+
+/// `secrets`: which repository secrets move (None: no env file, `--no-env-files`).
+async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool, secrets: Option<ptxp_move::envclass::SecretLevel>) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let root = ptxp_move::resolve_folder(path, &ptxp_api::paths::home());
     let mut plans = tokio::task::spawn_blocking(move || ptxp_move::repos::plan_folder(&root, worktrees)).await?;
-    if no_env_files {
-        plans.iter_mut().for_each(|p| p.env_files.clear());
+    match secrets {
+        None => plans.iter_mut().for_each(|p| p.no_env_files()),
+        Some(ptxp_move::envclass::SecretLevel::All) => {}
+        Some(l) => plans.iter_mut().for_each(|p| p.limit_secrets(l)),
     }
     if plans.is_empty() {
         return Err(CliError::new(format!("no git repositories under {path}")).code(2).into());
@@ -1235,6 +1300,8 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
         }
     }
     if !moved.is_empty() {
+        let ok: Vec<&ptxp_move::RepoPlan> = plans.iter().filter(|p| moved.iter().any(|m| m.from == p.path)).collect();
+        onboard::register_worktrees(&c, &b, &ok, &ui).await;
         let _ = ptxp_move::repos::rekey(&c, &b, &moved).await;
         if let Ok(vol) = ptxp_api::volumes::Volume::open(&c.client, &b.home_volume()).await {
             let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
@@ -1257,124 +1324,12 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
 
 async fn move_file(g: &Global, path: &str) -> anyhow::Result<i32> {
     let c = ctx(g)?;
-    let home = ptxp_api::paths::home();
-    let p = ptxp_move::resolve_folder(path, &home);
-    let rel = p.strip_prefix(&home).map_err(|_| CliError::new(format!("{path} is not under your home folder")).hint("ptxp local cp mac:… on the box copies anything else").code(2))?;
-    let data = std::fs::read(&p).with_context(|| p.display().to_string())?;
-    anyhow::ensure!(data.len() <= 100 << 20, "{path} is over 100 MB: move-file is for credentials and configs");
-    let dst = format!("/{}", rel.display());
-    let vol = ptxp_api::volumes::Volume::open(&c.client, &spec::home_volume()).await?;
-    let mut up = ptxp_api::volumes::Uploader::new();
-    up.bytes(ptxp_api::Bytes::from(data), &dst, 0o600);
-    vol.upload(up, Default::default(), &ptxp_ui::Quiet).await?;
-    // Ownership and the fresh commit on a running box.
-    if let Some(b) = boxes::find(&c, None).await?.filter(DevBox::is_running) {
-        setup::pull_home(&c, &b).await;
-        let _ = exec::exec(&c, &b, &format!("f=/home/dev{}; [ -e \"$f\" ] && chown dev:dev \"$f\" && chmod 600 \"$f\"; true", exec::sh_quote(&dst)), Duration::from_secs(20)).await;
-    }
+    let (dst, data) = crate::secrets::file_for_box(&ptxp_api::paths::home(), path)?;
+    crate::secrets::put_home_file(&c, &dst, data).await?;
     if g.output == Output::Json {
         json(&json!({ "path": format!("~{dst}"), "mode": "0600" }))?;
     }
     step_ok(g, "Moved", format!("~{dst} → your home volume (0600)"), None);
-    Ok(0)
-}
-
-async fn usage(g: &Global, a: UsageArgs) -> anyhow::Result<i32> {
-    use ptxp_api::billing;
-    let c = ctx(g)?;
-    let now = ptxp_metrics::time::now_ms();
-    let lim = billing::limits(&c).await.ok();
-    let period_start = lim.as_ref().and_then(|l| l.get("period_start").and_then(|v| v.as_str())).and_then(ptxp_metrics::time::parse_iso);
-    let since = match &a.since {
-        Some(s) => Some(ptxp_metrics::query::parse_since(s, now).ok_or_else(|| CliError::new(format!("--since {s:?}: 24h, 7d or a date")).code(2))?),
-        None => period_start,
-    };
-    let tk = Ui::new(silent(g), false, None).task("Reading your usage");
-    let (u, per, acct, tier, list) = tokio::join!(billing::usage(&c, since), billing::usage_by_box(&c, since), billing::account(&c), billing::tier(&c), boxes::list(&c));
-    tk.clear();
-    let u = u?;
-    let rates = billing::rates_in(&u);
-    let list = list.unwrap_or_default();
-    let ids: std::collections::HashMap<&str, &DevBox> = list.iter().map(|b| (b.id.as_str(), b)).collect();
-    let rows: Vec<Value> = per
-        .ok()
-        .and_then(|p| p.get("by_sandbox").and_then(|r| r.as_array()).cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| {
-            let id = r["sandbox_id"].as_str().unwrap_or("");
-            let name = ids.get(id).map(|b| b.name.as_str()).or_else(|| r["sandbox_name"].as_str().and_then(|n| n.strip_prefix(spec::BOX_PREFIX))).unwrap_or("");
-            a.box_name.as_deref().is_none_or(|w| w == name)
-        })
-        .collect();
-    let running: Vec<&DevBox> = list.iter().filter(|b| b.is_running()).collect();
-    let rate_now: f64 = running.iter().map(|b| rates.hourly(b.cpu, b.ram_mb)).sum();
-    let total = billing::total_in(&u);
-    let spent = lim.as_ref().and_then(|l| l.get("period_spend_usd").and_then(|v| v.as_f64()));
-    // The month: what this period spent so far, at its pace so far.
-    let projected = match (period_start, spent) {
-        (Some(p), Some(s)) if now > p => {
-            let days = (now - p) as f64 / 86_400_000.0;
-            Some(s / days.max(1.0 / 24.0) * 30.4)
-        }
-        _ => None,
-    };
-    let lines = billing::lines_in(&u);
-    if g.output == Output::Json {
-        json(&json!({
-            "since": u.get("since"),
-            "total_usd": total,
-            "by_kind": lines,
-            "by_box": rows,
-            "rates": rates,
-            "running_usd_per_hour": rate_now,
-            "period_spend_usd": spent,
-            "month_projected_usd": projected,
-            "limits": lim,
-            "balance_usd": acct.as_ref().ok().and_then(|x| x.get("balance_usd").cloned()),
-            "tier": tier.as_ref().ok().and_then(|t| t.get("currentTier").cloned()),
-        }))?;
-        return Ok(0);
-    }
-    let since_txt = u.get("since").and_then(|s| s.as_str()).map(|s| s.chars().take(10).collect::<String>()).unwrap_or_default();
-    let mut t = Table::new(["", "usd"]);
-    t.row([format!("since {since_txt}"), format!("${total:.2}")]);
-    for l in lines.iter().filter(|l| l.usd >= 0.005) {
-        t.row([format!("  {}", l.kind), format!("${:.2}", l.usd)]);
-    }
-    out(&nl(t.render(&out_caps())))?;
-    if !rows.is_empty() {
-        let mut bt = Table::new(["box", "usd", "cpu-h", "GB-h"]);
-        for r in &rows {
-            let id = r["sandbox_id"].as_str().unwrap_or("");
-            let name = ids.get(id).map(|b| b.name.clone()).or_else(|| r["sandbox_name"].as_str().map(|n| n.strip_prefix(spec::BOX_PREFIX).unwrap_or(n).to_string())).unwrap_or_else(|| id.to_string());
-            bt.row([name, format!("${:.2}", r["cost_usd"].as_f64().unwrap_or(0.0)), format!("{:.1}", r["cpu_hours"].as_f64().unwrap_or(0.0)), format!("{:.1}", r["ram_gb_hours"].as_f64().unwrap_or(0.0))]);
-        }
-        out("\n")?;
-        out(&nl(bt.render(&out_caps())))?;
-    }
-    let est = if rates.measured { "" } else { " (list rates: no usage to price from yet)" };
-    ptxp_ui::note(&format!("running now: {} at ${rate_now:.2}/h{est}", onboard::plural(running.len() as u64, "box")));
-    if let Some(p) = projected {
-        ptxp_ui::note(&format!("this month at this pace: ${p:.2}"));
-    }
-    let mut tail = Vec::new();
-    if let Some(b) = acct.as_ref().ok().and_then(|x| x.get("balance_usd").and_then(|v| v.as_f64())) {
-        tail.push(format!("credits ${b:.2}"));
-    }
-    match lim.as_ref().and_then(|l| l.get("usage_limit_usd").and_then(|v| v.as_f64())) {
-        Some(x) => tail.push(format!("spend limit ${x:.2}")),
-        None => tail.push("no spend limit".into()),
-    }
-    if let Ok(tr) = tier.as_ref() {
-        let cap = tr.pointer("/limits/maxCpu").and_then(|v| v.as_u64()).zip(tr.pointer("/limits/maxRamMb").and_then(|v| v.as_u64()));
-        let name = tr.get("currentTier").and_then(|v| v.as_str()).unwrap_or("?");
-        tail.push(match cap {
-            Some((cpu, ram)) => format!("tier {name} (a box up to {})", spec::size_text(cpu as u32, ram as u32)),
-            None => format!("tier {name}"),
-        });
-    }
-    ptxp_ui::note(&tail.join(" · "));
     Ok(0)
 }
 
@@ -1613,8 +1568,9 @@ fn info_line(v: &Value) -> String {
 
 /// What the box image carries (`ptxp image -o json`), from docs "The box image".
 pub const BAKED: &[&str] = &[
-    "ubuntu 26.04", "node 24", "bun", "pnpm", "go", "uv", "python 3", "rust", "build-essential", "clang", "cmake", "docker", "git", "git-lfs", "gh", "delta",
+    "ubuntu 26.04", "node 22", "bun 1.4.3", "pnpm (corepack, packageManager)", "go", "uv", "python 3", "rust", "build-essential", "clang", "cmake", "docker", "git", "git-lfs", "gh", "delta",
     "ripgrep", "fd", "fzf", "bat", "eza", "zoxide", "jq", "tmux", "zsh", "neovim", "aws", "postgresql-client", "redis-tools", "playwright deps", "claude", "codex", "opencode", "pi",
+    "cloudflared", "gitleaks", "dotenvx", "pt-postgres",
 ];
 
 async fn image_cmd(g: &Global, rebuild: bool) -> anyhow::Result<i32> {

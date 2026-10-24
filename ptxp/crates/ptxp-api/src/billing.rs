@@ -51,17 +51,48 @@ pub async fn usage_by_box(ctx: &Ctx, since_ms: Option<u64>) -> super::Result<Val
 
 /// `/v1/billing/limits`: the spend limit and this period's spend.
 pub async fn limits(ctx: &Ctx) -> super::Result<Value> {
-    ctx.client.get("/v1/billing/limits").timeout(Duration::from_secs(10)).send().await
+    ctx.client.get("/v1/billing/limits").timeout(Duration::from_secs(45)).send().await
 }
 
 /// `/v1/billing/account`: the credit balance (owner/admin).
 pub async fn account(ctx: &Ctx) -> super::Result<Value> {
-    ctx.client.get("/v1/billing/account").timeout(Duration::from_secs(10)).send().await
+    ctx.client.get("/v1/billing/account").timeout(Duration::from_secs(45)).send().await
 }
 
 /// `/v1/billing/tier` (owner/admin).
 pub async fn tier(ctx: &Ctx) -> super::Result<Value> {
-    ctx.client.get("/v1/billing/tier").timeout(Duration::from_secs(10)).send().await
+    ctx.client.get("/v1/billing/tier").timeout(Duration::from_secs(45)).send().await
+}
+
+/// `/v1/billing/usage?series=day|hour`: one point per non-empty bucket.
+pub async fn series(ctx: &Ctx, since_ms: Option<u64>, bucket: &str) -> super::Result<Value> {
+    ctx.client.get("/v1/billing/usage").query("series", bucket).query_opt("since_ms", since_ms).timeout(Duration::from_secs(90)).send().await
+}
+
+/// `/v1/billing/volume-usage`: volumes keep their own receipts (per UTC day).
+pub async fn volume_usage(ctx: &Ctx, since_ms: Option<u64>) -> super::Result<Value> {
+    ctx.client.get("/v1/billing/volume-usage").query_opt("since_ms", since_ms).query("limit", 1000).timeout(Duration::from_secs(60)).send().await
+}
+
+/// `/v1/auth/orgs/quota`: the plan caps every member may read (per box,
+/// the pool and what it uses now).
+pub async fn quota(ctx: &Ctx) -> super::Result<Value> {
+    ctx.client.get("/v1/auth/orgs/quota").timeout(Duration::from_secs(10)).send().await
+}
+
+/// The largest box in a `/v1/billing/tier` answer (`limits.maxCpu`, …).
+pub fn cap_from_tier(v: &Value) -> Option<super::spec::Size> {
+    size_of(v.get("limits")?)
+}
+
+/// The largest box in a `/v1/auth/orgs/quota` answer (`perSandbox`).
+pub fn cap_from_quota(v: &Value) -> Option<super::spec::Size> {
+    size_of(v.get("perSandbox")?)
+}
+
+fn size_of(l: &Value) -> Option<super::spec::Size> {
+    let n = |k: &str| l.get(k).and_then(|x| x.as_u64()).filter(|x| *x > 0);
+    Some(super::spec::Size { cpu: n("maxCpu")? as u32, ram_mb: n("maxRamMb")? as u32, disk_gb: n("maxDiskGb").unwrap_or(super::spec::DEFAULT_SIZE.disk_gb as u64) as u32 })
 }
 
 /// The rates in a `/v1/billing/usage` answer.
@@ -125,5 +156,17 @@ mod tests {
         assert!((l[2].usd - 1.0).abs() < 1e-9 && (l[3].usd - 0.5).abs() < 1e-9);
         assert!((total_in(&u) - 1.55401).abs() < 1e-9);
         assert_eq!(rates_in(&json!({})), FALLBACK);
+    }
+
+    /// Recorded from production (2026-10-24): an owner reads the tier, every
+    /// member the quota; either names the per-box cap.
+    #[test]
+    fn the_box_cap_comes_from_the_tier_or_the_quota() {
+        let tier = json!({"enabled":false,"managed":false,"currentTier":"ultra","limits":{"poolCpu":0,"poolRamMb":524288,"poolDiskGb":0,"maxCpu":16,"maxRamMb":32768,"maxDiskGb":100,"inflight":100,"templates":1000}});
+        let quota = json!({"tier":"t2","sandboxes":{"used":3,"cap":64},"perSandbox":{"maxCpu":8,"maxRamMb":16384,"maxDiskGb":50},"pool":{"cpu":{"used":4,"cap":128},"ramMb":{"used":8192,"cap":262144},"diskGb":{"used":40,"cap":2000}}});
+        assert_eq!(cap_from_tier(&tier), Some(crate::spec::Size { cpu: 16, ram_mb: 32768, disk_gb: 100 }));
+        assert_eq!(cap_from_quota(&quota), Some(crate::spec::Size { cpu: 8, ram_mb: 16384, disk_gb: 50 }));
+        assert_eq!(cap_from_tier(&json!({"error":"owner/admin only","code":"forbidden"})), None);
+        assert_eq!(cap_from_quota(&json!({"perSandbox":{"maxCpu":0,"maxRamMb":0}})), None);
     }
 }
