@@ -157,6 +157,12 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
+  // LEAST-LOADED next. A host runs its builds one at a time and reports the
+  // queued ones as in_progress before they start. Ordered by heartbeat alone,
+  // builds piled onto one host while others sat idle.
+  // PROD 2026-10-24: one eu-west host took 8 builds in a row from 18:06. Each
+  // waited behind the one before it, and Kortix's dev release-gate build sat
+  // 73 min before it started. Kortix dev sessions waited 12 min each for it.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
       SELECT id, region FROM hosts
@@ -165,7 +171,12 @@ export async function pickHealthyBuildHost(
          AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
          ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
          AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
+       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC,
+                (SELECT count(*) FROM host_commands hc
+                  WHERE hc.host_id = hosts.id
+                    AND hc.status IN ('pending', 'in_progress')
+                    AND hc.op IN ${BUILD_PRODUCING_OPS_SQL}) ASC,
+                last_heartbeat DESC
        LIMIT 1`);
     return (rows as any[])[0] ?? null;
   };
