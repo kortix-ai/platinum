@@ -79,8 +79,8 @@ sessions; mentions, not exact invocations): `pnpm worktree create` 1.6k,
 | M7 | `.kortix-worktree.json` is ignored but not "config-like", so the move drops it | `pnpm test` in a moved worktree takes the primary's ports (AGENTS.md rule 5), branch guard off | covered by M6 re-registration |
 | M8 | pnpm store `~/Library/pnpm/store`; on Linux the default is `~/.local/share/pnpm/store` = the FUSE home | slow installs, no hardlinks to `/work`, cross-box writes | `/etc/pt-experience/env.sh`: `PNPM_STORE_DIR=/work/.cache/pnpm-store` (or `store-dir` in `/etc/npmrc`) |
 | M9 | `scripts/dev-local.sh`: `open -a Docker` on Darwin; Docker Desktop VM | on the box no daemon → "start Docker Desktop" | box setup starts dockerd (spec) and adds `dev` to group `docker`; doctor checks `docker info` as dev |
-| M10 | platinum dev DB = Homebrew `postgresql@15` via launchd on `127.0.0.1:5432` | nothing listens on the box; `bun run dev`/`db:migrate` fail | onboarding detects loopback `DATABASE_URL` and starts `postgres:16` in Docker with `--restart unless-stopped`, volume on `/work/.data/pg`, role/db/password from the URL (env, never argv); `db:migrate` rebuilds the schema. Local data (dbs `platinum`, `veyris`, test dbs) is listed in the plan, not moved |
-| M11 | Supabase `kortix-local` data lives in Docker Desktop volumes | fresh box: empty DB, no `kortix` schema; `pnpm worktree start` (shared mode) dies | onboarding (or first `pnpm dev`) runs prereqs + `pnpm --filter @kortix/db migrate:local` against the local Supabase DB |
+| M10 | platinum dev DB = Homebrew `postgresql@15` via launchd on `127.0.0.1:5432` | nothing listens on the box; `bun run dev`/`db:migrate` fail | **done**: the plan marks a moved `.env.local` with a loopback `DATABASE_URL` (`RepoPlan::prepare`: `postgres:apps/api/.env.local`); after the moves a background job runs `pt-postgres up --env-file …` (`postgres:16`, `--restart unless-stopped`, data on `/work/.data/pg-<port>`, credentials through docker's env) and the folder's `bun run db:migrate`, logged to `/tmp/ptxp-prepare.log`. Local data (dbs `platinum`, `veyris`, test dbs) is not moved |
+| M11 | Supabase `kortix-local` data lives in Docker Desktop volumes | fresh box: empty DB, no `kortix` schema: the first `supabase start` itself fails (PostgREST 503 `schema "kortix" does not exist`, then it stops its containers), so `pnpm dev` and `pnpm worktree start` die | **done**: same job, for a repo with `supabase/config.toml` and `@kortix/db`'s `migrate:local`: `pnpm install --frozen-lockfile`, `supabase start --ignore-health-check`, `psql -f packages/db/scripts/test-prereqs.sql`, `pnpm --filter @kortix/db migrate:local` against the stack's `DB_URL`, `supabase stop` (data stays in Docker's volumes; `pnpm dev` then starts it healthy) |
 | M12 | Keychain: `dotenvx`/`DOTENVX_ARMOR_TOKEN`, `dotenvx-armor-automation-token`, 180 services incl. `kortix/*`, `platinum-cli`; `~/.zshrc` `cloudflare-env()` uses `security` + `pbpaste`; company `kc` uses `security` | functions and scripts fail on the box | a box `security` shim (`find-generic-password -s S [-a A] -w`) that asks the Mac over the link (`ptxp local keychain get`) under an allowlist the plan sets (default empty; `*_PROD*`, `dotenvx*` hard-denied); `ptxp doctor` lists rc functions that call `security` |
 | M13 | `pbcopy` (platinum `env.sh keys`) | falls back to `wl-copy`/`xclip`, both absent | `pbcopy`/`pbpaste` shims over OSC 52 / the link clipboard |
 | M14 | Homebrew CLIs: `supabase` 2.75.0 on PATH (pin is 2.116.0), `dotenvx` 2.14.0, `psql`, `gitleaks`, `stripe`, `cloudflared` | missing on the box | image: cloudflared, gitleaks; on demand: stripe; Supabase comes from `node_modules` (JS dist, pinned) |
@@ -104,13 +104,50 @@ sessions; mentions, not exact invocations): `pnpm worktree create` 1.6k,
 | all | GitHub (`gh auth token`), Claude/Codex logins, git identity | spec kinds | spec kinds |
 
 Where the keys live on the box: the canonical copy goes to the home volume at
-`~/.pt/secrets/<owner>/<repo>/<path>` (dir 0700, file 0600, shared by every
+`~/.pt/secrets/<path under /work>` (dir 0700, file 0600, shared by every
 box); the repo file (`/work/suna/apps/api/.env.keys`) is a symlink to it.
 dotenvx, `check-blocked-terms.sh` (reads the primary's `apps/api/.env.keys`)
 and `infra/env.sh -fk` find them by their usual path. No key is exported into
-the environment of every shell. This matches the Mac: suna worktrees do not
-get keys either (3 of 65 have a copied `.env.keys`); the commit guard uses the
-primary's.
+the environment of every shell.
+
+**New suna worktrees (round 1, S12; box-side accommodation, suna unchanged).**
+On the Mac a new worktree has no `.env.keys` either, and its API and web
+still decrypt: the worktree CLI passes `SUNA_{API,WEB}_DOTENV_PRIVATE_KEY{,_DEV,_STAGING}`
+from its environment (`scripts/worktree/lib/launch-env.ts`) and dotenvx falls
+back to Armor. A box has no Armor, so `pnpm worktree start` died on
+`PLATINUM_INFERENCE_URL Must be a valid HTTP(S) URL` (values left encrypted).
+Choice: not an export into every shell (any agent's `env` dump, crash
+report or child would carry the keys), not links into each worktree (the
+CLI has no hook for it, and suna's tracked `.githooks` cannot take a
+`post-checkout` without dirtying the repo). Box setup writes
+`/opt/pt/bin/pnpm` (ahead of corepack's on PATH): it execs the real pnpm,
+and only for `pnpm worktree …` inside a checkout whose primary has
+`scripts/worktree/lib/launch-env.ts` it reads the primary's moved
+`apps/{api,web}/.env.keys` and exports those `SUNA_*` variables for that
+command and the stack it starts (only keys the files hold: staging only when
+approved, production never under `--secrets dev`). `PTXP_WORKTREE_KEYS=0`
+turns it off.
+
+**platinum's dev key (round 1, P03): done.** `ptxp_move::armor`: a folder
+with tracked dotenvx profiles (`DOTENV_PUBLIC_KEY_<LANE>` inside) and no
+`.env.keys` is planned as `<folder>/.env.keys` with one key per lane, classed
+by lane, so `--secrets dev` keeps `DOTENV_PRIVATE_KEY_DEV` only. At move time
+each kept key is pulled alone: the profile copied into a fresh 0700 temp dir,
+the repo's own `node_modules/.bin/dotenvx armor pull -f .env.dev` there
+(output discarded, 60 s cap; `--team` is not needed, the login's team is
+used), the one line read in-process, the dir removed. Verified on the Mac
+(2026-10-24): the pull writes only `DOTENV_PRIVATE_KEY_DEV`. Armor's login is
+read from `$HOME` (`~/Library/Preferences/dotenvx`): under a fixture home set
+`PTXP_ARMOR_HOME` to the real one; `PTXP_NO_ARMOR=1` plans no pull.
+
+**platinum's dev-lane files (round 1, P06/P07): done.** `apps/api/.env.local`
+is `bun run env:pull dev` output: its first line is `# generated by
+infra/env.sh pull dev` and all 40 key names are in `apps/api/.env.dev`. The
+classifier now takes such a file (and a dev-named one, `.env.dev.local`) as
+the dev lane: its `DATABASE_URL`, tokens and keys move with `--secrets dev`.
+`PT_PRODUCTION` is a lane switch, not production access. suna's
+`apps/api/.env.local` (11 keys not in its `.env.dev`: the Cloudflare global
+key, Supabase management token, legacy sources) keeps its credentials held.
 
 ### What does not move by default
 
@@ -153,14 +190,22 @@ moved filtered (held keys removed) and the plan names the held keys.
 | cloudflared | `pnpm dev` hard-requires with the Platinum provider | — | — | no | **bake** |
 | gitleaks | — | pre-commit | — | no | **bake** |
 | stripe | optional | — | — | no | on demand |
-| agent-browser 0.38.1 + Chromium | browser verification | — | — | Chromium libs only | install with onboarding |
-| kortix CLI | builds its own | — | `kortix validate` | no | Linux build to `/opt/pt/bin` |
+| agent-browser 0.38.1 + Chromium | browser verification | — | — | Chromium libs only | onboarding: `npm i -g agent-browser@<the Mac's version>` + `agent-browser install` when the Mac has it or a repo has `agent-browser.json` |
+| kortix CLI | builds its own | — | `kortix validate` | no | **done**: onboarding / `ptxp move` install suna's release `kortix-linux-<arch>` (SHA256SUMS checked; the Mac's version, else latest) into `/opt/pt/bin` when the Mac has a kortix CLI or a moved repo has `kortix.yaml` (`ptxp_move::tools`) |
 | python3, jq, gh, git-lfs | yes | yes (`infra/ci` unittest) | jq | yes | ok (global `filter.lfs.required=true`) |
 
-Version pins live outside the repos: onboarding writes `/work/mise.toml`
-(`node = "22"`, `bun = "1.4.3"`), which mise applies to every checkout and
-worktree under `/work` without touching a tracked file. None of the repos
-ignores `mise.local.toml`, so a per-repo file would dirty `git status`.
+Version pins live outside the tracked files: the image's `/etc/mise/config.toml`
+(`node = "22"`, `bun = "1.4.3"`) applies to every checkout. **bun for
+platinum (round 1, P13): 1.4.2.** On the box, bun 1.4.3's `fetch` to a closed
+port reports `code: "ECONNREFUSED"`, 1.4.2's `"ConnectionRefused"`, and
+`apps/api/src/hostAgentRestartRetry.test.ts` pins the latter (28/28 pass on
+1.4.2, 2 fail on 1.4.3; `api-unit` exited 123). platinum's CI pins 1.4.2. So
+the plan reads each repo's CI pin (`ci_bun_pin`: the most frequent exact
+`bun-version:` in `.github/workflows`) and, when it is not the box's, the
+restore writes `mise.local.toml` (`[tools] bun = "1.4.2"`) and lists
+`/mise.local.toml` in `.git/info/exclude` (no tracked file, `git status`
+clean), then `mise install`. A worktree moved with the repo gets it too; a
+new `git worktree add` of platinum does not (copy `mise.local.toml` into it).
 
 ## 5. Parity checklist
 
@@ -224,22 +269,50 @@ fail on such a box by design.
 ## 6. Required PTXP changes, ranked
 
 1. **Secret classifier for repo env files** (`ptxp-move` `repos.rs::keeps_ignored`, `migrate.ts::KEEP_IGNORED`). Today every ignored `.env*` moves raw: suna's `.env.keys` (with `_PROD`), `.vercel/.env.production.local`, `company/.env` (Armor token, live keys) would land on the shared home. Implement section 3: key-filtered `.env.keys`, held lanes, per-key filtering, the plan lists every held item.
-2. **dotenvx dev-key kind** (`kinds.rs`): suna keys from `.env.keys` (local + dev), platinum dev key via a per-file Armor pull in a temp dir; write to `~/.pt/secrets/…` 0600 + symlink; box env `PT_ENV_NO_ARMOR=1`. Staging only with `--allow staging-keys`; prod and the Armor token never.
+2. **dotenvx dev-key kind** (done: `ptxp_move::armor` for Armor-only repos; suna's `.env.keys` through the classifier): suna keys from `.env.keys` (local + dev), platinum dev key via a per-file Armor pull in a temp dir; write to `~/.pt/secrets/…` 0600 + symlink; box env `PT_ENV_NO_ARMOR=1`. Staging only with `--allow staging-keys`; prod and the Armor token never.
 3. **Box image** (`ptxp/image/setup.sh`): node 22 (not 24) or `/work/mise.toml`; pnpm via corepack (drop `pnpm = "latest"`); bun pinned 1.4.3 (drop `latest`); bake cloudflared + gitleaks; `PNPM_STORE_DIR=/work/.cache/pnpm-store`; `KORTIX_HOME=/work/.kortix`; `$HOME/.local/bin` after `/opt/pt` on PATH; inotify + nofile limits; `dev` in group `docker`; `pbcopy`/`pbpaste` and `security` shims.
 4. **Home move portability** (`portable.rs`, `home.rs`): skip Mach-O and binary trees (M1), skip `~/.docker` (M2), skip `~/.kortix/worktrees` and kortix CLI secrets (M6), drop every `safe.directory` (M5).
 5. **Repo-local git config carry** (`repos.rs` restore script): filtered `.git/config` with path rewrite (M3, M4), then each repo's hook installer.
 6. **suna worktree re-registration** (M6, M7): after the move, `pnpm worktree create --name <slug> --branch <branch> --no-start --yes` per `suna-<slug>`; move only the 30-day-active ones (71 of 84 touched in 30 days; 8 prunable).
-7. **Local services** (onboarding + migration prompt): Postgres for platinum (M10), Supabase schema for suna (M11), first `supabase start` image pull in the background.
+7. **Local services** (done: `repos::prepare_script` after the moves): Postgres for platinum (M10), Supabase schema for suna (M11), first `supabase start` image pull in the background.
 8. **Migration prompt** (`ptxp/prompts/migrate.md`): name the held secrets and why; detect launchd/brew services and Docker Desktop contexts; propose `/work/mise.toml`; run `verify/experience/devflow-kortix.sh` as each repo's quick check (`--only <repo>`); keep `scripts/kc` and mobile/desktop on the Mac.
 9. **`ptxp doctor`**: B02, B06, B07, B08, B09, B12, and rc functions that call `security`.
 10. **Keychain bridge** (`ptxp-link`): `ptxp local keychain get <service> [account]` behind an allowlist, so `security`-based helpers work with no secret at rest.
+
+## Round 1 (2026-10-24): what failed and what changed
+
+`devflow-kortix.sh` on box `kortix-v1` after `ptxp onboard --secrets dev`:
+101 pass, 10 fail. Root causes and fixes (all in `ptxp/`; the author's repos
+unchanged):
+
+| Check | Cause | Fix |
+|---|---|---|
+| onboard (platinum, company: `cloning failed (exit 128)`, `hosts.yml: permission denied`) | the repo moves' box-side clone ran next to the home upload; the uploaded gh login was root's 0600 until the pull + chown after `tokio::join!` | `onboard::run`: the home is pulled and chowned as soon as both the box and the upload are done, and each repo's clone/rebuild waits for that (`move_repo_after`); packing and uploading the stage still overlap |
+| S10 | M11 | the prepare job (M11 above) |
+| S12 | no dev keys for a new worktree | `/opt/pt/bin/pnpm` (section 3) |
+| P03, P04 | platinum's dev key is in Armor only | `ptxp_move::armor` (section 3) |
+| P06, P07 | dev-lane `.env.local` held; no dev Postgres | classifier lane rules (section 3) and the prepare job (M10) |
+| P13 | bun 1.4.3 vs platinum's 1.4.2 | CI bun pin (section 4) |
+| C02 | no Linux kortix CLI | `ptxp_move::tools` (section 4) |
+| C04 `github-auth-realgit` | the image's `env.sh` set PATH whole in every zsh (zshenv), so the test's `PATH="$stub/bin:…" zsh -c` lost its stub `gh` | `/etc/pt-experience/path.sh`: only missing box folders, in front of the first system folder (box setup rewrites env.sh's PATH line; no rebuild) |
+| P13 (after the bun pin) | `sdk-py`: the system python3 has no pytest/httpx (Ubuntu's python is externally managed; the Mac's pyenv python has them); `cli`: `packages/cli` never installed (its own `bun.lock`; the Mac has its `node_modules`) | box setup installs `python3-pytest python3-httpx` in the background when missing; the prepare job installs every tracked lockfile's folder that has `node_modules` on the Mac (`install:<dir>`, before the services). bun 1.4.2 still refuses `packages/cli`'s `file:../sdk-ts` dependency in a frozen install ("unsafe folder path"), but the suite passes |
+| C04 `validate`, `negative-ponytail`, `negative-validator`, `bun-scripts-lib` (7 tests) | the same failures on the Mac at company `15d43413` (`kortix.yaml: software-factory-pentest-agency … must be enabled`, a disallowed model in `security/kortix.yaml`; the fallback-quarantine and company-suites tests) | none in PTXP: company's own state at that SHA |
+
+Re-run on `kortix-v1` with the fixed build (box setup re-run, platinum and
+suna re-moved with `--secrets dev`, suna's local Supabase wiped first so its
+schema came from the prepare job): base + suna 67 pass, 0 fail (S10 and S12
+all pass; WARN B04 agent-browser absent under the driver's PATH, WARN S01
+`pnpm dev` rewrites the tracked `content-timestamps.json`); platinum all pass
+including P03, P04, P06, P07 and P13 (`bun tests/test.ts run offline` exit 0);
+company C01–C03, C05, C06 pass (`kortix` v0.14.8 installed; `kortix validate`
+passes), C04 fails only on the suites that fail on the Mac at the same SHA.
+Not re-run: a fresh `ptxp onboard` of all three (the onboard gating fix is
+covered by unit tests and the live E2E onboarding, 230 passed).
 
 ## Unverified
 
 - pnpm 8.11 `ignore-scripts=true` skipping the root `prepare` is inferred from
   pnpm's documented behavior and the Mac's absolute hooksPath; S02/S03 prove it on the box.
-- `dotenvx armor pull -f .env.dev` writing only the DEV key into a temp
-  `.env.keys` (dotenvx 2.x) is not yet run.
 - Whether dotenvx 2.x on a box without a secret service stores an Armor login
   in plaintext: not tested; do not run `dotenvx armor login` on a box.
 - `pnpm test -- --id ACC-4` on a fresh box: the runner starts its own stack; first-run time unknown.

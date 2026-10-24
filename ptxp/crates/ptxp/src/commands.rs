@@ -1313,6 +1313,15 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
     }
     if !moved.is_empty() {
         let ok: Vec<&ptxp_move::RepoPlan> = plans.iter().filter(|p| moved.iter().any(|m| m.from == p.path)).collect();
+        // The CLIs a moved repo needs (company: kortix), unless the box has them.
+        let tools: Vec<_> = ptxp_move::tools::for_box(&ptxp_api::paths::home(), &ok).into_iter().filter(|t| t.why != "on this computer").collect();
+        if !tools.is_empty() {
+            let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+            let script = onboard::cli_install_script(&[], &tools);
+            if ptxp_api::exec::spawn(&c, &b, &script, std::time::Duration::from_secs(1800)).await.is_ok() {
+                ui.note(&format!("{} installing in the background", names.join(", ")));
+            }
+        }
         onboard::register_worktrees(&c, &b, &ok, &ui).await;
         let _ = ptxp_move::repos::rekey(&c, &b, &moved).await;
         if let Ok(vol) = ptxp_api::volumes::Volume::open(&c.client, &b.home_volume()).await {

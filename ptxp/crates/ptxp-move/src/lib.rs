@@ -18,6 +18,7 @@ pub use kinds::{Found, HistoryWindow, Kind, KindId};
 pub use repos::RepoPlan;
 
 pub mod agents;
+pub mod armor;
 pub mod collect;
 pub mod envclass;
 pub mod home;
@@ -26,6 +27,7 @@ pub mod manifest;
 pub mod portable;
 pub mod repos;
 pub mod scan;
+pub mod tools;
 
 mod git;
 mod sys;

@@ -104,6 +104,9 @@ pub struct Plan {
     pub skip_prod: bool,
     /// Which repository secrets move: `all`, `dev+staging`, `dev`.
     pub secrets: SecretLevel,
+    /// Developer CLIs the box gets as Linux builds (kortix, agent-browser).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ptxp_move::tools::BoxTool>,
 }
 
 impl Plan {
@@ -248,6 +251,7 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
     } else {
         Some(opts.repos.join(","))
     };
+    let tools = ptxp_move::tools::for_box(&h, &repos.iter().filter(|r| r.selected).map(|r| &r.plan).collect::<Vec<_>>());
     let start_repo = repos.first().filter(|r| r.reason == HERE).map(|r| r.plan.dest.clone());
     let first_dir = opts.start.as_deref().and_then(|d| ptxp_term::box_dir(d, &h)).filter(|_| start_repo.is_some());
     let mut link = opts.link.clone().unwrap_or_else(default_link);
@@ -276,6 +280,7 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
         first_dir,
         skip_prod: secret_level(opts) != SecretLevel::All,
         secrets: secret_level(opts),
+        tools,
     }
 }
 
@@ -433,6 +438,10 @@ pub fn plan_lines(p: &Plan, caps: &ptxp_ui::Caps, agent: Option<&Agent>, share: 
                 l.push(sub(if prod { t(Tone::Warn, &line) } else { t(Tone::Dim, &line) }));
             }
         }
+    }
+    if !p.tools.is_empty() {
+        let names: Vec<String> = p.tools.iter().map(|t| format!("{}{}", t.name, t.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default())).collect();
+        l.push(row("Tools", format!("{} {}", names.join(", "), t(Tone::Dim, "(Linux builds, in the background)"))));
     }
     let region = match (&p.region, p.region_auto) {
         (Some(r), true) => format!("{r} (nearest)"),
@@ -747,8 +756,15 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
 
     let (ti, th, tkey) = (ui.task("Box image"), ui.task("Moving your home"), ui.task("Box key"));
     let name = plan.box_name.clone();
+    // The box once set up, the home once uploaded, and the home once pulled
+    // and dev's: repos clone only after that (a private clone reads the
+    // uploaded gh login), while their stages pack and upload at once.
+    let (box_tx, box_rx) = tokio::sync::watch::channel::<Option<DevBox>>(None);
+    let (up_tx, up_rx) = tokio::sync::watch::channel(false);
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
     // The box: image, boot, setup. Then its repos, while the home may still be uploading.
     let the_box = async {
+        let box_tx = box_tx;
         let r = boxes::ensure_template(ctx, &crate::image::template_spec(), false, &ti).await;
         match &r {
             Ok(()) => ti.ok(Some(spec::TEMPLATE)),
@@ -764,19 +780,24 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         let rep = if fresh { setup::setup_new_box(ctx, &b, &ts, true).await } else { setup::setup_box_with(ctx, &b, &ts, true).await }.inspect_err(|e| ts.fail(&short(e)))?;
         ts.ok(Some(&format!("{} · ptxp {}", rep.arch, if rep.binary_current { "current" } else { "installed" })));
         ph.add("box setup", ts.ms(), None);
+        box_tx.send_replace(Some(b.clone()));
         // The CLIs of moved logins the image does not carry: in the background.
-        let clis = cli_installs(&chosen);
+        let mut clis = cli_installs(&chosen);
+        clis.extend(plan.tools.iter().map(|t| t.name));
         if !clis.is_empty() {
-            match ptxp_api::exec::spawn(ctx, &b, &cli_install_script(&clis), Duration::from_secs(1800)).await {
+            match ptxp_api::exec::spawn(ctx, &b, &cli_install_script(&clis, &plan.tools), Duration::from_secs(1800)).await {
                 Ok(_) => ui.note(&format!("{} installing in the background (ptxp doctor shows when it is done)", clis.join(", "))),
                 Err(e) => ui.warn(&format!("{} did not start installing: {}", clis.join(", "), short(&e.into()))),
             }
         }
-        let repos = move_repos(ctx, &b, plan, ui, &ph).await;
+        let repos = move_repos(ctx, &b, plan, ui, &ph, ready_rx).await;
         anyhow::Ok((b, repos))
     };
     let up = async {
+        let up_tx = up_tx;
         let r = ptxp_move::home::migrate(ctx, &chosen, window, &th).await;
+        // Failed or not: whatever arrived is handed to dev (the run fails on it after).
+        up_tx.send_replace(true);
         match &r {
             Ok(h) => {
                 let files: u64 = h.kinds.iter().map(|k| k.files).sum();
@@ -797,20 +818,28 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         ph.add("box key", tkey.ms(), None);
         r
     };
-    let (bx, homed, keyed) = tokio::join!(the_box, up, key);
-    let home_result = homed?;
-    keyed?;
-    let (b, repos) = bx?;
-
     // What was uploaded after the box mounted the home: visible, and dev's;
     // then the Codex/pi pointer blocks, written into the user's files now
     // that they are there (box setup held them back: skill_box::HOME_PENDING).
-    let to = ui.task("Your home on the box");
-    setup::pull_home(ctx, &b).await;
-    let script = format!("{}\n{}", crate::image::own_uploaded_script(), crate::skill_box::release_script());
-    let _ = ptxp_api::exec::exec(ctx, &b, &script, Duration::from_secs(80)).await;
-    to.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
-    ph.add("own home", to.ms(), None);
+    // Then the repos' box side may start.
+    let own = async {
+        let ready_tx = ready_tx;
+        let (mut box_rx, mut up_rx) = (box_rx, up_rx);
+        let Ok(b) = box_rx.wait_for(Option::is_some).await.map(|b| b.clone()) else { return };
+        let Some(b) = b else { return };
+        let _ = up_rx.wait_for(|d| *d).await;
+        let to = ui.task("Your home on the box");
+        setup::pull_home(ctx, &b).await;
+        let script = format!("{}\n{}", crate::image::own_uploaded_script(), crate::skill_box::release_script());
+        let _ = ptxp_api::exec::exec(ctx, &b, &script, Duration::from_secs(80)).await;
+        to.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
+        ph.add("own home", to.ms(), None);
+        ready_tx.send_replace(true);
+    };
+    let (bx, homed, keyed, ()) = tokio::join!(the_box, up, key, own);
+    let home_result = homed?;
+    keyed?;
+    let (b, repos) = bx?;
 
     let moved: Vec<Moved> = plan.moving().iter().filter(|p| repos.iter().any(|r| r.ok && r.name == p.name)).map(|p| Moved { from: p.path.clone(), to: p.dest.clone() }).collect();
     if !moved.is_empty() {
@@ -857,7 +886,7 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
 
 /// Repos onto `b`, two at a time: the one `ptxp` started in first, then the
 /// largest (most of a move is box-side: a clone, a restore), each its own line.
-async fn move_repos(ctx: &Ctx, b: &DevBox, plan: &Plan, ui: &Ui, ph: &Phases) -> Vec<RepoOutcome> {
+async fn move_repos(ctx: &Ctx, b: &DevBox, plan: &Plan, ui: &Ui, ph: &Phases, home_ready: tokio::sync::watch::Receiver<bool>) -> Vec<RepoOutcome> {
     use futures_util::StreamExt;
     let mut order: Vec<&RepoPlan> = plan.moving();
     let first = plan.start_repo.clone();
@@ -865,9 +894,13 @@ async fn move_repos(ctx: &Ctx, b: &DevBox, plan: &Plan, ui: &Ui, ph: &Phases) ->
     order.sort_by_key(|p| (Some(&p.dest) != first.as_ref(), p.worktree_of.is_some(), std::cmp::Reverse(p.bytes)));
     let one = |p: &'_ RepoPlan| {
         let p = p.clone();
+        let mut ready = home_ready.clone();
         async move {
             let tr = ui.task(p.name.clone());
-            match ptxp_move::repos::move_repo(ctx, b, &p, &tr).await {
+            let gate = async move {
+                let _ = ready.wait_for(|r| *r).await;
+            };
+            match ptxp_move::repos::move_repo_after(ctx, b, &p, &tr, gate).await {
                 Ok(r) if r.result.ok() => {
                     tr.ok(Some(&format!("{} · {}", r.dest, p.branch)));
                     ph.add(&format!("move repo {}", p.name), tr.ms(), Some(serde_json::json!({ "dest": r.dest, "staged_bytes": r.staged_bytes, "stage_ms": r.stage_ms, "restore_ms": r.restore_ms })));
@@ -902,14 +935,26 @@ async fn move_repos(ctx: &Ctx, b: &DevBox, plan: &Plan, ui: &Ui, ph: &Phases) ->
     out
 }
 
-/// Moved worktrees of a repo with kortix's worktree CLI (suna), registered
-/// with it on the box in the background: each `pnpm worktree create` installs.
+/// After repos moved, on the box in the background as dev, one job: their
+/// local services (suna's Supabase schema, platinum's dev Postgres:
+/// [`ptxp_move::repos::prepare_script`]), then moved worktrees registered
+/// with kortix's worktree CLI (each `pnpm worktree create` installs).
 pub async fn register_worktrees(ctx: &Ctx, b: &DevBox, moved: &[&RepoPlan], ui: &Ui) {
-    let Some(s) = ptxp_move::repos::worktree_register_script(moved) else { return };
+    let prep = ptxp_move::repos::prepare_script(moved);
+    let wt = ptxp_move::repos::worktree_register_script(moved);
+    if prep.is_none() && wt.is_none() {
+        return;
+    }
+    let s = format!("{}{}", prep.as_deref().unwrap_or(""), wt.as_deref().unwrap_or(""));
     let script = format!("setsid {} >/dev/null 2>&1 </dev/null &\nsleep 0.1\n", ptxp_api::exec::as_dev(&s));
+    let what = match (&prep, &wt) {
+        (Some(_), Some(_)) => format!("local services and worktrees setting up in the background ({}, {})", ptxp_move::repos::PREPARE_LOG, ptxp_move::repos::WORKTREE_LOG),
+        (Some(_), None) => format!("local services setting up in the background ({})", ptxp_move::repos::PREPARE_LOG),
+        _ => format!("worktrees registering with pnpm worktree in the background ({})", ptxp_move::repos::WORKTREE_LOG),
+    };
     match ptxp_api::exec::spawn(ctx, b, &script, Duration::from_secs(3 * 3600)).await {
-        Ok(_) => ui.note(&format!("worktrees registering with pnpm worktree in the background ({})", ptxp_move::repos::WORKTREE_LOG)),
-        Err(e) => ui.warn(&format!("worktrees not registered with pnpm worktree: {}", short(&e.into()))),
+        Ok(_) => ui.note(&what),
+        Err(e) => ui.warn(&format!("{what}: did not start: {}", short(&e.into()))),
     }
 }
 
@@ -941,7 +986,7 @@ fn tilde(p: &Path) -> String {
 /// As dev, a managed process: npm CLIs, Supabase's release binary (its npm
 /// package refuses a global install), gcloud; `/tmp/ptxp-clis.running`
 /// while it runs (doctor says "still installing").
-pub fn cli_install_script(clis: &[&str]) -> String {
+pub fn cli_install_script(clis: &[&str], tools: &[ptxp_move::tools::BoxTool]) -> String {
     let npm: Vec<&str> = clis.iter().copied().filter(|c| matches!(*c, "vercel" | "wrangler")).collect();
     let mut s = String::from("touch /tmp/ptxp-clis.running\n");
     if !npm.is_empty() {
@@ -953,6 +998,7 @@ pub fn cli_install_script(clis: &[&str]) -> String {
     if clis.contains(&"gcloud") {
         s.push_str("[ -x /opt/pt/google-cloud-sdk/bin/gcloud ] || (curl -fsSL https://sdk.cloud.google.com | bash -s -- --disable-prompts --install-dir=/opt/pt >>/tmp/ptxp-clis.log 2>&1); ln -sf /opt/pt/google-cloud-sdk/bin/gcloud /opt/pt/npm/bin/gcloud\n");
     }
+    s.push_str(&ptxp_move::tools::install_lines(tools));
     s.push_str("rm -f /tmp/ptxp-clis.running\n");
     format!("setsid {} >/dev/null 2>&1 </dev/null &\nsleep 0.1\n", ptxp_api::exec::as_dev(&s))
 }
@@ -1283,7 +1329,7 @@ mod tests {
         assert_eq!(sel(choose_kinds(&f, &[KindId::Gcloud, KindId::Aws], &[])), [KindId::Gcloud, KindId::Aws]);
         assert_eq!(sel(choose_kinds(&f, &[], &[KindId::Claude])), Vec::<KindId>::new());
         assert_eq!(cli_installs(&[found(KindId::Vercel, true, 1), found(KindId::Gh, true, 1)]), ["vercel"]);
-        let sc = cli_install_script(&["vercel", "supabase"]);
+        let sc = cli_install_script(&["vercel", "supabase"], &[]);
         assert!(sc.contains("setsid") && sc.contains("npm install -g --no-fund --no-audit vercel") && sc.contains("supabase_linux_"));
         assert!(std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap().status.success());
     }
@@ -1311,6 +1357,7 @@ mod tests {
             first_dir: None,
             skip_prod: false,
             secrets: SecretLevel::All,
+            tools: Vec::new(),
         };
         let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
         let text = lines.join("\n");
