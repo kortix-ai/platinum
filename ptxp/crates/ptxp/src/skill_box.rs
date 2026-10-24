@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | Claude Code | managed `SessionStart` hook printing the file ([`MANAGED_SETTINGS`]) | box setup (root disk) |
 //! | opencode | system config `instructions` entry ([`OPENCODE_SYSTEM`]) | box setup (root disk) |
-//! | Codex, pi | a marked pointer block in their global `AGENTS.md` ([`POINTER`]) | `ptxp agent` (home volume) |
+//! | Codex, pi | a marked pointer block in their global `AGENTS.md` ([`POINTER`]) | `ptxp agent`, or onboarding once the home has arrived ([`HOME_PENDING`]) (home volume) |
 //!
 //! The home volume is shared: only the pointer blocks, the skill copies and
 //! the `~/.pt/context.md` link live there. The `/etc` files belong to the
@@ -166,14 +166,66 @@ pub struct Refreshed {
     pub linked: bool,
 }
 
+/// Box-local (tmpfs, root disk): onboarding's home upload is still on its
+/// way to this box. A box's write to a file the upload also sends wins when
+/// its private mount commits, so a pointer block written into a Codex or pi
+/// file that has not arrived yet would replace the user's own file with the
+/// pointer alone. Box setup sets it during onboarding ([`hold_script`]);
+/// onboarding clears it once the home is pulled ([`release_script`]), and
+/// any other setup clears it too.
+pub const HOME_PENDING: &str = "/run/pt-experience/home-pending";
+
+/// The upload is still under way ([`HOME_PENDING`]).
+pub fn home_pending() -> bool {
+    Path::new(HOME_PENDING).exists()
+}
+
+/// For the setup probe (as root, before the agent starts): [`HOME_PENDING`]
+/// set when `hold`, cleared otherwise.
+pub fn hold_script(hold: bool) -> String {
+    if hold {
+        format!("install -d -m 755 {d} && : > {HOME_PENDING}\n", d = parent(HOME_PENDING))
+    } else {
+        format!("rm -f {HOME_PENDING}\n")
+    }
+}
+
+/// After the home is pulled and handed to dev (as root): [`HOME_PENDING`]
+/// cleared and the home refreshed as dev now (`ptxp skill install` on a box
+/// writes the pointer blocks into the user's arrived files).
+pub fn release_script() -> String {
+    format!(
+        "rm -f {HOME_PENDING}\nrunuser -u dev -- env HOME={home} {bin} skill install >/dev/null 2>&1 || true\n",
+        home = ptxp_api::spec::HOME_MOUNT,
+        bin = ptxp_api::spec::BOX_BIN,
+    )
+}
+
 /// On a box, at `ptxp agent`'s start (as dev, `home` = /home/dev): the
 /// skill copies this binary carries (the newest started binary wins), the
-/// old copies gone, the pointer blocks current, the context link right.
-pub fn refresh_home(home: &Path) -> Refreshed {
+/// old copies gone, the pointer blocks current (not while `pending`: the
+/// user's files have not all arrived, see [`HOME_PENDING`]), the context
+/// link right.
+pub fn refresh_home(home: &Path, pending: bool) -> Refreshed {
     Refreshed {
         skill: crate::skill::install_report(home).unwrap_or_default(),
-        pointers: write_pointers(home).unwrap_or_default(),
+        pointers: if pending { Vec::new() } else { write_pointers(home).unwrap_or_default() },
         linked: link_context(home, Path::new(agent_context::FILE)).unwrap_or(false),
+    }
+}
+
+/// `ptxp agent` started while [`HOME_PENDING`] was set: the pointer blocks
+/// once it is cleared (onboarding normally writes them itself first; this
+/// covers an onboarding that stopped before it could, once `ptxp up` re-runs
+/// setup).
+pub async fn pointers_when_home_arrives(home: PathBuf) {
+    while home_pending() {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    match tokio::task::spawn_blocking(move || write_pointers(&home)).await {
+        Ok(Ok(w)) if !w.is_empty() => eprintln!("agents: home arrived, {} pointer block(s) written", w.len()),
+        Ok(Err(e)) => eprintln!("agents: pointer blocks not written: {e}"),
+        _ => {}
     }
 }
 
@@ -540,6 +592,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(h.join(".pi/agent/CLAUDE.md")).unwrap(), "pi rules\n");
     }
 
+    /// R25: onboarding's agent starts while the home uploads. A pointer
+    /// written into a Codex file that has not arrived yet would be the whole
+    /// file, and the box's commit would put it over the user's uploaded one.
+    #[test]
+    fn pointers_wait_for_the_home_upload_and_then_keep_the_users_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        // Part of ~/.codex is on the box; AGENTS.md is still on its way.
+        std::fs::create_dir_all(h.join(".codex/sessions")).unwrap();
+        std::fs::create_dir_all(h.join(".pi/agent")).unwrap();
+        let r = refresh_home(h, true);
+        assert!(r.pointers.is_empty() && r.linked);
+        assert!(!h.join(".codex/AGENTS.md").exists() && !h.join(".pi/agent/AGENTS.md").exists(), "nothing written while the upload is pending");
+        // The upload arrives (the pull), then onboarding releases the hold.
+        std::fs::write(h.join(".codex/AGENTS.md"), "# codex e2e x\n").unwrap();
+        std::fs::write(h.join(".pi/agent/AGENTS.md"), "# pi e2e x\n").unwrap();
+        let w = write_pointers(h).unwrap();
+        assert_eq!(w.len(), 2);
+        for (f, mine) in [(".codex/AGENTS.md", "# codex e2e x\n"), (".pi/agent/AGENTS.md", "# pi e2e x\n")] {
+            let t = std::fs::read_to_string(h.join(f)).unwrap();
+            assert!(t.starts_with(mine) && t.matches(POINTER_BEGIN).count() == 1, "{f}: {t}");
+        }
+    }
+
+    #[test]
+    fn the_hold_and_release_scripts_are_shell() {
+        for s in [hold_script(true), hold_script(false), release_script()] {
+            let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&s).output().unwrap();
+            assert!(o.status.success(), "{s}: {}", String::from_utf8_lossy(&o.stderr));
+            assert!(s.contains(HOME_PENDING));
+        }
+        assert!(release_script().contains("skill install") && release_script().starts_with("rm -f "));
+    }
+
     #[test]
     fn refresh_home_installs_the_skill_points_and_links() {
         let tmp = tempfile::tempdir().unwrap();
@@ -547,12 +633,12 @@ mod tests {
         std::fs::create_dir_all(h.join(".codex/skills/ptxp")).unwrap();
         std::fs::write(h.join(".codex/skills/ptxp/SKILL.md"), crate::skill::SKILL_MD).unwrap();
         std::fs::write(h.join(".codex/AGENTS.md"), "mine\n").unwrap();
-        let r = refresh_home(h);
+        let r = refresh_home(h, false);
         assert_eq!(r.skill.installed.len(), 2);
         assert_eq!(r.skill.removed, [h.join(".codex/skills/ptxp")]);
         assert_eq!(r.pointers, [h.join(".codex/AGENTS.md")]);
         assert!(r.linked && std::fs::read_link(h.join(".pt/context.md")).unwrap() == Path::new(agent_context::FILE));
-        let again = refresh_home(h);
+        let again = refresh_home(h, false);
         assert!(again.pointers.is_empty() && !again.linked && again.skill.removed.is_empty());
         // Uninstall takes the copies and the blocks; the user's text stays.
         crate::skill::uninstall_locally(h);

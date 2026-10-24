@@ -192,10 +192,17 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Skill { action } => match action {
             SkillCmd::Print => out(skill::SKILL_MD)?,
             SkillCmd::Install => {
-                let r = skill::install_report(&ptxp_api::paths::home())?;
+                let home = ptxp_api::paths::home();
+                let r = skill::install_report(&home)?;
+                // On a box: the Codex/pi pointer blocks too (onboarding runs
+                // this once the home has arrived; skill_box::release_script).
+                let pointers = if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() { crate::skill_box::write_pointers(&home)? } else { Vec::new() };
                 if g.output == Output::Json {
                     json(&r)?;
                 } else {
+                    for p in &pointers {
+                        step_ok(g, "Pointer", p.display().to_string(), None);
+                    }
                     for p in &r.installed {
                         step_ok(g, "Skill", p.display().to_string(), None);
                     }
@@ -520,14 +527,19 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             // On a box only: the home's skill copies, the Codex/pi pointer
             // blocks and the context link (never the computer's files).
             if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
-                let r = crate::skill_box::refresh_home(&ptxp_api::paths::home());
+                let home = ptxp_api::paths::home();
+                let pending = crate::skill_box::home_pending();
+                let r = crate::skill_box::refresh_home(&home, pending);
                 eprintln!(
-                    "agents: skill {} current, {} old removed, {} pointer block(s) written{}",
+                    "agents: skill {} current, {} old removed, {}{}",
                     r.skill.installed.len(),
                     r.skill.removed.len(),
-                    r.pointers.len(),
+                    if pending { "pointer blocks wait for the home upload".to_string() } else { format!("{} pointer block(s) written", r.pointers.len()) },
                     if r.linked { ", ~/.pt/context.md linked" } else { "" }
                 );
+                if pending {
+                    tokio::spawn(crate::skill_box::pointers_when_home_arrives(home));
+                }
             }
             ptxp_link::agent::run_with(Some(crate::context::opts())).await?;
             Ok(0)

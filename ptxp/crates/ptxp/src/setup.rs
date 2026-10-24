@@ -55,9 +55,12 @@ fn sha_hex(b: &[u8]) -> String {
 }
 
 /// The first exec: name, arch and the installed binary's sha256; the
-/// bootstrap too when that sha is `expected`.
-pub fn probe_script(box_name: &str, expected: Option<&str>) -> String {
-    let mut s = format!(
+/// bootstrap too when that sha is `expected`. `hold_home`: onboarding's home
+/// upload is under way, so the agent this setup starts leaves the pointer
+/// blocks for later ([`crate::skill_box::HOME_PENDING`]).
+pub fn probe_script(box_name: &str, expected: Option<&str>, hold_home: bool) -> String {
+    let mut s = crate::skill_box::hold_script(hold_home);
+    s += &format!(
         "install -d -m 755 /etc/pt-experience && printf %s {name} > {file} && chmod 644 {file}\n\
          echo \"arch=$(uname -m)\"\n\
          s=$(sha256sum {bin} 2>/dev/null | cut -d' ' -f1)\n\
@@ -80,10 +83,10 @@ fn field<'a>(out: &'a str, k: &str) -> &'a str {
 /// [`setup_box`] for a box just created or forked from the image, which is
 /// known not to have this build: the binary goes up while the probe runs
 /// (one round trip less on every spawn, fork and scale member).
-pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result<SetupReport> {
+pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: bool) -> anyhow::Result<SetupReport> {
     let t0 = Instant::now();
     let Some((bytes, sha)) = tokio::task::spawn_blocking(|| local_binary(LIKELY_TARGET).ok().flatten().map(|(b, _)| { let s = sha_hex(&b); (b, s) })).await.ok().flatten() else {
-        return setup_box(ctx, b, sink).await;
+        return setup_box_with(ctx, b, sink, hold_home).await;
     };
     sink.status(&format!("installing ptxp on {}", b.name));
     let up = async {
@@ -92,7 +95,7 @@ pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Re
         sandbox::put_file(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600, true).await?;
         anyhow::Ok(())
     };
-    let script = probe_script(&b.name, Some(&sha));
+    let script = probe_script(&b.name, Some(&sha), hold_home);
     let probe = exec::exec(ctx, b, &script, Duration::from_secs(80));
     let (up, probe) = tokio::join!(up, probe);
     let probe = probe?;
@@ -104,7 +107,7 @@ pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Re
     }
     // Another arch, no gzip or a failed upload: the general path.
     if up.is_err() || !probe.ok() || target_for(&arch) != Some(LIKELY_TARGET) || field(&probe.stdout, "gz") != "yes" {
-        return setup_box(ctx, b, sink).await;
+        return setup_box_with(ctx, b, sink, hold_home).await;
     }
     sink.status("setting up the box");
     let r = exec::exec(ctx, b, &format!("{}\n{}", unpack_script(&sha), image::bootstrap_script()), Duration::from_secs(80)).await?;
@@ -117,6 +120,11 @@ pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Re
 
 /// Name, binary, bootstrap. Idempotent; runs on create, fork, resize and up.
 pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result<SetupReport> {
+    setup_box_with(ctx, b, sink, false).await
+}
+
+/// [`setup_box`]; `hold_home` as in [`probe_script`].
+pub async fn setup_box_with(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: bool) -> anyhow::Result<SetupReport> {
     let t0 = Instant::now();
     let mut span = ptxp_metrics::span("box.setup");
     span.event().box_name = Some(b.name.clone());
@@ -128,7 +136,7 @@ pub async fn setup_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result
         // bootstrap a box that already has it in the same round trip.
         let likely = tokio::task::spawn_blocking(|| local_binary(LIKELY_TARGET).ok().flatten().map(|(bytes, _)| (sha_hex(&bytes), bytes)));
         let likely = likely.await.ok().flatten();
-        let probe = exec::exec(ctx, b, &probe_script(&b.name, likely.as_ref().map(|(s, _)| s.as_str())), Duration::from_secs(80)).await?;
+        let probe = exec::exec(ctx, b, &probe_script(&b.name, likely.as_ref().map(|(s, _)| s.as_str()), hold_home), Duration::from_secs(80)).await?;
         span.phase("probe");
         let arch = field(&probe.stdout, "arch").to_string();
         let have = field(&probe.stdout, "sha").to_string();
@@ -360,7 +368,9 @@ mod tests {
 
     #[test]
     fn the_probe_is_shell_and_quotes_the_name() {
-        let s = probe_script("it's", Some("abc"));
+        let s = probe_script("it's", Some("abc"), true);
+        assert!(s.starts_with(&crate::skill_box::hold_script(true)), "the hold is set before anything starts the agent");
+        assert!(probe_script("m", None, false).starts_with(&crate::skill_box::hold_script(false)));
         assert!(s.contains(r"printf %s 'it'\''s'"));
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), &s).unwrap();
@@ -370,7 +380,7 @@ mod tests {
         }
         assert_eq!(field("arch=x86_64\nsha=\n", "arch"), "x86_64");
         assert_eq!(field("arch=x86_64\nsha=\n", "sha"), "");
-        assert!(!probe_script("m", None).contains("echo ok"));
+        assert!(!probe_script("m", None, false).contains("echo ok"));
     }
 
     /// The gzipped build unpacks into place only with the sha it was sent as.
