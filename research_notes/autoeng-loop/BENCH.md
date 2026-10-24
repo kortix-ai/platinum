@@ -78,6 +78,20 @@ The live aged-tombstone/storage-disposal human flow remains BLOCKED on dedicated
 QA credentials/fixture: no personal or Production fallback, guest/fleet/global
 qualification, Darwin Bun 1.4.2 repair or frozen-C8 rescore.
 
+Entries twenty-two and twenty-three retain PR #1922's qualified parent-FK
+DELETE-component improvement and Inter web-build repair.
+Its [release proof](improvement-evidence/2026-10-24-purge-parent-fk-release.json)
+binds 33/33 PR and 31/31 actual-main checks to both exact-source Dev control
+planes, three additional conservative host-rollout readbacks and the READY
+Development web alias. Direct live web navigation remains Vercel-SSO protected;
+the identical production surface was exercised locally without a QA fallback.
+The [governing experiment](improvement-evidence/2026-10-24-purge-parent-fk-v3/result.json)
+retains all native-precision oracles and losslessly reconstructed raw epochs.
+Its five-second windows contain a two-second write burst, not continuous load.
+Writer p95 increased within the registered guards; no all-latencies-lower,
+public-API, S3, guest/fleet or statistical/global WIN is claimed.
+The licensed, full-coverage Inter fix has no timing metric or web-speed claim.
+
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
 improvements retain raw durations so their p95 can be recomputed;
