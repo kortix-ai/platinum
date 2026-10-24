@@ -756,7 +756,7 @@ fn relink(g: &Global, box_name: &str) {
 }
 
 /// Onboarding ends with the link up: the box's ports on localhost and its
-/// terminals one hop shorter from the first window on (`PT_LINK=0`: none).
+/// terminals on a second route from the first window on (`PT_LINK=0`: none).
 fn link_after_onboard(g: &Global, box_name: &str) {
     if std::env::var("PT_LINK").as_deref() != Ok("0") {
         let _ = ptxp_link::daemon::ensure_with(box_name, g.profile.as_deref());
@@ -778,6 +778,23 @@ pub async fn attach_box(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts) -> anyhow:
                         .attr("via", if t.link { "link" } else { "api" }),
                 );
             }
+        }
+        // `attach.echo`: the session's keystrokes, per path (ms = p50).
+        for (via, us) in [("link", &t.echo_link_us), ("api", &t.echo_api_us)] {
+            if us.is_empty() {
+                continue;
+            }
+            let mut s: Vec<u64> = us.iter().map(|u| u.div_ceil(1000)).collect();
+            s.sort_unstable();
+            let p = |q: f64| ptxp_metrics::query::percentile(&s, q);
+            ptxp_metrics::record(
+                ptxp_metrics::Event::new("attach.echo", p(50.0), true)
+                    .on_box(&name, &id, region.as_deref())
+                    .attr("p90", p(90.0))
+                    .attr("p99", p(99.0))
+                    .attr("n", s.len())
+                    .attr("via", via),
+            );
         }
     }
     ptxp_metrics::flush(Duration::from_millis(300));
@@ -1495,8 +1512,119 @@ async fn logout(g: &Global, everywhere: bool) -> anyhow::Result<i32> {
 
 // ── bench, update ────────────────────────────────────────────────────────────
 
-struct Hooks;
+/// The bench's hooks: the product's own box setup, link, fork, save,
+/// reference boots, scan, home upload and windows (this binary in a pty).
+struct Hooks {
+    /// Global flags a child `ptxp attach` needs (the same profile and API).
+    child_args: Vec<String>,
+}
+
+impl Hooks {
+    fn new(g: &Global) -> Hooks {
+        let mut child_args = Vec::new();
+        for (flag, v) in [("--profile", &g.profile), ("--api-url", &g.api_url), ("--lane", &g.lane)] {
+            if let Some(v) = v {
+                child_args.extend([flag.to_string(), v.clone()]);
+            }
+        }
+        Hooks { child_args }
+    }
+}
+
+/// The path of the last window on `box_name`: its `attach.prompt` event's `via`.
+fn last_via(box_name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(ptxp_metrics::state_dir().join("metrics.jsonl")).ok()?;
+    text.lines().rev().take(2000).filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["op"] == "attach.prompt" && e["box"] == box_name).and_then(|e| e["attrs"]["via"].as_str().map(String::from))
+}
+
+/// The passwd entry's home: the bench uploads a HOME only when it is not this.
+fn real_home() -> Option<PathBuf> {
+    // SAFETY: getpwuid's static storage, copied at once.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        (!pw.is_null() && !(*pw).pw_dir.is_null()).then(|| PathBuf::from(std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()))
+    }
+}
+
+type HookFut<'a, T> = ptxp_metrics::bench::BoxFut<'a, anyhow::Result<T>>;
+
 impl ptxp_metrics::bench::Hooks for Hooks {
+    fn window<'a>(&'a self, b: &'a DevBox, way: ptxp_metrics::bench::WindowWay, keys: usize) -> Option<HookFut<'a, ptxp_metrics::bench::WindowStat>> {
+        use ptxp_metrics::bench::WindowWay;
+        Some(Box::pin(async move {
+            let exe = std::env::current_exe()?;
+            let mut args = self.child_args.clone();
+            args.extend(["attach".into(), "--from-hook".into(), b.name.clone()]);
+            if way == WindowWay::Uncached {
+                cache::forget(&b.name);
+            }
+            let env: &[(&str, &str)] = if way == WindowWay::CachedApi { &[("PT_LINK_TERM", "0")] } else { &[] };
+            let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let r = tokio::task::spawn_blocking(move || {
+                let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                crate::window::measure(&exe, &args, &env, keys)
+            })
+            .await?;
+            cache::remember(b);
+            let w = r?;
+            Ok(ptxp_metrics::bench::WindowStat { first_byte_ms: w.first_byte_ms, prompt_ms: w.prompt_ms, echo_us: w.echo_us, lost: w.lost, via: last_via(&b.name) })
+        }))
+    }
+    fn fork<'a>(&'a self, ctx: &'a Ctx, from: &'a DevBox, name: &'a str) -> Option<HookFut<'a, DevBox>> {
+        Some(Box::pin(machine::fork_box(ctx, from, name)))
+    }
+    fn save<'a>(&'a self, ctx: &'a Ctx, b: &'a DevBox, machine_vol: &'a str) -> Option<HookFut<'a, DevBox>> {
+        Some(Box::pin(async move {
+            // The bench's own machine volume, never the user's (machine_volume() reads it).
+            std::env::set_var("PTXP_MACHINE_VOLUME", machine_vol);
+            let (_, nb) = machine::save(ctx, b, &ptxp_ui::Quiet).await?;
+            Ok(nb)
+        }))
+    }
+    fn boot_reference<'a>(&'a self, ctx: &'a Ctx, machine_vol: &'a str, name: &'a str, home: &'a str, size: spec::Size) -> Option<HookFut<'a, DevBox>> {
+        Some(Box::pin(async move { machine::boot_from(ctx, machine_vol, machine::REF, name, size, home, "reference").await }))
+    }
+    fn upload_home<'a>(&'a self, ctx: &'a Ctx, volume: &'a str, cold: bool) -> Option<HookFut<'a, ptxp_metrics::bench::HomeUpload>> {
+        Some(Box::pin(async move {
+            use ptxp_move::kinds::{registry, this_os, GenSource};
+            let home = ptxp_api::paths::home();
+            let real = real_home();
+            if real.is_none() || real.as_deref().and_then(|r| r.canonicalize().ok()) == home.canonicalize().ok() {
+                return Err(CliError::new("--upload-home uploads HOME, and HOME is your real home").hint("run the bench with HOME set to a fixture home").code(2).into());
+            }
+            let h = home.clone();
+            let (items, _) = tokio::task::spawn_blocking(move || {
+                let found = ptxp_move::scan::scan(&h, HistoryWindow::default());
+                let ids: Vec<KindId> = found.iter().filter(|f| f.default_on).map(|f| f.kind).collect();
+                let kinds: Vec<_> = registry(this_os()).into_iter().filter(|k| ids.contains(&k.id)).collect();
+                // Values from outside HOME (the keychain, gh) are this
+                // computer's real logins: never read for a bench.
+                let read = |g: &ptxp_move::kinds::Generated, h: &std::path::Path| match g.source {
+                    GenSource::Keychain(_) | GenSource::GhHosts => None,
+                    _ => ptxp_move::collect::read(g, h),
+                };
+                ptxp_move::home::plan(&h, &kinds, HistoryWindow::default(), ptxp_metrics::time::now_ms(), &read)
+            })
+            .await?;
+            let bytes: u64 = items.iter().map(|i| i.size()).sum();
+            let files = items.len() as u64;
+            let cache_path = ptxp_metrics::state_dir().join(format!("bench-hashes-{volume}.json"));
+            if cold {
+                let _ = std::fs::remove_file(&cache_path);
+            }
+            let vol = ptxp_api::volumes::Volume::open(&ctx.client, volume).await?;
+            // As onboarding uploads the home (ptxp_move::home::migrate).
+            let opts = ptxp_api::volumes::UploadOpts { overwrite: true, hash_cache: Some(cache_path.clone()), skip_unchanged: true, ..Default::default() };
+            let r = vol.upload(ptxp_move::home::uploader(items), opts, &ptxp_ui::Quiet).await;
+            if !cold {
+                let _ = std::fs::remove_file(&cache_path);
+            }
+            let r = r?;
+            let p = r.phases;
+            let phases = [("list", p.list_ms), ("hash", p.hash_ms), ("plan", p.plan_ms), ("blocks", p.blocks_ms), ("commit", p.commit_ms)].into_iter().filter(|(_, v)| *v > 0).map(|(k, v)| (k.to_string(), v)).collect();
+            Ok(ptxp_metrics::bench::HomeUpload { files, bytes, sent_bytes: r.uploaded_bytes, wire_bytes: r.wire_bytes, skipped: r.skipped as u64, phases })
+        }))
+    }
     fn setup<'a>(&'a self, ctx: &'a Ctx, b: &'a DevBox) -> Option<ptxp_metrics::bench::BoxFut<'a, anyhow::Result<()>>> {
         Some(Box::pin(async move { setup::setup_box(ctx, b, &ptxp_ui::Quiet).await.map(drop) }))
     }
@@ -1505,6 +1633,12 @@ impl ptxp_metrics::bench::Hooks for Hooks {
             // The daemon finds the box by name in the cache (it is on the bench's home).
             cache::remember(b);
             ptxp_link::daemon::ensure(&b.name)?;
+            // Up = the box's ports forward: what attach and onboarding leave running.
+            let until = Instant::now() + Duration::from_secs(30);
+            while !ptxp_link::daemon::ports_live(&b.name).await {
+                anyhow::ensure!(Instant::now() < until, "the link to {} did not come up in 30 s", b.name);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             Ok(())
         }))
     }
@@ -1525,12 +1659,28 @@ impl ptxp_metrics::bench::Hooks for Hooks {
 async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
     use ptxp_metrics::bench;
     let c = ctx(g)?;
-    let suite = bench::Suite::parse(&a.suite).ok_or_else(|| CliError::new(format!("{:?} is not a suite", a.suite)).hint("--suite quick|full").code(2))?;
-    let opts = bench::BenchOpts { suite, boxes: a.boxes, prefix: a.prefix, home: a.home, keys: a.keys, keep: a.keep, ..Default::default() };
+    let suite = bench::Suite::parse(&a.suite).ok_or_else(|| CliError::new(format!("{:?} is not a suite", a.suite)).hint("--suite quick|full|home").code(2))?;
+    let opts = bench::BenchOpts {
+        suite,
+        boxes: a.boxes,
+        prefix: a.prefix,
+        home: a.home,
+        keys: a.keys,
+        keep: a.keep,
+        scale: a.scale,
+        upload_mib: a.upload_mib,
+        upload_home: a.upload_home,
+        windows: a.windows,
+        ..Default::default()
+    };
     opts.check()?;
+    // Everything the suite runs through the product (setup, save's manifest
+    // entry, the machine volume's name) reads the home from here: the bench's
+    // test home, never the user's.
+    std::env::set_var("PT_HOME_VOLUME", &opts.home);
     let ui = Ui::new(silent(g), true, Some(format!("bench · {} · {}", suite.as_str(), c.client.api_url())));
     let tk = ui.task("Benchmark");
-    let r = bench::run(&c, &opts, &Hooks, &tk).await;
+    let r = bench::run(&c, &opts, &Hooks::new(g), &tk).await;
     let report = match r {
         Ok(r) => r,
         Err(e) => {

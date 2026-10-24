@@ -607,3 +607,32 @@ async fn a_dead_connection_is_noticed() {
     r.ctl(1, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
 }
+
+/// Keystrokes timed to the next output (`attach.echo`): one at a time, a
+/// paste is not a keystroke, and the path is the connection's.
+#[tokio::test]
+async fn keystroke_echoes_are_timed() {
+    let mut r = rig(true).await;
+    let (fake, term) = (r.fake.clone(), r.term.take().unwrap());
+    let h = tokio::spawn(async move { run_timed(&*fake, dev_box(), "tab-t", &AttachOpts::default(), term, tune()).await });
+    r.next().await;
+    r.until_out("drawn0").await;
+    for _ in 0..3 {
+        r.key(b"x").await;
+        assert_eq!(r.next().await, Ev::Key(0, b"x".to_vec()));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        r.ctl(0, Ctl::Send(b"x")).await;
+        r.until_out("x").await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.key(b"a long paste").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"a long paste".to_vec()));
+    r.ctl(0, Ctl::Send(b"a long paste")).await;
+    r.ctl(0, Ctl::Send(b"\r\n[exited]\r\n")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    let (res, t) = tokio::time::timeout(Duration::from_secs(10), h).await.unwrap().unwrap();
+    assert_eq!(res.unwrap(), 0);
+    assert_eq!(t.echo_api_us.len(), 3, "{:?}", t.echo_api_us);
+    assert!(t.echo_api_us.iter().all(|us| (15_000..1_000_000).contains(us)), "{:?}", t.echo_api_us);
+    assert!(t.echo_link_us.is_empty());
+}

@@ -183,6 +183,29 @@ pub fn sort(boxes: &mut [DevBox]) {
 /// the boxes in `boxes.json` are added in case a mount went missing (a fork
 /// before fix/root-fork-carries-mounts). Every id is read once, in parallel.
 pub async fn list(ctx: &Ctx) -> Result<Vec<DevBox>> {
+    list_until(ctx, None).await
+}
+
+/// How long one cached id may take to read: a deleted sandbox's GET took
+/// 3.7–8.5 s to answer 404 (live 2026-10-24), and a listing waits on its
+/// slowest id. One that does not answer in time is left out this once.
+const CACHED_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`list`], or as soon as the mounts and running boxes hold a box named
+/// `want`: a new window looking for its box never waits on the cache's other
+/// (stopped or stale) entries.
+async fn list_until(ctx: &Ctx, want: Option<&str>) -> Result<Vec<DevBox>> {
+    let (out, gone) = list_from(ctx, want, &super::cache::all()).await?;
+    // Deleted since (stale cache entries): forgotten, so no listing asks again.
+    for name in gone {
+        super::cache::forget(&name);
+    }
+    Ok(out)
+}
+
+/// [`list_until`] over the given cache entries: the boxes, and the names of
+/// cache entries whose sandbox is gone.
+pub(crate) async fn list_from(ctx: &Ctx, want: Option<&str>, cache: &[DevBox]) -> Result<(Vec<DevBox>, Vec<String>)> {
     let home = spec::home_volume();
     let (mounted, running) = tokio::join!(home_sandboxes(ctx, &home), sandboxes(ctx, Some("running"), 10));
     let mut found: std::collections::BTreeMap<String, DevBox> = std::collections::BTreeMap::new();
@@ -201,30 +224,45 @@ pub async fn list(ctx: &Ctx) -> Result<Vec<DevBox>> {
             Vec::new()
         }
     };
-    ids.extend(super::cache::all().into_iter().map(|b| b.id));
+    // The named box is running: nothing else is needed.
+    let hit = want.filter(|w| !w.is_empty()).is_some_and(|w| found.values().any(|b| (b.name == w || b.id == w || b.sandbox_name == w) && b.home.as_deref().is_none_or(|h| h == home)));
+    let cached: &[DevBox] = if hit { &[] } else { cache };
+    if hit {
+        ids.clear();
+    }
+    ids.extend(cached.iter().map(|b| b.id.clone()));
+    let mut gone = Vec::new();
     ids.retain(|id| !found.contains_key(id));
     ids.sort();
     ids.dedup();
-    let fetched: Vec<Result<Value>> = futures_util::stream::iter(ids)
-        .map(|id| async move { ctx.client.get(format!("/v1/sandboxes/{}", seg(&id)?)).send::<Value>().await })
+    let fetched: Vec<(String, Result<Value>)> = futures_util::stream::iter(ids)
+        .map(|id| async move {
+            let r = match seg(&id) {
+                Ok(s) => ctx.client.get(format!("/v1/sandboxes/{s}")).timeout(CACHED_ID_TIMEOUT).send::<Value>().await,
+                Err(e) => Err(e),
+            };
+            (id, r)
+        })
         .buffer_unordered(16)
         .collect()
         .await;
-    for r in fetched {
+    for (id, r) in fetched {
         match r {
             Ok(v) => {
                 if let Some(b) = DevBox::from_sandbox(&v) {
                     found.insert(b.id.clone(), b);
                 }
             }
-            // Deleted since (a stale cache entry): not a box.
-            Err(e) if e.is_not_found() || e.status() == Some(403) => {}
+            // Deleted since (a stale cache entry): not a box, and forgotten
+            // so the next listing does not ask again.
+            Err(e) if e.is_not_found() => gone.extend(cached.iter().filter(|c| c.id == id).map(|c| c.name.clone())),
+            Err(e) if e.status() == Some(403) || matches!(e, super::ApiError::Timeout(_)) => {}
             Err(e) => return Err(e),
         }
     }
     let mut out: Vec<DevBox> = found.into_values().filter(|b| b.home.as_deref().is_none_or(|h| h == home)).collect();
     sort(&mut out);
-    Ok(out)
+    Ok((out, gone))
 }
 
 /// Sandbox ids with a live (or parked) mount of `home` at /home/dev.
@@ -268,7 +306,7 @@ pub fn pick<'a>(boxes: &'a [DevBox], name: Option<&str>) -> Option<&'a DevBox> {
 /// `name` (box name, sandbox id or sandbox name), or the default box
 /// ([`super::spec::default_box`], else the first).
 pub async fn find(ctx: &Ctx, name: Option<&str>) -> Result<Option<DevBox>> {
-    let boxes = list(ctx).await?;
+    let boxes = list_until(ctx, name).await?;
     let found = pick(&boxes, name).cloned();
     if let Some(b) = &found {
         super::cache::remember(b);

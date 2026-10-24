@@ -2,7 +2,9 @@
 //! packages/cli/src/commands/box/attach.ts and hook.ts.
 //!
 //! The same transport as the dashboard's Tabs: raw bytes over the
-//! `/terminal` WebSocket, one hop. The PTY is sized from the guest side
+//! `/terminal` WebSocket, or the same bytes over the link's `/pty`; the two
+//! race, led by the one that echoed faster on this box before ([`paths`]),
+//! and each session's echoes are timed (`attach.echo`). The PTY is sized from the guest side
 //! (`stty` before tmux starts, then `stty` on tmux's tty and `tmux
 //! resize-window` over exec on every SIGWINCH, debounced), so a resize never
 //! injects bytes into the stream.
@@ -19,6 +21,7 @@ mod reveal;
 mod session;
 
 pub mod hook;
+pub mod paths;
 pub mod raw;
 
 pub use reveal::Reveal;
@@ -86,7 +89,13 @@ pub async fn attach(ctx: &Ctx, b: DevBox, opts: AttachOpts) -> anyhow::Result<i3
         size: raw::size,
     };
     let term = session::Term::stdio()?;
-    session::run(&remote, b, &session, &opts, term, session::Tuning::default()).await
+    let name = b.name.clone();
+    let r = session::run(&remote, b, &session, &opts, term, session::Tuning::default()).await;
+    if let Some(t) = last_timings() {
+        paths::record(&name, true, &t.echo_link_us);
+        paths::record(&name, false, &t.echo_api_us);
+    }
+    r
 }
 
 /// TCP + TLS + upgrade. A new window with no network falls back to the local
@@ -207,13 +216,15 @@ struct ApiRemote<'a> {
 
 /// How long the link's terminal may take at all.
 const LINK_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
-/// Its head start over the platform's (it opens in ~150 ms from Berlin).
-const LINK_HEAD_START: Duration = Duration::from_millis(400);
+/// The lead's head start over the other path (the link opens in ~150 ms
+/// from Berlin, `/terminal` in ~70 ms through the edge).
+const HEAD_START: Duration = Duration::from_millis(400);
 
 impl session::Remote for ApiRemote<'_> {
-    /// The link's terminal first; the platform's joins the race when the
-    /// link has not answered within [`LINK_HEAD_START`], and the first open
-    /// one wins (a link that is down or stale never costs more than that).
+    /// Both terminals race: the path that echoed faster on this box before
+    /// ([`paths::lead`]) starts first, the other joins when the lead has not
+    /// answered within [`HEAD_START`] (or failed), and the first open one
+    /// wins: a path that is down or stale never costs more than that.
     async fn connect(&self, b: &DevBox) -> Result<ws::Ws, ApiError> {
         use std::sync::atomic::Ordering;
         let url = sandbox::terminal_ws_url(self.ctx, b);
@@ -226,23 +237,31 @@ impl session::Remote for ApiRemote<'_> {
         }
         let (cols, rows) = (self.size)();
         let link = ws::connect_link_term(&b.name, cols, rows, LINK_CONNECT_TIMEOUT);
-        let head_start = tokio::time::sleep(LINK_HEAD_START);
+        let link_leads = paths::lead(&b.name) == paths::Lead::Link;
+        let head_start = tokio::time::sleep(HEAD_START);
         tokio::pin!(link, api, head_start);
-        let (mut link_done, mut api_on) = (false, false);
+        let (mut link_done, mut api_err, mut late_on) = (false, None, false);
         loop {
+            let (link_on, api_on) = if link_leads { (true, late_on || link_done) } else { (late_on || api_err.is_some(), true) };
             tokio::select! {
-                l = &mut link, if !link_done => match l {
+                l = &mut link, if link_on && !link_done => match l {
                     Some(w) => {
                         self.via_link.store(true, Ordering::Relaxed);
                         return Ok(w);
                     }
+                    None if api_err.is_some() => return Err(api_err.take().unwrap_or_else(|| ApiError::Timeout("terminal".into()))),
                     None => link_done = true,
                 },
-                _ = &mut head_start, if !api_on => api_on = true,
-                a = &mut api, if api_on || link_done => {
-                    self.via_link.store(false, Ordering::Relaxed);
-                    return a;
-                }
+                _ = &mut head_start, if !late_on => late_on = true,
+                a = &mut api, if api_on && api_err.is_none() => match a {
+                    Ok(w) => {
+                        self.via_link.store(false, Ordering::Relaxed);
+                        return Ok(w);
+                    }
+                    // The link may still answer; the platform's error is the one to report.
+                    Err(e) if !link_done => api_err = Some(e),
+                    Err(e) => return Err(e),
+                },
             }
         }
     }

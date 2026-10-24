@@ -15,6 +15,7 @@ pub mod output;
 pub mod setup;
 pub mod skill;
 pub mod ui;
+pub mod window;
 
 use clap::Parser;
 use std::time::Duration;

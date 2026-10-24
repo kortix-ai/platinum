@@ -41,6 +41,8 @@ pub enum Suite {
     Quick,
     /// Quick plus scale N, resize and a bigger upload.
     Full,
+    /// This computer and the volume protocol only, no boxes: scan and the uploads.
+    Home,
 }
 
 impl Suite {
@@ -48,6 +50,7 @@ impl Suite {
         match s {
             "quick" => Some(Suite::Quick),
             "full" => Some(Suite::Full),
+            "home" => Some(Suite::Home),
             _ => None,
         }
     }
@@ -55,18 +58,20 @@ impl Suite {
         match self {
             Suite::Quick => "quick",
             Suite::Full => "full",
+            Suite::Home => "home",
         }
     }
     fn default_boxes(&self) -> usize {
         match self {
             Suite::Quick => 2,
             Suite::Full => 3,
+            Suite::Home => 0,
         }
     }
     fn upload_mib(&self) -> usize {
         match self {
             Suite::Quick => 16,
-            Suite::Full => 64,
+            Suite::Full | Suite::Home => 64,
         }
     }
 }
@@ -88,6 +93,14 @@ pub struct BenchOpts {
     pub keep: bool,
     /// Upload size override, MiB.
     pub upload_mib: Option<usize>,
+    /// `scale N` in `full` (0 = the box count).
+    pub scale: usize,
+    /// Also upload this computer's home (what onboarding moves) to a scratch
+    /// volume, cold then unchanged; refused on the real home (a fixture only).
+    pub upload_home: bool,
+    /// New windows timed per way (cached over the link, cached platform
+    /// only, uncached).
+    pub windows: usize,
 }
 
 impl Default for BenchOpts {
@@ -101,6 +114,9 @@ impl Default for BenchOpts {
             keys: 200,
             keep: false,
             upload_mib: None,
+            scale: 0,
+            upload_home: false,
+            windows: 3,
         }
     }
 }
@@ -108,6 +124,9 @@ impl Default for BenchOpts {
 impl BenchOpts {
     pub fn box_count(&self) -> usize {
         if self.boxes == 0 { self.suite.default_boxes() } else { self.boxes.min(100) }
+    }
+    pub fn scale_count(&self) -> usize {
+        if self.scale == 0 { self.box_count() } else { self.scale.min(100) }
     }
 
     /// The suite never touches anything that is not a test resource.
@@ -140,6 +159,50 @@ pub struct ScanStat {
     pub kinds: u64,
 }
 
+/// How a timed new window reaches its box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowWay {
+    /// The box is in the cache; the link's terminal races the platform's.
+    Cached,
+    /// Cached, the platform's `/terminal` only (`PT_LINK_TERM=0`).
+    CachedApi,
+    /// Nothing cached: one box lookup first.
+    Uncached,
+}
+
+impl WindowWay {
+    pub fn op(&self) -> &'static str {
+        match self {
+            WindowWay::Cached => "window",
+            WindowWay::CachedApi => "window_api",
+            WindowWay::Uncached => "window_uncached",
+        }
+    }
+}
+
+/// One new window: spawn → first byte → prompt, then keystroke echoes (µs).
+#[derive(Clone, Debug, Default)]
+pub struct WindowStat {
+    pub first_byte_ms: Option<u64>,
+    pub prompt_ms: u64,
+    pub echo_us: Vec<u64>,
+    pub lost: u64,
+    /// The path the window's terminal took (`link`, `api`), from its `attach.prompt` event.
+    pub via: Option<String>,
+}
+
+/// Where a home upload's time went (`ptxp_api::volumes::UploadResult`).
+#[derive(Clone, Debug, Default)]
+pub struct HomeUpload {
+    pub files: u64,
+    pub bytes: u64,
+    pub sent_bytes: u64,
+    pub wire_bytes: u64,
+    /// Files left out as unchanged (the volume had them).
+    pub skipped: u64,
+    pub phases: BTreeMap<String, u64>,
+}
+
 /// The pieces of the suite another crate owns. Each `None` skips its step.
 pub trait Hooks: Send + Sync {
     /// Box setup (`ptxp::setup::setup_box`) after a spawn or fork.
@@ -159,6 +222,32 @@ pub trait Hooks: Send + Sync {
     }
     /// `ptxp scan` of this computer (`ptxp_move::scan::scan`, off the runtime's workers).
     fn scan<'a>(&'a self) -> Option<BoxFut<'a, anyhow::Result<ScanStat>>> {
+        None
+    }
+    /// A new terminal window on `b` through the ptxp binary, `keys` timed.
+    fn window<'a>(&'a self, b: &'a DevBox, way: WindowWay, keys: usize) -> Option<BoxFut<'a, anyhow::Result<WindowStat>>> {
+        let _ = (b, way, keys);
+        None
+    }
+    /// `ptxp fork` (`ptxp::machine::fork_box`): the product's fork, not the API's.
+    fn fork<'a>(&'a self, ctx: &'a Ctx, from: &'a DevBox, name: &'a str) -> Option<BoxFut<'a, anyhow::Result<DevBox>>> {
+        let _ = (ctx, from, name);
+        None
+    }
+    /// `ptxp save` of `b` onto the machine volume `machine`; the box it runs on after.
+    fn save<'a>(&'a self, ctx: &'a Ctx, b: &'a DevBox, machine: &'a str) -> Option<BoxFut<'a, anyhow::Result<DevBox>>> {
+        let _ = (ctx, b, machine);
+        None
+    }
+    /// A new box from the machine's saved reference.
+    fn boot_reference<'a>(&'a self, ctx: &'a Ctx, machine: &'a str, name: &'a str, home: &'a str, size: Size) -> Option<BoxFut<'a, anyhow::Result<DevBox>>> {
+        let _ = (ctx, machine, name, home, size);
+        None
+    }
+    /// This computer's home, as onboarding uploads it, to `volume` (cold
+    /// when `cold`: no hash cache; else the second, unchanged run).
+    fn upload_home<'a>(&'a self, ctx: &'a Ctx, volume: &'a str, cold: bool) -> Option<BoxFut<'a, anyhow::Result<HomeUpload>>> {
+        let _ = (ctx, volume, cold);
         None
     }
 }
@@ -340,7 +429,7 @@ pub async fn run(ctx: &Ctx, opts: &BenchOpts, hooks: &dyn Hooks, sink: &dyn Sink
     sink.status("reading the API's version");
     report.api_sha = api_sha(ctx).await;
 
-    let b = steps::Bench { ctx, opts, hooks, sink, run: run.clone(), rows: Mutex::new(Vec::new()), created: Mutex::new(Vec::new()) };
+    let b = steps::Bench { ctx, opts, hooks, sink, run: run.clone(), rows: Mutex::new(Vec::new()), created: Mutex::new(Vec::new()), volumes: Mutex::new(Vec::new()) };
     let res = b.suite().await;
     sink.status(if opts.keep { "leaving the boxes running" } else { "cleaning up" });
     b.cleanup().await;

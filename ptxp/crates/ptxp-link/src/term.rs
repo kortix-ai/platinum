@@ -79,6 +79,12 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
     if !bearer_ok(head.header("authorization"), &token) {
         return reply(sock, "401 Unauthorized", "").await;
     }
+    // `GET /ready`: 200 once the box's ports forward here (the link is
+    // prepared and `/ports` delivered its list), else 503.
+    if head.path == "/ready" {
+        let live = s.ports_live.load(std::sync::atomic::Ordering::Relaxed);
+        return reply(sock, if live { "200 OK" } else { "503 Service Unavailable" }, "").await;
+    }
     let is_ws = head.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     let Some(key) = head.header("sec-websocket-key").filter(|_| is_ws && head.path == "/pty") else {
         return reply(sock, "404 Not Found", "").await;

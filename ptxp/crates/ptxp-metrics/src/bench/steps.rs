@@ -4,7 +4,7 @@
 //! waits server-side hides. Box state is polled every 250 ms here, faster
 //! than the 1 s the CLI uses: it is the phases' resolution.
 
-use super::{finish_row, BenchOpts, Hooks, Row, Suite};
+use super::{finish_row, BenchOpts, Hooks, Row, Suite, WindowWay};
 use crate::event::error_code;
 use futures_util::{SinkExt, StreamExt};
 use ptxp_api::boxes::DevBox;
@@ -34,6 +34,8 @@ pub(super) struct Bench<'a> {
     pub rows: Mutex<Vec<Row>>,
     /// Sandbox ids to delete at the end.
     pub created: Mutex<Vec<String>>,
+    /// Volumes to delete after them (the scratch uploads, the machine).
+    pub volumes: Mutex<Vec<String>>,
 }
 
 fn ms(t: Instant) -> u64 {
@@ -55,6 +57,11 @@ impl Bench<'_> {
     pub async fn suite(&self) -> anyhow::Result<()> {
         // Local first: nothing else is competing for the disk or the link.
         self.scan().await;
+        if self.opts.suite == Suite::Home {
+            self.upload().await;
+            self.upload_home().await;
+            return Ok(());
+        }
 
         // The home the boxes mount is a test volume, made when missing.
         self.sink.status(&format!("opening the {} volume", self.opts.home));
@@ -62,15 +69,17 @@ impl Bench<'_> {
 
         let boxes = self.spawn_all().await;
         let Some(main) = boxes.first().cloned() else {
-            for op in ["attach", "echo", "port", "home_visible", "fork", "stop", "start"] {
+            for op in ["attach", "echo", "rtt", "port", "window", "home_visible", "fork", "stop", "start"] {
                 self.push(Row::skipped(op, "no_box"));
             }
             self.upload().await;
+            self.upload_home().await;
             return Ok(());
         };
 
         self.attach_echo(&main).await;
-        self.port(&main).await;
+        self.rtt(&main).await;
+        self.linked(&main).await;
         let fork = self.fork(&main, &self.name("f"), "fork").await;
         match (boxes.get(1), &fork) {
             (Some(other), _) | (None, Some(other)) => self.home_visible(&main, other).await,
@@ -80,9 +89,11 @@ impl Bench<'_> {
         self.stop_start(&target).await;
         if self.opts.suite == Suite::Full {
             self.resize(&target).await;
-            self.scale(&main).await;
+            let (main, machine) = self.save_and_reference(&main).await;
+            self.scale(&main, machine.as_deref()).await;
         }
         self.upload().await;
+        self.upload_home().await;
         Ok(())
     }
 
@@ -185,6 +196,9 @@ impl Bench<'_> {
     }
 
     async fn fork(&self, from: &DevBox, name: &str, op: &str) -> Option<DevBox> {
+        if let Some(f) = self.hooks.fork(self.ctx, from, name) {
+            return self.product_box(op, name, f).await;
+        }
         let t0 = Instant::now();
         let mut row = Row::new(op);
         row.box_name = Some(name.to_string());
@@ -265,20 +279,118 @@ impl Bench<'_> {
         }
     }
 
-    /// `full`: N forks of `main` at once (`ptxp scale N`).
-    async fn scale(&self, main: &DevBox) {
-        let n = self.opts.box_count();
-        self.sink.status(&format!("scale {n}: forking {} in parallel", main.name));
+    /// A box the product made (`ptxp fork`, a box from the reference): its
+    /// call, then the first exec and box setup, as the command runs them.
+    async fn product_box(&self, op: &str, name: &str, f: super::BoxFut<'_, anyhow::Result<DevBox>>) -> Option<DevBox> {
+        let t0 = Instant::now();
+        let mut row = Row::new(op);
+        row.box_name = Some(name.to_string());
+        let r: anyhow::Result<DevBox> = async {
+            let b = f.await?;
+            if let Ok(mut c) = self.created.lock() {
+                c.push(b.id.clone());
+            }
+            row.sandbox_id = Some(b.id.clone());
+            row.phases.insert("box".into(), ms(t0));
+            let mut mark = Instant::now();
+            first_exec(self.ctx, &b, &mut row.phases, &mut mark).await?;
+            if let Some(s) = self.hooks.setup(self.ctx, &b) {
+                s.await?;
+                row.phases.insert("setup".into(), ms(mark));
+            }
+            Ok(b)
+        }
+        .await;
+        row.ms = ms(t0);
+        match r {
+            Ok(b) => {
+                row.ok = true;
+                self.push(row);
+                Some(b)
+            }
+            Err(e) => {
+                let mut f = Row::failed(op, ms(t0), &e);
+                (f.box_name, f.sandbox_id, f.phases) = (row.box_name, row.sandbox_id, row.phases);
+                self.push(f);
+                None
+            }
+        }
+    }
+
+    /// `full`: `ptxp save` of main (the first moves it onto a machine volume
+    /// of this run), a second save (what every later one costs), and a box
+    /// from that reference. The machine is deleted with the run.
+    async fn save_and_reference(&self, main: &DevBox) -> (DevBox, Option<String>) {
+        let machine = format!("{}-m{}", self.opts.home, self.run);
+        let Some(f) = self.hooks.save(self.ctx, main, &machine) else {
+            for op in ["save", "save_again", "from_ref"] {
+                self.push(Row::skipped(op, "no_save"));
+            }
+            return (main.clone(), None);
+        };
+        if let Ok(mut v) = self.volumes.lock() {
+            v.push(machine.clone());
+        }
+        self.sink.status(&format!("saving {} as the reference", main.name));
+        let t0 = Instant::now();
+        let nb = match f.await {
+            Ok(nb) => nb,
+            Err(e) => {
+                self.push(Row::failed("save", ms(t0), &e).on(main));
+                self.push(Row::skipped("save_again", "save_failed"));
+                self.push(Row::skipped("from_ref", "save_failed"));
+                return (main.clone(), None);
+            }
+        };
+        if let Ok(mut c) = self.created.lock() {
+            c.push(nb.id.clone());
+        }
+        let mut r = Row::new("save").on(&nb).attr("first", true);
+        r.ms = ms(t0);
+        r.ok = true;
+        self.push(r);
+        let t0 = Instant::now();
+        let again = match self.hooks.save(self.ctx, &nb, &machine) {
+            Some(f) => f.await,
+            None => Err(anyhow::anyhow!("no save hook")),
+        };
+        match again {
+            Ok(_) => {
+                let mut r = Row::new("save_again").on(&nb);
+                r.ms = ms(t0);
+                r.ok = true;
+                self.push(r);
+            }
+            Err(e) => self.push(Row::failed("save_again", ms(t0), &e).on(&nb)),
+        }
+        let name = self.name("r");
+        self.sink.status(&format!("booting {name} from the reference"));
+        if let Some(f) = self.hooks.boot_reference(self.ctx, &machine, &name, &self.opts.home, self.opts.size) {
+            self.product_box("from_ref", &name, f).await;
+        } else {
+            self.push(Row::skipped("from_ref", "no_reference"));
+        }
+        (nb, Some(machine))
+    }
+
+    /// `full`: `ptxp scale N`: N boxes at once from the reference when one
+    /// was saved (as the command does), else forks of `main`.
+    async fn scale(&self, main: &DevBox, machine: Option<&str>) {
+        let n = self.opts.scale_count();
+        self.sink.status(&format!("scale {n}: {} in parallel", if machine.is_some() { "from the reference" } else { "forking main" }));
         let sem = tokio::sync::Semaphore::new(SPAWN_CONCURRENCY);
         let t0 = Instant::now();
         let names: Vec<String> = (1..=n).map(|i| self.name(&format!("s{i}"))).collect();
         let res = futures_util::future::join_all(names.iter().map(|name| async {
             let _p = sem.acquire().await;
-            self.fork(main, name, "scale").await
+            match machine.and_then(|m| self.hooks.boot_reference(self.ctx, m, name, &self.opts.home, self.opts.size)) {
+                Some(f) => self.product_box("scale", name, f).await,
+                None => self.fork(main, name, "scale").await,
+            }
         }))
         .await;
         let ok = res.iter().filter(|r| r.is_some()).count();
-        let mut wall = Row::new("scale_all").attr("n", n).attr("ok", ok);
+        let mut wall = Row::new("scale_all").attr("n", n).attr("ok", ok).attr("from", if machine.is_some() { "reference" } else { "fork" });
         wall.ms = ms(t0);
         wall.ok = ok == n;
         if !wall.ok {
@@ -467,23 +579,124 @@ impl Bench<'_> {
     // ── the link ─────────────────────────────────────────────────────────────
 
     /// A server starts listening on the box → it answers on this computer's
-    /// localhost. `listen` is the box side (start + confirm), `forward` the
-    /// rest; the total is an upper bound on the link's share.
-    async fn port(&self, b: &DevBox) {
+    /// localhost, with the link already up (as attach leaves it). `listen` is
+    /// the box side (start + confirm), `bound` until this computer accepts on
+    /// the port, `first_byte` the first answer through it; the row's time is
+    /// the spec's "port → localhost" (`bound`, plus a box-side `listen` that
+    /// overlaps the agent's poll). `link_ms` is the daemon's start.
+    /// The link up, then the port and the new windows over it, then down.
+    async fn linked(&self, b: &DevBox) {
+        let up = self.port(b).await;
+        if up {
+            self.windows(b).await;
+        } else {
+            self.push(Row::skipped("window", "no_link").on(b));
+        }
+        if let Some(f) = self.hooks.unlink(self.ctx, b) {
+            let _ = f.await;
+        }
+    }
+
+    /// New windows through the ptxp binary, `windows` per way, the first of
+    /// each typing the keystrokes: the platform's terminal only
+    /// (`echo_window_api`), cached (attach's race, whichever path leads:
+    /// `echo_window`, its `via` attr), uncached; then one more cached window
+    /// once both paths have a measured echo (`echo_window_lead`: what the
+    /// user feels from then on).
+    async fn windows(&self, b: &DevBox) {
+        let plan = [(WindowWay::CachedApi, self.opts.windows, "echo_window_api"), (WindowWay::Cached, self.opts.windows, "echo_window"), (WindowWay::Uncached, self.opts.windows, ""), (WindowWay::Cached, 1, "echo_window_lead")];
+        for (way, n, echo_op) in plan {
+            for i in 0..n {
+                let keys = if !echo_op.is_empty() && i == 0 { self.opts.keys } else { 0 };
+                self.sink.status(&format!("new window on {} ({}, {}/{n})", b.name, way.op(), i + 1));
+                let Some(f) = self.hooks.window(b, way, keys) else {
+                    self.push(Row::skipped(way.op(), "no_window").on(b));
+                    return;
+                };
+                let t0 = Instant::now();
+                match f.await {
+                    Ok(w) => {
+                        let mut r = Row::new(way.op()).on(b);
+                        r.ms = w.prompt_ms;
+                        r.ok = true;
+                        if let Some(fb) = w.first_byte_ms {
+                            r.phases.insert("first_byte".into(), fb);
+                        }
+                        if let Some(v) = &w.via {
+                            r.attrs.insert("via".into(), v.as_str().into());
+                        }
+                        // The lead window's prompt is a cached one too.
+                        if echo_op != "echo_window_lead" {
+                            self.push(r);
+                        }
+                        if keys > 0 {
+                            let mut e = echo_row(w.echo_us, w.lost, keys).on(b);
+                            e.op = echo_op.into();
+                            if let Some(v) = &w.via {
+                                e.attrs.insert("via".into(), v.as_str().into());
+                            }
+                            self.push(e);
+                        }
+                    }
+                    Err(e) => self.push(Row::failed(way.op(), ms(t0), &e).on(b)),
+                }
+            }
+        }
+    }
+
+    /// TCP connect to the API's edge and to the box's preview host (the
+    /// link's: the region itself), and a request on a warm connection to the
+    /// API (edge → origin and back): what a keystroke cannot beat.
+    async fn rtt(&self, b: &DevBox) {
+        self.sink.status("timing the round trips");
+        let api_host = url::Url::parse(self.ctx.client.api_url()).ok().and_then(|u| u.host_str().map(str::to_string));
+        let preview = ptxp_api::sandbox::expose(self.ctx, b, 47000, Duration::from_secs(600)).await.ok();
+        let box_host = preview.and_then(|p| url::Url::parse(&p.url).ok()).and_then(|u| u.host_str().map(str::to_string));
+        for (op, host) in [("rtt_edge", api_host), ("rtt_box", box_host)] {
+            let Some(host) = host else {
+                self.push(Row::skipped(op, "no_host"));
+                continue;
+            };
+            let t0 = Instant::now();
+            // The region's preview domain, not the box's own name.
+            let shown = if op == "rtt_box" { host.split_once('.').map(|(_, d)| format!("*.{d}")).unwrap_or_default() } else { host.clone() };
+            match tcp_connects(&host, 443, 15).await {
+                Ok(us) => self.push(sample_row(op, us).attr("host", shown)),
+                Err(e) => self.push(Row::failed(op, ms(t0), &e)),
+            }
+        }
+        let t0 = Instant::now();
+        let mut us = Vec::new();
+        for _ in 0..16 {
+            let s = Instant::now();
+            if self.ctx.client.get("/health").timeout(Duration::from_secs(10)).no_retry().send::<Value>().await.is_ok() {
+                us.push(s.elapsed().as_micros() as u64);
+            }
+        }
+        // The first opens the connection; the rest reuse it.
+        if us.len() > 1 {
+            us.remove(0);
+            self.push(sample_row("rtt_origin", us));
+        } else {
+            self.push(Row::failed("rtt_origin", ms(t0), &anyhow::anyhow!("GET /health did not answer")));
+        }
+    }
+
+    async fn port(&self, b: &DevBox) -> bool {
         let Some(link) = self.hooks.link(self.ctx, b) else {
             self.push(Row::skipped("port", "no_link").on(b));
-            return;
+            return false;
         };
         self.sink.status(&format!("linking {}", b.name));
         let lt = Instant::now();
         if let Err(e) = link.await {
             self.push(Row::failed("port", ms(lt), &e.context("link")).on(b));
-            return;
+            return false;
         }
         let link_ms = ms(lt);
         let Some(port) = free_local_port() else {
             self.push(Row::skipped("port", "no_free_port").on(b));
-            return;
+            return true;
         };
         self.sink.status(&format!("port {port} on {} → localhost", b.name));
         let t0 = Instant::now();
@@ -493,16 +706,19 @@ impl Bench<'_> {
             anyhow::ensure!(r.ok(), "the bench server did not start on the box (exit {})", r.code);
             row.phases.insert("listen".into(), ms(t0));
             let mark = Instant::now();
+            // Bound here (the box's list arrived), then the first answer
+            // through the tunnel (a new connection to the box per socket).
+            local_bound(port, Duration::from_secs(15)).await?;
+            row.phases.insert("bound".into(), ms(mark));
+            let mark = Instant::now();
             local_http_ok(port, Duration::from_secs(15)).await?;
-            row.phases.insert("forward".into(), ms(mark));
+            row.phases.insert("first_byte".into(), ms(mark));
             Ok(())
         }
         .await;
         self.push_result(row, t0, r);
         let _ = exec(self.ctx, b, &format!("pkill -f 'http.server {port}' 2>/dev/null; true"), Duration::from_secs(15)).await;
-        if let Some(f) = self.hooks.unlink(self.ctx, b) {
-            let _ = f.await;
-        }
+        true
     }
 
     // ── the home volume ──────────────────────────────────────────────────────
@@ -582,7 +798,8 @@ impl Bench<'_> {
             let took = ms(t);
             match r {
                 Ok(res) => {
-                    let mut row = Row::new(op).attr("files", files.len()).attr("sent_bytes", res.uploaded_bytes);
+                    let mut row = Row::new(op).attr("files", files.len()).attr("sent_bytes", res.uploaded_bytes).attr("wire_bytes", res.wire_bytes);
+                    row.phases = upload_phases(&res.phases);
                     row.ms = took;
                     row.bytes = Some(total);
                     row.attrs.insert("mib_s".into(), json!(((total as f64 / 1_048_576.0) / (took.max(1) as f64 / 1000.0) * 10.0).round() / 10.0));
@@ -601,6 +818,48 @@ impl Bench<'_> {
         }
         if !self.opts.keep {
             let _ = self.ctx.client.delete(format!("/v1/volumes/{}", vol.id())).query("missing_ok", "true").send_unit().await;
+        }
+    }
+
+    /// `--upload-home`: this computer's home as onboarding moves it, to a
+    /// scratch volume: cold (fresh hash cache, every block missing), then
+    /// unchanged (the cache, nothing sent).
+    async fn upload_home(&self) {
+        if !self.opts.upload_home {
+            return;
+        }
+        let vol = format!("home-perf-{}-h", self.run);
+        if let Ok(mut v) = self.volumes.lock() {
+            v.push(vol.clone());
+        }
+        for (op, cold) in [("upload_home", true), ("upload_home_warm", false)] {
+            let Some(f) = self.hooks.upload_home(self.ctx, &vol, cold) else {
+                self.push(Row::skipped(op, "no_home_hook"));
+                return;
+            };
+            self.sink.status(&format!("{op}: this home to {vol}"));
+            let t0 = Instant::now();
+            match f.await {
+                Ok(h) => {
+                    let took = ms(t0);
+                    let mut r = Row::new(op).attr("files", h.files).attr("skipped", h.skipped).attr("sent_bytes", h.sent_bytes).attr("wire_bytes", h.wire_bytes);
+                    r.ms = took;
+                    r.bytes = Some(h.bytes);
+                    r.phases = h.phases;
+                    let mib_s = |b: u64| json!(((b as f64 / 1_048_576.0) / (took.max(1) as f64 / 1000.0) * 10.0).round() / 10.0);
+                    r.attrs.insert("mib_s".into(), mib_s(h.bytes));
+                    r.attrs.insert("wire_mib_s".into(), mib_s(h.wire_bytes));
+                    r.ok = cold || h.sent_bytes == 0;
+                    if !r.ok {
+                        r.error_code = Some("resent_blocks".into());
+                    }
+                    self.push(r);
+                }
+                Err(e) => {
+                    self.push(Row::failed(op, ms(t0), &e));
+                    return;
+                }
+            }
         }
     }
 
@@ -639,7 +898,55 @@ impl Bench<'_> {
             }
         }))
         .await;
+        // Volumes after the boxes that mount them (a delete is asynchronous:
+        // a volume still mounted answers 409 for a little while).
+        let vols: Vec<String> = self.volumes.lock().map(|v| v.clone()).unwrap_or_default();
+        futures_util::future::join_all(vols.iter().map(|v| async move {
+            for _ in 0..45 {
+                match self.ctx.client.delete(format!("/v1/volumes/{v}")).query("missing_ok", "true").timeout(Duration::from_secs(30)).send_unit().await {
+                    Ok(()) => return,
+                    Err(e) if e.is_not_found() => return,
+                    Err(e) if e.status() == Some(409) || e.is_transient() => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => return,
+                }
+            }
+        }))
+        .await;
     }
+}
+
+/// An upload's phases as row phases.
+fn upload_phases(p: &ptxp_api::volumes::UploadPhases) -> BTreeMap<String, u64> {
+    [("list", p.list_ms), ("hash", p.hash_ms), ("plan", p.plan_ms), ("blocks", p.blocks_ms), ("commit", p.commit_ms)].into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+/// `n` TCP connects to `host:port` (one DNS lookup first), µs each.
+async fn tcp_connects(host: &str, port: u16, n: usize) -> anyhow::Result<Vec<u64>> {
+    let addr = tokio::net::lookup_host((host, port)).await?.next().ok_or_else(|| anyhow::anyhow!("{host} does not resolve"))?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let s = Instant::now();
+        let c = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await;
+        if let Ok(Ok(sock)) = c {
+            out.push(s.elapsed().as_micros() as u64);
+            drop(sock);
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "no connect to {host}:{port} succeeded");
+    Ok(out)
+}
+
+/// A row of samples (µs): ms = p50, attrs p90 and min in ms.
+fn sample_row(op: &str, us: Vec<u64>) -> Row {
+    let mut sorted = us;
+    sorted.sort_unstable();
+    let p = |q: f64| crate::query::percentile(&sorted, q);
+    let to_ms = |us: u64| (us as f64 / 100.0).round() / 10.0;
+    let mut r = Row::new(op).attr("n", sorted.len()).attr("p50", to_ms(p(50.0))).attr("p90", to_ms(p(90.0))).attr("min", to_ms(sorted[0]));
+    r.ms = p(50.0).div_ceil(1000);
+    r.ok = true;
+    r.samples = sorted.iter().map(|u| u.div_ceil(1000)).collect();
+    r
 }
 
 // ── pieces ───────────────────────────────────────────────────────────────────
@@ -857,6 +1164,20 @@ fn free_local_port() -> Option<u16> {
     let _ = getrandom::fill(&mut b);
     let start = 38_000 + (u16::from_le_bytes(b) % 1000);
     (0..1000u16).map(|i| 38_000 + (start - 38_000 + i) % 1000).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+}
+
+/// Something accepts on 127.0.0.1:`port` (the link bound it).
+async fn local_bound(port: u16, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(200), tokio::net::TcpStream::connect(("127.0.0.1", port))).await {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(ApiError::Timeout(format!("localhost:{port} never bound")).into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// GET / on localhost:`port` until it answers HTTP (any status).

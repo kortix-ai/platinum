@@ -352,27 +352,34 @@ pub(crate) async fn upgrade(mut sock: TcpStream, accept: &str, proto: Option<&st
 
 async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let mut rx = st.ports.clone();
-    // The poller skips ticks while nobody listens: start from a fresh read.
+    // The poller skips ticks while nobody listens, so the channel's value can
+    // be from long ago: start from a fresh read, and take the channel's
+    // value only once the poller changes it. (Reading it right after the
+    // fresh list sent the stale one: a port that had just opened was
+    // forwarded, dropped and forwarded again, notification twice.)
     rx.borrow_and_update();
-    let fresh = (st.read)();
+    let mut now = (st.read)();
     let (mut tx, mut inbound) = ws.split();
     let mut last: Option<Vec<u16>> = None;
-    let mut first = Some(fresh);
     // The first beat right after the first list: a connection made just as
     // the box stops must not go 15 s without proving anything.
     let mut beat = tokio::time::interval(st.opts.heartbeat);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let now = first.take().unwrap_or_else(|| rx.borrow_and_update().clone());
         if last.as_ref() != Some(&now) {
             let text = serde_json::to_string(&now).unwrap_or_else(|_| "[]".into());
             if tx.send(Message::Text(text.into())).await.is_err() {
                 return;
             }
-            last = Some(now);
+            last = Some(now.clone());
         }
         tokio::select! {
-            r = rx.changed() => if r.is_err() { return },
+            r = rx.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                now = rx.borrow_and_update().clone();
+            }
             _ = beat.tick() => if tx.send(Message::Text(st.hb.clone().into())).await.is_err() { return },
             m = inbound.next() => match m {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,

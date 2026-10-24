@@ -424,7 +424,7 @@ pub struct MetricsArgs {
 
 #[derive(Args, Debug)]
 pub struct BenchArgs {
-    /// quick or full.
+    /// quick, full, or home (scan and uploads only, no boxes).
     #[arg(long, default_value = "quick")]
     pub suite: String,
     /// Parallel spawns (default: the suite's).
@@ -448,6 +448,18 @@ pub struct BenchArgs {
     /// Write the report here (default reports/experience in a checkout).
     #[arg(long)]
     pub out: Option<String>,
+    /// `scale N` in the full suite (default: --boxes).
+    #[arg(long, default_value_t = 0)]
+    pub scale: usize,
+    /// The random-bytes upload, MiB (default: the suite's).
+    #[arg(long)]
+    pub upload_mib: Option<usize>,
+    /// Also upload this HOME as onboarding would (a fixture HOME only: never your own).
+    #[arg(long)]
+    pub upload_home: bool,
+    /// New windows timed per way (cached link · platform only · uncached).
+    #[arg(long, default_value_t = 3)]
+    pub windows: usize,
 }
 
 /// `16384`, `16g`, `16G`, `512m`, `1.5g` → MiB.
