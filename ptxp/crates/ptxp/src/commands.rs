@@ -353,7 +353,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             step_ok(g, &b.name, "deleted (your home volume is untouched)", Some(t0.elapsed()));
             Ok(0)
         }
-        Command::Move { path, box_name, worktrees } => move_cmd(g, &path, box_name.as_deref(), worktrees).await,
+        Command::Move { path, box_name, worktrees, no_env_files } => move_cmd(g, &path, box_name.as_deref(), worktrees, no_env_files).await,
         Command::MoveFile { path } => move_file(g, &path).await,
         Command::Exec { name, command } => exec_cmd(g, &name, &command).await,
         Command::Onboard(a) => onboard_cmd(g, a).await,
@@ -1062,10 +1062,13 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool) -> anyhow::Result<i32> {
+async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool, no_env_files: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let root = ptxp_move::resolve_folder(path, &ptxp_api::paths::home());
-    let plans = tokio::task::spawn_blocking(move || ptxp_move::repos::plan_folder(&root, worktrees)).await?;
+    let mut plans = tokio::task::spawn_blocking(move || ptxp_move::repos::plan_folder(&root, worktrees)).await?;
+    if no_env_files {
+        plans.iter_mut().for_each(|p| p.env_files.clear());
+    }
     if plans.is_empty() {
         return Err(CliError::new(format!("no git repositories under {path}")).code(2).into());
     }

@@ -669,7 +669,10 @@ fn is_size_refusal(e: &anyhow::Error) -> bool {
 /// False when the home already had them.
 async fn box_cli(ctx: &Ctx, home: &str, tk: &Tk) -> anyhow::Result<bool> {
     let vol = Volume::open(&ctx.client, home).await?;
-    let has_key = vol.read_opt("/.config/platinum/credentials").await?.is_some_and(|b| !b.is_empty());
+    let has_key = match vol.read_opt("/.config/platinum/credentials").await?.filter(|b| !b.is_empty()) {
+        Some(b) => key_alive(ctx, &String::from_utf8_lossy(&b)).await,
+        None => false,
+    };
     let mut up = Uploader::new();
     for p in skill::volume_paths() {
         up.bytes(Bytes::from_static(skill::SKILL_MD.as_bytes()), &p, 0o644);
@@ -686,6 +689,29 @@ async fn box_cli(ctx: &Ctx, home: &str, tk: &Tk) -> anyhow::Result<bool> {
     }
     vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await?;
     Ok(!has_key)
+}
+
+/// Whether the box key in a home's `credentials` is still a live key of this
+/// org: a key revoked since (logout --everywhere, a cleanup) left every box
+/// signed out while onboarding said "already there". Unknown → alive (never
+/// churn keys on an API hiccup).
+async fn key_alive(ctx: &Ctx, credentials: &str) -> bool {
+    let Some(prefix) = key_prefix(credentials) else { return true };
+    let Ok(keys) = ctx.client.get("/v1/auth/api-keys").send::<serde_json::Value>().await else { return true };
+    let rows = keys.as_array().or_else(|| keys.get("data").and_then(|d| d.as_array())).cloned().unwrap_or_default();
+    let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
+    rows.iter().any(|k| {
+        let s = |f: &str| k.get(f).and_then(|v| v.as_str());
+        s("prefix") == Some(prefix.as_str()) && k.get("revokedAt").or_else(|| k.get("revoked_at")).is_none_or(|v| v.is_null()) && s("expiresAt").or_else(|| s("expires_at")).is_none_or(|e| e > now.as_str())
+    })
+}
+
+/// `pt_live_<prefix>_<secret>` → `pt_live_<prefix>`, the part the API lists.
+fn key_prefix(credentials: &str) -> Option<String> {
+    let at = credentials.find("pt_live_")?;
+    let rest = &credentials[at + 8..];
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (!id.is_empty() && rest[id.len()..].starts_with('_')).then(|| format!("pt_live_{id}"))
 }
 
 /// The finished screen: repos, the node-share note, what next.
@@ -748,6 +774,13 @@ pub fn launch_agent(agent: &Agent) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_key_is_known_by_its_listed_prefix() {
+        assert_eq!(key_prefix("[default]\ndefault = pt_live_4jxqnxvtbhs8g_s3cr3tvalue\n").as_deref(), Some("pt_live_4jxqnxvtbhs8g"));
+        assert_eq!(key_prefix("default = something-else"), None);
+        assert_eq!(key_prefix("default = pt_live_nounderscore"), None);
+    }
 
     fn rp(local: u64, dirty: u64) -> RepoPlan {
         RepoPlan {

@@ -1,0 +1,366 @@
+{
+  "meta": {
+    "at": "2026-10-24T10:48:03.202Z",
+    "ptxp": "ptxp 0.1.0",
+    "api": "https://api.platinum.dev",
+    "api_sha": "c05ecfb57f9c",
+    "home": "home-bench",
+    "box": "bench",
+    "size": "4c/8g",
+    "only": "gh,git",
+    "repos": [
+      "suna",
+      "platinum"
+    ],
+    "scale": 3,
+    "run": "sveq9635",
+    "total_ms": 301184
+  },
+  "rows": [
+    {
+      "layer": "A",
+      "phase": "onboard: home volume",
+      "ms": 442,
+      "ok": true
+    },
+    {
+      "layer": "A",
+      "phase": "onboard: box image",
+      "ms": 64,
+      "ok": true
+    },
+    {
+      "layer": "A",
+      "phase": "onboard: box key",
+      "ms": 1408,
+      "ok": true
+    },
+    {
+      "layer": "A",
+      "phase": "onboard: move home",
+      "ms": 2580,
+      "ok": true,
+      "detail": {
+        "history_days": 0,
+        "kinds": [
+          {
+            "bytes": 216,
+            "files": 1,
+            "kind": "gh"
+          },
+          {
+            "bytes": 517,
+            "files": 1,
+            "kind": "git"
+          }
+        ],
+        "uploaded_bytes": 0
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "onboard: boot box",
+      "ms": 3273,
+      "ok": true
+    },
+    {
+      "layer": "A",
+      "phase": "onboard: box setup",
+      "ms": 2041,
+      "ok": true
+    },
+    {
+      "layer": "A",
+      "phase": "onboarding total (gh,git, no repos)",
+      "ms": 9102,
+      "ok": true,
+      "detail": {
+        "box": "bench",
+        "home": "home-bench",
+        "node_share": false
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "move suna",
+      "ms": 141146,
+      "ok": true,
+      "detail": {
+        "dest": "/work/suna",
+        "stage_ms": 22153,
+        "restore_ms": 115069,
+        "staged_bytes": 107774790
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "move platinum",
+      "ms": 16999,
+      "ok": true,
+      "detail": {
+        "dest": "/work/platinum",
+        "stage_ms": 2785,
+        "restore_ms": 12541,
+        "staged_bytes": 1053056
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "verify suna: HEAD + git status",
+      "ms": 0,
+      "ok": false,
+      "detail": {
+        "head": "79e350b2aa68",
+        "box_head": "79e350b2aa68",
+        "changes": 11,
+        "missing": [],
+        "extra": [
+          "?? .claude/settings.local.json"
+        ]
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "verify suna: no env files",
+      "ms": 0,
+      "ok": true,
+      "detail": {
+        "env_files": 0
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "verify platinum: HEAD + git status",
+      "ms": 0,
+      "ok": true,
+      "detail": {
+        "head": "4cd2bf06a922",
+        "box_head": "4cd2bf06a922",
+        "changes": 8,
+        "missing": [],
+        "extra": []
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "verify platinum: no env files",
+      "ms": 0,
+      "ok": true,
+      "detail": {
+        "env_files": 0
+      }
+    },
+    {
+      "layer": "A",
+      "phase": "home holds only the moved kinds",
+      "ms": 0,
+      "ok": true,
+      "detail": {
+        "kinds": [
+          "gh",
+          "git"
+        ],
+        "repos": [
+          "suna",
+          "platinum"
+        ]
+      }
+    },
+    {
+      "layer": "B",
+      "phase": "suna: git status",
+      "ms": 59,
+      "ok": true,
+      "detail": {
+        "mac_ms": 83,
+        "exec_wall_ms": 439
+      }
+    },
+    {
+      "layer": "B",
+      "phase": "suna: git status (warm)",
+      "ms": 58,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "suna: pnpm install (cold: no cache, no node_modules)",
+      "ms": 38962,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "suna: pnpm install (warm cache, no node_modules)",
+      "ms": 15789,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "suna: pnpm install (no-op)",
+      "ms": 2447,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: git status",
+      "ms": 15,
+      "ok": true,
+      "detail": {
+        "mac_ms": 50,
+        "exec_wall_ms": 358
+      }
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: git status (warm)",
+      "ms": 14,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: bun install (cold: no cache, no node_modules)",
+      "ms": 1184,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: bun install (warm cache, no node_modules)",
+      "ms": 147,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: bun install (no-op)",
+      "ms": 22,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: typecheck packages/cli",
+      "ms": 26,
+      "ok": false,
+      "detail": {
+        "exit": 127,
+        "tail": "$ tsc --noEmit\n/usr/bin/bash: line 1: tsc: command not found\nerror: script \"typecheck\" exited with code 127"
+      }
+    },
+    {
+      "layer": "B",
+      "phase": "platinum: typecheck packages/cli (again)",
+      "ms": 22,
+      "ok": false,
+      "detail": {
+        "exit": 127,
+        "tail": "$ tsc --noEmit\n/usr/bin/bash: line 1: tsc: command not found\nerror: script \"typecheck\" exited with code 127"
+      }
+    },
+    {
+      "layer": "B",
+      "phase": "claude --version",
+      "ms": 95,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "codex --version",
+      "ms": 3540,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "gh auth status",
+      "ms": 305,
+      "ok": true
+    },
+    {
+      "layer": "B",
+      "phase": "ls ~ (home volume)",
+      "ms": 4,
+      "ok": true
+    },
+    {
+      "layer": "C",
+      "phase": "window → prompt (first)",
+      "ms": 760,
+      "ok": true
+    },
+    {
+      "layer": "C",
+      "phase": "window → prompt (cached)",
+      "ms": 579,
+      "ok": true
+    },
+    {
+      "layer": "C",
+      "phase": "window → prompt (cached)",
+      "ms": 575,
+      "ok": true
+    },
+    {
+      "layer": "C",
+      "phase": "keystroke echo (200 keys)",
+      "ms": 54,
+      "ok": true,
+      "detail": {
+        "p50": 54,
+        "p90": 56,
+        "p99": 59,
+        "n": 200
+      }
+    },
+    {
+      "layer": "C",
+      "phase": "fork (one box, repos on /work)",
+      "ms": 5217,
+      "ok": true,
+      "detail": "box.fork 4.2 s (boot 3.6 s · commit 576 ms)"
+    },
+    {
+      "layer": "C",
+      "phase": "home: write on one box → visible on another",
+      "ms": 439,
+      "ok": true,
+      "detail": {
+        "guest_clocks": true,
+        "mac_wall_ms": 1441
+      }
+    },
+    {
+      "layer": "C",
+      "phase": "scale 3 (parallel, from the box)",
+      "ms": 6265,
+      "ok": true,
+      "detail": {
+        "ok": 3,
+        "per_box": [
+          "4.8 s",
+          "5.5 s",
+          "4.3 s"
+        ]
+      }
+    },
+    {
+      "layer": "C",
+      "phase": "resize fork 4c/8g → 8c/16g",
+      "ms": 6947,
+      "ok": true,
+      "detail": {
+        "live": false,
+        "phases": "box.resize 6.1 s (resize 312 ms · start 3.1 s · stop 2.7 s)"
+      }
+    },
+    {
+      "layer": "C",
+      "phase": "stop",
+      "ms": 2274,
+      "ok": true
+    },
+    {
+      "layer": "C",
+      "phase": "start a stopped box (cold boot of its root volume)",
+      "ms": 3999,
+      "ok": true,
+      "detail": "box.start 3.0 s (accept 723 ms · running 2.2 s)"
+    }
+  ]
+}

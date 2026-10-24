@@ -4,7 +4,7 @@
 //! and unstaged diffs, untracked files and ignored env files. Nothing heavy
 //! moves; the box reinstalls.
 
-use super::git::{git, git_to, DIFF};
+use super::git::{git, git_in, git_to, DIFF};
 use ptxp_api::boxes::DevBox;
 use ptxp_api::exec::{as_dev, sh_quote, ExecResult};
 use ptxp_api::sandbox::{self, MountReq};
@@ -286,14 +286,24 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
     if main && !plan.head.is_empty() {
         let mut args: Vec<String> = vec!["bundle".into(), "create".into(), tmp.join("local.bundle").to_string_lossy().into_owned(), "--branches".into()];
         match (&remote, clone) {
-            (Some((name, _)), true) => {
-                if plan.local_only_commits > 0 || !stash_shas.is_empty() {
+            (Some((name, _)), true) => match remote_has(p, name) {
+                // What the clone will have is what the remote has now, not what
+                // this repo's remote-tracking refs remember: a branch deleted on
+                // the remote (never pruned here) is only in the bundle (bench:
+                // suna's 2,056 branches, dozens of them gone from GitHub).
+                Some(have) => {
+                    args.extend(stash_shas.iter().cloned());
+                    if !have.is_empty() {
+                        args.push("--not".into());
+                        args.extend(have);
+                    }
+                }
+                None if plan.local_only_commits > 0 || !stash_shas.is_empty() => {
                     args.extend(stash_shas.iter().cloned());
                     args.extend(["--not".into(), format!("--remotes={name}")]);
-                } else {
-                    args.clear();
                 }
-            }
+                None => args.clear(),
+            },
             _ => {
                 args.push("--tags".into());
                 args.extend(stash_shas.iter().cloned());
@@ -393,6 +403,32 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
     Ok(st)
 }
 
+/// The commits `remote` has now (`git ls-remote`) that are also here: the
+/// bundle's exclusions. None when the remote cannot be asked.
+fn remote_has(p: &Path, remote: &str) -> Option<Vec<String>> {
+    let ls = git(p, &["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15", "ls-remote", "--heads", "--tags", remote]);
+    if !ls.ok {
+        return None;
+    }
+    let mut shas: Vec<String> = ls.text().lines().filter_map(|l| l.split('\t').next()).filter(|s| s.len() >= 40).map(str::to_string).collect();
+    shas.sort();
+    shas.dedup();
+    if shas.is_empty() {
+        return Some(vec![]);
+    }
+    // Only objects this repo has can be exclusions (others are a bad revision);
+    // a tag object stands for its commit.
+    let input = shas.iter().map(|s| format!("{s}^{{commit}}\n")).collect::<String>();
+    let ck = git_in(p, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], input.as_bytes());
+    if !ck.ok {
+        return None;
+    }
+    let mut have: Vec<String> = ck.text().lines().filter_map(|l| l.split_once(' ')).filter(|(_, t)| *t == "commit").map(|(s, _)| s.to_string()).collect();
+    have.sort();
+    have.dedup();
+    Some(have)
+}
+
 fn write(dir: &Path, name: &str, data: &[u8]) -> anyhow::Result<()> {
     std::fs::write(dir.join(name), data).map_err(|e| anyhow::anyhow!("writing {name}: {e}"))
 }
@@ -451,18 +487,17 @@ fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>) -> String {
         line("  fi");
         line("  git fetch -q \"$S/local.bundle\" 'refs/*:refs/pt-local/*'");
         line("fi");
+        // One batch, not processes per ref (suna: 2,056 branches took 23 s):
+        // which commits are here, which tags / remote branches / upstreams
+        // exist, then one update-ref transaction and one config append.
         line("if [ -s \"$S/refs\" ]; then");
         line("  step 'restoring branches'");
-        line("  while read -r ref sha up; do");
-        line("    if ! git cat-file -e \"$sha\" 2>/dev/null; then echo \"ptxp: skipped $ref: $sha is not on the box\" >&2; continue; fi");
-        line("    case \"$ref\" in");
-        line("      refs/heads/*) git update-ref \"$ref\" \"$sha\" ;;");
-        line("      refs/tags/*) if ! git show-ref -q --verify \"$ref\"; then git update-ref \"$ref\" \"$sha\"; fi ;;");
-        line("    esac");
-        line("    if [ -n \"$up\" ] && git show-ref -q --verify \"refs/remotes/origin/$up\"; then");
-        line("      git config \"branch.${ref#refs/heads/}.remote\" origin; git config \"branch.${ref#refs/heads/}.merge\" \"refs/heads/$up\"");
-        line("    fi");
-        line("  done < \"$S/refs\"");
+        line("  cut -d' ' -f2 \"$S/refs\" | git cat-file --batch-check='%(objectname) %(objecttype)' > \"$S/have\"");
+        line("  { git for-each-ref --format='%(refname)' refs/tags refs/remotes/origin; git config --get-regexp '^branch\\..*\\.merge$' | sed 's/^branch\\.\\(.*\\)\\.merge .*/cfg:\\1/' || true; } > \"$S/known\"");
+        line("  : > \"$S/update\"; : > \"$S/upstream\"");
+        line(&format!("  awk -v have=\"$S/have\" -v known=\"$S/known\" -v upd=\"$S/update\" -v cfg=\"$S/upstream\" {} \"$S/refs\"", q(RESTORE_REFS_AWK)));
+        line("  if [ -s \"$S/update\" ]; then git update-ref --stdin < \"$S/update\"; fi");
+        line("  if [ -s \"$S/upstream\" ]; then cat \"$S/upstream\" >> \"$(git rev-parse --git-dir)/config\"; fi");
         line("fi");
     }
     line("if [ -n \"$HEAD_SHA\" ]; then");
@@ -488,11 +523,42 @@ fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>) -> String {
     line("  while IFS= read -r -d '' p && IFS= read -r -d '' t; do mkdir -p \"$(dirname \"$D/$p\")\"; ln -sfn \"$t\" \"$D/$p\"; done < \"$S/symlinks\"");
     line("fi");
     line("step 'cleaning up'");
-    line("git for-each-ref --format='%(refname)' refs/pt-local | while read -r r; do git update-ref -d \"$r\"; done");
+    line("git for-each-ref --format='delete %(refname)' refs/pt-local | git update-ref --stdin");
     line("NOW=\"$(git rev-parse -q --verify HEAD || true)\"");
     line("if [ \"$NOW\" != \"$HEAD_SHA\" ]; then echo \"ptxp: HEAD is ${NOW:-unborn}, expected $HEAD_SHA\" >&2; exit 5; fi");
     line("echo \"moved $(git rev-parse -q --short HEAD || echo unborn) $(git status --porcelain | wc -l | tr -d ' ') changed\"");
     s
+}
+
+/// `refs` lines (`ref sha upstream`) → update-ref commands (branches always,
+/// tags only when new) and `[branch]` sections for upstreams the box has and
+/// the branch lacks; a commit not on the box is skipped and said.
+// (No backslash escaping: git refuses `\` in a ref name.)
+const RESTORE_REFS_AWK: &str = r#"function esc(s) { gsub(/"/, "\\\"", s); return s }
+BEGIN {
+  while ((getline l < have) > 0) { split(l, f, " "); if (f[2] != "missing") ok[f[1]] = 1 }
+  while ((getline l < known) > 0) k[l] = 1
+}
+{
+  ref = $1; sha = $2; up = $3
+  if (!(sha in ok)) { print "ptxp: skipped " ref ": " sha " is not on the box" > "/dev/stderr"; next }
+  if (ref ~ /^refs\/heads\//) print "update " ref " " sha > upd
+  else if (ref ~ /^refs\/tags\// && !(ref in k)) print "create " ref " " sha > upd
+  b = substr(ref, 12)
+  if (ref ~ /^refs\/heads\// && up != "" && (("refs/remotes/origin/" up) in k) && !(("cfg:" b) in k))
+    printf "[branch \"%s\"]\n\tremote = origin\n\tmerge = \"refs/heads/%s\"\n", esc(b), esc(up) > cfg
+}"#;
+
+/// As dev: clone `url` to `dest` unless something is there. Into a side
+/// directory first, so a clone cut short is never taken for the repository
+/// (the restore then clones itself).
+pub fn preclone_script(dest: &str, url: &str) -> String {
+    let q = sh_quote;
+    format!(
+        "D={}; T=\"$D.ptxp-clone\"; if [ -e \"$D\" ]; then exit 0; fi; mkdir -p \"$(dirname \"$D\")\" && rm -rf \"$T\" && if git clone -q --no-checkout {} \"$T\"; then mv \"$T\" \"$D\"; else rm -rf \"$T\"; exit 1; fi\n",
+        q(dest),
+        q(url)
+    )
 }
 
 /// Exit code of the transfer when the stage is not in the fresh mount (attach again).
@@ -572,17 +638,29 @@ pub async fn move_repo(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink) 
     let (p, dir) = (plan.clone(), tmp.0.clone());
     let staged_f = tokio::task::spawn_blocking(move || stage_local(&p, &dir, clone));
     let vol_name = home_volume();
-    let (staged, vol) = tokio::join!(staged_f, Volume::open(&ctx.client, &vol_name));
-    let (staged, vol) = (staged??, vol?);
-
-    sink.status(&format!("{}: uploading {} files", plan.name, staged.files.len()));
-    let mut up = Uploader::new();
-    for (name, src, mode) in &staged.files {
-        up.file(src.clone(), &format!("{stage}/{name}"), Some(*mode))?;
-    }
-    // Temp files get new inodes each time: a hash cache could only misfire.
-    let opts = UploadOpts { overwrite: true, hash_cache: None, ..UploadOpts::default() };
-    let r = vol.upload(up, opts, sink).await?;
+    // The box clones while this computer packs and uploads (suna: a 52 s clone
+    // next to 34 s of packing and upload, which used to run one after the other).
+    let pre = async {
+        match plan.remote.as_deref().filter(|u| cloneable(u) && plan.worktree_of.is_none()) {
+            Some(url) => ptxp_api::exec::run_long(ctx, b, &as_dev(&preclone_script(&plan.dest, url)), &|_: &str| {}, Duration::from_secs(3600)).await.ok(),
+            None => None,
+        }
+    };
+    let upload = async {
+        let (staged, vol) = tokio::join!(staged_f, Volume::open(&ctx.client, &vol_name));
+        let (staged, vol) = (staged??, vol?);
+        sink.status(&format!("{}: uploading {} files", plan.name, staged.files.len()));
+        let mut up = Uploader::new();
+        for (name, src, mode) in &staged.files {
+            up.file(src.clone(), &format!("{stage}/{name}"), Some(*mode))?;
+        }
+        // Temp files get new inodes each time: a hash cache could only misfire.
+        let opts = UploadOpts { overwrite: true, hash_cache: None, ..UploadOpts::default() };
+        let r = vol.upload(up, opts, sink).await?;
+        anyhow::Ok((vol, r))
+    };
+    let (up, _) = tokio::join!(upload, pre);
+    let (vol, r) = up?;
     drop(tmp);
     // A queued commit is not the head yet, and a fresh mount reads the head.
     if r.commits.iter().any(|c| c.outcome == "queued") {
@@ -947,6 +1025,42 @@ mod tests {
         assert_eq!(fs::read_link(dest.join("link-to-a")).unwrap(), Path::new("a.txt"));
         assert_eq!(fs::metadata(dest.join(".env.local")).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(g(&dest, &["rev-parse", "--abbrev-ref", "main@{upstream}"]), "origin/main");
+    }
+
+    #[test]
+    fn a_preclone_then_the_restore_is_the_same_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        let remote = home.join("remote.git");
+        let dest = home.join("box/work/app");
+        let pre = |url: &str| Command::new("bash").arg("-c").arg(preclone_script(dest.to_str().unwrap(), url)).envs(ID.iter().copied()).status().unwrap();
+        // A failed clone leaves nothing behind: the restore clones itself.
+        assert!(!pre(home.join("nope.git").to_str().unwrap()).success());
+        assert!(!dest.exists() && !home.join("box/work/app.ptxp-clone").exists());
+        assert!(pre(remote.to_str().unwrap()).success());
+        assert!(dest.join(".git").is_dir());
+        round_trip(&repo, home, Some(remote.to_str().unwrap()));
+        // Something already there is left alone.
+        assert!(pre(remote.to_str().unwrap()).success());
+    }
+
+    #[test]
+    fn a_branch_deleted_on_the_remote_still_moves() {
+        // Pushed, then deleted on the remote by someone else: this repo's
+        // origin/gone still has it (never pruned), the box's clone does not.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        let remote = home.join("remote.git");
+        g(&repo, &["branch", "gone", "main"]);
+        g(&repo, &["push", "-q", "-u", "origin", "gone"]);
+        g(&remote, &["branch", "-D", "gone"]);
+        g(&repo, &["branch", "kept", "origin/main"]);
+        g(&repo, &["branch", "-q", "--set-upstream-to=origin/main", "kept"]);
+        let dest = round_trip(&repo, home, Some(remote.to_str().unwrap()));
+        assert_eq!(g(&dest, &["rev-parse", "gone"]), g(&repo, &["rev-parse", "gone"]));
+        assert_eq!(g(&dest, &["rev-parse", "--abbrev-ref", "kept@{upstream}"]), "origin/main");
     }
 
     #[test]
