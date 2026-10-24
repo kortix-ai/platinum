@@ -24,10 +24,11 @@ The two halves are deliberately on different infrastructure: the bench is
 built to be driven until it breaks, and the loop that watches it has to survive
 that. Nothing destructive ever runs against a customer lane.
 
-## Shipped improvement history
+## Improvement and qualification history
 
 [`improvement_history.jsonl`](improvement_history.jsonl) is the append-only,
-git-versioned journal of shipped fixes and observed component improvements.
+git-versioned journal of shipped fixes, observed component improvements and
+explicitly unqualified experiments.
 It is separate from the evaluator leaderboard and `ship.py`'s operational
 Production rollout state. Adding a journal entry cannot authorize a rating,
 promotion, rollout or certified `WIN`.
@@ -36,6 +37,8 @@ Each line records a stable ID, improvement kind, exact source/main commits,
 PR and Development deployment receipts, before/after behavior, scoped
 correctness proof, workload, metrics and qualification limits. Correctness,
 measurement and presentation fixes have no invented speedup. The initial
+Unshipped trials keep release fields null, metrics empty and qualification
+blocked; publishing their source/raw is not a product release or a win.
 backfill contains eleven improvements from PRs #1899–#1902, not eleven
 independent experiments.
 The next two entries retain PR #1905's historical-evidence authority repair and
@@ -139,6 +142,14 @@ controlled rounds and shuts down both threads. Its
 No CP/host deployment is source-required; API/edge trees and the live Development
 source remain unchanged. QA recording remains blocked; timing metrics stay empty.
 
+Entry twenty-seven preserves native inventory experiments that did not qualify.
+V1 failed its writer guard and was removed; same-source controls failed timing
+precision. Bounded native Linux could not sustain the unchanged offered load.
+The [qualification record](improvement-evidence/2026-10-24-native-list-qualification.json)
+links lossless raw/source archives, every failed setup and exact owned cleanup.
+No query code, speedup or score shipped. Frozen C8 bytes remain unchanged.
+The [class-aware replay](improvement-evidence/2026-10-24-native-list-history-replay.py)
+checks every evidence reference without turning UNQUALIFIED into PASS.
 
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
