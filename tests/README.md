@@ -62,6 +62,18 @@ need a migrated database, and host tests need Linux capabilities.
     newer unrelated siblings cannot dominate page reads. Regressions exercise
     actual route/query builders against owned PostgreSQL rows; local HTTP load
     proof is not live guest lifecycle or fleet certification.
+17. A paused JavaScript client does not bound its kernel TCP receive queue.
+    Stalled-client fixtures share `socket-receive-buffer.fixture.ts`: request
+    64 KiB before sending HTTP, verify the native readback, and fail closed on
+    unsupported platforms or descriptor/native-call changes. The private
+    `node:net` descriptor is a pinned-runtime fixture risk, not a product API.
+    Keep the 16/32 MiB producer bounds, full victim bytes, exact disconnect
+    release and same-transport greedy negative controls. Kernel calibration
+    does not repair or qualify unrelated native HTTP framing failures.
+18. Python SDK CI creates a temporary virtual environment using the selected
+    interpreter, then invokes that environment's `python -m pip` and
+    `python -m pytest`. Never bypass externally managed Python protections.
+    Live E2E remains separately credential-gated, not an offline passing claim.
 
 ## Running everything against a region
 

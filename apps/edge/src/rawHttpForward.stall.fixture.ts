@@ -5,7 +5,7 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { forwardViaRawSocket, rawHttpForwardDiagnostics } from './rawHttpForward';
 import { edgeTransportDiagnostics } from './transportAdmission';
-import { constrainClientReceiveBuffer } from './socketReceiveBuffer.fixture';
+import { constrainClientReceiveBuffer } from '../../../tests/socket-receive-buffer.fixture';
 
 // Deliberately broken consumer: the unchanged producer bound must catch a
 // forwarder that eagerly buffers the whole guest body despite a stalled client.

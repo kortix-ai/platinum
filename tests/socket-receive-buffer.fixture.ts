@@ -5,7 +5,8 @@ export const STALLED_CLIENT_RECEIVE_BYTES = 64 * 1024;
 
 /** Apply before sending the request: pausing JS reads alone leaves an OS-sized TCP window. */
 export function constrainClientReceiveBuffer(socket: net.Socket): number {
-  // Bun's node:net handle exposes the connected descriptor, not a public buffer-size setter.
+  // Private node:net handle, verified on pinned Bun 1.4.2. This is a fixture
+  // compatibility risk, never a product API; fail closed if its shape changes.
   const handle: unknown = Reflect.get(socket, '_handle');
   if (!handle || typeof handle !== 'object' || !('fd' in handle) ||
       typeof handle.fd !== 'number' || !Number.isInteger(handle.fd) || handle.fd < 0) {
@@ -31,10 +32,10 @@ export function constrainClientReceiveBuffer(socket: net.Socket): number {
     if (native.symbols.getsockopt(handle.fd, options.level, options.receive, ptr(actual), ptr(length)) !== 0) {
       throw new Error('stalled-client SO_RCVBUF readback failed');
     }
-    // Linux reports twice the requested space for its bookkeeping. Neither OS
-    // may silently leave autotuning free to buffer tens of MiB for this client.
-    if (length[0] !== actual.byteLength || actual[0] <= 0 || actual[0] > 2 * STALLED_CLIENT_RECEIVE_BYTES) {
-      throw new Error(`stalled-client SO_RCVBUF was not bounded: ${actual[0]}`);
+    // Linux doubles the requested space for kernel bookkeeping; Darwin does not.
+    const expected = STALLED_CLIENT_RECEIVE_BYTES * (process.platform === 'linux' ? 2 : 1);
+    if (length[0] !== actual.byteLength || actual[0] !== expected) {
+      throw new Error(`stalled-client SO_RCVBUF was ${actual[0]}, expected ${expected}`);
     }
     return actual[0];
   } finally {

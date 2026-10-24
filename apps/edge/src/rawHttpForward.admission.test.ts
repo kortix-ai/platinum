@@ -3,7 +3,7 @@ import net from 'node:net';
 import { forwardViaRawSocket, rawHttpForwardDiagnostics } from './rawHttpForward';
 import { createEdgeTransportAdmission, edgeTransportLimitsFromEnv } from './transportAdmission';
 import { createBackpressuredWriter, type BackpressuredWriter } from './socketWrite';
-import { constrainClientReceiveBuffer } from './socketReceiveBuffer.fixture';
+import { constrainClientReceiveBuffer } from '../../../tests/socket-receive-buffer.fixture';
 
 // The edge listens on the guest bridge, so a guest can drive requests here
 // itself. A guest that opens streams against its own sandbox and never reads
