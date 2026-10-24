@@ -60,6 +60,23 @@ This is owned local HTTP/DB scope with warm storage-list cache and fixture AuthC
 not public auth/rate-limit, guest, fleet, global-score or Production qualification.
 V1/V2 remain unaccepted; all raw receipts remain. Darwin native Bun 1.4.2's
 framing limitation remains unresolved, and frozen C8 is unchanged.
+Entries twenty and twenty-one retain PR #1918's correctness-only descriptor
+disposal and bucket-qualified deletion-audit repairs, with empty metrics and
+no invented speedup. Shared CAS/same-key other-bucket bytes survive; unknown
+historical bucket/descriptor fields remain NULL and prior audit events immutable.
+The [release proof](improvement-evidence/2026-10-24-purge-correctness-release.json)
+binds 30/30 PR and 17/17 actual-main green checks to both exact-source Dev
+control planes and the tested API subtree. Actual release audit153 upgrades
+main152; the genuine earlier unpublished audit154 observation is not relabelled.
+Local PostgreSQL/MinIO raw retains three invalid setups, 68 independent final
+key oracles and producer-asserted 160/120 aggregate counts, not per-operation raw.
+Final release proof retains 47 API/12 catalog checks with zero skipped,
+all 37 operational migrations first/reapply, exact child preservation and
+46 audit rows until owned database destruction; its PG smoke claims no S3 cleanup.
+Untimed parent-FK code/index metadata and invalid performance V1/V2 did not ship.
+The live aged-tombstone/storage-disposal human flow remains BLOCKED on dedicated
+QA credentials/fixture: no personal or Production fallback, guest/fleet/global
+qualification, Darwin Bun 1.4.2 repair or frozen-C8 rescore.
 
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
