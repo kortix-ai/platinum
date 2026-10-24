@@ -1592,6 +1592,11 @@ func register() (string, error) {
 			// once (hostCommandClaim.ts) and keeps the rest pending, where
 			// they can still move to an idle host.
 			"buildSlots": cap(buildGate),
+			// sandbox.resize_live (live_resize.go). A merged key is fine here,
+			// unlike secretsV: a rolled-back agent answers the op with "unknown
+			// op" and the control plane falls back to the stopped-box path.
+			"liveResizeV":    liveResizeWireVersion,
+			"liveResizeBoot": liveResizeMode(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -2783,8 +2788,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// Volume mounts: opened before the boot, attached as disks, and
 			// mounted in the guest once it answers (vol_attach.go).
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// false: boot with no live-resize headroom (live_resize.go). Sent
+			// for warm-pool builders, whose snapshot every clone inherits.
+			// Absent means this host's PT_LIVE_RESIZE decides.
+			LiveResize *bool `json:"liveResize,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -3010,6 +3020,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "sandbox.delete invalid target identity"
 			break
 		}
+		noteLiveResizeOptOut(p.SandboxID, false)
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
@@ -4391,6 +4402,22 @@ func handle(ctx context.Context, c hostCommand) {
 			result = r
 		}
 
+	case "sandbox.resize_live":
+		// Live CPU/RAM resize of a running VM (live_resize.go). The control
+		// plane reserved the delta before sending this and settles from the
+		// result (apps/api/src/liveResize.ts).
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+			CPU       int    `json:"cpu"`
+			RamMb     int    `json:"ramMb"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if r, err := resizeSandboxLive(p.SandboxID, p.CPU, p.RamMb); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
 	case "sandbox.stop":
 		var p struct {
 			SandboxID string `json:"sandboxId"`
@@ -5726,6 +5753,11 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
+	// Live-resize headroom for this cold boot, or nil (live_resize.go).
+	liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)
+	if liveBoot != nil {
+		log.Printf("[host-agent] %s boot with live-resize headroom: max %d vCPU, %d MB", sandboxID, liveBoot.MaxCPU, liveBoot.maxRamMb(ramMb))
+	}
 	args = append(args,
 		// clocksource=kvm-clock: force the guest onto the paravirt clock instead
 		// of raw TSC. Guest kernel 6.8 otherwise picks `tsc` (CH advertises
@@ -5756,7 +5788,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
 		// no-kvmapf (guestAsyncPFArg): see guestKernelCmdline.
-		"--cmdline", guestKernelCmdline(netCmdline),
+		// liveResizeCmdline: memory hotplug onlining, only on a boot that has
+		// a virtio-mem region (live_resize.go).
+		"--cmdline", guestKernelCmdline(netCmdline)+liveResizeCmdline(liveBoot),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -5767,10 +5801,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// This is the address-space half of "EVC" (the TSC half is the CH
 		// set_tsc_khz patch + kvm-clock). Pin BELOW a host's native width is
 		// always safe; new hosts must have >=39 phys bits (every modern x86 does).
-		"--cpus", fmt.Sprintf("boot=%d,max_phys_bits=39", cpu),
+		//
+		// chCPUsArg/chMemoryArg add max= and a virtio-mem region when this boot
+		// gets live-resize headroom (live_resize.go, PT_LIVE_RESIZE); otherwise
+		// they are byte-for-byte the historical flags.
+		"--cpus", chCPUsArg(cpu, liveBoot),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
-		"--memory", fmt.Sprintf("size=%dM,thp=on,shared=on", ramMb),
+		"--memory", chMemoryArg(ramMb, liveBoot),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
@@ -6237,6 +6275,9 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 			} `json:"cpus"`
 			Memory struct {
 				Size int64 `json:"size"`
+				// A live resize (live_resize.go) leaves size at the boot value
+				// and records what virtio-mem added here.
+				HotpluggedSize *int64 `json:"hotplugged_size"`
 			} `json:"memory"`
 			Vsock *struct {
 				Cid uint32 `json:"cid"`
@@ -6275,13 +6316,21 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 	if info.Config.Vsock != nil {
 		cid = info.Config.Vsock.Cid
 	}
+	// boot_vcpus is the CURRENT count: vm.resize rewrites it. Memory is not:
+	// size stays the boot size and a live grow lands in hotplugged_size, so a
+	// recovered VM that grew must not be recorded (and next cold-booted, and
+	// capped) at the size it started with.
+	ramBytes := info.Config.Memory.Size
+	if h := info.Config.Memory.HotpluggedSize; h != nil && *h > 0 {
+		ramBytes += *h
+	}
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac, vsockCid: cid,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
 		cpu:             info.Config.Cpus.BootVcpus,
-		ramMb:           int(info.Config.Memory.Size / (1024 * 1024)),
+		ramMb:           int(ramBytes / (1024 * 1024)),
 	}, nil
 }
 

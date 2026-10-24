@@ -72,7 +72,13 @@ func isSubjectGoneFailure(op, errMsg string) bool {
 	if op == "sandbox.grow_disk" && strings.HasPrefix(errMsg, growDiskUnsupported) {
 		return true
 	}
-	if op != "sandbox.backup" && op != "sandbox.egress_policy" && op != "sandbox.grow_disk" {
+	// A live resize the VM cannot take (no headroom at boot, an old guest) is
+	// answered by the control plane's stop-and-resize fallback; a busy one by a
+	// retry (live_resize.go). Neither is anything an operator can act on.
+	if op == "sandbox.resize_live" && (strings.HasPrefix(errMsg, liveResizeUnsupported) || strings.HasPrefix(errMsg, liveResizeBusy)) {
+		return true
+	}
+	if op != "sandbox.backup" && op != "sandbox.egress_policy" && op != "sandbox.grow_disk" && op != "sandbox.resize_live" {
 		return false
 	}
 	return strings.Contains(errMsg, "not running on this host")

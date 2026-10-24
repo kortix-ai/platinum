@@ -89,6 +89,11 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.expose':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.grow_disk':            { visibilityTimeoutS: 120, maxAttempts: 1 }, // diskGrow.ts; re-sent by the reconciler
+  // liveResize.ts. The user IS waiting (LIVE_RESIZE_WAIT_MS), but the op is not
+  // idempotent from the control plane's side, so it is never redelivered: a
+  // retry is the caller's, with a fresh claim. 90 s clears the host's own
+  // budget (15 s settle + two 30 s ch-remote deadlines).
+  'sandbox.resize_live':          { visibilityTimeoutS: 90,  maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── template builds (user is NOT waiting; the HOST is the authority) ─
@@ -716,6 +721,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.unexpose':             'no-tap',
   'sandbox.ssh-keys':             'no-tap',
   'sandbox.grow_disk':            'no-tap',
+  'sandbox.resize_live':          'no-tap',   // resizes the live VM; its TAP is untouched
 
   // ── host-scoped ops: no sandbox at all (sandboxId is null) ──
   'template.snapshot':            'no-tap',
