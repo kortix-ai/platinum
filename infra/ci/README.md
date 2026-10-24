@@ -166,6 +166,10 @@ snapshotted. A create refused for capacity (503 no capacity, 429
 additional guest that gets no capacity within 2 minutes, or fails to boot,
 hands its share back to the first guest, which runs it after its own. The
 run's ledger row records which guest ran which units (`guests`).
+Quota regressions assert complete checks exactly once, one deployment, exact
+guest cleanup and returned budget tokens. They do not pin a refusal count or
+forbid the documented fallback: scheduler delay may exhaust an extra guest's
+capacity window before its next retry, without failing or dropping the run.
 
 ## Test once per SHA
 
