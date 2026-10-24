@@ -73,7 +73,9 @@ run() {
 have() { command -v "$1" >/dev/null 2>&1; }
 ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; } # ver_ge have want
 port_busy() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
-http_code() { curl -s -o /dev/null -m "${2:-5}" -w '%{http_code}' "$1" 2>/dev/null || echo 000; }
+# curl prints 000 itself when it cannot connect and exits non-zero: never append a
+# second 000 ("000000" compared as a number is 0, which read as "answered").
+http_code() { local c; c=$(curl -s -o /dev/null -m "${2:-5}" -w '%{http_code}' "$1" 2>/dev/null); case "$c" in [1-5][0-9][0-9]) echo "$c" ;; *) echo 000 ;; esac; }
 wait_http() { # wait_http url seconds [max-code] -> 0 when the code is 1..max (default 399)
   local url=$1 left=$2 max=${3:-399} code
   while [ "$left" -gt 0 ]; do
@@ -118,7 +120,7 @@ enc_left() { # enc_left <dotenvx-bin> <dir> <file> [extra args…]
   printf '%s' "$out" | grep -o '"encrypted:' | wc -l | tr -d ' '
 }
 key_names() { grep -oE '^[A-Z_0-9]+=' "$1" 2>/dev/null | tr -d '=' | sort -u | tr '\n' ' '; }
-mode_of() { stat -c %a "$1" 2>/dev/null; }
+mode_of() { stat -L -c %a "$1" 2>/dev/null; } # -L: moved secrets are symlinks into ~/.pt/secrets
 
 # --- locate the repos --------------------------------------------------------
 find_code() {
@@ -505,7 +507,12 @@ if want company; then
   if [ "$DEEP" = 1 ]; then run C04 "scripts/company-suites (full)" co-suites timeout 3600 scripts/company-suites || true
   else run C04 "scripts/company-suites --fast" co-suites timeout 1800 scripts/company-suites --fast || true; fi
   if [ -f .env ]; then
-    [ "${PTXP_APPROVED_COMPANY_ENV:-0}" = 1 ] && res PASS C05 "company/.env present (approved), mode $(mode_of .env)" || res FAIL C05 "company/.env on the box without approval (Armor token, live Stripe, Slack, agent-kortix token)"
+    # R23: a dev-lane move carries the file filtered to its non-credential keys;
+    # only credential-bearing names (by name, never by value) mean secrets arrived.
+    cred=$(key_names .env | tr ' ' '\n' | grep -cE 'ARMOR|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE|CREDENTIAL|_KEY$|API_KEY|ACCESS_KEY|_DSN$|DATABASE_URL$' || true)
+    if [ "${PTXP_APPROVED_COMPANY_ENV:-0}" = 1 ]; then res PASS C05 "company/.env present (approved), mode $(mode_of .env)"
+    elif [ "${cred:-0}" = 0 ]; then res PASS C05 "company/.env carries $(key_names .env | wc -w | tr -d ' ') non-credential keys only (business secrets held), mode $(mode_of .env)"
+    else res FAIL C05 "company/.env on the box with $cred credential-named keys without approval (Armor token, live Stripe, Slack, agent-kortix token)"; fi
   else res PASS C05 "company/.env held on the Mac"; fi
   have security && res PASS C06 "security shim present" || res SKIP C06 "no security shim: scripts/kc and Keychain helpers are Mac-only"
   fi

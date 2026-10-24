@@ -53,6 +53,15 @@ pub struct RepoPlan {
     /// worktrees are registered with it on the box.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub worktree_cli: bool,
+    /// The bun its CI pins, when the box's default is another
+    /// ([`ci_bun_pin`]): the box writes it to an excluded `mise.local.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bun: Option<String>,
+    /// Local services the box prepares after the move, in the background
+    /// ([`prepare_script`]): `supabase` (the local Supabase and its schema),
+    /// `postgres:<env file>` (a loopback `DATABASE_URL` as `pt-postgres`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prepare: Vec<String>,
     /// Stash entries (they move too).
     pub stashes: u64,
     /// Bytes of the untracked and env files.
@@ -227,7 +236,7 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
     let rel = rel.unwrap_or_else(|| name.clone());
     // Independent questions, asked at once.
-    let (remote, head, branch, dirty, untracked, ignored, stashes) = std::thread::scope(|s| {
+    let (remote, head, branch, dirty, untracked, ignored, stashes, profiles) = std::thread::scope(|s| {
         let remote = s.spawn(|| {
             let r = remote_of(path);
             // On no remote at all (any remote has it: it exists elsewhere).
@@ -243,10 +252,12 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         let untracked = s.spawn(|| git(path, &["ls-files", "-z", "-o", "--exclude-standard"]).fields());
         let ignored = s.spawn(|| git(path, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory", "--no-empty-directory"]).fields());
         let stashes = s.spawn(|| git(path, &["stash", "list", "--format=%H"]).text().lines().count() as u64);
+        // Tracked dotenvx profiles: their keys may live in Armor only.
+        let profiles = s.spawn(|| git(path, &["ls-files", "-z", "--", ":(glob)**/.env", ":(glob)**/.env.*"]).fields());
         fn j<T: Default>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
             h.join().unwrap_or_default()
         }
-        (j(remote), j(head), j(branch), j(dirty), j(untracked), j(ignored), j(stashes))
+        (j(remote), j(head), j(branch), j(dirty), j(untracked), j(ignored), j(stashes), j(profiles))
     });
     let ((remote, local_only_commits), mut bytes) = (remote, 0u64);
     let untracked: Vec<String> = untracked.into_iter().filter(|f| !is_heavy(f)).collect();
@@ -267,8 +278,10 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
             _ => false,
         })
         .collect();
-    let env = crate::envclass::classify_repo(path, &env_files);
+    let mut env = crate::envclass::classify_repo(path, &env_files);
+    env.extend(crate::armor::candidates(path, &profiles));
     let setup = SETUP_STEPS.iter().filter(|(_, marker, _)| path.join(marker).exists()).map(|(n, _, _)| n.to_string()).collect();
+    let prepare = prepare_steps(path, &env_files);
     RepoPlan {
         path: path.to_path_buf(),
         worktree_of: None,
@@ -286,9 +299,87 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         env_held: Vec::new(),
         setup,
         worktree_cli: has_worktree_cli(path),
+        bun: ci_bun_pin(path).filter(|v| v != BOX_BUN),
+        prepare,
         stashes,
         bytes,
     }
+}
+
+/// The bun every box has by default (`BUN_VERSION` in ptxp/image/setup.sh).
+pub const BOX_BUN: &str = "1.4.3";
+
+/// The bun a repo's CI runs: the most frequent exact `bun-version: X.Y.Z`
+/// in `.github/workflows/*.yml` (`latest` and ranges do not count).
+/// platinum pins 1.4.2 and its refused-connection tests fail on 1.4.3
+/// (round 1, P13: bun 1.4.3's fetch reports `ECONNREFUSED`, 1.4.2's
+/// `ConnectionRefused`); suna pins the box's own 1.4.3.
+pub fn ci_bun_pin(repo: &Path) -> Option<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for e in std::fs::read_dir(repo.join(".github/workflows")).ok()?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if !(n.ends_with(".yml") || n.ends_with(".yaml")) {
+            continue;
+        }
+        let Ok(t) = std::fs::read_to_string(e.path()) else { continue };
+        for line in t.lines() {
+            let Some(i) = line.find("bun-version:") else { continue };
+            let v: String = line[i + 12..].trim_start().trim_start_matches(['"', '\'']).chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if v.split('.').count() != 3 || v.split('.').any(str::is_empty) {
+                continue;
+            }
+            match counts.iter_mut().find(|(x, _)| *x == v) {
+                Some((_, c)) => *c += 1,
+                None => counts.push((v, 1)),
+            }
+        }
+    }
+    counts.into_iter().max_by_key(|(_, c)| *c).map(|(v, _)| v)
+}
+
+/// A loopback `postgres://` `DATABASE_URL` in `text` (its host only is looked at).
+pub fn loopback_database_url(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        let Some(v) = l.strip_prefix("DATABASE_URL").map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { return false };
+        let v = v.trim().trim_matches(['"', '\'']);
+        let Some(rest) = v.strip_prefix("postgres://").or_else(|| v.strip_prefix("postgresql://")) else { return false };
+        let auth_host = rest.split(['/', '?']).next().unwrap_or("");
+        let host = auth_host.rsplit('@').next().unwrap_or("");
+        let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    })
+}
+
+/// What [`prepare_script`] sets up for a repo, decided here (docs/internal/
+/// ptxp-devflow-kortix.md M10, M11): kortix's local Supabase (`supabase/
+/// config.toml` and `@kortix/db`'s `migrate:local`), and a Postgres for each
+/// `.env.local` whose `DATABASE_URL` is loopback (platinum's dev profile;
+/// on the Mac a launchd postgres serves it).
+pub fn prepare_steps(repo: &Path, env_files: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    // Dependencies where this computer has them installed (a lockfile with
+    // node_modules beside it): platinum's packages/cli has its own bun.lock,
+    // and its offline flow failed on the box for want of an install (P13).
+    let mut locks = git(repo, &["ls-files", "-z", "--", ":(glob)**/bun.lock", ":(glob)**/bun.lockb", ":(glob)**/pnpm-lock.yaml", ":(glob)**/package-lock.json"]).fields();
+    locks.sort();
+    for l in locks {
+        let dir = l.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+        if repo.join(dir).join("node_modules").is_dir() && !out.iter().any(|o: &String| o == &format!("install:{dir}")) {
+            out.push(format!("install:{dir}"));
+        }
+    }
+    if repo.join("supabase/config.toml").is_file() && std::fs::read_to_string(repo.join("packages/db/package.json")).is_ok_and(|s| s.contains("\"migrate:local\"")) {
+        out.push("supabase".to_string());
+    }
+    for f in env_files {
+        let b = f.rsplit('/').next().unwrap_or(f);
+        if b == ".env.local" && std::fs::read_to_string(repo.join(f)).is_ok_and(|t| loopback_database_url(&t)) {
+            out.push(format!("postgres:{f}"));
+        }
+    }
+    out
 }
 
 /// The repo's own setup, run on the box after a move (as dev, in the repo,
@@ -353,7 +444,8 @@ impl RepoPlan {
 
 /// A linked worktree: its commits and stashes are its main repo's.
 pub fn plan_worktree(path: &Path, base: &Path, main: &RepoPlan) -> RepoPlan {
-    RepoPlan { worktree_of: Some(main.dest.clone()), remote: main.remote.clone(), local_only_commits: 0, stashes: 0, ..plan_repo(path, base) }
+    // Services are the main checkout's (one local Supabase, one dev Postgres).
+    RepoPlan { worktree_of: Some(main.dest.clone()), remote: main.remote.clone(), local_only_commits: 0, stashes: 0, prepare: Vec::new(), ..plan_repo(path, base) }
 }
 
 /// Entries of `status --porcelain -z` (a rename carries its old path as an extra field).
@@ -450,6 +542,8 @@ pub struct Staged {
     pub files: Vec<(String, PathBuf, u32)>,
     pub bundle: bool,
     pub bytes: u64,
+    /// What did not stage and the move went on without (an Armor pull).
+    pub notes: Vec<String>,
 }
 
 /// Writes the stage's generated files into `tmp` and lists them with the
@@ -592,6 +686,20 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
             // A secret: on the home (0600), the repo file a link to it.
             st.bytes += m.len();
             st.files.push((format!("secrets/{f}"), src, 0o600));
+        }
+    }
+    // Keys kept in Dotenv Armor: pulled now, one profile at a time, only the
+    // keys the plan moves. A failed pull is said and the move goes on.
+    for (i, f) in plan.env.iter().filter(|f| f.armor && !f.keys.is_empty()).enumerate() {
+        match crate::armor::pull(p, f) {
+            Ok(text) => {
+                let name = format!("armor-{i}");
+                write(tmp, &name, text.as_bytes())?;
+                std::fs::set_permissions(tmp.join(&name), std::fs::Permissions::from_mode(0o600))?;
+                st.bytes += text.len() as u64;
+                st.files.push((format!("secrets/{}", f.path), tmp.join(&name), 0o600));
+            }
+            Err(e) => st.notes.push(format!("{e:#}")),
         }
     }
     if !links.is_empty() {
@@ -779,6 +887,16 @@ fn script(plan: &RepoPlan, stage: &str, clone: Option<&str>, secrets_root: &str)
             }
         }
     }
+    if let Some(v) = &plan.bun {
+        // The bun its CI runs, for this checkout only: a mise.local.toml git
+        // never sees (.git/info/exclude; no tracked file changes).
+        line(&format!("step {}", q(&format!("pinning bun {v} (its CI's)"))));
+        line(&format!(
+            "{{ if [ ! -e \"$D/mise.local.toml\" ]; then printf '[tools]\\nbun = \"%s\"\\n' {} > \"$D/mise.local.toml\"; fi && X=\"$(git rev-parse --git-common-dir)/info/exclude\" && mkdir -p \"$(dirname \"$X\")\" && {{ grep -qx '/mise.local.toml' \"$X\" 2>/dev/null || echo '/mise.local.toml' >> \"$X\"; }}; }} || warn 'the bun pin'",
+            q(v)
+        ));
+        line("if command -v mise >/dev/null 2>&1; then mise install -q >/dev/null 2>&1 || warn 'mise install'; fi");
+    }
     line("step 'cleaning up'");
     line("git for-each-ref --format='delete %(refname)' refs/pt-local | git update-ref --stdin || warn 'removing refs/pt-local'");
     line("NOW=\"$(git rev-parse -q --verify HEAD || true)\"");
@@ -842,6 +960,90 @@ pub fn worktree_register_script(plans: &[&RepoPlan]) -> Option<String> {
         return None;
     }
     Some(format!("L={WORKTREE_LOG}; touch /tmp/ptxp-worktrees.running\n{s}rm -f /tmp/ptxp-worktrees.running\n"))
+}
+
+/// Where [`prepare_script`] logs on the box.
+pub const PREPARE_LOG: &str = "/tmp/ptxp-prepare.log";
+
+/// The local services of moved repos ([`RepoPlan::prepare`]), as dev, one
+/// after another, each best effort, logged to [`PREPARE_LOG`]:
+///
+/// - `supabase` (suna, M11): a fresh box's first `supabase start` dies on
+///   PostgREST's `schema "kortix" does not exist`, and nothing creates the
+///   schema before it. So: install, start with `--ignore-health-check`, the
+///   test prereqs, `pnpm --filter @kortix/db migrate:local`, stop (the data
+///   stays in Docker's volumes; `pnpm dev` then starts it healthy).
+/// - `postgres:<file>` (platinum, M10): `pt-postgres up --env-file <file>`
+///   (the loopback URL as `postgres:16`, data on `/work/.data`), then the
+///   folder's `db:migrate` when it has one.
+///
+/// None when no moved repo has any.
+pub fn prepare_script(plans: &[&RepoPlan]) -> Option<String> {
+    let q = sh_quote;
+    let mut s = String::new();
+    for p in plans.iter().filter(|p| p.worktree_of.is_none()) {
+        for step in &p.prepare {
+            let d = q(&p.dest);
+            if let Some(dir) = step.strip_prefix("install:") {
+                s.push_str(&format!(
+                    r#"echo "== {name}: install in {dir}" >> "$L"
+if cd {d}/{qdir}; then
+  if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile >> "$L" 2>&1
+  elif [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile >> "$L" 2>&1
+  elif [ -f package-lock.json ]; then npm ci --no-fund --no-audit >> "$L" 2>&1
+  fi || echo "ptxp: install in {dir} failed" >> "$L"
+fi
+"#,
+                    name = p.name,
+                    qdir = q(dir),
+                ));
+            } else if step == "supabase" {
+                s.push_str(&format!(
+                    r#"echo "== {name}: local Supabase + schema" >> "$L"
+if cd {d}; then
+  pnpm install --frozen-lockfile >> "$L" 2>&1 || echo "ptxp: pnpm install failed" >> "$L"
+  SB=./node_modules/.bin/supabase
+  if [ -x "$SB" ] && dockerok; then
+    ( cd supabase && "../$SB" start --ignore-health-check ) >> "$L" 2>&1 || echo "ptxp: supabase start failed" >> "$L"
+    SB_DB_URL=$(cd supabase && "../$SB" status -o env 2>/dev/null | sed -n 's/^DB_URL="\{{0,1\}}\([^"]*\)"\{{0,1\}}$/\1/p')
+    if [ -n "$SB_DB_URL" ]; then
+      if [ -f packages/db/scripts/test-prereqs.sql ]; then psql "$SB_DB_URL" -v ON_ERROR_STOP=1 -q -f packages/db/scripts/test-prereqs.sql >> "$L" 2>&1 || echo "ptxp: test prereqs failed" >> "$L"; fi
+      DATABASE_URL="$SB_DB_URL" pnpm --filter @kortix/db migrate:local >> "$L" 2>&1 && echo "ptxp: {name} schema migrated" >> "$L" || echo "ptxp: migrate:local failed" >> "$L"
+    else echo "ptxp: supabase status gave no DB_URL" >> "$L"; fi
+    ( cd supabase && "../$SB" stop ) >> "$L" 2>&1 || true
+  else echo "ptxp: no supabase CLI in node_modules or no Docker" >> "$L"; fi
+fi
+"#,
+                    name = p.name
+                ));
+            } else if let Some(f) = step.strip_prefix("postgres:").filter(|f| p.env_files.iter().any(|e| e == f)) {
+                let dir = f.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+                s.push_str(&format!(
+                    r#"echo "== {name}: dev Postgres for {f}" >> "$L"
+if cd {d} && dockerok; then
+  pt-postgres up --env-file {file} >> "$L" 2>&1 || echo "ptxp: pt-postgres failed" >> "$L"
+  if cd {dir} && [ -f package.json ] && grep -q '"db:migrate"' package.json; then
+    if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile >> "$L" 2>&1 && bun run db:migrate >> "$L" 2>&1 || echo "ptxp: db:migrate failed" >> "$L"
+    else pnpm install --frozen-lockfile >> "$L" 2>&1 && pnpm run db:migrate >> "$L" 2>&1 || echo "ptxp: db:migrate failed" >> "$L"; fi
+  fi
+fi
+"#,
+                    name = p.name,
+                    file = q(&format!("{}/{f}", p.dest)),
+                    dir = q(&format!("{}/{dir}", p.dest)),
+                ));
+            }
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "L={PREPARE_LOG}; umask 077; touch /tmp/ptxp-prepare.running
+dockerok() {{ for i in $(seq 1 60); do docker info >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }}
+{s}rm -f /tmp/ptxp-prepare.running
+"
+    ))
 }
 
 /// As dev: clone `url` to `dest` unless something is there. Into a side
@@ -926,6 +1128,16 @@ fn id36() -> String {
 /// private mount does not see new commits), rebuild under /work as dev,
 /// then detach (no commit) and remove the stage.
 pub async fn move_repo(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink) -> anyhow::Result<RepoReport> {
+    move_repo_after(ctx, b, plan, sink, std::future::ready(())).await
+}
+
+/// [`move_repo`], with the box side (the clone, the rebuild) held until
+/// `home_ready`: onboarding's home upload, pulled and handed to dev. A
+/// private repo clones with the uploaded `gh` login, which is root's (0600)
+/// until then (kortix round 1: platinum and company failed on
+/// `hosts.yml: permission denied` while suna, public, moved). This
+/// computer packs and uploads the stage meanwhile.
+pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink, home_ready: impl std::future::Future<Output = ()>) -> anyhow::Result<RepoReport> {
     let t0 = Instant::now();
     let id = id36();
     let stage = format!("/.pt/transfer/{}-{id}", plan.name);
@@ -938,6 +1150,7 @@ pub async fn move_repo(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink) 
     // The box clones while this computer packs and uploads (suna: a 52 s clone
     // next to 34 s of packing and upload, which used to run one after the other).
     let pre = async {
+        home_ready.await;
         match plan.remote.as_deref().filter(|u| cloneable(u) && plan.worktree_of.is_none()) {
             Some(url) => ptxp_api::exec::run_long(ctx, b, &as_dev(&preclone_script(&plan.dest, url)), &|_: &str| {}, Duration::from_secs(3600)).await.ok(),
             None => None,
@@ -946,6 +1159,9 @@ pub async fn move_repo(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink) 
     let upload = async {
         let (staged, vol) = tokio::join!(staged_f, Volume::open(&ctx.client, &vol_name));
         let (staged, vol) = (staged??, vol?);
+        for n in &staged.notes {
+            sink.step(ptxp_ui::Step::warn(n.clone()));
+        }
         sink.status(&format!("{}: uploading {} files", plan.name, staged.files.len()));
         let mut up = Uploader::new();
         for (name, src, mode) in &staged.files {
@@ -1443,6 +1659,7 @@ mod tests {
             branch: "HEAD".into(),
             head: "a".repeat(40),
             setup: SETUP_STEPS.iter().map(|s| s.0.to_string()).collect(),
+            bun: Some("1.4.2".into()),
             ..Default::default()
         };
         for p in [plan.clone(), RepoPlan { worktree_of: None, ..plan.clone() }, RepoPlan { worktree_of: None, remote: None, ..plan.clone() }] {
@@ -1668,4 +1885,78 @@ mod tests {
         let plain = RepoPlan { worktree_cli: false, ..main.clone() };
         assert_eq!(worktree_register_script(&[&plain, &a]), None);
     }
+
+    /// Round 1: suna's first `supabase start` needs its schema first (S10),
+    /// platinum's loopback DATABASE_URL a Postgres (P06/P07); only moved
+    /// env files count; worktrees prepare nothing.
+    #[test]
+    fn local_services_are_prepared_after_the_move() {
+        let r = tempfile::tempdir().unwrap();
+        fs::create_dir_all(r.path().join("supabase")).unwrap();
+        fs::write(r.path().join("supabase/config.toml"), "project_id = \"kortix-local\"\n").unwrap();
+        fs::create_dir_all(r.path().join("packages/db")).unwrap();
+        fs::write(r.path().join("packages/db/package.json"), "{\"scripts\":{\"migrate:local\":\"bun x\"}}").unwrap();
+        fs::create_dir_all(r.path().join("apps/api")).unwrap();
+        fs::write(r.path().join("apps/api/.env.local"), "# x\nDATABASE_URL=\"postgres://u:fakepw@127.0.0.1:5432/db\"\n").unwrap();
+        fs::write(r.path().join("apps/api/.env.dev.local"), "DATABASE_URL=postgres://u@127.0.0.1/db\n").unwrap();
+        let files = vec!["apps/api/.env.local".to_string(), "apps/api/.env.dev.local".to_string()];
+        assert_eq!(prepare_steps(r.path(), &files), ["supabase", "postgres:apps/api/.env.local"]);
+        // Installs where this computer has node_modules beside a tracked lockfile.
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(r.path()).status().unwrap().success());
+        for (d, nm) in [("packages/cli", true), ("apps/edge", false)] {
+            fs::create_dir_all(r.path().join(d)).unwrap();
+            fs::write(r.path().join(d).join("bun.lock"), "{}").unwrap();
+            if nm {
+                fs::create_dir_all(r.path().join(d).join("node_modules")).unwrap();
+            }
+        }
+        assert!(Command::new("git").args(["add", "packages/cli/bun.lock", "apps/edge/bun.lock"]).current_dir(r.path()).status().unwrap().success());
+        assert_eq!(prepare_steps(r.path(), &files), ["install:packages/cli", "supabase", "postgres:apps/api/.env.local"]);
+        assert!(loopback_database_url("export DATABASE_URL='postgresql://a:b@localhost/x?sslmode=disable'"));
+        assert!(!loopback_database_url("DATABASE_URL=postgres://a:b@db.example.com:5432/x"));
+        assert!(!loopback_database_url("OTHER_DATABASE_URL=postgres://127.0.0.1/x"));
+        let main = RepoPlan { name: "kx".into(), dest: "/work/kx".into(), env_files: vec!["apps/api/.env.local".into()], prepare: prepare_steps(r.path(), &files), ..Default::default() };
+        let s = prepare_script(&[&main]).unwrap();
+        assert!(s.contains("bun install --frozen-lockfile") && s.contains("cd '/work/kx'/'packages/cli'"), "{s}");
+        assert!(s.contains("start --ignore-health-check") && s.contains("migrate:local") && s.contains(" stop "));
+        assert!(s.contains("pt-postgres up --env-file") && s.contains("bun run db:migrate") || s.contains("pnpm run db:migrate"));
+        assert!(!s.contains("fakepw"));
+        let o = Command::new("bash").arg("-n").arg("-c").arg(&s).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // The env file held back (--secrets): no Postgres from it.
+        let held = RepoPlan { env_files: vec![], ..main.clone() };
+        assert!(!prepare_script(&[&held]).unwrap().contains("pt-postgres"));
+        let wt = RepoPlan { worktree_of: Some("/work/kx".into()), ..main.clone() };
+        assert_eq!(prepare_script(&[&wt]), None);
+    }
+
+    /// The bun a repo's CI pins (platinum 1.4.2), written where git never sees it.
+    #[test]
+    fn a_repos_ci_bun_is_pinned_for_its_checkout() {
+        let r = tempfile::tempdir().unwrap();
+        let w = r.path().join(".github/workflows");
+        fs::create_dir_all(&w).unwrap();
+        fs::write(w.join("ci.yml"), "x:\n  with: { bun-version: 1.4.2 }\n  with: { bun-version: 1.4.2 }\n  with:\n    bun-version: \"1.3.14\"\n  with: { bun-version: latest }\n").unwrap();
+        assert_eq!(ci_bun_pin(r.path()).as_deref(), Some("1.4.2"));
+        assert_eq!(ci_bun_pin(&r.path().join("nope")), None);
+        // On a real checkout: the pin file is written once and excluded.
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("r");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        let plan = RepoPlan { dest: repo.to_string_lossy().into_owned(), bun: Some("1.4.2".into()), ..Default::default() };
+        let text = script(&plan, d.path().join("stage").to_str().unwrap(), None, "/nonexistent/sr");
+        let i = text.find("step 'pinning bun").unwrap();
+        let j = text.find("step 'cleaning up'").unwrap();
+        let piece = format!("set -e\nwarn() {{ echo \"$1\" >&2; exit 9; }}\nstep() {{ :; }}\nD={}\ncd \"$D\"\nmise() {{ :; }}\n{}", sh_quote(&plan.dest), &text[i..j]);
+        for _ in 0..2 {
+            let o = Command::new("bash").arg("-c").arg(&piece).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        assert_eq!(fs::read_to_string(repo.join("mise.local.toml")).unwrap(), "[tools]\nbun = \"1.4.2\"\n");
+        assert_eq!(fs::read_to_string(repo.join(".git/info/exclude")).unwrap().matches("/mise.local.toml").count(), 1);
+        let st = Command::new("git").args(["status", "--porcelain"]).current_dir(&repo).output().unwrap();
+        assert!(st.stdout.is_empty(), "git status stays clean");
+    }
+
 }

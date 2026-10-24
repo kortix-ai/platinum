@@ -136,6 +136,19 @@ base64 -d > /etc/pt-experience/env-extra.sh <<'PTXP_B64'
 PTXP_B64
 grep -q pt-experience/env-extra.sh /etc/zsh/zshenv 2>/dev/null || echo '[ -f /etc/pt-experience/env-extra.sh ] && . /etc/pt-experience/env-extra.sh' >> /etc/zsh/zshenv
 ln -sf /etc/pt-experience/env-extra.sh /etc/profile.d/pt-experience-extra.sh
+# PATH: the image's env.sh set it whole in every zsh (zshenv), dropping a
+# caller's own folders; path.sh adds only what is missing.
+base64 -d > /etc/pt-experience/path.sh <<'PTXP_B64'
+{path}
+PTXP_B64
+if [ -f /etc/pt-experience/env.sh ]; then sed -i 's|^export PATH="\$PT/bin:.*|. /etc/pt-experience/path.sh|' /etc/pt-experience/env.sh; fi
+if [ -d /opt/pt ]; then
+  install -d -o dev -g dev /opt/pt/bin
+  base64 -d > /opt/pt/bin/pnpm <<'PTXP_B64'
+{pnpm}
+PTXP_B64
+  chmod 755 /opt/pt/bin/pnpm && chown dev:dev /opt/pt/bin/pnpm
+fi
 base64 -d > /usr/local/bin/security <<'PTXP_B64'
 {security}
 PTXP_B64
@@ -165,6 +178,8 @@ echo ok
         extra = b64(env_extra()),
         own = own_home_script().trim_end(),
         security = b64(security_shim()),
+        path = b64(path_sh()),
+        pnpm = b64(pnpm_wrapper()),
         pg = b64(PT_POSTGRES),
     )
 }
@@ -228,6 +243,81 @@ unset __l
 "#
 }
 
+/// /etc/pt-experience/path.sh, sourced by the image's env.sh in place of
+/// its fixed `export PATH=…` (box setup rewrites that line): the box's tool
+/// folders that are missing go in front of the first system folder, so a
+/// caller's own folders stay first. A script that runs
+/// `env PATH="$stub/bin:/usr/bin:/bin" zsh -c …` keeps its stub `gh`
+/// (company's github-auth-realgit suite; zshenv sources env.sh in every zsh).
+pub fn path_sh() -> &'static str {
+    r#"# Platinum Experience: the box's tool folders on PATH. Box setup rewrites this file.
+__pt_path() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
+  __add=; __p=; __in=; __o=$IFS
+  for __d in /opt/pt/bin /opt/pt/npm/bin /opt/pt/bun/bin /opt/pt/pnpm /opt/pt/cargo/bin /opt/pt/go/bin /opt/pt/uv/bin /opt/pt/mise/shims; do
+    case ":$PATH:" in *":$__d:"*) ;; *) __add="${__add:+$__add:}$__d" ;; esac
+  done
+  IFS=:
+  for __d in $PATH; do
+    if [ -z "$__in" ] && [ -n "$__add" ]; then
+      case "$__d" in /usr/local/sbin|/usr/local/bin|/usr/sbin|/usr/bin|/sbin|/bin) __p="${__p:+$__p:}$__add"; __in=1 ;; esac
+    fi
+    __p="${__p:+$__p:}$__d"
+  done
+  IFS=$__o
+  if [ -z "$__in" ] && [ -n "$__add" ]; then __p="${__p:+$__p:}$__add"; fi
+  for __d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+    case ":$__p:" in *":$__d:"*) ;; *) __p="${__p:+$__p:}$__d" ;; esac
+  done
+  PATH=$__p
+  unset __add __p __in __o __d
+}
+__pt_path; unset -f __pt_path
+export PATH
+"#
+}
+
+/// /opt/pt/bin/pnpm: pnpm itself (corepack's, the next one on PATH), except
+/// that `pnpm worktree …` in a checkout of kortix's worktree CLI (suna)
+/// gets the dev keys the CLI hands a new worktree's API and web
+/// (`SUNA_{API,WEB}_DOTENV_PRIVATE_KEY{,_DEV,_STAGING}`, scripts/worktree/
+/// lib/launch-env.ts) from the primary checkout's moved `.env.keys`, for
+/// that command and what it starts only. A new worktree has no `.env.keys`;
+/// the Mac's CLI falls back to Armor, a box has none (round 1, S12).
+pub fn pnpm_wrapper() -> &'static str {
+    r#"#!/bin/sh
+# ptxp: pnpm, plus the primary checkout's dotenvx dev keys for `pnpm worktree` (suna). Box setup writes it.
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+real=; o=$IFS; IFS=:
+for d in $PATH; do
+  [ -n "$d" ] && [ -x "$d/pnpm" ] || continue
+  [ "$(readlink -f "$d/pnpm" 2>/dev/null)" = "$self" ] && continue
+  real="$d/pnpm"; break
+done
+IFS=$o
+[ -n "$real" ] || { echo "pnpm: not on this box's PATH (corepack enable pnpm)" >&2; exit 127; }
+if [ "${1:-}" = worktree ] && [ "${PTXP_WORKTREE_KEYS:-1}" != 0 ]; then
+  c=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || c=
+  r=${c%/.git}
+  if [ -n "$c" ] && [ "$r" != "$c" ] && [ -f "$r/scripts/worktree/lib/launch-env.ts" ]; then
+    for app in API WEB; do
+      f="$r/apps/$(echo "$app" | tr 'A-Z' 'a-z')/.env.keys"
+      [ -r "$f" ] || continue
+      for s in "" _DEV _STAGING; do
+        eval "cur=\${SUNA_${app}_DOTENV_PRIVATE_KEY$s:-}"
+        [ -z "$cur" ] || continue
+        v=$(sed -n "s/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}DOTENV_PRIVATE_KEY$s[[:space:]]*=[[:space:]]*//p" "$f" | head -n 1)
+        v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}
+        [ -n "$v" ] && export "SUNA_${app}_DOTENV_PRIVATE_KEY$s=$v"
+      done
+    done
+    unset v cur f
+  fi
+fi
+exec "$real" "$@"
+"#
+}
+
 /// /usr/local/bin/security on a box: `find-generic-password -s S [-a A] -w`
 /// from `~/.pt/secrets/keychain/` (`ptxp move-secret --keychain`), exit 44
 /// when absent, like macOS. Anything else is not supported here.
@@ -282,6 +372,12 @@ fi
 # The agent writes the box context now: an older build's separate writer stops.
 if [ -f {old_ctx_pid} ]; then kill "$(cat {old_ctx_pid})" 2>/dev/null; rm -f {old_ctx_pid}; fi
 setsid sh -c 'find /home/dev -xdev ! -user dev ! -path "/home/dev/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null' >/dev/null 2>&1 </dev/null &
+# pytest and httpx for the system python3 (Ubuntu's is externally managed:
+# no pip install): platinum's offline flow runs `python3 -m pytest` for its
+# SDK (round 1, P13). In the background, once.
+if command -v apt-get >/dev/null 2>&1 && ! python3 -c 'import pytest, httpx' >/dev/null 2>&1; then
+  setsid sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3-pytest python3-httpx' >/var/log/ptxp-python.log 2>&1 </dev/null &
+fi
 # The first window pays for nothing: zsh's completion dump built (0.56 s on a
 # new box), zsh, its plugins and tmux read into the page cache.
 setsid runuser -l dev -c 'zsh -il -c "tmux -V"' >/dev/null 2>&1 </dev/null &
@@ -433,8 +529,83 @@ mod tests {
         }
     }
 
+    /// path.sh keeps a caller's own folders first (a stub `gh`), adds the
+    /// box's in front of the system ones, in sh and zsh; and is what the
+    /// image's env.sh PATH line becomes.
+    #[test]
+    fn path_keeps_the_callers_folders_first() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("path.sh");
+        std::fs::write(&f, path_sh()).unwrap();
+        let mut shells = vec!["sh", "bash"];
+        if std::process::Command::new("zsh").arg("-fc").arg("true").output().is_ok() {
+            shells.push("zsh");
+        }
+        for sh in shells {
+            let run = |path: &str| {
+                let mut c = std::process::Command::new(sh);
+                if sh == "zsh" {
+                    c.arg("-f");
+                }
+                let o = c.arg("-c").arg(format!(". {}; echo \"$PATH\"", f.display())).env("PATH", path).output().unwrap();
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            };
+            let got = run("/stub/bin:/usr/local/bin:/usr/bin:/bin");
+            assert!(got.starts_with("/stub/bin:/opt/pt/bin:/opt/pt/npm/bin:"), "{sh}: {got}");
+            assert!(got.contains("/opt/pt/mise/shims:/usr/local/bin:/usr/bin:/bin"), "{sh}: {got}");
+            assert!(got.ends_with(":/usr/local/sbin:/usr/sbin:/sbin"), "{sh}: {got}");
+            let full = "/opt/pt/bin:/opt/pt/npm/bin:/opt/pt/bun/bin:/opt/pt/pnpm:/opt/pt/cargo/bin:/opt/pt/go/bin:/opt/pt/uv/bin:/opt/pt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+            assert_eq!(run(full), full, "{sh}: a full PATH stays as it is");
+        }
+        // The line box setup rewrites is the image's.
+        let line = SETUP_SH.lines().find(|l| l.starts_with("export PATH=\"$PT/bin:")).expect("env.sh's PATH line");
+        let o = std::process::Command::new("sed").arg("s|^export PATH=\"\\$PT/bin:.*|. /etc/pt-experience/path.sh|").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(line.as_bytes())?;
+            c.wait_with_output()
+        }).unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), ". /etc/pt-experience/path.sh");
+        assert!(bootstrap_script().contains(r#"sed -i 's|^export PATH="\$PT/bin:.*|. /etc/pt-experience/path.sh|'"#));
+    }
+
+    /// The pnpm wrapper: `pnpm worktree` in a suna-like checkout gets the
+    /// primary's dev keys as SUNA_* (never staging/prod it does not hold);
+    /// anything else passes through untouched.
+    #[test]
+    fn pnpm_worktree_gets_the_primarys_dev_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        let real = d.path().join("real");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(bin.join("pnpm"), pnpm_wrapper()).unwrap();
+        std::fs::write(real.join("pnpm"), "#!/bin/sh\necho \"args=$*|api=${SUNA_API_DOTENV_PRIVATE_KEY:-}|apidev=${SUNA_API_DOTENV_PRIVATE_KEY_DEV:-}|web=${SUNA_WEB_DOTENV_PRIVATE_KEY_DEV:-}|stg=${SUNA_API_DOTENV_PRIVATE_KEY_STAGING:-}\"\n").unwrap();
+        for f in [bin.join("pnpm"), real.join("pnpm")] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let repo = d.path().join("suna");
+        std::fs::create_dir_all(repo.join("scripts/worktree/lib")).unwrap();
+        std::fs::write(repo.join("scripts/worktree/lib/launch-env.ts"), "").unwrap();
+        std::fs::create_dir_all(repo.join("apps/api")).unwrap();
+        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+        std::fs::write(repo.join("apps/api/.env.keys"), "#/ keys\nDOTENV_PRIVATE_KEY=\"aaa\"\nDOTENV_PRIVATE_KEY_DEV=\"bbb\"\n").unwrap();
+        std::fs::write(repo.join("apps/web/.env.keys"), "DOTENV_PRIVATE_KEY_DEV=ccc\n").unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        let path = format!("{}:{}:/usr/bin:/bin", bin.display(), real.display());
+        let run = |args: &[&str], cwd: &std::path::Path| {
+            let o = std::process::Command::new(bin.join("pnpm")).args(args).current_dir(cwd).env("PATH", &path).env_remove("SUNA_API_DOTENV_PRIVATE_KEY").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(run(&["worktree", "start", "x"], &repo.join("apps")), "args=worktree start x|api=aaa|apidev=bbb|web=ccc|stg=");
+        assert_eq!(run(&["install"], &repo), "args=install|api=|apidev=|web=|stg=");
+        assert_eq!(run(&["worktree", "list"], d.path()), "args=worktree list|api=|apidev=|web=|stg=", "outside a checkout: nothing");
+    }
+
     #[test]
     fn scripts_are_valid_shell() {
+        bash_n(path_sh());
+        bash_n(pnpm_wrapper());
         bash_n(&bootstrap_script());
         bash_n(security_shim());
         bash_n(env_extra());

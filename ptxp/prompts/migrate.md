@@ -121,10 +121,12 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
     file and key `dev`, `staging` or `prod`; `env_held`: what `--secrets` /
     `--skip-prod` keeps here). Every class moves by default, production-grade
     marked; on the box each lands at `~/.pt/secrets/<repo path>/…` (0600) and
-    the repo file is a link to it. Add whatever the repo needs that lives
-    elsewhere (platinum's dev key is a dotenvx Armor login in the Keychain:
-    `ptxp move-secret --keychain dotenvx --account DOTENVX_ARMOR_TOKEN` is
-    production-grade, say so in the plan).
+    the repo file is a link to it. Keys a repo keeps only in Dotenv Armor
+    (encrypted profiles, no `.env.keys`: platinum) are in `env` as that
+    folder's `.env.keys` with `"armor": true`, one key per lane: ptxp pulls
+    each allowed key alone at move time, so never move the Armor login
+    itself (`DOTENVX_ARMOR_TOKEN` opens every lane, production included).
+    Add whatever else the repo needs that lives elsewhere.
   - *Agents:* Claude Code, Codex, opencode, pi, Cursor logins (ptxp moves
     these), and MCP server configs whose headers or env carry tokens.
   - *Password managers:* if the user's tools fetch secrets through `op`,
