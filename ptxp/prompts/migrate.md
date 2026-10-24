@@ -2,8 +2,10 @@
 
 The user pasted something like "Set me up on PTXP: follow
 https://platinum.dev/ptxp/migrate.md". From here you do everything: install
-`ptxp`, sign them in (their only action is one click in the browser), migrate,
-set up, verify. They answer at most one question: yes to the plan.
+`ptxp`, sign them in (their only action is one click in the browser), agree
+with them which projects move, take over every credential and setting those
+projects need, and loop until each project runs cleanly on the box. Their part
+is the conversation about projects and one "go" for the plan.
 
 You are moving the user's development from this computer onto PTXP, the
 Platinum Experience: their distributed cloud desktop: boxes that share one home volume. When you are done,
@@ -17,15 +19,25 @@ and credentials; their dev servers reachable on `localhost`.
 
 ## Rules
 
-1. **One approval.** Investigate everything first. Then show the user one plan
-   and get one "yes". After the yes, do not ask again unless something fails
-   in a way only they can decide. Never ask about things you can decide
-   yourself.
+1. **Talk about projects, approve once.** Investigate everything first.
+   Settle the projects with the user in as many turns as they want; then show
+   the rest of the plan and get one "go". After the go, do not ask again
+   unless something fails in a way only they can decide. Never ask about
+   things you can decide yourself.
 2. **Secrets.** Credentials move only through `ptxp` (it reads values
    in-process and writes them to the user's private home volume). Never print
    a secret, never put one in a command argument, never paste one into a file
-   yourself, never send one anywhere else. When you inspect config files, say
-   "a token" rather than showing it.
+   yourself, never send one anywhere else. **Never open a file that may hold
+   one**: no `cat`, `less`, `head`, `grep` with context, or your own file-read
+   tool on shell rc files (`~/.zshrc`, `~/.zprofile`, `~/.bashrc`,
+   `~/.profile`), `.envrc`, `.env*`, `*.keys`, credential and auth files, or
+   launchd plists. Reading a file sends its values to your model provider and
+   into this session's transcript, even if you never repeat them. Use the
+   names-only views instead: `ptxp plan -o json` gives `shell_vars` (each
+   exported variable's name, file and whether it looks like a secret),
+   `auth_files` (login-like files by path), and every repo env file key by
+   key (`env`). Where you need more, list names only, for example
+   `grep -oE '^(export )?[A-Za-z_][A-Za-z0-9_]*=' ~/.zshrc | cut -d= -f1`.
 3. **Read-only on this computer.** Do not modify, delete or move anything
    local. Migration copies; the user's computer keeps working.
 4. **Verify, don't assume.** Every item is done only when `ptxp doctor` or a
@@ -50,7 +62,11 @@ ptxp plan -o json            # what ptxp would move, the box it would create, th
 
 `ptxp plan` is the deterministic baseline: every credential kind and agent it
 recognises, sizes, the code folder and its repositories (local-only commits,
-uncommitted and untracked files, env files), the box size and region it chose.
+uncommitted and untracked files, env files, linked worktrees), and the box
+size and region onboarding will create (`placed: true`; signed out it is a
+guess, `placed: false`: quote the size and price only from a placed plan or
+`ptxp usage -o json`). Started in a folder of repositories, the default is
+that folder; repos elsewhere and test fixtures are listed, not selected.
 
 ## 2. Find what the baseline misses
 
@@ -65,11 +81,12 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
   version managers (`mise`, `asdf`, `nvm`, `pyenv`, `rbenv`, `volta`) and their
   pinned versions. Map each to apt / mise / npm / uv / cargo on Ubuntu 26.04.
   Skip GUI casks. The box already has: see `ptxp image -o json`.
-- **Shell.** `~/.zshrc`, `~/.zprofile`, `~/.bashrc`, aliases, functions,
-  exported variables, PATH entries. ptxp moves portable aliases; you decide
-  about functions and variables. Variables holding secrets move as a login
-  kind only if a CLI needs them; otherwise list them for the user, never move
-  values yourself.
+- **Shell.** Aliases, functions, exported variables and PATH entries, from
+  `shell_vars` in the plan (names only; Rule 2: do not open the rc files).
+  ptxp moves portable aliases. **One rule for variables:** every variable a
+  tool or a selected repo reads moves with `ptxp move-secret --env <NAME>`
+  (the value is read in-process); the rest are listed in the plan as staying
+  here. Never move a value yourself.
 - **Agents.** Claude Code hooks, status lines, MCP servers and plugins that
   call macOS-only programs (`osascript`, `afplay`, `pbcopy`, `open`, paths
   under `/Applications` or `/opt/homebrew`): plan a Linux replacement
@@ -80,9 +97,11 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
   asks for a login on the box. Discover them; do not rely on a list. A
   credential is anything a tool on this computer uses to authenticate. Sweep
   all of these, recording **names, paths and kinds only, never values**:
-  - *Config directories and files:* everything under `~/.config/*`,
-    `~/.local/share/*`, `~/Library/Application Support/*` that a CLI or agent
-    uses for auth (look for files named like `*auth*`, `*token*`,
+  - *Config directories and files:* `auth_files` in the plan lists the
+    login-like files under `~/.config` and `~/.local/share` by path; look
+    beyond it by name only (`ls`, `find -name`), never by reading contents:
+    files a CLI or agent uses for auth under `~/.config/*`,
+    `~/.local/share/*`, `~/Library/Application Support/*` (named like `*auth*`, `*token*`,
     `*credential*`, `hosts.yml`, `config.json` with an auth section,
     `.netrc`, `.pgpass`, `.npmrc`, `.yarnrc.yml`, `pip.conf`,
     `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.m2/settings.xml`,
@@ -91,7 +110,9 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
     `~/.aws` (incl. SSO), `~/.config/gcloud`, `~/.azure`, and the CLIs of
     every provider the user has installed: fly, heroku, railway, doctl,
     netlify, vercel, wrangler, supabase, stripe, firebase, expo, sentry,
-    neon, planetscale, turso, render, linear, gh, glab).
+    neon, planetscale, turso, render, linear, gh, glab). Never
+    `~/.config/platinum`: that is this computer's own Platinum login, wider
+    than a box's key (each box has its own; `ptxp move-file` refuses it).
   - *The macOS Keychain:* list item names only
     (`security dump-keychain | grep -E '"svce"|"acct"'`, never `-d`), and
     find which ones the user's tools read: grep shell rc files, scripts in
@@ -102,12 +123,13 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
     `ptxp move-secret --keychain <service> [--account <acct>]`; on the box
     the `security` shim answers the same `find-generic-password -s <service> -w`
     call, so the user's scripts work unchanged.
-  - *Environment:* exported variables in `~/.zshrc`, `~/.zprofile`,
-    `~/.bashrc`, `~/.profile`, direnv files (`.envrc`), and launchd/env
-    plists that carry tokens (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`,
-    `DATABASE_URL`, …). Move each with `ptxp move-secret --env <NAME>` (value
-    read in-process from the user's shell environment, written to the box's
-    secret env, exported in box shells exactly like on this computer).
+  - *Environment:* the `shell_vars` marked `secret` (`*_TOKEN`, `*_KEY`,
+    `*_SECRET`, `*_PASSWORD`, `DATABASE_URL`, …), and names in direnv files
+    (`.envrc`) and launchd/env plists (names only, as above). The Shell
+    rule applies: each one a tool or repo reads moves with
+    `ptxp move-secret --env <NAME>` (value read in-process from the user's
+    shell environment, exported in box shells exactly like on this
+    computer); the others are listed as staying here.
   - *Keys:* `~/.ssh` (keys used by `~/.ssh/config` hosts and by git remotes;
     `ssh-add -l` for agent-held ones), GPG signing keys
     (`gpg --list-secret-keys`, and `git config user.signingkey`); move with
@@ -119,8 +141,11 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
     this computer (a file, the Keychain, a password manager CLI such as `op`).
     `ptxp plan` already classifies repo env files key by key (`env`: each
     file and key `dev`, `staging` or `prod`; `env_held`: what `--secrets` /
-    `--skip-prod` keeps here). Every class moves by default, production-grade
-    marked; on the box each lands at `~/.pt/secrets/<repo path>/…` (0600) and
+    `--skip-prod` keeps here). Classes come from file and key names only, so
+    say that next to `--skip-prod` (a generic `DATABASE_URL` holding a
+    production URL is not caught). Every class moves by default, production-grade
+    marked; what `--skip-prod`/`--secrets` holds back is also never readable
+    from a box over the link. On the box each lands at `~/.pt/secrets/<repo path>/…` (0600) and
     the repo file is a link to it. Keys a repo keeps only in Dotenv Armor
     (encrypted profiles, no `.env.keys`: platinum) are in `env` as that
     folder's `.env.keys` with `"armor": true`, one key per lane: ptxp pulls
@@ -155,34 +180,33 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
 Keep it proportionate: minutes, not hours. Skip anything clearly not
 development.
 
-## 3. Show one plan, and ask which repositories
+## 3. Agree on the projects, then the plan
 
-One screen. What moves (with sizes), every login and credential by name (the
-user's yes approves each of them), what you will install on the box, what you
-will skip and why (one line each), the box size, and what changes for them
-afterwards (new windows open on the box; `ptxp hook off` undoes it).
-
-**Repositories are the one real choice.** List them numbered, grouped, with a
-pre-selection the user can accept as is:
+**Projects are a conversation.** Show the repositories you found, numbered and
+grouped, with your pre-selection:
 
 - **selected:** repos with commits, uncommitted work or file changes in the
-  last 30 days, and every repo with local-only commits or uncommitted work
-  (that work exists nowhere else);
-- **not selected:** older, clean repos (one line with their count and names;
-  they can be moved later with `ptxp move`).
+  last 30 days, every repo with local-only commits or uncommitted work (that
+  work exists nowhere else), and the repo the user started `ptxp` in;
+- **not selected:** older, clean repos (one line: count and names).
 
-Show for each selected repo: name, branch, uncommitted / local-only counts,
-worktrees, and the setup you will run on the box. Then ask once:
+For each selected repo: name, branch, uncommitted / local-only counts,
+worktrees, what it needs to run (services, env profiles, tools) and the setup
+you will run on the box. Ask which projects to move. Go back and forth for as
+long as the user wants: add, drop, "only these", "also the one in ~/Desktop",
+"skip the worktrees of X". After each answer show the updated list. Projects
+can always be added later (`ptxp move`), so do not push for completeness.
 
-"Start with the selected repos? (yes / yes, plus 7 and 12 / only suna and
-platinum / tell me what to change)"
-
-Their answer covers the repos and approves the plan.
+**Then the plan, once.** When the projects are settled, show everything else
+on one screen: every credential and login those projects and the user's tools
+need (the table from step 2: name, kind, source, destination,
+production-grade marked), agents and settings, what you will install on the
+box, what you skip and why, the box size. One "go" approves it all.
 
 ## 4. Do it
 
 ```bash
-ptxp onboard --yes -o json [--only …] [--skip …] [--history 30] [--repos <path,path,…>] [--worktrees] [--skip-prod | --secrets dev+staging|dev] [--cpu N --ram MiB]
+ptxp onboard --yes -o json [--only …] [--skip …] [--history 30] [--repos <path,path,…>] [--no-worktrees] [--skip-prod | --secrets dev+staging|dev] [--cpu N --ram MiB]
 ptxp move <other repo or folder> -o json          # repos outside the code folder (same --secrets / --skip-prod)
 ptxp move-file <path> -o json                     # an extra credential/config file
 ptxp move-secret --keychain <service> [--account <a>] -o json   # a Keychain item a tool reads
@@ -193,14 +217,44 @@ ptxp exec main -- 'cd /work/<repo> && <setup>'    # per repo: install deps, star
 ptxp save -o json                                 # the box with everything installed becomes the reference
 ```
 
+Linked worktrees move by default (as worktrees, re-registered on the box),
+the ones with uncommitted work or recent activity selected; `--no-worktrees`
+leaves them all here, and with them their uncommitted work: say so if the
+user asks for it.
+
+The onboard result: exit 0 is moved and verified; exit 4 is moved but not
+verified, and `user_actions` lists what is left (exit 1: a repo did not
+move). Read `verify` (each check, with what `--fix` repaired) and
+`user_actions` before your own loop.
+
+Read `logins` in the onboard result: each is `moved` or `needs_ok`. For a
+`needs_ok`, tell the user to click Always Allow and run `ptxp doctor --fix`
+(it reads the login again); if it still cannot be read, its `action` is the
+one thing left for them (Claude: `claude /login` once on the box: the home is
+shared, every box gets it). Never write `~/.pt/manifest.json` or anything
+else under `~/.pt` yourself: ptxp keeps it.
+
 Install on the box in as few commands as possible (one apt line, one
 `mise use -g` line, one `npm i -g` line). Run independent repo setups in
 parallel where it is safe. Watch progress with `ptxp status -o json`.
 
-## 5. Prove it
+## 5. Prove it, and loop until it works
+
+Do not hand over until everything works. Onboarding and `ptxp move` leave
+jobs running on the box (local services: `/tmp/ptxp-prepare.log`; worktree
+registration: `/tmp/ptxp-worktrees.log`; CLI installs). `ptxp verify` waits for
+them before any repo check; before your own repo commands, wait the same way:
+`ptxp exec main -- 'while [ -e /tmp/ptxp-prepare.running ] || [ -e /tmp/ptxp-worktrees.running ]; do sleep 5; done'`.
+A repo checked while its setup runs breaks both (two installs in one
+`node_modules`, Supabase stopped mid-schema). Loop: `ptxp verify --fix -o json`,
+then fix what it could not (with `ptxp exec`), then verify again. Stop only
+when it is green or what is left needs the user (a browser login, a
+permission dialog): then say exactly what, once.
 
 ```bash
 ptxp doctor -o json            # every moved kind works on the box; the link and ports work
+ptxp doctor --fix -o json      # repairs: /Users/<you> paths in agent configs, the Claude login, stray ptxp files
+ptxp upgrade -o json           # a box on an older image: re-runs the image script, keeps what is installed
 ```
 
 Then **every credential, proven on the box** without printing it: `gh auth
@@ -209,10 +263,11 @@ user signs, `aws sts get-caller-identity` per profile, `gcloud auth list`,
 `vercel whoami`, `wrangler whoami`, `supabase projects list`, `npm whoami` per
 registry, `docker login` registries via `docker pull` of a private image if
 one is used, `kubectl auth can-i get pods` per context, `ssh -o BatchMode=yes
--T` per `~/.ssh/config` host the user deploys to, `dotenvx get <a key> -f
-<profile>` decrypting (exit code only) per profile the repos use, each
-`security find-generic-password -s <service>` the user's scripts call (exit
-code only), and each agent starting signed in. A credential that fails is
+-T` per `~/.ssh/config` host the user deploys to, per profile the repos use
+`dotenvx get <a key> -f <profile> >/dev/null 2>&1; echo $?` (0 = it
+decrypts; never without the redirect: it prints the value), for each service
+the user's scripts call `security find-generic-password -s <service> >/dev/null 2>&1; echo $?`,
+and each agent starting signed in. A credential that fails is
 fixed or reported; nothing asks the user to log in again on the box unless
 the provider requires a device check.
 

@@ -103,6 +103,7 @@ the fastest one within 1.5× of local, recorded here with its numbers.
 | R26 | **Start where you are.** `ptxp` run inside a project directory makes that repo the first one moved and the first window's working directory, and the box can read that directory over the link from the start | `cd ~/Projects/kortix/suna && ptxp` → the first box window opens in `/work/Projects/kortix/suna` (box paths keep the path under the home) |
 | R27 | **One shared workspace.** `/work` is a shared volume every box mounts: all sessions work on the same repos and worktrees at once, across boxes and nodes, without copying code | a worktree created in one session is usable in another box's session immediately; git stays consistent under the swarm benchmark |
 | R28 | **Fat machines, charged only for use.** Boxes are big by default (the tier's maximum, today 16 vCPU / 32 GiB), billed per second only while running; idle boxes shrink (live resize) and sleep; `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
+| R29 | **Onboarding converges.** It does not hand over until everything works: migrate → verify (doctor + every moved repo's real dev flow) → repair → verify again, until green or a problem only the user can solve is left (named, with the one action). Existing boxes converge the same way with `ptxp upgrade` + `ptxp doctor --fix` | the author's box: `pnpm` matches `packageManager`, Docker reachable, `pnpm worktree create` preflight green, `pnpm dev` up, `open` reaches the Mac — without the author doing anything but the one yes |
 | R17 | **Login and configuration are perfect.** `ptxp login` signs into the user's account in the browser (loopback flow, org choice, `--no-browser` paste fallback), `--api-url` / `--lane dev|staging|prod` / profiles, `ptxp whoami`, `ptxp logout`, `ptxp config`; shares `~/.config/platinum` with `pt`; onboarding starts with login when needed | a fresh computer → `ptxp` → signed in and onboarded without reading docs; switching lanes works |
 
 ## Performance budget
@@ -397,8 +398,11 @@ Enter does it all with live progress:
 ```
 
 The one Enter is the user's approval of every credential kind listed. `e`
-opens the same plan as a checklist (the only interactive editing; never asked
-by default).
+opens the project list for editing (add, drop, re-scan another folder) and
+returns to the plan; the agent path does the same as a conversation: projects
+are settled in as many turns as the user wants, then the rest of the plan is
+approved with one "go", then the convergence loop runs until every project
+runs cleanly on the box (see "Convergence").
 
 Decisions it makes, each overridable by a flag:
 
@@ -453,7 +457,7 @@ with the user's rights on any box can read them). Rule:
 
 | Class | Examples | Default |
 |---|---|---|
-| Dev lane | `DOTENV_PRIVATE_KEY`, `DOTENV_PRIVATE_KEY_DEV`; `.env.local` settings that are not credentials; `tests/.env`, `tests/.env.dev`; platinum's dev-lane `.env.local` / `.env.dev.local` | moves (approved by the plan's yes); stored at `~/.pt/secrets/<repo>/…` (0600), the repo file is a symlink; never exported into every shell (one scoped exception: `pnpm worktree …` in a suna checkout gets the primary's moved keys as `SUNA_{API,WEB}_DOTENV_PRIVATE_KEY*`, for that command only: box setup's `/opt/pt/bin/pnpm`) |
+| Dev lane | `DOTENV_PRIVATE_KEY_DEV`; the unsuffixed `DOTENV_PRIVATE_KEY` only where the repo shows its `.env` is not production (a `.env.prod`/`.env.production` beside it, and no production key names or header in it: suna's apps); otherwise it is staging, and production when `.env.development` sits beside `.env` (dotenvx's own layout); `.env.local` settings that are not credentials; `tests/.env`, `tests/.env.dev`; platinum's dev-lane `.env.local` / `.env.dev.local` | moves (approved by the plan's yes); stored at `~/.pt/secrets/<repo>/…` (0600), the repo file is a symlink; never exported into every shell (one scoped exception: `pnpm worktree …` in a suna checkout gets the primary's moved keys as `SUNA_{API,WEB}_DOTENV_PRIVATE_KEY*`, for that command only: box setup's `/opt/pt/bin/pnpm`) |
 | Staging, credential-bearing | `*_STAGING` keys, `tests/.env.staging`, provider tokens inside `.env.local`, `company/.env`, `~/.kortix` secrets | moves (listed by class in the plan) |
 | Production-grade | `*_PROD` keys, dotenvx Armor tokens, `.vercel/.env.production.local` | moves, **marked** in the plan ("production access on every box"); held back with `--skip-prod` |
 
@@ -470,6 +474,16 @@ time one profile at a time (`ptxp_move::armor`: the profile alone in a 0700
 temp dir, `dotenvx armor pull -f .env.<lane>`, the one key read in-process;
 `PTXP_NO_ARMOR=1` turns it off, `PTXP_ARMOR_HOME` names the home whose Armor
 login is used when ptxp runs under a fixture home).
+
+What `--skip-prod` / `--secrets` holds back also stays out of the link: the
+held files' absolute paths go into link.json's `deny` list (under this
+computer's config, which no box can reach), and the link never reads `.env.keys`,
+`.env.prod*`, `.env.production*`, other providers' logins (`~/.aws`,
+`~/.config/gh`, `~/.netrc`, `~/.gnupg`, `~/.docker/config.json`, `~/.kube`,
+gcloud, dotenvx's login) or a browser's cookie and login stores, whatever
+`files` says. Classification is by file and key names only (a generic
+`DATABASE_URL` that holds a production URL is staging); the plan says so next
+to `--skip-prod` and names each production-grade file by path.
 
 `.env.keys` files are rewritten key by key (only the allowed keys); a value is
 never printed, logged or passed in argv. The classifier (`ptxp_move::envclass`:
@@ -581,6 +595,46 @@ per running hour, 8c/16g ≈ $0.43.
   shown, a reached one (the org's or your own) creates nothing, a passed alert
   and more boxes than the org's pool holds are warned about.
 
+## Convergence
+
+`ptxp verify` checks a box the way the user will use it, and `--fix` repairs
+what it can; onboarding runs `verify --fix` in a loop (max 5 rounds, each round
+only re-checks what failed) before it says done. Checks:
+
+- the box: image rev current (else `ptxp upgrade` re-runs the image script on
+  the running box, ~75 s, keeping everything installed), Docker reachable,
+  `open` / `xdg-open` / `pbcopy` / `security` shims answering, the link up;
+- every agent signed in, every moved credential proven (see "Credential
+  discovery"), agent configs free of `/Users/<user>` paths and macOS-only hooks;
+- every moved repo: the package manager the repo pins (`packageManager`,
+  `.tool-versions`, `mise.toml`, `.nvmrc`, `engines`) is the one on PATH in that
+  directory; a frozen install succeeds without wiping `node_modules`; the
+  repo's own preflight passes (suna: `pnpm worktree` preflight; a repo's
+  `check`/`doctor` script when it has one); services it needs start (Docker,
+  local Supabase/Postgres); its dev server answers; its fastest test passes.
+  Repo-specific knowledge lives in `ptxp/verify/<repo>.toml` recipes (the
+  author's three from `docs/internal/ptxp-devflow-kortix.md`) plus generic
+  detection for any repo.
+
+Each failure has a repair (install the pinned tool, start the service, rewrite
+the path, re-run the hook installer, re-register the worktree, re-move the
+credential) or a named user action. The migration prompt uses the same loop.
+
+Order and bounds (kortix parity round 4, where `verify --fix` stopped suna's
+Supabase in the middle of the prepare job's schema migration): before any repo
+check, verify waits (a task line, at most 15 min, `PTXP_VERIFY_WAIT_S`) while
+the background jobs a move leaves run (`/tmp/ptxp-prepare.running`,
+`/tmp/ptxp-worktrees.running`, each holding its job's pid); if they are still
+running, the repo rows say so instead of racing them. Repo batches run three at
+a time; dev servers one at a time across repos (platinum's API proves on
+`PORT=3100`: suna's web holds :3000), and a port that answers from another
+repo's folder is not "already running". Worktrees, and repos past the first
+four without a recipe, get the cheap checks (the pinned package manager and
+node). Onboarding waits up to 20 s for the link it just started before the
+first round; `Ports` / `Your computer` / `Link on this computer` repair by
+(re)starting the daemon on this build. `ptxp onboard` exits 4 when the repos
+moved but verify left items (`user_actions` in its JSON).
+
 ## Login and configuration
 
 - `ptxp login`: the `pt login` loopback flow (packages/cli/src/commands/login.ts:
@@ -660,7 +714,11 @@ per running hour, 8c/16g ≈ $0.43.
 | `ptxp plan` run in `~/Projects/kortix` reports "0 repos in ~/Projects" (Rust build, 2026-10-24) | fixed: nested repos are found; the repo `ptxp` runs in moves first and new windows open in its `/work` path (R26) |
 | A repo's local branches whose commits are on a remote-tracking ref the remote no longer has (deleted on GitHub, never pruned here) were left out of the bundle and skipped on the box (suna: 25 of 2,056) | fixed: the bundle excludes what `git ls-remote` says the clone will have, not the local `--remotes` |
 | Onboarding kept a box key on the home that had been revoked ("already there"), so boxes were signed out | fixed: the key on the home is checked against `/v1/auth/api-keys` and minted again when revoked or expired |
-| The box key's scopes (`sandboxes:*`, `volumes:*`, `templates:read`) cover the whole org: any process on any box can control every sandbox and volume in it | platform backlog: keys scoped by resource label (`pt.experience=box`) or volume; meanwhile the key lives 30 days and is renewed from the computer |
+| The box key's scopes (`sandboxes:*`, `volumes:*`, `templates:read`) cover the whole org: any process or agent on any box (a compromised dependency, a prompt-injected agent) can list, read, overwrite or delete every sandbox and volume in it, other members' homes included, and mint previews and exec into other boxes. The API's only narrower grant is `sandbox:<id>` (one box and its children), which cannot create boxes or touch volumes | platform backlog: owner-scoped keys (this user's home volume, boxes labelled with it); meanwhile the key lives 30 days, is renewed from the computer, the plan says the blast radius before the yes, and `ptxp logout --everywhere` revokes every box key |
+| Onboarding's `verify --fix` ran while the background prepare job set up suna's Supabase and platinum's Postgres (kortix parity round 4: S10 ×4, platinum dev server): two installs in one `node_modules`, Supabase stopped mid-schema; every repo's dev server started at once (platinum's API and suna's web on :3000) | fixed: verify waits for the jobs' pid markers, dev servers prove one at a time, platinum on :3100 (see "Convergence") |
+| `devflow-kortix.sh` C04 failed every round on company's own suites (validate, negative-ponytail, negative-validator, bun-scripts-lib at `15d43413`, failing the same on the Mac) | C04 is a parity check: with the Mac's failing suites (`DEVFLOW_C04_MAC_FAILS`, its HEAD in `DEVFLOW_C04_MAC_HEAD`) it passes when the box fails exactly those |
+| A running link daemon kept the build it started with (the author's predated the path denylist); the hook block and local skill copies of an older build were never updated | fixed: see "The link", Upgrades |
+| `~/.local/bin/ptxp` on the author's computer is a symlink into this worktree's `target/release` | the hook names `~/.local/bin/ptxp` by that path (never canonicalised into a build folder); a real install (a copied, versioned binary through `install.sh` with `PTXP_DOWNLOAD_BASE` pointing at a local `dist/`) needs the author, since `~/.local/bin` is theirs |
 | tmux redrew its grid and dropped frames when output outran the client: a burst never reached the local scrollback (`seq 1 3000` left ~300 lines) | fixed: a window is a held shell (`ptxp hold`), every byte passed through, a reconnect resumes at the byte it lost |
 | A box could write `~/.config/platinum/link.json`, `~/.local/bin/ptxp` or `~/.zshrc` on the computer under the default policy (code execution with exec off), and read the computer's operator key | fixed: a hard denylist in `allowed_path`; the default writes only to Desktop and Downloads; preview hosts are never pinnable API origins |
 | `platinum.dev/ptxp/releases` needs `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of the private repository) on the web deployment | needs the author's go-ahead (production config); until then `PTXP_DOWNLOAD_BASE` points elsewhere |
@@ -687,6 +745,7 @@ Sources: `reports/experience/benchmark.md` (kortix benchmark, box 4c/8g,
 | Home upload, fresh 2.2 GB / 17k files | – | 306 s: 7.0 MiB/s of files, 4.6 MiB/s on the wire (deflated 2.24 → 1.49 GB) | link speed ✓ |
 | Home re-upload, unchanged | – | 0 bytes in 2.1 s | never resent ✓ |
 | Onboarding to a working box, no repos | 11.8 s | 9.0 s (boot 3.4 · setup 2.3 · home 2.2); the one-Enter flow 15 s (`reports/experience/ui/onboarding.cast`) | reported |
+| Onboarding with convergence (fixture: 14 kinds, a repo and a worktree; link wait, `verify --fix`) | – | 28.9–42.2 s end to end, of which the move 21–26 s (E2E 2026-10-24 21:54 · 22:03 · 22:12 · 22:21) | reported |
 | Move suna (2,056 branches, 2,836 local-only commits) · platinum | 40.7 s failed · 8.2 s failed | 83.8 s ✓ · 14.7 s ✓, same HEAD and `git status` | reported |
 | New window → prompt, running box | 6.8 s | 0.33–0.48 s cached, 0.55–0.68 s uncached | < 1 s ✓ |
 | Keystroke echo p50 / p90 / p99 | 87 / 175 / 349 ms | 38–57 / 39–59 / 46–111 ms at a 53–62 ms region RTT | RTT + 10 ms ✓ |
@@ -862,13 +921,40 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
   `pbpaste` on the box), `notify`, and `exec` only when allowed. What is
   allowed is `~/.config/platinum/link.json`, by default:
-  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "open": true, "clipboard": true, "exec": false }`.
-  Paths are resolved and must stay under an allowed root (symlinks resolved).
-  Whatever the policy says, this computer's Platinum login and link files,
-  `~/.ssh` and the Keychains are never read or written, and nothing that runs
-  on its own is written (shell startup files, `~/.local/bin`, this binary's
-  folder, LaunchAgents, git config and any `.git` folder): such a write is code
-  execution here, which `exec: false` refuses.
+  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "open": true, "clipboard": true, "paste": false, "exec": false }`.
+  `clipboard` is box → this computer (`copy`); `paste` (this computer's
+  clipboard read by a box) is off by default, since people copy passwords and
+  one-time codes, and when on (`ptxp link --allow-paste`) every read shows a
+  notification here. Paths are resolved and must stay under an allowed root
+  (symlinks resolved). Whatever the policy says, this computer's Platinum login
+  and link files, `~/.ssh`, the Keychains, other providers' logins, production
+  env files, browsers' cookie and login stores and the `deny` list (what a move
+  held back) are never read or written, and nothing that runs on its own is
+  written: shell startup files (and `ZDOTDIR`), `~/.local/bin`, `~/bin`, this
+  binary's folder, LaunchAgents, git config and any `.git` folder, agent
+  configs (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.pi`, `~/.agents`),
+  editor configs (nvim, vim, VS Code and Cursor user settings, `.vscode`),
+  tmux, cargo, mise, package-manager rc files, and in any folder `.envrc`,
+  `package.json`, Makefiles, `node_modules/.bin`, hooks folders and `.command`
+  files. A file a box writes is never executable here unless `exec` is on, and
+  on macOS it carries the quarantine flag. `--allow-write` (anywhere under
+  `files`) still means a box can change a repository's source, which runs the
+  next time you build or test it here: it is code execution, by design.
+- **Upgrades.** The daemon records its build (version, binary path, size,
+  mtime) beside its pidfile; `ptxp`, `attach`, the hook and onboarding replace
+  a daemon of another build (or one from before builds were recorded), and a
+  daemon whose binary changed on disk re-executes itself within 30 s. `ptxp
+  doctor` reports `Link on this computer`, `Shell hook` and `Skill on this
+  computer` (an older build's block or skill copies), which bare `ptxp` and
+  `attach` repair on their own; `ptxp on the box` compares the box's binary
+  with this computer's build by sha256, so box setup brings an old one current.
+- **Signing out** (`ptxp logout`) stops every link daemon; `--everywhere`
+  revokes this user's live box keys through the api-keys list (the key each
+  of their homes holds, whichever computer minted it, and this computer's
+  leftover `ptxp box (<host>)` keys; the listing is the org's, so another
+  member's are never touched), and removes a home's copy only once its key
+  no longer works. A box
+  key whose revoke failed during a renewal is retried on the next one.
 - **Trust:** the preview token gates the internet side; a per-link secret
   (sent through the sandbox files API, moved into place as
   `/run/pt-link/secrets/<computer id>`, root:dev 0640, one per linked
@@ -918,9 +1004,21 @@ and the onboarding state from `/.pt/manifest.json`.
 
 ## Plan and status
 
-As of `c9e0274a4` (2026-10-24). Evidence paths are under `reports/experience/`;
-"E2E" is `e2e-2026-10-24T13-44-18.md` (184 passed, 0 failed, run on that
-commit against production with a fixture home).
+As of the v1 review commit (`fix(ptxp): v1 review`, 2026-10-25). Evidence
+paths are under `reports/experience/`; "E2E" is the live suite run on that
+tree against production with a fixture home (`e2e-2026-10-24T22-21-48.md`:
+237 passed, 0 failed). Open flake: in three of the six full runs of the
+day, R9's first `curl` through a fresh forward (to `localhost` or `[::1]`)
+timed out once at 5 s after the box had been saved and restored under the
+link; it passes alone and the next request passes (the row now prints the
+daemon's log when it fails). Earlier rows that cite
+`e2e-2026-10-24T13-44-18.md` ran on `c9e0274a4`.
+
+v1 is **not done**: done criterion 2 (a fresh kortix migration with
+dev-lane secrets passing `devflow-kortix.sh --deep`, with C04 judged as
+parity against the Mac) has not been re-run since round 4, and criterion 3
+(`ptxp` installed on the author's computer) is a symlink into this
+worktree's `target/release` until the author installs a copied build.
 
 | # | Requirement | Status | Evidence |
 |---|---|---|---|
@@ -934,11 +1032,11 @@ commit against production with a fixture home).
 | R8 | Terminals on the box, feel local | met | E2E R8 (9): no alternate screen, `seq 1 5000` whole in scrollback, resize, reconnect, echo p50 58 ms at RTT 62 ms; hook never locks out (exit 3 falls through) |
 | R9 | Ports like VS Code Remote | met | E2E R9 (6): `Host: localhost:P`, `::1`, WebSocket/HMR, notification; 0.22 s |
 | R10 | The box reaches the computer | met | E2E R10 (12): `local cp` both ways, `open`, `BROWSER`, clipboard, symlink-escape and denylist refusals |
-| R11 | Web | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); typecheck and `next build` pass; screenshots predate the review-fix pass and the signed-in app is not visually re-verified; not deployed |
+| R11 | Web | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); Metrics hidden unless `NEXT_PUBLIC_PTXP_METRICS=1` (v1.1); typecheck, lint (0 errors) and `next build` pass on the review commit; screenshots predate the review-fix pass and the signed-in app is not visually re-verified; not deployed |
 | R12 | One skill | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` green |
-| R13 | Proven | met | E2E 184/0; `benchmark.md` 42/42 on the author's suna and platinum |
+| R13 | Proven | partial | E2E 237/0 on the review commit (R29 rows for `verify`, `verify --fix`, onboarding's converge result; R23 rows for the link's deny list; R10 paste off by default); `benchmark.md` 42/42; kortix parity round 5 not yet run |
 | R14 | Beautiful | met | `ui/install.cast`, `onboarding.cast` (splash, plan, one Enter), `plan.cast`, `attach.cast`, `status.cast`, `doctor.cast`, `scale.cast`, `components.cast`; installer frames equal `brand::installer_frames` (test) |
-| R15 | Fast | partial | every measured budget met (see Measured); warm-CDN install not measured until `/ptxp/releases` is live |
+| R15 | Fast | partial | every measured budget met (see Measured); onboarding with convergence 29–42 s on the fixture (was 21–28 s without); warm-CDN install not measured until `/ptxp/releases` is live |
 | R16 | Measured from the client | met | E2E R16 (17): scrubbed events incl. `link.prepare`, `port.forward`, onboarding `scan`; `ptxp bench --suite quick`; `loop.sh` seeded `trend.md` |
 | R17 | Login and configuration | met | E2E R17 (7): `--token -`, lanes, config, whoami, logout revokes; loopback `/cli-auth` and `--no-browser` unit-tested |
 | R18 | Resize | v1 met; live is v1.1 | E2E R18 (6): stop-resize-start 6.1 s, sessions, link and ports back by themselves; live CPU/RAM on `feat/live-resize` (not deployed, not host-validated) |
@@ -952,8 +1050,7 @@ R7 R8 R9 R10 R12 R26 R28: 120 passed, 0 failed; box `e2e-int8fd0`, deleted).
 The full suite was not re-run on this commit.
 
 Beyond R1–R20: R26 met (E2E: the first window opens in the start repo's
-`/work` path); R28 met (E2E R28: `ptxp usage` equals `/v1/billing/usage`, default size the tier maximum, idle stop 60/30 min, `scale` shows the cost and refuses at a spend limit); R22 not
-yet run (`devflow-kortix.sh` needs the real migrated box); R21, R24, R27 are v1.1.
+`/work` path); R28 met (E2E R28: `ptxp usage` equals `/v1/billing/usage`, default size the tier maximum, idle stop 60/30 min, `scale` shows the cost and refuses at a spend limit); R23 met (E2E R23 incl. the held-back file denied over the link); R25 met (E2E R25); R29 met on the fixture (E2E R29: onboarding converges and exits 4 with `user_actions` when items are left, `verify --fix` repairs); R22 not met: round 4 had 108 pass, 5 fail (S10 ×4: the prepare/verify race, fixed since; C04: company's own suites, now a parity check), round 5 not yet run; R21, R24, R27 are v1.1.
 
 | Piece | Status |
 |---|---|
@@ -962,4 +1059,5 @@ yet run (`devflow-kortix.sh` needs the real migrated box); R21, R24, R27 are v1.
 | API `fix/root-fork-carries-mounts` · host `fix/root-volume-boot-env` · `feat/live-resize` | local branches, not pushed or deployed; ptxp works around the first two |
 | `/ptxp/releases` on the web | built; needs `PTXP_RELEASES_GITHUB_TOKEN` on the web deployment (production config) |
 | Node share for the org in production | needs the author's go-ahead (production config) |
-| The author's real move (all credentials, suna + platinum + company) | not started; needs the author's approval, after the release is installable |
+| The author's real move (all credentials, suna + platinum + company) | the author's own, on box `main` (volume `home`); not touched or checked by this review. Its link daemon predates the path denylist: this build replaces it the next time `ptxp` (or `attach`, the hook) runs there |
+| Kortix parity round 5 (fresh `kortix-*` box, dev-lane secrets, `devflow-kortix.sh --deep`, C04 with the Mac baseline) | next |

@@ -138,13 +138,46 @@ pub fn ensure(box_name: &str) -> io::Result<bool> {
 }
 
 /// [`ensure`] for a profile other than the environment's (`--profile`).
+/// A daemon running another build (an update, a rebuild, or one from
+/// before builds were recorded) is stopped and this build started: the
+/// policy checks it applies are the binary's, not link.json's alone.
 pub fn ensure_with(box_name: &str, profile: Option<&str>) -> io::Result<bool> {
     if running(box_name) {
-        return Ok(false);
+        if is_current(box_name) {
+            return Ok(false);
+        }
+        let _ = stop(box_name);
     }
     let log = ptxp_api::paths::link_log(box_name);
     spawn_daemon(&std::env::current_exe()?, box_name, profile, &log)?;
     Ok(true)
+}
+
+/// This build as a file on disk: the version, and the binary's path,
+/// size and mtime (an update or a rebuild in place changes one of them).
+pub fn build_id_of(exe: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // The real file: the same build reached through a symlink is the same build.
+    let real = std::fs::canonicalize(exe).ok()?;
+    let md = std::fs::metadata(&real).ok()?;
+    Some(format!("{} {} {} {}.{}", env!("CARGO_PKG_VERSION"), real.display(), md.len(), md.mtime(), md.mtime_nsec()))
+}
+
+/// [`build_id_of`] this process's binary.
+pub fn build_id() -> Option<String> {
+    build_id_of(&std::env::current_exe().ok()?)
+}
+
+/// Beside the pidfile: the build the daemon for `box_name` started as.
+pub fn build_file(box_name: &str) -> PathBuf {
+    ptxp_api::paths::link_pid(box_name).with_extension("build")
+}
+
+/// The daemon for `box_name` runs this build (false when none runs, or it
+/// recorded no build: one from before builds were recorded).
+pub fn is_current(box_name: &str) -> bool {
+    let have = std::fs::read_to_string(build_file(box_name)).ok();
+    have.is_some() && have.map(|h| h.trim().to_string()) == build_id()
 }
 
 pub(crate) fn spawn_daemon(exe: &Path, box_name: &str, profile: Option<&str>, log: &Path) -> io::Result<()> {
@@ -178,6 +211,22 @@ pub(crate) fn spawn_daemon(exe: &Path, box_name: &str, profile: Option<&str>, lo
 /// SIGTERM the daemon. False when none ran.
 pub fn stop(box_name: &str) -> io::Result<bool> {
     stop_at(&ptxp_api::paths::link_pid(box_name))
+}
+
+/// Every link daemon of this config (`link-<box>.pid`) stopped: the boxes they served.
+pub fn stop_all() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(ptxp_api::paths::config_dir()) else { return out };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if let Some(b) = n.strip_prefix("link-").and_then(|r| r.strip_suffix(".pid")) {
+            if stop_at(&e.path()).unwrap_or(false) {
+                out.push(b.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 pub(crate) fn stop_at(pidfile: &Path) -> io::Result<bool> {
@@ -743,6 +792,12 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
         log(&format!("the link to {} is already running", b.name));
         return Ok(());
     };
+    // The build this daemon is, for `ensure` to compare against.
+    let exe = std::env::current_exe().ok();
+    let started_as = exe.as_deref().and_then(build_id_of);
+    if let Some(id) = &started_as {
+        let _ = ptxp_api::config::write_atomic(&build_file(&b.name), id.as_bytes(), 0o600);
+    }
     let home = ptxp_api::paths::home();
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
     let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
@@ -828,16 +883,39 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let gone = tokio::select! {
-        r = preparer => { r?; true }
-        _ = term.recv() => false,
-        _ = tokio::signal::ctrl_c() => false,
-        _ = async { loop { hup.recv().await; } } => false,
+    // The binary replaced on disk (an update, a rebuild): this build's
+    // checks are stale, so the new one takes over.
+    let replaced = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let (Some(e), Some(was)) = (&exe, &started_as) {
+                if build_id_of(e).is_some_and(|now| &now != was) {
+                    return;
+                }
+            }
+        }
+    };
+    let (gone, reexec) = tokio::select! {
+        r = preparer => { r?; (true, false) }
+        _ = term.recv() => (false, false),
+        _ = tokio::signal::ctrl_c() => (false, false),
+        _ = async { loop { hup.recv().await; } } => (false, false),
+        _ = replaced => (false, true),
     };
     if gone {
         log(&format!("{} is gone: the link stops", b.name));
     }
     channels.iter().for_each(JoinHandle::abort);
     s.stop_all();
+    if reexec {
+        log("this binary was replaced: the new build takes over");
+        drop(_lock);
+        let _ = std::fs::remove_file(build_file(&b.name));
+        if let Some(e) = &exe {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(e).args(std::env::args_os().skip(1)).exec();
+            log(&format!("restarting as the new build failed: {err}"));
+        }
+    }
     Ok(())
 }

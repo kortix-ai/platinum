@@ -60,8 +60,14 @@ fn key_parts(name: &str) -> (SecretClass, bool) {
         return (SecretClass::Dev, false);
     }
     // dotenvx's own: the dev lane's private key decrypts only the dev profile.
-    if matches!(n.as_str(), "DOTENV_PRIVATE_KEY" | "DOTENV_PRIVATE_KEY_DEV" | "DOTENV_PRIVATE_KEY_DEVELOPMENT" | "DOTENV_PRIVATE_KEY_LOCAL") {
+    if matches!(n.as_str(), "DOTENV_PRIVATE_KEY_DEV" | "DOTENV_PRIVATE_KEY_DEVELOPMENT" | "DOTENV_PRIVATE_KEY_LOCAL") {
         return (SecretClass::Dev, false);
+    }
+    // The unsuffixed key opens `.env`, which is production in many dotenvx
+    // repos (`dotenvx encrypt` on .env, a .env.development beside it): not
+    // dev unless the repo shows it is ([`default_profile_class`]).
+    if n == "DOTENV_PRIVATE_KEY" {
+        return (SecretClass::Staging, false);
     }
     let cred = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE", "CREDENTIAL", "CREDENTIALS", "APIKEY"].iter().any(|w| part(w))
         || n.ends_with("_KEY")
@@ -187,10 +193,48 @@ pub fn classify_at(repo: &Path, rel: &str, text: &str) -> EnvFile {
         let have = key_names(&profile);
         let keys = key_names(text);
         if !have.is_empty() && !keys.is_empty() && keys.iter().all(|k| have.contains(k)) {
-            return classify_lane(rel, text, Some(lane.max(name_class(rel))));
+            return with_default_key(repo, classify_lane(rel, text, Some(lane.max(name_class(rel)))));
         }
     }
-    classify(rel, text)
+    with_default_key(repo, classify(rel, text))
+}
+
+/// The lane of a folder's default dotenvx profile (`.env`), which the
+/// unsuffixed `DOTENV_PRIVATE_KEY` opens: production when its key names or
+/// header say so, or when `.env.development`/`.env.dev` sit beside it with
+/// no production profile (dotenvx's own layout); dev when a production
+/// profile has its own file beside it (suna's apps/api); staging (not
+/// dev) when nothing tells. Names and comments only, never a value.
+pub fn default_profile_class(dir: &Path) -> SecretClass {
+    let Ok(text) = std::fs::read_to_string(dir.join(".env")) else { return SecretClass::Staging };
+    let prod_key = key_names(&text).iter().any(|k| key_parts(k).0 == SecretClass::Prod);
+    let prod_header = text.lines().take(8).filter_map(|l| l.trim_start().strip_prefix('#')).any(|c| {
+        c.to_ascii_lowercase().split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| matches!(w, "prod" | "production" | "prd"))
+    });
+    if prod_key || prod_header {
+        return SecretClass::Prod;
+    }
+    let has = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
+    if has(&[".env.prod", ".env.production", ".env.prd"]) {
+        SecretClass::Dev
+    } else if has(&[".env.development", ".env.dev"]) {
+        SecretClass::Prod
+    } else {
+        SecretClass::Staging
+    }
+}
+
+/// `f` with its unsuffixed `DOTENV_PRIVATE_KEY` classed by the profile it
+/// opens (the `.env` beside the file), and its class again from its keys.
+fn with_default_key(repo: &Path, f: EnvFile) -> EnvFile {
+    if !f.keys.iter().any(|k| k.name == "DOTENV_PRIVATE_KEY") {
+        return f;
+    }
+    let dir = Path::new(&f.path).parent().unwrap_or(Path::new(""));
+    let lane = default_profile_class(&repo.join(dir));
+    let keys: Vec<EnvKey> = f.keys.into_iter().map(|k| if k.name == "DOTENV_PRIVATE_KEY" { EnvKey { class: lane, ..k } } else { k }).collect();
+    let class = keys.iter().map(|k| k.class).chain(std::iter::once(name_class(&f.path))).max().unwrap_or(SecretClass::Dev);
+    EnvFile { keys, class, ..f }
 }
 
 /// Each env file of a repo, read here (keys only).
@@ -324,7 +368,7 @@ mod tests {
     fn keys_and_files_are_classed_by_name_only() {
         use SecretClass::*;
         for (k, c) in [
-            ("DOTENV_PRIVATE_KEY", Dev),
+            ("DOTENV_PRIVATE_KEY", Staging),
             ("DOTENV_PRIVATE_KEY_DEV", Dev),
             ("DOTENV_PRIVATE_KEY_STAGING", Staging),
             ("DOTENV_PRIVATE_KEY_PRODUCTION", Prod),
@@ -422,6 +466,42 @@ mod tests {
         let f = classify("apps/api/.env.dev.local", "PORT=3000\nPT_PRODUCTION=0\nPT_ADMIN_TOKEN=fake\n");
         assert_eq!(f.class, Dev);
         assert_eq!(classify("apps/api/.env.dev.local", "DOTENV_PRIVATE_KEY_PROD=x\n").class, Prod, "a lane-named key keeps its lane");
+    }
+
+    /// The unsuffixed key is the `.env` profile's: dev only where the repo
+    /// shows `.env` is not production.
+    #[test]
+    fn the_default_profiles_key_is_classed_by_that_profile() {
+        use SecretClass::*;
+        let r = tempfile::tempdir().unwrap();
+        let d = |n: &str| {
+            let p = r.path().join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let keys = "DOTENV_PRIVATE_KEY=fake\nDOTENV_PRIVATE_KEY_DEV=fake\n";
+        // suna's apps/api: .env beside its own .env.prod: .env is the local lane.
+        let a = d("suna");
+        std::fs::write(a.join(".env"), "DOTENV_PUBLIC_KEY=\"03\"\nAPI_URL=\"encrypted:x\"\n").unwrap();
+        std::fs::write(a.join(".env.prod"), "DOTENV_PUBLIC_KEY_PROD=\"03\"\n").unwrap();
+        assert_eq!(classify_at(r.path(), "suna/.env.keys", keys).class, Dev);
+        // dotenvx's layout: .env (production) and .env.development.
+        let b = d("dx");
+        std::fs::write(b.join(".env"), "DOTENV_PUBLIC_KEY=\"03\"\nDATABASE_URL=\"encrypted:x\"\n").unwrap();
+        std::fs::write(b.join(".env.development"), "DOTENV_PUBLIC_KEY_DEVELOPMENT=\"03\"\n").unwrap();
+        let f = classify_at(r.path(), "dx/.env.keys", keys);
+        assert_eq!(f.class, Prod);
+        let (m, h) = limit(&f, SecretLevel::Dev);
+        assert_eq!((m.unwrap().keys[0].name.as_str(), h.unwrap().keys[0].name.as_str()), ("DOTENV_PRIVATE_KEY_DEV", "DOTENV_PRIVATE_KEY"));
+        // A production key in .env, or a header that says so: production.
+        let c = d("named");
+        std::fs::write(c.join(".env"), "# production profile\nA=\"encrypted:x\"\n").unwrap();
+        std::fs::write(c.join(".env.prod"), "").unwrap();
+        assert_eq!(classify_at(r.path(), "named/.env.keys", keys).class, Prod);
+        // Nothing tells: staging, so --secrets dev keeps it here.
+        d("bare");
+        assert_eq!(classify_at(r.path(), "bare/.env.keys", keys).class, Staging);
+        assert!(!serde_json::to_string(&classify_at(r.path(), "bare/.env.keys", keys)).unwrap().contains("fake"));
     }
 
     #[test]

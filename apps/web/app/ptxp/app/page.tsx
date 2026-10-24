@@ -20,7 +20,11 @@ import { Band, PtxpLogo } from './mark';
 import { Dots, ErrorLine, cx } from './ui';
 
 type Section = 'boxes' | 'desktop' | 'terminal' | 'metrics' | 'setup';
-const SECTIONS: [Section, string][] = [['boxes', 'Boxes'], ['desktop', 'Desktop'], ['terminal', 'Terminal'], ['metrics', 'Metrics'], ['setup', 'Setup']];
+// Metrics is v1.1 (docs/internal/ptxp.md "v1 scope": R11 is the web without
+// it): shown only where NEXT_PUBLIC_PTXP_METRICS=1. #metrics opens Boxes otherwise.
+const METRICS_ON = process.env.NEXT_PUBLIC_PTXP_METRICS === '1';
+const ALL_SECTIONS: [Section, string][] = [['boxes', 'Boxes'], ['desktop', 'Desktop'], ['terminal', 'Terminal'], ['metrics', 'Metrics'], ['setup', 'Setup']];
+const SECTIONS = ALL_SECTIONS.filter(([k]) => k !== 'metrics' || METRICS_ON);
 const SUBTITLE: Partial<Record<Section, (home: string) => string>> = {
   desktop: (h) => `home volume “${h}”`,
   terminal: () => 'terminal sessions on the box, as dev',
@@ -208,7 +212,7 @@ export default function PtxpApp() {
             <span className="min-w-0 truncate text-[11px] text-[var(--x-mut)]">{SUBTITLE[section]?.(home)}</span>
           </div>
         )}
-        {section === 'metrics' ? (
+        {section === 'metrics' && METRICS_ON ? (
           // the metrics store is the org's, not a box's: it never waits on the box list
           <MetricsSection />
         ) : (

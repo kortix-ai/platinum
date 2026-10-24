@@ -110,7 +110,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             let p = path();
             let mut real = allowed_path(policy, &p, true, home).map_err(denied)?;
             let data = B64.decode(arg(a, "b64").unwrap_or("")).map_err(|_| "fs.write: b64 is not base64".to_string())?;
-            let mode = a.get("mode").and_then(Value::as_u64).map(|m| m as u32 & 0o777);
+            let mode = a.get("mode").and_then(Value::as_u64).map(|m| write_mode(m as u32, policy));
             // `name`: the source's name, used when the destination is a folder.
             if real.is_dir() {
                 let name = arg(a, "name").filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..");
@@ -165,7 +165,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             let part = arg(a, "part").filter(|x| (8..=40).contains(&x.len()) && x.bytes().all(|c| c.is_ascii_alphanumeric())).ok_or("fs.write_at: a part id is 8-40 letters and digits")?.to_string();
             let off = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
             let done = a.get("done").and_then(Value::as_bool).unwrap_or(false);
-            let mode = a.get("mode").and_then(Value::as_u64).map(|m| m as u32 & 0o777);
+            let mode = a.get("mode").and_then(Value::as_u64).map(|m| write_mode(m as u32, policy));
             let data = B64.decode(arg(a, "b64").unwrap_or("")).map_err(|_| "fs.write_at: b64 is not base64".to_string())?;
             let shown = real.clone();
             let total = off + data.len() as u64;
@@ -187,6 +187,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                     let mode = mode.or_else(|| std::fs::metadata(&real).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644);
                     f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| io_err(&p, e))?;
                     drop(f);
+                    quarantine(&tmp);
                     std::fs::rename(&tmp, &real).map_err(|e| {
                         let _ = std::fs::remove_file(&tmp);
                         io_err(&p, e)
@@ -224,10 +225,14 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             Ok(json!({}))
         }
         Op::ClipboardPaste => {
-            if !policy.clipboard {
-                return Err("the clipboard is not shared".into());
+            // Its own switch: this computer's clipboard often holds a
+            // password or a one-time code, and any process on a box can ask.
+            if !policy.paste {
+                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
             }
-            Ok(json!({ "text": clipboard_paste().await? }))
+            let text = clipboard_paste().await?;
+            notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
+            Ok(json!({ "text": text }))
         }
         Op::Notify => {
             notify(arg(a, "title").unwrap_or("Platinum"), arg(a, "body").unwrap_or(""));
@@ -281,12 +286,42 @@ fn write_atomic(dst: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<(
         f.write_all(data)?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         drop(f);
+        quarantine(&tmp);
         std::fs::rename(&tmp, dst)
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// The mode a box may set on a file it writes here: never executable
+/// unless boxes may run commands here anyway (`exec`), so a write to
+/// Desktop or Downloads cannot leave a program to double-click.
+pub fn write_mode(m: u32, policy: &LinkPolicy) -> u32 {
+    if policy.exec {
+        m & 0o777
+    } else {
+        m & 0o666
+    }
+}
+
+/// macOS: the file came from elsewhere (`com.apple.quarantine`), so
+/// Gatekeeper asks before anything opens it as a program. Best effort.
+fn quarantine(p: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return };
+        let t = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let v = format!("0081;{t:x};ptxp;");
+        // SAFETY: valid NUL-terminated strings and a buffer of the given length.
+        unsafe {
+            libc::setxattr(path.as_ptr(), c"com.apple.quarantine".as_ptr(), v.as_ptr().cast(), v.len(), 0, 0);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = p;
 }
 
 fn ptxp_nonce() -> u64 {

@@ -27,6 +27,12 @@ export interface RepoFixture {
   wtBranch: string;
 }
 
+/** Fake Keychain items the stub `security` answers (move-secret --keychain). */
+export interface KeychainFixture { service: string; value: string; acctService: string; account: string; acctValue: string }
+
+/** A repo's ignored env files (R23): home-relative to the repo, with the class each must get. */
+export interface EnvFixture { file: string; cls: 'dev' | 'staging' | 'prod'; body: string; /** keys over dev+staging (held back by --skip-prod) */ prodKeys: string[] }
+
 export interface HomeFixture {
   id: string;
   /** realpath'd: git reports /private/var/…, and a HOME of /var/… would rewrite nothing. */
@@ -49,6 +55,11 @@ export interface HomeFixture {
   /** Text configs that name the local home: on the box they name /home/dev. */
   rewritten: string[];
   repo: RepoFixture | null;
+  /** The env files in repo.path (all classes). */
+  env: EnvFixture[];
+  /** A second repo outside ~/Projects, the same kinds of env files, for `ptxp move --skip-prod`. */
+  skipRepo: { path: string; env: EnvFixture[] };
+  keychain: KeychainFixture;
 }
 
 const mac = process.platform === 'darwin';
@@ -76,7 +87,7 @@ export function fixtureRoot(id: string, base = process.env.PTXP_E2E_TMP || tmpdi
  *  helpers (security, open, osascript, pbcopy/pbpaste) record instead of
  *  touching the real Keychain, browser or clipboard, so a binary that ignores
  *  the PT_LINK_* hooks or the keychain switch still cannot reach them. */
-function stubs(bin: string, logs: string, ghToken: string, ghLogin: string): void {
+function stubs(bin: string, logs: string, ghToken: string, ghLogin: string, keychain: KeychainFixture): void {
   mkdirSync(bin, { recursive: true });
   mkdirSync(logs, { recursive: true });
   const L = JSON.stringify(logs);
@@ -92,7 +103,16 @@ function stubs(bin: string, logs: string, ghToken: string, ghLogin: string): voi
     'esac',
   ].join('\n'));
   // The real Keychain holds the author's Claude login: never let a test read it.
-  sh('security', 'exit 44');
+  // Two fake items answer (move-secret --keychain); everything else is absent.
+  sh('security', [
+    's=; a=',
+    'while [ $# -gt 0 ]; do case "$1" in -s) s=$2; shift 2 ;; -a) a=$2; shift 2 ;; *) shift ;; esac; done',
+    'case "$s@$a" in',
+    `  ${JSON.stringify(keychain.service + '@')}) printf '%s\\n' ${JSON.stringify(keychain.value)} ;;`,
+    `  ${JSON.stringify(keychain.acctService + '@' + keychain.account)}) printf '%s\\n' ${JSON.stringify(keychain.acctValue)} ;;`,
+    '  *) exit 44 ;;',
+    'esac',
+  ].join('\n'));
   sh('open', `printf '%s\\n' "$*" >> ${L}/open-path.log`);
   sh('xdg-open', `printf '%s\\n' "$*" >> ${L}/open-path.log`);
   sh('osascript', `printf '%s\\n' "$*" >> ${L}/notify-path.log`);
@@ -121,6 +141,19 @@ function git(cwd: string, home: string, args: string[]): string {
   return r.stdout.trim();
 }
 
+/** Ignored env files of every class (fake values, each carrying the marker). */
+export function envFiles(marker: string, tag: string): EnvFixture[] {
+  return [
+    { file: '.env.keys', cls: 'prod', prodKeys: ['DOTENV_PRIVATE_KEY_PROD'], body: `#/ private keys\nDOTENV_PRIVATE_KEY_DEV="${marker}-${tag}-key-dev"\nDOTENV_PRIVATE_KEY_STAGING="${marker}-${tag}-key-stg"\nDOTENV_PRIVATE_KEY_PROD="${marker}-${tag}-key-prod"\n` },
+    { file: '.env.staging', cls: 'staging', prodKeys: [], body: `API_URL=https://api-staging.example.invalid\nSTRIPE_SECRET=${marker}-${tag}-stg\n` },
+    { file: '.env.armor', cls: 'prod', prodKeys: ['DOTENVX_ARMOR_TOKEN'], body: `DOTENVX_ARMOR_TOKEN=${marker}-${tag}-armor\n` },
+    { file: '.vercel/.env.production.local', cls: 'prod', prodKeys: ['VERCEL_OIDC_TOKEN'], body: `VERCEL_OIDC_TOKEN=${marker}-${tag}-vercel\n` },
+  ];
+}
+export const ENV_IGNORE = '.env.local\n.env.keys\n.env.staging\n.env.armor\n.vercel/\nnode_modules/\n';
+/** A tracked, encrypted dev profile (its public key only: nothing secret). */
+export const ENV_PROFILE = '#/ public key, encrypted values\nDOTENV_PUBLIC_KEY_DEV="03e2e0fixture"\nAPI_URL="encrypted:e2e"\n';
+
 /** Projects/hello-world: a public clone + a local-only commit, an uncommitted
  *  change, an untracked file, an ignored .env.local; Projects/hello-world-wt: a
  *  linked worktree on its own local branch with its own change and file.
@@ -142,13 +175,16 @@ function repos(home: string, id: string, repoUrl: string | null): RepoFixture {
   }
   const who = ['-c', 'user.name=PTXP E2E', '-c', 'user.email=e2e@example.invalid', '-c', 'commit.gpgsign=false'];
   // Committed, so the box ignores .env.local too and `git status` can match.
-  writeFileSync(join(path, '.gitignore'), '.env.local\nnode_modules/\n');
-  git(path, home, ['add', '.gitignore']);
+  writeFileSync(join(path, '.gitignore'), ENV_IGNORE);
+  // The tracked dotenvx profile .env.keys opens (a key file nothing opens is only listed, never moved).
+  writeFileSync(join(path, '.env.dev'), ENV_PROFILE);
+  git(path, home, ['add', '.gitignore', '.env.dev']);
   git(path, home, [...who, 'commit', '-q', '-m', `e2e ${id}: a local-only commit`]);
   const branch = git(path, home, ['rev-parse', '--abbrev-ref', 'HEAD']);
   writeFileSync(join(path, 'README'), `Hello World!\nuncommitted ${id}\n`);
   writeFileSync(join(path, 'notes.md'), `untracked ${id}\n`);
   writeFileSync(join(path, '.env.local'), `API_URL=http://localhost:3000\nFEATURE=${id}\n`);
+  for (const e of envFiles(`PTXPFAKE-${id}`, 'hw')) put(path, e.file, e.body, 0o600);
   mkdirSync(join(path, 'node_modules', 'left-pad'), { recursive: true });
   writeFileSync(join(path, 'node_modules', 'left-pad', 'index.js'), 'module.exports = 1;\n');
   const wtBranch = `e2e-wt-${id}`;
@@ -168,10 +204,22 @@ export function buildHome(root: string, id: string, opts: { repoUrl?: string | n
   const fake = (kind: string) => `${marker}-${kind}`;
   const ghToken = fake('gh');
   const ghLogin = `ptxp-e2e-${id}`;
-  stubs(bin, logs, ghToken, ghLogin);
+  const keychain: KeychainFixture = { service: `ptxp-e2e-${id}-svc`, value: fake('keychain'), acctService: `ptxp-e2e-${id}-acct`, account: 'e2e-acct', acctValue: fake('keychain-acct') };
+  stubs(bin, logs, ghToken, ghLogin, keychain);
   const repoUrl = opts.repoUrl === undefined ? REPO_URL : opts.repoUrl;
   const repo = repos(home, id, repoUrl);
   const repoKey = claudeKey(repo.path);
+  // Outside the code folder: only `ptxp move` takes it (R23 --skip-prod).
+  const skipPath = join(home, 'other', 'skiprepo');
+  mkdirSync(skipPath, { recursive: true });
+  git(skipPath, home, ['init', '-q', '-b', 'main']);
+  writeFileSync(join(skipPath, 'README'), `skip ${id}\n`);
+  writeFileSync(join(skipPath, '.gitignore'), ENV_IGNORE);
+  writeFileSync(join(skipPath, '.env.dev'), ENV_PROFILE);
+  git(skipPath, home, ['add', 'README', '.gitignore', '.env.dev']);
+  git(skipPath, home, ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'skip']);
+  const skipEnv = envFiles(marker, 'skip');
+  for (const e of skipEnv) put(skipPath, e.file, e.body, 0o600);
   const S = 0o600;
 
   // claude
@@ -194,6 +242,8 @@ export function buildHome(root: string, id: string, opts: { repoUrl?: string | n
   put(home, '.codex/prompts/e2e.md', 'Say hi.\n');
   put(home, '.codex/sessions/2026/10/24/rollout-e2e.jsonl', '{"type":"session_meta"}\n');
   put(home, '.codex/log/codex-tui.log', 'log\n');
+  // A copy an older ptxp left where Codex lists it twice: onboarding removes it from the home volume (R25).
+  put(home, '.codex/skills/ptxp/SKILL.md', `---\nname: ptxp\ndescription: an older build\n---\nold ${id}\n`);
   // opencode
   put(home, '.config/opencode/opencode.json', JSON.stringify({ $schema: 'https://opencode.ai/config.json', theme: 'system' }) + '\n');
   put(home, '.local/share/opencode/auth.json', JSON.stringify({ anthropic: { type: 'api', key: fake('opencode') } }) + '\n', S);
@@ -281,6 +331,9 @@ export function buildHome(root: string, id: string, opts: { repoUrl?: string | n
     ],
     rewritten: ['.claude/settings.json', '.codex/config.toml', '.claude.json'],
     repo,
+    env: [{ file: '.env.local', cls: 'dev', prodKeys: [], body: '' }, ...envFiles(marker, 'hw')],
+    skipRepo: { path: skipPath, env: skipEnv },
+    keychain,
   };
 }
 

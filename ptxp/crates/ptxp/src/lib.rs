@@ -19,6 +19,7 @@ pub mod skill_box;
 pub mod ui;
 pub mod usage;
 pub mod usage_size;
+pub mod verify;
 pub mod window;
 
 use clap::Parser;

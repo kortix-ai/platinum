@@ -309,6 +309,18 @@ pub fn is_text_config(path: &str) -> bool {
 /// Largest config [`rewrite_home`] reads.
 pub const REWRITE_MAX: u64 = 4 * 1_048_576;
 
+/// A config as a box needs it: `local_home` paths → /home/dev, for a text
+/// config ([`is_text_config`], at most [`REWRITE_MAX`]) that names it; None
+/// when it goes as it is. Onboarding's upload and `ptxp move-file` share it,
+/// so a file re-copied by hand lands the same as one onboarding moved.
+pub fn config_for_box(rel: &str, text: &str, local_home: &str) -> Option<String> {
+    let local_home = local_home.trim_end_matches('/');
+    if local_home.is_empty() || text.len() as u64 > REWRITE_MAX || !is_text_config(rel) || !text.contains(local_home) {
+        return None;
+    }
+    Some(rewrite_home(text, local_home))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

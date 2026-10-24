@@ -512,3 +512,39 @@ fn a_bash_login_profile_gets_the_block_only_when_it_exists() {
     uninstall_in(h.path(), "/bin/bash").unwrap();
     assert_eq!(fs::read_to_string(h.path().join(".bash_profile")).unwrap(), "[ -f ~/.bashrc ] && . ~/.bashrc\n");
 }
+
+/// The upgrade path: an old build's block (at the end, no --cwd) needs an
+/// update; the current one at the top does not; no block never does.
+#[test]
+fn an_old_block_needs_an_update_and_the_current_one_does_not() {
+    let h = fixture();
+    let rc = h.path().join(".zshrc");
+    assert!(!needs_update_at(h.path(), "/bin/zsh", None, None), "no block: nothing to update");
+    let (_, with_old) = users_rc_with_old_block_at_the_end();
+    fs::write(&rc, &with_old).unwrap();
+    assert!(needs_update_at(h.path(), "/bin/zsh", None, None));
+    install_in(h.path(), "/bin/zsh").unwrap();
+    assert!(!needs_update_at(h.path(), "/bin/zsh", None, None));
+    // Another ptxp named in it: an update too.
+    assert!(needs_update_at(h.path(), "/bin/zsh", Some(Path::new("/opt/ptxp/bin/ptxp")), None));
+    // A block left in ~/.zshrc while ZDOTDIR moved zsh's rc: an update.
+    let z = h.path().join("zdot");
+    fs::create_dir_all(&z).unwrap();
+    assert!(needs_update_at(h.path(), "/bin/zsh", None, Some(&z)));
+}
+
+/// The block names ~/.local/bin/ptxp when one is installed there (by that
+/// path, never canonicalized into a build folder).
+#[test]
+fn the_hook_names_the_installed_ptxp() {
+    let h = fixture();
+    let bin = h.path().join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let target = h.path().join("target-release-ptxp");
+    fs::write(&target, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, bin.join("ptxp")).unwrap();
+    assert_eq!(hook_exe(h.path()), Some(bin.join("ptxp")));
+    fs::remove_file(bin.join("ptxp")).unwrap();
+    assert_ne!(hook_exe(h.path()), Some(bin.join("ptxp")));
+}

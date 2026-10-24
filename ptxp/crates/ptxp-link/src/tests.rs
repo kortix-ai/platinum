@@ -90,7 +90,7 @@ fn ops_keep_their_wire_names() {
 #[test]
 fn default_policy_reaches_nothing() {
     let p = LinkPolicy::default();
-    assert!(p.files.is_empty() && !p.write && !p.exec && p.open && p.clipboard);
+    assert!(p.files.is_empty() && !p.write && !p.exec && p.open && p.clipboard && !p.paste && p.deny.is_empty());
     assert!(not_forwarded(22) && not_forwarded(1023) && not_forwarded(AGENT_PORT) && !not_forwarded(3000));
     assert_eq!(Op::Exec.timeout(), Duration::from_secs(15 * 60));
 }
@@ -312,13 +312,16 @@ async fn clipboard_and_notify_go_through_their_hooks() {
     let text = "it's \"quoted\" $HOME `x`\nline 2";
     let clip = CLIPBOARD.lock().await;
     answer::answer(&p, &req(Op::ClipboardCopy, json!({ "text": text })), &none, &h.path).await.unwrap();
-    let r = answer::answer(&p, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap();
+    // Copy is on by default; reading this computer's clipboard is not.
+    let e = answer::answer(&p, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap_err();
+    assert!(e.contains("--allow-paste"), "{e}");
+    let pasting = LinkPolicy { paste: true, ..LinkPolicy::default() };
+    let r = answer::answer(&pasting, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap();
     assert_eq!(r["text"], json!(text));
     drop(clip);
     let off = LinkPolicy { clipboard: false, ..LinkPolicy::default() };
-    for op in [Op::ClipboardCopy, Op::ClipboardPaste] {
-        assert!(answer::answer(&off, &req(op, json!({ "text": "x" })), &none, &h.path).await.unwrap_err().contains("not shared"));
-    }
+    assert!(answer::answer(&off, &req(Op::ClipboardCopy, json!({ "text": "x" })), &none, &h.path).await.unwrap_err().contains("not shared"));
+    assert!(answer::answer(&off, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.is_err());
     let title = format!("t-{}", std::process::id());
     answer::answer(&p, &req(Op::Notify, json!({ "title": title, "body": "\"; do shell script \"x" })), &none, &h.path).await.unwrap();
     let want = format!("{title}|\"; do shell script \"x");
@@ -705,7 +708,8 @@ async fn the_box_reaches_this_computer_through_the_socket() {
     let e = local::call_at(&rig.socket, Op::Info, none.clone()).await.unwrap_err().to_string();
     assert!(e.contains("not connected") && e.contains("ptxp attach"), "{e}");
 
-    let s = session(&h.path, policy(&["~/Projects"], true, false));
+    // Paste allowed here (it is off by default: secrets_held_back_… covers that).
+    let s = session(&h.path, LinkPolicy { paste: true, ..policy(&["~/Projects"], true, false) });
     s.set_transport(Some(transport(rig.addr, SECRET)));
     let channels = s.spawn_channels();
     let mut connected = false;
@@ -744,7 +748,8 @@ async fn the_box_reaches_this_computer_through_the_socket() {
     let to = local::cp(boxdir.join("out.bin").to_str().unwrap(), "mac:~/Projects/").await.unwrap();
     assert_eq!((to.path.as_str(), to.bytes), ("mac:~/Projects/out.bin", 3_000_000), "the computer's path as a person reads it");
     assert!(std::fs::read(h.path.join("Projects/out.bin")).unwrap() == big);
-    assert_eq!(std::fs::metadata(h.path.join("Projects/out.bin")).unwrap().permissions().mode() & 0o777, 0o751);
+    // The mode kept, but never executable here while exec is off.
+    assert_eq!(std::fs::metadata(h.path.join("Projects/out.bin")).unwrap().permissions().mode() & 0o777, 0o640);
     // A folder destination without the slash keeps the name too.
     std::fs::write(boxdir.join("n.txt"), "n").unwrap();
     let to = local::cp(boxdir.join("n.txt").to_str().unwrap(), "mac:~/Projects").await.unwrap();
@@ -905,10 +910,20 @@ async fn a_box_gone_behind_a_live_edge_is_redialled() {
     let d2 = dials.clone();
     tokio::spawn(async move {
         loop {
-            let (sock, _) = l.accept().await.unwrap();
-            let n = d2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A failed accept (EMFILE while the whole workspace runs) must
+            // not end the server: that left the test at 2 dials for good.
+            let Ok((sock, _)) = l.accept().await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let d2 = d2.clone();
             tokio::spawn(async move {
+                // Counted once it is a WebSocket: another test probing local
+                // ports can open a bare TCP connection to this listener, and
+                // counting that as the first dial left the real one without a
+                // heartbeat (2 dials, then 45 s of nothing, under a full run).
                 let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                let n = d2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = ws.send(Message::Text("[]".into())).await;
                 // Later connections never beat: dead from their start, since
                 // this agent is known to.
@@ -920,20 +935,22 @@ async fn a_box_gone_behind_a_live_edge_is_redialled() {
             });
         }
     });
-    let live = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(30), heartbeat: Duration::from_millis(250) };
+    let live = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(60), heartbeat: Duration::from_millis(250) };
     let s = Session::with_liveness("test", Arc::new(LinkPolicy::default), PathBuf::from("/"), false, live);
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
     let t0 = std::time::Instant::now();
-    // ~1.2 s when idle; a loaded test machine (the whole workspace at once)
-    // stretches it, so the bound is the idle timeout's third, not the ideal:
-    // what matters is that the heartbeat, not the 30 s idle, redials.
-    while dials.load(std::sync::atomic::Ordering::SeqCst) < 3 && t0.elapsed() < Duration::from_secs(10) {
+    // ~1.2 s when idle. A loaded machine (the whole workspace at once, the
+    // redial backoff) stretches it, so no tight wall clock: three dials
+    // before the 60 s idle timeout could fire even once can only come from
+    // the heartbeat, which is the property under test.
+    let cap = live.idle * 3 / 4;
+    while dials.load(std::sync::atomic::Ordering::SeqCst) < 3 && t0.elapsed() < cap {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     ch.iter().for_each(|c| c.abort());
-    assert!(dials.load(std::sync::atomic::Ordering::SeqCst) >= 3, "a silent connection was never redialled: {} dials", dials.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(t0.elapsed() < live.idle / 3, "{:?}", t0.elapsed());
+    assert!(dials.load(std::sync::atomic::Ordering::SeqCst) >= 3, "a silent connection was never redialled: {} dials in {:?}", dials.load(std::sync::atomic::Ordering::SeqCst), t0.elapsed());
+    assert!(t0.elapsed() < cap, "{:?}", t0.elapsed());
 }
 
 // ── the daemon's process and the box script ──────────────────────────────────
@@ -1204,4 +1221,40 @@ fn logins_link_settings_and_startup_files_are_never_reachable() {
     assert!(allowed_path(&d, "~/Downloads/new/x.txt", true, &h.path).is_ok());
     assert!(denied(allowed_path(&d, "~/Projects/x.txt", true, &h.path)).contains("only to"));
     assert!(allowed_path(&d, "~/Projects/a.txt", false, &h.path).is_ok());
+}
+
+/// Other providers' logins, production env files, browser stores and what
+/// the move held back are never read; agent, editor and repo configs that
+/// run commands are never written; a written file is never executable.
+#[tokio::test]
+async fn secrets_held_back_and_agent_configs_stay_out_of_reach() {
+    let h = home();
+    for d in [".aws", ".config/gh", "Projects/r/apps/api", "Library/Application Support/Google/Chrome/Default", ".claude", "Desktop"] {
+        std::fs::create_dir_all(h.path.join(d)).unwrap();
+    }
+    for f in [".aws/credentials", ".config/gh/hosts.yml", ".netrc", "Projects/r/apps/api/.env.keys", "Projects/r/apps/api/.env.prod", "Projects/r/.env.production.local", "Projects/r/apps/api/.env.dev", "Projects/r/apps/api/held.env", "Library/Application Support/Google/Chrome/Default/Cookies", "Library/Application Support/Google/Chrome/Default/Login Data", ".claude/settings.json", "Projects/r/package.json"] {
+        std::fs::write(h.path.join(f), "x").unwrap();
+    }
+    let mut all = policy(&["~"], true, false);
+    for p in ["~/.aws/credentials", "~/.config/gh/hosts.yml", "~/.netrc", "~/Projects/r/apps/api/.env.keys", "~/Projects/r/apps/api/.env.prod", "~/Projects/r/.env.production.local", "~/Library/Application Support/Google/Chrome/Default/Cookies", "~/Library/Application Support/Google/Chrome/Default/Login Data"] {
+        assert!(denied(allowed_path(&all, p, false, &h.path)).contains("stays on this computer"), "{p}");
+    }
+    // A dev profile reads; a file the move held back does not, once denied.
+    assert!(allowed_path(&all, "~/Projects/r/apps/api/.env.dev", false, &h.path).is_ok());
+    assert!(allowed_path(&all, "~/Projects/r/apps/api/held.env", false, &h.path).is_ok());
+    assert!(all.deny_paths([h.path.join("Projects/r/apps/api/held.env").display().to_string()]));
+    assert!(!all.deny_paths([h.path.join("Projects/r/apps/api/held.env").display().to_string()]), "added twice");
+    assert!(denied(allowed_path(&all, "~/Projects/r/apps/api/held.env", false, &h.path)).contains("held back"));
+    assert!(allowed_path(&all, "~/Projects/r/apps/api/held.env", true, &h.path).is_err());
+    // Writes that would run code: agent configs, a repo's scripts, a .command.
+    for p in ["~/.claude/settings.json", "~/.codex/config.toml", "~/Projects/r/package.json", "~/Projects/r/.envrc", "~/Projects/r/node_modules/.bin/x", "~/Desktop/run.command", "~/.config/nvim/init.lua"] {
+        assert!(allowed_path(&all, p, true, &h.path).is_err(), "{p}");
+    }
+    assert!(allowed_path(&all, "~/.claude/settings.json", false, &h.path).is_ok());
+    // A box asks for 0755: the file lands 0644 unless exec is allowed.
+    let r = answer::answer(&all, &req(Op::FsWrite, json!({ "path": "~/Desktop/tool", "b64": "eA==", "mode": 0o755 })), &PortMap::new(), &h.path).await.unwrap();
+    assert_eq!(r["size"], json!(1));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(h.path.join("Desktop/tool")).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(answer::write_mode(0o755, &LinkPolicy { exec: true, ..all.clone() }), 0o755);
 }

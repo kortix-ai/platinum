@@ -160,14 +160,14 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         }
         Command::UiDemo => ptxp_ui::demo()?,
         Command::Scan { history: h } => scan(g, history(h)?)?,
-        Command::Repos { folder, worktrees } => repos(g, folder, *worktrees)?,
+        Command::Repos { folder, no_worktrees, .. } => repos(g, folder, !*no_worktrees)?,
         Command::Plan(a) => {
             let opts = OnboardOpts {
                 history: history(&a.history)?,
                 repos: a.repos.clone(),
                 all_repos: a.all_repos,
                 no_repos: a.no_repos,
-                worktrees: a.worktrees,
+                worktrees: !a.no_worktrees,
                 hook: true,
                 skip_prod: a.skip_prod,
                 secrets: secret_level(a.secrets.as_deref(), a.skip_prod)?,
@@ -175,8 +175,28 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                 region: a.region.clone(),
                 ..Default::default()
             };
-            let settings = config::resolve(&overrides(g)?);
-            let p = onboard::plan(&opts, a.region.as_deref().or(settings.region.as_deref()));
+            // Signed in: the size and region onboarding would create (the
+            // org's cap, the nearest region), asked while the scan runs;
+            // offline (or not signed in) the plan alone, marked a guess.
+            let p = match ctx(g) {
+                Ok(c) => {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                    rt.block_on(async {
+                        let online = tokio::time::timeout(Duration::from_secs(20), plan_online(&c, &opts)).await;
+                        match online {
+                            Ok((p, region, cap)) => p.map(|mut p| {
+                                onboard::place(&mut p, &opts, region, cap);
+                                p
+                            }),
+                            Err(_) => Ok(onboard::plan(&opts, a.region.as_deref().or(c.settings.region.as_deref()))),
+                        }
+                    })?
+                }
+                Err(_) => {
+                    let settings = config::resolve(&overrides(g)?);
+                    onboard::plan(&opts, a.region.as_deref().or(settings.region.as_deref()))
+                }
+            };
             if g.output == Output::Json {
                 json(&p)?;
             } else {
@@ -185,6 +205,9 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                     if !l.contains("Enter to start") {
                         let _ = ptxp_ui::eprintln_above(&l);
                     }
+                }
+                if !p.placed {
+                    ptxp_ui::note("box size and region are a guess here: signed in, ptxp plan shows the ones onboarding creates");
                 }
             }
         }
@@ -457,9 +480,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             step_ok(g, &b.name, "deleted (your home volume is untouched)", Some(t0.elapsed()));
             Ok(0)
         }
-        Command::Move { path, box_name, worktrees, no_env_files, secrets, skip_prod } => {
+        Command::Move { path, box_name, no_worktrees, no_env_files, secrets, skip_prod, .. } => {
             let level = if no_env_files { None } else { Some(secret_level(secrets.as_deref(), skip_prod)?) };
-            move_cmd(g, &path, box_name.as_deref(), worktrees, level).await
+            move_cmd(g, &path, box_name.as_deref(), !no_worktrees, level).await
         }
         Command::MoveFile { path } => move_file(g, &path).await,
         Command::MoveSecret(a) => move_secret(g, a).await,
@@ -480,7 +503,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Image { rebuild } => image_cmd(g, rebuild).await,
-        Command::Doctor { name } => doctor_cmd(g, name).await,
+        Command::Doctor { name, fix } => doctor_cmd(g, name, fix).await,
+        Command::Verify { name, fix } => verify_cmd(g, name, fix).await,
+        Command::Upgrade { name } => upgrade_cmd(g, name).await,
         Command::Save { name, list } => save(g, name, list).await,
         Command::Restore { version, name, yes } => restore(g, &version, name, yes).await,
         Command::Login(a) => login(g, a).await,
@@ -554,6 +579,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
 /// onboarding when you have none.
 async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result<i32> {
     let interactive = ptxp_ui::prompt::possible() && g.output == Output::Table && !g.no_input;
+    if interactive {
+        upgrade_here();
+    }
     if !interactive {
         return status(g, false).await;
     }
@@ -582,6 +610,20 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         return Ok(0);
     }
     onboard_interactive(g, &c, OnboardOpts { hook: true, start: std::env::current_dir().ok(), ..Default::default() }, no_agent, agent).await
+}
+
+/// This computer brought to this build, each in one line when it changed:
+/// the shell hook's block (an older build's at the end of ~/.zshrc, without
+/// --cwd) and the skill's local copies (stale or in places agents list twice).
+fn upgrade_here() {
+    if let Ok(files) = ptxp_term::hook::refresh() {
+        if !files.is_empty() {
+            ptxp_ui::note(&format!("shell hook updated to this build, at the top of {}", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    if let Ok(Some(r)) = crate::skill::refresh(&ptxp_api::paths::home()) {
+        ptxp_ui::note(&format!("ptxp skill brought current for your agents here{}", if r.removed.is_empty() { String::new() } else { format!(" ({} old copies removed)", r.removed.len()) }));
+    }
 }
 
 fn hook_word() -> &'static str {
@@ -647,7 +689,7 @@ async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agen
             let mut cs = consent;
             cs.share = share;
             let _ = cs.save(&ptxp_metrics::state_dir());
-            return Ok(onboard::launch_agent(&a));
+            return Ok(onboard::launch_agent_with(&a, Some(&plan)));
         }
         _ => {}
     }
@@ -666,9 +708,62 @@ async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agen
         }
     };
     link_after_onboard(g, &res.box_name);
+    let verified = converge(c, &res.box_name, &ui).await;
     onboard::print_result(&res, &ui);
     ui.finish();
-    Ok(if res.repos.iter().all(|r| r.ok) { 0 } else { 1 })
+    Ok(onboard_exit(&res, verified.as_ref()))
+}
+
+/// Exit code after onboarding moved what it could and verified: 1 when a
+/// repo did not move, [`NOT_VERIFIED`] when the box is not converged
+/// (what is left is in `user_actions`), else 0.
+fn onboard_exit(res: &onboard::OnboardResult, verified: Option<&crate::verify::Report>) -> i32 {
+    if !res.repos.iter().all(|r| r.ok) {
+        1
+    } else if verified.is_some_and(|r| !r.ok) {
+        NOT_VERIFIED
+    } else {
+        0
+    }
+}
+
+/// Moved, but `verify --fix` left items for the user.
+pub const NOT_VERIFIED: i32 = 4;
+
+/// Onboarding converges (R29): `verify --fix` until it is green or what is
+/// left needs the user, each named once. `PTXP_NO_VERIFY=1` or
+/// `--no-verify` hands over without it.
+async fn converge(c: &Ctx, box_name: &str, ui: &Ui) -> Option<crate::verify::Report> {
+    if std::env::var_os("PTXP_NO_VERIFY").is_some() {
+        return None;
+    }
+    let b = boxes::must(c, Some(box_name)).await.ok()?;
+    // The link was just started: the box sees it within seconds, so the
+    // link and ports checks wait for it rather than report it missing.
+    if std::env::var("PT_LINK").as_deref() != Ok("0") {
+        let tk = ui.task("Linking your computer");
+        if crate::verify::ensure_linked(c, &b, Duration::from_secs(20)).await {
+            tk.ok(Some(&format!("{box_name} reaches this computer; its ports on your localhost")));
+        } else {
+            tk.warn("not connected yet (verify checks it again)");
+        }
+    }
+    match crate::verify::run(c, &b, true, crate::verify::MAX_ROUNDS, ui).await {
+        Ok(r) => {
+            if r.ok {
+                ui.note(&format!("everything verified on {box_name}: agents, logins, every moved repo's dev flow"));
+            } else {
+                for a in r.user_actions() {
+                    ui.warn(&a);
+                }
+            }
+            Some(r)
+        }
+        Err(e) => {
+            ui.warn(&format!("verify did not finish: {}   (ptxp verify --fix {box_name})", short(&e)));
+            None
+        }
+    }
 }
 
 /// The plan (no network), with what only the API knows asked at the same
@@ -711,7 +806,7 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         repos: a.plan.repos.clone(),
         all_repos: a.plan.all_repos,
         no_repos: a.plan.no_repos,
-        worktrees: a.plan.worktrees,
+        worktrees: !a.plan.no_worktrees,
         history: history(&a.plan.history)?,
         box_name: a.box_name.clone(),
         hook: !a.no_hook,
@@ -747,14 +842,20 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         }
     };
     link_after_onboard(g, &res.box_name);
+    let verified = if a.no_verify { None } else { converge(&c, &res.box_name, &ui).await };
     if g.output == Output::Json {
         ui.finish();
-        json(&res)?;
+        let mut v = serde_json::to_value(&res)?;
+        if let Some(r) = &verified {
+            v["verify"] = serde_json::to_value(r)?;
+            v["user_actions"] = serde_json::to_value(r.user_actions())?;
+        }
+        json(&v)?;
     } else {
         onboard::print_result(&res, &ui);
         ui.finish();
     }
-    Ok(if res.repos.iter().all(|r| r.ok) { 0 } else { 1 })
+    Ok(onboard_exit(&res, verified.as_ref()))
 }
 
 // ── boxes ────────────────────────────────────────────────────────────────────
@@ -898,6 +999,7 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
     if !ptxp_term::raw::is_tty(0) {
         return Err(CliError::new("attach needs a terminal").hint("ptxp exec <box> -- <command>   (for scripts)").code(2).into());
     }
+    upgrade_here();
     let c = ctx(g)?;
     // The remembered box, like the hook: no listing before the WebSocket
     // (a stale entry is looked up and woken after one failed connect).
@@ -1288,6 +1390,8 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
     if plans.is_empty() {
         return Err(CliError::new(format!("no git repositories under {path}")).code(2).into());
     }
+    // What stays here is never read over the link either.
+    onboard::deny_held(onboard::held_paths(plans.iter()))?;
     let b = boxes::wake(&c, boxes::must(&c, box_name).await?).await?;
     let ui = Ui::new(silent(g), false, None);
     let mut rows = Vec::new();
@@ -1408,7 +1512,7 @@ async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<
 // ── link ─────────────────────────────────────────────────────────────────────
 
 async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
-    let changes = a.allow_files.is_some() || a.allow_write || a.deny_write || a.allow_exec || a.deny_exec;
+    let changes = a.allow_files.is_some() || a.allow_write || a.deny_write || a.allow_exec || a.deny_exec || a.allow_paste || a.deny_paste;
     if changes {
         let mut p = ptxp_link::policy::read();
         if let Some(f) = &a.allow_files {
@@ -1426,6 +1530,12 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         }
         if a.deny_exec {
             p.exec = false;
+        }
+        if a.allow_paste {
+            p.paste = true;
+        }
+        if a.deny_paste {
+            p.paste = false;
         }
         ptxp_link::policy::write(&p)?;
     }
@@ -1467,13 +1577,15 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         } else {
             let p = ptxp_link::policy::read();
             out(&format!(
-                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {}\nopen       {}\nclipboard  {}\nexec       {}\n",
+                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {}\nopen       {}\nclipboard  {}\npaste      {}\nexec       {}\nheld back  {}\n",
                 ptxp_link::daemon::running(&name),
                 if p.files.is_empty() { "none".into() } else { p.files.join(", ") },
                 p.write,
                 p.open,
                 p.clipboard,
-                p.exec
+                p.paste,
+                p.exec,
+                if p.deny.is_empty() { "none".to_string() } else { format!("{} (never read by a box)", onboard::plural(p.deny.len() as u64, "file")) }
             ))?;
         }
         return Ok(0);
@@ -1582,7 +1694,12 @@ fn info_line(v: &Value) -> String {
         };
         format!("files {} ({w})", p.files.join(", "))
     };
-    format!("linked to {} ({os}) as {} · {files} · open {} · clipboard {} · exec {}", s("hostname"), s("user"), yes(p.open), yes(p.clipboard), if p.exec { "on" } else { "off" })
+    let clip = match (p.clipboard, p.paste) {
+        (true, true) => g.ok.to_string(),
+        (true, false) => "copy only".to_string(),
+        (false, _) => "off".to_string(),
+    };
+    format!("linked to {} ({os}) as {} · {files} · open {} · clipboard {clip} · exec {}", s("hostname"), s("user"), yes(p.open), if p.exec { "on" } else { "off" })
 }
 
 // ── image, doctor, machine ───────────────────────────────────────────────────
@@ -1630,13 +1747,22 @@ async fn image_cmd(g: &Global, rebuild: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn doctor_cmd(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
+async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
     let tk = ui.task("Checking");
+    let mut repaired: Vec<String> = Vec::new();
     let r = async {
         let b = boxes::wake(&c, boxes::must(&c, name.as_deref()).await?).await?;
         tk.set(&format!("{}: every check in one round trip", b.name));
+        let rows = doctor::run(&c, &b).await?;
+        if !fix {
+            return Ok(rows);
+        }
+        // --fix: the repairs, then every check again.
+        tk.set(&format!("{}: repairing", b.name));
+        repaired = doctor::fix(&c, &b, &rows).await?;
+        tk.set(&format!("{}: checking again", b.name));
         doctor::run(&c, &b).await
     }
     .await;
@@ -1644,8 +1770,18 @@ async fn doctor_cmd(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
     ui.finish();
     let rows = r?;
     if g.output == Output::Json {
-        json(&rows)?;
+        if fix {
+            json(&json!({ "repaired": repaired, "checks": rows }))?;
+        } else {
+            json(&rows)?;
+        }
     } else {
+        for l in &repaired {
+            let _ = ptxp_ui::eprintln_above(&format!("  {} {l}", paint(Tone::Accent, ptxp_ui::glyphs().ok)));
+        }
+        if !repaired.is_empty() {
+            let _ = ptxp_ui::eprintln_above("");
+        }
         let caps = ptxp_ui::caps();
         let arrow = ptxp_ui::glyphs().arrow;
         for r in &rows {
@@ -1665,6 +1801,64 @@ async fn doctor_cmd(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
         let _ = ptxp_ui::eprintln_above(&format!("  {summary}"));
     }
     Ok(if rows.iter().all(|r| r.ok) { 0 } else { 1 })
+}
+
+async fn verify_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let ui = Ui::new(silent(g), false, None);
+    let r = async {
+        let b = boxes::wake(&c, boxes::must(&c, name.as_deref()).await?).await?;
+        crate::verify::run(&c, &b, fix, if fix { crate::verify::MAX_ROUNDS } else { 1 }, &ui).await
+    }
+    .await;
+    ui.finish();
+    let rep = r?;
+    if g.output == Output::Json {
+        let mut v = serde_json::to_value(&rep)?;
+        v["user_actions"] = serde_json::to_value(rep.user_actions())?;
+        json(&v)?;
+    } else {
+        let caps = ptxp_ui::caps();
+        let arrow = ptxp_ui::glyphs().arrow;
+        for r in &rep.rows {
+            let label = if r.scope == "box" { r.check.clone() } else { format!("{} · {}", r.scope, r.check) };
+            let s = if r.ok { Step::ok(label).detail(r.detail.clone()) } else { Step::fail(label).detail(r.detail.clone()) };
+            for l in s.render_rows(caps, 24) {
+                let _ = ptxp_ui::eprintln_above(&l);
+            }
+            for x in &r.repaired {
+                let _ = ptxp_ui::eprintln_above(&format!("  {:<26}  {} {}", "", paint(Tone::Dim, "repaired:"), x));
+            }
+            if !r.ok && !r.action.is_empty() {
+                let _ = ptxp_ui::eprintln_above(&format!("  {:<26}  {} {}", "", paint(Tone::Dim, arrow), r.action));
+            }
+        }
+        let bad = rep.rows.iter().filter(|r| !r.ok).count();
+        let _ = ptxp_ui::eprintln_above("");
+        let _ = ptxp_ui::eprintln_above(&format!("  {} ok{} · {} round{}", rep.rows.len() - bad, if bad == 0 { String::new() } else { format!(" · {bad} left for you") }, rep.rounds, if rep.rounds == 1 { "" } else { "s" }));
+    }
+    Ok(if rep.ok { 0 } else { 1 })
+}
+
+async fn upgrade_cmd(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let ui = Ui::new(silent(g), false, None);
+    let tk = ui.task("Upgrading");
+    let r = async {
+        let b = boxes::wake(&c, boxes::must(&c, name.as_deref()).await?).await?;
+        crate::verify::upgrade(&c, &b, &tk).await
+    }
+    .await;
+    match &r {
+        Ok(u) => tk.ok(Some(&format!("{}: image rev {} → {} · {}", u.box_name, if u.from.is_empty() { "?" } else { &u.from }, u.rev, ptxp_ui::fmt_duration(Duration::from_millis(u.ms))))),
+        Err(e) => tk.fail(&short(e)),
+    }
+    ui.finish();
+    let u = r?;
+    if g.output == Output::Json {
+        json(&u)?;
+    }
+    Ok(0)
 }
 
 async fn save(g: &Global, name: Option<String>, list: bool) -> anyhow::Result<i32> {
@@ -1785,17 +1979,29 @@ async fn login(g: &Global, a: LoginArgs) -> anyhow::Result<i32> {
 
 async fn logout(g: &Global, everywhere: bool) -> anyhow::Result<i32> {
     let s = config::resolve(&overrides(g)?);
+    // Signed out: no box keeps reaching this computer's files, clipboard or ports.
+    let links = ptxp_link::daemon::stop_all();
     let mut box_key = None;
+    let mut removed_copies = 0;
     if everywhere {
-        // The boxes' own key, revoked with ours and removed from the home.
+        // Every box key of this user, by the api-keys list (any computer's,
+        // any home); a home's copy goes only once its key no longer works.
         if let Ok(c) = ctx(g) {
-            if let Ok(vol) = ptxp_api::volumes::Volume::get(&c.client, &spec::home_volume()).await {
-                if let Ok(Some(b)) = vol.read_opt("/.config/platinum/credentials").await {
-                    let map = config::parse_credentials(&String::from_utf8_lossy(&b));
-                    if let Some(t) = map.get("default") {
-                        box_key = Some(auth::revoke_token(&c.client, &ptxp_api::Secret::new(t.clone())).await.map(|_| "revoked").unwrap_or("not revoked"));
-                        let _ = vol.remove("/.config/platinum/credentials", false).await;
-                    }
+            let mut homes = vec![spec::home_volume()];
+            for b in cache::all() {
+                let h = b.home_volume();
+                if !homes.contains(&h) {
+                    homes.push(h);
+                }
+            }
+            box_key = Some(match onboard::revoke_box_keys(&c, &homes).await {
+                Ok((n, 0)) => format!("{} revoked", onboard::plural(n as u64, "box key")),
+                Ok((n, f)) => format!("{n} revoked, {f} not (ptxp logout --everywhere again)"),
+                Err(e) => format!("not revoked: {}", short(&e)),
+            });
+            for h in homes {
+                if onboard::remove_dead_box_key(&c, &h).await.unwrap_or(false) {
+                    removed_copies += 1;
                 }
             }
         }
@@ -1804,6 +2010,8 @@ async fn logout(g: &Global, everywhere: bool) -> anyhow::Result<i32> {
     if g.output == Output::Json {
         let mut v = serde_json::to_value(&r)?;
         v["box_key"] = json!(box_key);
+        v["box_key_copies_removed"] = json!(removed_copies);
+        v["links_stopped"] = json!(links);
         json(&v)?;
     } else {
         let what = match (&r.revoked, r.removed) {
@@ -1812,8 +2020,12 @@ async fn logout(g: &Global, everywhere: bool) -> anyhow::Result<i32> {
             _ => "no key stored for this profile".to_string(),
         };
         step_ok(g, "Signed out", what, None);
-        if let Some(k) = box_key {
-            step_ok(g, "Box key", k, None);
+        if !links.is_empty() {
+            step_ok(g, "Link", format!("stopped ({}): boxes no longer reach this computer", links.join(", ")), None);
+        }
+        match box_key {
+            Some(k) => step_ok(g, "Box keys", k, None),
+            None => ptxp_ui::note("your boxes keep their own key (30 days at most): ptxp logout --everywhere revokes it"),
         }
         if r.env_key {
             ptxp_ui::note("PLATINUM_API_KEY is still set in this shell");

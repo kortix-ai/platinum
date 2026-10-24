@@ -44,19 +44,15 @@ fn read_keychain(service: &str, account: Option<&str>) -> anyhow::Result<Vec<u8>
     if std::env::var_os("PTXP_NO_KEYCHAIN").is_some() {
         return Err(CliError::new("the Keychain is off here (PTXP_NO_KEYCHAIN)").code(2).into());
     }
-    // `security` from PATH, as the scan reads it (a fixture's stub stands in).
-    let mut c = Command::new("security");
-    c.args(["find-generic-password", "-s", service]);
-    if let Some(a) = account {
-        c.args(["-a", a]);
+    // `security` from PATH, as the scan reads it (a fixture's stub stands in);
+    // an unanswered access dialog is asked once more, saying what to click.
+    use ptxp_move::collect::KeychainRead;
+    let item = || format!("{service}{}", account.map(|a| format!(" ({a})")).unwrap_or_default());
+    match ptxp_move::collect::keychain_read(service, account) {
+        KeychainRead::Value(v) => Ok(strip_nl(v)),
+        KeychainRead::Missing => Err(CliError::new(format!("no Keychain item for {}", item())).hint("security find-generic-password -s <service> lists what it would read").into()),
+        KeychainRead::Denied => Err(CliError::new(format!("macOS did not let ptxp read {}: nothing was moved", item())).hint("run it again and click Always Allow when macOS asks").into()),
     }
-    let o = c.arg("-w").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
-    if !o.status.success() {
-        return Err(CliError::new(format!("no Keychain item for {service}{}", account.map(|a| format!(" ({a})")).unwrap_or_default()))
-            .hint("security find-generic-password -s <service> lists what it would read")
-            .into());
-    }
-    Ok(strip_nl(o.stdout))
 }
 
 /// `$NAME` as the user's login shell sets it (`$SHELL -lic`), between
@@ -99,9 +95,20 @@ fn strip_nl(mut v: Vec<u8>) -> Vec<u8> {
 /// (Docker Desktop's state, the kortix worktree registry, toolchains).
 pub fn file_for_box(home: &std::path::Path, path: &str) -> anyhow::Result<(String, Vec<u8>)> {
     use ptxp_move::portable;
-    let p = ptxp_move::resolve_folder(path, home);
-    let rel = p.strip_prefix(home).ok().filter(|r| !r.as_os_str().is_empty()).ok_or_else(|| CliError::new(format!("{path} is not a file under your home folder")).hint("ptxp local cp mac:… on the box copies anything else").code(2))?;
+    let outside = || CliError::new(format!("{path} is not a file under your home folder")).hint("ptxp local cp mac:… on the box copies anything else").code(2);
+    let lexical = ptxp_move::resolve_folder(path, home);
+    // Containment on the real path: a `~/x` symlink to /etc/… or another
+    // user's file is outside the home, whatever its name says.
+    let p = std::fs::canonicalize(&lexical).map_err(|e| CliError::new(format!("{path}: {e}")).code(2))?;
+    let real_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let rel = p.strip_prefix(&real_home).ok().filter(|r| !r.as_os_str().is_empty()).ok_or_else(outside)?;
     let rel_s = rel.to_string_lossy().into_owned();
+    // The name it lands under on the box: the path as given, unless that
+    // was itself a symlink out of place (then the real one).
+    let dest_rel = lexical.strip_prefix(home).ok().map(|r| r.to_string_lossy().into_owned()).filter(|r| !r.is_empty()).unwrap_or_else(|| rel_s.clone());
+    if let Some(why) = never_a_move_file(&p, &real_home, &rel_s).or_else(|| never_a_move_file(&lexical, home, &dest_rel)) {
+        return Err(CliError::new(format!("{path} stays on this computer: {why}")).code(2).into());
+    }
     let m = std::fs::metadata(&p).map_err(|e| CliError::new(format!("{path}: {e}")).code(2))?;
     if !m.is_file() {
         return Err(CliError::new(format!("{path} is not a file")).hint("move-file takes one file; ptxp move takes a repository").code(2).into());
@@ -120,11 +127,36 @@ pub fn file_for_box(home: &std::path::Path, path: &str) -> anyhow::Result<(Strin
     let local_home = home.to_string_lossy();
     let data = match String::from_utf8(data) {
         Ok(t) if docker => portable::docker_config(&t).ok_or_else(|| CliError::new(format!("{path} is not JSON")).code(2))?.into_bytes(),
-        Ok(t) if m.len() <= portable::REWRITE_MAX && portable::is_text_config(&rel_s) => portable::rewrite_home(&t, &local_home).into_bytes(),
-        Ok(t) => t.into_bytes(),
+        // The same rewrite as onboarding's upload (ptxp_move::home).
+        Ok(t) => match portable::config_for_box(&rel_s, &t, &local_home) {
+            Some(r) => r.into_bytes(),
+            None => t.into_bytes(),
+        },
         Err(e) => e.into_bytes(),
     };
-    Ok((format!("/{rel_s}"), data))
+    Ok((format!("/{dest_rel}"), data))
+}
+
+/// Why `p` (real or as given; `rel` under `home`) is never a move-file
+/// source or destination: this computer's Platinum login (an operator key,
+/// wider than the box's own scoped one, which it would replace on the
+/// home), the Keychain, and the `~/.pt` files ptxp owns on the box.
+fn never_a_move_file(p: &std::path::Path, home: &std::path::Path, rel: &str) -> Option<&'static str> {
+    let canon = |q: std::path::PathBuf| std::fs::canonicalize(&q).unwrap_or(q);
+    let mut login = vec![home.join(".config/platinum"), canon(ptxp_api::paths::config_dir())];
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        login.push(canon(std::path::PathBuf::from(x).join("platinum")));
+    }
+    if login.iter().any(|d| p.starts_with(d)) || rel == ".config/platinum" || rel.starts_with(".config/platinum/") {
+        return Some("this computer's Platinum login never goes to a box (each box has its own key)");
+    }
+    if p.starts_with(home.join("Library/Keychains")) {
+        return Some("the Keychain moves one item at a time (ptxp move-secret --keychain)");
+    }
+    if rel == ".pt" || rel.starts_with(".pt/") {
+        return Some("~/.pt is ptxp's own folder on the box");
+    }
+    None
 }
 
 /// A 0600 file on the home volume; on a running box, owned by dev and visible now.
@@ -246,6 +278,33 @@ mod tests {
         for no in ["~/.docker/contexts/meta.json", "~/.kortix/worktrees/registry.json", "~/bin/tool", "~/.kube", "~/missing", "/etc/hosts", "~"] {
             assert!(file_for_box(&home, no).is_err(), "{no}");
         }
+    }
+
+    /// A symlink out of the home is outside it; this computer's own
+    /// Platinum login and ptxp's ~/.pt never move, by any name.
+    #[test]
+    fn move_file_refuses_symlinks_out_and_the_platinum_login() {
+        let h = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(h.path()).unwrap();
+        std::fs::write(outside.path().join("secret"), b"not yours").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), home.join("x")).unwrap();
+        let e = file_for_box(&home, "~/x").unwrap_err().to_string();
+        assert!(e.contains("not a file under your home"), "{e}");
+        std::fs::create_dir_all(home.join(".config/platinum")).unwrap();
+        std::fs::write(home.join(".config/platinum/credentials"), b"{}").unwrap();
+        assert!(file_for_box(&home, "~/.config/platinum/credentials").is_err());
+        // Through a symlink with an innocent name, too.
+        std::os::unix::fs::symlink(home.join(".config/platinum/credentials"), home.join("innocent.json")).unwrap();
+        assert!(file_for_box(&home, "~/innocent.json").is_err());
+        // And never onto ~/.pt or the box's own login, by a link's name.
+        std::fs::write(home.join("plain"), b"x").unwrap();
+        std::fs::create_dir_all(home.join(".pt")).unwrap();
+        std::os::unix::fs::symlink(home.join("plain"), home.join(".pt/manifest.json")).unwrap();
+        assert!(file_for_box(&home, "~/.pt/manifest.json").is_err());
+        // A symlink inside the home to a file inside it is fine.
+        std::os::unix::fs::symlink(home.join("plain"), home.join("alias")).unwrap();
+        assert_eq!(file_for_box(&home, "~/alias").unwrap().0, "/alias");
     }
 
     /// The variable comes from a login shell, between markers, whatever the rc prints.

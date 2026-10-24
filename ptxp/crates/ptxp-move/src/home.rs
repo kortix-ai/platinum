@@ -3,7 +3,7 @@
 //! kind in sequence: gh 2.1 s + git 0.8 s for two files (bench run 4).
 
 use super::kinds::{registry, this_os, Found, Generated, HistoryWindow, Kind, KindId};
-use super::portable::{is_text_config, rewrite_home, REWRITE_MAX};
+use super::portable::{config_for_box, is_text_config, REWRITE_MAX};
 use super::scan::walk_kind_at;
 use ptxp_api::volumes::{UploadOpts, Uploader, Volume};
 use ptxp_api::Ctx;
@@ -25,6 +25,60 @@ pub struct HomeResult {
     /// Bytes the volume did not have already.
     pub uploaded_bytes: u64,
     pub ms: u64,
+    /// Each Keychain-sourced login: moved, or what the user does instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<LoginNote>,
+}
+
+/// A Keychain-sourced login ("Claude login"): `moved`, or `needs_ok` (the
+/// item exists, macOS did not hand it over) with the one thing to do.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct LoginNote {
+    pub kind: String,
+    pub what: String,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+impl LoginNote {
+    /// `Claude login: moved` / `Claude login: needs your OK in the macOS dialog`.
+    pub fn line(&self) -> String {
+        match self.state {
+            "moved" => format!("{}: moved", self.what),
+            _ => format!("{}: needs your OK in the macOS dialog{}", self.what, self.action.as_deref().map(|a| format!(" (else {a})")).unwrap_or_default()),
+        }
+    }
+}
+
+/// Generated items read from the Keychain, for `kinds`: (kind, service, to).
+pub fn keychain_items(kinds: &[Kind]) -> Vec<(KindId, &'static str, &'static str)> {
+    kinds
+        .iter()
+        .flat_map(|k| k.generated.iter().filter_map(move |g| match g.source {
+            super::kinds::GenSource::Keychain(s) => Some((k.id, s, g.to)),
+            _ => None,
+        }))
+        .collect()
+}
+
+/// The note for `read` of a Keychain item of `kind`; None when there is none.
+pub fn login_note(kind: KindId, service: &str, read: &super::collect::KeychainRead) -> Option<LoginNote> {
+    use super::collect::KeychainRead;
+    let what = match kind {
+        KindId::Claude => "Claude login".to_string(),
+        k => format!("{} login", k.as_str()),
+    };
+    let (state, action) = match read {
+        KeychainRead::Value(_) => ("moved", None),
+        KeychainRead::Missing => return None,
+        // The home is shared: one login on any box is every box's.
+        KeychainRead::Denied => ("needs_ok", Some(match kind {
+            KindId::Claude => "on the box run `claude /login` once: the home is shared, every box gets it".to_string(),
+            _ => format!("click Always Allow, then `ptxp move-secret --keychain '{service}'`"),
+        })),
+    };
+    Some(LoginNote { kind: kind.as_str().to_string(), what, state, action })
 }
 
 /// One file of the home upload.
@@ -51,14 +105,14 @@ impl Item {
 }
 
 /// Reads a generated item's value ([`super::collect::read`] outside tests).
-pub type Reader = dyn Fn(&Generated, &Path) -> Option<Vec<u8>> + Sync;
+pub type Reader<'a> = dyn Fn(&Generated, &Path) -> Option<Vec<u8>> + Sync + 'a;
 
 /// What the upload sends for `kinds`, walked in parallel (a thread per
 /// kind): files at their volume paths, configs naming `home` rewritten to
 /// /home/dev, generated values read in-process. A generated value replaces
 /// a walked file at the same path (the keychain login over a stale
 /// `.credentials.json`).
-pub fn plan(home: &Path, kinds: &[Kind], window: HistoryWindow, now_ms: u64, read: &Reader) -> (Vec<Item>, Vec<HomeReport>) {
+pub fn plan(home: &Path, kinds: &[Kind], window: HistoryWindow, now_ms: u64, read: &Reader<'_>) -> (Vec<Item>, Vec<HomeReport>) {
     let local_home = home.to_string_lossy().trim_end_matches('/').to_string();
     let per_kind: Vec<(KindId, Vec<Item>)> = std::thread::scope(|s| {
         let jobs: Vec<_> = kinds
@@ -112,14 +166,12 @@ pub fn plan(home: &Path, kinds: &[Kind], window: HistoryWindow, now_ms: u64, rea
 
 /// A text config that names this machine's home, rewritten.
 fn config_item(src: &Path, dst: &str, size: u64, mode: u32, local_home: &str) -> Option<Item> {
+    // Only a config is read (the walk sends everything else from disk).
     if size > REWRITE_MAX || local_home.is_empty() || !is_text_config(dst) {
         return None;
     }
     let text = String::from_utf8(std::fs::read(src).ok()?).ok()?;
-    if !text.contains(local_home) {
-        return None;
-    }
-    Some(Item::Bytes { data: rewrite_home(&text, local_home).into_bytes(), dst: dst.to_string(), mode })
+    Some(Item::Bytes { data: config_for_box(dst, &text, local_home)?.into_bytes(), dst: dst.to_string(), mode })
 }
 
 pub fn uploader(items: Vec<Item>) -> Uploader {
@@ -145,14 +197,31 @@ pub async fn migrate(ctx: &Ctx, chosen: &[Found], window: HistoryWindow, sink: &
     let ids: Vec<KindId> = chosen.iter().map(|f| f.kind).collect();
     let kinds: Vec<Kind> = registry(this_os()).into_iter().filter(|k| ids.contains(&k.id)).collect();
     sink.status(&format!("reading {}", ids.iter().map(KindId::as_str).collect::<Vec<_>>().join(", ")));
-    // Walking (and the keychain) runs while the volume opens.
-    let planned = tokio::task::spawn_blocking(move || plan(&home, &kinds, window, super::sys::now_ms(), &super::collect::read));
+    // Walking (and the keychain) runs while the volume opens. Each Keychain
+    // read says how it went: a login macOS did not hand over is named.
+    let planned = tokio::task::spawn_blocking(move || {
+        let keyed = keychain_items(&kinds);
+        let notes = std::sync::Mutex::new(Vec::new());
+        let read = |g: &Generated, h: &Path| match keyed.iter().find(|k| k.2 == g.to) {
+            Some(&(kind, service, _)) => {
+                let r = super::collect::keychain_read(service, None);
+                notes.lock().unwrap_or_else(|e| e.into_inner()).extend(login_note(kind, service, &r));
+                match r {
+                    super::collect::KeychainRead::Value(v) => Some(v),
+                    _ => None,
+                }
+            }
+            None => super::collect::read(g, h),
+        };
+        let (items, reports) = plan(&home, &kinds, window, super::sys::now_ms(), &read);
+        (items, reports, notes.into_inner().unwrap_or_default())
+    });
     let vol_name = ptxp_api::spec::home_volume();
     let (planned, vol) = tokio::join!(planned, Volume::open(&ctx.client, &vol_name));
-    let (items, kinds) = planned?;
+    let (items, kinds, logins) = planned?;
     let vol = vol?;
     if items.is_empty() {
-        return Ok(HomeResult { kinds, uploaded_bytes: 0, ms: t0.elapsed().as_millis() as u64 });
+        return Ok(HomeResult { kinds, uploaded_bytes: 0, ms: t0.elapsed().as_millis() as u64, logins });
     }
     let total: u64 = items.iter().map(Item::size).sum();
     sink.status(&format!("uploading {} files, {}", items.len(), ptxp_ui::fmt_bytes(total)));
@@ -160,7 +229,7 @@ pub async fn migrate(ctx: &Ctx, chosen: &[Found], window: HistoryWindow, sink: &
     // has at the same size and mtime are left out.
     let opts = UploadOpts { overwrite: true, hash_cache: Some(ptxp_api::paths::hash_cache()), skip_unchanged: true, ..UploadOpts::default() };
     let r = vol.upload(uploader(items), opts, sink).await?;
-    Ok(HomeResult { kinds, uploaded_bytes: r.uploaded_bytes, ms: t0.elapsed().as_millis() as u64 })
+    Ok(HomeResult { kinds, uploaded_bytes: r.uploaded_bytes, ms: t0.elapsed().as_millis() as u64, logins })
 }
 
 #[cfg(test)]
@@ -199,5 +268,42 @@ mod tests {
         }
         assert_eq!(items.iter().filter(|i| i.dst() == "/.claude/.credentials.json").count(), 1);
         assert_eq!(reports.iter().map(|r| (r.kind.as_str(), r.files)).collect::<Vec<_>>(), [("claude", 3), ("gh", 0), ("npm", 1)]);
+    }
+
+    /// The Claude login is "moved" or "needs your OK", never silently absent.
+    #[test]
+    fn keychain_logins_are_named() {
+        use super::super::collect::KeychainRead;
+        let kinds: Vec<Kind> = registry("macos");
+        assert_eq!(keychain_items(&kinds), [(KindId::Claude, "Claude Code-credentials", ".claude/.credentials.json")]);
+        let moved = login_note(KindId::Claude, "Claude Code-credentials", &KeychainRead::Value(b"x".to_vec())).unwrap();
+        assert_eq!(moved.line(), "Claude login: moved");
+        let needs = login_note(KindId::Claude, "Claude Code-credentials", &KeychainRead::Denied).unwrap();
+        assert_eq!(needs.state, "needs_ok");
+        assert!(needs.line().starts_with("Claude login: needs your OK in the macOS dialog (else on the box run `claude /login` once"), "{}", needs.line());
+        assert_eq!(login_note(KindId::Claude, "x", &KeychainRead::Missing), None);
+        let j = serde_json::to_value(HomeResult { kinds: vec![], uploaded_bytes: 0, ms: 0, logins: vec![needs] }).unwrap();
+        assert_eq!(j["logins"][0]["state"], "needs_ok");
+    }
+
+    /// `ptxp move-file` and the upload rewrite a config the same way.
+    #[test]
+    fn move_file_and_the_upload_share_the_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let h = home.to_string_lossy().to_string();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let text = format!(r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"command":"{h}/.claude/hooks/x.sh"}}]}}]}},"statusLine":{{"command":"{h}/bin/s"}}}}"#);
+        std::fs::write(home.join(".claude/settings.json"), &text).unwrap();
+        let kinds: Vec<Kind> = registry("linux").into_iter().filter(|k| k.id == KindId::Claude).collect();
+        let none = |_: &Generated, _: &Path| None;
+        let (items, _) = plan(home, &kinds, HistoryWindow::None, 0, &none);
+        let up = items.iter().find_map(|i| match i {
+            Item::Bytes { data, dst, .. } if dst == "/.claude/settings.json" => Some(data.clone()),
+            _ => None,
+        });
+        let shared = config_for_box(".claude/settings.json", &text, &h).unwrap();
+        assert_eq!(up.as_deref(), Some(shared.as_bytes()));
+        assert!(!shared.contains(&h) && shared.contains("/home/dev/.claude/hooks/x.sh"));
     }
 }
