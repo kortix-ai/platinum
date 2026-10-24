@@ -124,6 +124,41 @@ class NativeBankEvidenceTests(unittest.TestCase):
         self.assertEqual(result["unproven"], 0)
         self.assertEqual(result["outcomes"]["pass"], result["defined"])
 
+    def test_cleanup_counts_require_measured_integer_zero_before_inventory_credit(self):
+        import benchmark_inventory
+        for key in ("remaining_sandboxes", "remaining_snapshots"):
+            for value in (False, True, 0.0, .5, -1, None, "0", [], {}, float("nan"), float("inf")):
+                with self.subTest(counter=key, value=value):
+                    spec, recorded = bank_fixture()
+                    recorded["cleanup"][key] = value
+                    result = metrics.dynamic_case_evidence(spec, recorded, START, END)
+                    self.assertFalse(result["cleanup_verified"])
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["passed"], result["defined"])
+                    _, passed, _, _ = benchmark_inventory._sets(
+                        spec, recorded, {"running_window": [START, END]})
+                    self.assertEqual(passed, set())
+            spec, recorded = bank_fixture()
+            del recorded["cleanup"][key]
+            self.assertFalse(metrics.dynamic_case_evidence(spec, recorded, START, END)["cleanup_verified"])
+        spec, recorded = bank_fixture()
+        result = metrics.dynamic_case_evidence(spec, recorded, START, END)
+        self.assertTrue(result["cleanup_verified"])
+        self.assertTrue(result["complete"])
+        _, passed, _, _ = benchmark_inventory._sets(spec, recorded, {"running_window": [START, END]})
+        self.assertEqual(len(passed), result["defined"])
+
+    def test_invalid_cleanup_does_not_erase_an_observed_oracle_failure(self):
+        spec, recorded = bank_fixture()
+        recorded["cleanup"]["remaining_sandboxes"] = False
+        recorded["results"][0]["oracle_outcome"] = "fail"
+        result = metrics.dynamic_case_evidence(spec, recorded, START, END)
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["cleanup_verified"])
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["observed_failures"], 1)
+        self.assertEqual(result["passed"], result["defined"] - 1)
+
 
 class NativeLoadEvidenceTests(unittest.TestCase):
     def evidence(self, spec, points, generators):
@@ -202,6 +237,49 @@ class NativeLoadEvidenceTests(unittest.TestCase):
         result = self.evidence(spec, points, generators)
         self.assertTrue(result["verified"], result["reasons"])
         self.assertEqual(result["generators"]["C11"]["counter_delta"], 1)
+
+    def test_discrete_progress_rejects_fractional_boolean_and_malformed_observations(self):
+        for gid, primary in (("mix", "response_2xx"), ("C11", "verified_file_roundtrips"),
+                             ("C1", "ops"), ("scenario:local", "completed")):
+            for value in (.1, 0.0, False, True, -1, None, "1", [], {}, float("nan"), float("inf")):
+                with self.subTest(generator=gid, value=value):
+                    spec, points, _ = load_fixture()
+                    spec["load"] = [{"gen": gid}]
+                    generators = {gid: {"ready_at": 99.0, "status": "started"}}
+                    for i, point in enumerate(points):
+                        point["generator_progress"]["generators"] = {
+                            gid: {"active": True, "primary_counter": primary, "counters": {primary: i}}}
+                    # An interior bad reading cannot be hidden by valid endpoints.
+                    points[2]["generator_progress"]["generators"][gid]["counters"][primary] = value
+                    result = self.evidence(spec, points, generators)
+                    self.assertFalse(result["verified"])
+                    self.assertEqual(result["generators"][gid]["availability"], "unavailable")
+                    self.assertIsNone(result["generators"][gid]["counter_delta"])
+            spec, points, _ = load_fixture()
+            spec["load"] = [{"gen": gid}]
+            for i, point in enumerate(points):
+                point["generator_progress"]["generators"] = {
+                    gid: {"active": True, "primary_counter": primary, "counters": {primary: i / 10}}}
+            self.assertFalse(self.evidence(spec, points, generators)["verified"])
+            del points[2]["generator_progress"]["generators"][gid]["counters"][primary]
+            missing = self.evidence(spec, points, generators)
+            self.assertFalse(missing["verified"])
+            self.assertIsNone(missing["generators"][gid]["counter_delta"])
+
+    def test_discrete_progress_has_no_arbitrary_count_cap_or_fractional_time_restriction(self):
+        for base in (0, 2 ** 53, 10 ** 400):
+            with self.subTest(base=base):
+                spec, points, generators = load_fixture()
+                for i, point in enumerate(points):
+                    snapshot = point["generator_progress"]
+                    snapshot["observed_at"] += .125
+                    for row in snapshot["generators"].values():
+                        row["counters"][row["primary_counter"]] = base + (i == len(points) - 1)
+                result = self.evidence(spec, points, generators)
+                self.assertTrue(result["verified"], result["reasons"])
+                for row in result["generators"].values():
+                    self.assertEqual(row["counter_delta"], 1)
+        self.assertEqual(metrics.distribution([.125, .375])["p50_ms"], .25)
 
 
 class QualifiedJourneyTests(unittest.TestCase):

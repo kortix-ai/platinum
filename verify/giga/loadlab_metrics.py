@@ -26,6 +26,11 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
+def discrete_count(value):
+    """Producer event/resource counts are integers, never booleans or measurements."""
+    return type(value) is int and value >= 0
+
+
 def dormant_window_encloses(observation, window):
     """Bracketed stop/resume timing, not continuous physical dormancy attestation."""
     if not isinstance(observation, dict):
@@ -247,14 +252,15 @@ def load_window_evidence(spec, points, start, end, generators):
         values = [row["counters"].get(primary) if isinstance(row.get("counters"), dict) and isinstance(primary, str) else None for _, row in rows]
         counters_valid = (expected_primary is not None and primary == expected_primary
                           and all(row.get("primary_counter") == primary for _, row in rows)
-                          and all(number(value) and value >= 0 for value in values))
+                          and all(discrete_count(value) for value in values))
         delta = values[-1] - values[0] if counters_valid else None
         if not all(row.get("active") is True for _, row in rows):
             reasons.append(gid + ": load worker was not active throughout observed running checkpoints")
         if (not counters_valid or any(b < a for a, b in zip(values, values[1:]))
                 or delta is None or delta <= 0):
             reasons.append(gid + ": no monotonic verified work increment between in-window checkpoints")
-        observed[gid] = {"availability": "observed", "observations": len(rows), "primary_counter": primary,
+        observed[gid] = {"availability": "observed" if counters_valid else "unavailable",
+                         "observations": len(rows), "primary_counter": primary,
                          "first": rows[0][0], "last": rows[-1][0], "counter_delta": delta}
     try:
         raw = json.dumps({"running_window": [start, end], "snapshots": snapshots,
@@ -319,8 +325,10 @@ def dynamic_case_evidence(spec, recorded, start, end):
     passed.difference_update(failed | duplicate)
     cleanup = raw.get("cleanup")
     cleanup = cleanup if isinstance(cleanup, dict) else {}
-    cleanup_verified = (cleanup.get("status") == "pass" and cleanup.get("remaining_sandboxes") == 0
-                        and cleanup.get("remaining_snapshots") == 0 and not cleanup.get("failure_categories")
+    cleanup_verified = (cleanup.get("status") == "pass"
+                        and all(discrete_count(cleanup.get(key)) and cleanup[key] == 0
+                                for key in ("remaining_sandboxes", "remaining_snapshots"))
+                        and not cleanup.get("failure_categories")
                         and not cleanup.get("pending_operations") and not cleanup.get("quarantined"))
     policy = spec.get("dynamic_cases") or {}
     identity_matches = (raw.get("case_set_id") == dynamic_cases.CASE_SET_ID
