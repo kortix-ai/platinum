@@ -25,7 +25,7 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { sql as sqlExpr } from 'drizzle-orm';
-import { db } from './db/client';
+import { dbControl as db } from './db/client';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { purgeSoftDeletedSandboxes } from './reconciler';
 
