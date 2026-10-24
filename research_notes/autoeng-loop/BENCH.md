@@ -92,6 +92,23 @@ Writer p95 increased within the registered guards; no all-latencies-lower,
 public-API, S3, guest/fleet or statistical/global WIN is claimed.
 The licensed, full-coverage Inter fix has no timing metric or web-speed claim.
 
+The subsequent [native purge boundary proof](improvement-evidence/2026-10-24-purge-native-integration.json)
+adds a real-transaction regression for strict 30/90-day microsecond cutoffs,
+restored billing floors and immutable deletion history. Final main154 source
+passes all 12 retention checks without the proposed deleted-at index. Its
+separate exported-purge smoke preserves native timestamps and bigint
+`9007199254740993`, exact child/held rows and prior audit events.
+Earlier candidate-source 67 passing checks are separately scoped, not added
+to those 12 as unique tests.
+
+Both optimization attempts remain unqualified: V4's final evaluator could not
+subtract native PostgreSQL bigint strings; fresh V5 stopped at A2's fifth
+window when one write dispatched 121.476 ms late against the unchanged
+100 ms limit. All 9,000 observed mutations and original failures remain
+losslessly retained. Fresh integer-budget controls cover exact/+1-byte limits
+without floating admission or claims of huge physical allocations. The index
+was removed, no timing receives credit, and no missing samples are inferred.
+
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
 improvements retain raw durations so their p95 can be recomputed;
