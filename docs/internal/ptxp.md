@@ -715,7 +715,7 @@ moved but verify left items (`user_actions` in its JSON).
 | A repo's local branches whose commits are on a remote-tracking ref the remote no longer has (deleted on GitHub, never pruned here) were left out of the bundle and skipped on the box (suna: 25 of 2,056) | fixed: the bundle excludes what `git ls-remote` says the clone will have, not the local `--remotes` |
 | Onboarding kept a box key on the home that had been revoked ("already there"), so boxes were signed out | fixed: the key on the home is checked against `/v1/auth/api-keys` and minted again when revoked or expired |
 | The box key's scopes (`sandboxes:*`, `volumes:*`, `templates:read`) cover the whole org: any process or agent on any box (a compromised dependency, a prompt-injected agent) can list, read, overwrite or delete every sandbox and volume in it, other members' homes included, and mint previews and exec into other boxes. The API's only narrower grant is `sandbox:<id>` (one box and its children), which cannot create boxes or touch volumes | platform backlog: owner-scoped keys (this user's home volume, boxes labelled with it); meanwhile the key lives 30 days, is renewed from the computer, the plan says the blast radius before the yes, and `ptxp logout --everywhere` revokes every box key |
-| Onboarding's `verify --fix` ran while the background prepare job set up suna's Supabase and platinum's Postgres (kortix parity round 4: S10 ×4, platinum dev server): two installs in one `node_modules`, Supabase stopped mid-schema; every repo's dev server started at once (platinum's API and suna's web on :3000) | fixed: verify waits for the jobs' pid markers, dev servers prove one at a time, platinum on :3100 (see "Convergence") |
+| Onboarding's `verify --fix` ran while the background prepare job set up suna's Supabase and platinum's Postgres (kortix parity round 4: S10 ×4, platinum dev server): two installs in one `node_modules`, Supabase stopped mid-schema; every repo's dev server started at once (platinum's API and suna's web on :3000) | fixed in `c66e080bc`: verify waits for the jobs' pid markers, dev servers prove one at a time, platinum on :3100 (see "Convergence"); unit-tested and confirmed by hand on `kortix-v1`; parity round 5 not yet run on it |
 | `devflow-kortix.sh` C04 failed every round on company's own suites (validate, negative-ponytail, negative-validator, bun-scripts-lib at `15d43413`, failing the same on the Mac) | C04 is a parity check: with the Mac's failing suites (`DEVFLOW_C04_MAC_FAILS`, its HEAD in `DEVFLOW_C04_MAC_HEAD`) it passes when the box fails exactly those |
 | A running link daemon kept the build it started with (the author's predated the path denylist); the hook block and local skill copies of an older build were never updated | fixed: see "The link", Upgrades |
 | `~/.local/bin/ptxp` on the author's computer is a symlink into this worktree's `target/release` | the hook names `~/.local/bin/ptxp` by that path (never canonicalised into a build folder); a real install (a copied, versioned binary through `install.sh` with `PTXP_DOWNLOAD_BASE` pointing at a local `dist/`) needs the author, since `~/.local/bin` is theirs |
@@ -726,7 +726,10 @@ moved but verify left items (`user_actions` in its JSON).
 | `/v1/billing/usage` over a whole month, `?series=day` and `/v1/billing/limits` take ~30 s for the author's org and often answer 503 "database unavailable" | platform backlog; `ptxp usage` reads everything at once, falls back to the limits' month spend and lists what did not answer |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 | Kortix parity round 1 (`devflow-kortix.sh`, 10 of 113 failed): private repos cloned before the uploaded gh login was dev's; platinum's dev key (Armor only) and dev-lane `.env.local` held under `--secrets dev`; no suna schema before the first `supabase start`; no keys for a new suna worktree; no Linux kortix CLI; env.sh dropped a caller's PATH in every zsh; bun 1.4.3 breaks platinum's refused-connection tests (CI pins 1.4.2) | fixed (round 1 fixes above); company's `validate`, both negative suites and 7 `bun-scripts-lib` tests fail on the Mac at the same company SHA (`15d43413`): repo state, not PTXP |
-| Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), `devflow-kortix.sh` on a migrated box (R22), Shift+Enter into Claude Code in a real window (R20) | open; each needs a deploy, a template rebuild or a test the platform can force |
+| Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), Shift+Enter into Claude Code in a real window (R20), live proof of credential kinds other than gh and git (R2), the one-Enter recording on the converging binary (R1) | open; each needs a deploy, a real-credential lane, a template rebuild or a test the platform can force |
+| E2E R9 "bound on ::1 too" is intermittent: 2 of the last 5 full runs (`22-03-29`, `22-36-17`) got no answer on `[::1]:P` within the one 5 s attempt, while `localhost` just before and the WebSocket, new-port and notification checks just after passed. Both times the daemon log shows `/link` timing out and reconnecting while the forward was set up | open, blocks done criterion 1: either the `::1` listener is set up late or lost across a `/link` reconnect in `ptxp-link`, or the check is too strict (one attempt, no `until()` as the WebSocket check has). Find which, fix, then one green full run |
+| Fork took 27.1 s in the last E2E (5.3–9.1 s in earlier runs) | open; passes the platform-floor budget; look at the source commit step in that run's events |
+| Kortix parity round 4 ran on the tree before `c66e080bc` (the converge/prepare race fix) | open: round 5 on the fixed tree decides done criterion 2 |
 | Deferred client perf: a pre-dialed spare `/pty` and lazy `/tcp` in the link (agent protocol change), pipelined upload batches (~3 % of a cold home), setup's bootstrap and daemons as one managed process | open; every R15 budget is met without them (`reports/experience/perf.md`) |
 | Platform hill-climb backlog: serialized creates per org (scale), 3.7–8.5 s 404 for a deleted sandbox, 25–30 s no-op upload commit, 2.6–4.8 s running-disk commit, link route off Cloudflare, home visibility without node share | `reports/experience/perf.md` "Platform hill-climb backlog"; two need production config (`limits.spawn_skip_lock_unlimited_orgs`, node share) |
 
@@ -734,29 +737,33 @@ moved but verify left items (`user_actions` in its JSON).
 
 Sources: `reports/experience/benchmark.md` (kortix benchmark, box 4c/8g,
 42/42, run `kortix-2026-10-24T11-09-05`), `reports/experience/perf.md`
-(budget pass) and the final E2E `reports/experience/e2e-2026-10-24T13-44-18.md`
-(184/0 on `c9e0274a4`). "TS" is run 4 of the superseded prototype.
+(budget pass), the E2E runs of 2026-10-24 (ranges) and the last one on
+`c66e080bc`, `reports/experience/e2e-2026-10-24T22-36-17.md` ("last"), and
+kortix parity round 4 (onboarding the three kortix repos). "TS" is run 4
+of the superseded prototype.
 
 | What | TS | ptxp (Rust) | Budget |
 |---|---:|---|---|
-| Cold start → first output | – | 1–3.5 ms | < 15 ms ✓ |
+| Cold start → first output | – | 1–3.5 ms (last 3 ms) | < 15 ms ✓ |
 | Install from a local release · warm CDN | – | 0.43–0.59 s · not measured (no release served yet) | < 5 s |
-| `ptxp scan`, 20k-file home | – | 46–50 ms warm, 0.13–0.35 s first | < 1 s ✓ |
+| `ptxp scan`, 20k-file home | – | 46–50 ms warm, 0.13–0.35 s first (last 285 ms) | < 1 s ✓ |
 | Home upload, fresh 2.2 GB / 17k files | – | 306 s: 7.0 MiB/s of files, 4.6 MiB/s on the wire (deflated 2.24 → 1.49 GB) | link speed ✓ |
 | Home re-upload, unchanged | – | 0 bytes in 2.1 s | never resent ✓ |
 | Onboarding to a working box, no repos | 11.8 s | 9.0 s (boot 3.4 · setup 2.3 · home 2.2); the one-Enter flow 15 s (`reports/experience/ui/onboarding.cast`) | reported |
-| Onboarding with convergence (fixture: 14 kinds, a repo and a worktree; link wait, `verify --fix`) | – | 28.9–42.2 s end to end, of which the move 21–26 s (E2E 2026-10-24 21:54 · 22:03 · 22:12 · 22:21) | reported |
+| Onboarding with convergence (fixture: 14 kinds, a repo and a worktree; link wait, `verify --fix`) | – | 28.9–42.2 s end to end, of which the move 21–26 s (E2E 2026-10-24 21:54 · 22:03 · 22:12 · 22:21); last 36.7 s | reported |
+| Onboarding suna + platinum + company (`--secrets dev`, parity round 4, pre-fix tree) | – | 1 min 56 s to the moved box; ~5 min including `verify --fix` | reported |
+| `devflow-kortix.sh --deep` on the migrated box (round 4) | – | ~64 min, 108 pass / 5 fail / 1 warn / 1 skip | – |
 | Move suna (2,056 branches, 2,836 local-only commits) · platinum | 40.7 s failed · 8.2 s failed | 83.8 s ✓ · 14.7 s ✓, same HEAD and `git status` | reported |
-| New window → prompt, running box | 6.8 s | 0.33–0.48 s cached, 0.55–0.68 s uncached | < 1 s ✓ |
-| Keystroke echo p50 / p90 / p99 | 87 / 175 / 349 ms | 38–57 / 39–59 / 46–111 ms at a 53–62 ms region RTT | RTT + 10 ms ✓ |
-| Box port → `localhost` after listening | – | 0.22–0.48 s | < 1 s ✓ |
+| New window → prompt, running box | 6.8 s | 0.33–0.48 s cached, 0.55–0.68 s uncached (last 582 ms) | < 1 s ✓ |
+| Keystroke echo p50 / p90 / p99 | 87 / 175 / 349 ms | 38–57 / 39–59 / 46–111 ms at a 53–62 ms region RTT (last p50 64 / p90 66 ms at 105 ms RTT) | RTT + 10 ms ✓ |
+| Box port → `localhost` after listening | – | 0.22–0.48 s (last 0.32 s) | < 1 s ✓ |
 | Fast output → local scrollback | – | `seq 1 5000`: 5000 contiguous lines in 0.11 s | – |
-| Start a stopped box · stop | 7.2 s (stop → start) | 2.5–3.9 s · 2.0–3.2 s | platform floor |
-| Fork one box | 12.8 s | 5.3–9.1 s (source commit 0.6–4.9 s + boot 3.7 s) | platform floor |
+| Start a stopped box · stop | 7.2 s (stop → start) | 2.5–3.9 s · 2.0–4.0 s (last 3.3 · 4.0 s) | platform floor |
+| Fork one box | 12.8 s | 5.3–9.1 s (source commit 0.6–4.9 s + boot 3.7 s); last 27.1 s (open) | platform floor |
 | Scale 3 · scale 5 (parallel) | 14.2 s · – | 6.2 s · 11.0 s (creates serialize per org) | reported |
-| Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s | 4.8–8.4 s | reported |
+| Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s | 4.8–8.4 s (last 6.2 s) | reported |
 | `ptxp save` first · later · box from the reference | – | 8.1 s · 4.5 s · 4.1 s | reported |
-| Home write → visible on another box (private mounts) | 6.2–8.5 s | 0.4–5.2 s | reported (instant with node share) |
+| Home write → visible on another box (private mounts) | 6.2–8.5 s | 0.4–5.2 s (last 1.7 s) | reported (instant with node share) |
 | On the box: `git status` suna · platinum (Mac) | – | 59 ms (78) · 16 ms (56) | – |
 | On the box: suna `pnpm install` cold · warm · no-op | – | 38.4 · 15.8 · 2.4 s | – |
 | Binary size: darwin-arm64 · linux x86_64 · aarch64 (musl) | – | 6.0 · 7.7–7.9 · 6.6 MiB | < 16 MiB ✓ |
@@ -1004,53 +1011,71 @@ and the onboarding state from `/.pt/manifest.json`.
 
 ## Plan and status
 
-As of the v1 review commit (`fix(ptxp): v1 review`, 2026-10-25). Evidence
-paths are under `reports/experience/`; "E2E" is the live suite run on that
-tree against production with a fixture home (`e2e-2026-10-24T22-21-48.md`:
-237 passed, 0 failed). Open flake: in three of the six full runs of the
-day, R9's first `curl` through a fresh forward (to `localhost` or `[::1]`)
-timed out once at 5 s after the box had been saved and restored under the
-link; it passes alone and the next request passes (the row now prints the
-daemon's log when it fails). Earlier rows that cite
-`e2e-2026-10-24T13-44-18.md` ran on `c9e0274a4`.
+As of `c66e080bc` (`fix(ptxp): v1 review`, 2026-10-25). Evidence paths are
+under `reports/experience/`. "E2E" is the live suite against production
+with a fixture home, run on that exact tree (binary = `ptxp/dist`
+darwin build): `e2e-2026-10-24T22-36-17.md`, 236 passed, 1 failed, 1
+skipped, 558 s, run `y6fmd66f`. The one failure is R9 "bound on ::1 too"
+(see Known issues); the run before it on the same tree,
+`e2e-2026-10-24T22-21-48.md`, was 237 passed, 0 failed. Kortix parity
+evidence is round 4 (fresh migration of box `kortix-v1` with
+`--secrets dev`, `devflow-kortix.sh --deep`), which ran on the tree just
+before `c66e080bc`; round 5 on `c66e080bc` has not been run.
 
-v1 is **not done**: done criterion 2 (a fresh kortix migration with
-dev-lane secrets passing `devflow-kortix.sh --deep`, with C04 judged as
-parity against the Mac) has not been re-run since round 4, and criterion 3
-(`ptxp` installed on the author's computer) is a symlink into this
-worktree's `target/release` until the author installs a copied build.
+**v1 is not done.** The done criterion has three parts:
 
-| # | Requirement | Status | Evidence |
-|---|---|---|---|
-| R1 | One-step migration | met | E2E R1 (6); `ui/onboarding.cast`: bare `ptxp` → Enter → working box in 15 s; every choice has a flag (`--region`, `--skip-prod` included) |
-| R2 | Everything moves | partial | E2E R2 (22): 14 kinds arrive 0600, byte-for-byte, paths rewritten; doctor asks each provider. With fake fixture credentials only gh is proven live (benchmark: `gh auth status` 319 ms); the other providers are proven by the real move |
-| R3 | Repos with their state | met | `benchmark.md`: suna and platinum, same HEAD and `git status`; E2E R3 (5) incl. worktrees |
-| R4 | One identity across N boxes | met | E2E R4 (3): home write visible on another box in 1.4 s; a login made on one box used on another |
-| R5 | Fork, scale, resize | partial | E2E R5 (9): fork carries `/work`, packages, home and `pt.*` metadata; scale 2, resize. Largest scale run: 5 (`perf.md`), not 30+ |
-| R6 | Crash-safe machine | partial | E2E R6 (4): a package survives stop/start and fork. Host loss and `ptxp image --rebuild` not exercised |
-| R7 | Preinstalled | met | E2E R7 (14), `ptxp doctor`; tmux version not asserted (open) |
-| R8 | Terminals on the box, feel local | met | E2E R8 (9): no alternate screen, `seq 1 5000` whole in scrollback, resize, reconnect, echo p50 58 ms at RTT 62 ms; hook never locks out (exit 3 falls through) |
-| R9 | Ports like VS Code Remote | met | E2E R9 (6): `Host: localhost:P`, `::1`, WebSocket/HMR, notification; 0.22 s |
-| R10 | The box reaches the computer | met | E2E R10 (12): `local cp` both ways, `open`, `BROWSER`, clipboard, symlink-escape and denylist refusals |
-| R11 | Web | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); Metrics hidden unless `NEXT_PUBLIC_PTXP_METRICS=1` (v1.1); typecheck, lint (0 errors) and `next build` pass on the review commit; screenshots predate the review-fix pass and the signed-in app is not visually re-verified; not deployed |
-| R12 | One skill | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` green |
-| R13 | Proven | partial | E2E 237/0 on the review commit (R29 rows for `verify`, `verify --fix`, onboarding's converge result; R23 rows for the link's deny list; R10 paste off by default); `benchmark.md` 42/42; kortix parity round 5 not yet run |
-| R14 | Beautiful | met | `ui/install.cast`, `onboarding.cast` (splash, plan, one Enter), `plan.cast`, `attach.cast`, `status.cast`, `doctor.cast`, `scale.cast`, `components.cast`; installer frames equal `brand::installer_frames` (test) |
-| R15 | Fast | partial | every measured budget met (see Measured); onboarding with convergence 29–42 s on the fixture (was 21–28 s without); warm-CDN install not measured until `/ptxp/releases` is live |
-| R16 | Measured from the client | met | E2E R16 (17): scrubbed events incl. `link.prepare`, `port.forward`, onboarding `scan`; `ptxp bench --suite quick`; `loop.sh` seeded `trend.md` |
-| R17 | Login and configuration | met | E2E R17 (7): `--token -`, lanes, config, whoami, logout revokes; loopback `/cli-auth` and `--no-browser` unit-tested |
-| R18 | Resize | v1 met; live is v1.1 | E2E R18 (6): stop-resize-start 6.1 s, sessions, link and ports back by themselves; live CPU/RAM on `feat/live-resize` (not deployed, not host-validated) |
-| R19 | Machine as a reference | met | E2E R19 (9): save, list, scale from the reference, restore |
-| R20 | The right Linux | met | template `pt-experience-4` (Ubuntu 26.04.1, node 22, bun 1.4.3, corepack pnpm 8.11.0, cloudflared, gitleaks, dotenvx, `pt-postgres`); docker, `unshare -Ur`, bwrap, Playwright Chromium verified on a live box; Shift+Enter in a real window not yet |
+1. Live E2E green: **not met on the last run** (236/1, the intermittent R9
+   `::1` check: 2 of the last 5 full runs), met on the run before it
+   (237/0). It needs that check made deterministic, then one green run.
+2. `devflow-kortix.sh` passes every check for suna, platinum and company
+   on a box migrated with dev-lane secrets: **not met**. Round 4: 108 pass,
+   5 fail, 1 warn. suna S10 ×4 (+ the warn) came from onboarding's
+   `verify --fix` racing the background prepare job; fixed in `c66e080bc`
+   (verify waits for the jobs, dev servers prove one at a time, platinum on
+   :3100) and confirmed by hand (prepare re-run, then `--only suna`: 46/0).
+   company C04 is company's own failing suites, now judged as parity with
+   the Mac. Round 5 on the fixed tree is what decides it.
+3. `ptxp` installed on the author's computer: **not met**.
+   `~/.local/bin/ptxp` is a symlink into this worktree's `target/release`;
+   a copied install needs the author (see Known issues).
+
+| # | Requirement | Scope | Status | Evidence |
+|---|---|---|---|---|
+| R1 | One-step migration | v1 | met | E2E R1 (6); `ui/onboarding.cast`: bare `ptxp` → Enter → working box in 15 s (recorded before convergence; re-record on the final binary); every choice has a flag |
+| R2 | Everything moves | v1 | partial | E2E R2 (32): 14 kinds arrive 0600, byte-for-byte, paths rewritten. Fixture credentials are fake; live only gh and git (parity, `--only gh,git`). Claude, Codex, opencode, pi, AWS, gcloud, npm, Vercel, Cloudflare and Supabase working on a box are not proven |
+| R3 | Repos with their state | v1 | met | `benchmark.md`: suna 83.8 s and platinum 14.7 s, same HEAD and `git status`; E2E R3 (5) incl. worktrees; parity round 4 moved all three repos first try; worktrees move by default (`--no-worktrees`) |
+| R4 | One identity across N boxes | v1 (private mounts) | met | E2E R4 (3): home write visible on another box in 1.7 s; a login on one box used on another |
+| R5 | Fork, scale, resize | v1 | partial | E2E R5 (9): fork carries `/work`, packages, home and metadata; scale 2; resize. Largest scale run is 5 (`perf.md`), not 30+. Fork took 27.1 s in the last run (5.3–9.1 s before) |
+| R6 | Crash-safe machine | v1 | partial | E2E R6 (4): a package survives stop/start and fork. Host loss and `ptxp image --rebuild` not exercised |
+| R7 | Preinstalled | v1 | met | E2E R7 (14), `ptxp doctor` |
+| R8 | Terminals on the box, feel local | v1 | met | E2E R8 (13): scrollback, resize, reconnect, hook for zsh/bash/ZDOTDIR + uninstall; echo p50 64 ms / p90 66 ms (RTT 105 ms) |
+| R9 | Ports like VS Code Remote | v1 | partial | E2E R9 5 of 6 in the last run: `Host: localhost:P`, WebSocket/HMR, new port, notification pass; `[::1]` timed out once (intermittent, 2 of 5 runs). Port on `localhost` in 0.26–0.32 s |
+| R10 | The box reaches the computer | v1 | met | E2E R10 (14): `local cp` both ways, `open`, `BROWSER`, clipboard (paste off by default), symlink-escape and denylist refusals |
+| R11 | Web (without Metrics) | v1; Metrics v1.1 | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); Metrics behind `NEXT_PUBLIC_PTXP_METRICS`; typecheck, lint (0 errors, 33 warnings) and `next build` pass on `c66e080bc`. Not deployed; signed-in app screenshots predate the review fixes |
+| R12 | One skill | v1 | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` |
+| R13 | Proven | v1 | partial | E2E 236/1 (last) and 237/0 (before) on `c66e080bc`; `benchmark.md` 42/42; parity round 4 108/5 (pre-fix); round 5 not run |
+| R14 | Beautiful | v1 | met | `ui/*.cast` (install, onboarding, plan, attach, status, doctor, scale, components); installer frames equal `brand::installer_frames` (test) |
+| R15 | Fast | v1 (measured) | partial | every measured budget met in the last E2E (see Measured); warm-CDN install not measured (`/ptxp/releases` not live; local release 0.43–0.59 s); onboarding with convergence 29–42 s on the fixture, ~5 min for the kortix repos |
+| R16 | Measured from the client | v1 (events + `bench --suite quick`); loop v1.1 | met | E2E R16 (17): scrubbed events, `ptxp bench --suite quick`; `loop.sh` seeded `trend.md` |
+| R17 | Login and configuration | v1 | met | E2E R17 (7): `--token -`, lanes, config, whoami, logout revokes; loopback `/cli-auth` and `--no-browser` unit-tested only |
+| R18 | Resize | v1 fast restart; live v1.1 | v1 met | E2E R18 (6): stop-resize-start 6.2 s, sessions, link and ports back by themselves; live CPU/RAM on `feat/live-resize` (not deployed, not host-validated) |
+| R19 | Machine as a reference | v1 | met | E2E R19 (9): save, list, scale from the reference, restore |
+| R20 | The right Linux | v1 | met | template `pt-experience-4`; docker, `unshare -Ur`, bwrap, Playwright Chromium on a live box. Shift+Enter into Claude Code in a real window unverified |
+| R21 | Swarm benchmarks | v1.1 | not started | – |
+| R22 | The author's dev flow, 100% | v1 | not met | parity round 4 (`devflow-kortix.sh --deep`): base 22 pass (1 skip: optional stripe CLI); platinum 35/0; company 8/1 (C04, company's own suites); suna 43/4 + 1 warn (S10, the converge/prepare race, fixed since; by hand after a prepare re-run: 46/0). Round 5 next |
+| R23 | Everything moves, knowingly | v1 | met | E2E R23 (9) incl. a held-back file denied over the link; parity B12, S06, P04: no prod key, prod profile or Armor token on the box under `--secrets dev` |
+| R24 | Autopilot | v1.1 | not started | needs `feat/live-resize` deployed |
+| R25 | One skill everywhere | v1 | met | E2E R25 (10) |
+| R26 | Start where you are | v1 | met | E2E R26 (7): the first window opens in the start repo's `/work` path |
+| R27 | One shared `/work` | v1.1 | off | needs node share for the org (turns on when `/v1/volumes/limits` says `node_share: true`) |
+| R28 | Fat machines, pay for use | v1 | met | E2E R28 (8): `ptxp usage` equals `/v1/billing/usage`, default 16c/32g, idle stop, `scale` cost and spend-limit refusal. "Idle costs storage only" shown by the auto-stop setting, not a bill |
+| R29 | Onboarding converges | v1 | met on the fixture; kortix pending | E2E R29 (4): converge result in onboarding's JSON, exit 4 with `user_actions`, `verify --fix` repairs a broken shim. On kortix only round 4 (pre-fix: raced) |
 
 Integration of the v1 tracks (migration secrets, image rev 4, skill/hook/context,
 usage/sizing), 2026-10-24: template `pt-experience-4` rebuilt from the final
 `setup.sh` (26 min 18 s); live smoke `e2e-2026-10-24T15-27-47.md` (R0 R1 R2 R3
 R7 R8 R9 R10 R12 R26 R28: 120 passed, 0 failed; box `e2e-int8fd0`, deleted).
 The full suite was not re-run on this commit.
-
-Beyond R1–R20: R26 met (E2E: the first window opens in the start repo's
-`/work` path); R28 met (E2E R28: `ptxp usage` equals `/v1/billing/usage`, default size the tier maximum, idle stop 60/30 min, `scale` shows the cost and refuses at a spend limit); R23 met (E2E R23 incl. the held-back file denied over the link); R25 met (E2E R25); R29 met on the fixture (E2E R29: onboarding converges and exits 4 with `user_actions` when items are left, `verify --fix` repairs); R22 not met: round 4 had 108 pass, 5 fail (S10 ×4: the prepare/verify race, fixed since; C04: company's own suites, now a parity check), round 5 not yet run; R21, R24, R27 are v1.1.
 
 | Piece | Status |
 |---|---|
@@ -1059,5 +1084,6 @@ Beyond R1–R20: R26 met (E2E: the first window opens in the start repo's
 | API `fix/root-fork-carries-mounts` · host `fix/root-volume-boot-env` · `feat/live-resize` | local branches, not pushed or deployed; ptxp works around the first two |
 | `/ptxp/releases` on the web | built; needs `PTXP_RELEASES_GITHUB_TOKEN` on the web deployment (production config) |
 | Node share for the org in production | needs the author's go-ahead (production config) |
-| The author's real move (all credentials, suna + platinum + company) | the author's own, on box `main` (volume `home`); not touched or checked by this review. Its link daemon predates the path denylist: this build replaces it the next time `ptxp` (or `attach`, the hook) runs there |
-| Kortix parity round 5 (fresh `kortix-*` box, dev-lane secrets, `devflow-kortix.sh --deep`, C04 with the Mac baseline) | next |
+| The author's real move (all credentials, suna + platinum + company) | the author's own, on box `main` (volume `home`); not touched or checked by the agents. Its `ptxp` process has exited; its link daemon (started 2026-10-24 10:00) runs a build from before the path denylist and build records, so it never replaces itself: the first `ptxp`, `attach` or new hooked window on the new binary stops it and starts a current one |
+| Kortix parity round 5 (re-wipe the kept `kortix-v1` box, onboard with `--secrets dev`, `devflow-kortix.sh --deep`, C04 with the Mac baseline) | next; box `kortix-v1` and volume `home-kortix-v1` kept (stopped) for it |
+| Copied install on the author's computer | needs the author (`~/.local/bin` is theirs): local release from `ptxp/dist` through `install.sh` with `PTXP_DOWNLOAD_BASE=file://…`, then `ptxp hook install` |
