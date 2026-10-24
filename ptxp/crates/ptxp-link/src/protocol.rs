@@ -17,6 +17,31 @@ pub const SECRET_PROTOCOL: &str = "ptxp-link.";
 pub const PREVIEW_TOKEN_HEADER: &str = "x-pt-preview-token";
 /// How often the agent re-reads /proc/net/tcp{,6}.
 pub const PORTS_POLL_MS: u64 = 250;
+/// The agent's app-level heartbeat on /ports and /link (`{"hb":"<boot id>"}`).
+/// WebSocket pings alone never see a box behind the preview edge restart:
+/// live, after a cold resize, the computer's leg stayed up with its pings
+/// answered for minutes, and the link never redialled.
+pub const HEARTBEAT_MS: u64 = 15_000;
+/// No heartbeat for this long on a connection that had one: the box is gone.
+pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_MS;
+
+pub fn heartbeat(boot: &str) -> String {
+    serde_json::json!({ "hb": boot }).to_string()
+}
+
+/// The boot id in a heartbeat, None for any other message.
+pub fn parse_heartbeat(text: &str) -> Option<String> {
+    if !text.starts_with("{\"hb\"") {
+        return None;
+    }
+    serde_json::from_str::<Value>(text).ok()?.get("hb")?.as_str().map(String::from)
+}
+
+/// This kernel's boot id ("" off Linux): a change says the box restarted.
+pub fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
 /// One request's answer may carry a 100 MB file as base64; tungstenite's
 /// defaults (64 MiB message, 16 MiB frame) would cut `fs.read`/`fs.write`.
 pub const MAX_MESSAGE: usize = 256 << 20;

@@ -58,7 +58,8 @@ pub fn checks() -> Vec<Check> {
         c("codex", dev!("codex --version | head -1 && test -s ~/.codex/auth.json"), "ptxp onboard --yes --only codex", Some(KindId::Codex)),
         c("opencode", dev!("opencode --version | head -1 && (test -s ~/.local/share/opencode/auth.json || test -d ~/.config/opencode)"), "ptxp onboard --yes --only opencode", Some(KindId::Opencode)),
         c("pi", dev!("command -v pi >/dev/null && test -d ~/.pi && echo pi with its config"), "ptxp onboard --yes --only pi", Some(KindId::Pi)),
-        c("github", dev!("gh auth status 2>&1 | grep -m1 -i \"logged in\""), "ptxp onboard --yes --only gh", Some(KindId::Gh)),
+        // The failure line too ("Failed to log in …"): a rejected token says why.
+        c("github", dev!("o=$(gh auth status 2>&1); s=$?; echo \"$o\" | grep -m1 -iE \"logged in|failed|invalid|not logged\"; exit $s"), "ptxp onboard --yes --only gh", Some(KindId::Gh)),
         c("git identity", dev!("git config user.email"), "ptxp onboard --yes --only git", Some(KindId::Git)),
         c("aws", dev!("aws sts get-caller-identity --query Arn --output text"), "aws sso login on the box, or ptxp onboard --yes --only aws", Some(KindId::Aws)),
         c("gcloud", dev!("test -d ~/.config/gcloud && (command -v gcloud >/dev/null && gcloud auth list --format=\"value(account)\" | head -1 || echo config moved, gcloud not installed)"), "ptxp onboard --yes --only gcloud", Some(KindId::Gcloud)),

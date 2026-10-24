@@ -11,7 +11,7 @@
 //! to sleep; SIGHUP ends the session unless `--keep`.
 
 use crate::reveal::Reveal;
-use crate::{has_session_script, init_line, kill_script, raw, resize_script, AttachOpts, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
+use crate::{has_session_script, init_line_via, kill_script, raw, resize_script, AttachOpts, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
 use futures_util::{SinkExt, StreamExt};
 use ptxp_api::boxes::DevBox;
 use ptxp_api::ws::{Message, Ws};
@@ -31,6 +31,10 @@ pub(crate) trait Remote: Sync {
     fn exec(&self, b: &DevBox, script: String) -> impl Future<Output = Option<String>> + Send;
     /// The box as it is now, woken when it is not running.
     fn lookup(&self, b: &DevBox) -> impl Future<Output = anyhow::Result<DevBox>> + Send;
+    /// The last [`Remote::connect`] went over the link (its shell is dev's already).
+    fn via_link(&self) -> bool {
+        false
+    }
     fn remember(&self, b: &DevBox);
     fn forget(&self, b: &DevBox);
     /// A note in the Dim tone.
@@ -204,6 +208,8 @@ pub struct Timings {
     /// Lookups (and wakes) of the box.
     pub lookups: u32,
     pub reconnects: u32,
+    /// A connection went over the link rather than the platform's terminal.
+    pub link: bool,
 }
 
 static LAST: Mutex<Option<Timings>> = Mutex::new(None);
@@ -462,7 +468,11 @@ impl<R: Remote> Session<'_, R> {
         let remote = self.remote;
         let b = self.b.clone();
         let session = self.session;
-        if ws.send(Message::Text(init_line(self.session, size.0, size.1).into())).await.is_err() {
+        let link = remote.via_link();
+        if link {
+            self.times.link = true;
+        }
+        if ws.send(Message::Text(init_line_via(self.session, size.0, size.1, link).into())).await.is_err() {
             return End::Dropped;
         }
         let mut reveal = Reveal::new();

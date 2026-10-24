@@ -3,7 +3,7 @@
 //! marker, and does what each test tells it.
 
 use super::*;
-use crate::READY;
+use crate::{init_line, READY};
 use ptxp_api::boxes::BoxState;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU32;

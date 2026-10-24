@@ -161,6 +161,9 @@ if [ -x $B ] && ! live {ctx_pid}; then
   setsid runuser -u dev -- $B context --watch >/dev/null 2>&1 </dev/null &
 fi
 setsid sh -c 'find /home/dev -xdev ! -user dev ! -path "/home/dev/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null' >/dev/null 2>&1 </dev/null &
+# The first window pays for nothing: zsh's completion dump built (0.56 s on a
+# new box), zsh, its plugins and tmux read into the page cache.
+setsid runuser -l dev -c 'zsh -il -c "tmux -V"' >/dev/null 2>&1 </dev/null &
 sleep 0.2
 "#,
         bin = ptxp_api::spec::BOX_BIN,

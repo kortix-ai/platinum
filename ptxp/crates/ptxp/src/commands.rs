@@ -535,9 +535,9 @@ async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agen
             return Err(e);
         }
     };
+    link_after_onboard(g, &res.box_name);
     onboard::print_result(&res, &ui);
     ui.finish();
-    let _ = g;
     Ok(if res.repos.iter().all(|r| r.ok) { 0 } else { 1 })
 }
 
@@ -592,6 +592,7 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
             return Err(e);
         }
     };
+    link_after_onboard(g, &res.box_name);
     if g.output == Output::Json {
         ui.finish();
         json(&res)?;
@@ -654,10 +655,12 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
     let ui = Ui::new(silent(g), false, None);
     let tk = ui.task(format!("Box {name}"));
     let t0 = Instant::now();
+    let mut woke = false;
     let r = async {
         let b = match boxes::find(&c, Some(&name)).await?.filter(|b| b.name == name) {
             Some(b) => {
                 tk.set(if b.is_running() { "running" } else { "waking" });
+                woke = !b.is_running();
                 boxes::wake(&c, b).await?
             }
             None => {
@@ -676,6 +679,10 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
             }
         };
         setup::setup_box(&c, &b, &tk).await?;
+        // A started box has a new boot: its link agent and secret are gone.
+        if woke {
+            relink(g, &b.name);
+        }
         anyhow::Ok(b)
     }
     .await;
@@ -726,11 +733,34 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         return Err(CliError::new("attach needs a terminal").hint("ptxp exec <box> -- <command>   (for scripts)").code(2).into());
     }
     let c = ctx(g)?;
-    let b = boxes::must(&c, a.name.as_deref()).await?;
+    // The remembered box, like the hook: no listing before the WebSocket
+    // (a stale entry is looked up and woken after one failed connect).
+    let b = match cache::cached(a.name.as_deref()) {
+        Some(b) => b,
+        None => boxes::must(&c, a.name.as_deref()).await?,
+    };
     if std::env::var("PT_LINK").as_deref() != Ok("0") {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false }).await
+}
+
+/// A box that restarted (or became a new sandbox) took its link agent and
+/// secret with it: a running daemon is replaced, so the link prepares at
+/// once instead of waiting for its heartbeat to run out.
+fn relink(g: &Global, box_name: &str) {
+    if ptxp_link::daemon::running(box_name) {
+        let _ = ptxp_link::daemon::stop(box_name);
+        let _ = ptxp_link::daemon::ensure_with(box_name, g.profile.as_deref());
+    }
+}
+
+/// Onboarding ends with the link up: the box's ports on localhost and its
+/// terminals one hop shorter from the first window on (`PT_LINK=0`: none).
+fn link_after_onboard(g: &Global, box_name: &str) {
+    if std::env::var("PT_LINK").as_deref() != Ok("0") {
+        let _ = ptxp_link::daemon::ensure_with(box_name, g.profile.as_deref());
+    }
 }
 
 /// Attach, and its timings as events (`attach.connect`, `attach.first_byte`, `attach.prompt`).
@@ -740,7 +770,13 @@ pub async fn attach_box(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts) -> anyhow:
     if let Some(t) = ptxp_term::last_timings() {
         for (op, ms) in [("attach.connect", t.connect_ms), ("attach.first_byte", t.first_byte_ms), ("attach.prompt", t.drawn_ms.or(t.ready_ms))] {
             if let Some(ms) = ms {
-                ptxp_metrics::record(ptxp_metrics::Event::new(op, ms, true).on_box(&name, &id, region.as_deref()).attr("reconnects", t.reconnects).attr("lookups", t.lookups));
+                ptxp_metrics::record(
+                    ptxp_metrics::Event::new(op, ms, true)
+                        .on_box(&name, &id, region.as_deref())
+                        .attr("reconnects", t.reconnects)
+                        .attr("lookups", t.lookups)
+                        .attr("via", if t.link { "link" } else { "api" }),
+                );
             }
         }
     }
@@ -781,7 +817,7 @@ async fn fork(g: &Global, from: &str, to: &str) -> anyhow::Result<i32> {
     let r = async {
         let src = boxes::wake(&c, src).await?;
         tk.set("saving the disk and forking");
-        let b = boxes::fork(&c, &src, to).await?;
+        let b = machine::fork_box(&c, &src, to).await?;
         setup::setup_box(&c, &b, &tk).await?;
         anyhow::Ok(b)
     }
@@ -829,13 +865,13 @@ async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> 
     // The source: the box named (its live disk, committed once for every
     // copy), else your saved machine, else main's live disk.
     let saved = if from.is_none() { machine::read(&c).await?.filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
-    let (vol, at, base, size, what) = match saved {
+    let (vol, at, base, size, what, home) = match saved {
         Some(m) => {
             let size = match boxes::find(&c, None).await? {
                 Some(b) => spec::Size { cpu: b.cpu.max(1), ram_mb: b.ram_mb.max(1024), disk_gb: b.disk_gb.max(1) },
                 None => spec::DEFAULT_SIZE,
             };
-            (m.volume, machine::REF.to_string(), spec::default_box(), size, "your saved machine".to_string())
+            (m.volume, machine::REF.to_string(), spec::default_box(), size, "your saved machine".to_string(), spec::home_volume())
         }
         None => {
             let src = boxes::wake(&c, boxes::must(&c, from.as_deref()).await?).await?;
@@ -844,7 +880,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> 
             let commit = commit_volume(&c, &root).await.inspect_err(|e| tk.fail(&short(e)))?;
             tk.ok(Some("one commit for every copy"));
             let size = spec::Size { cpu: src.cpu.max(1), ram_mb: src.ram_mb.max(1024), disk_gb: src.disk_gb.max(1) };
-            (root, commit, src.name.clone(), size, format!("{}'s disk", src.name))
+            (root, commit, src.name.clone(), size, format!("{}'s disk", src.name), src.home_volume())
         }
     };
     let names: Vec<String> = (1..=n).map(|i| format!("{base}-{i}")).filter(|x| !have.contains(x)).collect();
@@ -853,13 +889,13 @@ async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> 
         ui.note(&format!("{base}-1…{base}-{n} exist already"));
     }
     let results: Vec<Value> = futures_util::stream::iter(names.into_iter().map(|name| {
-        let (c, ui, vol, at, what) = (&c, &ui, &vol, &at, &what);
+        let (c, ui, vol, at, what, home) = (&c, &ui, &vol, &at, &what, &home);
         async move {
             let tk = ui.task(name.clone());
             tk.set(&format!("from {what}"));
             let t = Instant::now();
             let r = async {
-                let b = machine::boot_from(c, vol, at, &name, size, "scale").await?;
+                let b = machine::boot_from(c, vol, at, &name, size, home, "scale").await?;
                 tk.set("setting up");
                 setup::setup_box(c, &b, &tk).await?;
                 anyhow::Ok(b)
@@ -976,6 +1012,8 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
                     tk.set(&format!("reopening {} terminal sessions", before.1.len()));
                     let _ = exec::spawn(&c, &nb, &reopen_script(&before.1), Duration::from_secs(60)).await;
                 }
+                tk.set("reconnecting the link");
+                relink(g, &nb.name);
             }
         }
         anyhow::Ok((nb, live, before.1.len()))
@@ -1205,10 +1243,11 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         }
         LocalCmd::Cp { src, dst } => {
             let to = l::cp(&src, &dst).await?;
+            // stdout stays clean, like cp: `ptxp local cp … && sha256sum …` pipes.
             if j {
                 json(&json!({ "path": to }))?;
-            } else {
-                out(&format!("{to}\n"))?;
+            } else if !g.quiet {
+                eprintln!("{} {to}", ptxp_ui::paint(ptxp_ui::Tone::Accent, ptxp_ui::glyphs().ok));
             }
         }
         LocalCmd::Open { url } => l::open(&url).await?,
@@ -1334,6 +1373,8 @@ async fn save(g: &Global, name: Option<String>, list: bool) -> anyhow::Result<i3
         if let Err(e) = setup::setup_box(&c, &nb, &tk).await {
             tk.warn(&short(&e));
         }
+        // A new sandbox under the same name.
+        relink(g, &nb.name);
     }
     tk.ok(Some(&format!("{} · new boxes and scale start from it", s.version)));
     ui.finish();
@@ -1366,6 +1407,7 @@ async fn restore(g: &Global, version: &str, name: Option<String>, yes: bool) -> 
     if let Some(b) = &b {
         tk.set("setting up");
         let _ = setup::setup_box(&c, b, &tk).await;
+        relink(g, &b.name);
     }
     tk.ok(Some(&match &b {
         Some(b) => format!("{} is at {}; new boxes start from it", b.name, v.version),

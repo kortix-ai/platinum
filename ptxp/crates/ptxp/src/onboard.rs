@@ -173,7 +173,13 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
     let h = home();
     let window = opts.history.unwrap_or_default();
     let (found, repos) = std::thread::scope(|s| {
-        let scan = s.spawn(|| ptxp_move::scan::scan(&h, window));
+        let scan = s.spawn(|| {
+            let found = ptxp_move::scan::scan(&h, window);
+            // The `scan` event, as `ptxp scan` records it (the repos are timed apart).
+            let ms = t0.elapsed().as_millis() as u64;
+            ptxp_metrics::record(ptxp_metrics::Event::new("scan", ms, true).attr("files", found.iter().map(|f| f.files).sum::<u64>()).attr("kinds", found.len() as u64));
+            found
+        });
         let repos = if opts.no_repos { Vec::new() } else { repos_for(opts, &h) };
         (scan.join().unwrap_or_default(), repos)
     });

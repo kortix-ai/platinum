@@ -79,7 +79,12 @@ pub async fn attach(ctx: &Ctx, b: DevBox, opts: AttachOpts) -> anyhow::Result<i3
     if !opts.quiet {
         eprintln!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("⬡ {} · {session}", b.name)));
     }
-    let remote = ApiRemote { ctx, connect_timeout: if opts.from_hook { HOOK_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT } };
+    let remote = ApiRemote {
+        ctx,
+        connect_timeout: if opts.from_hook { HOOK_CONNECT_TIMEOUT } else { CONNECT_TIMEOUT },
+        via_link: Default::default(),
+        size: raw::size,
+    };
     let term = session::Term::stdio()?;
     session::run(&remote, b, &session, &opts, term, session::Tuning::default()).await
 }
@@ -123,10 +128,18 @@ pub fn session_name(tab: Option<&str>) -> String {
 /// `exec su - dev -c "tmux -u new-session -A -s <session> …"` (`-u`: UTF-8
 /// whatever the box's locale says).
 pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
+    init_line_via(session, cols, rows, false)
+}
+
+/// [`init_line`] for the platform's root shell (`su - dev`) or, over the
+/// link, the agent's shell that already runs as dev with a login
+/// environment (its login shell is `$SHELL`).
+pub fn init_line_via(session: &str, cols: u16, rows: u16, link: bool) -> String {
+    let login = if link { "\"$SHELL\" -lc" } else { "su - dev -c" };
     format!(
         "export TERM=xterm-256color; stty cols {cols} rows {rows} -echo -icanon -isig -ixon 2>/dev/null; \
          printf '\\033_ptxp;%s\\033\\\\' \"$(tty)\"; \
-         exec su - dev -c \"tmux -u new-session -A -s {session} \\; set -g status off \\; set -w window-size manual \\; resize-window -x {cols} -y {rows}\"\n"
+         exec {login} \"tmux -u new-session -A -s {session} \\; set -g status off \\; set -w window-size manual \\; resize-window -x {cols} -y {rows}\"\n"
     )
 }
 
@@ -187,13 +200,51 @@ pub async fn kill(ctx: &Ctx, b: &DevBox, session: &str) {
 struct ApiRemote<'a> {
     ctx: &'a Ctx,
     connect_timeout: Duration,
+    /// The last connect went over the link.
+    via_link: std::sync::atomic::AtomicBool,
+    size: fn() -> (u16, u16),
 }
 
+/// How long the link's terminal may take at all.
+const LINK_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Its head start over the platform's (it opens in ~150 ms from Berlin).
+const LINK_HEAD_START: Duration = Duration::from_millis(400);
+
 impl session::Remote for ApiRemote<'_> {
+    /// The link's terminal first; the platform's joins the race when the
+    /// link has not answered within [`LINK_HEAD_START`], and the first open
+    /// one wins (a link that is down or stale never costs more than that).
     async fn connect(&self, b: &DevBox) -> Result<ws::Ws, ApiError> {
+        use std::sync::atomic::Ordering;
         let url = sandbox::terminal_ws_url(self.ctx, b);
         let auth = format!("Bearer {}", self.ctx.client.token().expose());
-        ws::connect(&url, &[("authorization", auth.as_str())], self.connect_timeout).await
+        let hdr = [("authorization", auth.as_str())];
+        let api = ws::connect(&url, &hdr, self.connect_timeout);
+        if std::env::var("PT_LINK_TERM").as_deref() == Ok("0") || ws::LinkTerm::read(&b.name).is_none() {
+            self.via_link.store(false, Ordering::Relaxed);
+            return api.await;
+        }
+        let (cols, rows) = (self.size)();
+        let link = ws::connect_link_term(&b.name, cols, rows, LINK_CONNECT_TIMEOUT);
+        let head_start = tokio::time::sleep(LINK_HEAD_START);
+        tokio::pin!(link, api, head_start);
+        let (mut link_done, mut api_on) = (false, false);
+        loop {
+            tokio::select! {
+                l = &mut link, if !link_done => match l {
+                    Some(w) => {
+                        self.via_link.store(true, Ordering::Relaxed);
+                        return Ok(w);
+                    }
+                    None => link_done = true,
+                },
+                _ = &mut head_start, if !api_on => api_on = true,
+                a = &mut api, if api_on || link_done => {
+                    self.via_link.store(false, Ordering::Relaxed);
+                    return a;
+                }
+            }
+        }
     }
     async fn exec(&self, b: &DevBox, script: String) -> Option<String> {
         exec::exec(self.ctx, b, &script, EXEC_TIMEOUT).await.ok().filter(|r| r.ok()).map(|r| r.stdout)
@@ -204,6 +255,9 @@ impl session::Remote for ApiRemote<'_> {
             return Ok(cur);
         }
         boxes::wake(self.ctx, cur).await
+    }
+    fn via_link(&self) -> bool {
+        self.via_link.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn remember(&self, b: &DevBox) {
         cache::remember(b);
@@ -264,6 +318,18 @@ mod tests {
         assert!(o.starts_with(b"\x1b_ptxp;/dev/pts/7\x1b\\"), "{:?}", String::from_utf8_lossy(&o));
         let rest = String::from_utf8_lossy(&o[READY.len() + 12..]).to_string();
         assert_eq!(rest.trim(), "su:- dev -c tmux -u new-session -A -s tab-x \\; set -g status off \\; set -w window-size manual \\; resize-window -x 80 -y 24");
+    }
+
+    /// Over the link the shell is dev's already: the login shell, no su.
+    #[test]
+    fn the_link_init_line_runs_the_login_shell() {
+        let l = init_line_via("tab-x", 80, 24, true);
+        assert!(l.contains("exec \"$SHELL\" -lc \"tmux -u new-session -A -s tab-x") && !l.contains("su -"));
+        let stubbed = format!("stty() {{ :; }}; tty() {{ echo /dev/pts/7; }}; SHELL=echo; {}", l.replacen("exec ", "", 1));
+        let Ok(out) = std::process::Command::new("sh").arg("-c").arg(&stubbed).output() else { return };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let rest = String::from_utf8_lossy(&out.stdout[READY.len() + 12..]).to_string();
+        assert_eq!(rest.trim(), "-lc tmux -u new-session -A -s tab-x \\; set -g status off \\; set -w window-size manual \\; resize-window -x 80 -y 24");
     }
 
     #[test]
