@@ -40,7 +40,13 @@ on:
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
   # standalone push run and a deploy-gating run never share a group.
-  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
+  # Opening without admission can arrive after the label event. Its no-op run
+  # must never cancel the admitted checks for the same head.
+  group: >-
+    tests-${{ github.workflow }}-${{ github.ref }}-${{
+      (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||
+       (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&
+      github.run_id || 'checks' }}
   cancel-in-progress: true
 
 jobs:

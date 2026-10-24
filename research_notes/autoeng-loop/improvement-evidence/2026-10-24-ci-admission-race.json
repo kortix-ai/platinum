@@ -1,0 +1,1121 @@
+{
+  "schema": 1,
+  "capturedHead": "1bacaefd68b193c71c6dde15aa1ae83d208a002e",
+  "pr": 1930,
+  "firstAdmission": {
+    "head": "1bacaefd68b193c71c6dde15aa1ae83d208a002e",
+    "runs": [
+      {
+        "id": 40091656825,
+        "path": ".github/workflows/quality.yml",
+        "created": "2026-10-24T11:52:44Z",
+        "status": "completed",
+        "conclusion": "skipped",
+        "checkSuite": 108668825276,
+        "jobs": [
+          {
+            "id": 120865406906,
+            "name": "api-coverage",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865407360,
+            "name": "route-coverage",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865424695,
+            "name": "api-typecheck",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865426752,
+            "name": "nft-syntax",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865427303,
+            "name": "go-quality",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865428881,
+            "name": "sdk-py-typecheck",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865435302,
+            "name": "edge-typecheck",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865436245,
+            "name": "web",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          }
+        ]
+      },
+      {
+        "id": 40091656723,
+        "path": ".github/workflows/quality.yml",
+        "created": "2026-10-24T11:52:44Z",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "checkSuite": 108668825018,
+        "jobs": [
+          {
+            "id": 120865402302,
+            "name": "web",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402426,
+            "name": "api-typecheck",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402465,
+            "name": "go-quality (hosts/pt-ka)",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402467,
+            "name": "sdk-py-typecheck",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402498,
+            "name": "route-coverage",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402508,
+            "name": "go-quality (hosts/host-agent)",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402518,
+            "name": "edge-typecheck",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402540,
+            "name": "go-quality (hosts/invm-agent)",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402569,
+            "name": "api-coverage",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          },
+          {
+            "id": 120865402581,
+            "name": "nft-syntax",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "steps": []
+          }
+        ]
+      },
+      {
+        "id": 40091656841,
+        "path": ".github/workflows/secret-scan.yml",
+        "created": "2026-10-24T11:52:44Z",
+        "status": "completed",
+        "conclusion": "success",
+        "checkSuite": 108668825344,
+        "jobs": [
+          {
+            "id": 120865402712,
+            "name": "gitleaks",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Install gitleaks (pinned + checksum-verified)",
+                "success"
+              ],
+              [
+                "Scan working tree for secrets",
+                "success"
+              ],
+              [
+                "Scan the COMMITS this change introduces",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Secret-gate behaviour tests",
+                "success"
+              ],
+              [
+                "Env profiles are ciphertext-only",
+                "success"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": 40091656644,
+        "path": ".github/workflows/secret-scan.yml",
+        "created": "2026-10-24T11:52:44Z",
+        "status": "completed",
+        "conclusion": "skipped",
+        "checkSuite": 108668824773,
+        "jobs": [
+          {
+            "id": 120865402774,
+            "name": "gitleaks",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          }
+        ]
+      },
+      {
+        "id": 40091656855,
+        "path": ".github/workflows/tests.yml",
+        "created": "2026-10-24T11:52:44Z",
+        "status": "in_progress",
+        "conclusion": null,
+        "checkSuite": 108668825397,
+        "jobs": [
+          {
+            "id": 120865403036,
+            "name": "edge",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "apps/edge tests",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403179,
+            "name": "test-guards",
+            "status": "in_progress",
+            "conclusion": null,
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "no committed focused tests (.only)",
+                "success"
+              ],
+              [
+                "CI runner lifecycle",
+                "success"
+              ],
+              [
+                "Independent CI expiration guards",
+                "success"
+              ],
+              [
+                "Giga benchmark evidence guards",
+                null
+              ],
+              [
+                "Paired evaluator honesty guards",
+                null
+              ],
+              [
+                "host deployment guards",
+                null
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                null
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                null
+              ],
+              [
+                "Complete runner",
+                null
+              ]
+            ]
+          },
+          {
+            "id": 120865403185,
+            "name": "api-int",
+            "status": "in_progress",
+            "conclusion": null,
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Initialize containers",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "install",
+                "success"
+              ],
+              [
+                "migrate the test DB",
+                "success"
+              ],
+              [
+                "Start MinIO (a real S3 for the suites that write object storage)",
+                "success"
+              ],
+              [
+                "apps/api integration tests (*.int.test.ts)",
+                null
+              ],
+              [
+                "upload test log",
+                null
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                null
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                null
+              ],
+              [
+                "Stop containers",
+                null
+              ],
+              [
+                "Complete runner",
+                null
+              ]
+            ]
+          },
+          {
+            "id": 120865403197,
+            "name": "web-unit",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "apps/web unit tests",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403218,
+            "name": "go (hosts/pt-ka)",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run actions/setup-go@v5",
+                "success"
+              ],
+              [
+                "Build real ext4 test helper",
+                "skipped"
+              ],
+              [
+                "build + test (hosts/pt-ka)",
+                "success"
+              ],
+              [
+                "cas clone tests on a reflink filesystem",
+                "skipped"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run actions/setup-go@v5",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403221,
+            "name": "infra-sh",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "infra shell suites",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403227,
+            "name": "go (hosts/invm-agent)",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run actions/setup-go@v5",
+                "success"
+              ],
+              [
+                "Build real ext4 test helper",
+                "skipped"
+              ],
+              [
+                "build + test (hosts/invm-agent)",
+                "success"
+              ],
+              [
+                "cas clone tests on a reflink filesystem",
+                "skipped"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run actions/setup-go@v5",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403230,
+            "name": "sdk",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Run actions/setup-python@v5",
+                "success"
+              ],
+              [
+                "sdk-ts unit tests",
+                "success"
+              ],
+              [
+                "sdk-py unit tests",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run actions/setup-python@v5",
+                "success"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403237,
+            "name": "api-unit",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "apps/api unit tests (no DB)",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403299,
+            "name": "cli",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "build sdk-ts",
+                "success"
+              ],
+              [
+                "install mcp",
+                "success"
+              ],
+              [
+                "cli unit tests",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403303,
+            "name": "mcp",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "build sdk-ts",
+                "success"
+              ],
+              [
+                "mcp unit tests",
+                "success"
+              ],
+              [
+                "upload test log",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403319,
+            "name": "native-runtime",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Native HTTP calibration in the isolated CI runtime",
+                "success"
+              ],
+              [
+                "upload calibration failure evidence",
+                "skipped"
+              ],
+              [
+                "Post Run oven-sh/setup-bun@v2",
+                "success"
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Complete runner",
+                "success"
+              ],
+              [
+                "Complete job",
+                "success"
+              ]
+            ]
+          },
+          {
+            "id": 120865403355,
+            "name": "go (hosts/host-agent)",
+            "status": "in_progress",
+            "conclusion": null,
+            "steps": [
+              [
+                "Set up job",
+                "success"
+              ],
+              [
+                "Set up runner",
+                "success"
+              ],
+              [
+                "Run actions/checkout@v4",
+                "success"
+              ],
+              [
+                "Run actions/setup-go@v5",
+                "success"
+              ],
+              [
+                "Build real ext4 test helper",
+                "success"
+              ],
+              [
+                "build + test (hosts/host-agent)",
+                null
+              ],
+              [
+                "cas clone tests on a reflink filesystem",
+                null
+              ],
+              [
+                "upload test log",
+                null
+              ],
+              [
+                "Post Run actions/setup-go@v5",
+                null
+              ],
+              [
+                "Post Run actions/checkout@v4",
+                null
+              ],
+              [
+                "Complete runner",
+                null
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "id": 40091656649,
+        "path": ".github/workflows/tests.yml",
+        "created": "2026-10-24T11:52:44Z",
+        "status": "completed",
+        "conclusion": "skipped",
+        "checkSuite": 108668824754,
+        "jobs": [
+          {
+            "id": 120865402926,
+            "name": "native-runtime",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865403098,
+            "name": "cli",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865403173,
+            "name": "api-int",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865420239,
+            "name": "web-unit",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865420443,
+            "name": "test-guards",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865420898,
+            "name": "sdk",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865421496,
+            "name": "mcp",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865426372,
+            "name": "api-unit",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865430216,
+            "name": "edge",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865431872,
+            "name": "go",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          },
+          {
+            "id": 120865434156,
+            "name": "infra-sh",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": []
+          }
+        ]
+      }
+    ],
+    "labelEvents": [
+      {
+        "id": 34126417399,
+        "event": "labeled",
+        "at": "2026-10-24T11:52:42Z",
+        "label": "ready-for-test"
+      }
+    ]
+  },
+  "testsRun": {
+    "id": 40091656855,
+    "head": "1bacaefd68b193c71c6dde15aa1ae83d208a002e",
+    "conclusion": "success",
+    "jobs": [
+      {
+        "id": 120865403036,
+        "name": "edge",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403179,
+        "name": "test-guards",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403185,
+        "name": "api-int",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403197,
+        "name": "web-unit",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403218,
+        "name": "go (hosts/pt-ka)",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403221,
+        "name": "infra-sh",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403227,
+        "name": "go (hosts/invm-agent)",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403230,
+        "name": "sdk",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403237,
+        "name": "api-unit",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403299,
+        "name": "cli",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403303,
+        "name": "mcp",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403319,
+        "name": "native-runtime",
+        "conclusion": "success"
+      },
+      {
+        "id": 120865403355,
+        "name": "go (hosts/host-agent)",
+        "conclusion": "success"
+      }
+    ]
+  },
+  "failure": "Late unadmitted opened event used same concurrency group and cancelled the labelled quality run before any steps executed. No quality authority for this head.",
+  "repair": "Only an opened payload without ready-for-test admission receives its unique run ID; admitted, unlabel-stop, draft-stop and synchronize semantics unchanged.",
+  "noFailedShaRerun": true,
+  "noCancelledRunIgnored": true,
+  "followUp": "New source and first-admission PR required, not a label toggle or same-SHA rerun."
+}

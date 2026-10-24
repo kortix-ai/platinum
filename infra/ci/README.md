@@ -234,6 +234,12 @@ promotion waits on that exact run. Measured 2026-10-02: 5046755d's
 quality-only pipeline ran 13.4 min while d1153acd, pushed a minute later,
 waited behind it.
 
+`expr.ts` supports the label wildcard projection and `contains` used by the
+workflow concurrency groups. Unadmitted opening events get a unique group;
+admission, synchronization and explicit stop events retain their shared group.
+Unsupported calls or trailing expression input fail rather than silently
+collapsing distinct runs onto a partial group name.
+
 ## One deployment per promotion
 
 A promotion fast-forwards the lane branch and also dispatches deploy-cp for that

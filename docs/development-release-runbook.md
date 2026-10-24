@@ -96,13 +96,16 @@ Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 ### Platinum CI execution
 
 Native GitHub Actions currently execute the workflow YAML. The `CI_RUNNER_*`
-repository variables select the runner classes. The retired Platinum controller
-is not a prerequisite for PR checks; do not restart it to replace missing
-GitHub Actions results.
+repository variables select the runner classes. The currently inactive Platinum
+controller is not a prerequisite for PR checks; do not restart it to replace
+missing GitHub Actions results.
 
 Add `ready-for-test` to a non-draft PR for its first admission. Further pushes
 run checks while that label remains. Preserve a failed run and repair the
 source on a new SHA; do not toggle labels or rerun a failed SHA to obtain green.
+Unadmitted opening events have isolated concurrency and cannot cancel admitted
+checks. Empty guarded runs are not passing tests; the admitted workflows must
+finish green for the exact head.
 
 PR checks and main deployment gates are separate executions. `tests.yml` has no
 standalone main-push trigger: the deployment workflows call its blocking suite.
