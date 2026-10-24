@@ -24,8 +24,10 @@
 import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
+import { sql as sqlExpr } from 'drizzle-orm';
+import { db } from './db/client';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { purgeSoftDeletedSandboxes, PURGE_DAYS, PURGE_DAYS_SYSTEM_DESTROYED } from './reconciler';
+import { purgeSoftDeletedSandboxes } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', tplId = '', hostId = '';
@@ -110,8 +112,6 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
   dbTest('the extension is BOUNDED — at 91 days the exempted row purges too', async () => {
     // "Exempt it" and "keep it for ever" are different things, and only one of
     // them is a fix. The window is 3x the ordinary retention and then it ends.
-    expect(PURGE_DAYS).toBe(30);
-    expect(PURGE_DAYS_SYSTEM_DESTROYED).toBe(90);
     const id = await tombstoned({ ageDays: 91, cause: 'reconcile: stuck starting, guest dead' });
     await purgeSoftDeletedSandboxes();
     expect(await alive(id), 'the bound is a bound').toBe(false);
@@ -220,6 +220,114 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
     expect(hardDeletes.length).toBe(1);
     expect(hardDeletes[0].org_id).toBe(orgId);
     expect(hardDeletes[0].backup_s3_key).toBe(`prod/backups/${parent}.tar.zst`);
+  });
+
+  dbTest('native 30/90-day cutoffs are strict and restored rows keep their billing floor and deletion history', async () => {
+    const variants = [
+      { name: 'ordinary', days: 30, state: 'stopped', system: false, generation: null },
+      { name: 'system-backup', days: 90, state: 'failed-start', system: true, generation: null },
+      { name: 'archived-error', days: 30, state: 'archived', system: true, generation: null },
+      { name: 'incomplete-generation', days: 30, state: 'failed-start', system: true, generation: false },
+      { name: 'complete-generation', days: 90, state: 'failed-start', system: true, generation: true },
+    ] as const;
+    const cases: Array<{ id: string; days: number; offsetUs: number; purges: boolean }> = [];
+    for (const variant of variants) {
+      for (const offsetUs of [-1, 0, 1]) {
+        const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId }, { state: variant.state });
+        made.push(id);
+        const generation = variant.generation !== null;
+        await pg!`UPDATE sandboxes
+                     SET backup_s3_key = ${generation ? null : `native-boundary/${id}/backup`},
+                         backup_state = ${generation ? null : 'completed'},
+                         error_message = ${variant.system ? `native-boundary:${variant.name}` : null},
+                         snap_refs_descriptor_key = ${generation ? `native-boundary/${id}/resume-v2.json` : null},
+                         snap_refs_generation = ${generation ? 'native-boundary-generation' : null},
+                         snap_refs_bucket = ${generation ? 'native-boundary-fixture' : null},
+                         snap_refs_rootfs_key = ${generation ? `native-boundary/${id}/rootfs` : null},
+                         snap_refs_mem_key = ${generation ? `native-boundary/${id}/memory` : null},
+                         snap_refs_sidecar_key = ${generation ? `native-boundary/${id}/sidecar` : null},
+                         snap_refs_sidecar_size = ${generation ? (variant.generation ? 1 : 0) : null}
+                   WHERE id = ${id}`;
+        cases.push({ id, days: variant.days, offsetUs, purges: offsetUs < 0 });
+      }
+    }
+    const restored = await makeSandbox(pg!, { orgId, templateId: tplId, hostId }, { state: 'stopped' });
+    made.push(restored);
+    const owned = new Set([...cases.map(row => row.id), restored]);
+    const rollback = new Error('roll back native-boundary fixture regardless of assertion outcome');
+    try {
+      await db.transaction(async tx => {
+        // One real transaction keeps NOW() identical across fixture edges and
+        // the production export. No copied eligibility SQL or client Date clock.
+        for (const row of cases) {
+          await tx.execute(sqlExpr`UPDATE sandboxes
+             SET deleted_at = NOW() - make_interval(days => ${row.days})
+                              + ${row.offsetUs} * INTERVAL '1 microsecond',
+                 state = 'deleted'
+           WHERE id = ${row.id}`);
+        }
+        await tx.execute(sqlExpr`UPDATE sandboxes
+           SET deleted_at = NOW() - INTERVAL '91 days', state = 'deleted'
+         WHERE id = ${restored}`);
+        const [clock] = await tx.execute(sqlExpr`SELECT to_jsonb(NOW()) AS native_now`) as any[];
+        await tx.execute(sqlExpr`UPDATE sandboxes
+           SET deleted_at = NULL, state = 'stopped' WHERE id = ${restored}`);
+        const before = (await tx.execute(sqlExpr`
+          SELECT to_jsonb(s) AS data FROM sandboxes s WHERE org_id = ${orgId}`) as any[])
+          .map(row => row.data).filter(row => owned.has(row.id));
+        expect(before.find(row => row.id === restored).billable_since).toBe(clock.native_now);
+        const softBefore = (await tx.execute(sqlExpr`
+          SELECT to_jsonb(d) AS data FROM sandbox_deletions d
+           WHERE org_id = ${orgId} AND NOT hard_deleted ORDER BY id`) as any[])
+          .map(row => row.data).filter(row => owned.has(row.sandbox_id));
+
+        const dbAny = db as any;
+        const originalExecute = dbAny.execute;
+        const returned = new Set<string>();
+        try {
+          // Route the unmodified export to this real transaction, not a mock
+          // result. Restore the shared handle even when the purge/assertion fails.
+          dbAny.execute = async (query: Parameters<typeof tx.execute>[0]) => {
+            const result = await tx.execute(query);
+            for (const row of result as any[]) {
+              if (typeof row.id === 'string' && owned.has(row.id)) returned.add(row.id);
+            }
+            return result;
+          };
+          await purgeSoftDeletedSandboxes();
+        } finally {
+          dbAny.execute = originalExecute;
+        }
+        const expectedDeleted = new Set(cases.filter(row => row.purges).map(row => row.id));
+        expect(returned).toEqual(expectedDeleted);
+        const after = (await tx.execute(sqlExpr`
+          SELECT to_jsonb(s) AS data FROM sandboxes s WHERE org_id = ${orgId}`) as any[])
+          .map(row => row.data).filter(row => owned.has(row.id));
+        expect(new Map(after.map(row => [row.id, row])))
+          .toEqual(new Map(before.filter(row => !expectedDeleted.has(row.id)).map(row => [row.id, row])));
+        const softAfter = (await tx.execute(sqlExpr`
+          SELECT to_jsonb(d) AS data FROM sandbox_deletions d
+           WHERE org_id = ${orgId} AND NOT hard_deleted ORDER BY id`) as any[])
+          .map(row => row.data).filter(row => owned.has(row.sandbox_id));
+        expect(softBefore).toHaveLength(cases.length + 1);
+        expect(softAfter).toEqual(softBefore);
+        const hard = (await tx.execute(sqlExpr`
+          SELECT to_jsonb(d) AS data FROM sandbox_deletions d
+           WHERE org_id = ${orgId} AND hard_deleted`) as any[])
+          .map(row => row.data).filter(row => owned.has(row.sandbox_id));
+        expect(new Set(hard.map(row => row.sandbox_id))).toEqual(expectedDeleted);
+        expect(hard).toHaveLength(expectedDeleted.size);
+        for (const event of hard) {
+          const original = before.find(row => row.id === event.sandbox_id);
+          for (const key of ['deleted_at', 'backup_s3_key', 'archive_s3_key', 'snap_refs_bucket', 'snap_refs_descriptor_key']) {
+            expect(event[key], `${event.sandbox_id}:${key}`).toEqual(original[key]);
+          }
+        }
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) throw error;
+    }
   });
 
 });
