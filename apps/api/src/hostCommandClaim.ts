@@ -70,7 +70,9 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        LIMIT GREATEST(0, ${ARCHIVE_CLAIM_INFLIGHT_PER_HOST} - (SELECT n FROM archive_held))
     ), picked AS (
       SELECT hc.id FROM ${hostCommands} hc
-       WHERE hc.id IN (SELECT id FROM runnable)
+       -- Keep this row-locking scan host-local even when runnable is materialized.
+       WHERE hc.host_id = ${hostId}
+         AND hc.id IN (SELECT id FROM runnable)
          AND (hc.op <> 'sandbox.archive' OR hc.id IN (SELECT id FROM archive_next))
          -- Restated on the row itself: runnable is read from the snapshot, and
          -- only these predicates are rechecked once the row lock is taken, so
