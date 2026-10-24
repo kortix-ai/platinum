@@ -199,19 +199,31 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
             let tmp = format!("{}-m{}", spec::sandbox_name(&b.name), ptxp_api::util::rand_hex(2));
             let (root_spec, home) = (json!({ "volume": name }), b.home_volume());
             let (made, tagged) = tokio::join!(boot_on_as(ctx, &b.name, &tmp, size, &root_spec, &home, "machine"), tag(ctx, &seg, &tag_name, &head));
-            let nb = match made.and_then(|nb| tagged.map(|_| nb)) {
-                Ok(nb) => nb,
-                Err(e) => {
-                    // The old box is untouched: back as it was; the machine stays
-                    // (it holds the save) for the next try.
+            let nb = match (made, tagged) {
+                (Ok(nb), Ok(_)) => nb,
+                (made, tagged) => {
+                    // A box that booted while the tag failed must not stay
+                    // running (and billing) under its temporary name: the next
+                    // save would find it. The machine volume stays (no
+                    // delete_with_sandbox): it holds the save for the next try.
+                    if let Ok(nb) = &made {
+                        let _ = boxes::delete(ctx, nb).await;
+                    }
+                    // The old box is untouched: back as it was.
                     if was_running {
                         let _ = boxes::wake(ctx, b.clone()).await;
                     }
-                    return Err(e);
+                    return Err(made.err().or(tagged.err()).unwrap_or_else(|| anyhow::anyhow!("the save did not finish")));
                 }
             };
             span.phase("boot");
-            boxes::delete(ctx, b).await?;
+            if let Err(e) = boxes::delete(ctx, b).await {
+                // Saved, and the box runs on the machine; only the old one is left over.
+                ptxp_api::cache::remember(&nb);
+                return Err(CliError::new(format!("saved, and {} runs on your machine as {}; the old box could not be removed: {}", b.name, nb.sandbox_name, e.human()))
+                    .hint(format!("ptxp status, then remove the stopped {} in the dashboard", b.sandbox_name))
+                    .into());
+            }
             span.phase("delete");
             tokio::join!(rename(ctx, &nb), record(ctx, &name, &tag_name, &nb.name));
             span.phase("rename");

@@ -97,6 +97,86 @@ fn decode(v: &Value) -> anyhow::Result<(Vec<u8>, Option<u32>)> {
     Ok((b, v.get("mode").and_then(Value::as_u64).map(|m| m as u32)))
 }
 
+/// An answer from a computer whose ptxp predates the chunked ops.
+fn unknown_op(e: &anyhow::Error) -> bool {
+    e.to_string().contains("does not know that request")
+}
+
+fn part_id() -> String {
+    ptxp_api::util::rand_hex(8)
+}
+
+/// Box → computer in [`super::protocol::CHUNK`]s. None when the computer
+/// takes only whole files.
+async fn push_chunked(src: &str, to: &str, name: &str, size: u64, mode: u32) -> anyhow::Result<Option<Copied>> {
+    use std::os::unix::fs::FileExt;
+    if size > super::protocol::MAX_CHUNKED {
+        return Err(cli(format!("{src} is over 8 GB: put it on your home volume instead")));
+    }
+    let f = std::fs::File::open(src).with_context(|| src.to_string())?;
+    let part = part_id();
+    let mut off = 0u64;
+    let mut shown = to.to_string();
+    let mut buf = vec![0u8; super::protocol::CHUNK];
+    loop {
+        let n = (size - off).min(buf.len() as u64) as usize;
+        f.read_exact_at(&mut buf[..n], off).with_context(|| src.to_string())?;
+        let done = off + n as u64 >= size;
+        let r = call(Op::FsWriteAt, json!({ "path": to, "name": name, "part": part, "offset": off, "b64": B64.encode(&buf[..n]), "done": done, "mode": mode })).await;
+        let r = match r {
+            Err(e) if off == 0 && unknown_op(&e) => return Ok(None),
+            r => r?,
+        };
+        if let Some(s) = r.get("shown").and_then(Value::as_str) {
+            shown = s.to_string();
+        }
+        off += n as u64;
+        if done {
+            return Ok(Some(Copied { path: format!("mac:{shown}"), bytes: size }));
+        }
+    }
+}
+
+/// Computer → box in chunks into a part file, renamed at the end. None when
+/// the computer serves only whole files (or the file is small: one request).
+async fn pull_chunked(from: &str, out: &Path) -> anyhow::Result<Option<u64>> {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    let first = match call(Op::FsReadAt, json!({ "path": from, "offset": 0, "len": super::protocol::CHUNK })).await {
+        Err(e) if unknown_op(&e) => return Ok(None),
+        r => r?,
+    };
+    let size = first.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let mode = first.get("mode").and_then(Value::as_u64).map(|m| m as u32).unwrap_or(0o644) & 0o777;
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = out.with_file_name(format!(".{}.ptxp-part-{}", out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), part_id()));
+    let r = async {
+        let f = std::fs::File::create(&tmp).with_context(|| tmp.display().to_string())?;
+        let (mut chunk, _) = decode(&first)?;
+        let mut off = 0u64;
+        loop {
+            f.write_all_at(&chunk, off)?;
+            off += chunk.len() as u64;
+            if off >= size || chunk.is_empty() {
+                break;
+            }
+            chunk = decode(&call(Op::FsReadAt, json!({ "path": from, "offset": off, "len": super::protocol::CHUNK })).await?)?.0;
+        }
+        if off != size {
+            return Err(cli(format!("{from} changed while it was copied")));
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&tmp, out)?;
+        anyhow::Ok(size)
+    }
+    .await;
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r.map(Some)
+}
+
 pub async fn cat(path: &str) -> anyhow::Result<Vec<u8>> {
     Ok(decode(&call(Op::FsRead, json!({ "path": remote(path) })).await?)?.0)
 }
@@ -105,15 +185,31 @@ fn base_name(p: &str) -> String {
     Path::new(p.trim_end_matches('/')).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// What a copy wrote: the path (`mac:~/…` on the computer), as a person
+/// reads it, and its size.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Copied {
+    pub path: String,
+    pub bytes: u64,
+}
+
 /// One side `mac:PATH`, the other a box path; a directory destination
-/// keeps the source's name. The path written.
-pub async fn cp(src: &str, dst: &str) -> anyhow::Result<String> {
+/// keeps the source's name.
+pub async fn cp(src: &str, dst: &str) -> anyhow::Result<Copied> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     match (mac_path(src), mac_path(dst)) {
         (Some(from), None) => {
             let from = remote(from);
-            let (data, mode) = decode(&call(Op::FsRead, json!({ "path": from })).await?)?;
             let mut out = std::path::absolute(dst)?;
+            if out.is_dir() || dst.ends_with('/') {
+                out.push(base_name(from));
+            }
+            if let Some(n) = pull_chunked(from, &out).await? {
+                let here = std::env::current_dir().ok();
+                let shown = here.as_deref().and_then(|h| out.strip_prefix(h).ok()).map(|r| r.display().to_string()).unwrap_or_else(|| out.display().to_string());
+                return Ok(Copied { path: shown, bytes: n });
+            }
+            let (data, mode) = decode(&call(Op::FsRead, json!({ "path": from })).await?)?;
             if out.is_dir() || dst.ends_with('/') {
                 out.push(base_name(from));
             }
@@ -130,26 +226,34 @@ pub async fn cp(src: &str, dst: &str) -> anyhow::Result<String> {
                 .with_context(|| out.display().to_string())?;
             std::io::Write::write_all(&mut f, &data)?;
             f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            Ok(out.display().to_string())
+            let here = std::env::current_dir().ok();
+            let shown = here.as_deref().and_then(|h| out.strip_prefix(h).ok()).map(|r| r.display().to_string()).unwrap_or_else(|| out.display().to_string());
+            Ok(Copied { path: shown, bytes: data.len() as u64 })
         }
         (None, Some(to)) => {
             let md = std::fs::metadata(src).with_context(|| src.to_string())?;
             if md.is_dir() {
                 return Err(cli(format!("{src} is a directory: copy files one at a time, or put folders on your home volume")));
             }
-            if md.len() > super::answer::MAX_READ {
-                return Err(cli(format!("{src} is over 100 MB: put it on your home volume instead")));
-            }
-            let data = std::fs::read(src)?;
             let name = base_name(src);
             let mut to = remote(to).to_string();
             if to.ends_with('/') {
                 to.push_str(&name);
             }
+            if md.len() > super::protocol::CHUNK as u64 {
+                if let Some(c) = push_chunked(src, &to, &name, md.len(), md.permissions().mode() & 0o777).await? {
+                    return Ok(c);
+                }
+            }
+            if md.len() > super::answer::MAX_READ {
+                return Err(cli(format!("{src} is over 100 MB and this computer's ptxp copies it whole: update ptxp there")));
+            }
+            let data = std::fs::read(src)?;
             let r =
                 call(Op::FsWrite, json!({ "path": to, "b64": B64.encode(&data), "mode": md.permissions().mode() & 0o777, "name": name }))
                     .await?;
-            Ok(format!("mac:{}", r.get("path").and_then(Value::as_str).unwrap_or(&to)))
+            let shown = r.get("shown").or_else(|| r.get("path")).and_then(Value::as_str).unwrap_or(&to).to_string();
+            Ok(Copied { path: format!("mac:{shown}"), bytes: data.len() as u64 })
         }
         _ => Err(anyhow::Error::new(
             CliError::new("one side must be mac:PATH, the other a path on this box")

@@ -498,6 +498,49 @@ fn paint_rows(cells: &[Vec<Cell>], frame: u32, glints: bool, caps: &Caps) -> Vec
         .collect()
 }
 
+/// The installer's copy of the band (`ptxp/install.sh` cannot run this
+/// code before it has downloaded it): [`INSTALLER_W`] columns, the
+/// condensing frames then a calm loop, as plain text install.sh plays.
+/// One visual language: a test keeps the copy in install.sh equal to this.
+pub const INSTALLER_W: usize = 79;
+pub const INSTALLER_FRAMES: u32 = CONDENSE + 24;
+
+/// `I <letter> <r;g;b> <x256> <bold>` per ink (dark terminals), then per
+/// frame and row `F <cells>\t<ink letters>` (`.` no ink), and the frozen
+/// last frame as `S` rows. Cells are one byte each, the glyphs of
+/// [`ascii`] (`#` is `█`, `o` is `•`, …): awk's `substr` counts bytes in
+/// mawk and macOS awk, so the installer maps them back. Rows end at their
+/// last visible cell.
+pub fn installer_frames() -> String {
+    let mut inks: Vec<Ink> = Vec::new();
+    let mut rows = Vec::new();
+    let last_frame = INSTALLER_FRAMES - 1;
+    let frames = (0..INSTALLER_FRAMES).map(|f| ('F', f, field(f, INSTALLER_W), true)).chain(std::iter::once(('S', last_frame, still(last_frame, INSTALLER_W), false)));
+    for (tag, f, cells, glints) in frames {
+        for (y, row) in cells.iter().enumerate() {
+            let last = row.iter().rposition(|c| c.layer != Layer::Empty).map_or(0, |i| i + 1);
+            let (mut chars, mut ink) = (String::new(), String::new());
+            for (x, cell) in row[..last].iter().enumerate() {
+                chars.push(ascii(cell.ch));
+                match ink_of(cell, x, y, f, glints, &DARK) {
+                    None => ink.push('.'),
+                    Some(i) => {
+                        let at = inks.iter().position(|k| *k == i).unwrap_or_else(|| {
+                            inks.push(i);
+                            inks.len() - 1
+                        });
+                        ink.push((b'a' + at as u8) as char);
+                    }
+                }
+            }
+            rows.push(format!("{tag} {chars}\t{ink}"));
+        }
+    }
+    let mut out: Vec<String> = inks.iter().enumerate().map(|(i, k)| format!("I {} {};{};{} {} {}", (b'a' + i as u8) as char, k.rgb.0, k.rgb.1, k.rgb.2, k.x256, k.bold as u8)).collect();
+    out.extend(rows);
+    out.join("\n") + "\n"
+}
+
 /// One frame as `BAND_H` printable rows (SGR per tone run, RESET at the end).
 pub fn rows(frame: u32, width: usize, caps: &Caps) -> Vec<String> {
     paint_rows(&field(frame, width), frame, true, caps)

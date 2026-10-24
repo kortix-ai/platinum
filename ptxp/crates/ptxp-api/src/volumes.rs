@@ -65,6 +65,9 @@ pub struct VolumeData {
     pub sync_mode: Option<String>,
     #[serde(default)]
     pub live_mounts: u64,
+    /// Where it lives: boxes that mount it are placed there.
+    #[serde(default)]
+    pub region: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -423,6 +426,7 @@ impl Volume {
         let (mut t_hash, mut t_plan, mut t_blocks, mut t_commit) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let ranges = batches(&files);
         let n_batches = ranges.len();
+        let gone: Mutex<HashSet<usize>> = Mutex::new(HashSet::new());
 
         for (i, range) in ranges.into_iter().enumerate() {
             let t0 = Instant::now();
@@ -442,26 +446,41 @@ impl Volume {
                 let _ = tokio::task::spawn_blocking(move || c.save(&p)).await;
             }
             t_hash += t0.elapsed();
-
-            // Where each block's bytes live, so a missing sha can be read back.
-            let mut where_: HashMap<String, (usize, u64, usize)> = HashMap::new();
-            let mut plan_files = Vec::with_capacity(n);
-            for (k, blocks) in hashes.iter().enumerate() {
-                let idx = range.start + k;
-                let f = &files[idx];
-                for (b, sha) in blocks.iter().enumerate() {
-                    let off = (b * BLOCK_SIZE) as u64;
-                    where_.entry(sha.clone()).or_insert((idx, off, ((f.size - off) as usize).min(BLOCK_SIZE)));
+            for (k, h) in hashes.iter().enumerate() {
+                if h.is_none() {
+                    gone.lock().unwrap_or_else(|e| e.into_inner()).insert(range.start + k);
                 }
-                plan_files.push(serde_json::json!({ "path": f.dst, "size": f.size, "mode": f.mode, "mtime": f.mtime_ms, "blocks": blocks }));
             }
-            let plan_body = serde_json::json!({
-                "overwrite": opts.overwrite,
-                "files": plan_files,
-                "dirs": if i == 0 { up.dirs.clone() } else { Vec::new() },
-            });
-            drop(hashes);
-            let where_ = Arc::new(where_);
+
+            // The plan without the files that vanished; where each block's
+            // bytes live, so a missing sha can be read back.
+            let build = |gone: &HashSet<usize>| {
+                let mut where_: HashMap<String, (usize, u64, usize)> = HashMap::new();
+                let mut plan_files = Vec::with_capacity(n);
+                for (k, blocks) in hashes.iter().enumerate() {
+                    let idx = range.start + k;
+                    let Some(blocks) = blocks.as_ref().filter(|_| !gone.contains(&idx)) else { continue };
+                    let f = &files[idx];
+                    for (b, sha) in blocks.iter().enumerate() {
+                        let off = (b * BLOCK_SIZE) as u64;
+                        where_.entry(sha.clone()).or_insert((idx, off, ((f.size - off) as usize).min(BLOCK_SIZE)));
+                    }
+                    plan_files.push(serde_json::json!({ "path": f.dst, "size": f.size, "mode": f.mode, "mtime": f.mtime_ms, "blocks": blocks }));
+                }
+                let body = serde_json::json!({
+                    "overwrite": opts.overwrite,
+                    "files": plan_files,
+                    "dirs": if i == 0 { up.dirs.clone() } else { Vec::new() },
+                });
+                (body, Arc::new(where_))
+            };
+            let mut gone_at = gone.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let (mut plan_body, mut where_) = build(&gone.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut replans = 0u32;
+            // Everything in this batch vanished: nothing to plan.
+            if plan_body["files"].as_array().is_some_and(|f| f.is_empty()) && (i > 0 || up.dirs.is_empty()) {
+                continue;
+            }
 
             let mut left = usize::MAX;
             let mut stale = 0u32;
@@ -489,7 +508,7 @@ impl Volume {
 
                 let attempt: Result<CommitResult> = async {
                     let tb = Instant::now();
-                    self.put_blocks(&base, &upload_id, &missing, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, sink).await?;
+                    self.put_blocks(&base, &upload_id, &missing, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, &gone, sink).await?;
                     t_blocks += tb.elapsed();
                     let tc = Instant::now();
                     let mut resent = 0;
@@ -513,7 +532,7 @@ impl Volume {
                                     break Err(e);
                                 }
                                 resent += 1;
-                                self.put_blocks(&base, &upload_id, &again, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, sink).await?;
+                                self.put_blocks(&base, &upload_id, &again, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, &gone, sink).await?;
                             }
                             Err(e) => break Err(e),
                         }
@@ -533,6 +552,15 @@ impl Volume {
                         if !released {
                             self.cancel_upload(&upload_id).await;
                         }
+                        // A file vanished while its blocks went up: plan again without it.
+                        let now_gone = gone.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        if now_gone > gone_at && replans < 8 {
+                            replans += 1;
+                            gone_at = now_gone;
+                            (plan_body, where_) = build(&gone.lock().unwrap_or_else(|e| e.into_inner()));
+                            left = usize::MAX;
+                            continue;
+                        }
                         // A gateway restart loses the plan: plan again (stored
                         // blocks are not sent twice) while each plan has less
                         // left than the one before, and three times without.
@@ -549,7 +577,11 @@ impl Volume {
         span.attr("wire_bytes", wire_bytes).attr("deflated", wire.deflated.load(Ordering::Relaxed));
         let head = commits.last().map(|c| c.head_commit_id.clone()).unwrap_or_default();
         let ms = |d: Duration| d.as_millis() as u64;
+        let mut vanished: Vec<String> = gone.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|i| files[i].dst.clone()).collect();
+        vanished.sort();
+        span.attr("vanished", vanished.len() as u64);
         Ok(UploadResult {
+            vanished,
             files: planned_files,
             skipped: planned_files - files.len(),
             uploaded_blocks: sent_blocks.load(Ordering::Relaxed),
@@ -578,6 +610,7 @@ impl Volume {
         sent_bytes: &AtomicU64,
         wire: &Wire,
         total: u64,
+        gone: &Mutex<HashSet<usize>>,
         sink: &dyn Sink,
     ) -> Result<()> {
         let mut uniq = HashSet::new();
@@ -593,7 +626,7 @@ impl Volume {
                 let failed = &failed;
                 let first = &first;
                 async move {
-                    if let Err(e) = self.put_block(base, upload_id, sha, files, where_, pacer, sent_blocks, sent_bytes, wire, total, sink).await {
+                    if let Err(e) = self.put_block(base, upload_id, sha, files, where_, pacer, sent_blocks, sent_bytes, wire, total, gone, sink).await {
                         failed.store(true, Ordering::Relaxed);
                         first.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                     }
@@ -619,6 +652,7 @@ impl Volume {
         sent_bytes: &AtomicU64,
         wire: &Wire,
         total: u64,
+        gone: &Mutex<HashSet<usize>>,
         sink: &dyn Sink,
     ) -> Result<()> {
         let &(idx, off, len) = where_.get(sha).ok_or_else(|| ApiError::Invalid(format!("server asked for block {sha} that is not in this upload")))?;
@@ -626,6 +660,9 @@ impl Volume {
             return Err(ApiError::Invalid(format!("not a block sha: {sha:?}")));
         }
         let route = format!("{base}/files/upload/{upload_id}/blocks/{sha}");
+        // Blocks spread over the bulk pools by their sha: the control pool stays free.
+        let lane = usize::from_str_radix(&sha[..2], 16).unwrap_or(0);
+        let bulk = self.client.bulk(lane);
         let mut attempt = 0u32;
         loop {
             pacer.acquire().await;
@@ -633,21 +670,30 @@ impl Volume {
             let deflate = wire.deflate.load(Ordering::Relaxed);
             let r: Result<bool> = async {
                 let src = files[idx].source.clone();
-                let (bytes, packed) = tokio::task::spawn_blocking(move || {
+                let is_path = matches!(src, Source::Path { .. });
+                let (bytes, packed) = match tokio::task::spawn_blocking(move || {
                     let b = read_slice(&src, off, len)?;
                     let p = if deflate { deflate_if_smaller(&b) } else { None };
                     Ok::<_, std::io::Error>((b, p))
                 })
                 .await
                 .map_err(|e| ApiError::Invalid(e.to_string()))?
-                .map_err(|e| ApiError::Invalid(e.to_string()))?;
+                {
+                    Ok(x) => x,
+                    Err(e) => {
+                        if is_path && vanished(&e) {
+                            gone.lock().unwrap_or_else(|e| e.into_inner()).insert(idx);
+                        }
+                        return Err(ApiError::Invalid(e.to_string()));
+                    }
+                };
                 let Some(p) = packed else {
-                    self.client.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
+                    bulk.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
                     wire.bytes.fetch_add(len as u64, Ordering::Relaxed);
                     return Ok(false);
                 };
                 let n = p.len() as u64;
-                match self.client.put(&route).bytes(Bytes::from(p)).header("x-pt-block-codec", CODEC_DEFLATE_RAW).timeout(timeout).no_retry().send_unit().await {
+                match bulk.put(&route).bytes(Bytes::from(p)).header("x-pt-block-codec", CODEC_DEFLATE_RAW).timeout(timeout).no_retry().send_unit().await {
                     Ok(()) => {
                         wire.bytes.fetch_add(n, Ordering::Relaxed);
                         Ok(true)
@@ -657,7 +703,7 @@ impl Volume {
                     Err(e) if e.status() == Some(400) => {
                         wire.refused.store(true, Ordering::Relaxed);
                         wire.deflate.store(false, Ordering::Relaxed);
-                        self.client.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
+                        bulk.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
                         wire.bytes.fetch_add(len as u64, Ordering::Relaxed);
                         Ok(false)
                     }
@@ -833,6 +879,10 @@ pub struct UploadResult {
     pub phases: UploadPhases,
     pub commits: Vec<CommitResult>,
     pub head_commit_id: String,
+    /// Files that disappeared or shrank between the walk and their upload (a
+    /// live home: Claude Code rotates its snapshots while it runs). Left
+    /// out, the rest uploaded.
+    pub vanished: Vec<String>,
 }
 
 /// Where an upload's time went, summed over its plans.
@@ -971,13 +1021,19 @@ pub fn hash_blocks(src: &Source, size: u64) -> std::io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Hash every file on every core; cached hashes for unchanged paths.
-fn hash_all(files: &[Planned], cache: &Mutex<HashCache>) -> std::io::Result<Vec<Vec<String>>> {
+/// A walked file that is gone, or shorter than planned, by the time it is read.
+fn vanished(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof)
+}
+
+/// Hash every file on every core; cached hashes for unchanged paths. None
+/// for a file that [`vanished`] since it was walked.
+fn hash_all(files: &[Planned], cache: &Mutex<HashCache>) -> std::io::Result<Vec<Option<Vec<String>>>> {
     use std::sync::atomic::AtomicUsize;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(HASH_THREADS).clamp(1, 32).min(files.len().max(1));
     let next = AtomicUsize::new(0);
     let failed: Mutex<Option<std::io::Error>> = Mutex::new(None);
-    let out: Vec<Mutex<Vec<String>>> = (0..files.len()).map(|_| Mutex::new(Vec::new())).collect();
+    let out: Vec<Mutex<Option<Vec<String>>>> = (0..files.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
@@ -987,7 +1043,8 @@ fn hash_all(files: &[Planned], cache: &Mutex<HashCache>) -> std::io::Result<Vec<
                 }
                 let f = &files[i];
                 match hash_cached(f, cache) {
-                    Ok(h) => *out[i].lock().unwrap_or_else(|e| e.into_inner()) = h,
+                    Ok(h) => *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(h),
+                    Err(e) if matches!(f.source, Source::Path { .. }) && vanished(&e) => {}
                     Err(e) => {
                         failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                         return;
@@ -1200,6 +1257,24 @@ impl Shared {
 }
 
 #[cfg(test)]
+mod vanish_tests {
+    use super::*;
+
+    /// A file gone, or shorter than walked, is left out; any other read error is not.
+    #[test]
+    fn hashing_skips_files_that_vanished_since_the_walk() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        std::fs::write(p("keep"), b"abc").unwrap();
+        std::fs::write(p("shrinks"), b"abcdef").unwrap();
+        let plan = |n: &str, size: u64| Planned { dst: format!("/{n}"), size, mode: 0o644, mtime_ms: 0, source: Source::Path { path: p(n), nofollow: false } };
+        let files = vec![plan("keep", 3), plan("gone", 3), plan("shrinks", 60)];
+        let h = hash_all(&files, &Mutex::new(HashCache::default())).unwrap();
+        assert!(h[0].is_some() && h[1].is_none() && h[2].is_none(), "{h:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1276,18 +1351,18 @@ mod tests {
         // A poisoned entry with the same key is used as is: the file was not read.
         loaded.files.values_mut().next().unwrap().blocks = vec!["cached".into()];
         let cache = Mutex::new(loaded);
-        assert_eq!(hash_all(std::slice::from_ref(&f), &cache).unwrap(), vec![vec!["cached".to_string()]]);
+        assert_eq!(hash_all(std::slice::from_ref(&f), &cache).unwrap(), vec![Some(vec!["cached".to_string()])]);
         // A changed file (size, mtime) is read again.
         std::fs::write(&p, b"hello!").unwrap();
         let f2 = Planned { size: 6, ..f.clone() };
         let again = hash_all(&[f2], &cache).unwrap();
         assert_ne!(again, first);
-        assert_ne!(again[0][0], "cached");
+        assert_ne!(again[0].as_ref().unwrap()[0], "cached");
         // Many files, many threads, results in order.
         let many: Vec<Planned> = (0..50).map(|i| Planned { dst: format!("/{i}"), size: 1, mode: 0o644, mtime_ms: 0, source: Source::Bytes(Bytes::from(vec![i as u8])) }).collect();
         let hs = hash_all(&many, &Mutex::new(HashCache::default())).unwrap();
         for (i, h) in hs.iter().enumerate() {
-            assert_eq!(h[0], crate::util::hex(&<sha2::Sha256 as sha2::Digest>::digest([i as u8])));
+            assert_eq!(h.as_ref().unwrap()[0], crate::util::hex(&<sha2::Sha256 as sha2::Digest>::digest([i as u8])));
         }
     }
 

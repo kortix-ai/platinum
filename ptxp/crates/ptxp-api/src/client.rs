@@ -13,10 +13,24 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REFUSED_BUDGET: Duration = Duration::from_secs(60);
 const USER_AGENT: &str = concat!("ptxp/", env!("CARGO_PKG_VERSION"));
 
-/// The process's one pool: every [`Client`], pinned or not, shares it.
+/// The process's control pool: every [`Client`], pinned or not, shares it.
 fn http() -> reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    HTTP.get_or_init(|| {
+    HTTP.get_or_init(build).clone()
+}
+
+/// Pools (each its own TCP connection under HTTP/2) for bulk block PUTs:
+/// megabytes of block DATA never queue a control call behind them on one
+/// TCP stream, and several congestion windows carry a lossy uplink.
+pub const BULK_LANES: usize = 3;
+
+fn bulk_http(lane: usize) -> reqwest::Client {
+    static BULK: OnceLock<Vec<reqwest::Client>> = OnceLock::new();
+    BULK.get_or_init(|| (0..BULK_LANES).map(|_| build()).collect())[lane % BULK_LANES].clone()
+}
+
+fn build() -> reqwest::Client {
+    {
         reqwest::Client::builder()
             .use_rustls_tls()
             .user_agent(USER_AGENT)
@@ -29,8 +43,7 @@ fn http() -> reqwest::Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the TLS client builds with compiled-in roots")
-    })
-    .clone()
+    }
 }
 
 /// One pooled HTTPS client (rustls, HTTP/2, keep-alive) and a bearer token.
@@ -73,6 +86,19 @@ impl Client {
                 configured: i.configured.clone(),
                 token: i.token.clone(),
                 recorder: Some(r),
+            }),
+        }
+    }
+    /// This client on bulk pool `lane` (block uploads; same origin, token, recorder).
+    pub fn bulk(&self, lane: usize) -> Client {
+        let i = &self.inner;
+        Client {
+            inner: Arc::new(ClientInner {
+                http: bulk_http(lane),
+                api_url: i.api_url.clone(),
+                configured: i.configured.clone(),
+                token: i.token.clone(),
+                recorder: i.recorder.clone(),
             }),
         }
     }
@@ -198,7 +224,12 @@ pub fn pinnable_origin(configured: &str, candidate: &str) -> Option<String> {
     }
     let labels: Vec<&str> = home_host.split('.').collect();
     let parent = if labels.len() > 2 { labels[1..].join(".") } else { home_host.clone() };
-    (host == parent || host.ends_with(&format!(".{parent}"))).then_some(o)
+    let Some(sub) = host.strip_suffix(&format!(".{parent}")) else {
+        return (host == parent).then_some(o);
+    };
+    // Preview hosts (`<port>-<sbx>.sbx.platinum.dev`, `*.sbx-staging…`) are
+    // served by boxes: a box must never learn this computer's bearer.
+    (!sub.split('.').any(|l| l.starts_with("sbx") || l.contains("sbx_"))).then_some(o)
 }
 
 #[derive(Clone)]
@@ -588,6 +619,8 @@ mod tests {
         assert_eq!(pinnable_origin(p, "https://evil.dev"), None);
         assert_eq!(pinnable_origin(p, "https://evilplatinum.dev"), None);
         assert_eq!(pinnable_origin(p, "https://platinum.dev.evil.com"), None);
+        assert_eq!(pinnable_origin(p, "https://3000-sbx_01abc.sbx.platinum.dev"), None);
+        assert_eq!(pinnable_origin(p, "https://x.sbx-staging.platinum.dev"), None);
         assert_eq!(pinnable_origin(p, "https://u:p@api.platinum.dev"), None);
         assert_eq!(pinnable_origin(p, "ftp://api.platinum.dev"), None);
         assert_eq!(pinnable_origin(p, "https://1.2.3.4"), None);

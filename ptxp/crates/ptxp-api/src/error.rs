@@ -80,6 +80,20 @@ impl ApiError {
         self.code() == Some("commit_failed")
             && self.body().and_then(|b| b.get("retryable")).and_then(|v| v.as_bool()) != Some(false)
     }
+    /// What a person reads: the server's own message for an HTTP failure,
+    /// never the method, the path or an id in it.
+    pub fn human(&self) -> String {
+        match self {
+            ApiError::Http { message, status, .. } if !message.trim().is_empty() => {
+                let m = message.trim();
+                if *status >= 500 { format!("Platinum had a problem ({status}): {m}") } else { m.to_string() }
+            }
+            ApiError::Http { status, .. } => format!("Platinum answered {status}"),
+            ApiError::Timeout(_) => "Platinum did not answer in time".into(),
+            ApiError::Connection(_, why) => format!("cannot reach Platinum: {why}"),
+            other => other.to_string(),
+        }
+    }
     /// The server's hint, if it gave one.
     pub fn hinted_wait(&self) -> Option<Duration> {
         match self {
@@ -129,6 +143,12 @@ pub struct CliError {
     /// Process exit code (1 by default; 2 for usage).
     pub code: i32,
 }
+
+/// An error already shown to the user (a step's ✗ line): the binary
+/// prints nothing more and exits with its code.
+#[derive(Debug, thiserror::Error)]
+#[error("reported")]
+pub struct Reported(pub i32);
 
 impl CliError {
     pub fn new(message: impl Into<String>) -> CliError {

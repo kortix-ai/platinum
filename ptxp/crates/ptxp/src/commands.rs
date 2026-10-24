@@ -65,11 +65,47 @@ pub fn pub_box(b: &DevBox) -> Value {
 }
 
 pub fn box_table(boxes: &[DevBox]) -> String {
-    let mut t = Table::new(["name", "state", "size", "region", "id"]);
+    box_table_with(boxes, &Default::default(), false)
+}
+
+/// What `ptxp status` adds per box: its open tabs, the ports forwarded here.
+#[derive(Clone, Debug, Default)]
+pub struct BoxExtra {
+    pub tabs: Option<usize>,
+    pub ports: Vec<u16>,
+}
+
+pub fn box_table_with(boxes: &[DevBox], extra: &std::collections::HashMap<String, BoxExtra>, wide: bool) -> String {
+    let mut head = vec!["name", "state", "size", "region", "tabs", "ports"];
+    if wide {
+        head.push("id");
+    }
+    let mut t = Table::new(head);
     for b in boxes {
-        t.row([b.name.clone(), b.state.to_string(), b.size_label(), b.region.clone().unwrap_or_default(), b.id.clone()]);
+        let x = extra.get(&b.name).cloned().unwrap_or_default();
+        let ports = x.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" ");
+        let mut r = vec![b.name.clone(), b.state.to_string(), b.size_label(), b.region.clone().unwrap_or_default(), x.tabs.map(|n| n.to_string()).unwrap_or_default(), ports];
+        if wide {
+            r.push(b.id.clone());
+        }
+        t.row(r);
     }
     nl(t.render(&out_caps()))
+}
+
+/// The ports the link forwards here for `name` (its daemon's file), when it runs.
+fn forwarded(name: &str) -> Vec<u16> {
+    if !ptxp_link::daemon::running(name) {
+        return Vec::new();
+    }
+    let m: std::collections::BTreeMap<String, u16> = std::fs::read(ptxp_api::paths::link_ports(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    m.values().copied().collect()
+}
+
+/// `home  home-x at /home/dev, shared by every box · hook on · link on`.
+fn status_footer(list: &[DevBox]) -> String {
+    let link = if list.iter().any(|b| ptxp_link::daemon::running(&b.name)) { "on" } else { "off" };
+    format!("home  {} at {}, shared by every box · hook {} · link {link}", spec::home_volume(), spec::HOME_MOUNT, hook_word())
 }
 
 /// A rendered table ends its last row.
@@ -126,9 +162,20 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Scan { history: h } => scan(g, history(h)?)?,
         Command::Repos { folder, worktrees } => repos(g, folder, *worktrees)?,
         Command::Plan(a) => {
-            let opts = OnboardOpts { history: history(&a.history)?, repos: a.repos.clone(), all_repos: a.all_repos, no_repos: a.no_repos, worktrees: a.worktrees, hook: true, ..Default::default() };
+            let opts = OnboardOpts {
+                history: history(&a.history)?,
+                repos: a.repos.clone(),
+                all_repos: a.all_repos,
+                no_repos: a.no_repos,
+                worktrees: a.worktrees,
+                hook: true,
+                skip_prod: a.skip_prod,
+                start: std::env::current_dir().ok(),
+                region: a.region.clone(),
+                ..Default::default()
+            };
             let settings = config::resolve(&overrides(g)?);
-            let p = onboard::plan(&opts, settings.region.as_deref());
+            let p = onboard::plan(&opts, a.region.as_deref().or(settings.region.as_deref()));
             if g.output == Output::Json {
                 json(&p)?;
             } else {
@@ -144,10 +191,17 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Skill { action } => match action {
             SkillCmd::Print => out(skill::SKILL_MD)?,
             SkillCmd::Install => {
-                let agents = ptxp_move::agents::local();
-                let agents = if agents.is_empty() { ptxp_move::agents::AGENTS[..1].to_vec() } else { agents };
-                for p in skill::install_locally(&agents, &ptxp_api::paths::home())? {
+                for p in skill::install_locally(&ptxp_api::paths::home())? {
                     step_ok(g, "Skill", p.display().to_string(), None);
+                }
+            }
+            SkillCmd::Uninstall => {
+                let gone = skill::uninstall_locally(&ptxp_api::paths::home());
+                if gone.is_empty() {
+                    step_ok(g, "Skill", "not installed here", None);
+                }
+                for p in gone {
+                    step_ok(g, "Removed", p.display().to_string(), None);
                 }
             }
         },
@@ -320,12 +374,13 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
 
 async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
     match cmd {
-        Command::Status => status(g).await,
+        Command::Status { wide } => status(g, wide).await,
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
         Command::Fork { from, to } => fork(g, &from, &to).await,
-        Command::Scale { n, from } => scale(g, n, from).await,
+        Command::Scale { n, from, yes } => scale(g, n, from, yes).await,
+        Command::Usage(a) => usage(g, a).await,
         Command::Resize(a) => resize(g, a).await,
         Command::Stop { name } => {
             let c = ctx(g)?;
@@ -355,11 +410,12 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         }
         Command::Move { path, box_name, worktrees, no_env_files } => move_cmd(g, &path, box_name.as_deref(), worktrees, no_env_files).await,
         Command::MoveFile { path } => move_file(g, &path).await,
+        Command::MoveSecret(a) => move_secret(g, a).await,
         Command::Exec { name, command } => exec_cmd(g, &name, &command).await,
         Command::Onboard(a) => onboard_cmd(g, a).await,
         Command::Migrate { agent, .. } => {
             let a = onboard::pick_agent(agent.as_deref())?.ok_or_else(|| CliError::new("no coding agent here (claude, codex, opencode, pi)").hint("ptxp --no-agent   (onboards here)"))?;
-            skill::install_locally(&[a], &ptxp_api::paths::home())?;
+            skill::install_locally(&ptxp_api::paths::home())?;
             Ok(onboard::launch_agent(&a))
         }
         Command::Link(a) => link(g, a).await,
@@ -430,7 +486,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
 async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result<i32> {
     let interactive = ptxp_ui::prompt::possible() && g.output == Output::Table && !g.no_input;
     if !interactive {
-        return status(g).await;
+        return status(g, false).await;
     }
     let c = match ctx(g) {
         Ok(c) => c,
@@ -446,7 +502,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
     let list = list?;
     if !list.is_empty() {
         out(&box_table(&list))?;
-        ptxp_ui::note(&format!("home {} → {} on every box · hook {}", spec::home_volume(), spec::HOME_MOUNT, hook_word()));
+        ptxp_ui::note(&status_footer(&list));
         let b = boxes::pick(&list, None).cloned().unwrap_or_else(|| list[0].clone());
         if ptxp_ui::prompt::confirm(&format!("Open a terminal on {} now?", b.name), true)? {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
@@ -456,7 +512,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         }
         return Ok(0);
     }
-    onboard_interactive(g, &c, OnboardOpts { hook: true, ..Default::default() }, no_agent, agent).await
+    onboard_interactive(g, &c, OnboardOpts { hook: true, start: std::env::current_dir().ok(), ..Default::default() }, no_agent, agent).await
 }
 
 fn hook_word() -> &'static str {
@@ -485,14 +541,14 @@ async fn sign_in(g: &Global) -> anyhow::Result<auth::LoginResult> {
 
 async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agent: bool, agent: Option<&str>) -> anyhow::Result<i32> {
     let ui = Ui::new(false, true, None);
-    let tw = ui.task("Signed in");
-    let ts = ui.task("Scanning this computer");
-    let o2 = opts.clone();
-    let region = c.region().map(String::from);
-    let (who, plan) = tokio::join!(auth::whoami(c), tokio::task::spawn_blocking(move || onboard::plan(&o2, region.as_deref())));
+    let tw = ui.task("Signing in");
+    let ts = ui.task("Scanning this Mac");
+    let (who, (plan, region, cap)) = tokio::join!(auth::whoami(c), plan_online(c, &opts));
     let mut plan = plan?;
+    onboard::place(&mut plan, &opts, region, cap);
     let org = match &who {
         Ok(w) => {
+            tw.set_label("Signed in");
             tw.ok(Some(&format!("{} · {}", w.user, w.org)));
             Some(w.org.clone())
         }
@@ -501,19 +557,24 @@ async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agen
             None
         }
     };
-    ts.ok(Some(&format!("{} kinds, {} repositories in {}", plan.kinds.iter().filter(|k| k.files > 0).count(), plan.repos.len(), ptxp_ui::fmt_duration(Duration::from_millis(plan.scan_ms)))));
+    ts.set_label(if cfg!(target_os = "macos") { "Scanned this Mac" } else { "Scanned this computer" });
+    ts.ok(Some(&format!(
+        "{}, {}",
+        onboard::plural(plan.kinds.iter().filter(|k| k.files > 0 || !k.found.present.is_empty()).count() as u64, "kind"),
+        onboard::plural(plan.repos.len() as u64, "repository")
+    )));
     ui.finish();
     let consent = ptxp_metrics::share::Consent::load(&ptxp_metrics::state_dir());
     let mut share = Some(consent.share.unwrap_or_else(|| org.as_deref().is_some_and(ptxp_metrics::share::default_on)));
     let a = if no_agent { None } else { onboard::pick_agent(agent)? };
     match onboard::ask_plan(&mut plan, a.as_ref(), &mut share)? {
         onboard::Answer::Cancel => {
-            ptxp_ui::note("nothing changed");
+            ptxp_ui::error("cancelled: nothing was moved", None);
             return Ok(130);
         }
         onboard::Answer::Agent => {
             let a = a.expect("agent answer needs an agent");
-            skill::install_locally(&ptxp_move::agents::local(), &ptxp_api::paths::home())?;
+            skill::install_locally(&ptxp_api::paths::home())?;
             let mut cs = consent;
             cs.share = share;
             let _ = cs.save(&ptxp_metrics::state_dir());
@@ -541,6 +602,23 @@ async fn onboard_interactive(g: &Global, c: &Ctx, mut opts: OnboardOpts, no_agen
     Ok(if res.repos.iter().all(|r| r.ok) { 0 } else { 1 })
 }
 
+/// The plan (no network), with what only the API knows asked at the same
+/// time: the nearest region (unless one is set) and the org's box cap.
+async fn plan_online(c: &Ctx, opts: &OnboardOpts) -> (anyhow::Result<onboard::Plan>, Option<String>, Option<spec::Size>) {
+    let o2 = opts.clone();
+    let set = opts.region.clone().or_else(|| c.region().map(String::from));
+    let scan = async { tokio::task::spawn_blocking(move || onboard::plan(&o2, None)).await.map_err(anyhow::Error::from) };
+    let (p, home, cap) = tokio::join!(scan, boxes::nearest_region(c), boxes::box_cap(c));
+    // Boxes run where their home lives (volumes are regional).
+    if let (Some(want), Some(h)) = (&set, &home) {
+        if want != h {
+            let e = CliError::new(format!("your home volume lives in {h}: boxes that mount it run there, not in {want}")).hint(format!("leave out --region, or use another home (PT_HOME_VOLUME) in {want}")).code(2);
+            return (Err(e.into()), None, cap);
+        }
+    }
+    (p, set.or(home), cap)
+}
+
 async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let mut policy = None;
@@ -550,6 +628,9 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
             p.files = if f.iter().any(|x| x == "none") { vec![] } else { f.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
         }
         p.write = a.link_write || (p.write && a.link_files.is_none());
+        if a.link_write {
+            p.write_files.clear(); // asked for: anywhere under `files`
+        }
         p.exec = a.link_exec;
         policy = Some(p);
     } else if !ptxp_api::paths::link_policy().exists() {
@@ -570,6 +651,9 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         disk_gb: a.size.disk,
         link: policy,
         share_metrics: None,
+        skip_prod: a.plan.skip_prod,
+        start: std::env::current_dir().ok(),
+        region: a.plan.region.clone(),
     };
     if !a.yes {
         if !ptxp_ui::prompt::possible() || g.no_input {
@@ -577,9 +661,9 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         }
         return onboard_interactive(g, &c, opts, a.no_agent, a.agent.as_deref()).await;
     }
-    let region = c.region().map(String::from);
-    let o2 = opts.clone();
-    let plan = tokio::task::spawn_blocking(move || onboard::plan(&o2, region.as_deref())).await?;
+    let (plan, region, cap) = plan_online(&c, &opts).await;
+    let mut plan = plan?;
+    onboard::place(&mut plan, &opts, region, cap);
     let ui = Ui::new(silent(g), true, None);
     if !opts.repos.is_empty() && plan.repos.is_empty() {
         ui.warn(&format!("no git repositories under {}", opts.repos.join(", ")));
@@ -605,7 +689,7 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
 
 // ── boxes ────────────────────────────────────────────────────────────────────
 
-async fn status(g: &Global) -> anyhow::Result<i32> {
+async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     // The cached list at once; the live one replaces it (DESIGN.md "Performance").
     let cached = cache::all();
@@ -638,9 +722,21 @@ async fn status(g: &Global) -> anyhow::Result<i32> {
         ptxp_ui::note("no boxes yet: run ptxp to move your development onto Platinum");
         return Ok(0);
     }
-    out(&box_table(&list))?;
+    // Tabs: one exec per running box, at once, never more than 2 s.
+    let tabs = futures_util::future::join_all(list.iter().filter(|b| b.is_running()).map(|b| {
+        let c = &c;
+        async move { (b.name.clone(), tokio::time::timeout(Duration::from_secs(2), ptxp_term::list_tabs(c, b)).await.ok().and_then(|r| r.ok()).map(|t| t.len())) }
+    }))
+    .await;
+    let mut extra: std::collections::HashMap<String, BoxExtra> = list.iter().map(|b| (b.name.clone(), BoxExtra { tabs: None, ports: forwarded(&b.name) })).collect();
+    for (n, t) in tabs {
+        if let Some(x) = extra.get_mut(&n) {
+            x.tabs = t;
+        }
+    }
+    out(&box_table_with(&list, &extra, wide))?;
     if !g.quiet {
-        ptxp_ui::note(&format!("home {} → {} on every box · hook {}", spec::home_volume(), spec::HOME_MOUNT, hook_word()));
+        ptxp_ui::note(&status_footer(&list));
     }
     Ok(0)
 }
@@ -718,7 +814,7 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
                 let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
             }
-            attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab.clone(), keep: a.keep, quiet: true, from_hook: true }).await
+            attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab.clone(), keep: a.keep, quiet: true, from_hook: true, dir: start_dir(a.cwd.as_deref()) }).await
         }
         .await;
         return Ok(match r {
@@ -742,7 +838,14 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
     if std::env::var("PT_LINK").as_deref() != Ok("0") {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
-    attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false }).await
+    attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
+}
+
+/// The box path of `cwd` (else this process's directory): a new window opens
+/// where the last one was, as local terminals do.
+fn start_dir(cwd: Option<&str>) -> Option<String> {
+    let here = cwd.map(std::path::PathBuf::from).or_else(|| std::env::current_dir().ok())?;
+    ptxp_term::box_dir(&here, &ptxp_api::paths::home())
 }
 
 /// A box that restarted (or became a new sandbox) took its link agent and
@@ -870,7 +973,7 @@ fn check_name(n: &str) -> anyhow::Result<()> {
 /// Spawns in flight at once: below the smallest tier's in-flight cap (10).
 const SCALE_CONCURRENCY: usize = 8;
 
-async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> {
+async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::Result<i32> {
     use futures_util::StreamExt;
     if !(1..=100).contains(&n) {
         return Err(CliError::new("scale takes 1 to 100 boxes").code(2).into());
@@ -904,6 +1007,27 @@ async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> 
     let skipped = n as usize - names.len();
     if names.is_empty() {
         ui.note(&format!("{base}-1…{base}-{n} exist already"));
+    } else {
+        // The guard rail: what these boxes cost while they run, before any exists.
+        // The org's rates from its last day (a quick read); the list rates when it is slow.
+        let day = ptxp_metrics::time::now_ms().saturating_sub(86_400_000);
+        let (u, lim) = tokio::join!(tokio::time::timeout(Duration::from_secs(6), ptxp_api::billing::usage(&c, Some(day))), ptxp_api::billing::limits(&c));
+        let rates = u.ok().and_then(|u| u.ok()).as_ref().map(ptxp_api::billing::rates_in).unwrap_or(ptxp_api::billing::FALLBACK);
+        let hourly = rates.hourly(size.cpu, size.ram_mb) * names.len() as f64;
+        let approx = if rates.measured { "≈" } else { "≈ (list rates)" };
+        let limit = lim.ok().and_then(|l| l.get("usage_limit_usd").and_then(|v| v.as_f64()).map(|x| (x, l.get("period_spend_usd").and_then(|v| v.as_f64()).unwrap_or(0.0))));
+        let lim_text = match limit {
+            Some((x, spent)) => format!(" · spend limit ${x:.2} (${spent:.2} spent)"),
+            None => " · no spend limit (pt billing limits)".into(),
+        };
+        ui.note(&format!("{} × {} {approx} ${hourly:.2}/h while running{lim_text}", names.len(), spec::size_text(size.cpu, size.ram_mb)));
+        if !yes && g.output != Output::Json {
+            let go = ui.pause(|| confirm(g, &format!("Create {}?", onboard::plural(names.len() as u64, "box")), true));
+            if !go? {
+                ui.finish();
+                return Ok(1);
+            }
+        }
     }
     let results: Vec<Value> = futures_util::stream::iter(names.into_iter().map(|name| {
         let (c, ui, vol, at, what, home) = (&c, &ui, &vol, &at, &what, &home);
@@ -920,7 +1044,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> 
             .await;
             match r {
                 Ok(b) => {
-                    tk.ok(Some(&b.id));
+                    tk.ok(Some(&format!("{} · {}", b.size_label(), b.region.as_deref().unwrap_or("-"))));
                     json!({ "name": name, "ok": true, "id": b.id, "ms": t.elapsed().as_millis() as u64 })
                 }
                 Err(e) => {
@@ -937,6 +1061,11 @@ async fn scale(g: &Global, n: u32, from: Option<String>) -> anyhow::Result<i32> 
     ptxp_metrics::record(ptxp_metrics::Event::new("scale", t0.elapsed().as_millis() as u64, ok == results.len()).attr("boxes", results.len() as u64).attr("ok", ok as u64));
     ui.line("");
     ui.note(&format!("{ok}/{} running in {}{}", results.len(), ptxp_ui::fmt_duration(t0.elapsed()), if skipped > 0 { format!(" · {skipped} existed") } else { String::new() }));
+    let mut first: Vec<&str> = results.iter().filter(|r| r["ok"] == true).filter_map(|r| r["name"].as_str()).collect();
+    first.sort();
+    if let Some(f) = first.first() {
+        ui.line(&format!("  {} ptxp attach {f}", paint(Tone::Dim, ptxp_ui::glyphs().arrow)));
+    }
     ui.finish();
     if g.output == Output::Json {
         let mut rs = results.clone();
@@ -964,19 +1093,18 @@ async fn commit_volume(c: &Ctx, vol: &str) -> anyhow::Result<String> {
     Ok("head".into())
 }
 
-/// tmux sessions (`name\tcwd`) and the boot id, to tell a live resize from a
+/// Held sessions (`name\tcwd`) and the boot id, to tell a live resize from a
 /// restart and to reopen the sessions after one.
-const SESSIONS: &str = "cat /proc/sys/kernel/random/boot_id; T=$(printf \'\\t\'); runuser -u dev -- tmux -S /tmp/tmux-1000/default list-panes -a -F \"#{session_name}${T}#{pane_current_path}\" 2>/dev/null | sort -u -t \"$T\" -k1,1";
+const SESSIONS: &str = "cat /proc/sys/kernel/random/boot_id; runuser -u dev -- /usr/local/bin/ptxp hold --list 2>/dev/null";
 
 fn reopen_script(sessions: &[(String, String)]) -> String {
-    // dev's default socket (/tmp/tmux-1000/default, made by tmux itself);
-    // started as a managed process: an exec's children (the tmux server) are
-    // reaped when it answers.
+    // Started as a managed process: an exec's children (the holders) are
+    // reaped when it answers. Each holder detaches (setsid, double fork).
     let mut s = String::new();
     for (n, cwd) in sessions {
         s.push_str(&format!(
             "runuser -l dev -c {}\n",
-            exec::sh_quote(&format!("tmux has-session -t {n} 2>/dev/null || tmux new-session -d -s {n} -c {}", exec::sh_quote(cwd)))
+            exec::sh_quote(&format!("/usr/local/bin/ptxp hold {n} --spawn --dir {}", exec::sh_quote(cwd)))
         ));
     }
     s.push_str("true\n");
@@ -1008,7 +1136,14 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::must(&c, a.name.as_deref()).await?;
     let running = b.is_running();
-    if running && !a.yes && !confirm(g, &format!("{} restarts unless it can grow live; its terminal sessions come back. Continue?", b.name), true)? {
+    let (to_cpu, to_ram) = (a.cpu.unwrap_or(b.cpu), a.ram.unwrap_or(b.ram_mb));
+    let grow = to_cpu >= b.cpu && to_ram >= b.ram_mb;
+    let q = if grow {
+        format!("{} restarts unless it can grow live ({} → {}); its terminal sessions come back. Continue?", b.name, b.size_label(), spec::size_text(to_cpu, to_ram))
+    } else {
+        format!("{} restarts to change size ({} → {}); its terminal sessions come back. Continue?", b.name, b.size_label(), spec::size_text(to_cpu, to_ram))
+    };
+    if running && !a.yes && !confirm(g, &q, true)? {
         return Ok(1);
     }
     let ui = Ui::new(silent(g), false, None);
@@ -1016,7 +1151,7 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     let t0 = Instant::now();
     let r = async {
         let before = if running { exec::exec(&c, &b, SESSIONS, Duration::from_secs(20)).await.map(|r| parse_sessions(&r.stdout)).unwrap_or_default() } else { Default::default() };
-        tk.set(&format!("{} → {}c/{}g", b.size_label(), a.cpu.unwrap_or(b.cpu), a.ram.unwrap_or(b.ram_mb) / 1024));
+        tk.set(&format!("{} → {}", b.size_label(), spec::size_text(to_cpu, to_ram)));
         let nb = boxes::resize(&c, &b, a.cpu, a.ram).await?;
         let mut live = false;
         if nb.is_running() {
@@ -1039,9 +1174,13 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     let (nb, live, sessions) = match r {
         Ok(x) => x,
         Err(e) => {
+            // One line: the step's ✗ and the fix, never the request path.
             tk.fail(&short(&e));
             ui.finish();
-            return Err(e);
+            if let Some(h) = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>()).and_then(crate::api_hint) {
+                ptxp_ui::eprintln_above(&format!("    {} {h}", paint(Tone::Dim, "→")))?;
+            }
+            return Err(ptxp_api::Reported(1).into());
         }
     };
     let how = if live {
@@ -1140,6 +1279,138 @@ async fn move_file(g: &Global, path: &str) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+async fn usage(g: &Global, a: UsageArgs) -> anyhow::Result<i32> {
+    use ptxp_api::billing;
+    let c = ctx(g)?;
+    let now = ptxp_metrics::time::now_ms();
+    let lim = billing::limits(&c).await.ok();
+    let period_start = lim.as_ref().and_then(|l| l.get("period_start").and_then(|v| v.as_str())).and_then(ptxp_metrics::time::parse_iso);
+    let since = match &a.since {
+        Some(s) => Some(ptxp_metrics::query::parse_since(s, now).ok_or_else(|| CliError::new(format!("--since {s:?}: 24h, 7d or a date")).code(2))?),
+        None => period_start,
+    };
+    let tk = Ui::new(silent(g), false, None).task("Reading your usage");
+    let (u, per, acct, tier, list) = tokio::join!(billing::usage(&c, since), billing::usage_by_box(&c, since), billing::account(&c), billing::tier(&c), boxes::list(&c));
+    tk.clear();
+    let u = u?;
+    let rates = billing::rates_in(&u);
+    let list = list.unwrap_or_default();
+    let ids: std::collections::HashMap<&str, &DevBox> = list.iter().map(|b| (b.id.as_str(), b)).collect();
+    let rows: Vec<Value> = per
+        .ok()
+        .and_then(|p| p.get("by_sandbox").and_then(|r| r.as_array()).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            let id = r["sandbox_id"].as_str().unwrap_or("");
+            let name = ids.get(id).map(|b| b.name.as_str()).or_else(|| r["sandbox_name"].as_str().and_then(|n| n.strip_prefix(spec::BOX_PREFIX))).unwrap_or("");
+            a.box_name.as_deref().is_none_or(|w| w == name)
+        })
+        .collect();
+    let running: Vec<&DevBox> = list.iter().filter(|b| b.is_running()).collect();
+    let rate_now: f64 = running.iter().map(|b| rates.hourly(b.cpu, b.ram_mb)).sum();
+    let total = billing::total_in(&u);
+    let spent = lim.as_ref().and_then(|l| l.get("period_spend_usd").and_then(|v| v.as_f64()));
+    // The month: what this period spent so far, at its pace so far.
+    let projected = match (period_start, spent) {
+        (Some(p), Some(s)) if now > p => {
+            let days = (now - p) as f64 / 86_400_000.0;
+            Some(s / days.max(1.0 / 24.0) * 30.4)
+        }
+        _ => None,
+    };
+    let lines = billing::lines_in(&u);
+    if g.output == Output::Json {
+        json(&json!({
+            "since": u.get("since"),
+            "total_usd": total,
+            "by_kind": lines,
+            "by_box": rows,
+            "rates": rates,
+            "running_usd_per_hour": rate_now,
+            "period_spend_usd": spent,
+            "month_projected_usd": projected,
+            "limits": lim,
+            "balance_usd": acct.as_ref().ok().and_then(|x| x.get("balance_usd").cloned()),
+            "tier": tier.as_ref().ok().and_then(|t| t.get("currentTier").cloned()),
+        }))?;
+        return Ok(0);
+    }
+    let since_txt = u.get("since").and_then(|s| s.as_str()).map(|s| s.chars().take(10).collect::<String>()).unwrap_or_default();
+    let mut t = Table::new(["", "usd"]);
+    t.row([format!("since {since_txt}"), format!("${total:.2}")]);
+    for l in lines.iter().filter(|l| l.usd >= 0.005) {
+        t.row([format!("  {}", l.kind), format!("${:.2}", l.usd)]);
+    }
+    out(&nl(t.render(&out_caps())))?;
+    if !rows.is_empty() {
+        let mut bt = Table::new(["box", "usd", "cpu-h", "GB-h"]);
+        for r in &rows {
+            let id = r["sandbox_id"].as_str().unwrap_or("");
+            let name = ids.get(id).map(|b| b.name.clone()).or_else(|| r["sandbox_name"].as_str().map(|n| n.strip_prefix(spec::BOX_PREFIX).unwrap_or(n).to_string())).unwrap_or_else(|| id.to_string());
+            bt.row([name, format!("${:.2}", r["cost_usd"].as_f64().unwrap_or(0.0)), format!("{:.1}", r["cpu_hours"].as_f64().unwrap_or(0.0)), format!("{:.1}", r["ram_gb_hours"].as_f64().unwrap_or(0.0))]);
+        }
+        out("\n")?;
+        out(&nl(bt.render(&out_caps())))?;
+    }
+    let est = if rates.measured { "" } else { " (list rates: no usage to price from yet)" };
+    ptxp_ui::note(&format!("running now: {} at ${rate_now:.2}/h{est}", onboard::plural(running.len() as u64, "box")));
+    if let Some(p) = projected {
+        ptxp_ui::note(&format!("this month at this pace: ${p:.2}"));
+    }
+    let mut tail = Vec::new();
+    if let Some(b) = acct.as_ref().ok().and_then(|x| x.get("balance_usd").and_then(|v| v.as_f64())) {
+        tail.push(format!("credits ${b:.2}"));
+    }
+    match lim.as_ref().and_then(|l| l.get("usage_limit_usd").and_then(|v| v.as_f64())) {
+        Some(x) => tail.push(format!("spend limit ${x:.2}")),
+        None => tail.push("no spend limit".into()),
+    }
+    if let Ok(tr) = tier.as_ref() {
+        let cap = tr.pointer("/limits/maxCpu").and_then(|v| v.as_u64()).zip(tr.pointer("/limits/maxRamMb").and_then(|v| v.as_u64()));
+        let name = tr.get("currentTier").and_then(|v| v.as_str()).unwrap_or("?");
+        tail.push(match cap {
+            Some((cpu, ram)) => format!("tier {name} (a box up to {})", spec::size_text(cpu as u32, ram as u32)),
+            None => format!("tier {name}"),
+        });
+    }
+    ptxp_ui::note(&tail.join(" · "));
+    Ok(0)
+}
+
+async fn move_secret(g: &Global, a: MoveSecretArgs) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    if a.list {
+        let have = crate::secrets::list(&c).await?;
+        if g.output == Output::Json {
+            json(&json!(have.iter().map(|(n, s)| json!({ "name": n, "source": s })).collect::<Vec<_>>()))?;
+        } else if have.is_empty() {
+            step_ok(g, "Secrets", "none moved yet", None);
+        } else {
+            let mut t = Table::new(["name", "source"]);
+            for (n, s) in &have {
+                t.row([n.clone(), s.to_string()]);
+            }
+            out(&nl(t.render(&out_caps())))?;
+        }
+        return Ok(0);
+    }
+    if let Some(n) = &a.rm {
+        let gone = crate::secrets::remove(&c, n).await?;
+        if g.output == Output::Json {
+            json(&json!({ "removed": gone }))?;
+        }
+        step_ok(g, "Removed", format!("~{}/{gone}", crate::secrets::DIR), None);
+        return Ok(0);
+    }
+    let (at, how) = crate::secrets::move_one(&c, a.keychain.as_deref(), a.account.as_deref(), a.env.as_deref()).await?;
+    if g.output == Output::Json {
+        json(&json!({ "path": at, "mode": "0600", "on_box": how }))?;
+    }
+    step_ok(g, "Moved", format!("{at} (0600) · on a box: {how}"), None);
+    Ok(0)
+}
+
 async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::wake(&c, boxes::must(&c, Some(name)).await?).await?;
@@ -1169,6 +1440,7 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         }
         if a.allow_write {
             p.write = true;
+            p.write_files.clear(); // explicit: anywhere under `files`
         }
         if a.deny_write {
             p.write = false;
@@ -1192,6 +1464,14 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
             },
             None => boxes::must(&c, a.name.as_deref()).await?,
         };
+        // The box key lives 30 days: renewed from here before it lapses.
+        let (kc, home) = (c.clone(), b.home_volume());
+        tokio::spawn(async move {
+            loop {
+                let _ = onboard::refresh_box_key(&kc, &home).await;
+                tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+            }
+        });
         ptxp_link::daemon::run(&c, b).await?;
         return Ok(0);
     }
@@ -1233,15 +1513,23 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
     use ptxp_link::local as l;
     let j = g.output == Output::Json;
     match a {
-        LocalCmd::Info => json(&l::info().await?)?,
+        LocalCmd::Info => {
+            let v = l::info().await?;
+            if j {
+                json(&v)?;
+            } else {
+                out(&format!("{}\n", info_line(&v)))?;
+            }
+        }
         LocalCmd::Status => {
             let v = l::status().await?;
             if j {
                 json(&v)?;
             } else {
                 let on = v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false);
-                let ports: Vec<String> = v.get("ports").and_then(|p| p.as_array()).map(|a| a.iter().map(|p| p.to_string()).collect()).unwrap_or_default();
-                out(&format!("{}{}\n", if on { "connected" } else { "not connected" }, if ports.is_empty() { String::new() } else { format!(" · ports {}", ports.join(", ")) }))?;
+                let ports = port_list(v.get("forwarded").or_else(|| v.get("ports")));
+                let fwd = if ports.is_empty() { " · no ports forwarded".to_string() } else { format!(" · forwarding {}", ports.join(", ")) };
+                out(&format!("{}{}\n", if on { "connected" } else { "not connected" }, if on { fwd } else { String::new() }))?;
             }
         }
         LocalCmd::Ls { path } => {
@@ -1265,9 +1553,9 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
             let to = l::cp(&src, &dst).await?;
             // stdout stays clean, like cp: `ptxp local cp … && sha256sum …` pipes.
             if j {
-                json(&json!({ "path": to }))?;
+                json(&to)?;
             } else if !g.quiet {
-                eprintln!("{} {to}", ptxp_ui::paint(ptxp_ui::Tone::Accent, ptxp_ui::glyphs().ok));
+                eprintln!("  {} copied {} → {}", ptxp_ui::paint(ptxp_ui::Tone::Accent, ptxp_ui::glyphs().ok), ptxp_ui::fmt_bytes(to.bytes), to.path);
             }
         }
         LocalCmd::Open { url } => l::open(&url).await?,
@@ -1287,6 +1575,38 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `3000, 5173` from the link's port list (numbers, or a box→local map).
+fn port_list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a.iter().map(|p| p.to_string()).collect(),
+        Some(Value::Object(m)) => m.iter().map(|(b, l)| if l.as_u64().map(|l| l.to_string()).as_deref() == Some(b.as_str()) { b.clone() } else { format!("{b}→{l}") }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `linked to MacBook-Pro (macOS) as marko · files ~ (read, write to …) · open ✓ · clipboard ✓ · exec off`.
+fn info_line(v: &Value) -> String {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("?").to_string();
+    let os = match s("os").as_str() {
+        "darwin" | "macos" => "macOS".to_string(),
+        o => o.to_string(),
+    };
+    let p: ptxp_link::LinkPolicy = v.get("policy").cloned().and_then(|p| serde_json::from_value(p).ok()).unwrap_or_default();
+    let g = ptxp_ui::glyphs();
+    let yes = |b: bool| if b { g.ok } else { "off" };
+    let files = if p.files.is_empty() {
+        "no files".to_string()
+    } else {
+        let w = match (p.write, p.write_files.is_empty()) {
+            (false, _) => "read".to_string(),
+            (true, true) => "read/write".to_string(),
+            (true, false) => format!("read, write to {}", p.write_files.join(", ")),
+        };
+        format!("files {} ({w})", p.files.join(", "))
+    };
+    format!("linked to {} ({os}) as {} · {files} · open {} · clipboard {} · exec {}", s("hostname"), s("user"), yes(p.open), yes(p.clipboard), if p.exec { "on" } else { "off" })
 }
 
 // ── image, doctor, machine ───────────────────────────────────────────────────
@@ -1350,10 +1670,22 @@ async fn doctor_cmd(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
         json(&rows)?;
     } else {
         let caps = ptxp_ui::caps();
+        let arrow = ptxp_ui::glyphs().arrow;
         for r in &rows {
-            let s = if r.ok { Step::ok(r.check.clone()).detail(r.detail.clone()) } else { Step::fail(r.check.clone()).detail(format!("{} → {}", r.detail, r.fix)) };
-            let _ = ptxp_ui::eprintln_above(&s.render(caps, 16));
+            let s = if r.ok { Step::ok(r.check.clone()).detail(r.detail.clone()) } else { Step::fail(r.check.clone()).detail(r.detail.clone()) };
+            // Failures in full, wrapped under their detail, and the command that fixes each.
+            for l in s.render_rows(caps, 16) {
+                let _ = ptxp_ui::eprintln_above(&l);
+            }
+            if !r.ok && !r.fix.is_empty() {
+                let _ = ptxp_ui::eprintln_above(&format!("  {:<18}  {} {}", "", paint(Tone::Dim, arrow), r.fix));
+            }
         }
+        let bad = rows.iter().filter(|r| !r.ok).count();
+        let ok = rows.len() - bad;
+        let summary = if bad == 0 { format!("{ok} ok") } else { format!("{ok} ok · {bad} need{} attention", if bad == 1 { "s" } else { "" }) };
+        let _ = ptxp_ui::eprintln_above("");
+        let _ = ptxp_ui::eprintln_above(&format!("  {summary}"));
     }
     Ok(if rows.iter().all(|r| r.ok) { 0 } else { 1 })
 }
@@ -1729,7 +2061,7 @@ mod tests {
         let sc = reopen_script(&s);
         let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap();
         assert!(o.status.success());
-        assert!(sc.contains("new-session -d -s tab-a1 -c '\\''/work/x'\\''"), "{sc}");
+        assert!(sc.contains("ptxp hold tab-a1 --spawn --dir '\\''/work/x'\\''"), "{sc}");
     }
 
     #[test]
@@ -1745,6 +2077,6 @@ mod session_tests {
     fn the_session_listing_is_shell() {
         let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(super::SESSIONS).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        assert!(super::SESSIONS.contains("${T}"));
+        assert!(super::SESSIONS.contains("hold --list"));
     }
 }

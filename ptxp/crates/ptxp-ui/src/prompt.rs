@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug)]
 pub enum PromptError {
     NoInput,
-    /// Ctrl-C or Esc.
+    /// Ctrl-C (or the input ended).
     Interrupted,
+    /// Esc: back out of this prompt only; the caller returns to where it was.
+    Back,
     Io(io::Error),
 }
 
@@ -25,6 +27,7 @@ impl std::fmt::Display for PromptError {
         match self {
             PromptError::NoInput => f.write_str("a question needs a terminal (pass --yes, or the flags it asks for)"),
             PromptError::Interrupted => f.write_str("interrupted"),
+            PromptError::Back => f.write_str("back"),
             PromptError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -413,6 +416,13 @@ impl Live {
         write_err(&s)
     }
 
+    /// Erase the drawing; the cursor where it began.
+    fn clear(&mut self) -> io::Result<()> {
+        let s = format!("{}\x1b[?25h", self.top());
+        self.park = 0;
+        write_err(&s)
+    }
+
     /// Replace the drawing with its one-line answer and move below it.
     fn close(&mut self, line: &str) -> io::Result<()> {
         let mut s = self.top();
@@ -445,6 +455,7 @@ fn run<T>(
                 live.paint(&lines, col)?;
                 continue;
             };
+            let esc = k == Key::Esc;
             match key(k) {
                 Flow::More => {
                     let (lines, col) = draw(&caps);
@@ -453,6 +464,11 @@ fn run<T>(
                 Flow::Done(v) => {
                     live.close(&answered(&caps, question, &answer(&v)))?;
                     break Ok(v);
+                }
+                // Esc leaves no line: the caller redraws what it backed out to.
+                Flow::Cancel if esc => {
+                    live.clear()?;
+                    break Err(PromptError::Back);
                 }
                 Flow::Cancel => {
                     live.close(&cancelled(&caps, question))?;

@@ -1,6 +1,6 @@
 //! Hiding the init line's echo. The box's root shell echoes the line we type
-//! (and prints its prompt) before tmux takes the screen; none of that is the
-//! user's. Output is held until the init line's marker ([`crate::READY`]) or
+//! (and prints its prompt) before the session is attached; none of that is
+//! the user's. Output is held until the init line's marker ([`crate::READY`]) or
 //! a program taking the alternate screen, then passed through untouched.
 //!
 //! The prototype waited for `ESC[?1049h` alone, which tmux never sends under
@@ -20,6 +20,7 @@ pub struct Reveal {
     held: Vec<u8>,
     open: bool,
     tty: Option<String>,
+    offset: Option<u64>,
 }
 
 impl Reveal {
@@ -38,8 +39,10 @@ impl Reveal {
             let start = i + READY.len();
             // The tty path ends at ST; wait for it (it is a few bytes away).
             let end = find(&self.held[start..], ST)?;
-            let tty = String::from_utf8_lossy(&self.held[start..start + end]).trim().to_string();
-            self.tty = (!tty.is_empty()).then_some(tty);
+            let said = String::from_utf8_lossy(&self.held[start..start + end]).trim().to_string();
+            let (tty, off) = said.split_once(';').unwrap_or((&said, ""));
+            self.tty = (!tty.is_empty()).then(|| tty.to_string());
+            self.offset = off.parse().ok();
             self.open = true;
             let rest = self.held.split_off(start + end + ST.len());
             self.held = Vec::new();
@@ -67,9 +70,14 @@ impl Reveal {
         self.open
     }
 
-    /// The tty the marker named (`/dev/pts/N`): tmux's client runs on it.
+    /// The tty the marker named (`/dev/pts/N`): the holder's client runs on it.
     pub fn tty(&self) -> Option<&str> {
         self.tty.as_deref()
+    }
+
+    /// The session stream offset the bytes after the marker start at.
+    pub fn offset(&self) -> Option<u64> {
+        self.offset
     }
 }
 
@@ -127,6 +135,14 @@ mod tests {
         assert!(!r.is_open());
         assert_eq!(r.push(b"4\x1b\\hi").unwrap(), b"hi");
         assert_eq!(r.tty(), Some("/dev/pts/4"));
+        assert_eq!(r.offset(), None);
+    }
+
+    #[test]
+    fn the_holder_names_its_stream_offset() {
+        let mut r = Reveal::new();
+        assert_eq!(r.push(&wire("/dev/pts/3;12345")).unwrap(), b"\x1b[?1h\x1b=\x1b[H\x1b[2Jdev@box $ ");
+        assert_eq!((r.tty(), r.offset()), (Some("/dev/pts/3"), Some(12345)));
     }
 
     #[test]

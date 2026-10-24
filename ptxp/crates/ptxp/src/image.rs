@@ -89,14 +89,7 @@ chown dev:dev $H 2>/dev/null || true
 # Files written through the volume files API arrive owned by root and
 # without their local modes (lesson 4): the credentials now, the rest of the
 # home in the background (a walk of a big home over FUSE takes seconds).
-for f in .claude/.credentials.json .codex/auth.json .aws/credentials .config/gh/hosts.yml .local/share/opencode/auth.json .npmrc .netrc .docker/config.json .config/platinum/credentials; do
-  if [ -f "$H/$f" ]; then chown dev:dev "$H/$f" 2>/dev/null || true; chmod 600 "$H/$f" 2>/dev/null || true; fi
-done
-if [ -d $H/.ssh ]; then
-  chown -R dev:dev $H/.ssh 2>/dev/null || true; chmod 700 $H/.ssh 2>/dev/null || true
-  find $H/.ssh -type f ! -name '*.pub' -exec chmod 600 {{}} + 2>/dev/null || true
-fi
-find $H -maxdepth 2 -xdev ! -user dev ! -path "$H/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null || true
+{own}
 for d in Desktop .pt .local/bin .config; do [ -e "$H/$d" ] || as_dev "mkdir -p '$H/$d'"; done
 [ -e $H/code ] || [ -L $H/code ] || as_dev "ln -s /work $H/code"
 # ~/.pt/context.md is this box's own (the home is shared): a link to /run.
@@ -119,6 +112,23 @@ fi
 base64 -d > /etc/tmux.conf <<'PTXP_B64'
 {tmux}
 PTXP_B64
+# Every setup (so existing boxes get it too): the PATH order, the author's
+# repos' caches, moved secrets; the macOS names scripts call.
+base64 -d > /etc/pt-experience/env-extra.sh <<'PTXP_B64'
+{extra}
+PTXP_B64
+grep -q pt-experience/env-extra.sh /etc/zsh/zshenv 2>/dev/null || echo '[ -f /etc/pt-experience/env-extra.sh ] && . /etc/pt-experience/env-extra.sh' >> /etc/zsh/zshenv
+ln -sf /etc/pt-experience/env-extra.sh /etc/profile.d/pt-experience-extra.sh
+base64 -d > /usr/local/bin/security <<'PTXP_B64'
+{security}
+PTXP_B64
+chmod 755 /usr/local/bin/security
+printf '#!/bin/sh\nexec {bin} local copy\n' > /usr/local/bin/pbcopy && chmod 755 /usr/local/bin/pbcopy
+printf '#!/bin/sh\nexec {bin} local paste\n' > /usr/local/bin/pbpaste && chmod 755 /usr/local/bin/pbpaste
+# File watchers of big monorepos (dev servers, tsc --watch) on top of each other.
+printf 'fs.inotify.max_user_watches = 1048576\nfs.inotify.max_user_instances = 8192\n' > /etc/sysctl.d/61-ptxp-inotify.conf
+sysctl -q -p /etc/sysctl.d/61-ptxp-inotify.conf 2>/dev/null || true
+install -d -o dev -g dev /work/.kortix /work/.cache/pnpm-store
 # Links and logins open in the browser of the computer you work from.
 printf '#!/bin/sh\nexec {bin} local open "$@"\n' > /usr/local/bin/pt-open && chmod 755 /usr/local/bin/pt-open
 ln -sf /usr/local/bin/pt-open /usr/local/bin/xdg-open
@@ -131,7 +141,88 @@ echo ok
         profile = b64(profile()),
         zshrc = b64(zshrc()),
         tmux = b64(tmux_conf()),
+        extra = b64(env_extra()),
+        own = own_home_script().trim_end(),
+        security = b64(security_shim()),
     )
+}
+
+/// The home's credentials owned by dev and 0600, the top of the home dev's.
+/// Box setup runs it (the rest goes in the background, [`daemons_script`]).
+pub fn own_home_script() -> &'static str {
+    r#"H=/home/dev
+for f in .claude/.credentials.json .codex/auth.json .aws/credentials .config/gh/hosts.yml .local/share/opencode/auth.json .npmrc .netrc .docker/config.json .config/platinum/credentials; do
+  if [ -f "$H/$f" ]; then chown dev:dev "$H/$f" 2>/dev/null || true; chmod 600 "$H/$f" 2>/dev/null || true; fi
+done
+if [ -d $H/.pt/secrets ]; then chown -R dev:dev $H/.pt/secrets 2>/dev/null || true; chmod -R go-rwx $H/.pt/secrets 2>/dev/null || true; fi
+if [ -d $H/.ssh ]; then
+  chown -R dev:dev $H/.ssh 2>/dev/null || true; chmod 700 $H/.ssh 2>/dev/null || true
+  find $H/.ssh -type f ! -name '*.pub' -exec chmod 600 {} + 2>/dev/null || true
+fi
+find $H -maxdepth 2 -xdev ! -user dev ! -path "$H/lost+found*" -exec chown -h dev:dev {} + 2>/dev/null || true
+true
+"#
+}
+
+/// After onboarding's upload landed (the box booted while it went up): the
+/// credentials, then every file the volume API wrote as root, whole. Only
+/// non-dev files are changed; a home of 17k files is a few seconds of stat.
+pub fn own_uploaded_script() -> String {
+    format!("{}\nfind /home/dev -xdev ! -user dev ! -path '/home/dev/lost+found*' -exec chown -h dev:dev {{}} + 2>/dev/null; true\n", own_home_script())
+}
+
+/// /etc/pt-experience/env-extra.sh, for every shell (zshenv, profile.d):
+/// `/opt/pt` before `~/.local/bin` (the shared home's bin must not shadow
+/// the box's toolchains), the author's repos' needs (R22), and every
+/// variable `ptxp move-secret --env` stored, for login shells.
+pub fn env_extra() -> &'static str {
+    r#"# Platinum Experience: rewritten by box setup.
+if [ -n "$ZSH_VERSION" ]; then
+  eval 'path=(${path:#$HOME/.local/bin} "$HOME/.local/bin")'
+  __l=; eval '[[ -o login ]]' && __l=1
+else
+  __p=; __o=$IFS; IFS=:
+  for __d in $PATH; do [ "$__d" = "$HOME/.local/bin" ] || __p="${__p:+$__p:}$__d"; done
+  IFS=$__o; PATH="$__p:$HOME/.local/bin"; unset __p __o __d
+  __l=1 # profile.d: a login shell
+fi
+export PATH PNPM_STORE_DIR=/work/.cache/pnpm-store KORTIX_HOME=/work/.kortix
+# Moved secrets (ptxp move-secret --env): login shells only, never printed.
+if [ -n "$__l" ] && [ -d "$HOME/.pt/secrets/env" ]; then
+  for __f in "$HOME"/.pt/secrets/env/*; do
+    [ -f "$__f" ] || continue
+    __n=${__f##*/}
+    case "$__n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    export "$__n=$(cat "$__f")"
+  done
+  unset __f __n
+fi
+unset __l
+"#
+}
+
+/// /usr/local/bin/security on a box: `find-generic-password -s S [-a A] -w`
+/// from `~/.pt/secrets/keychain/` (`ptxp move-secret --keychain`), exit 44
+/// when absent, like macOS. Anything else is not supported here.
+pub fn security_shim() -> &'static str {
+    r#"#!/bin/sh
+# ptxp: the macOS `security` scripts call, answered from secrets moved with
+# `ptxp move-secret --keychain` (~/.pt/secrets/keychain/<service>[@<account>]).
+[ "$1" = find-generic-password ] || { echo "security: only find-generic-password works on a box (ptxp move-secret)" >&2; exit 1; }
+shift; s=; a=; w=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) s=$2; shift 2 ;;
+    -a) a=$2; shift 2 ;;
+    -w) w=1; shift ;;
+    *) shift ;;
+  esac
+done
+d="$HOME/.pt/secrets/keychain"
+f="$d/$s"; [ -n "$a" ] && f="$d/$s@$a"
+[ -n "$s" ] && [ -f "$f" ] || { echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }
+if [ -n "$w" ]; then cat "$f"; echo; else echo "keychain: "ptxp""; echo "    "svce"<blob>="$s""; fi
+"#
 }
 
 /// What keeps running after setup, started as a managed process by
@@ -212,7 +303,6 @@ pub fn zshrc() -> &'static str {
     r#"# Platinum Experience: the box's zsh defaults. Box setup rewrites this file;
 # yours go in ~/.zshrc and ~/.zshrc.local (on the home every box shares).
 typeset -U path
-path=("$HOME/.local/bin" $path)
 HISTFILE=~/.zsh_history HISTSIZE=200000 SAVEHIST=200000
 setopt SHARE_HISTORY INC_APPEND_HISTORY HIST_IGNORE_ALL_DUPS HIST_REDUCE_BLANKS AUTO_CD INTERACTIVE_COMMENTS
 # -C: the dump is reused without the audit (530 ms → 30 ms per prompt).
@@ -243,7 +333,7 @@ export PIP_CACHE_DIR=/work/.cache/pip
 export GOMODCACHE=/work/.cache/go/mod GOCACHE=/work/.cache/go/build
 export CARGO_HOME=/work/.cache/cargo
 export TURBO_CACHE_DIR=/work/.cache/turbo
-export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+export PATH="/usr/local/bin:$PATH:$HOME/.local/bin"
 # Links and logins open in the browser of the computer you are working from.
 export BROWSER=/usr/local/bin/pt-open
 export IS_SANDBOX=1
@@ -265,9 +355,52 @@ mod tests {
         assert!(o.status.success(), "bash -n: {}", String::from_utf8_lossy(&o.stderr));
     }
 
+    /// The box's `security`: answers from moved secrets, 44 when absent;
+    /// env-extra: /opt/pt first, moved variables in login shells only.
+    #[test]
+    fn the_macos_shims_and_env_work() {
+        let h = tempfile::tempdir().unwrap();
+        let d = h.path().join(".pt/secrets/keychain");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("svc@me"), "s3cret").unwrap();
+        let shim = h.path().join("security");
+        std::fs::write(&shim, security_shim()).unwrap();
+        let run = |args: &[&str]| std::process::Command::new("sh").arg(&shim).args(args).env("HOME", h.path()).output().unwrap();
+        let o = run(&["find-generic-password", "-s", "svc", "-a", "me", "-w"]);
+        assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout).trim()), (Some(0), "s3cret"));
+        assert_eq!(run(&["find-generic-password", "-s", "nope", "-w"]).status.code(), Some(44));
+        let e = h.path().join(".pt/secrets/env");
+        std::fs::create_dir_all(&e).unwrap();
+        std::fs::write(e.join("MY_TOKEN"), "t0k").unwrap();
+        std::fs::write(e.join("bad-name"), "x").unwrap();
+        let extra = h.path().join("extra.sh");
+        std::fs::write(&extra, env_extra()).unwrap();
+        let hb = h.path().join(".local/bin");
+        let path = format!("{}:/opt/pt/npm/bin:/usr/bin:/bin", hb.display());
+        for sh in ["sh", "bash"] {
+            let o = std::process::Command::new(sh).arg("-c").arg(format!(". {}; echo \"$PATH|$MY_TOKEN|$KORTIX_HOME\"", extra.display())).env("HOME", h.path()).env("PATH", &path).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("/opt/pt/npm/bin:/usr/bin:/bin:{}|t0k|/work/.kortix", hb.display()), "{sh}");
+        }
+        if std::path::Path::new("/bin/zsh").exists() {
+            let zsh = |login: bool| {
+                let mut c = std::process::Command::new("/bin/zsh");
+                c.arg("-f");
+                if login {
+                    c.arg("-l");
+                }
+                let o = c.arg("-c").arg(format!(". {}; echo \"$PATH|$MY_TOKEN\"", extra.display())).env("HOME", h.path()).env("PATH", &path).output().unwrap();
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            };
+            assert_eq!(zsh(true), format!("/opt/pt/npm/bin:/usr/bin:/bin:{}|t0k", hb.display()));
+            assert!(zsh(false).ends_with('|'), "not a login shell: no secrets");
+        }
+    }
+
     #[test]
     fn scripts_are_valid_shell() {
         bash_n(&bootstrap_script());
+        bash_n(security_shim());
+        bash_n(env_extra());
         bash_n(&daemons_script());
         bash_n(SETUP_SH);
         bash_n(template_spec()["steps"][0]["cmd"].as_str().unwrap());

@@ -12,6 +12,7 @@ pub mod image;
 pub mod machine;
 pub mod onboard;
 pub mod output;
+pub mod secrets;
 pub mod setup;
 pub mod skill;
 pub mod ui;
@@ -23,13 +24,17 @@ use std::time::Duration;
 /// Parse, pick the fast path or the runtime, run, print a failure, exit code.
 pub fn main() -> i32 {
     ptxp_term::raw::install_panic_restore();
-    let cli = match Cli::try_parse() {
+    let cli = match parse() {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
             return e.exit_code();
         }
     };
+    // A window's held shell on a box: no threads, no metrics, nothing printed.
+    if let Some(cli::Command::Hold(h)) = &cli.command {
+        return ptxp_term::hold::main(h.action());
+    }
     let g = &cli.global;
     if g.plain || g.output == output::Output::Json {
         let mut c = ptxp_ui::Caps::plain();
@@ -66,6 +71,18 @@ pub fn main() -> i32 {
     code
 }
 
+/// The command line. On a box, the sign-in flags (`--profile`, `--api-url`,
+/// `--lane`) are left out of help: the box has its own key, and they mean
+/// nothing to `ptxp local`.
+fn parse() -> Result<Cli, clap::Error> {
+    use clap::{CommandFactory, FromArgMatches};
+    if !std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
+        return Cli::try_parse();
+    }
+    let cmd = Cli::command().mut_arg("profile", |a| a.hide(true)).mut_arg("api_url", |a| a.hide(true)).mut_arg("lane", |a| a.hide(true));
+    Cli::from_arg_matches(&cmd.try_get_matches()?)
+}
+
 /// Bare interactive `ptxp` with no box remembered: the brand splash first.
 fn first_run() -> bool {
     ptxp_ui::caps().live() && ptxp_ui::prompt::possible() && ptxp_api::cache::all().is_empty()
@@ -76,28 +93,37 @@ fn first_run() -> bool {
 /// errors carry paths and codes, not headers.
 pub fn report_error(e: &anyhow::Error) -> i32 {
     if let Some(p) = e.downcast_ref::<ptxp_ui::prompt::PromptError>() {
-        if matches!(p, ptxp_ui::prompt::PromptError::Interrupted) {
+        if matches!(p, ptxp_ui::prompt::PromptError::Interrupted | ptxp_ui::prompt::PromptError::Back) {
             return 130;
         }
+    }
+    if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::Reported>()) {
+        return r.0;
     }
     let (msg, hint, code) = match e.chain().find_map(|c| c.downcast_ref::<ptxp_api::CliError>()) {
         Some(c) => (c.message.clone(), c.hint.clone(), c.code),
         None => {
             let api = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>());
-            let hint = api.and_then(|a| match a.status() {
-                Some(401) => Some("ptxp login".to_string()),
-                Some(403) => Some("ptxp whoami   (the key may lack a scope)".to_string()),
-                _ if a.is_transient() => Some("try again in a moment".to_string()),
-                _ => None,
-            });
-            (format!("{e:#}"), hint, 1)
+            let hint = api.and_then(api_hint);
+            (api.map(|a| a.human()).unwrap_or_else(|| format!("{e:#}")), hint, 1)
         }
     };
     let caps = ptxp_ui::caps();
+    // Errors wrap under their label; they are never cut at the terminal's width.
     for l in ptxp_ui::error_line(caps, msg.lines().next().unwrap_or(""), hint.as_deref()).lines() {
         let _ = ptxp_ui::eprintln_above(l);
     }
     code
+}
+
+/// The command that fixes an API failure, when there is one.
+pub fn api_hint(a: &ptxp_api::ApiError) -> Option<String> {
+    match a.status() {
+        Some(401) => Some("ptxp login".to_string()),
+        Some(403) => Some("ptxp whoami   (the key may lack a scope)".to_string()),
+        _ if a.is_transient() => Some("try again in a moment".to_string()),
+        _ => None,
+    }
 }
 
 /// With consent, the log's new lines go to the org's ptxp-metrics volume

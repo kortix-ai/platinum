@@ -73,9 +73,9 @@ impl DevBox {
         })
     }
 
-    /// `4c/8g/40g`.
+    /// `4 cpu · 8 GB` ([`spec::size_text`]).
     pub fn size_label(&self) -> String {
-        format!("{}c/{}g/{}g", self.cpu, self.ram_mb / 1024, self.disk_gb)
+        spec::size_text(self.cpu, self.ram_mb)
     }
 
     /// The home volume this box mounts (`pt.home`, else this org's default).
@@ -340,6 +340,31 @@ pub(crate) fn seg(id: &str) -> Result<&str> {
 }
 
 /// The create body (exported for tests and `ptxp bench`).
+/// The region boxes go to when nothing chose one: the home volume's (a box
+/// is placed where the home it mounts lives; volumes are regional), else the
+/// one region this org may use; None when only the API can tell (it places
+/// a new home where this computer reaches it).
+pub async fn nearest_region(ctx: &Ctx) -> Option<String> {
+    if let Ok(v) = volumes::Volume::get(&ctx.client, &spec::home_volume()).await {
+        if let Some(r) = v.data.region.clone().filter(|r| !r.is_empty()) {
+            return Some(r);
+        }
+    }
+    let v: Value = ctx.client.get("/v1/regions").timeout(std::time::Duration::from_secs(4)).send().await.ok()?;
+    let rows = v.as_array().or_else(|| v.get("regions").and_then(|r| r.as_array()))?;
+    let names: Vec<String> = rows.iter().filter_map(|r| r.get("region").or_else(|| r.get("key")).and_then(|x| x.as_str()).map(String::from)).collect();
+    (names.len() == 1).then(|| names.into_iter().next()).flatten()
+}
+
+/// The org's largest box (`/v1/billing/tier` limits), or None when this key
+/// may not read it (owner/admin only) or the API does not say.
+pub async fn box_cap(ctx: &Ctx) -> Option<Size> {
+    let v: Value = ctx.client.get("/v1/billing/tier").timeout(std::time::Duration::from_secs(4)).send().await.ok()?;
+    let l = v.get("limits")?;
+    let n = |k: &str| l.get(k).and_then(|x| x.as_u64()).filter(|x| *x > 0);
+    Some(Size { cpu: n("maxCpu")? as u32, ram_mb: n("maxRamMb")? as u32, disk_gb: spec::DEFAULT_SIZE.disk_gb })
+}
+
 pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> Value {
     let mut body = serde_json::json!({
         "template": spec::TEMPLATE,
@@ -404,9 +429,11 @@ pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox>
     r
 }
 
-/// Polls every second until running; a dead state fails with its error.
+/// Until running (the first look at once, then 250 ms rising to 1 s); a
+/// dead state fails with its error.
 pub async fn wait_running(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Result<DevBox> {
     let t0 = Instant::now();
+    let mut every = Duration::from_millis(250);
     loop {
         let b = get(ctx, id).await?;
         match &b.state {
@@ -420,9 +447,13 @@ pub async fn wait_running(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Res
         if t0.elapsed() > timeout {
             return Err(CliError::new(format!("box {} is still {} after {}s", b.name, b.state, timeout.as_secs())).hint(format!("ptxp status   (then ptxp up {})", b.name)).into());
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(every).await;
+        every = (every * 3 / 2).min(Duration::from_secs(1));
     }
 }
+
+/// How long the API holds a start or resume until the box runs (its cap).
+const WAKE_WAIT_MS: u64 = 60_000;
 
 /// Running: resumed when paused, started when stopped, archived or failed-start.
 /// A box still stopping is waited out first, then started.
@@ -435,20 +466,53 @@ pub async fn wake(ctx: &Ctx, b: DevBox) -> anyhow::Result<DevBox> {
     let r = async {
         let c = ctx.client.for_origin(b.api_url.as_deref());
         let mut cur = b.clone();
-        let t0 = Instant::now();
-        while cur.state == BoxState::Stopping && t0.elapsed() < Duration::from_secs(120) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            cur = get(ctx, &cur.id).await?;
-        }
-        let path = |verb: &str| format!("/v1/sandboxes/{}/{verb}", cur.id);
-        match &cur.state {
-            BoxState::Running => return Ok(cur),
-            BoxState::Paused => c.post(path("resume")).json(&serde_json::json!({})).retry_refused(Duration::from_secs(120)).send_unit().await?,
-            st if st.is_startable() => c.post(path("start")).json(&serde_json::json!({})).retry_refused(Duration::from_secs(120)).timeout(Duration::from_secs(90)).send_unit().await?,
-            _ => {}
-        }
+        let path = |id: &str, verb: &str| format!("/v1/sandboxes/{id}/{verb}");
+        // The API holds the answer until the box runs (and lets a stop that
+        // is still settling finish first): no client-side polling.
+        let post = |id: String, verb: &'static str| {
+            c.post(path(&id, verb))
+                .json(&serde_json::json!({}))
+                .query("wait_for_state", "running")
+                .query("wait_timeout_ms", WAKE_WAIT_MS)
+                .retry_refused(Duration::from_secs(120))
+                .timeout(Duration::from_millis(WAKE_WAIT_MS) + Duration::from_secs(30))
+                .send::<Value>()
+        };
+        let verb = |st: &BoxState| match st {
+            BoxState::Paused => Some("resume"),
+            BoxState::Stopping => Some("start"),
+            st if st.is_startable() => Some("start"),
+            _ => None,
+        };
+        let answer = match verb(&cur.state) {
+            Some(v) => match post(cur.id.clone(), v).await {
+                Ok(a) => Some(a),
+                // An API that does not settle a stop yet: wait it out here, then once more.
+                Err(e) if e.status() == Some(409) => {
+                    let t0 = Instant::now();
+                    let mut every = Duration::from_millis(250);
+                    loop {
+                        cur = get(ctx, &cur.id).await?;
+                        if cur.state != BoxState::Stopping || t0.elapsed() > Duration::from_secs(120) {
+                            break;
+                        }
+                        tokio::time::sleep(every).await;
+                        every = (every * 3 / 2).min(Duration::from_secs(1));
+                    }
+                    match verb(&cur.state) {
+                        Some(v) if cur.state != BoxState::Stopping => Some(post(cur.id.clone(), v).await?),
+                        _ => None,
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            },
+            None => None,
+        };
         span.phase("accept");
-        let b = wait_running(ctx, &cur.id, BOOT_TIMEOUT).await?;
+        // A 202 `wait_timed_out` (or an API that did not wait) is the only case that polls.
+        let running = answer.as_ref().and_then(|a| a.get("state")).and_then(|s| s.as_str()) == Some("running");
+        let b = if running { get(ctx, &cur.id).await.map_err(anyhow::Error::from)? } else { wait_running(ctx, &cur.id, BOOT_TIMEOUT).await? };
+        let b = if b.is_running() { b } else { wait_running(ctx, &cur.id, BOOT_TIMEOUT).await? };
         span.phase("running");
         super::cache::remember(&b);
         Ok(b)
@@ -668,7 +732,7 @@ mod tests {
     fn rows_to_boxes() {
         let marked = json!({"id":"sbx_1","name":"box-main","state":"running","cpu":4,"ram_mb":8192,"disk_gb":40,"region":"eu-west","api_url":"https://api.platinum.dev","metadata":{"pt.experience":"box","pt.box":"main","pt.home":"home"}});
         let b = DevBox::from_sandbox(&marked).unwrap();
-        assert_eq!((b.name.as_str(), b.state.clone(), b.size_label()), ("main", BoxState::Running, "4c/8g/40g".to_string()));
+        assert_eq!((b.name.as_str(), b.state.clone(), b.size_label()), ("main", BoxState::Running, "4 cpu · 8 GB".to_string()));
         assert_eq!(b.home.as_deref(), Some("home"));
         // A fork that lost its metadata is still a box, named from its sandbox name.
         let fork = json!({"id":"sbx_2","name":"box-dev","state":"stopped","ramMb":4096,"diskGb":20,"cpu":2});

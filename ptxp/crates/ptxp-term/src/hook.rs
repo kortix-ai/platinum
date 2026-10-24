@@ -10,6 +10,17 @@
 //! shell (`source ~/.zshrc` in a local shell does not attach); it finds
 //! `~/.local/bin/ptxp` when PATH does not; and it says nothing when ptxp is gone.
 //! rc files are replaced atomically, through a symlink to its target.
+//!
+//! The block goes at the TOP of the rc file, naming ptxp by the absolute
+//! path it was installed from: a window that goes to the box should not
+//! first run the user's whole local init (oh-my-zsh, nvm, compinit: 0.1–1 s)
+//! only to throw it away. A login shell has run `.zprofile` already, and on
+//! any failure the rest of the rc runs as before. The window's `$PWD` rides
+//! along (`--cwd`), so a new tab opens where the last one was.
+//!
+//! `attach` exits 0 only for a session the user ended; a box shell that
+//! ended at once (a broken `~/.zshrc` on the shared home) is non-zero, so a
+//! bad box rc can never close every new local window.
 
 use std::fs;
 use std::io;
@@ -36,11 +47,16 @@ pub enum HookState {
 /// SSH, tmux/screen, Claude Code / Codex subshells, Emacs, JetBrains, VS
 /// Code/Cursor, Neovim/Vim/Zed, `TERM=dumb`, `SHLVL > 1`, `hook-off`, an
 /// earlier run in this shell, no `ptxp`. Runs `ptxp attach --from-hook` and
-/// `exit`s only when it succeeded.
-pub fn block(shell: Shell) -> String {
+/// `exit`s only when it succeeded. `exe`: the absolute ptxp to try first.
+pub fn block(shell: Shell, exe: Option<&Path>) -> String {
     let interactive = match shell {
         Shell::Zsh => "-o interactive",
         Shell::Bash => "$- == *i*",
+    };
+    let exe = exe.map(|p| p.to_string_lossy().into_owned()).filter(|p| p.starts_with('/') && !p.contains(['\'', '\n']));
+    let find = match &exe {
+        Some(p) => format!("  __ptxp='{p}'\n  if [[ ! -x \"$__ptxp\" ]]; then\n    __ptxp=\"$HOME/.local/bin/ptxp\"\n    command -v ptxp >/dev/null 2>&1 && __ptxp=ptxp\n  fi"),
+        None => "  __ptxp=\"$HOME/.local/bin/ptxp\"\n  command -v ptxp >/dev/null 2>&1 && __ptxp=ptxp".to_string(),
     };
     [
         BEGIN,
@@ -50,10 +66,9 @@ pub fn block(shell: Shell) -> String {
         "      && -z \"$INSIDE_EMACS$TERMINAL_EMULATOR$NVIM$VIM_TERMINAL$ZED_TERM\" && \"$TERM_PROGRAM\" != \"vscode\" \\",
         "      && \"$TERM\" != \"dumb\" && \"${SHLVL:-1}\" -le 1 && ! -e \"${XDG_CONFIG_HOME:-$HOME/.config}/platinum/hook-off\" ]]; then",
         "  __PTXP_HOOK=1",
-        "  __ptxp=\"$HOME/.local/bin/ptxp\"",
-        "  command -v ptxp >/dev/null 2>&1 && __ptxp=ptxp",
+        &find,
         "  if [[ \"$__ptxp\" == ptxp || -x \"$__ptxp\" ]]; then",
-        "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook; then exit; fi",
+        "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then exit; fi",
         "    printf '\\033[2mptxp: staying local\\033[0m\\n'",
         "  fi",
         "  unset __ptxp",
@@ -78,6 +93,10 @@ pub fn strip(text: &str) -> String {
         out.push_str(head);
         let mut after = &rest[i + j + END.len()..];
         after = after.strip_prefix('\n').unwrap_or(after);
+        if out.is_empty() && head.is_empty() {
+            // A block at the top: the blank line after it was ours too.
+            after = after.strip_prefix('\n').unwrap_or(after);
+        }
         if !out.is_empty() && !after.is_empty() {
             out.push('\n');
         }
@@ -99,21 +118,21 @@ pub fn rc_files(home: &Path, shell_env: &str) -> Vec<(PathBuf, Shell)> {
     v
 }
 
-/// `text` with the block at the end (any older one removed).
-pub fn with_block(text: &str, shell: Shell) -> String {
+/// `text` with the block at the top (any older one removed).
+pub fn with_block(text: &str, shell: Shell, exe: Option<&Path>) -> String {
     let base = strip(text);
-    let base = base.trim_end_matches('\n');
+    let base = base.trim_start_matches('\n');
     if base.is_empty() {
-        format!("{}\n", block(shell))
+        format!("{}\n", block(shell, exe))
     } else {
-        format!("{base}\n\n{}\n", block(shell))
+        format!("{}\n\n{base}", block(shell, exe))
     }
 }
 
-/// The block at the END of each rc file (after anything that sets PATH),
-/// replacing an older one; clears `hook-off`. The files written.
+/// The block at the TOP of each rc file, replacing an older one; clears
+/// `hook-off`. The files written. Tests: no absolute ptxp (PATH finds it).
 pub fn install_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
-    install_at(home, shell_env, &off_in(home))
+    install_at(home, shell_env, &off_in(home), None)
 }
 pub fn uninstall_in(home: &Path, shell_env: &str) -> io::Result<Vec<PathBuf>> {
     let mut done = Vec::new();
@@ -133,7 +152,8 @@ pub fn state_in(home: &Path, shell_env: &str) -> HookState {
 
 /// [`install_in`] on `$HOME` and `$SHELL`.
 pub fn install() -> io::Result<Vec<PathBuf>> {
-    install_at(&ptxp_api::paths::home(), &shell_env(), &ptxp_api::paths::hook_off())
+    let exe = std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok());
+    install_at(&ptxp_api::paths::home(), &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref())
 }
 pub fn uninstall() -> io::Result<Vec<PathBuf>> {
     uninstall_in(&ptxp_api::paths::home(), &shell_env())
@@ -171,11 +191,11 @@ fn shell_env() -> String {
     std::env::var("SHELL").unwrap_or_default()
 }
 
-fn install_at(home: &Path, shell_env: &str, off: &Path) -> io::Result<Vec<PathBuf>> {
+fn install_at(home: &Path, shell_env: &str, off: &Path, exe: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let mut done = Vec::new();
     for (path, shell) in rc_files(home, shell_env) {
         let cur = read_opt(&path)?.unwrap_or_default();
-        let next = with_block(&cur, shell);
+        let next = with_block(&cur, shell, exe);
         if next != cur {
             write_atomic(&path, &next)?;
         }

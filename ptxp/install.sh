@@ -14,8 +14,9 @@
 # Environment:
 #   PTXP_VERSION         the version to install (default: the latest release)
 #   PTXP_DOWNLOAD_BASE   where releases live: <base>/ptxp-v<version>/<asset>
-#                        (default: this repo's GitHub releases). Any other base
-#                        names its latest release in <base>/latest.
+#                        (default: https://platinum.dev/ptxp/releases). A base
+#                        names its latest release in <base>/latest; the GitHub
+#                        base is looked up in the releases listing.
 #   PTXP_RELEASES_API    a GitHub releases listing to find the latest in
 #   PTXP_INSTALL_DIR     default ~/.local/bin
 #   NO_COLOR, PTXP_NO_ANIM, CI, TERM=dumb   plain output (DESIGN.md "Plain mode")
@@ -34,6 +35,233 @@ set -u
 
 PTXP_REPO="kortix-ai/platinum"
 PTXP_GITHUB_BASE="https://github.com/$PTXP_REPO/releases/download"
+# Where releases are served by default: platinum.dev (apps/web
+# app/ptxp/releases), public, with `latest` naming the newest. GitHub is an
+# override (PTXP_DOWNLOAD_BASE=$PTXP_GITHUB_BASE): the repository is private.
+PTXP_DEFAULT_BASE="https://platinum.dev/ptxp/releases"
+
+# The band's frames, from ptxp-ui brand::installer_frames (a test keeps them equal).
+# >>> ptxp brand frames >>>
+ptxp_frames='I a 82;82;91 239 0
+I b 170;174;186 249 0
+I c 64;64;72 238 0
+I d 112;114;126 243 0
+I e 110;190;255 75 0
+I f 56;56;64 237 0
+I g 58;104;142 24 0
+I h 206;232;255 189 1
+I i 238;240;245 255 1
+I j 212;215;224 253 1
+I k 184;188;199 250 1
+I l 158;162;175 247 1
+I m 255;255;255 231 1
+I n 250;251;255 231 1
+F                                     .                       o        .	....................................a.......................b........a
+F    .......  ........  ...  ...  .......                      ...oo   o     ooo	...ccccccc..cccccccc..ccc..ccc..ccccccc......................dddeb...b.....bbe
+F    .......     ..       ....    .......               oo.  ...ooooo. .oo.oo..	...ccccccc.....cc.......cccc....ccccccc...............bed..dddeebbed.abedbbdd
+F    ..          ..       ....    ..             oo   o.o.o...oooooo.oooo..ooooo.	...cc..........cc.......cccc....cc.............be...bdbdbdddbbbbbbdbbebdabbbbed
+F    ..          ..     ...  ...  ..          o oooo  .ooooo.. ..oooooooo.ooo  o	...cc..........cc.....ccc..ccc..cc..........b.eebb..dbbbbbdd.ddbbebbbbedbbe..e
+F --- ---   ..                                 ooo.o   o....oo   o     . .	fff.fff...aa.................................bbbdb...bddddeb...e.....d.a
+F                                     .                       o        .	....................................a.......................e........a
+F    .......  ........  ...  ...  .......                      ....o   o.    oo	...ccccccc..cccccccc..ccc..ccc..ccccccc......................dgdde...eg....eb
+F    .......     ..       ....    .......             o oo.  ..oooo.....o .oo..	...ccccccc.....cc.......cccc....ccccccc.............e.eed..ddeeebgddggb.dbbdd
+F    ..          ..       ....    ..          o  .  ooo.o.o.o.oooooooo..o..oooo..	...cc..........cc.......cccc....cc..........e..g..eeedbdbdegbbbbbbebgdbdabebbad
+F    ..          ..     ...  ...  ..     o  oo.o.ooo  .oooooo....oooo.oo..ooo	...cc..........cc.....ccc..ccc..cc.....e..eegegebb..dbbbbbeggddbbebgbbddbee
+F --- --- ---.--- -                            ooo.o   o.....o         . .	fff.fff.fffafff.f............................eeede...bgdddde.........d.a
+F                                     .                 o  . .         .	....................................a.................e..g.g.........a
+F    .......  ........  ...  ...  ..."...  o        oo         .....          o	...ccccccc..cccccccc..ccc..ccc..ccchccc..e........ee.........dddda..........b
+F    .......     ..       ....    #...,."o  o oo o...  .o .  ....ooo.. .o .oo..	...ccccccc.....cc.......cccc....hccchche..e.ee.eggg..ge.g..gddgbbbdd.ge.deedd
+F    ..          ..       ....   o#.  oo  .  .  .o.    .o.o.o.oooooo.o..o..oooo..	...cc..........cc.......cccc...ehc..ee..g..g..gbg....dbdbgedbbeebbdbdgbdabbbbad
+F    ..          ..     ...  ...  .#ooo o  o ooo..ooo .oo.oo..o..ooooooo..o.o	...cc..........cc.....ccc..ccc..cheee.e..e.eeeggbee.debgbbddeddbeebbbbggbae
+F -- --- ---.--- --- --- ---                o. ooo.o   o......         . .	ff.fff.fffafff.fff.fff.fff................eg.ebede...bddgddd.........d.a
+F                                     .                                .	....................................a................................a
+F    .......  ........  .o. o...  #.""".o  o..    .           ......          o	...ccccccc..cccccccc..cec.eccc..hchihce..egg....g...........ddddda..........e
+F    .......     ..       .#."o  o#o..,," o.   o     o     oo...oooo...    oooo..	...ccccccc.....cc.......chche..ejeccjhj.eg...e.....e.....eeaddbbbedgg....ebbbdd
+F    ..          ..       ,##.  o ##      .oo..o o    .o.ooo...o.o.o..ooo. ooo..	...cc..........cc.......hhhc..e.kh......geegge.e....aegbebgagbdbdbdgbbbd.ebbdd
+F    ..          ..     .#"  "#o  ## o.o o    o .oo.   o..ooo. ..o..o.ooo o.	...cc..........cc.....chh..hhe..hl.ege.e....e.geeg...eggebbd.dgeadedebb.ea
+F -- --- ---.--- --- --- --- --- ---         .o..o.o   o...o..       ..  .	ff.fff.fffafff.fff.fff.fff.fff.fff.........geadbgb...bdddbdd.......aa..a
+F                                     .                                 .	....................................a.................................a
+F    .......  .."#."".  .., o,#"  ##"""",  .                 o.....      .	...ccccccc..cchhchhc..cch.ehhh..ihiiihh..g.................eddddd......g
+F    .......     o#      o"#."    ##,,,,"     .o . o      o. ...ooo....    .ooo..	...ccccccc.....eh......ehjcj....jhhhjjj.....ge.g.e......ed.adgbbbdddg....dbbbdd
+F    ..       o  #.    ..o,##o    ##o   o  .o     .   ...ooo...o.o.o...oo. .oo..	...cc.......e..hc....ggekkke....kke...e..ge.....g...gadebedadbdbgbddgbbd.dbbdd
+F    ..          ..     .#" o"#.. ##.o   .o.    ....   o..ooo. .......oo.	...cc..........cc.....cll.ellcg.llge...geg....dddg...egdbbbd.ggdagddebd
+F - --- --- --- --- --- --- --- --- --- --- -   ...o.  o...o..   .   ..	f.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.f...dddba..bdadbdd...a...aa
+F                                     .                                 .	....................................a.................................a
+F    .."...,  .."##"""o "#,o ,#"  ##"""",     .               .....	...cchccch..cciihiihe.hhie.iii..iiiiiii.....g...............ddddd
+F    ..,.,."     ##       "##" .  ##,,,,"  .               . ...oo....     .ooo..	...cchchch.....hj.......jjhj.g..jjjjjjj..g...............d.addbbdddd.....debbdd
+F    #.          #.o  oo  ,##,.   ## o   .       .    o..oo....o.o.o..ooo  .oo...	...hc..........kce..ee..kkkhg...kk.e...g.......g....eadbbddadbdbdeddbbe..dbbddd
+F    #.          #.     ,#" ."#,  ##       .    .....  .o.ooo. . .....oo.	...hc..........hc.....hll.gllh..ll.......g....ddddd..dbdbbbd.d.dgdddbbd
+F - --- --- --- --- --- --- --- --- --- --- --- ---o-- o.....    .   ..	f.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffeff.edaddd....a...aa
+F                                     .                                 .	....................................a.................................a
+F    .."..",  """##"""  "#,  ,#"  ##"""",                      .	...ccicchi..hhiiiiii..iii..iii..iiiiiii......................d
+F    .#,.,."   o ##     o "##"    ##,,,,"  o                ...oo...       ..oo..	...chjcjcj...e.jj.....e.jjjj....jjjjjjj..e................dddbbgad.......ddbbdd
+F    ##          ##      .,##,  o ##                    ..... ..o.. o.....  ooo..	...kh..........kh......gkkkk..e.kk....................ddgdd.gdbdd.bddddd..bbbdd
+F    ##          ##     ,#"  "#,  ##        .   .....  .ooooo. ..  ...oo..	...lh..........lh.....lll..lll..ll........g...gddaa..dbbbbbd.aa..dddbbdd
+F  --- --- --- --- --- --- --- --- --- --- --- ---o--- ---.---   .  .  .	.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffbfff.fffdfff...a..a..d
+F                                     .                                 .	....................................a.................................a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                      .	...hhihhii..iiiiiiii..iii..iii..iiiiiii......................d
+F    ##,,,,"     ##       "##"    ##,,,,"                   ...ooo..       ..oo..	...hjjhjhj.....jj.......jjjj....jjjjjjj...................dddbbbad.......ddbbdd
+F    ##          ##       ,##,    ##                    .... ...o.. .....   .oo..	...kk..........kk.......kkkk....kk....................dddd.dddbdd.ddddd...dbbdd
+F    ##          ##     ,#"  "#,  ##             ....  ...ooo  ..  ...o...	...ll..........ll.....lll..lll..ll.............ddaa..dddbbb..aa..dddbddd
+F  --- --- --- --- --- --- --- --- --- --- --- ---o--- ---.--- --- --- -	.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffbfff.fffdfff.fff.fff.f
+F  .	.a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                      .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii......................d
+F    ##,,,,"     ##       "##"    ##,,,,"                   ...oo...        .oo..	...jjjjjjj.....jj.......jjjj....jjjjjjj...................dddbbdad........dbbdd
+F    ##          ##       ,##,    ##                    .... ...o.. .....   .oo..	...kk..........kk.......kkkk....kk....................dddd.dddbdd.ddddd...dbbdd
+F    ##          ##     ,#"  "#,  ##             ....  ....oo  ..  ...o...	...ll..........ll.....lll..lll..ll.............ddaa..ddddbb..aa..dddbddd
+F --- --- --- --- --- --- --- --- --- --- --- ---.--- ---.---.--- --- --- --- ---	fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fffafffdfff.fff.fff.fff.fff
+F  .	.a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                     .  .           ..	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.....................d..d...........da
+F    ##,,,,"     ##       "##"    ##,,,,"                   ...oo..        ...o.	...jjjjjjj.....jj.......jjjj....jjjjjjj...................dadbbdd........addbd
+F    ##          ##       ,##,    ##       o           ........oo........  . o..	...kk..........kk.......kkkk....kk.......e...........daddddddbbdddddddd..d.bda
+F    ##          ##     ,#"  "#,  ##             .. .  ..o.o.. .. ...o....	...ll..........ll.....lll..lll..ll.............ad.a..ddbdeda.dd.dddbdddd
+F --- --- ---===- --- --- --- --- --- --- --- ---.--- ---.--- --- ---.--- --- ---	fff.fff.fffeeef.fff.fff.fff.fff.fff.fff.fff.fffdfff.fffafff.fff.fffdfff.fff.fff
+F  .	.a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                     .  .           ..	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.....................d..d...........da
+F    ##,,,,"     ##       "##"    ##,,,,"                   ...oo..        ...o.	...jjjjjjj.....jj.......jjjj....jjjjjjj...................dadbbdd........addbd
+F    ##          ##       ,##,    ##      o.           ........oo........  . o..	...kk..........kk.......kkkk....kk......eg...........daddddddbbdddddddd..d.bda
+F    ##          ##     ,#"  "#,  ##             .. .  ..o.o.. .. ...o....	...ll..........ll.....lll..lll..ll.............ad.a..ddbdeda.dd.dddbdddd
+F -- --- --- ---===- --- --- --- --- --- --- --- ---.---.---.--- --- --- --- ---	ff.fff.fff.fffeeef.fff.fff.fff.fff.fff.fff.fff.fffafffdfffdfff.fff.fff.fff.fff
+F  .	.a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                     .  .           ..	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.....................d..d...........da
+F    ##,,,,"     ##       "##"    ##,,,,"                   ...o...        . .o..	...jjjjjjj.....jj.......jjjj....jjjjjjj...................dadbddd........a.dbdd
+F    ##          ##       ,##,    ##      o            ..... ..oo........  . o..	...kk..........kk.......kkkk....kk......e............daddd.ddbbdddddddd..d.bda
+F    ##          ##     ,#"  "#,  ##             .. .  ..o.o.. .. ...o....	...ll..........ll.....lll..lll..ll.............ad.a..ddbdeda.dd.dddbdddd
+F -- --- --- --- --===-- --- --- --- --- --- --- ---.---.---.--- --- --- --- ---	ff.fff.fff.fff.ffeeeff.fff.fff.fff.fff.fff.fff.fffafffdfffdfff.fff.fff.fff.fff
+F                                               .	..............................................a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                       ..         .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.......................dd.........a
+F    ##,,,,"     ##       "##"    ##,,,,"                   ...o...          ..o.	...jjjjjjj.....jj.......jjjj....jjjjjjj...................addbddd..........ddbd
+F .  ##          ##       ,##,    ##                .  ........oo........   .....	a..kk..........kk.......kkkk....kk................a..ddddddddbbdddddddd...dddad
+F    ##          ##     ,#"  "#,  ##            ....   ..ooo..    ..o.o...  .	...ll..........ll.....lll..lll..ll............aaad...ddbebdd....adbdbdda..a
+F - --- --- --- --- --===-- --- --- --- --- --- ---o--- ---.--- ---.---.--- --- -	f.fff.fff.fff.fff.ffeeeff.fff.fff.fff.fff.fff.fffbfff.fffafff.fffdfffdfff.fff.f
+F                                               .	..............................................a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                       .          .	...mmnniii..iiiiiiii..iii..iii..iiiiiii.......................d..........a
+F    ##,,,,"     ##       "##"    ##,,,,"                  ....o...          ..o.	...nnjjjjj.....jj.......jjjj....jjjjjjj..................daddbddd..........ddbd
+F .  ##          ##       ,##,    ##                .  ........oo........   . ...	a..kk..........kk.......kkkk....kk................a..ddddddddbbdddddddd...d.dad
+F    ##          ##     ,#"  "#,  ##            ....   ..o.o..    ..o.o...  .	...ll..........ll.....lll..lll..ll............aaad...ddedbdd....adbdbdda..a
+F - --- --- --- --- --- -===--- --- --- --- --- ---o--- ---.--- ---.---.--- --- -	f.fff.fff.fff.fff.fff.feeefff.fff.fff.fff.fff.fffbfff.fffafff.fffdfffdfff.fff.f
+F                                               .	..............................................a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                       .          .	...innmmmn..iiiiiiii..iii..iii..iiiiiii.......................d..........a
+F    ##,,,,"     ##       "##"    ##,,,,"                  ....o..           ..o.	...nmmmnnj.....jj.......jjjj....jjjjjjj..................daddbdd...........ddbd
+F .  ##          ##       ,##,    ##                .  ........oo........     ...	a..mm..........kk.......kkkk....kk................a..ddddddddbbdddddddd.....dad
+F    ##          ##     ,#"  "#,  ##            ....  .o.o.o..    ..o.o...  .	...nn..........ll.....lll..lll..ll............aaad..aegbdbdd....adbdbdda..a
+F  --- --- --- --- --- --- -===--- --- --- --- ---o--- ---.--- --- --- --- --- --	.fff.fff.fff.fff.fff.fff.feeefff.fff.fff.fff.fffbfff.fffafff.fff.fff.fff.fff.ff
+F                                               .	..............................................a
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                     ...          .  ..	...iiiiinn..mnniiiii..iii..iii..iiiiiii.....................add..........a..ad
+F    ##,,,,"     ##       "##"    ##,,,,"                   .o.o...   .     .....	...jjjnnmm.....jj.......jjjj....jjjjjjj...................dbdbddd...d.....adddd
+F .  ##          ##       ,##,    ##                .   ..o....... ..o...    ....	a..kn..........kk.......kkkk....kk................a...ddbdddddaa.ddbdda....addd
+F    ##          ##     ,#"  "#,  ##            . . . o.o..o   .   .oooo..  .	...nm..........ll.....lll..lll..ll............a.a.d.egbddb...d...abbbbad..a
+F  --- --- --- --- --- --- --- === --- --- --- ---.--- ---.--- --- ---.--- --- --	.fff.fff.fff.fff.fff.fff.fff.eee.fff.fff.fff.fffdfff.fffafff.fff.fffdfff.fff.ff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ....             ..	...iiiiiii..nnmmmnni..iii..iii..iiiiiii....................aadd.............ad
+F    ##,,,,"     ##       "##"    ##,,,,"                   .o.o...   .      ....	...jjjjjjj.....nn.......jjjj....jjjjjjj...................dbdbddd...d......dddd
+F    ##          ##       ,##,    ##                    .......... ..o...    ....	...kk..........kk.......kkkk....kk....................ddddddddaa.ddbdda....addd
+F    ##          ##     ,#"  "#,  ##              . o...o... ...   .oooo..	...ll..........ll.....lll..lll..ll..............a.egdabddd.dad...abbbbdd
+F --- --- --- --- --- --- --- --- === ---.--- ---.---.--- --- --- ---.--- --- ---	fff.fff.fff.fff.fff.fff.fff.fff.eee.fffafff.fffdfffdfff.fff.fff.fffdfff.fff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ....             ..	...iiiiiii..iiiinnmm..nii..iii..iiiiiii....................aadd.............ad
+F    ##,,,,"     ##       "##"    ##,,,,"                   .o.o...   .      ....	...jjjjjjj.....nm.......jjjj....jjjjjjj...................dbdbddd...d......dddd
+F    ##          ##       ,##,    ##                   ........... ..o...    ....	...kk..........mm.......kkkk....kk...................dddddddddaa.ddbdda....addd
+F    ##          ##     ,#"  "#,  ##              .o. ..o... ...   .oooo..	...ll..........nn.....lll..lll..ll..............aeg.ddbddd.dad...abbbbdd
+F --- --- --- --- --- --- --- --- ---===-.--- ---.---.--- --- --- ---.--- --- ---	fff.fff.fff.fff.fff.fff.fff.fff.fffeeefafff.fffdfffdfff.fff.fff.fffdfff.fff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ..                ..	...iiiiiii..iiiiiiii..mmm..iii..iiiiiii....................aa................ad
+F    ##,,,,"     ##       "##"    ##,,,,"                  .......    .      ...o	...jjjjjjj.....jj.......njjj....jjjjjjj..................dddddad....d......dddb
+F    ##          ##       ,##,    ##                  ....o .ooo..  ......   ....	...kk..........kn.......kkkk....kk..................ddddb.dbbbdd..dddddd...dddd
+F    ##          ##     ,#"  "#,  ##             o... ...oo. ...    ..o...	...ll..........nm.....lll..lll..ll.............egdd.dddbbd.ddd....ddbddd
+F -- --- --- --- --- --- --- --- --- ---===- --- ---.--- --- --- ---.--- --- ---	ff.fff.fff.fff.fff.fff.fff.fff.fff.fffeeef.fff.fffdfff.fff.fff.fffdfff.fff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ..                ..	...iiiiiii..iiiiiiii..iin..mmn..iiiiiii....................aa................ad
+F    ##,,,,"     ##       "##"    ##,,,,"              .   .......    .      ...o	...jjjjjjj.....jj.......mmmn....jjjjjjj..............d...dddddad....d......dddb
+F    ##          ##       ,##,    ##                  ....o .ooo..  ......   ....	...kk..........kk.......mnnk....kk..................ddddb.dbbbdd..dddddd...dddd
+F    ##          ##     ,#"  "#,  ##            o ... ...oo. ...    ..o...	...ll..........ll.....mnn..lll..ll............e.ddd.dddbbd.ddd....ddbddd
+F -- --- --- --- --- --- --- --- --- --- --===-- ---.--- --- --- ---.--- --- ---	ff.fff.fff.fff.fff.fff.fff.fff.fff.fff.ffeeeff.fffdfff.fff.fff.fffdfff.fff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ..                 .	...iiiiiii..iiiiiiii..iii..inn..mnniiii....................aa.................d
+F    ##,,,,"     ##       "##"    ##,,,,"    .         .   .......    .      ...o	...jjjjjjj.....jj.......jjnn....njjjjjj....a.........d...dddddad....d......dddb
+F    ##          ##       ,##,    ##               . ...... .ooo..  ......     .	...kk..........kk.......nnmm....kk...............a.addddd.dbbbdd..dddddd.....d
+F    ##          ##     ,#"  "#,  ##         .o.  ... ...oo.....    ..o...	...ll..........ll.....nnm..nnl..ll.........aeg..ddd.dddbbddddd....ddbddd
+F -.--- --- --- --- --- --- --- --- --- --- --===--o--- --- --- --- ---.--- --- -	fafff.fff.fff.fff.fff.fff.fff.fff.fff.fff.ffeeeffbfff.fff.fff.fff.fffdfff.fff.f
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ..               . .	...iiiiiii..iiiiiiii..iii..iii..nnmmmnn....................dd...............d.d
+F    ##,,,,"     ##       "##"    ##,,,,"    .          . ...o...             ..o	...jjjjjjj.....jj.......jjjj....mmmnnjj....a..........d.dddbddd.............ddb
+F    ##          ##       ,##,    ##               . ..o.o....o...  ......    ...	...kk..........kk.......kkkk....mn...............a.aabdbdaddbdda..dddddd....ada
+F    ##          ##     ,#"  "#,  ##         o    ..  ...o.. .. . . ..o.o.	...ll..........ll.....lll..nmm..nl.........e....aa..dddbda.aa.d.d.ddbdbd
+F -.--- --- --- --- --- --- --- --- --- --- ---.-===---.--- --- --- ---.--- --- -	fafff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffafeeefffdfff.fff.fff.fffdfff.fff.f
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ..               . .	...iiiiiii..iiiiiiii..iii..iii..iiiinnm....................dd...............d.d
+F    ##,,,,"     ##       "##"    ##,,,,"    .          . ...o...             ..o	...jjjjjjj.....jj.......jjjj....jjnnmmm....a..........d.dddbddd.............adb
+F    ##          ##       ,##,    ##               . ..o.o....o...  ......     ..	...kk..........kk.......kkkk....nn...............a.aabdbdaddbdda..dddddd.....da
+F    ##          ##     ,#"  "#,  ##        o.    ..  ...o. ... . . ..o.o.	...ll..........ll.....lll..lll..mm........ea....aa..dddbd.daa.d.d.ddbdbd
+F  --- ---.--- --- --- --- --- --- --- --- --- ---o-===--- --- --- ---.--- --- --	.fff.fffafff.fff.fff.fff.fff.fff.fff.fff.fff.fffbfeeefff.fff.fff.fffdfff.fff.ff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                    ..                 .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii....................dd.................d
+F    ##,,,,"     ##       "##"    ##,,,,"    .         .. ...o...             ..o	...jjjjjjj.....jj.......jjjj....jjjjjjn....a.........ad.dddbddd.............adb
+F    ##          ##       ,##,    ##               . ..o.o....o...  ......     ..	...kk..........kk.......kkkk....kk...............a.dabdbdaddbdda..dddddd.....da
+F    ##          ##     ,#"  "#,  ##       o .    ..  ...o  ... . . ..ooo.	...ll..........ll.....lll..lll..ll.......e.a....aa..dddb..daa.d.d.ddbbbd
+F  --- ---.--- --- --- --- --- --- --- --- --- ---o--- === --- --- ---.--- --- --	.fff.fffafff.fff.fff.fff.fff.fff.fff.fff.fff.fffbfff.eee.fff.fff.fffdfff.fff.ff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",            .         .                .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii............a.........d................a
+F    ##,,,,"     ##       "##"    ##,,,,"              .. ......             ...o	...jjjjjjj.....jj.......jjjj....jjjjjjj..............da.addddd.............dadb
+F    ##          ##       ,##,    ##                 ...o.............o....   ...	...kk..........kk.......kkkk....kk.................dddbddddddddaddadbddad...daa
+F    ##          ##     ,#"  "#,  ##      o       ..  ..........   ..ooo...	...ll..........ll.....lll..lll..ll......e.......dd..dddddaddda...dabbbddd
+F --- --- --- --- --- --- --- --- --- --- --- ---.---.--- === --- ---.---.--- ---	fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfffdfff.eee.fff.fffdfffdfff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",            .         .                .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii............a.........d................a
+F    ##,,,,"     ##       "##"    ##,,,,"              .. ......              ..o	...jjjjjjj.....jj.......jjjj....jjjjjjj..............da.addddd..............adb
+F    ##          ##       ,##,    ##                 ...o.............o....    ..	...kk..........kk.......kkkk....kk.................dddbddddddddaddadbddad....aa
+F    ##          ##     ,#"  "#,  ##              ..  ..........   ..ooo.o.	...ll..........ll.....lll..lll..ll..............dd..dddddaddda...dabbbdbd
+F --- --- --- --- --- --- --- --- --- --- --- ---.---.--- ---===- ---.---.--- ---	fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfffdfff.fffeeef.fffdfffdfff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",            .         .                .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii............a.........d................a
+F    ##,,,,"     ##       "##"    ##,,,,"              .. ......              ...	...jjjjjjj.....jj.......jjjj....jjjjjjj..............da.addddd..............add
+F    ##          ##       ,##,    ##                 ...o.......... ..o....    ..	...kk..........kk.......kkkk....kk.................dddbddddddddad.adbddad....aa
+F    ##          ##     ,#"  "#,  ##              .. ...........   ...oo.o.	...ll..........ll.....lll..lll..ll..............dd.ddddddaddda...dadbbdbd
+F -- --- --- --- --- --- --- --- --- --- --- --- ---.--- --- ---===-.---.--- ---	ff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fff.fffeeefdfffdfff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",            .        .                .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii............a........a................d
+F    ##,,,,"     ##       "##"    ##,,,,"                 ....o.       ..      .o	...jjjjjjj.....jj.......jjjj....jjjjjjj.................ddddbd.......dd......db
+F    ##          ##       ,##,    ##                ...oo...ooo..   .......	...kk..........kk.......kkkk....kk................dddbbdadbbbdd...dadddad
+F    ##          ##     ,#"  "#,  ##              .  ..... ......   ..ooo..	...ll..........ll.....lll..lll..ll..............d..daddd.aaaddd...ddbbbdd
+F -- --- --- --- --- --- --- --- --- --- --- --- ---.--- --- --- --===--.--- ---	ff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fff.fff.ffeeeffdfff.fff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                     .                .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.....................a................d
+F    ##,,,,"     ##       "##"    ##,,,,"               . ....o.     . ..      .o	...jjjjjjj.....jj.......jjjj....jjjjjjj...............a.ddddbd.....a.dd......db
+F    ##          ##       ,##,    ##                ...oo...ooo..   .......	...kk..........kk.......kkkk....kk................dddbbdadbbbdd...dadddad
+F    ##          ##     ,#"  "#,  ##            . . ...... ......   ..ooo..	...ll..........ll.....lll..lll..ll............a.d.adaddd.aaaddd...ddbbbdd
+F - --- --- --- --- --- --- --- --- --- --- --- ---.--- --- --- --- --===-- --- -	f.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fff.fff.fff.ffeeeff.fff.f
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                     .                .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.....................a................d
+F    ##,,,,"     ##       "##"    ##,,,,"            .  . ....o.     . ..      .o	...jjjjjjj.....jj.......jjjj....jjjjjjj............d..a.ddddbd.....a.dd......db
+F    ##          ##       ,##,    ##                ...oo...ooo..    ......	...kk..........kk.......kkkk....kk................dddbbdadbbbdd....adddad
+F    ##          ##     ,#"  "#,  ##            . . ...... ......   ..ooo..	...ll..........ll.....lll..lll..ll............a.d.adaddd.aaaddd...ddbbbdd
+F - --- --- --- --- --- --- --- --- --- --- --- ---.--- --- --- --- ---.-===--- -	f.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fff.fff.fff.fffafeeefff.f
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                                       .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.......................................d
+F    ##,,,,"     ##       "##"    ##,,,,"            .  . .......    .        ..o	...jjjjjjj.....jj.......jjjj....jjjjjjj............d..a.dadddda....a........adb
+F    ##          ##       ,##,    ##                ..oo. ..ooo....  .......	...kk..........kk.......kkkk....kk................ddbbd.adbbbddad..addddad
+F    ##          ##     ,#"  "#,  ##            . .. ..... ..... .   .......	...ll..........ll.....lll..lll..ll............a.da.addda.ddaad.a...addddda
+F  --- --- --- --- --- --- --- --- --- --- --- ---o--- --- --- --- ---.--- -===--	.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffbfff.fff.fff.fff.fffdfff.feeeff
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",                                       .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii.......................................d
+F    ##,,,,"     ##       "##"    ##,,,,"            .  . .......    .         .o	...jjjjjjj.....jj.......jjjj....jjjjjjj............d..a.dadddda....a.........db
+F    ##          ##       ,##,    ##                ..oo. ..oooo...  .......	...kk..........kk.......kkkk....kk................ddbbd.adbbbbdad..addddad
+F    ##          ##     ,#"  "#,  ##            . .. ..... .......   .......	...ll..........ll.....lll..lll..ll............a.da.addda.ddaadda...addddda
+F  --- --- --- --- --- --- --- --- --- --- --- ---o--- --- --- --- ---.--- --- ==	.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffbfff.fff.fff.fff.fffdfff.fff.ee
+F 	
+F    ##"""",  """##"""  "#,  ,#"  ##"""",        .               .              .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii........a...............a..............d
+F    ##,,,,"     ##       "##"    ##,,,,"            .    .......              .o	...jjjjjjj.....jj.......jjjj....jjjjjjj............d....dadddda..............db
+F    ##          ##       ,##,    ##                ..oo. ..oooo...  .......	...kk..........kk.......kkkk....kk................ddbbd.adbbbbdad..addddad
+F    ##          ##     ,#"  "#,  ##              .  ....  ........  .......	...ll..........ll.....lll..lll..ll..............d..addd..ddadddad..addddda
+F --- --- --- --- --- --- --- --- --- --- --- ---.--- --- --- --- --- ---.--- ---	fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fff.fff.fff.fff.fffdfff.fff
+S 	
+S    ##"""",  """##"""  "#,  ,#"  ##"""",        .               .              .	...iiiiiii..iiiiiiii..iii..iii..iiiiiii........a...............a..............d
+S    ##,,,,"     ##       "##"    ##,,,,"            .    .......              .o	...jjjjjjj.....jj.......jjjj....jjjjjjj............d....dadddda..............db
+S    ##          ##       ,##,    ##                ..oo. ..oooo...  .......	...kk..........kk.......kkkk....kk................ddbbd.adbbbbdad..addddad
+S    ##          ##     ,#"  "#,  ##              .  ....  ........  .......	...ll..........ll.....lll..lll..ll..............d..addd..ddadddad..addddda
+S --- --- --- --- --- --- --- --- --- --- --- ---.--- --- --- --- --- ---.--- ---	fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fff.fffdfff.fff.fff.fff.fff.fffdfff.fff
+'
+# <<< ptxp brand frames <<<
 
 usage() {
   cat <<'EOF'
@@ -93,57 +321,40 @@ ui_init() {
 # command string.
 # shellcheck disable=SC2016
 ui_awk='
-function remeu(a, m) { a = a % m; if (a < 0) a += m; return a }
-function absv(a) { return a < 0 ? -a : a }
-function put(x, y, ch, tone, pri,   k) {
-  if (y < 0 || y >= H || x < 0 || x >= W) return
-  k = y * W + x
-  if (CP[k] > pri) return
-  CC[k] = ch; CT[k] = tone; CP[k] = pri
+# DESIGN.md "The brand": the band is brand::field of ptxp-ui, played from
+# the frames in ptxp_frames: the condensing frames once, then the calm loop,
+# and the frozen frame at the end. One byte per cell (GLYPH maps it back):
+# substr counts bytes in mawk and macOS awk.
+function load(path,   line, n, tab, k, p) {
+  NF_ = 0; NS = 0
+  while ((getline line < path) > 0) {
+    if (substr(line, 1, 2) == "I ") {
+      n = split(line, p, " ")
+      INK[p[2]] = ESC "[0;" (p[5] == 1 ? "1;" : "") (truecolor == 1 ? "38;2;" p[3] : "38;5;" p[4]) "m"
+    } else if (substr(line, 1, 2) == "F " || substr(line, 1, 2) == "S ") {
+      tab = index(line, "\t")
+      k = substr(line, 1, 1)
+      if (k == "F") { FC[NF_] = substr(line, 3, tab - 3); FI[NF_] = substr(line, tab + 1); NF_++ }
+      else { SC[NS] = substr(line, 3, tab - 3); SI[NS] = substr(line, tab + 1); NS++ }
+    }
+  }
+  close(path)
+  NFR = int(NF_ / H)
 }
-# DESIGN.md "The brand": frame f of the field, W x H cells, integer math.
-function field(f,   x, y, k, cx, cy, hy, xl, c, si, t, base, w, ty, r, n, i, parts, eq) {
-  for (k = 0; k < W * H; k++) { CC[k] = " "; CT[k] = ""; CP[k] = 0 }
-  cx = int(W * 36 / 100); cy = int(H * 54 / 100); hy = int(H * 58 / 100); xl = int(W * 82 / 100)
-  for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
-    if ((x * 37 + y * 53 + f * 11 + x * y * 3) % 101 < 3) put(x, y, "·", "F", 1)
-    c = absv(x - cx) + 4 * absv(y - cy) + int(x / 6) - f
-    if (x < xl && remeu(c, 24) == 12) put(x, y, ((x + y) % 5 == 0) ? "╌" : "·", "F", 2)
-    if (y == hy && x % 2 == 0 && (x + f) % 13 < 2) put(x, y, "─", ((x + f) % 3 == 0) ? "A" : "D", 3)
-    if (x >= IND && !(x < IND + MW && y >= 1 && y <= 4) && x % 4 == 0 && y > 0 && y < H - 1) {
-      si = int(x / 4)
-      if ((y + 2 * si + int(f / 2)) % 6 < 2) put(x, y, ((si + y) % 4 == 0) ? "┃" : "▎", "D", 4)
-    }
+# One band row: an SGR per ink run; blanks never switch ink.
+function paint(cells, inks,   x, c, i, s, cur, n) {
+  s = ""; cur = ""; n = length(cells)
+  for (x = 1; x <= n; x++) {
+    c = substr(cells, x, 1); i = substr(inks, x, 1)
+    if (i != "." && i != cur) { cur = i; s = s INK[i] }
+    s = s ((c in GLYPH) ? GLYPH[c] : c)
   }
-  for (t = 0; t < 3; t++) {
-    base = int(H * TB[t] / 100)
-    for (x = 0; x < W; x++) {
-      w = (2 * x + f + 7 * t) % 16
-      if (w > 7) w = 15 - w
-      ty = base + int((w - 3) / 2)
-      if (ty < 0) ty = 0
-      if ((x + f + 13 * t) % 41 == 0) put(x, ty, "◆", "S", 6)
-      else if ((x + f) % 12 == 0) put(x, ty, "•", "A", 6)
-      else put(x, ty, "·", "A", 3)
-    }
-  }
-  for (r = 0; r < 4; r++) {
-    n = split(MARK[r], parts, "|")
-    for (i = 1; i <= n; i++) {
-      eq = index(parts[i], "=")
-      put(IND + substr(parts[i], 1, eq - 1), r + 1, substr(parts[i], eq + 1), "S", 8)
-    }
-  }
+  return s (cur == "" ? "" : RESET)
 }
-# One band row: an SGR per tone run; blanks never switch tone.
-function band_row(y,   x, k, s, cur) {
-  s = ""; cur = ""
-  for (x = 0; x < W; x++) {
-    k = y * W + x
-    if (CC[k] != " " && CT[k] != cur) { cur = CT[k]; s = s TONE[cur] }
-    s = s CC[k]
-  }
-  return s RESET
+function band(f, y,   idx) {
+  if (stopping && NS == H) return paint(SC[y], SI[y])
+  idx = f < NFR ? f : CONDENSE + (f - CONDENSE) % (NFR - CONDENSE)
+  return paint(FC[idx * H + y], FI[idx * H + y])
 }
 function size(b) {
   if (b >= 1000000) return sprintf("%.1f MB", b / 1000000)
@@ -167,11 +378,10 @@ function file_size(   got, cmd) {
 function compose(   n, y, line, label, detail, mode, total, got, filled, bar, c, secs) {
   n = 0
   R[n++] = ""
-  if (banner == 1) {
-    field(frame)
-    for (y = 0; y < H; y++) R[n++] = band_row(y)
+  if (banner == 1 && NFR > CONDENSE) {
+    for (y = 0; y < H; y++) R[n++] = band(frame, y)
   }
-  R[n++] = " " BOLD "PTXP" RESET "  " DIM "the Platinum Experience · cloud-first development" RESET
+  R[n++] = "   " BOLD "PTXP" RESET "  the Platinum Experience " FAINT "·" RESET " " DIM "cloud-first development" RESET
   R[n++] = ""
   line = ""
   if ((getline line < titlef) <= 0) line = ""
@@ -227,27 +437,22 @@ function draw(n,   i) {
   fflush()
 }
 BEGIN {
-  ESC = "\033"; H = 6; IND = 3; MW = 36
-  TB[0] = 30; TB[1] = 49; TB[2] = 72
-  MARK[0] = "0=█|1=█|2=▀|3=▀|4=▀|5=▀|6=▄|9=▀|10=▀|11=▀|12=█|13=█|14=▀|15=▀|16=▀|19=▀|20=█|21=▄|24=▄|25=█|26=▀|29=█|30=█|31=▀|32=▀|33=▀|34=▀|35=▄"
-  MARK[1] = "0=█|1=█|2=▄|3=▄|4=▄|5=▄|6=▀|12=█|13=█|21=▀|22=█|23=█|24=▀|29=█|30=█|31=▄|32=▄|33=▄|34=▄|35=▀"
-  MARK[2] = "0=█|1=█|12=█|13=█|21=▄|22=█|23=█|24=▄|29=█|30=█"
-  MARK[3] = "0=█|1=█|12=█|13=█|19=▄|20=█|21=▀|24=▀|25=█|26=▄|29=█|30=█"
+  ESC = "\033"; H = 6; CONDENSE = 9
+  GLYPH["#"] = "█"; GLYPH["\""] = "▀"; GLYPH[","] = "▄"; GLYPH["o"] = "•"; GLYPH["."] = "·"; GLYPH["-"] = "─"; GLYPH["="] = "━"
   RESET = ESC "[0m"; BOLD = ESC "[1m"
   if (truecolor == 1) {
     DIM = ESC "[38;2;140;140;150m"; FAINT = ESC "[38;2;82;82;91m"; AC = ESC "[38;2;110;190;255m"
   } else {
     DIM = ESC "[38;5;245m"; FAINT = ESC "[38;5;239m"; AC = ESC "[38;5;75m"
   }
-  TONE["S"] = RESET BOLD; TONE["D"] = RESET DIM; TONE["F"] = RESET FAINT; TONE["A"] = RESET AC
-  W = width + 0
+  load(ENVIRON["PTXP_FRAMES"])
   if (dump == 1) {
-    # One frame as text (tests): chars, a tab, one tone letter per cell.
-    field(frame + 0)
+    # One frame as text (tests): its cells, a tab, one ink letter per cell.
+    idx = frame < NFR ? frame : CONDENSE + (frame - CONDENSE) % (NFR - CONDENSE)
     for (y = 0; y < H; y++) {
-      a = ""; b = ""
-      for (x = 0; x < W; x++) { k = y * W + x; a = a CC[k]; b = b (CT[k] == "" ? "." : CT[k]) }
-      print a "\t" b
+      a = ""; c = FC[idx * H + y]
+      for (x = 1; x <= length(c); x++) { ch = substr(c, x, 1); a = a ((ch in GLYPH) ? GLYPH[ch] : ch) }
+      print a "\t" FI[idx * H + y]
     }
     exit
   }
@@ -286,19 +491,21 @@ ui_start() {
     # One column short of the edge, so a full row never wraps; capped at 120.
     ui_width=$((ui_cols - 1))
     [ "$ui_width" -le 120 ] || ui_width=120
+    # The band is drawn at its own width (79, an 80-column terminal's): narrower, the wordmark alone.
     ui_banner=0
-    [ "$ui_width" -lt 48 ] || ui_banner=1
+    [ "$ui_width" -lt 79 ] || ui_banner=1
+    printf '%s' "$ptxp_frames" > "$tmp/frames"
     # Keys typed meanwhile (Ctrl-C's ^C too) would echo into the middle of a
     # frame's escape sequences, and Ctrl-C flushes the terminal's pending
     # output, half a frame with it, so the renderer loses track of the cursor.
     # Nothing reads keys here: echo and the flush are off until the end.
     ui_stty="$(stty -g < /dev/tty 2>/dev/null)" &&
       { stty -echo noflsh < /dev/tty 2>/dev/null || stty -echo < /dev/tty 2>/dev/null; } || ui_stty=""
-    PTXP_UI_DIR="$tmp" awk -v banner="$ui_banner" -v truecolor="$UI_TRUE" \
+    PTXP_UI_DIR="$tmp" PTXP_FRAMES="$tmp/frames" awk -v banner="$ui_banner" -v truecolor="$UI_TRUE" \
       -v width="$ui_width" -v height="$ui_rows" -v ppid="$$" "$ui_awk" >&2 &
     ui_pid=$!
   else
-    printf ' %sPTXP%s  %sthe Platinum Experience %s cloud-first development%s\n\n' "$C_S" "$C_0" "$C_D" "$SEP" "$C_0" >&2
+    printf '   %sPTXP%s  the Platinum Experience %s%s%s %scloud-first development%s\n\n' "$C_S" "$C_0" "$C_D" "$SEP" "$C_0" "$C_D" "$C_0" >&2
   fi
 }
 
@@ -338,12 +545,23 @@ step() {
   printf '%s\n%s\n%s\n' "$1" "${2:-}" "${3:-}" > "$tmp/active.tmp" && mv -f "$tmp/active.tmp" "$tmp/active"
 }
 
-# done_line <glyph> <label> <detail> [time]: `  ✓ label   detail   0.4s`.
+# done_line <glyph> <label> <detail> [time]: `  ✓ label   detail ……… 0.4 s`,
+# the time right-aligned at column 80 (or the terminal's edge) as ptxp-ui does.
 done_line() {
   ui_step=""
   [ -z "$ui_pid" ] || rm -f "$tmp/active"
   dl_label="$(printf '%-12s' "$2")"
-  ui_line "  $1 $dl_label${3:+ ${C_D}$3${C_0}}${4:+  ${C_D}$4${C_0}}"
+  dl_line="  $1 $dl_label${3:+ ${C_D}$3${C_0}}"
+  if [ -n "${4:-}" ]; then
+    # Visible width: 2 + glyph + 1 + label + detail (details are ASCII here).
+    dl_used=$((2 + 1 + 1 + ${#dl_label} + ${3:+1} + ${#3}))
+    dl_edge=80
+    if [ "${ui_width:-80}" -lt 80 ]; then dl_edge=$ui_width; fi
+    dl_gap=$((dl_edge - dl_used - ${#4}))
+    [ "$dl_gap" -ge 2 ] || dl_gap=2
+    dl_line="$dl_line$(printf '%*s' "$dl_gap" '')${C_D}$4${C_0}"
+  fi
+  ui_line "$dl_line"
 }
 
 ok() { done_line "${C_A}${G_OK}${C_0}" "$1" "${2:-}" "$(took)"; }
@@ -375,9 +593,12 @@ now_ms() {
   esac
 }
 
+# `40 ms`, `0.4 s`, `12 s`: ptxp-ui's fmt_duration.
 took() {
   tk=$(($(now_ms) - ui_t0))
-  if [ "$tk" -lt 100 ]; then printf '%dms' "$tk"; else printf '%d.%ds' "$((tk / 1000))" "$(((tk % 1000) / 100))"; fi
+  if [ "$tk" -lt 100 ]; then printf '%d ms' "$tk"
+  elif [ "$tk" -lt 9950 ]; then printf '%d.%d s' "$(((tk + 50) / 1000))" "$((((tk + 50) % 1000) / 100))"
+  else printf '%d s' "$(((tk + 500) / 1000))"; fi
 }
 
 # 1234567 -> 1.2 MB
@@ -708,14 +929,16 @@ main() {
       --uninstall) mode=uninstall ;;
       -h | --help) usage; exit 0 ;;
       # One frame of the field as text, for tests and parity with ptxp-ui.
-      --dump-field) awk -v dump=1 -v width="${2:-80}" -v frame="${3:-0}" "$ui_awk"; exit 0 ;;
+      --dump-field)
+        df="$(mktemp "${TMPDIR:-/tmp}/ptxp-frames.XXXXXX")" && printf '%s' "$ptxp_frames" > "$df"
+        PTXP_FRAMES="$df" awk -v dump=1 -v frame="${3:-0}" "$ui_awk"; rm -f "$df"; exit 0 ;;
       *) echo "install.sh: unknown option $1 (see --help)" >&2; exit 2 ;;
     esac
     shift
   done
   [ -n "${HOME:-}" ] || { echo "install.sh: HOME is not set" >&2; exit 1; }
   dir="${PTXP_INSTALL_DIR:-$HOME/.local/bin}"
-  base="${PTXP_DOWNLOAD_BASE:-$PTXP_GITHUB_BASE}"
+  base="${PTXP_DOWNLOAD_BASE:-$PTXP_DEFAULT_BASE}"
   base="${base%/}"
   dl_pid="" sums_pid="" stage=""
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/ptxp-install.XXXXXX")" || { echo "install.sh: cannot create a temp dir" >&2; exit 1; }

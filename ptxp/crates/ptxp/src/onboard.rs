@@ -45,6 +45,12 @@ pub struct OnboardOpts {
     pub link: Option<LinkPolicy>,
     /// Share timings with the org's ptxp-metrics store (None: leave as is).
     pub share_metrics: Option<bool>,
+    /// Production-grade repository secrets stay on this computer.
+    pub skip_prod: bool,
+    /// Where `ptxp` was started: its repo moves first (R26). None: not looked at.
+    pub start: Option<PathBuf>,
+    /// `--region`; None: the nearest.
+    pub region: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -81,10 +87,17 @@ pub struct Plan {
     pub size: spec::Size,
     pub monorepo: bool,
     pub region: Option<String>,
+    /// The region was picked for this computer (nearest), not set.
+    pub region_auto: bool,
     pub hook: bool,
     pub link: LinkPolicy,
     pub agents: Vec<AgentId>,
     pub scan_ms: u64,
+    /// The repo `ptxp` was started in (its box path): moved first.
+    pub start_repo: Option<String>,
+    /// The box path new windows open in after onboarding (R26).
+    pub first_dir: Option<String>,
+    pub skip_prod: bool,
 }
 
 impl Plan {
@@ -180,7 +193,12 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
             ptxp_metrics::record(ptxp_metrics::Event::new("scan", ms, true).attr("files", found.iter().map(|f| f.files).sum::<u64>()).attr("kinds", found.len() as u64));
             found
         });
-        let repos = if opts.no_repos { Vec::new() } else { repos_for(opts, &h) };
+        let mut repos = if opts.no_repos { Vec::new() } else { repos_for(opts, &h) };
+        if opts.skip_prod {
+            for r in &mut repos {
+                r.plan.skip_prod();
+            }
+        }
         (scan.join().unwrap_or_default(), repos)
     });
     let scan_ms = t0.elapsed().as_millis() as u64;
@@ -189,6 +207,16 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
     let base = if monorepo { spec::Size { cpu: 8, ram_mb: 16384, disk_gb: 80 } } else { spec::DEFAULT_SIZE };
     let size = spec::Size { cpu: opts.cpu.unwrap_or(base.cpu), ram_mb: opts.ram_mb.unwrap_or(base.ram_mb), disk_gb: opts.disk_gb.unwrap_or(base.disk_gb) };
     let code = if opts.repos.is_empty() { code_folder(&h) } else { Some(opts.repos.join(",")) };
+    let start_repo = repos.first().filter(|r| r.reason == HERE).map(|r| r.plan.dest.clone());
+    let first_dir = opts.start.as_deref().and_then(|d| ptxp_term::box_dir(d, &h)).filter(|_| start_repo.is_some());
+    let mut link = opts.link.clone().unwrap_or_else(default_link);
+    // The box reads the directory you started in from the start (R26).
+    if let Some(d) = opts.start.as_deref().filter(|d| start_repo.is_some() && !d.starts_with(&h)) {
+        let d = d.display().to_string();
+        if !link.files.contains(&d) {
+            link.files.push(d);
+        }
+    }
     Plan {
         kinds,
         history_days: window.days(),
@@ -198,16 +226,52 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
         size,
         monorepo,
         region: region.map(String::from),
+        region_auto: false,
         hook: opts.hook,
-        link: opts.link.clone().unwrap_or_else(default_link),
+        link,
         agents: ptxp_move::agents::local().iter().map(|a| a.id).collect(),
         scan_ms,
+        start_repo,
+        first_dir,
+        skip_prod: opts.skip_prod,
     }
 }
 
-/// Ports forwarded, links open here, clipboard shared, boxes read/write `~`; exec off.
+/// What only the API knows, into a plan: the region (`auto` when nobody set
+/// it) and the box size from the org's per-box cap (the tier's maximum, up
+/// to 16 cpu · 32 GB) unless `--cpu`/`--ram` chose one.
+pub fn place(plan: &mut Plan, opts: &OnboardOpts, region: Option<String>, cap: Option<spec::Size>) {
+    if plan.region.is_none() {
+        plan.region_auto = opts.region.is_none() && region.is_some();
+        plan.region = region;
+    }
+    if let Some(c) = cap {
+        if opts.cpu.is_none() && opts.ram_mb.is_none() {
+            plan.size = spec::Size { cpu: c.cpu.min(16), ram_mb: c.ram_mb.min(32768), disk_gb: plan.size.disk_gb };
+        }
+    }
+}
+
+/// The reason of the repo `ptxp` was started in.
+pub const HERE: &str = "you are here";
+
+/// The repository `dir` is in: the nearest ancestor with `.git`.
+pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// Ports forwarded, links open here, clipboard shared, boxes read `~` and
+/// write to Desktop and Downloads; exec off. Writing all of `~` is
+/// `ptxp link --allow-write`.
 pub fn default_link() -> LinkPolicy {
-    LinkPolicy { files: vec!["~".into()], write: true, open: true, clipboard: true, exec: false }
+    LinkPolicy {
+        files: vec!["~".into()],
+        write: true,
+        write_files: vec!["~/Desktop".into(), "~/Downloads".into()],
+        open: true,
+        clipboard: true,
+        exec: false,
+    }
 }
 
 fn repos_for(opts: &OnboardOpts, h: &Path) -> Vec<RepoPick> {
@@ -229,50 +293,76 @@ fn repos_for(opts: &OnboardOpts, h: &Path) -> Vec<RepoPick> {
             out.push(pick(p, days, opts.all_repos || explicit));
         }
     }
+    // Started inside a repo: it moves, first (R26), even outside the code folder.
+    if let Some(root) = opts.start.as_deref().and_then(repo_root).filter(|r| r != h) {
+        let real = std::fs::canonicalize(&root).unwrap_or(root.clone());
+        let at = out.iter().position(|o| std::fs::canonicalize(&o.plan.path).unwrap_or(o.plan.path.clone()) == real);
+        let mut here = match at {
+            Some(i) => out.remove(i),
+            None => {
+                let base = if real.starts_with(h) { h.to_path_buf() } else { real.parent().unwrap_or(&real).to_path_buf() };
+                let p = ptxp_move::repos::plan_repo(&real, &base);
+                let days = last_active_days(&p.path, now);
+                pick(p, days, true)
+            }
+        };
+        here.selected = true;
+        here.reason = HERE.into();
+        out.insert(0, here);
+    }
     out
 }
 
 // ── the plan screen ──────────────────────────────────────────────────────────
 
-/// The plan as the screen shows it (spec "Deterministic flow").
+/// The plan as the screen shows it (spec "Deterministic flow"): one label
+/// column, one value column ([`VALUE_COL`]), sizes right-aligned in their own.
 pub fn plan_lines(p: &Plan, caps: &ptxp_ui::Caps, agent: Option<&Agent>, share: Option<bool>) -> Vec<String> {
     let t = |tone, s: &str| if caps.color { format!("{}{s}{}", ptxp_ui::sgr(tone, caps), ptxp_ui::RESET) } else { s.to_string() };
     let dot = if caps.unicode { " · " } else { ", " };
-    let row = |label: &str, text: String| format!("  {}{}", t(Tone::Strong, &format!("{label:<14}")), text);
-    let sub = |text: String| format!("  {:<14}{text}", "");
+    let label = |indent: usize, l: &str, tone| t(tone, &format!("{:<w$}", l, w = VALUE_COL - indent));
+    let row = |l: &str, text: String| format!("  {}{text}", label(2, l, Tone::Strong));
+    let sub = |text: String| format!("{:<w$}{text}", "", w = VALUE_COL);
+    // Sizes in their own column, right-aligned, after the longest description.
+    let what_w = p.kinds.iter().filter(|k| k.selected).map(|k| ptxp_ui::width(kind_text(k.label).1) + 12).max().unwrap_or(0);
+    let size_w = p.kinds.iter().filter(|k| k.selected).map(|k| ptxp_ui::width(&ptxp_ui::fmt_bytes(k.bytes))).max().unwrap_or(0);
+    let item = |name: &str, what: &str, size: Option<String>| {
+        let mut l = format!("    {}{}", label(4, name, Tone::Text), t(Tone::Dim, what));
+        if let Some(sz) = size {
+            let gap = (what_w + 3).saturating_sub(ptxp_ui::width(what)) + size_w.saturating_sub(ptxp_ui::width(&sz));
+            l.push_str(&" ".repeat(gap.max(2)));
+            l.push_str(&t(Tone::Dim, &sz));
+        }
+        l
+    };
     let mut l = vec![String::new(), format!("  {}", t(Tone::Strong, "Moving to your Platinum home"))];
     let chosen: Vec<&KindRow> = p.kinds.iter().filter(|k| k.selected).collect();
-    let agents: Vec<&KindRow> = chosen.iter().copied().filter(|k| matches!(k.kind, KindId::Claude | KindId::Codex | KindId::Opencode | KindId::Pi)).collect();
-    let logins: Vec<&KindRow> = chosen
-        .iter()
-        .copied()
-        .filter(|k| matches!(k.kind, KindId::Gh | KindId::Aws | KindId::Gcloud | KindId::Npm | KindId::Vercel | KindId::Cloudflare | KindId::Supabase))
-        .collect();
+    let is_agent = |k: KindId| matches!(k, KindId::Claude | KindId::Codex | KindId::Opencode | KindId::Pi);
     let hist = match p.history_days {
         None => "all sessions".to_string(),
         Some(0) => "no sessions".to_string(),
         Some(d) => format!("{d} days of sessions"),
     };
-    for k in &agents {
-        let name = k.label.split(':').next().unwrap_or(k.label);
-        let what = if k.kind == KindId::Claude { format!("settings, skills, plugins, memory, {hist}") } else { "login, config, sessions".into() };
-        l.push(format!("    {}{}{}", t(Tone::Text, &format!("{name:<14}")), t(Tone::Dim, &what), t(Tone::Dim, &format!("   {}", ptxp_ui::fmt_bytes(k.bytes)))));
+    for k in chosen.iter().filter(|k| is_agent(k.kind)) {
+        let (name, what) = kind_text(k.label);
+        let what = what.replace("sessions", &hist);
+        l.push(item(name, &what, Some(ptxp_ui::fmt_bytes(k.bytes))));
     }
+    let logins: Vec<&str> = chosen.iter().map(|k| login_name(k.kind)).filter(|n| !n.is_empty()).collect();
     if !logins.is_empty() {
-        let names: Vec<&str> = logins.iter().map(|k| login_name(k.kind)).collect();
-        l.push(format!("    {}{}", t(Tone::Text, &format!("{:<14}", "Logins")), t(Tone::Dim, &names.join(", "))));
+        l.push(item("Logins", &logins.join(", "), None));
     }
     let rest: Vec<&str> = chosen
         .iter()
-        .filter(|k| matches!(k.kind, KindId::Git | KindId::Shell | KindId::Desktop))
-        .map(|k| match k.kind {
-            KindId::Git => "git identity",
-            KindId::Shell => "aliases, history",
-            _ => "Desktop",
+        .filter_map(|k| match k.kind {
+            KindId::Git => Some("git identity"),
+            KindId::Shell => Some("aliases, history"),
+            KindId::Desktop => Some("Desktop"),
+            _ => None,
         })
         .collect();
     if !rest.is_empty() {
-        l.push(format!("    {}{}", t(Tone::Text, &format!("{:<14}", "git · shell")), t(Tone::Dim, &rest.join(", "))));
+        l.push(item("git · shell", &rest.join(", "), None));
     }
     if chosen.is_empty() {
         l.push(format!("    {}", t(Tone::Dim, "nothing (ptxp onboard --only … later)")));
@@ -280,38 +370,93 @@ pub fn plan_lines(p: &Plan, caps: &ptxp_ui::Caps, agent: Option<&Agent>, share: 
     let moving: Vec<&RepoPick> = p.repos.iter().filter(|r| r.selected).collect();
     let left: Vec<&RepoPick> = p.repos.iter().filter(|r| !r.selected).collect();
     match (&p.code_folder, moving.is_empty()) {
-        (None, _) => l.push(row("Repos", t(Tone::Dim, "none (ptxp move <path> later)"))),
+        (None, true) => l.push(row("Repos", t(Tone::Dim, "none (ptxp move <path> later)"))),
         (Some(f), true) if p.repos.is_empty() => l.push(row("Repos", t(Tone::Dim, &format!("none found in {f}")))),
-        (Some(f), _) => {
-            let names: Vec<&str> = moving.iter().take(4).map(|r| r.plan.name.as_str()).collect();
+        (f, _) => {
+            let names: Vec<String> = moving.iter().take(4).map(|r| if r.reason == HERE { format!("{} (you are here, first)", r.plan.name) } else { r.plan.name.clone() }).collect();
             let more = if moving.len() > 4 { format!(", … +{}", moving.len() - 4) } else { String::new() };
-            l.push(row("Repos", format!("{} in {f}: {}{more} {}", moving.len(), names.join(", "), t(Tone::Dim, "(uncommitted work included)"))));
+            let wher = f.as_deref().map(|f| format!(" in {f}")).unwrap_or_default();
+            l.push(row("Repos", format!("{}{wher}: {}{more} {}", moving.len(), names.join(", "), t(Tone::Dim, "(uncommitted work included)"))));
             if !left.is_empty() {
                 l.push(sub(t(Tone::Dim, &format!("{} older, clean: not moved (ptxp move later)", left.len()))));
             }
+            if let Some(line) = secrets_line(&moving, p.skip_prod) {
+                let prod = line.contains("production");
+                l.push(sub(if prod { t(Tone::Warn, &line) } else { t(Tone::Dim, &line) }));
+            }
         }
     }
-    let region = p.region.as_deref().unwrap_or("nearest region");
-    l.push(row("Box", format!("{}{dot}{} cpu{dot}{} GB{dot}{region}", p.box_name, p.size.cpu, p.size.ram_mb / 1024)));
+    let region = match (&p.region, p.region_auto) {
+        (Some(r), true) => format!("{r} (nearest)"),
+        (Some(r), false) => r.clone(),
+        (None, _) => "the nearest region".into(),
+    };
+    l.push(row("Box", format!("{}{dot}{}{dot}{region}", p.box_name, spec::size_text(p.size.cpu, p.size.ram_mb))));
     if p.hook {
-        l.push(row("Then", "new terminal windows open on your box · its ports on your localhost".into()));
+        let wher = p.first_dir.as_deref().map(|d| format!(", in {d}")).unwrap_or_default();
+        l.push(row("Then", format!("new terminal windows open on your box{wher}{dot}its ports on your localhost")));
     } else {
-        l.push(row("Then", "ptxp attach opens a terminal on your box · its ports on your localhost".into()));
+        l.push(row("Then", format!("ptxp attach opens a terminal on your box{dot}its ports on your localhost")));
     }
-    let files = if p.link.files.is_empty() { "nothing".to_string() } else { p.link.files.join(", ") };
-    let rw = if p.link.write { "read and write" } else { "read" };
-    l.push(sub(t(Tone::Dim, &format!("your box can {rw} files in {files} here (ptxp link to change)"))));
+    l.push(sub(t(Tone::Dim, &format!("{} (ptxp link to change)", link_text(&p.link)))));
     if let Some(s) = share {
         let what = if s { "timings shared with your org's ptxp-metrics store (m: keep them local)" } else { "timings kept on this computer (m: share with your org)" };
         l.push(row("Metrics", t(Tone::Dim, what)));
     }
     l.push(String::new());
+    l.push(footer(caps, agent));
+    l
+}
+
+/// Where values start on the plan screen.
+pub const VALUE_COL: usize = 18;
+
+fn footer(caps: &ptxp_ui::Caps, agent: Option<&Agent>) -> String {
+    let dot = if caps.unicode { " · " } else { ", " };
     let keys = match agent {
         Some(a) => format!("Enter: let {} do it{dot}h: do it here{dot}e: edit{dot}Ctrl-C: cancel", a.label),
         None => format!("Enter to start{dot}e to edit{dot}Ctrl-C to cancel"),
     };
-    l.push(format!("  {}", t(Tone::Dim, &keys)));
-    l
+    format!("  {}", if caps.color { format!("{}{keys}{}", ptxp_ui::sgr(Tone::Dim, caps), ptxp_ui::RESET) } else { keys })
+}
+
+/// `Claude Code: login, settings, …` → ("Claude Code", "login, settings, …"):
+/// one description per kind, from the registry, for the plan and the editor.
+pub fn kind_text(label: &str) -> (&str, &str) {
+    label.split_once(": ").unwrap_or((label, ""))
+}
+
+/// What boxes may do with this computer's files, as a sentence.
+pub fn link_text(p: &LinkPolicy) -> String {
+    let files = if p.files.is_empty() { "nothing".to_string() } else { p.files.join(", ") };
+    match (p.files.is_empty(), p.write, p.write_files.is_empty()) {
+        (true, _, _) => "your box cannot reach files on this computer".into(),
+        (false, false, _) => format!("your box can read files in {files} on this computer"),
+        (false, true, true) => format!("your box can read and write files in {files} on this computer"),
+        (false, true, false) => format!("your box can read files in {files} and write to {} on this computer", p.write_files.join(", ")),
+    }
+}
+
+/// `env files: 4 dev · 1 staging · 1 production-grade (…)`, or None without any.
+fn secrets_line(repos: &[&RepoPick], skip_prod: bool) -> Option<String> {
+    use ptxp_move::envclass::SecretClass;
+    let files: Vec<&ptxp_move::envclass::EnvFile> = repos.iter().flat_map(|r| r.plan.env.iter()).collect();
+    if files.is_empty() {
+        return None;
+    }
+    let n = |c: SecretClass| files.iter().filter(|f| f.class == c).count();
+    let mut parts = Vec::new();
+    for (c, what) in [(SecretClass::Dev, "dev"), (SecretClass::Staging, "with credentials"), (SecretClass::Prod, "production-grade")] {
+        if n(c) > 0 {
+            parts.push(format!("{} {what}", n(c)));
+        }
+    }
+    let tail = match (n(SecretClass::Prod) > 0, skip_prod) {
+        (true, _) => " (production access on every box; --skip-prod keeps them here)",
+        (false, true) => " (production-grade ones stay here)",
+        _ => "",
+    };
+    Some(format!("{}: {}{tail}", plural(files.len() as u64, "env file"), parts.join(", ")))
 }
 
 fn login_name(k: KindId) -> &'static str {
@@ -363,7 +508,9 @@ fn read_key(agent: bool) -> std::io::Result<Answer> {
     r
 }
 
-/// The plan screen until an answer: redrawn in place on a toggle.
+/// The plan screen until an answer: redrawn in place on a toggle and after
+/// the editor (Esc there comes back here, unchanged). Enter collapses the
+/// footer to "✓ Plan approved".
 pub fn ask_plan(plan: &mut Plan, agent: Option<&Agent>, share: &mut Option<bool>) -> anyhow::Result<Answer> {
     let caps = *ptxp_ui::caps();
     let mut drawn = 0usize;
@@ -379,27 +526,56 @@ pub fn ask_plan(plan: &mut Plan, agent: Option<&Agent>, share: &mut Option<bool>
         }
         let _ = ptxp_ui::eprintln_above(s.trim_end_matches('\n'));
         drawn = lines.len();
-        match read_key(agent.is_some())? {
+        let answer = read_key(agent.is_some())?;
+        // The footer is the last line: replaced by what happens next.
+        if caps.tty {
+            let _ = ptxp_ui::eprintln_above("\x1b[1F\x1b[J\x1b[1A");
+            drawn -= 1;
+        }
+        match answer {
             Answer::ToggleShare => {
                 if let Some(v) = share {
                     *v = !*v;
                 }
             }
             Answer::Edit => {
-                edit(plan)?;
-                drawn = 0;
+                let before = plan.clone();
+                match edit(plan) {
+                    Ok(answered) => drawn += answered,
+                    Err(e) if is_back(&e) => *plan = before,
+                    Err(e) if is_interrupt(&e) => {
+                        *plan = before;
+                        return Ok(Answer::Cancel);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            a => return Ok(a),
+            Answer::Cancel => return Ok(Answer::Cancel),
+            a => {
+                let g = ptxp_ui::glyphs();
+                let _ = ptxp_ui::eprintln_above(&format!("  {} {}", paint(Tone::Accent, g.ok), "Plan approved"));
+                return Ok(a);
+            }
         }
     }
 }
 
-/// `e`: the plan as a checklist (the only interactive editing).
-fn edit(plan: &mut Plan) -> anyhow::Result<()> {
+fn is_back(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<ptxp_ui::prompt::PromptError>(), Some(ptxp_ui::prompt::PromptError::Back))
+}
+fn is_interrupt(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<ptxp_ui::prompt::PromptError>(), Some(ptxp_ui::prompt::PromptError::Interrupted))
+}
+
+/// `e`: the plan as a checklist (the only interactive editing). The lines
+/// its answered prompts left. Esc anywhere is [`ptxp_ui::prompt::PromptError::Back`].
+fn edit(plan: &mut Plan) -> anyhow::Result<usize> {
     use ptxp_ui::prompt::{multi, Choice};
-    let kinds: Vec<Choice> = plan.kinds.iter().map(|k| Choice::new(k.label).hint(format!("{} files · {}", k.files, ptxp_ui::fmt_bytes(k.bytes)))).collect();
+    let mut lines = 0;
+    let kinds: Vec<Choice> = plan.kinds.iter().map(|k| Choice::new(kind_text(k.label).0).hint(kind_hint(k))).collect();
     let on: Vec<bool> = plan.kinds.iter().map(|k| k.selected).collect();
     let picked = multi("What moves to your home?", &kinds, &on)?;
+    lines += 1;
     for (k, p) in plan.kinds.iter_mut().zip(picked) {
         k.selected = p;
     }
@@ -407,12 +583,20 @@ fn edit(plan: &mut Plan) -> anyhow::Result<()> {
         let repos: Vec<Choice> = plan.repos.iter().map(|r| Choice::new(r.plan.name.clone()).hint(format!("{} · {}", r.plan.branch, r.reason))).collect();
         let on: Vec<bool> = plan.repos.iter().map(|r| r.selected).collect();
         let picked = multi("Which repositories move onto the box?", &repos, &on)?;
+        lines += 1;
         for (r, p) in plan.repos.iter_mut().zip(picked) {
             r.selected = p;
         }
     }
     plan.hook = ptxp_ui::prompt::confirm("Open every new terminal window on your box?", plan.hook)?;
-    Ok(())
+    Ok(lines + 1)
+}
+
+/// `login, settings, … · 12 files · 3.1 MB`; a login that is a token (gh), `token`.
+fn kind_hint(k: &KindRow) -> String {
+    let what = kind_text(k.label).1;
+    let size = if k.files == 0 && k.bytes == 0 && k.secret { "token".to_string() } else { format!("{} · {}", plural(k.files, "file"), ptxp_ui::fmt_bytes(k.bytes)) };
+    if what.is_empty() { size } else { format!("{what} · {size}") }
 }
 
 // ── the run ──────────────────────────────────────────────────────────────────
@@ -443,6 +627,9 @@ pub struct OnboardResult {
     pub phases: Vec<Phase>,
     pub total_ms: u64,
     pub repos: Vec<RepoOutcome>,
+    /// Where new windows open (the repo onboarding started in), when it moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_dir: Option<String>,
 }
 
 struct Phases(std::sync::Mutex<Vec<Phase>>);
@@ -453,15 +640,25 @@ impl Phases {
     }
 }
 
-/// Home volume → (image build ∥ home upload ∥ box key) → boot (from your
-/// saved machine when there is one) → setup → repos (one by one, each a
-/// stage and a restore) → re-key → manifest → hook. Each step is a line on
-/// `ui` with its time.
+/// Home volume → (image → boot → setup → repos) ∥ home upload ∥ box key →
+/// the home handed to dev → agent memory re-keyed → manifest → hook. The
+/// box boots while the home uploads (neither needs the other); repos move
+/// two at a time, the one you started in first, then the largest. The login
+/// CLIs install in the background. Each step is a line on `ui` with its time.
 pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow::Result<OnboardResult> {
     let t0 = Instant::now();
     let ph = Phases(std::sync::Mutex::new(Vec::new()));
     let chosen = plan.chosen();
     let window = opts.history.unwrap_or_default();
+    // A region someone chose goes to the create; the nearest one is where the
+    // API puts the box anyway (with its home), so it is only shown.
+    let ctx = &{
+        let mut c = ctx.clone();
+        if plan.region.is_some() && !plan.region_auto {
+            c.settings.region.clone_from(&plan.region);
+        }
+        c
+    };
 
     if let Some(p) = &opts.link {
         ptxp_link::policy::write(p)?;
@@ -475,19 +672,38 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
 
     let tk = ui.task("Home volume");
     let home = boxes::ensure_home(ctx).await.inspect_err(|e| tk.fail(&short(e)))?;
-    tk.ok(Some(&format!("{} → {}{}", home.name, spec::HOME_MOUNT, if home.node_share { " · node share" } else { "" })));
+    tk.ok(Some(&format!("{} at {}{}", home.name, spec::HOME_MOUNT, if home.node_share { " · node share" } else { "" })));
     ph.add("home volume", tk.ms(), None);
 
-    // The image builds while the home uploads and the box's key is made: independent.
     let (ti, th, tkey) = (ui.task("Box image"), ui.task("Moving your home"), ui.task("Box key"));
-    let image = async {
+    let name = plan.box_name.clone();
+    // The box: image, boot, setup. Then its repos, while the home may still be uploading.
+    let the_box = async {
         let r = boxes::ensure_template(ctx, &crate::image::template_spec(), false, &ti).await;
         match &r {
             Ok(()) => ti.ok(Some(spec::TEMPLATE)),
             Err(e) => ti.fail(&short(e)),
         }
         ph.add("box image", ti.ms(), None);
-        r
+        r?;
+        let tb = ui.task(format!("Box {name}"));
+        let (b, fresh) = boot(ctx, &name, plan.size, &tb).await.inspect_err(|e| tb.fail(&short(e)))?;
+        tb.ok(Some(&format!("{} · {}", b.size_label(), b.region.as_deref().unwrap_or(""))));
+        ph.add("boot box", tb.ms(), None);
+        let ts = ui.task("Box setup");
+        let rep = if fresh { setup::setup_new_box(ctx, &b, &ts).await } else { setup::setup_box(ctx, &b, &ts).await }.inspect_err(|e| ts.fail(&short(e)))?;
+        ts.ok(Some(&format!("{} · ptxp {}", rep.arch, if rep.binary_current { "current" } else { "installed" })));
+        ph.add("box setup", ts.ms(), None);
+        // The CLIs of moved logins the image does not carry: in the background.
+        let clis = cli_installs(&chosen);
+        if !clis.is_empty() {
+            match ptxp_api::exec::spawn(ctx, &b, &cli_install_script(&clis), Duration::from_secs(1800)).await {
+                Ok(_) => ui.note(&format!("{} installing in the background (ptxp doctor shows when it is done)", clis.join(", "))),
+                Err(e) => ui.warn(&format!("{} did not start installing: {}", clis.join(", "), short(&e.into()))),
+            }
+        }
+        let repos = move_repos(ctx, &b, plan, ui, &ph).await;
+        anyhow::Ok((b, repos))
     };
     let up = async {
         let r = ptxp_move::home::migrate(ctx, &chosen, window, &th).await;
@@ -495,7 +711,7 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
             Ok(h) => {
                 let files: u64 = h.kinds.iter().map(|k| k.files).sum();
                 let bytes: u64 = h.kinds.iter().map(|k| k.bytes).sum();
-                th.ok(Some(&format!("{} kinds · {files} files · {} · {} sent", h.kinds.len(), ptxp_ui::fmt_bytes(bytes), ptxp_ui::fmt_bytes(h.uploaded_bytes))));
+                th.ok(Some(&format!("{} · {} · {} · {} sent", plural(h.kinds.len() as u64, "kind"), plural(files, "file"), ptxp_ui::fmt_bytes(bytes), ptxp_ui::fmt_bytes(h.uploaded_bytes))));
                 ph.add("move home", th.ms(), Some(serde_json::json!({ "kinds": h.kinds, "uploaded_bytes": h.uploaded_bytes, "history_days": window.days() })));
             }
             Err(e) => th.fail(&short(e)),
@@ -505,82 +721,34 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
     let key = async {
         let r = box_cli(ctx, &home.name, &tkey).await;
         match &r {
-            Ok(made) => tkey.ok(Some(if *made { "a key of its own, on the home" } else { "already there" })),
+            Ok(made) => tkey.ok(Some(if *made { "a key of its own, on the home (renewed every 30 days)" } else { "already there" })),
             Err(e) => tkey.fail(&short(e)),
         }
         ph.add("box key", tkey.ms(), None);
         r
     };
-    let (a, b, c) = tokio::join!(image, up, key);
-    a?;
-    let home_result = b?;
-    c?;
+    let (bx, homed, keyed) = tokio::join!(the_box, up, key);
+    let home_result = homed?;
+    keyed?;
+    let (b, repos) = bx?;
 
-    let name = plan.box_name.clone();
-    let tb = ui.task(format!("Box {name}"));
-    let b = boot(ctx, &name, plan.size, &tb).await.inspect_err(|e| tb.fail(&short(e)))?;
-    tb.ok(Some(&format!("{} · {}", b.size_label(), b.region.as_deref().unwrap_or(""))));
-    ph.add("boot box", tb.ms(), None);
-
-    let ts = ui.task("Box setup");
-    // What was just uploaded, visible to a box that was already running
-    // (a private mount does not see new commits by itself), before setup
-    // gives it to dev.
+    // What was uploaded after the box mounted the home: visible, and dev's.
+    let to = ui.task("Your home on the box");
     setup::pull_home(ctx, &b).await;
-    let rep = setup::setup_box(ctx, &b, &ts).await.inspect_err(|e| ts.fail(&short(e)))?;
-    ts.ok(Some(&format!("{} · ptxp {}", rep.arch, if rep.binary_current { "current" } else { "installed" })));
-    ph.add("box setup", ts.ms(), None);
+    let _ = ptxp_api::exec::exec(ctx, &b, &crate::image::own_uploaded_script(), Duration::from_secs(80)).await;
+    to.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
+    ph.add("own home", to.ms(), None);
 
-    // The CLIs of moved logins the image does not carry, while repos move.
-    let clis = cli_installs(&chosen);
-    let tools = async {
-        if clis.is_empty() {
-            return;
+    let moved: Vec<Moved> = plan.moving().iter().filter(|p| repos.iter().any(|r| r.ok && r.name == p.name)).map(|p| Moved { from: p.path.clone(), to: p.dest.clone() }).collect();
+    if !moved.is_empty() {
+        let tk = ui.task("Agent memory");
+        match ptxp_move::repos::rekey(ctx, &b, &moved).await {
+            Ok(r) if r.ok() => tk.ok(Some("re-keyed to the box's paths")),
+            Ok(r) => tk.warn(&format!("exit {}", r.code)),
+            Err(e) => tk.warn(&short(&e)),
         }
-        let tt = ui.task("Login CLIs");
-        let script = ptxp_api::exec::as_dev(&format!("npm install -g --no-fund --no-audit {} >/dev/null 2>&1 && echo ok", clis.join(" ")));
-        match ptxp_api::exec::run_long(ctx, &b, &script, &|_| {}, Duration::from_secs(600)).await {
-            Ok(r) if r.ok() => tt.ok(Some(&clis.join(", "))),
-            Ok(r) => tt.warn(&format!("npm exited {}", r.code)),
-            Err(e) => tt.warn(&short(&e)),
-        }
-        ph.add("login clis", tt.ms(), None);
-    };
-    let moves = async {
-        let mut out = Vec::new();
-        let mut moved = Vec::new();
-        for p in plan.moving() {
-            let tr = ui.task(p.name.clone());
-            match ptxp_move::repos::move_repo(ctx, &b, p, &tr).await {
-                Ok(r) if r.result.ok() => {
-                    tr.ok(Some(&format!("{} · {}", r.dest, p.branch)));
-                    moved.push(Moved { from: p.path.clone(), to: r.dest.clone() });
-                    out.push(RepoOutcome { name: p.name.clone(), dest: r.dest.clone(), ok: true, error: None });
-                    ph.add(&format!("move repo {}", p.name), tr.ms(), Some(serde_json::json!({ "dest": r.dest, "staged_bytes": r.staged_bytes, "stage_ms": r.stage_ms, "restore_ms": r.restore_ms })));
-                }
-                Ok(r) => {
-                    let why = r.result.tail(300).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-                    tr.fail(&format!("exit {}: {why}", r.result.code));
-                    out.push(RepoOutcome { name: p.name.clone(), dest: r.dest, ok: false, error: Some(format!("exit {}: {why}", r.result.code)) });
-                }
-                Err(e) => {
-                    tr.fail(&short(&e));
-                    out.push(RepoOutcome { name: p.name.clone(), dest: p.dest.clone(), ok: false, error: Some(short(&e)) });
-                }
-            }
-        }
-        if !moved.is_empty() {
-            let tk = ui.task("Agent memory");
-            match ptxp_move::repos::rekey(ctx, &b, &moved).await {
-                Ok(r) if r.ok() => tk.ok(Some("re-keyed to the box's paths")),
-                Ok(r) => tk.warn(&format!("exit {}", r.code)),
-                Err(e) => tk.warn(&short(&e)),
-            }
-            ph.add("re-key agent memory", tk.ms(), None);
-        }
-        out
-    };
-    let ((), repos) = tokio::join!(tools, moves);
+        ph.add("re-key agent memory", tk.ms(), None);
+    }
 
     let vol = Volume::open(&ctx.client, &home.name).await?;
     let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
@@ -602,7 +770,7 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         let files = ptxp_term::hook::install()?;
         ui.step(ptxp_ui::Step::ok("Shell hook").detail(files.iter().map(|f| tilde(f)).collect::<Vec<_>>().join(", ")));
     }
-    Ok(OnboardResult {
+        Ok(OnboardResult {
         box_id: b.id.clone(),
         box_name: b.name.clone(),
         home: home.name,
@@ -610,7 +778,70 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         phases: ph.0.into_inner().unwrap_or_default(),
         total_ms: t0.elapsed().as_millis() as u64,
         repos,
+        first_dir: plan.first_dir.clone(),
     })
+}
+
+/// Repos onto `b`, two at a time: the one `ptxp` started in first, then the
+/// largest (most of a move is box-side: a clone, a restore), each its own line.
+async fn move_repos(ctx: &Ctx, b: &DevBox, plan: &Plan, ui: &Ui, ph: &Phases) -> Vec<RepoOutcome> {
+    use futures_util::StreamExt;
+    let mut order: Vec<&RepoPlan> = plan.moving();
+    let first = plan.start_repo.clone();
+    // Worktrees after their main repo (a worktree needs it on the box).
+    order.sort_by_key(|p| (Some(&p.dest) != first.as_ref(), p.worktree_of.is_some(), std::cmp::Reverse(p.bytes)));
+    let one = |p: &'_ RepoPlan| {
+        let p = p.clone();
+        async move {
+            let tr = ui.task(p.name.clone());
+            match ptxp_move::repos::move_repo(ctx, b, &p, &tr).await {
+                Ok(r) if r.result.ok() => {
+                    tr.ok(Some(&format!("{} · {}", r.dest, p.branch)));
+                    ph.add(&format!("move repo {}", p.name), tr.ms(), Some(serde_json::json!({ "dest": r.dest, "staged_bytes": r.staged_bytes, "stage_ms": r.stage_ms, "restore_ms": r.restore_ms })));
+                    RepoOutcome { name: p.name.clone(), dest: r.dest.clone(), ok: true, error: None }
+                }
+                Ok(r) => {
+                    let why = r.result.tail(300).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+                    tr.fail(&format!("exit {}: {why}", r.result.code));
+                    RepoOutcome { name: p.name.clone(), dest: r.dest, ok: false, error: Some(format!("exit {}: {why}", r.result.code)) }
+                }
+                Err(e) => {
+                    tr.fail(&short(&e));
+                    RepoOutcome { name: p.name.clone(), dest: p.dest.clone(), ok: false, error: Some(short(&e)) }
+                }
+            }
+        }
+    };
+    // The started-in repo alone first (the box is usable with it), then the rest in pairs.
+    let mut out = Vec::new();
+    let mut rest = order.into_iter().peekable();
+    if first.is_some() {
+        if let Some(p) = rest.next_if(|p| Some(&p.dest) == first.as_ref()) {
+            out.push(one(p).await);
+        }
+    }
+    // A worktree waits for its main repo: mains first (in pairs), then worktrees.
+    let (mains, wts): (Vec<&RepoPlan>, Vec<&RepoPlan>) = rest.partition(|p| p.worktree_of.is_none());
+    out.extend(futures_util::stream::iter(mains).map(one).buffer_unordered(MOVES_AT_ONCE).collect::<Vec<_>>().await);
+    out.extend(futures_util::stream::iter(wts).map(one).buffer_unordered(MOVES_AT_ONCE).collect::<Vec<_>>().await);
+    out
+}
+
+/// Repo moves in flight at once (the org has two upload slots; the home may hold one).
+const MOVES_AT_ONCE: usize = 2;
+
+/// `1 kind`, `3 kinds`.
+pub fn plural(n: u64, word: &str) -> String {
+    let w = if n == 1 {
+        word.to_string()
+    } else if word.ends_with('y') && !word.ends_with("ey") {
+        format!("{}ies", &word[..word.len() - 1])
+    } else if word.ends_with('s') {
+        format!("{word}es")
+    } else {
+        format!("{word}s")
+    };
+    format!("{n} {w}")
 }
 
 fn tilde(p: &Path) -> String {
@@ -621,6 +852,25 @@ fn tilde(p: &Path) -> String {
     }
 }
 
+/// As dev, a managed process: npm CLIs, Supabase's release binary (its npm
+/// package refuses a global install), gcloud; `/tmp/ptxp-clis.running`
+/// while it runs (doctor says "still installing").
+pub fn cli_install_script(clis: &[&str]) -> String {
+    let npm: Vec<&str> = clis.iter().copied().filter(|c| matches!(*c, "vercel" | "wrangler")).collect();
+    let mut s = String::from("touch /tmp/ptxp-clis.running\n");
+    if !npm.is_empty() {
+        s.push_str(&format!("npm install -g --no-fund --no-audit {} >>/tmp/ptxp-clis.log 2>&1\n", npm.join(" ")));
+    }
+    if clis.contains(&"supabase") {
+        s.push_str("a=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/'); curl -fsSL \"https://github.com/supabase/cli/releases/latest/download/supabase_linux_${a}.tar.gz\" | tar -xz -C /opt/pt/npm/bin supabase >>/tmp/ptxp-clis.log 2>&1\n");
+    }
+    if clis.contains(&"gcloud") {
+        s.push_str("[ -x /opt/pt/google-cloud-sdk/bin/gcloud ] || (curl -fsSL https://sdk.cloud.google.com | bash -s -- --disable-prompts --install-dir=/opt/pt >>/tmp/ptxp-clis.log 2>&1); ln -sf /opt/pt/google-cloud-sdk/bin/gcloud /opt/pt/npm/bin/gcloud\n");
+    }
+    s.push_str("rm -f /tmp/ptxp-clis.running\n");
+    format!("setsid {} >/dev/null 2>&1 </dev/null &\nsleep 0.1\n", ptxp_api::exec::as_dev(&s))
+}
+
 /// npm packages for moved logins whose CLI the image does not carry.
 pub fn cli_installs(chosen: &[Found]) -> Vec<&'static str> {
     chosen
@@ -629,25 +879,31 @@ pub fn cli_installs(chosen: &[Found]) -> Vec<&'static str> {
             KindId::Vercel => Some("vercel"),
             KindId::Cloudflare => Some("wrangler"),
             KindId::Supabase => Some("supabase"),
+            KindId::Gcloud => Some("gcloud"),
             _ => None,
         })
         .collect()
 }
 
-/// The box: running if it exists, else booted from your saved machine, else new.
-pub async fn boot(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::Result<DevBox> {
+/// The box: running if it exists, else booted from your saved machine, else
+/// new; and whether it is new from the image (no ptxp on it yet).
+pub async fn boot(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::Result<(DevBox, bool)> {
     if let Some(b) = boxes::find(ctx, Some(name)).await?.filter(|b| b.name == name) {
         tk.set(if b.is_running() { "running" } else { "waking" });
-        return boxes::wake(ctx, b).await;
+        return Ok((boxes::wake(ctx, b).await?, false));
     }
     tk.set("booting");
     if let Some(b) = machine::create_from_reference(ctx, name, size).await? {
-        return Ok(b);
+        return Ok((b, false));
     }
+    create_sized(ctx, name, size, tk).await.map(|b| (b, true))
+}
+
+async fn create_sized(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::Result<DevBox> {
     match boxes::create(ctx, name, size).await {
         // Over this org's per-box cap: the default size fits every paid tier.
         Err(e) if size != spec::DEFAULT_SIZE && is_size_refusal(&e) => {
-            tk.set(&format!("{} is over your plan's limit: {}c/{}g", size_label(size), spec::DEFAULT_SIZE.cpu, spec::DEFAULT_SIZE.ram_mb / 1024));
+            tk.set(&format!("{} is over your plan's limit: {}", size_label(size), spec::size_text(spec::DEFAULT_SIZE.cpu, spec::DEFAULT_SIZE.ram_mb)));
             boxes::create(ctx, name, spec::DEFAULT_SIZE).await
         }
         r => r,
@@ -655,7 +911,7 @@ pub async fn boot(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::R
 }
 
 fn size_label(s: spec::Size) -> String {
-    format!("{}c/{}g", s.cpu, s.ram_mb / 1024)
+    spec::size_text(s.cpu, s.ram_mb)
 }
 
 fn is_size_refusal(e: &anyhow::Error) -> bool {
@@ -664,46 +920,102 @@ fn is_size_refusal(e: &anyhow::Error) -> bool {
     })
 }
 
+/// How long a box key lives. The scopes cover the whole org (the API has no
+/// per-resource scoping yet: Known issues), so the key is short-lived and
+/// re-minted from this computer before it lapses ([`refresh_box_key`]).
+pub const BOX_KEY_DAYS: u64 = 30;
+/// Re-minted once this close to its expiry.
+const BOX_KEY_RENEW_DAYS: u64 = 7;
+pub const BOX_KEY_SCOPES: [&str; 3] = ["sandboxes:*", "volumes:*", "templates:read"];
+
 /// `ptxp` on every box is signed in: a scoped key of the box's own (never
 /// this computer's), config and the skill, written to the home volume.
-/// False when the home already had them.
+/// False when the home already had a live key.
 async fn box_cli(ctx: &Ctx, home: &str, tk: &Tk) -> anyhow::Result<bool> {
     let vol = Volume::open(&ctx.client, home).await?;
-    let has_key = match vol.read_opt("/.config/platinum/credentials").await?.filter(|b| !b.is_empty()) {
-        Some(b) => key_alive(ctx, &String::from_utf8_lossy(&b)).await,
-        None => false,
-    };
     let mut up = Uploader::new();
     for p in skill::volume_paths() {
         up.bytes(Bytes::from_static(skill::SKILL_MD.as_bytes()), &p, 0o644);
     }
-    if !has_key {
-        tk.set("minting a key for your boxes");
-        let host = ptxp_move::manifest::Source::here().hostname;
-        let key = ptxp_api::sandbox::mint_api_key(ctx, &format!("ptxp box ({host})"), &["sandboxes:*", "volumes:*", "templates:read"]).await?;
-        let mut map = std::collections::BTreeMap::new();
-        map.insert("default".to_string(), key.token.expose().to_string());
-        let cfg = format!("default_profile = \"default\"\n\n[profile.default]\napi_url = \"{}\"\n", ctx.settings.api_url);
-        up.bytes(Bytes::from(cfg), "/.config/platinum/config.toml", 0o644);
-        up.bytes(Bytes::from(ptxp_api::config::render_credentials(&map)), "/.config/platinum/credentials", 0o600);
-    }
     vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await?;
-    Ok(!has_key)
+    for d in skill::volume_old_dirs() {
+        let _ = vol.remove(&d, true).await;
+    }
+    tk.set("checking your boxes' key");
+    refresh_box_key_on(ctx, &vol, tk).await
 }
 
-/// Whether the box key in a home's `credentials` is still a live key of this
-/// org: a key revoked since (logout --everywhere, a cleanup) left every box
-/// signed out while onboarding said "already there". Unknown → alive (never
-/// churn keys on an API hiccup).
-async fn key_alive(ctx: &Ctx, credentials: &str) -> bool {
-    let Some(prefix) = key_prefix(credentials) else { return true };
-    let Ok(keys) = ctx.client.get("/v1/auth/api-keys").send::<serde_json::Value>().await else { return true };
+/// The box key on `home`, re-minted when it is missing, revoked, expired or
+/// within [`BOX_KEY_RENEW_DAYS`] of expiring; the old one revoked after the
+/// new one is stored. The link daemon runs it twice a day. True when minted.
+pub async fn refresh_box_key(ctx: &Ctx, home: &str) -> anyhow::Result<bool> {
+    let vol = Volume::open(&ctx.client, home).await?;
+    refresh_box_key_on(ctx, &vol, &Tk::none()).await
+}
+
+async fn refresh_box_key_on(ctx: &Ctx, vol: &Volume, tk: &Tk) -> anyhow::Result<bool> {
+    let old = match vol.read_opt("/.config/platinum/credentials").await?.filter(|b| !b.is_empty()) {
+        Some(b) => key_state(ctx, &String::from_utf8_lossy(&b)).await,
+        None => KeyState::Missing,
+    };
+    if matches!(old, KeyState::Fine) {
+        return Ok(false);
+    }
+    tk.set("minting a key for your boxes");
+    let host = ptxp_move::manifest::Source::here().hostname;
+    let expires = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms() + BOX_KEY_DAYS * 86_400_000);
+    let key = ptxp_api::sandbox::mint_api_key_until(ctx, &format!("ptxp box ({host})"), &BOX_KEY_SCOPES, Some(&expires)).await?;
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("default".to_string(), key.token.expose().to_string());
+    let cfg = format!("default_profile = \"default\"\n\n[profile.default]\napi_url = \"{}\"\n", ctx.settings.api_url);
+    let mut up = Uploader::new();
+    up.bytes(Bytes::from(cfg), "/.config/platinum/config.toml", 0o644);
+    up.bytes(Bytes::from(ptxp_api::config::render_credentials(&map)), "/.config/platinum/credentials", 0o600);
+    if let Err(e) = vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await {
+        // Stored nowhere: a key with the org's sandbox and volume rights must not stay alive.
+        let _ = ptxp_api::sandbox::revoke_api_key(ctx, &key.id).await;
+        return Err(e);
+    }
+    if let KeyState::Renew(id) = old {
+        let _ = ptxp_api::sandbox::revoke_api_key(ctx, &id).await;
+    }
+    Ok(true)
+}
+
+#[derive(Debug, PartialEq)]
+enum KeyState {
+    Fine,
+    Missing,
+    /// Live, but expiring soon (its id, revoked once the new one is stored).
+    Renew(String),
+}
+
+/// The box key in a home's `credentials` against `/v1/auth/api-keys`: a key
+/// revoked since (logout --everywhere, a cleanup) left every box signed out
+/// while onboarding said "already there". Unknown → fine (never churn keys
+/// on an API hiccup).
+async fn key_state(ctx: &Ctx, credentials: &str) -> KeyState {
+    let Some(prefix) = key_prefix(credentials) else { return KeyState::Fine };
+    let Ok(keys) = ctx.client.get("/v1/auth/api-keys").send::<serde_json::Value>().await else { return KeyState::Fine };
     let rows = keys.as_array().or_else(|| keys.get("data").and_then(|d| d.as_array())).cloned().unwrap_or_default();
-    let now = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
-    rows.iter().any(|k| {
-        let s = |f: &str| k.get(f).and_then(|v| v.as_str());
-        s("prefix") == Some(prefix.as_str()) && k.get("revokedAt").or_else(|| k.get("revoked_at")).is_none_or(|v| v.is_null()) && s("expiresAt").or_else(|| s("expires_at")).is_none_or(|e| e > now.as_str())
-    })
+    key_state_in(&rows, &prefix, ptxp_metrics::time::now_ms())
+}
+
+fn key_state_in(rows: &[serde_json::Value], prefix: &str, now_ms: u64) -> KeyState {
+    let now = ptxp_metrics::time::iso(now_ms);
+    let soon = ptxp_metrics::time::iso(now_ms + BOX_KEY_RENEW_DAYS * 86_400_000);
+    let Some(k) = rows.iter().find(|k| k.get("prefix").and_then(|v| v.as_str()) == Some(prefix)) else { return KeyState::Missing };
+    let s = |f: &str| k.get(f).and_then(|v| v.as_str());
+    if !k.get("revokedAt").or_else(|| k.get("revoked_at")).is_none_or(|v| v.is_null()) {
+        return KeyState::Missing;
+    }
+    match s("expiresAt").or_else(|| s("expires_at")) {
+        Some(e) if e <= now.as_str() => KeyState::Missing,
+        // Keys from before expiry existed never lapse: replaced by a short-lived one.
+        None => KeyState::Renew(s("id").unwrap_or("").to_string()),
+        Some(e) if e <= soon.as_str() => KeyState::Renew(s("id").unwrap_or("").to_string()),
+        Some(_) => KeyState::Fine,
+    }
 }
 
 /// `pt_live_<prefix>_<secret>` → `pt_live_<prefix>`, the part the API lists.
@@ -720,14 +1032,17 @@ pub fn print_result(res: &OnboardResult, ui: &Ui) {
     ui.line("");
     ui.line(&format!("  {} {} in {secs}", paint(Tone::Accent, ptxp_ui::glyphs().ok), paint(Tone::Strong, "Done")));
     if !res.node_share {
-        ui.warn("node share is not on for your organization yet: boxes share the home, and see each other's changes after a sync (seconds) instead of at once");
+        ui.warn("home changes reach other boxes in about 1-3 s (node share is off for your org)");
     }
     let failed: Vec<&RepoOutcome> = res.repos.iter().filter(|r| !r.ok).collect();
     for r in &failed {
         ui.warn(&format!("{} did not move: ptxp move {} --box {}", r.name, r.name, res.box_name));
     }
     ui.line("");
-    ui.line(&format!("  Open a new terminal window: it is on {}.", paint(Tone::Strong, &res.box_name)));
+    match &res.first_dir {
+        Some(d) => ui.line(&format!("  Open a new terminal window: it is on {}, in {d}.", paint(Tone::Strong, &res.box_name))),
+        None => ui.line(&format!("  Open a new terminal window: it is on {}.", paint(Tone::Strong, &res.box_name))),
+    }
     ui.note(&format!("ptxp attach {}  ·  PT_LOCAL=1 for a local shell  ·  ptxp open for the web", res.box_name));
     ui.line("");
 }
@@ -795,6 +1110,8 @@ mod tests {
             dirty,
             untracked: vec![],
             env_files: vec![],
+            env: vec![],
+            env_drop: vec![],
             stashes: 0,
             bytes: 0,
         }
@@ -809,6 +1126,43 @@ mod tests {
         assert!(!old.selected && old.reason == "clean, 80d ago");
         assert!(pick(rp(0, 0), Some(80), true).selected);
         assert_eq!(pick(rp(1, 0), None, false).reason, "1 local commit");
+    }
+
+    #[test]
+    fn plurals() {
+        assert_eq!((plural(1, "repository"), plural(2, "repository"), plural(0, "file"), plural(1, "kind")), ("1 repository".into(), "2 repositories".into(), "0 files".into(), "1 kind".into()));
+    }
+
+    /// Started inside a repo outside the code folder: it is planned, first,
+    /// and new windows open in it (R26).
+    #[test]
+    fn the_repo_you_start_in_moves_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = h.join("Projects/kortix/suna");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(h.join("Projects/flat/.git")).unwrap();
+        let opts = OnboardOpts { start: Some(repo.join("src")), ..Default::default() };
+        let picks = repos_for(&opts, &h);
+        assert_eq!(picks[0].plan.name, "suna", "{:?}", picks.iter().map(|p| &p.plan.name).collect::<Vec<_>>());
+        assert!(picks[0].selected && picks[0].reason == HERE);
+        assert_eq!(picks[0].plan.dest, "/work/Projects/kortix/suna");
+        assert_eq!(ptxp_term::box_dir(&repo.join("src"), &h).as_deref(), Some("/work/Projects/kortix/suna/src"));
+    }
+
+    #[test]
+    fn box_keys_are_renewed_before_they_lapse() {
+        let now = 1_800_000_000_000u64;
+        let iso = |d: i64| ptxp_metrics::time::iso((now as i64 + d * 86_400_000) as u64);
+        let row = |exp: Option<String>, revoked: bool| serde_json::json!({ "id": "key_1", "prefix": "pt_live_ab", "expiresAt": exp, "revokedAt": if revoked { serde_json::json!("x") } else { serde_json::Value::Null } });
+        assert_eq!(key_state_in(&[row(Some(iso(20)), false)], "pt_live_ab", now), KeyState::Fine);
+        assert_eq!(key_state_in(&[row(Some(iso(3)), false)], "pt_live_ab", now), KeyState::Renew("key_1".into()));
+        assert_eq!(key_state_in(&[row(None, false)], "pt_live_ab", now), KeyState::Renew("key_1".into()), "a key that never expires is replaced");
+        assert_eq!(key_state_in(&[row(Some(iso(-1)), false)], "pt_live_ab", now), KeyState::Missing);
+        assert_eq!(key_state_in(&[row(Some(iso(20)), true)], "pt_live_ab", now), KeyState::Missing);
+        assert_eq!(key_state_in(&[], "pt_live_ab", now), KeyState::Missing);
     }
 
     #[test]
@@ -827,7 +1181,8 @@ mod tests {
     }
 
     fn found(k: KindId, on: bool, files: u64) -> Found {
-        Found { kind: k, label: "x", default_on: on, secret: false, files, bytes: 10, present: if files > 0 { vec!["p".into()] } else { vec![] } }
+        let label = ptxp_move::kinds::registry("macos").into_iter().find(|r| r.id == k).map(|r| r.label).unwrap_or("x");
+        Found { kind: k, label, default_on: on, secret: false, files, bytes: 10, present: if files > 0 { vec!["p".into()] } else { vec![] } }
     }
 
     #[test]
@@ -838,6 +1193,9 @@ mod tests {
         assert_eq!(sel(choose_kinds(&f, &[KindId::Gcloud, KindId::Aws], &[])), [KindId::Gcloud, KindId::Aws]);
         assert_eq!(sel(choose_kinds(&f, &[], &[KindId::Claude])), Vec::<KindId>::new());
         assert_eq!(cli_installs(&[found(KindId::Vercel, true, 1), found(KindId::Gh, true, 1)]), ["vercel"]);
+        let sc = cli_install_script(&["vercel", "supabase"]);
+        assert!(sc.contains("setsid") && sc.contains("npm install -g --no-fund --no-audit vercel") && sc.contains("supabase_linux_"));
+        assert!(std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap().status.success());
     }
 
     #[test]
@@ -854,14 +1212,24 @@ mod tests {
             size: spec::DEFAULT_SIZE,
             monorepo: false,
             region: Some("eu-west".into()),
+            region_auto: true,
             hook: true,
             link: default_link(),
             agents: vec![],
             scan_ms: 3,
+            start_repo: None,
+            first_dir: None,
+            skip_prod: false,
         };
-        let text = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true)).join("\n");
-        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "main, 4 cpu, 8 GB, eu-west", "Enter to start", "timings shared"] {
+        let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
+        let text = lines.join("\n");
+        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "main, 4 cpu · 8 GB, eu-west (nearest)", "Enter to start", "timings shared", "write to ~/Desktop, ~/Downloads"] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+        // One value column for every row and item.
+        for l in lines.iter().filter(|l| l.starts_with("    ") || l.starts_with("  Repos") || l.starts_with("  Box")) {
+            let v = l.char_indices().skip(4).find(|(i, c)| *i >= VALUE_COL - 1 && !c.is_whitespace()).map(|(i, _)| i);
+            assert!(l.trim_start().len() < 3 || v == Some(VALUE_COL) || l[..VALUE_COL].trim().contains(' ') || l.len() <= VALUE_COL, "{l:?}");
         }
         let agent = AGENTS[0];
         assert!(plan_lines(&p, &ptxp_ui::Caps::plain(), Some(&agent), None).join("\n").contains("Enter: let Claude Code do it"));

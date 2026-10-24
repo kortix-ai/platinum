@@ -25,15 +25,13 @@ pub struct Agent {
     pub id: AgentId,
     pub bin: &'static str,
     pub label: &'static str,
-    /// Where it looks for skills, under $HOME.
-    pub skills_dir: &'static str,
 }
 
 pub const AGENTS: [Agent; 4] = [
-    Agent { id: AgentId::Claude, bin: "claude", label: "Claude Code", skills_dir: ".claude/skills" },
-    Agent { id: AgentId::Codex, bin: "codex", label: "Codex", skills_dir: ".codex/skills" },
-    Agent { id: AgentId::Opencode, bin: "opencode", label: "opencode", skills_dir: ".config/opencode/skills" },
-    Agent { id: AgentId::Pi, bin: "pi", label: "pi", skills_dir: ".pi/agent/skills" },
+    Agent { id: AgentId::Claude, bin: "claude", label: "Claude Code" },
+    Agent { id: AgentId::Codex, bin: "codex", label: "Codex" },
+    Agent { id: AgentId::Opencode, bin: "opencode", label: "opencode" },
+    Agent { id: AgentId::Pi, bin: "pi", label: "pi" },
 ];
 
 /// The agents on PATH, in [`AGENTS`] order (a PATH scan, no subprocess).

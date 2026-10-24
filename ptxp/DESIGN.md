@@ -232,10 +232,13 @@ macOS ones ad-hoc signed by zig's linker) and packaged by `package.sh`:
 targets: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 ```
 
-`<base>` is `https://github.com/kortix-ai/platinum/releases/download`, or a
-mirror of the same layout (`PTXP_DOWNLOAD_BASE`), which names its newest
-version in `<base>/latest`. On GitHub the newest is the first non-prerelease
-`ptxp-v*` in the releases listing; releases are created `--latest=false`.
+`<base>` is `https://platinum.dev/ptxp/releases` (apps/web
+`app/ptxp/releases/[...path]`: the GitHub release assets of the private
+repository, fetched with a server-side read-only token, public and cached),
+or a mirror of the same layout (`PTXP_DOWNLOAD_BASE`), which names its
+newest version in `<base>/latest`. `PTXP_DOWNLOAD_BASE=https://github.com/kortix-ai/platinum/releases/download`
+reads GitHub directly (the newest is the first non-prerelease `ptxp-v*` in
+the releases listing; releases are created `--latest=false`).
 
 `install.sh` (served at `platinum.dev/ptxp/install.sh` by
 `apps/web/app/ptxp/install.sh/route.ts`, prerendered from this file): detect
@@ -256,12 +259,13 @@ test against `brand::field`. `test-install.sh` runs it against fake releases.
 
 ```text
 ptxp                         no box yet: splash + onboarding; else status (+ "attach now?")
-ptxp status | ls | list      boxes, home volume, hook
+ptxp status | ls | list      boxes (tabs, ports), home volume, hook, link (--wide: ids)
 ptxp up | start [name]       create or start (--cpu --ram 16g --disk)
 ptxp attach [name]           --tab ID, --keep, (--from-hook)
 ptxp tabs [name]
 ptxp fork <from> <to>
-ptxp scale <n> [--from main]
+ptxp scale <n> [--from main] [-y]   the run rate first
+ptxp usage [--since] [--box]  this period, per box and kind, run rate, the month
 ptxp resize [name] --cpu --ram [-y]
 ptxp stop [name]
 ptxp rm | delete <name> [-y]
@@ -270,7 +274,8 @@ ptxp exec <name> -- <cmd…>
 ptxp scan [--history 30|all|none]
 ptxp repos <folder> [--worktrees]
 ptxp onboard [-y] [--only k,k] [--repos DIR] [--worktrees] [--history] [--box] [--hook]
-             [--link-files ~,…] [--link-write] [--link-exec] [--cpu --ram --disk]
+             [--skip-prod] [--region R] [--link-files ~,…] [--link-write] [--link-exec] [--cpu --ram --disk]
+ptxp move-secret --keychain SVC [--account A] | --env NAME | --list | --rm NAME
 ptxp hook install | uninstall | on | off | status
 ptxp link [name] [--allow-files ~,…|none] [--allow-write|--deny-write] [--allow-exec|--deny-exec]
                  [--stop] [--status] (--daemon)
@@ -281,8 +286,9 @@ ptxp image [--rebuild]
 ptxp doctor [name]
 ptxp login [--no-browser]
 ptxp whoami
-ptxp skill install | print
+ptxp skill install | uninstall | print
 ptxp agent                   (hidden) the box side of the link
+ptxp hold <session>          (hidden, on a box) the held shell behind a window
 ```
 
 Environment: `PLATINUM_API_KEY`, `PLATINUM_PROFILE`, `PLATINUM_API_URL`,
@@ -301,8 +307,8 @@ the port (the owning crate in brackets).
 2. A root-volume fork drops the home mount and metadata: the fork body
    carries the metadata; rename to `box-<name>` if needed; re-attach the home
    when `/home/dev` is missing. [api]
-3. Ubuntu's `ubuntu` user held uid 1000 and tmux's socket path depends on
-   the uid: the image removes it; setup creates `dev` (uid 1000) if missing. [bin]
+3. Ubuntu's `ubuntu` user held uid 1000 and the session sockets' paths depend
+   on the uid: the image removes it; setup creates `dev` (uid 1000) if missing. [bin]
 4. Files written through the volume API are root-owned: setup chowns the
    home to dev (`-xdev`, not `lost+found`) and restores 0600 on credentials
    and 0700 on `~/.ssh`. [bin]
@@ -310,15 +316,17 @@ the port (the owning crate in brackets).
    attaches a fresh read-only mount, then detaches it with `commit=false`. [move]
 6. Claude Code refuses `--dangerously-skip-permissions` as root: everything
    interactive runs as dev; exec is root, so wrap with `su - dev`. [all]
-7. The init line echoes before tmux starts: hold output until `ESC[?1049h`
-   or 2 s. [term]
+7. The init line echoes before the session starts: hold output until the
+   holder's marker (`ESC _ptxp;<tty>;<offset> ESC \`), `ESC[?1049h` or 2 s. [term]
 8. Close 1000 means the shell exited: done. A cached box that never
    connected: one lookup, wake, retry. Anything else: reconnect to the same
    session (300 ms × n, cap 5 s, 30 tries), waking a box that went to sleep. [term]
-9. SIGHUP (the window closed) ends the tmux session unless `--keep`. [term]
-10. The hook goes at the END of the rc file (after PATH is set), skips
-    `SHLVL > 1` and every embedded terminal, and falls back to a local shell
-    on any failure. [term]
+9. SIGHUP (the window closed) ends the session unless `--keep`. [term]
+10. The hook goes at the TOP of the rc file with ptxp's absolute path (a
+    window going to the box skips the user's whole local init), skips
+    `SHLVL > 1` and every embedded terminal, falls back to a local shell on
+    any failure, and exits the window only for a session the user ended:
+    a box shell that exits at once (a broken box rc) stays local. [term]
 11. A local `.gitconfig` names this machine: drop those lines; route GitHub
     ssh URLs over https so gh is the credential helper. [move]
 12. `git ls-files -i --directory` collapses ignored directories (`dist/`):
@@ -329,14 +337,24 @@ the port (the owning crate in brackets).
     timeout); a lost plan (404) is planned again while it makes progress;
     blocks named missing at commit are resent; a failed upload cancels its
     plan. [api]
-15. tmux: `window-size manual` and `resize-window` over exec, so a resize
-    never injects bytes; `aggressive-resize on`; no alternate screen. [term, bin]
+15. A window is a held shell (`ptxp hold`, dtach style), not tmux: tmux
+    redraws its grid and drops frames when output outruns the client, so
+    `seq 1 3000` left ~300 lines in the local scrollback. The holder passes
+    the PTY's bytes untouched, keeps 4 MiB with their offsets so a reconnect
+    resumes at the byte it lost, and slows a burst (backpressure) instead of
+    dropping it. A resize is `stty` on the client's tty (SIGWINCH), never
+    bytes in the stream. [term]
 16. Boxes sleep (auto-stop 60 min = a final commit of the root volume) and
     are never archived or deleted for it. [api]
 17. `localhost:N` in an opened URL is this computer's forwarded port for N;
     ports bind on 127.0.0.1 and ::1, the next free port when taken (20 tries). [link]
 18. `allowed_path` resolves symlinks, and a new path through its nearest
-    existing ancestor. [link]
+    existing ancestor. Whatever link.json says, this computer's Platinum
+    login and link files, `~/.ssh` and the Keychains are never reachable, and
+    nothing that runs on its own (shell startup, login items, `~/.local/bin`,
+    this binary, git config and hooks) is writable: a write there is code
+    execution with `exec` off. The default writes only to Desktop and
+    Downloads. [link]
 
 Fixed in the port (the prototype got these wrong):
 

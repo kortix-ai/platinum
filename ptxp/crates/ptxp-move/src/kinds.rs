@@ -101,7 +101,7 @@ pub struct Generated {
 pub struct Kind {
     pub id: KindId,
     pub label: &'static str,
-    /// Agents and logins on; heavier or riskier things ask.
+    /// Moves without being picked (every kind found does: spec R2, "Decisions").
     pub default_on: bool,
     pub secret: bool,
     pub paths: Vec<PathItem>,
@@ -168,7 +168,7 @@ pub fn registry(os: &str) -> Vec<Kind> {
         Kind { skip: vec!["cli/cache"], ..kind(KindId::Aws, "AWS: config, credentials, SSO cache", true, true, vec![p(".aws")]) },
         Kind {
             skip: vec!["logs", "virtenv"],
-            ..kind(KindId::Gcloud, "Google Cloud: gcloud config and logins", false, true, vec![p(".config/gcloud")])
+            ..kind(KindId::Gcloud, "Google Cloud: gcloud config and logins", true, true, vec![p(".config/gcloud")])
         },
         kind(KindId::Npm, "npm: registry tokens (~/.npmrc)", true, true, vec![p(".npmrc")]),
         kind(
@@ -193,7 +193,7 @@ pub fn registry(os: &str) -> Vec<Kind> {
         Kind {
             skip: vec!["**/node_modules", "**/.git"],
             note: Some("copied, not moved: your local Desktop is untouched"),
-            ..kind(KindId::Desktop, "Desktop: the files on your Desktop", false, false, vec![p("Desktop")])
+            ..kind(KindId::Desktop, "Desktop: the files on your Desktop", true, false, vec![p("Desktop")])
         },
     ]
 }

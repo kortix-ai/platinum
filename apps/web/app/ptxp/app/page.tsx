@@ -23,11 +23,12 @@ type Section = 'boxes' | 'desktop' | 'terminal' | 'metrics' | 'setup';
 const SECTIONS: [Section, string][] = [['boxes', 'Boxes'], ['desktop', 'Desktop'], ['terminal', 'Terminal'], ['metrics', 'Metrics'], ['setup', 'Setup']];
 const SUBTITLE: Partial<Record<Section, (home: string) => string>> = {
   desktop: (h) => `home volume “${h}”`,
-  terminal: () => 'tmux sessions on the box, as dev',
+  terminal: () => 'terminal sessions on the box, as dev',
   metrics: () => 'what every ptxp client measured · ptxp-metrics',
   setup: (h) => `~/.pt/manifest.json on “${h}” · the link`,
 };
-const SIGN_IN = '/dashboard#login';
+// Signed out: the dashboard's sign-in, which sends the user back here after.
+const SIGN_IN = '/dashboard?next=%2Fptxp%2Fapp#login';
 const THEME_KEY = 'pt-theme'; // shared with the dashboard
 
 // The CLI's palette as tokens every part reads. Accent = ptxp-ui's ice blue;
@@ -47,7 +48,15 @@ const LIGHT = {
 
 function useTheme(): ['dark' | 'light', () => void] {
   const [t, setT] = useState<'dark' | 'light'>('dark');
-  useEffect(() => { try { if (localStorage.getItem(THEME_KEY) === 'light') setT('light'); } catch {} }, []);
+  // A stored choice wins; else the system's, followed while nothing is stored.
+  useEffect(() => {
+    let stored: string | null = null;
+    try { stored = localStorage.getItem(THEME_KEY); } catch {}
+    if (stored === 'light' || stored === 'dark') { setT(stored); return; }
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const f = () => setT(mq.matches ? 'light' : 'dark'); f();
+    mq.addEventListener('change', f); return () => mq.removeEventListener('change', f);
+  }, []);
   const toggle = () => setT((x) => {
     const n = x === 'light' ? 'dark' : 'light';
     try { localStorage.setItem(THEME_KEY, n); } catch {}

@@ -76,12 +76,60 @@ each finding decide: **move** (ptxp can carry it), **install on the box**
   (`ptxp local notify`, `ptxp local copy`, `ptxp local open`) or disable them
   on the box. MCP servers started with local binaries need those binaries on
   the box.
-- **Credentials beyond the baseline.** `~/.ssh/config` hosts the user deploys
-  to, `~/.kube/config`, `~/.docker/config.json` registries, `~/.netrc`,
-  `~/.pgpass`, cloud CLIs (gcloud, az, doctl, fly, heroku, railway),
-  `~/.terraformrc`, package registry tokens. Prefer moving them as files
-  through `ptxp move-file <path>` (it treats them as credentials) only when
-  the box will need them; list the rest.
+- **Every credential the user's work depends on.** The goal is that nothing
+  asks for a login on the box. Discover them; do not rely on a list. A
+  credential is anything a tool on this computer uses to authenticate. Sweep
+  all of these, recording **names, paths and kinds only, never values**:
+  - *Config directories and files:* everything under `~/.config/*`,
+    `~/.local/share/*`, `~/Library/Application Support/*` that a CLI or agent
+    uses for auth (look for files named like `*auth*`, `*token*`,
+    `*credential*`, `hosts.yml`, `config.json` with an auth section,
+    `.netrc`, `.pgpass`, `.npmrc`, `.yarnrc.yml`, `pip.conf`,
+    `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.m2/settings.xml`,
+    `~/.gradle/gradle.properties`, `~/.terraformrc`, `~/.kube/config`,
+    `~/.docker/config.json` (registries; not its Docker Desktop context),
+    `~/.aws` (incl. SSO), `~/.config/gcloud`, `~/.azure`, and the CLIs of
+    every provider the user has installed: fly, heroku, railway, doctl,
+    netlify, vercel, wrangler, supabase, stripe, firebase, expo, sentry,
+    neon, planetscale, turso, render, linear, gh, glab).
+  - *The macOS Keychain:* list item names only
+    (`security dump-keychain | grep -E '"svce"|"acct"'`, never `-d`), and
+    find which ones the user's tools read: grep shell rc files, scripts in
+    `~/bin`, `~/.local/bin` and every selected repo for
+    `security find-generic-password`, `find-internet-password`, `keychain`,
+    and git's `osxkeychain` helper (`git credential-osxkeychain` holds
+    GitHub/GitLab tokens). Each one a tool reads moves with
+    `ptxp move-secret --keychain <service> [--account <acct>]`; on the box
+    the `security` shim answers the same `find-generic-password -s <service> -w`
+    call, so the user's scripts work unchanged.
+  - *Environment:* exported variables in `~/.zshrc`, `~/.zprofile`,
+    `~/.bashrc`, `~/.profile`, direnv files (`.envrc`), and launchd/env
+    plists that carry tokens (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`,
+    `DATABASE_URL`, …). Move each with `ptxp move-secret --env <NAME>` (value
+    read in-process from the user's shell environment, written to the box's
+    secret env, exported in box shells exactly like on this computer).
+  - *Keys:* `~/.ssh` (keys used by `~/.ssh/config` hosts and by git remotes;
+    `ssh-add -l` for agent-held ones), GPG signing keys
+    (`gpg --list-secret-keys`, and `git config user.signingkey`); move with
+    `ptxp move-file`, and the box's git signs the same way.
+  - *Repositories:* for each selected repo, read its AGENTS.md / README /
+    scripts / `.env.example` files to learn which env profiles, dotenvx keys
+    (`.env.keys`, `DOTENV_PRIVATE_KEY*`, dotenvx Armor login), service tokens
+    and local `.env*` files its dev flow needs, and where each comes from on
+    this computer (a file, the Keychain, a password manager CLI such as `op`).
+    `ptxp plan` already classifies repo env files key by key; add whatever
+    the repo needs that lives elsewhere.
+  - *Agents:* Claude Code, Codex, opencode, pi, Cursor logins (ptxp moves
+    these), and MCP server configs whose headers or env carry tokens.
+  - *Password managers:* if the user's tools fetch secrets through `op`,
+    `bw`, `pass` or similar at runtime, plan the box-side equivalent (a
+    service-account token, or `ptxp move-secret` of the values those tools
+    fetch) and list it in the plan.
+
+  Everything found goes into the plan as one table (name, kind, where it comes
+  from, where it lands on the box, production-grade or not). The user's one
+  yes moves all of it; production-grade items are marked so the yes is
+  informed.
 - **Repositories.** `ptxp plan` lists the git repos in the code folder. Check
   for repos elsewhere (`~/Desktop`, `~/Documents`, `~/src`, recent `cd`
   targets in shell history) and for non-git project folders worth copying.
@@ -129,6 +177,8 @@ Their answer covers the repos and approves the plan.
 ptxp onboard --yes -o json [--only …] [--skip …] [--history 30] [--repos <path,path,…>] [--worktrees] [--cpu N --ram MiB]
 ptxp move <other repo or folder> -o json          # repos outside the code folder
 ptxp move-file <path> -o json                     # an extra credential/config file
+ptxp move-secret --keychain <service> [--account <a>] -o json   # a Keychain item a tool reads
+ptxp move-secret --env <NAME> -o json             # an exported variable from the user's shell
 ptxp exec main -- '<install commands>'            # the Linux equivalents you planned, as dev
 ptxp exec main -- 'cd /work/<repo> && <setup>'    # per repo: install deps, start compose services
 ptxp save -o json                                 # the box with everything installed becomes the reference
@@ -143,6 +193,19 @@ parallel where it is safe. Watch progress with `ptxp status -o json`.
 ```bash
 ptxp doctor -o json            # every moved kind works on the box; the link and ports work
 ```
+
+Then **every credential, proven on the box** without printing it: `gh auth
+status`, `git ls-remote` of each repo's remote, a signed test commit if the
+user signs, `aws sts get-caller-identity` per profile, `gcloud auth list`,
+`vercel whoami`, `wrangler whoami`, `supabase projects list`, `npm whoami` per
+registry, `docker login` registries via `docker pull` of a private image if
+one is used, `kubectl auth can-i get pods` per context, `ssh -o BatchMode=yes
+-T` per `~/.ssh/config` host the user deploys to, `dotenvx get <a key> -f
+<profile>` decrypting (exit code only) per profile the repos use, each
+`security find-generic-password -s <service>` the user's scripts call (exit
+code only), and each agent starting signed in. A credential that fails is
+fixed or reported; nothing asks the user to log in again on the box unless
+the provider requires a device check.
 
 Then for each repository: on the box, `git status` matches this computer and
 the project's own quick check passes (install, typecheck or build, the fastest

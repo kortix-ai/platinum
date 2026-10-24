@@ -19,6 +19,8 @@ enum Mode {
     Silent,
     /// Close 1000 right after the init line.
     Exit,
+    /// Like Ready, the marker naming this stream offset (the holder's).
+    Held(u64),
 }
 
 enum Ctl {
@@ -62,6 +64,11 @@ async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSende
                 Mode::Ready => {
                     let mut m = READY.to_vec();
                     m.extend_from_slice(format!("/dev/pts/{}\x1b\\drawn{n}", 9 + n).as_bytes());
+                    ws.send(Message::Binary(m.into())).await.unwrap();
+                }
+                Mode::Held(off) => {
+                    let mut m = READY.to_vec();
+                    m.extend_from_slice(format!("/dev/pts/{};{off}\x1b\\drawn{n}", 9 + n).as_bytes());
                     ws.send(Message::Binary(m.into())).await.unwrap();
                 }
                 Mode::Silent => ws.send(Message::Binary(format!("plain{n}").into_bytes().into())).await.unwrap(),
@@ -120,7 +127,7 @@ impl Remote for Fake {
         Ok(ws)
     }
     async fn exec(&self, _b: &DevBox, script: String) -> Option<String> {
-        let has = script.contains("has-session");
+        let has = script.contains("--has ");
         self.execs.lock().unwrap().push(script);
         has.then(|| if self.has_session.load(Ordering::SeqCst) { "yes\n" } else { "no\n" }.to_string())
             .or(Some(String::new()))
@@ -323,7 +330,7 @@ async fn a_drop_reconnects_to_the_same_session() {
     r.until_out("drawn0").await;
     r.ctl(0, Ctl::Close(1011)).await;
     let Ev::Init(1, init) = r.next().await else { panic!() };
-    assert!(init.contains("new-session -A -s tab-t"));
+    assert!(init.contains("hold tab-t"));
     r.until_out("drawn1").await;
     assert!(r.out.text().contains("reconnecting to main (1)"));
     assert!(r.fake.lookups.load(Ordering::SeqCst) >= 1, "a box that went to sleep is woken");
@@ -544,7 +551,7 @@ async fn a_1000_without_tmux_s_last_words_is_checked() {
     r.fake.has_session.store(false, Ordering::SeqCst);
     r.ctl(1, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
-    assert_eq!(r.execs().iter().filter(|s| s.contains("has-session")).count(), 2);
+    assert_eq!(r.execs().iter().filter(|s| s.contains("--has ")).count(), 2);
 }
 
 #[tokio::test]
@@ -552,7 +559,7 @@ async fn a_shell_that_exits_before_tmux_is_an_error() {
     let mut r = rig(true).await;
     r.st.modes.lock().unwrap().push_back(Mode::Exit);
     let e = done(r.start(AttachOpts::default())).await.unwrap_err();
-    assert!(cli(&e).message.contains("exited before tmux started"));
+    assert!(cli(&e).message.contains("exited before the session started"));
 }
 
 #[tokio::test]
@@ -635,4 +642,68 @@ async fn keystroke_echoes_are_timed() {
     assert_eq!(t.echo_api_us.len(), 3, "{:?}", t.echo_api_us);
     assert!(t.echo_api_us.iter().all(|us| (15_000..1_000_000).contains(us)), "{:?}", t.echo_api_us);
     assert!(t.echo_link_us.is_empty());
+}
+
+#[tokio::test]
+async fn the_holder_s_end_closes_the_window() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"bye\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.execs().is_empty(), "the end is known, no exec: {:?}", r.execs());
+    assert!(r.out.text().ends_with("drawn0bye"), "the marker never shows: {:?}", r.out.text());
+}
+
+#[tokio::test]
+async fn a_hooked_window_whose_shell_ends_at_once_stays_local() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts { from_hook: true, ..AttachOpts::default() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), crate::EXIT_SHELL_ENDED, "a broken box rc must not close every new window");
+    assert!(r.out.text().contains("exited at once, staying local"));
+    // Once the user typed, an exit is theirs: the window closes.
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts { from_hook: true, ..AttachOpts::default() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.key(b"exit\r").await;
+    r.next().await;
+    r.ctl(0, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_reconnect_resumes_at_the_byte_and_says_when_the_box_restarted() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Held(109), Mode::Held(0)]);
+    let h = r.start(AttachOpts { dir: Some("/work/Projects/app".into()), ..AttachOpts::default() });
+    let Ev::Init(0, init) = r.next().await else { panic!() };
+    assert!(init.contains("--dir '/work/Projects/app'") && !init.contains("--from"), "{init}");
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"abc")).await;
+    r.until_out("abc").await;
+    r.ctl(0, Ctl::Cut).await;
+    // 100 + "drawn0" + "abc": exactly where it stopped.
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 109"), "{init}");
+    r.until_out("drawn1").await;
+    assert!(!r.out.text().contains("restarted"));
+    r.ctl(1, Ctl::Cut).await;
+    let Ev::Init(2, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 115"), "{init}");
+    r.until_out("drawn2").await;
+    assert!(r.out.text().contains("main restarted: running processes stopped"), "{:?}", r.out.text());
+    r.ctl(2, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
 }

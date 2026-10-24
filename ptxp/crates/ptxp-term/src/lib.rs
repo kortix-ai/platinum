@@ -9,9 +9,11 @@
 //! resize-window` over exec on every SIGWINCH, debounced), so a resize never
 //! injects bytes into the stream.
 //!
-//! Each window is a tmux session `tab-<id>` owned by dev. A dropped
-//! connection reconnects to the same session; closing the window (SIGHUP)
-//! ends it, like a local terminal; `--keep` leaves it for `--tab`.
+//! Each window is a held shell `tab-<id>` owned by dev ([`hold`]: the PTY's
+//! bytes untouched, so every line lands in the local scrollback). A dropped
+//! connection resumes the same session at the byte it lost; closing the
+//! window (SIGHUP) ends it, like a local terminal; `--keep` leaves it for
+//! `--tab`.
 
 use ptxp_api::boxes::{self, BoxState, DevBox};
 use ptxp_api::{cache, exec, sandbox, ws, ApiError, Ctx};
@@ -20,6 +22,7 @@ use std::time::Duration;
 mod reveal;
 mod session;
 
+pub mod hold;
 pub mod hook;
 pub mod paths;
 pub mod raw;
@@ -27,15 +30,24 @@ pub mod raw;
 pub use reveal::Reveal;
 pub use session::Timings;
 
-/// tmux on the box, on dev's socket (uid 1000).
-pub const TMUX: &str = "tmux -S /tmp/tmux-1000/default";
-/// A program taking the alternate screen. tmux itself never sends it (the
-/// box's tmux.conf has `smcup@`), so [`READY`] is what normally ends the hold.
+/// ptxp on the box (box setup puts it there).
+pub const BOX_PTXP: &str = "/usr/local/bin/ptxp";
+/// A box-side `ptxp hold` call as dev (an exec runs as root; the sessions are dev's).
+fn as_dev_hold(args: &str) -> String {
+    format!("runuser -u dev -- {BOX_PTXP} hold {args} 2>/dev/null")
+}
+/// A program taking the alternate screen (only a fallback: [`READY`] is
+/// what normally ends the hold).
 pub const ALT_SCREEN_ON: &[u8] = b"\x1b[?1049h";
-/// The init line prints `ESC _ptxp;<tty> ESC \` right before `exec su`: the
-/// end of the echo, and the tty tmux's client will run on (for resizes). The
-/// echoed line shows only the printf's source text, never these bytes.
+/// The holder's client prints `ESC _ptxp;<tty>;<offset> ESC \` once it is
+/// attached: the end of the init line's echo, the tty it runs on (for
+/// resizes) and where in the session's stream the bytes after it start.
 pub const READY: &[u8] = b"\x1b_ptxp;";
+/// Exit code of an attach whose box shell ended at once, before the user
+/// typed anything (a broken box rc on the shared home): the hook stays local.
+pub const EXIT_SHELL_ENDED: i32 = 3;
+/// A session that ends this soon after it opened, untouched, "ended at once".
+pub const ENDED_AT_ONCE: Duration = Duration::from_secs(3);
 /// Coalesce SIGWINCH bursts (a window drag) into one resize exec.
 pub const RESIZE_DEBOUNCE_MS: u64 = 120;
 /// Reconnect attempts before giving up (backoff 300 ms × n, cap 5 s).
@@ -53,6 +65,8 @@ pub struct AttachOpts {
     pub quiet: bool,
     /// Started by the shell hook: fail fast and quietly (exit 1 → the local shell).
     pub from_hook: bool,
+    /// Where a new session starts on the box (`/work/…`); /work when it is not there.
+    pub dir: Option<String>,
 }
 
 /// Attach until the session ends or the window closes; the exit code.
@@ -132,51 +146,64 @@ pub fn session_name(tab: Option<&str>) -> String {
 }
 
 /// The first line sent on the socket, typed into the box's root `bash -l`:
-/// TERM; the PTY size, no echo and no signals (keys typed while tmux starts
-/// can neither show twice nor ^C the startup); [`READY`] with the tty; then
-/// `exec su - dev -c "tmux -u new-session -A -s <session> …"` (`-u`: UTF-8
-/// whatever the box's locale says).
+/// TERM; the PTY size, no echo and no signals (keys typed while the session
+/// starts can neither show twice nor ^C it); then `exec su - dev -c "ptxp
+/// hold <session> …"`, whose client prints [`READY`].
 pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
-    init_line_via(session, cols, rows, false)
+    init_line_via(session, cols, rows, false, None, None)
 }
 
 /// [`init_line`] for the platform's root shell (`su - dev`) or, over the
-/// link, the agent's shell that already runs as dev with a login
-/// environment (its login shell is `$SHELL`).
-pub fn init_line_via(session: &str, cols: u16, rows: u16, link: bool) -> String {
-    let login = if link { "\"$SHELL\" -lc" } else { "su - dev -c" };
-    format!(
-        "export TERM=xterm-256color; stty cols {cols} rows {rows} -echo -icanon -isig -ixon 2>/dev/null; \
-         printf '\\033_ptxp;%s\\033\\\\' \"$(tty)\"; \
-         exec {login} \"tmux -u new-session -A -s {session} \\; set -g status off \\; set -w window-size manual \\; resize-window -x {cols} -y {rows}\"\n"
-    )
+/// link, the agent's shell that already runs as dev. `dir`: where a new
+/// session starts; `from`: the stream offset a reconnect resumes at.
+pub fn init_line_via(session: &str, cols: u16, rows: u16, link: bool, dir: Option<&str>, from: Option<u64>) -> String {
+    let mut hold = format!("{BOX_PTXP} hold {session} --cols {cols} --rows {rows}");
+    if let Some(d) = dir.filter(|d| safe_dir(d)) {
+        hold.push_str(&format!(" --dir '{d}'"));
+    }
+    if let Some(f) = from {
+        hold.push_str(&format!(" --from {f}"));
+    }
+    let run = if link { format!("exec {hold}") } else { format!("exec su - dev -c \"exec {hold}\"") };
+    format!("export TERM=xterm-256color; stty cols {cols} rows {rows} -echo -icanon -isig -ixon 2>/dev/null; {run}\n")
 }
 
-/// `stty` on the tmux client's tty (else on every client of `session`), then
-/// `resize-window`. Without the stty the client keeps the old size and clips
-/// the window (the TS prototype only ran resize-window: a wider window drew
-/// its old width).
+/// A box path that can ride in single quotes inside the double-quoted `su -c`.
+fn safe_dir(d: &str) -> bool {
+    d.starts_with('/') && d.len() < 512 && d.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-+@ ,=".contains(&c))
+}
+
+/// This computer's `cwd` as the box path it moved to: `~/x/y` → `/work/x/y`
+/// (repos keep their path under the home, `ptxp_move::repos`). None for the
+/// home itself or anything outside it.
+pub fn box_dir(cwd: &std::path::Path, home: &std::path::Path) -> Option<String> {
+    let rel = cwd.strip_prefix(home).ok()?;
+    let rel = rel.to_str().filter(|r| !r.is_empty())?;
+    let d = format!("{}/{rel}", ptxp_api::spec::WORK);
+    safe_dir(&d).then_some(d)
+}
+
+/// The session's PTY sized through its holder (`ptxp hold --resize`), and
+/// `stty` on the client's tty to match. Not a SIGWINCH: `su -c` puts the
+/// client in a session of its own, which no terminal signal reaches. A
+/// resize never injects bytes into the stream.
 pub fn resize_script(session: &str, cols: u16, rows: u16, tty: Option<&str>) -> String {
-    let stty = match tty.filter(|t| is_pts(t)) {
-        Some(t) => format!("stty -F {t} cols {cols} rows {rows} 2>/dev/null; "),
-        None => format!(
-            "for t in $({TMUX} list-clients -t {session} -F '#{{client_tty}}' 2>/dev/null); do stty -F \"$t\" cols {cols} rows {rows} 2>/dev/null; done; "
-        ),
-    };
-    format!("{stty}{TMUX} resize-window -t {session} -x {cols} -y {rows} 2>/dev/null; true")
+    let stty = tty.filter(|t| is_pts(t)).map(|t| format!("stty -F {t} cols {cols} rows {rows} 2>/dev/null; ")).unwrap_or_default();
+    format!("{stty}{}; true", as_dev_hold(&format!("--resize {session} --cols {cols} --rows {rows}")))
 }
 
 pub fn kill_script(session: &str) -> String {
-    format!("{TMUX} kill-session -t {session} 2>/dev/null; true")
+    format!("{}; true", as_dev_hold(&format!("--kill {session}")))
 }
 
 /// Prints `yes` while `session` exists.
 pub fn has_session_script(session: &str) -> String {
-    format!("{TMUX} has-session -t {session} 2>/dev/null && echo yes || echo no")
+    format!("{} || echo no", as_dev_hold(&format!("--has {session}")))
 }
 
+/// `name<TAB>cwd` per session.
 pub fn list_script() -> String {
-    format!("{TMUX} ls -F '#{{session_name}}' 2>/dev/null || true")
+    format!("{} || true", as_dev_hold("--list"))
 }
 
 /// `/dev/pts/<n>`: the only thing [`READY`] may put into a script.
@@ -184,9 +211,9 @@ fn is_pts(t: &str) -> bool {
     t.strip_prefix("/dev/pts/").is_some_and(|n| !n.is_empty() && n.len() < 8 && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// The `tab-*` sessions in `ls` output.
+/// The `tab-*` sessions in `--list` output.
 pub fn parse_tabs(stdout: &str) -> Vec<String> {
-    stdout.lines().map(str::trim).filter(|s| s.starts_with("tab-")).map(String::from).collect()
+    stdout.lines().map(|l| l.split('\t').next().unwrap_or("").trim()).filter(|s| s.starts_with("tab-")).map(String::from).collect()
 }
 
 /// The `tab-*` sessions running on the box.
@@ -195,12 +222,7 @@ pub async fn list_tabs(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<String>> {
     Ok(parse_tabs(&r.stdout))
 }
 
-/// `stty` + `tmux resize-window` for `session` (best effort).
-pub async fn resize(ctx: &Ctx, b: &DevBox, session: &str, cols: u16, rows: u16) {
-    let _ = exec::exec(ctx, b, &resize_script(session, cols, rows, None), EXEC_TIMEOUT).await;
-}
-
-/// `tmux kill-session` (closing the window ends its session).
+/// Ends `session` (closing the window ends its session).
 pub async fn kill(ctx: &Ctx, b: &DevBox, session: &str) {
     let _ = exec::exec(ctx, b, &kill_script(session), EXEC_TIMEOUT).await;
 }
@@ -313,56 +335,55 @@ mod tests {
     }
 
     #[test]
-    fn init_line_sizes_hides_and_marks() {
+    fn init_line_sizes_hides_and_holds() {
         let l = init_line("tab-abc", 120, 40);
         assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
         assert!(l.contains("stty cols 120 rows 40 -echo -icanon -isig -ixon"));
-        assert!(l.contains("tmux -u new-session -A -s tab-abc"));
-        assert!(l.contains("resize-window -x 120 -y 40"));
-        assert!(l.contains("exec su - dev -c"));
+        assert!(l.contains("exec su - dev -c \"exec /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\""));
         // The echo of the line never contains the marker's bytes.
         assert!(!l.as_bytes().windows(READY.len()).any(|w| w == READY));
         assert!(!l.contains('\x1b'));
+        let r = init_line_via("tab-abc", 80, 24, false, Some("/work/Projects/app"), Some(4096));
+        assert!(r.contains("hold tab-abc --cols 80 --rows 24 --dir '/work/Projects/app' --from 4096\""), "{r}");
+        // A directory that cannot ride in the quotes is left out (the session starts in /work).
+        assert!(!init_line_via("t", 1, 1, false, Some("/work/it's"), None).contains("--dir"));
     }
 
-    /// The line is valid bash, and running it prints exactly the marker (with
-    /// the stty/su/tmux parts stubbed out).
+    /// The line is valid bash, and runs the holder as dev with the size.
     #[test]
     fn init_line_runs_in_bash() {
         let l = init_line("tab-x", 80, 24);
-        let stubbed = format!("stty() {{ :; }}; tty() {{ echo /dev/pts/7; }}; su() {{ echo \"su:$*\"; }}; {}", l.replacen("exec su", "su", 1));
+        let stubbed = format!("stty() {{ :; }}; su() {{ echo \"su:$*\"; }}; {}", l.replacen("exec su", "su", 1));
         let Ok(out) = std::process::Command::new("bash").arg("--norc").arg("-c").arg(&stubbed).output() else { return };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let o = out.stdout;
-        assert!(o.starts_with(b"\x1b_ptxp;/dev/pts/7\x1b\\"), "{:?}", String::from_utf8_lossy(&o));
-        let rest = String::from_utf8_lossy(&o[READY.len() + 12..]).to_string();
-        assert_eq!(rest.trim(), "su:- dev -c tmux -u new-session -A -s tab-x \\; set -g status off \\; set -w window-size manual \\; resize-window -x 80 -y 24");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "su:- dev -c exec /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24");
     }
 
-    /// Over the link the shell is dev's already: the login shell, no su.
+    /// Over the link the shell is dev's already: no su.
     #[test]
-    fn the_link_init_line_runs_the_login_shell() {
-        let l = init_line_via("tab-x", 80, 24, true);
-        assert!(l.contains("exec \"$SHELL\" -lc \"tmux -u new-session -A -s tab-x") && !l.contains("su -"));
-        let stubbed = format!("stty() {{ :; }}; tty() {{ echo /dev/pts/7; }}; SHELL=echo; {}", l.replacen("exec ", "", 1));
-        let Ok(out) = std::process::Command::new("sh").arg("-c").arg(&stubbed).output() else { return };
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let rest = String::from_utf8_lossy(&out.stdout[READY.len() + 12..]).to_string();
-        assert_eq!(rest.trim(), "-lc tmux -u new-session -A -s tab-x \\; set -g status off \\; set -w window-size manual \\; resize-window -x 80 -y 24");
+    fn the_link_init_line_runs_the_holder_directly() {
+        let l = init_line_via("tab-x", 80, 24, true, None, Some(7));
+        assert!(l.contains("; exec /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n") && !l.contains("su -"), "{l}");
+    }
+
+    #[test]
+    fn the_cwd_maps_to_its_box_path() {
+        let h = std::path::Path::new("/Users/me");
+        assert_eq!(box_dir(&h.join("Projects/kortix/suna"), h).as_deref(), Some("/work/Projects/kortix/suna"));
+        assert_eq!(box_dir(h, h), None);
+        assert_eq!(box_dir(std::path::Path::new("/tmp/x"), h), None);
     }
 
     #[test]
     fn resize_targets_the_known_tty_only() {
         let s = resize_script("tab-a", 100, 30, Some("/dev/pts/3"));
-        assert!(s.starts_with("stty -F /dev/pts/3 cols 100 rows 30"));
-        assert!(s.contains("resize-window -t tab-a -x 100 -y 30"));
-        assert!(!s.contains("list-clients"));
+        assert!(s.starts_with("stty -F /dev/pts/3 cols 100 rows 30 2>/dev/null; "), "{s}");
+        assert!(s.contains("ptxp hold --resize tab-a --cols 100 --rows 30"), "{s}");
         // Anything but a pts path never reaches the script.
         for bad in ["/dev/pts/3; rm -rf /", "/etc/passwd", "/dev/pts/", "not a tty"] {
             let s = resize_script("tab-a", 100, 30, Some(bad));
-            assert!(s.contains("list-clients -t tab-a") && !s.contains(bad), "{s}");
+            assert!(!s.contains(bad), "{s}");
         }
-        assert!(resize_script("tab-a", 1, 1, None).contains("for t in"));
     }
 
     #[test]
@@ -375,7 +396,7 @@ mod tests {
 
     #[test]
     fn tabs_parse() {
-        assert_eq!(parse_tabs("tab-a\nmain\n tab-b \n\n"), vec!["tab-a", "tab-b"]);
+        assert_eq!(parse_tabs("tab-a\t/work\nmain\t/\n tab-b \n\n"), vec!["tab-a", "tab-b"]);
         assert!(parse_tabs("").is_empty());
     }
 }

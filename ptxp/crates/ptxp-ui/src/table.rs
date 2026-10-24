@@ -65,7 +65,8 @@ impl Table {
                     }
                 }
             }
-            out.trim_end().to_string()
+            // The 2-column gutter every screen has.
+            format!("  {}", out.trim_end())
         };
         let mut lines = Vec::with_capacity(self.rows.len() + 1);
         if !self.headers.is_empty() {

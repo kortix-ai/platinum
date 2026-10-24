@@ -1,47 +1,37 @@
 // Copy for /ptxp that is data: what moves, the measured numbers, the FAQ.
-// Every claim traces to docs/internal/ptxp.md; every number to
-// reports/experience/bench-run4-2026-10-24.md (one run, not a percentile
-// unless it says p50/p90). Change the spec or rerun the bench first.
-
-export const RUN = {
-  label: 'Bench run 4',
-  date: '2026-10-24',
-  where: 'api.platinum.dev · eu-west',
-  box: 'box 4 vCPU · 8 GB',
-  note: 'One run of verify/experience/bench.ts against production. Node share off: boxes see each other’s home after a sync.',
-};
+// Every claim traces to docs/internal/ptxp.md. The numbers are
+// reports/experience/numbers.json, which verify/experience/bench.ts rewrites
+// after every all-green run, so they are the latest run's and never stale.
+// Server-only (read at build, like ../install.sh/route.ts).
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export interface Stat { v: string; unit: string; k: string; d: string }
 
+interface Numbers {
+  label: string;
+  date: string;
+  where: string;
+  box: string;
+  note: string;
+  source: string;
+  stats: Stat[];
+  phases: { k: string; v: string; d?: string }[];
+}
+
+const NUMBERS = JSON.parse(readFileSync(join(process.cwd(), '..', '..', 'reports', 'experience', 'numbers.json'), 'utf8')) as Numbers;
+
+export const RUN = { label: NUMBERS.label, date: NUMBERS.date, where: NUMBERS.where, box: NUMBERS.box, note: NUMBERS.note };
+
 /** The headline tiles. */
-export const STATS: Stat[] = [
-  { v: '87', unit: 'ms', k: 'Keystroke echo, p50', d: 'p90 175 ms over 40 keys, from the client to the box and back' },
-  { v: '11.8', unit: 's', k: 'Onboarding to a working box', d: 'home volume, home move, box CLI and skill, boot, setup; repos not included' },
-  { v: '769', unit: 'ms', k: 'Boot the box', d: 'then 392 ms of box setup' },
-  { v: '14.2', unit: 's', k: 'Scale to 3, in parallel', d: 'three forks of main, every one running' },
-];
+export const STATS: Stat[] = NUMBERS.stats;
 
 /** The full run, phase by phase. */
-export const PHASES: { k: string; v: string; d?: string }[] = [
-  { k: 'Home volume', v: '560 ms' },
-  { k: 'Box image', v: '151 ms', d: 'already built' },
-  { k: 'Move home', v: '3.2 s', d: 'GitHub + git' },
-  { k: 'Box CLI + skill', v: '2.6 s' },
-  { k: 'Boot box', v: '769 ms' },
-  { k: 'Box setup', v: '392 ms' },
-  { k: 'Onboarding total', v: '11.8 s', d: 'no repos' },
-  { k: 'Keystroke echo', v: '87 ms', d: 'p50 · p90 175 ms · p99 349 ms · n = 40' },
-  { k: 'Terminal attach → shell', v: '6.8 s', d: 'cold, the first window' },
-  { k: 'Fork one box', v: '12.8 s' },
-  { k: 'Scale 3', v: '14.2 s', d: 'parallel forks' },
-  { k: 'Resize 4c/8g → 8c/16g', v: '5.9 s', d: 'stop, resize, start' },
-  { k: 'Stop → start', v: '7.2 s', d: 'cold boot of the root volume' },
-  { k: 'Home write → visible on another box', v: '8.5 s', d: 'private mounts' },
-];
+export const PHASES: { k: string; v: string; d?: string }[] = NUMBERS.phases;
 
 export interface Kind { name: string; what: string; on: boolean }
 
-/** What onboarding moves, as the scan lists it. ○ is off until you say yes. */
+/** What onboarding moves, as the scan lists it: every kind found, on one plan. */
 export const KINDS: { group: string; items: Kind[] }[] = [
   {
     group: 'Agents',
@@ -62,7 +52,7 @@ export const KINDS: { group: string; items: Kind[] }[] = [
       { name: 'Vercel', what: 'CLI login', on: true },
       { name: 'Cloudflare', what: 'wrangler login', on: true },
       { name: 'Supabase', what: 'CLI login', on: true },
-      { name: 'Google Cloud', what: 'gcloud config and logins', on: false },
+      { name: 'Google Cloud', what: 'gcloud config and logins', on: true },
     ],
   },
   {
@@ -70,7 +60,7 @@ export const KINDS: { group: string; items: Kind[] }[] = [
     items: [
       { name: 'Shell', what: 'history, and your aliases', on: true },
       { name: 'Repositories', what: 'clone + local-only commits + uncommitted diff + untracked + env files; worktrees stay worktrees', on: true },
-      { name: 'Desktop', what: 'the files on your Desktop', on: false },
+      { name: 'Desktop', what: 'the files on your Desktop (copied; yours stays)', on: true },
     ],
   },
 ];
@@ -86,15 +76,15 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'Who guides the onboarding?',
-    a: 'Your own coding agent, if you have one: Claude Code, Codex, opencode or pi gets the ptxp skill and drives the same commands, asking you as it goes. Or pick "do it right here" and answer a few questions in the terminal.',
+    a: 'Your own coding agent, if you have one: paste "Set me up on PTXP: follow https://platinum.dev/ptxp/migrate.md" into Claude Code, Codex, opencode or pi. It shows you one plan and does it on your yes. Without an agent, ptxp shows the same plan in the terminal: one Enter, and every choice can be changed with e or a flag.',
   },
   {
     q: 'What happens to my credentials?',
-    a: 'ptxp asks for each kind first. A yes reads the values in-process, never into a command argument, a log or a report, and uploads them through the volume files API to your home volume, which is private to your organization. The box gets a scoped key of its own; ptxp logout --everywhere revokes it.',
+    a: 'The plan lists every kind it found, and every repository secret by class (production-grade ones marked; --skip-prod keeps them here). Your one Enter approves them. ptxp reads the values in-process, never into a command argument, a log or a report, and uploads them through the volume files API to your home volume, which is private to your organization. The boxes get a key of their own, renewed every 30 days; ptxp logout --everywhere revokes it.',
   },
   {
     q: 'Can the box reach my computer?',
-    a: 'Only as far as you allowed at onboarding. Files under the roots you chose (read, and write if you said so), opening links in your browser, the clipboard and notifications. Running commands on your computer is off unless you turn it on. Every request carries a per-link secret.',
+    a: 'As far as ~/.config/platinum/link.json says: by default it reads your home, writes only to Desktop and Downloads, opens links in your browser, and shares the clipboard and notifications. Your Platinum login, ssh keys and anything that runs on its own (shell startup files, login items, git hooks) are never reachable, whatever the policy says. Running commands on your computer is off unless you turn it on. Every request carries a per-link secret.',
   },
   {
     q: 'What survives a crash?',

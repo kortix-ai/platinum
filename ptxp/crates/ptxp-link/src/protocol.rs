@@ -5,6 +5,9 @@ pub const AGENT_PORT: u16 = 47000;
 /// On the box. One JSON line each way (the binary is the only client).
 pub const SOCKET_PATH: &str = "/tmp/pt-link-1000.sock";
 pub const SECRET_PATH: &str = "/run/pt-link/secret";
+/// One secret per computer linked to the box (`<client id>`): two computers
+/// (a laptop and a desktop, a bench's fixture HOME) never lock each other out.
+pub const SECRETS_DIR: &str = "/run/pt-link/secrets";
 /// The agent's pid, written once both listeners are bound (prepare waits on it).
 pub const AGENT_PIDFILE: &str = "/tmp/pt-link-1000.pid";
 pub const AGENT_LOG: &str = "/tmp/pt-link.log";
@@ -15,8 +18,9 @@ pub const SECRET_HEADER: &str = "x-pt-link-secret";
 /// reaches the agent there (measured live: 101, then close 1011).
 pub const SECRET_PROTOCOL: &str = "ptxp-link.";
 pub const PREVIEW_TOKEN_HEADER: &str = "x-pt-preview-token";
-/// How often the agent re-reads /proc/net/tcp{,6}.
-pub const PORTS_POLL_MS: u64 = 250;
+/// How often the agent asks for the box's listeners (a netlink query that
+/// costs what the listeners cost, so it can be often).
+pub const PORTS_POLL_MS: u64 = 100;
 /// The agent's app-level heartbeat on /ports and /link (`{"hb":"<boot id>"}`).
 /// WebSocket pings alone never see a box behind the preview edge restart:
 /// live, after a cold resize, the computer's leg stayed up with its pings
@@ -42,6 +46,12 @@ pub fn boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
+/// A copy above this goes in chunks of this size: each request stays small,
+/// so `/link` keeps answering (and its heartbeats arrive) during a big copy,
+/// and memory stays flat.
+pub const CHUNK: usize = 4 << 20;
+/// The largest file a chunked copy takes.
+pub const MAX_CHUNKED: u64 = 8 << 30;
 /// One request's answer may carry a 100 MB file as base64; tungstenite's
 /// defaults (64 MiB message, 16 MiB frame) would cut `fs.read`/`fs.write`.
 pub const MAX_MESSAGE: usize = 256 << 20;
@@ -74,6 +84,13 @@ pub enum Op {
     FsRead,
     #[serde(rename = "fs.write")]
     FsWrite,
+    /// One chunk of a big file: `{path, offset, len}` → `{b64, size, mode}`.
+    #[serde(rename = "fs.read_at")]
+    FsReadAt,
+    /// One chunk into a part file beside the target, renamed into place on
+    /// `done`: `{path, name, part, offset, b64, done, mode}`.
+    #[serde(rename = "fs.write_at")]
+    FsWriteAt,
     #[serde(rename = "fs.mkdir")]
     FsMkdir,
     #[serde(rename = "open")]
@@ -132,6 +149,11 @@ pub struct LinkPolicy {
     /// Roots boxes may read (and with `write`, write) under. `~` is this computer's home.
     pub files: Vec<String>,
     pub write: bool,
+    /// Where writes may land; empty = anywhere under `files`. Onboarding
+    /// narrows it to Desktop and Downloads: a write elsewhere in `~` can be
+    /// code execution here (an rc file, a git hook) even with `exec` off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub write_files: Vec<String>,
     pub open: bool,
     pub clipboard: bool,
     pub exec: bool,
@@ -139,6 +161,6 @@ pub struct LinkPolicy {
 
 impl Default for LinkPolicy {
     fn default() -> LinkPolicy {
-        LinkPolicy { files: Vec::new(), write: false, open: true, clipboard: true, exec: false }
+        LinkPolicy { files: Vec::new(), write: false, write_files: Vec::new(), open: true, clipboard: true, exec: false }
     }
 }

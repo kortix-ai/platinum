@@ -24,7 +24,7 @@ mod table;
 mod term;
 
 pub use demo::{demo, gallery};
-pub use screen::{eprintln_above, spinner, Screen, ScreenOpts, Task};
+pub use screen::{eprintln_above, eprintln_whole, spinner, Screen, ScreenOpts, Task};
 pub use step::{bar, error, error_line, header, note, note_line, warn, warn_line, Lines, Quiet, Sink, Status, Step};
 pub use table::{Align, Table};
 
@@ -287,23 +287,24 @@ fn scaled(n: u64) -> (f64, usize) {
     (v, u)
 }
 
-/// `340ms`, `1.2s`, `12s`, `3m04s`, `1h02m`.
+/// `40 ms`, `0.3 s`, `1.2 s`, `12 s`, `3 min 04 s`, `1 h 02 min`: the spec's
+/// way, everywhere a person reads a time.
 pub fn fmt_duration(d: Duration) -> String {
     let ms = d.as_millis();
-    if ms < 1000 {
-        return format!("{ms}ms");
+    if ms < 100 {
+        return format!("{ms} ms");
     }
     if ms < 9950 {
-        return format!("{:.1}s", ms as f64 / 1000.0);
+        return format!("{:.1} s", ms as f64 / 1000.0);
     }
     let s = (ms + 500) / 1000;
     if s < 60 {
-        return format!("{s}s");
+        return format!("{s} s");
     }
     if s < 3600 {
-        return format!("{}m{:02}s", s / 60, s % 60);
+        return format!("{} min {:02} s", s / 60, s % 60);
     }
-    format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    format!("{} h {:02} min", s / 3600, (s % 3600) / 60)
 }
 
 /// Escape sequences in a string: (start, end) byte ranges of CSI (`ESC [`),
@@ -395,6 +396,96 @@ pub fn truncate(s: &str, w: usize) -> String {
         out.push_str(RESET);
     }
     out
+}
+
+/// `s` in rows of at most `w` columns, broken at spaces (a word longer than
+/// a row is split), every row after the first indented by `indent`. SGR is
+/// kept: a row that ends inside a style resets it, the next one reopens it.
+/// For lines a person must read whole: notices, errors, finished steps.
+pub fn wrap(s: &str, w: usize, indent: usize) -> Vec<String> {
+    if width(s) <= w || w <= indent + 4 {
+        return vec![s.to_string()];
+    }
+    // Words: (text with its escapes, visible width); `style` = the SGR open at its start.
+    let mut words: Vec<(String, usize, String)> = Vec::new();
+    let (mut cur, mut cw, mut style, mut open) = (String::new(), 0usize, String::new(), String::new());
+    let mut i = 0;
+    while i < s.len() {
+        let e = escape_len(s, i);
+        if e > 0 {
+            let esc = &s[i..i + e];
+            cur.push_str(esc);
+            if esc == RESET || esc == "\x1b[m" { open.clear() } else if esc.ends_with('m') { open.push_str(esc) }
+            i += e;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        if c == ' ' {
+            if cw > 0 || !cur.is_empty() {
+                words.push((std::mem::take(&mut cur), cw, std::mem::take(&mut style)));
+                cw = 0;
+            }
+            style.clone_from(&open);
+        } else {
+            cur.push(c);
+            cw += char_w(c);
+        }
+        i += c.len_utf8();
+    }
+    if cw > 0 || !cur.is_empty() {
+        words.push((cur, cw, style));
+    }
+    let lead = s.len() - s.trim_start_matches(' ').len();
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = " ".repeat(lead);
+    let mut used = lead;
+    let mut row_style = String::new();
+    let mut fresh = true;
+    let pad_w = indent;
+    for (text, ww, st) in words {
+        let need = if fresh { ww } else { ww + 1 };
+        if !fresh && used + need > w {
+            if !row_style.is_empty() || text.contains('\x1b') { row.push_str(RESET) }
+            rows.push(std::mem::take(&mut row));
+            row = format!("{}{st}", " ".repeat(pad_w));
+            used = pad_w;
+            fresh = true;
+        }
+        if !fresh {
+            row.push(' ');
+            used += 1;
+        }
+        if used + ww <= w {
+            row.push_str(&text);
+            used += ww;
+        } else {
+            // Longer than a row: split it.
+            for c in strip(&text).chars() {
+                if used + char_w(c) > w {
+                    rows.push(std::mem::take(&mut row));
+                    row = " ".repeat(pad_w);
+                    used = pad_w;
+                }
+                row.push(c);
+                used += char_w(c);
+            }
+        }
+        row_style = st;
+        fresh = false;
+    }
+    if !row.trim().is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// The hanging indent of a line like `  ✓ label  detail` or `  ! message`:
+/// past the glyph (a token of at most 2 columns), else its leading spaces.
+pub fn hanging(s: &str) -> usize {
+    let plain = strip(s);
+    let lead = plain.len() - plain.trim_start_matches(' ').len();
+    let first = plain.trim_start().split(' ').next().unwrap_or("");
+    if !first.is_empty() && width(first) <= 2 { lead + width(first) + 1 } else { lead }
 }
 
 /// `s` padded with spaces to `w` display columns.

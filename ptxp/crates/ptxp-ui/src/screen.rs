@@ -250,11 +250,13 @@ impl State {
         let caps = self.caps_now();
         let label_w = self.label_w();
         let mut rows = self.head(&caps);
+        // Lines that stay wrap (a person must read them whole); only the
+        // rows that redraw (tasks) are cut to the width.
         for r in &self.committed {
-            rows.push(match r {
-                Row::Step(s) => s.render(&caps, label_w),
-                Row::Line(l) => crate::truncate(l, self.cols.saturating_sub(1)),
-            });
+            match r {
+                Row::Step(s) => rows.extend(s.render_rows(&caps, label_w)),
+                Row::Line(l) => rows.extend(crate::wrap(l, self.cols.saturating_sub(1), crate::hanging(l))),
+            }
         }
         if with_tasks {
             for t in &self.tasks {
@@ -671,6 +673,12 @@ pub fn eprintln_above(s: &str) -> io::Result<()> {
     write_err(&format!("{s}\n"))
 }
 
+/// Write `s` whole (never cut, never split: a link to click or copy) above
+/// any active [`Screen`]: the region pauses so the terminal wraps it.
+pub fn eprintln_whole(s: &str) -> io::Result<()> {
+    paused(|| write_err(&format!("{s}\n")))
+}
+
 /// The live screen's label column ([`LABEL_W`] without one): answered
 /// prompts line up with the steps around them.
 pub(crate) fn label_w_active() -> usize {
@@ -780,7 +788,7 @@ mod tests {
         assert_eq!(width(&step[..step.find("demo").unwrap()]), 4 + LABEL_W + 2);
         assert_eq!(width(&scan[..scan.find("scanning").unwrap()]), 4);
         assert!(upl.contains("10.0 MB / 40.0 MB"), "{upl}");
-        assert!(upl.ends_with("2.0 MB/s · 15s"), "{upl}");
+        assert!(upl.ends_with("2.0 MB/s · 15 s"), "{upl}");
         assert!(rows.iter().all(|r| width(r) < 100));
         // Without tasks (pause, finish) the tasks are gone.
         assert_eq!(st.compose(false).len(), rows.len() - 2);
@@ -817,7 +825,7 @@ mod tests {
         assert_eq!(rate_eta(&p), None, "too early to say");
         p.first -= Duration::from_secs(2);
         p.done = 50;
-        assert_eq!(rate_eta(&p).as_deref(), Some("10/s · 5.0s"));
+        assert_eq!(rate_eta(&p).as_deref(), Some("10/s · 5.0 s"));
         p.done = 100;
         assert_eq!(rate_eta(&p).as_deref(), Some("10/s"));
         assert_eq!(strip(&count_bar(3, 4, &Caps::rich(80))).trim_start_matches(['█', '░', '▏', '▎', '▍', '▌', '▋', '▊', '▉']), "  3 / 4");

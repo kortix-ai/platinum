@@ -1,0 +1,1397 @@
+{
+  "meta": {
+    "at": "2026-10-24T13:29:52.443Z",
+    "api": "https://api.platinum.dev",
+    "run": "lmq5af1c",
+    "home": "home-e2e-lmq5af1c",
+    "box": "e2e-lmq5af1c",
+    "bin": "ptxp/target/release/ptxp",
+    "dry": false,
+    "only": null,
+    "total_ms": 270574
+  },
+  "rows": [
+    {
+      "req": "R0",
+      "check": "fixture computer generated",
+      "ok": true,
+      "detail": "{\"kinds\":14,\"secrets\":11,\"repo\":\"clone + local state\",\"worktree\":true}",
+      "ms": 651
+    },
+    {
+      "req": "R0",
+      "check": "fixture repo has local-only, uncommitted, untracked, ignored and worktree state",
+      "ok": true,
+      "detail": "{\"status\":[\" M README\",\"?? notes.md\"],\"local_only\":\"1\"}",
+      "ms": 0
+    },
+    {
+      "req": "R0",
+      "check": "fixture credentials are 0600 locally",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R0",
+      "check": "stub gh answers with the fake login",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R0",
+      "check": "binary runs",
+      "ok": true,
+      "detail": "ptxp 0.1.0 ptxp/target/release/ptxp",
+      "ms": 0
+    },
+    {
+      "req": "R0",
+      "check": "binary honours PT_HOME_VOLUME (fixture home volume)",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R12",
+      "check": "ptxp status",
+      "ok": true,
+      "detail": "",
+      "ms": 3
+    },
+    {
+      "req": "R12",
+      "check": "ptxp fork main",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp exec exp-",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp scale",
+      "ok": true,
+      "detail": "",
+      "ms": 3
+    },
+    {
+      "req": "R12",
+      "check": "ptxp exec main-",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R12",
+      "check": "ptxp resize",
+      "ok": true,
+      "detail": "--cpu --ram --yes",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp save",
+      "ok": true,
+      "detail": "--list",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp stop",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp rm",
+      "ok": true,
+      "detail": "--yes",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local status",
+      "ok": true,
+      "detail": "",
+      "ms": 4
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local open",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local ls",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local cat",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local cp",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local copy",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local paste",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local notify",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local exec",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp local info",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp migrate",
+      "ok": true,
+      "detail": "--print",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp whoami",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp login",
+      "ok": true,
+      "detail": "--token",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp plan",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp onboard",
+      "ok": true,
+      "detail": "--yes",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp move",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp move-file",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp move-secret",
+      "ok": true,
+      "detail": "--keychain --env --list",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp exec main",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R12",
+      "check": "ptxp doctor",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp hook off",
+      "ok": true,
+      "detail": "",
+      "ms": 4
+    },
+    {
+      "req": "R12",
+      "check": "ptxp open",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp link",
+      "ok": true,
+      "detail": "--allow-files --allow-write --status",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp usage",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R12",
+      "check": "ptxp restore",
+      "ok": true,
+      "detail": "",
+      "ms": 2
+    },
+    {
+      "req": "R17",
+      "check": "--lane dev resolves https://api-dev.platinum.dev",
+      "ok": true,
+      "detail": "https://api-dev.platinum.dev",
+      "ms": 2
+    },
+    {
+      "req": "R17",
+      "check": "--lane staging resolves https://api-staging.platinum.dev",
+      "ok": true,
+      "detail": "https://api-staging.platinum.dev",
+      "ms": 3
+    },
+    {
+      "req": "R17",
+      "check": "--lane prod resolves https://api.platinum.dev",
+      "ok": true,
+      "detail": "https://api.platinum.dev",
+      "ms": 2
+    },
+    {
+      "req": "R17",
+      "check": "config set lane / api-url resolve",
+      "ok": true,
+      "detail": "{\"lane\":\"https://api-staging.platinum.dev\",\"url\":\"https://api.example.invalid\"}",
+      "ms": 53
+    },
+    {
+      "req": "R17",
+      "check": "ptxp login --token - (stdin)",
+      "ok": true,
+      "detail": "credentials 600",
+      "ms": 217
+    },
+    {
+      "req": "R17",
+      "check": "whoami shows user, org and api",
+      "ok": true,
+      "detail": "",
+      "ms": 430
+    },
+    {
+      "req": "R17",
+      "check": "logout removes the credential and revokes the key",
+      "ok": true,
+      "detail": "{\"exit\":0,\"revoked\":true}",
+      "ms": 0
+    },
+    {
+      "req": "R15",
+      "check": "cold start → first output",
+      "ok": true,
+      "detail": "{\"net_ms\":1.1,\"raw_ms\":1.9,\"spawn_baseline_ms\":0.8}",
+      "ms": 1
+    },
+    {
+      "req": "R15",
+      "check": "ptxp scan of a 20k-file home",
+      "ok": true,
+      "detail": "",
+      "ms": 102
+    },
+    {
+      "req": "R0",
+      "check": "operator login",
+      "ok": true,
+      "detail": "https://api.platinum.dev · user ok · run lmq5af1c",
+      "ms": 0
+    },
+    {
+      "req": "R1",
+      "check": "ptxp onboard --yes (non-interactive, end to end)",
+      "ok": true,
+      "detail": "{\"phases\":[\"home volume 392ms\",\"box image 59ms\",\"move home 2.4s\",\"boot box 3.0s\",\"box key 3.1s\",\"box setup 1.6s\",\"move repo hello-world 5.4s\",\"move repo hello-world-wt 10.5s\",\"own home 546ms\",\"re-key agent memory 127ms\"],\"node_share\":false}",
+      "ms": 22784
+    },
+    {
+      "req": "R1",
+      "check": "onboard JSON names the box, the home and every phase",
+      "ok": true,
+      "detail": "{\"box_name\":\"e2e-lmq5af1c\",\"home\":\"home-e2e-lmq5af1c\",\"phases\":10,\"total_ms\":22447}",
+      "ms": 0
+    },
+    {
+      "req": "R1",
+      "check": "the box runs on the fixture home volume (pt.experience=box)",
+      "ok": true,
+      "detail": "{\"state\":\"running\",\"cpu\":2,\"ram_mb\":4096,\"home_mount\":\"home-e2e-lmq5af1c\"}",
+      "ms": 543
+    },
+    {
+      "req": "R1",
+      "check": "shell hook installed in the fixture ~/.zshrc",
+      "ok": true,
+      "detail": "hook status: on",
+      "ms": 3
+    },
+    {
+      "req": "R1",
+      "check": "link policy recorded (files ~, write, no exec)",
+      "ok": true,
+      "detail": "{\"files\":[\"~\"],\"write\":true,\"open\":true,\"clipboard\":true,\"exec\":false}",
+      "ms": 0
+    },
+    {
+      "req": "R1",
+      "check": "manifest on the home volume records kinds and repos",
+      "ok": true,
+      "detail": "{\"missing\":[],\"repos\":[\"hello-world\",\"hello-world-wt\"],\"default_agent\":\"claude\"}",
+      "ms": 91
+    },
+    {
+      "req": "R2",
+      "check": "claude: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "codex: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "opencode: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "pi: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "gh: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "git: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "aws: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "gcloud: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "npm: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "vercel: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "cloudflare: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "supabase: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "shell: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "desktop: arrives on the box, owned by dev",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "credentials are 0600",
+      "ok": true,
+      "detail": "11 files",
+      "ms": 0
+    },
+    {
+      "req": "R2",
+      "check": "credential values arrive byte-for-byte (not the real Keychain)",
+      "ok": true,
+      "detail": "",
+      "ms": 56
+    },
+    {
+      "req": "R2",
+      "check": "gh: hosts.yml carries the gh login, git over https",
+      "ok": true,
+      "detail": "",
+      "ms": 241
+    },
+    {
+      "req": "R2",
+      "check": "home path rewritten to /home/dev in text configs",
+      "ok": true,
+      "detail": "",
+      "ms": 74
+    },
+    {
+      "req": "R2",
+      "check": "shell: aliases moved, secret exports and machine lines not",
+      "ok": true,
+      "detail": "",
+      "ms": 65
+    },
+    {
+      "req": "R2",
+      "check": "gitconfig: identity and aliases kept, machine lines dropped",
+      "ok": true,
+      "detail": "",
+      "ms": 54
+    },
+    {
+      "req": "R2",
+      "check": "history window, caches and other state stay behind",
+      "ok": true,
+      "detail": "",
+      "ms": 50
+    },
+    {
+      "req": "R2",
+      "check": "ptxp doctor: every check passes",
+      "ok": true,
+      "detail": "24 checks · exit 1     \"fix\": \"\" |   } | ]",
+      "ms": 59860
+    },
+    {
+      "req": "R3",
+      "check": "repo: same HEAD, branch and git status on the box",
+      "ok": true,
+      "detail": "d8eaac92 master · 2 changes",
+      "ms": 155
+    },
+    {
+      "req": "R3",
+      "check": "worktree: same HEAD, branch and git status on the box",
+      "ok": true,
+      "detail": "d8eaac92 e2e-wt-lmq5af1c · 2 changes",
+      "ms": 88
+    },
+    {
+      "req": "R3",
+      "check": "ignored .env.local and untracked files came along; node_modules did not",
+      "ok": true,
+      "detail": "",
+      "ms": 51
+    },
+    {
+      "req": "R3",
+      "check": "the worktree is a worktree of the moved repo",
+      "ok": true,
+      "detail": "worktree /work/Projects/hello-world, worktree /work/Projects/hello-world-wt",
+      "ms": 63
+    },
+    {
+      "req": "R3",
+      "check": "agent memory re-keyed to the box path",
+      "ok": true,
+      "detail": "True",
+      "ms": 73
+    },
+    {
+      "req": "R7",
+      "check": "claude on PATH",
+      "ok": true,
+      "detail": "2.1.310 (Claude Code)",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "codex on PATH",
+      "ok": true,
+      "detail": "codex-cli 0.164.0",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "opencode on PATH",
+      "ok": true,
+      "detail": "1.19.4",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "pi on PATH",
+      "ok": true,
+      "detail": "1.4.0",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "gh on PATH",
+      "ok": true,
+      "detail": "gh version 2.103.2 (2026-10-23)",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "aws on PATH",
+      "ok": true,
+      "detail": "aws-cli/2.38.5 Python/3.14.8 Linux/6.8.0-88-generic exe/x86_64.ubuntu.26",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "node on PATH",
+      "ok": true,
+      "detail": "v24.22.1",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "bun on PATH",
+      "ok": true,
+      "detail": "1.4.4",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "python3 on PATH",
+      "ok": true,
+      "detail": "Python 3.14.4",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "uv on PATH",
+      "ok": true,
+      "detail": "uv 0.13.5 (x86_64-unknown-linux-gnu)",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "git on PATH",
+      "ok": true,
+      "detail": "git version 2.53.0",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "tmux on PATH",
+      "ok": true,
+      "detail": "tmux: unknown option -- -",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "zsh on PATH",
+      "ok": true,
+      "detail": "zsh 5.9 (x86_64-ubuntu-linux-gnu)",
+      "ms": 0
+    },
+    {
+      "req": "R7",
+      "check": "ptxp on PATH",
+      "ok": true,
+      "detail": "ptxp 0.1.0",
+      "ms": 0
+    },
+    {
+      "req": "R19",
+      "check": "ptxp save (first: the reference machine)",
+      "ok": true,
+      "detail": "{\"version\":\"v1\",\"tag\":\"ref-v1\",\"volume\":\"home-e2e-lmq5af1c-machine\",\"commit_id\":\"vc_01M5Q1FQ9E50X8RW4EGQD6P19M\",\"box_name\":\"e2e-lmq5af1c\",\"first\":true,\"ms\":7318}",
+      "ms": 8058
+    },
+    {
+      "req": "R19",
+      "check": "the reference is a fixture volume (never the org ptxp-machine)",
+      "ok": true,
+      "detail": "",
+      "ms": 264
+    },
+    {
+      "req": "R19",
+      "check": "the box still has /work and the home after the save",
+      "ok": true,
+      "detail": "state running",
+      "ms": 526
+    },
+    {
+      "req": "R6",
+      "check": "apt-get install figlet on the box",
+      "ok": true,
+      "detail": "",
+      "ms": 6391
+    },
+    {
+      "req": "R6",
+      "check": "ptxp stop",
+      "ok": true,
+      "detail": "",
+      "ms": 1965
+    },
+    {
+      "req": "R6",
+      "check": "ptxp up (start the stopped box)",
+      "ok": true,
+      "detail": "",
+      "ms": 3086
+    },
+    {
+      "req": "R6",
+      "check": "figlet survived stop/start",
+      "ok": true,
+      "detail": "/usr/bin/figlet",
+      "ms": 118
+    },
+    {
+      "req": "R19",
+      "check": "ptxp save (after installing figlet)",
+      "ok": true,
+      "detail": "{\"versions\":[\"v1\",\"v2\"]}",
+      "ms": 5654
+    },
+    {
+      "req": "R19",
+      "check": "ptxp save --list shows both versions",
+      "ok": true,
+      "detail": "{\n  \"versions\": [\n    {\n      \"at\": \"2026-10-24T13:27:00.876Z\",\n      \"commit_id\": \"vc_01M5Q1FQ9E50X8RW4EGQD6P19M\",\n      \"current\": false,\n      \"tag\": \"ref-v1\",\n      \"version\": \"v1\"\n    },\n    {\n  ",
+      "ms": 209
+    },
+    {
+      "req": "R8",
+      "check": "attach: the shell answers (prompt)",
+      "ok": true,
+      "detail": "first byte 163ms",
+      "ms": 677
+    },
+    {
+      "req": "R8",
+      "check": "keystrokes typed at open reach the shell",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R8",
+      "check": "no alternate screen (native scrollback)",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R8",
+      "check": "seq 1 5000 lands as 5000 contiguous lines (native scrollback)",
+      "ok": true,
+      "detail": "5000 lines",
+      "ms": 136
+    },
+    {
+      "req": "R8",
+      "check": "live resize reaches the session PTY",
+      "ok": true,
+      "detail": "",
+      "ms": 472
+    },
+    {
+      "req": "R8",
+      "check": "keystroke echo p50/p90",
+      "ok": true,
+      "detail": "{\"p50\":60,\"p90\":69,\"p99\":114,\"n\":60,\"rtt\":60}",
+      "ms": 60
+    },
+    {
+      "req": "R8",
+      "check": "a dropped connection leaves the session running",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R8",
+      "check": "reconnect lands in the same session",
+      "ok": true,
+      "detail": "",
+      "ms": 582
+    },
+    {
+      "req": "R8",
+      "check": "closing the window ends its session",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R26",
+      "check": "a window opens in the box path of the directory it was opened in",
+      "ok": true,
+      "detail": "",
+      "ms": 572
+    },
+    {
+      "req": "R9",
+      "check": "link up: the first box port is on localhost",
+      "ok": true,
+      "detail": "link ready 781ms",
+      "ms": 264
+    },
+    {
+      "req": "R9",
+      "check": "curl localhost:22741 reaches the box with Host: localhost:22741",
+      "ok": true,
+      "detail": "host=localhost:22741",
+      "ms": 263
+    },
+    {
+      "req": "R9",
+      "check": "bound on ::1 too",
+      "ok": true,
+      "detail": "host=[::1]:22741",
+      "ms": 247
+    },
+    {
+      "req": "R9",
+      "check": "WebSocket echo through localhost (HMR)",
+      "ok": true,
+      "detail": "{\"host\":\"localhost:23434\",\"echo\":\"ping-lmq5af1c\"}",
+      "ms": 589
+    },
+    {
+      "req": "R9",
+      "check": "a new box port reaches localhost",
+      "ok": true,
+      "detail": "",
+      "ms": 319
+    },
+    {
+      "req": "R9",
+      "check": "a notification for each forwarded port",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R10",
+      "check": "ptxp local info names this computer and its policy",
+      "ok": true,
+      "detail": "",
+      "ms": 119
+    },
+    {
+      "req": "R10",
+      "check": "ptxp local ls mac:~/linkfiles",
+      "ok": true,
+      "detail": "",
+      "ms": 141
+    },
+    {
+      "req": "R10",
+      "check": "ptxp local cat",
+      "ok": true,
+      "detail": "",
+      "ms": 167
+    },
+    {
+      "req": "R10",
+      "check": "ptxp local cp mac:… → box",
+      "ok": true,
+      "detail": "",
+      "ms": 124
+    },
+    {
+      "req": "R10",
+      "check": "ptxp local cp box → mac:…",
+      "ok": true,
+      "detail": "",
+      "ms": 122
+    },
+    {
+      "req": "R10",
+      "check": "a path outside the allowed root is refused",
+      "ok": true,
+      "detail": "x  /etc/hosts is outside what boxes may reach (~)",
+      "ms": 114
+    },
+    {
+      "req": "R10",
+      "check": "a symlink out of the allowed root is refused",
+      "ok": true,
+      "detail": "x  ~/linkfiles/escape/hosts is outside what boxes may reach (~)",
+      "ms": 127
+    },
+    {
+      "req": "R10",
+      "check": "ptxp local open: the local browser, localhost rewritten",
+      "ok": true,
+      "detail": "",
+      "ms": 399
+    },
+    {
+      "req": "R10",
+      "check": "BROWSER on the box is ptxp local open",
+      "ok": true,
+      "detail": "/usr/local/bin/pt-open",
+      "ms": 77
+    },
+    {
+      "req": "R10",
+      "check": "clipboard: copy and paste",
+      "ok": true,
+      "detail": "{\"copy\":0,\"copied\":true,\"paste\":\"paste-lmq5af1c\"}",
+      "ms": 512
+    },
+    {
+      "req": "R10",
+      "check": "notify",
+      "ok": true,
+      "detail": "",
+      "ms": 115
+    },
+    {
+      "req": "R10",
+      "check": "exec is refused when not allowed",
+      "ok": true,
+      "detail": "x  running commands on this computer is not allowed (ptxp link --allow-exec)",
+      "ms": 648
+    },
+    {
+      "req": "R18",
+      "check": "ptxp resize 2c/4g → 4c/8g",
+      "ok": true,
+      "detail": "",
+      "ms": 5361
+    },
+    {
+      "req": "R5",
+      "check": "resize completes",
+      "ok": true,
+      "detail": "",
+      "ms": 5361
+    },
+    {
+      "req": "R18",
+      "check": "the new size is applied",
+      "ok": true,
+      "detail": "{\"cpu\":4,\"ram_mb\":8192}",
+      "ms": 0
+    },
+    {
+      "req": "R5",
+      "check": "resize keeps files and home",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R18",
+      "check": "files, home and installed packages are kept",
+      "ok": true,
+      "detail": "",
+      "ms": 93
+    },
+    {
+      "req": "R18",
+      "check": "terminal sessions restored",
+      "ok": true,
+      "detail": "",
+      "ms": 59
+    },
+    {
+      "req": "R18",
+      "check": "the link comes back by itself",
+      "ok": true,
+      "detail": "13:27:33 the link to e2e-lmq5af1c is already running",
+      "ms": 736
+    },
+    {
+      "req": "R18",
+      "check": "forwarded ports come back by themselves",
+      "ok": true,
+      "detail": "",
+      "ms": 301
+    },
+    {
+      "req": "R5",
+      "check": "ptxp scale 2",
+      "ok": true,
+      "detail": "",
+      "ms": 18658
+    },
+    {
+      "req": "R5",
+      "check": "e2e-lmq5af1c-1: running, carries /work and the home",
+      "ok": true,
+      "detail": "state running",
+      "ms": 568
+    },
+    {
+      "req": "R19",
+      "check": "e2e-lmq5af1c-1 starts from the reference (figlet installed)",
+      "ok": true,
+      "detail": "/usr/bin/figlet",
+      "ms": 495
+    },
+    {
+      "req": "R5",
+      "check": "e2e-lmq5af1c-2: running, carries /work and the home",
+      "ok": true,
+      "detail": "state running",
+      "ms": 481
+    },
+    {
+      "req": "R19",
+      "check": "e2e-lmq5af1c-2 starts from the reference (figlet installed)",
+      "ok": true,
+      "detail": "/usr/bin/figlet",
+      "ms": 482
+    },
+    {
+      "req": "R5",
+      "check": "ptxp rm e2e-lmq5af1c-1 (home untouched)",
+      "ok": true,
+      "detail": "",
+      "ms": 1176
+    },
+    {
+      "req": "R5",
+      "check": "ptxp rm e2e-lmq5af1c-2 (home untouched)",
+      "ok": true,
+      "detail": "",
+      "ms": 860
+    },
+    {
+      "req": "R5",
+      "check": "ptxp fork",
+      "ok": true,
+      "detail": "",
+      "ms": 6651
+    },
+    {
+      "req": "R5",
+      "check": "the fork carries /work, the installed packages and the home",
+      "ok": true,
+      "detail": "",
+      "ms": 96
+    },
+    {
+      "req": "R4",
+      "check": "a home write on e2e-lmq5af1c is visible on e2e-lmq5af1c-f",
+      "ok": true,
+      "detail": "private mounts (commit + pull)",
+      "ms": 1726
+    },
+    {
+      "req": "R4",
+      "check": "the login works on the other box (same gh token)",
+      "ok": true,
+      "detail": "",
+      "ms": 133
+    },
+    {
+      "req": "R4",
+      "check": "a login done on one box is used on the other",
+      "ok": true,
+      "detail": "2.4s after the write",
+      "ms": 3193
+    },
+    {
+      "req": "R19",
+      "check": "ptxp restore v1",
+      "ok": true,
+      "detail": "",
+      "ms": 6275
+    },
+    {
+      "req": "R19",
+      "check": "the box is back at the previous version (figlet gone, home kept)",
+      "ok": true,
+      "detail": "none",
+      "ms": 526
+    },
+    {
+      "req": "R16",
+      "check": "login produced its event",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "every line is an event {ts, op, ms, ok, …}",
+      "ok": true,
+      "detail": "365 events, 0 malformed",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "onboard produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "attach produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "link produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "fork produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "scale produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "resize produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "stop produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "start produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "save produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "restore produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "doctor produced its events",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "events are scrubbed (no token, secret or home path)",
+      "ok": true,
+      "detail": "",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "ptxp metrics --json returns percentiles",
+      "ok": true,
+      "detail": "{\"events\":359,\"ops\":[{\"bytes\":1136468,\"errors\":[[\"path_not_found\",5],[\"volume_not_found\",4],[\"sandbox_not_found\",2]],\"failed\":14,\"last\":\"2026-10-24T13:28:30.884",
+      "ms": 0
+    },
+    {
+      "req": "R16",
+      "check": "ptxp bench --suite quick --boxes 2 completes",
+      "ok": true,
+      "detail": "{\"regressions\":[],\"report\":{\"api_sha\":\"c05ecfb57f9c\",\"api_url\":\"https://api.platinum.dev\",\"boxes\":2,\"lane\":\"prod\",\"region\":null,\"rows\":[{\"attrs\":{\"files\":32,\"kinds\":14},\"ms\":8,\"ok\":true,\"op\":\"scan\",\"s",
+      "ms": 76300
+    },
+    {
+      "req": "R16",
+      "check": "no secret in anything ptxp printed",
+      "ok": true,
+      "detail": "135 streams",
+      "ms": 0
+    },
+    {
+      "req": "R15",
+      "check": "budget: ptxp cold start → first output",
+      "ok": true,
+      "detail": "1ms · budget < 15 ms · ptxp --version 1.9 ms less a /bin/echo spawn 0.8 ms",
+      "ms": 1
+    },
+    {
+      "req": "R15",
+      "check": "budget: ptxp scan (20k files)",
+      "ok": true,
+      "detail": "102ms · budget < 1 s",
+      "ms": 102
+    },
+    {
+      "req": "R15",
+      "check": "budget: install, warm CDN",
+      "ok": true,
+      "detail": "not measured · budget < 5 s · not measured: set PTXP_INSTALL_URL",
+      "ms": 0,
+      "skipped": true
+    },
+    {
+      "req": "R15",
+      "check": "budget: onboarding total (no questions)",
+      "ok": true,
+      "detail": "22.8s · budget reported · first output 22.8s",
+      "ms": 22784
+    },
+    {
+      "req": "R15",
+      "check": "budget: home upload",
+      "ok": true,
+      "detail": "392ms · budget link speed · {}",
+      "ms": 392
+    },
+    {
+      "req": "R15",
+      "check": "budget: start a stopped box",
+      "ok": true,
+      "detail": "3.1s · budget platform floor · stop 2.0s",
+      "ms": 3086
+    },
+    {
+      "req": "R15",
+      "check": "budget: new terminal window → prompt (running box)",
+      "ok": true,
+      "detail": "677ms · budget < 1 s · first byte 163ms",
+      "ms": 677
+    },
+    {
+      "req": "R15",
+      "check": "budget: keystroke echo",
+      "ok": true,
+      "detail": "60ms · budget RTT + ≤ 10 ms · RTT 60 ms (TCP connect to the box's host) · p90 69 ms",
+      "ms": 60
+    },
+    {
+      "req": "R15",
+      "check": "budget: a box port → reachable on localhost",
+      "ok": true,
+      "detail": "319ms · budget < 1 s",
+      "ms": 319
+    },
+    {
+      "req": "R15",
+      "check": "budget: resize (stop, resize, start)",
+      "ok": true,
+      "detail": "5.4s · budget reported (5.9 s measured)",
+      "ms": 5361
+    },
+    {
+      "req": "R15",
+      "check": "budget: fork",
+      "ok": true,
+      "detail": "6.7s · budget platform floor (12.8 s measured)",
+      "ms": 6651
+    },
+    {
+      "req": "R15",
+      "check": "budget: home write → visible on another box",
+      "ok": true,
+      "detail": "1.7s · budget reported (private mounts)",
+      "ms": 1726
+    }
+  ],
+  "budgets": [
+    {
+      "step": "ptxp cold start → first output",
+      "value": 1.099207999999635,
+      "limit": "< 15 ms",
+      "ok": true,
+      "detail": "ptxp --version 1.9 ms less a /bin/echo spawn 0.8 ms"
+    },
+    {
+      "step": "ptxp scan (20k files)",
+      "value": 101.90012500000012,
+      "limit": "< 1 s",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "step": "install, warm CDN",
+      "value": null,
+      "limit": "< 5 s",
+      "ok": null,
+      "detail": "not measured: set PTXP_INSTALL_URL"
+    },
+    {
+      "step": "onboarding total (no questions)",
+      "value": 22784.413957999997,
+      "limit": "reported",
+      "ok": true,
+      "detail": "first output 22.8s"
+    },
+    {
+      "step": "home upload",
+      "value": 392,
+      "limit": "link speed",
+      "ok": null,
+      "detail": "{}"
+    },
+    {
+      "step": "start a stopped box",
+      "value": 3085.928792000006,
+      "limit": "platform floor",
+      "ok": true,
+      "detail": "stop 2.0s"
+    },
+    {
+      "step": "new terminal window → prompt (running box)",
+      "value": 676.5794590000005,
+      "limit": "< 1 s",
+      "ok": true,
+      "detail": "first byte 163ms"
+    },
+    {
+      "step": "keystroke echo",
+      "value": 59.60874999999942,
+      "limit": "RTT + ≤ 10 ms",
+      "ok": true,
+      "detail": "RTT 60 ms (TCP connect to the box's host) · p90 69 ms"
+    },
+    {
+      "step": "a box port → reachable on localhost",
+      "value": 319.3374999999942,
+      "limit": "< 1 s",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "step": "resize (stop, resize, start)",
+      "value": 5361.048207999993,
+      "limit": "reported (5.9 s measured)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "step": "fork",
+      "value": 6651.4185829999915,
+      "limit": "platform floor (12.8 s measured)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "step": "home write → visible on another box",
+      "value": 1726.2092499999853,
+      "limit": "reported (private mounts)",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

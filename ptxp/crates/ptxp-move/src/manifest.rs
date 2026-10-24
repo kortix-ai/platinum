@@ -185,6 +185,8 @@ mod tests {
             local_only_commits: 0,
             dirty: 2,
             untracked: vec!["a".into()],
+            env: vec![],
+            env_drop: vec![],
             env_files: vec![],
             stashes: 0,
             bytes: 0,

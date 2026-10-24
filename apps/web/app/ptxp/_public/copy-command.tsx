@@ -6,9 +6,11 @@
 
 import { useEffect, useRef, useState } from 'react';
 
-export const INSTALL = 'curl -fsSL https://platinum.dev/ptxp/install.sh | sh';
+export const INSTALL = 'curl -fsSL https://platinum.dev/ptxp/install.sh | sh && ptxp';
+/** The whole onboarding, as the spec has it: one sentence to your coding agent. */
+export const AGENT = 'Set me up on PTXP: follow https://platinum.dev/ptxp/migrate.md';
 
-export default function CopyCommand({ command = INSTALL, label = 'Install' }: { command?: string; label?: string }) {
+export default function CopyCommand({ command = INSTALL, label = 'Install', prompt = '$' }: { command?: string; label?: string; prompt?: string }) {
   const [copied, setCopied] = useState(false);
   const id = `ptxp-cmd-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -30,7 +32,7 @@ export default function CopyCommand({ command = INSTALL, label = 'Install' }: { 
 
   return (
     <div className="ptxp-cmd pt-frame">
-      <span className="ptxp-cmd-prompt" aria-hidden>$</span>
+      <span className="ptxp-cmd-prompt" aria-hidden>{prompt}</span>
       <code id={id} className="ptxp-cmd-text">{command}</code>
       <button
         type="button"

@@ -144,7 +144,7 @@ Client-perceived numbers are the truth Platinum is tuned against.
   | Lifecycle | `box.create` (cold · from reference · warm template), `box.start`, `box.stop`, `box.pause`, `box.resume`, `box.archive`, `box.unarchive`, `box.restore`, `box.delete` | api accepted → queued → host picked → disk ready → VM booted → guest agent ready → box setup done → shell ready |
   | Copies | `box.fork`, `box.clone`, `scale` (per box and wall), `save`, `restore.version` | source commit → volume fork → create phases above |
   | Size | `box.resize` (live or cold), disk grow | api → stop → resize → start phases → session restored |
-  | Terminal | `attach.connect`, `attach.first_byte`, `attach.prompt`, `attach.echo` (p50/p90/p99 per session), `attach.reconnect`, `attach.resize` | ws open → shell → tmux → prompt |
+  | Terminal | `attach.connect`, `attach.first_byte`, `attach.prompt`, `attach.echo` (p50/p90/p99 per session), `attach.reconnect`, `attach.resize` | ws open → shell → held session → prompt |
   | Commands and files | `exec` (round trip), `process.start`, `files.read`, `files.write` | |
   | Volumes | `volume.upload` (MB/s, blocks sent vs skipped), `volume.commit`, `volume.pull`, `volume.attach`, `volume.detach`, `volume.fork`, `home.visible` | |
   | Network | `expose`, `preview.first_byte`, `link.prepare`, `port.forward` (listen → reachable), `port.first_byte` | |
@@ -188,8 +188,10 @@ any host. Root-volume `disk_gb` is refused everywhere, and the 409's hint
 Measured: 4c/8g → 8c/16g = 5.9 s (stop, row update, cold start).
 
 **`ptxp resize`** = `POST /:id/resize` on the running box; on 409 → stop →
-resize → start, then restore the session (tmux sessions reopened from the
-saved layout, agents resumable, link and ports re-prepared). Disk: a volume
+resize → start, then restore the session (held sessions reopened in their
+directories, agents resumable, link and ports re-prepared; an open window says
+"<box> restarted (resized to …): running processes stopped; /work and your
+home are kept"). Disk: a volume
 fork of the machine volume (`POST /v1/volumes/<v>/fork`) is grown to the org's
 per-volume maximum; boot it and grow `/` inside the box.
 
@@ -277,7 +279,8 @@ in `/work/.cache`.
 
 Agents keep their own updaters (npm -g as dev, per box, no race on the shared
 home); `ptxp save` records the versions. Size ≈ 4.7 GB on a host, build
-≈ 5–6 min; re-run on a box ≈ 75 s (`ptxp upgrade`). `ptxp save` also writes a
+≈ 5–6 min; re-run on a box ≈ 75 s (`ptxp upgrade`, v1.1: today
+`sudo bash` the setup script). `ptxp save` also writes a
 manifest (extra apt packages, `mise ls`, `npm ls -g`,
 `/etc/pt-experience/versions.tsv`) so a reference machine can be rebuilt on a
 newer base.
@@ -302,9 +305,17 @@ repo-local `.git/config` is carried with paths rewritten, then each repo's hook
 installer runs; suna worktrees are re-registered with `pnpm worktree create
 --branch … --no-start --yes`; platinum's local Postgres runs in Docker.
 
+`ptxp/image/setup.sh` carries all of the above (node 22, bun 1.4.3, pnpm
+through corepack, cloudflared, gitleaks, the cache and slot variables, `/opt/pt`
+before `~/.local/bin`, inotify limits); the built template (rev 3) predates
+the tool additions until the next rebuild (Known issues). Box setup applies
+what does not need a rebuild to every box: the PATH order, `PNPM_STORE_DIR`,
+`KORTIX_HOME`, inotify limits, the `security`/`pbcopy`/`pbpaste` shims and
+the moved login-shell variables (`/etc/pt-experience/env-extra.sh`).
+
 **Verify on a Development box before shipping:** 26.04 boots under pt-init,
 `docker run hello-world`, `unshare -Ur true` as dev, Playwright Chromium
-launches, Shift+Enter reaches Claude Code in tmux.
+launches, Shift+Enter reaches Claude Code in a window.
 
 ## The onboarding flow
 
@@ -354,7 +365,7 @@ Enter does it all with live progress:
                   48 older, clean: not moved (ptxp move later)
   Box             main · 8 cpu · 16 GB · eu-west
   Then            new terminal windows open on your box · its ports on your localhost
-                  your box can reach files in ~ on this Mac (ptxp link to change)
+                  your box can read files in ~ and write to ~/Desktop, ~/Downloads (ptxp link to change)
 
   Enter to start · e to edit · Ctrl-C to cancel
 ```
@@ -367,18 +378,21 @@ Decisions it makes, each overridable by a flag:
 
 | Choice | Default | Flag |
 |---|---|---|
-| What moves | every kind found (Desktop and gcloud included when present); agent history 30 days | `--only`, `--skip`, `--history` |
+| What moves | every kind found (Desktop and gcloud included when present); agent history 30 days; repository secrets by class (`--skip-prod` holds production-grade ones back) | `--only`, `--skip`, `--history`, `--skip-prod` |
 | Code | the code folder found (`~/Projects`, `~/code`, `~/src`, `~/dev`, `~/Developer`); **selected:** repos active in the last 30 days and every repo with local-only commits or uncommitted work; older clean repos listed, not moved (`ptxp move` later); worktrees as worktrees. The plan shows the selection; the one answer may change it (agent path) or `e` edits it | `--repos <path,…>`, `--all-repos`, `--no-repos` |
-| Box | `main`; size from the code moved (largest repo, monorepo signals) within the tier's cap: 4c/8g, 8c/16g for monorepos | `--box`, `--cpu`, `--ram` |
-| Region | nearest to this computer | `--region` |
+| Box | `main`; the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, up to 16c/32g: R28); when the key may not read the tier, 4c/8g, 8c/16g for monorepos | `--box`, `--cpu`, `--ram` |
+| Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
+| Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
 | Terminal | shell hook installed (`ptxp hook off` undoes it) | `--no-hook` |
-| Link | ports forwarded, links open here, clipboard shared, boxes read/write `~`; exec off | `ptxp link --allow-…` |
+| Link | ports forwarded, links open here, clipboard shared, boxes read `~` and write to `~/Desktop` and `~/Downloads`; never this computer's Platinum login, ssh keys or anything that runs on its own (shell startup, login items, `~/.local/bin`, git hooks), whatever the policy says; exec off | `ptxp link --allow-write` (all of `~`), `--allow-exec` |
 | Metrics | recorded locally; shared to the org's store for the author's org | `PTXP_TELEMETRY=0` |
 | Agent-guided | on when an agent is installed (the migration prompt); off otherwise | `--no-agent`, `--agent claude\|codex\|opencode\|pi` |
 
 Large homes and many repos move in the background after the box is usable:
-the box opens first (logins, settings, the current repo), the rest streams in
-with a progress line in `ptxp status`.
+the box boots while the home uploads (neither needs the other), the current
+repo moves first, the rest two at a time, largest first; the login CLIs
+(Vercel, Wrangler, Supabase, gcloud) install in the background and
+`ptxp doctor` says when they are done.
 
 ## Credential discovery
 
@@ -397,6 +411,11 @@ code, `ssh -T`, …). ptxp provides the tools:
 | `ptxp move-secret --env <NAME>` | reads the variable from the user's login shell in-process (`$SHELL -lic`), stores it in `~/.pt/secrets/env/<NAME>` (0600); box login shells export every stored variable |
 | `ptxp move-secret --list` | names and sources of moved secrets (never values); `--rm <name>` removes one |
 
+`ptxp move-secret` stores under `~/.pt/secrets/`; box setup's
+`/usr/local/bin/security` answers from it and `env-extra.sh` exports the
+variables in login shells. `PTXP_NO_KEYCHAIN` turns Keychain reads off
+(fixtures, tests).
+
 ## Secrets in repositories
 
 The author's decision (2026-10-24): everything moves, for a flawless switch,
@@ -411,13 +430,16 @@ with the user's rights on any box can read them). Rule:
 | Production-grade | `*_PROD` keys, dotenvx Armor tokens, `.vercel/.env.production.local` | moves, **marked** in the plan ("production access on every box"); held back with `--skip-prod` |
 
 `.env.keys` files are rewritten key by key (only the allowed keys); a value is
-never printed, logged or passed in argv. The classifier is shared by the
-deterministic flow and the migration prompt (`ptxp plan` reports classes, not
-values).
+never printed, logged or passed in argv. The classifier (`ptxp_move::envclass`:
+by key name and file name, never by value) is shared by the deterministic flow
+and the migration prompt: `ptxp plan -o json` reports each repo's `env` as
+files and keys with their class (`dev`, `staging`, `prod`), never values.
 
 ## Autopilot
 
-Defaults (all configurable in `~/.config/platinum/ptxp.toml`, `ptxp autopilot off`):
+v1.1: none of this is built yet (`ptxp new`, `ptxp autopilot off` and
+`ptxp.toml` included). Defaults (all configurable in
+`~/.config/platinum/ptxp.toml`, `ptxp autopilot off`):
 
 | Situation | What PTXP does |
 |---|---|
@@ -443,14 +465,14 @@ a skill loads only when a task matches it.
 | Where | What |
 |---|---|
 | Computer | `~/.agents/skills/ptxp/` (Codex, opencode, pi) and `~/.claude/skills/ptxp/` (Claude Code), real copies; no edits to the user's instruction files |
-| Home volume | the same two skill folders; a marked pointer block in `~/.codex/AGENTS.md` and `~/.pi/agent/AGENTS.md`; `~/.pt/context.md` → symlink to `/run/pt/context.md` |
-| Each box | `/run/pt/context.md` written by `ptxp agent` (this box: size, load, PSI, other boxes, reference version, link, ports, when to fork/scale); Claude Code: `/etc/claude-code/managed-settings.d/ptxp.json` SessionStart hook printing it; opencode: `/etc/opencode/opencode.json` `instructions` entry |
+| Home volume | the same two skill folders (copies an older ptxp left in `~/.codex/skills`, `~/.pi/agent/skills` or `~/.config/opencode/skills` are removed); `~/.pt/context.md` → symlink to `/run/pt-experience/context.md`; v1.1: a marked pointer block in `~/.codex/AGENTS.md` and `~/.pi/agent/AGENTS.md` |
+| Each box | `/run/pt-experience/context.md` written by `ptxp context --watch` (this box: size, load, PSI, other boxes, reference version, link, ports, when to fork/scale); v1.1: Claude Code's `/etc/claude-code/managed-settings.d/ptxp.json` SessionStart hook printing it, opencode's `/etc/opencode/opencode.json` `instructions` entry |
 | Per repo | nothing by default; on request, project skill folders listed in `.git/info/exclude`, never `.gitignore` |
 
 Never install to `~/.codex/skills` (deprecated; Codex then lists it twice),
 `~/.pi/agent/skills` (pi name-collision warning) or a folder not named `ptxp`
-(opencode takes the ID from the folder). `ptxp skill install|uninstall`;
-`ptxp update` and `ptxp agent` keep the copies current. `ptxp doctor` checks
+(opencode takes the ID from the folder). `ptxp skill install|uninstall|print`;
+onboarding writes the home volume's copies. `ptxp doctor` checks
 the managed-settings file (a broken one stops Claude Code from starting) and
 flags plaintext tokens in migrated agent configs (e.g. MCP headers in
 `opencode.jsonc`).
@@ -498,16 +520,18 @@ per running hour, 8c/16g ≈ $0.43.
   idle window (`auto_stop_minutes`, default 30 for extra boxes, 60 for `main`).
   Platinum bills allocation, not utilisation: shrinking idle boxes is what makes
   the bill follow real use.
-- **`ptxp usage`:** this period's spend (total, compute, RAM, disk, volumes,
-  other), per box (`/v1/billing/usage?group=sandbox`), per day or hour
-  (`?series=day|hour`), volumes (`/v1/billing/volumes`), the run rate of the
-  boxes running now, a projection for the month, the tier and its box cap
-  (`/v1/billing/tier`, owner/admin), credits and limits (`/v1/billing/account`,
-  `/v1/billing/limits`). `--since`, `--box`, `-o json`. Every number comes from
-  the API; ptxp never estimates a charge it can read.
-- **Guard rails:** `ptxp scale N` shows the hourly run rate of the N boxes
-  before creating them; a spend limit set with `pt billing limits` is respected
-  and shown.
+- **`ptxp usage`:** this period's spend (total, and compute, memory, disk,
+  volumes, other from `/v1/billing/usage` `by_event`), per box
+  (`?group=sandbox`), the run rate of the boxes running now (the org's own
+  rates: µ$ charged ÷ units used), the month at this pace (period spend ÷ days
+  × 30.4), the tier and its box cap (`/v1/billing/tier`, owner/admin), credits
+  and the spend limit (`/v1/billing/account`, `/v1/billing/limits`). `--since`,
+  `--box`, `-o json`. Every number comes from the API; with no usage yet to
+  price from, the run rate says it uses the list rates above. v1.1: the
+  `?series=day|hour` view.
+- **Guard rails:** `ptxp scale N` shows `N × <size> ≈ $X/h while running ·
+  spend limit $Y ($Z spent)` and asks before creating (`-y` skips the
+  question); a spend limit set with `pt billing limits` is shown.
 
 ## Login and configuration
 
@@ -523,7 +547,11 @@ per running hour, 8c/16g ≈ $0.43.
 - Same files as `pt`: `~/.config/platinum/config.toml` and `credentials`
   (0600); `PLATINUM_API_KEY` and `PT_API_URL` override.
 - The box gets its own scoped key (sandboxes, volumes, templates read) stored on
-  the home volume; `ptxp logout --everywhere` revokes it too.
+  the home volume, minted for 30 days and renewed from this computer before it
+  lapses (onboarding, and the link daemon twice a day; the old key revoked once
+  the new one is stored, a minted key revoked when it could not be stored);
+  `ptxp logout --everywhere` revokes it too. Its scopes cover the whole org
+  (Known issues).
 
 ## Implementation (Rust)
 
@@ -543,7 +571,10 @@ per running hour, 8c/16g ≈ $0.43.
   box runs the same binary (`/usr/local/bin/ptxp`, placed by box setup).
 - Install: `curl -fsSL https://platinum.dev/ptxp/install.sh | sh`. The script
   is served by apps/web from `ptxp/install.sh`, downloads the release archive
-  for the platform, verifies its SHA256, installs to `~/.local/bin/ptxp`.
+  for the platform from `https://platinum.dev/ptxp/releases` (apps/web passes
+  the private repository's release assets through with a server-side token),
+  verifies its SHA256, installs to `~/.local/bin/ptxp`. Its band is the
+  binary's own (`brand::installer_frames`, kept equal by a test).
 - `pt` (TypeScript) stays the platform CLI; `ptxp` never needs Node.
 
 ## Constraints
@@ -578,9 +609,14 @@ per running hour, 8c/16g ≈ $0.43.
 | Files written through the volume API are root-owned | fixed: box setup chowns the home to dev |
 | Staging repo state through the home volume is invisible to a running private mount | fixed: a fresh read-only mount is attached for the copy |
 | Node share is off for the org in production | needs the author's go-ahead |
-| `ptxp plan` run in `~/Projects/kortix` reports "0 repos in ~/Projects" (Rust build, 2026-10-24) | must start from the current directory (R26) and find suna, platinum, company |
+| `ptxp plan` run in `~/Projects/kortix` reports "0 repos in ~/Projects" (Rust build, 2026-10-24) | fixed: nested repos are found; the repo `ptxp` runs in moves first and new windows open in its `/work` path (R26) |
 | A repo's local branches whose commits are on a remote-tracking ref the remote no longer has (deleted on GitHub, never pruned here) were left out of the bundle and skipped on the box (suna: 25 of 2,056) | fixed: the bundle excludes what `git ls-remote` says the clone will have, not the local `--remotes` |
 | Onboarding kept a box key on the home that had been revoked ("already there"), so boxes were signed out | fixed: the key on the home is checked against `/v1/auth/api-keys` and minted again when revoked or expired |
+| The box key's scopes (`sandboxes:*`, `volumes:*`, `templates:read`) cover the whole org: any process on any box can control every sandbox and volume in it | platform backlog: keys scoped by resource label (`pt.experience=box`) or volume; meanwhile the key lives 30 days and is renewed from the computer |
+| tmux redrew its grid and dropped frames when output outran the client: a burst never reached the local scrollback (`seq 1 3000` left ~300 lines) | fixed: a window is a held shell (`ptxp hold`), every byte passed through, a reconnect resumes at the byte it lost |
+| A box could write `~/.config/platinum/link.json`, `~/.local/bin/ptxp` or `~/.zshrc` on the computer under the default policy (code execution with exec off), and read the computer's operator key | fixed: a hard denylist in `allowed_path`; the default writes only to Desktop and Downloads; preview hosts are never pinnable API origins |
+| `platinum.dev/ptxp/releases` needs `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of the private repository) on the web deployment | needs the author's go-ahead (production config); until then `PTXP_DOWNLOAD_BASE` points elsewhere |
+| The template (rev 3) predates node 22, bun 1.4.3, corepack pnpm, cloudflared and gitleaks in `ptxp/image/setup.sh` | the next rebuild (`ptxp image --rebuild`, a new template rev) carries them |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 
 ## Measured (platinum.dev, box 4c/8g, eu-west)
@@ -598,6 +634,7 @@ per running hour, 8c/16g ≈ $0.43.
 | New window → prompt, running box (link terminal · `/terminal`) | 0.4–0.6 s · ~0.5–0.9 s; the first window of a new box 0.66 s once box setup prebuilds zsh's completion dump (2.1 s before: 0.56 s dump, cold page cache, and a box listing before the WebSocket) |
 | Keystroke echo p50, zsh with plugins (link · `/terminal`), region RTT 31 ms from Berlin | 38 ms · 42–44 ms; zsh's plugins cost 3 ms of it (measured on the box) |
 | Keystroke echo p90 | ~100–120 ms on either path: the Wi-Fi of the measuring Mac (ICMP to the host: p50 31 ms, p90 101 ms) |
+| Review pass, live E2E 184/184 (`reports/experience/e2e-2026-10-24T13-29-52.md`) | `seq 1 5000` → 5000 contiguous lines locally in 0.11 s (held shell); window → prompt 0.68 s; echo p50 60 ms at RTT 60 ms; port → localhost 0.32 s; start a stopped box 3.1 s; fork 6.7 s; resize 5.4 s; onboarding by the one Enter in 15 s (`reports/experience/ui/onboarding.cast`) |
 | Budget pass from Belgrade (`reports/experience/perf.md`, 2026-10-24) | window → prompt 0.33–0.43 s cached, 0.55–0.61 s uncached; echo through `ptxp attach` p50 38 ms / p90 39 ms on the faster route (`/terminal`; the link 55 ms, region RTT 53 ms); port → localhost 0.46 s after listening; a 2.2 GB, 17k-file home in 306 s at 4.6 MiB/s on the wire (7.0 MiB/s of files), unchanged in 2.1 s; first `ptxp save` 8.1 s |
 
 ## Objects
@@ -658,7 +695,8 @@ Volume root = `$HOME`. `/.pt/manifest.json` records the onboarding:
 
 ## Credentials
 
-Onboarding moves what the user already has, and asks before each kind:
+Onboarding moves what the user already has: every kind it finds is on the
+one plan, and the one Enter approves them all (`e` or a flag holds one back):
 
 | Kind | Local source | Lands at |
 |---|---|---|
@@ -679,12 +717,15 @@ are copied too: agent memory is part of the experience.
 
 | Command | Does |
 |---|---|
-| `pt` (bare, interactive, no box yet) | onboarding: scan, plan, confirm, migrate, boot, install the hook |
-| `ptxp` | status of your boxes |
+| `ptxp` (bare, interactive, no box yet) | onboarding: scan, plan, confirm, migrate, boot, install the hook |
+| `ptxp` (a box exists) | status of your boxes, then "Open a terminal on main now?" |
 | `ptxp up [name]` | create or start a box |
-| `ptxp attach [name] [--tab id]` | terminal on the box, in tmux session `tab-<id>` |
+| `ptxp attach [name] [--tab id]` | terminal on the box, in the held session `tab-<id>`, starting in the box path of this directory |
 | `ptxp fork <from> <to>` / `scale <n>` | more boxes on the same home |
-| `ptxp resize <name> --cpu --ram` | stop, resize, start |
+| `ptxp resize <name> --cpu --ram` | stop, resize, start (`--ram 16g`; a bare number up to 64 is GB) |
+| `ptxp usage` | what boxes cost: this period, per box and kind, the run rate, the month |
+| `ptxp move-secret` | one Keychain item or login-shell variable to the home volume |
+| `ptxp skill install\|uninstall\|print` | the skill in `~/.claude/skills/ptxp` and `~/.agents/skills/ptxp` |
 | `ptxp move <path> [--no-env-files]` | move a local repo onto a box (`--no-env-files` leaves ignored env files here) |
 | `ptxp hook install\|uninstall` | the shell hook: new terminal windows open on the box |
 | `ptxp open` | the web surface |
@@ -692,24 +733,36 @@ are copied too: agent memory is part of the experience.
 ## The shell hook
 
 A block between `# >>> platinum experience >>>` and `# <<< platinum experience <<<`
-in `~/.zshrc`. It runs `ptxp attach` for an interactive top-level shell and
-falls back to a local shell on any failure. It skips: non-interactive shells,
-`PT_LOCAL=1`, SSH sessions, VS Code / Cursor / JetBrains terminals, tmux
-already inside, and Claude Code / Codex subshells.
+at the top of `~/.zshrc` (a window that goes to the box skips the rest of the
+local init), naming ptxp by its absolute path. It runs
+`ptxp attach --from-hook --cwd "$PWD"` for an interactive top-level shell and
+falls back to a local shell on any failure; it exits the window only when the
+user ended the session (a box shell that ends at once, untouched, exits 3:
+the window stays local). It skips: non-interactive shells, `PT_LOCAL=1`, SSH
+sessions, VS Code / Cursor / JetBrains terminals, tmux already inside, and
+Claude Code / Codex subshells.
 
 ## The terminal
 
 It must feel identical to a local terminal. `ptxp attach` speaks the raw
-`/terminal` WebSocket (one hop of bytes), sizes the PTY with `stty` before tmux
-starts and with `tmux resize-window` (over exec) on every SIGWINCH, and box
-setup writes `/etc/tmux.conf`:
+`/terminal` WebSocket (one hop of bytes) to `ptxp hold <session>` on the box: a
+login shell on its own PTY, held by a small server (dtach style) that passes
+the PTY's bytes untouched. Not tmux: tmux is a terminal emulator that redraws
+its grid and drops frames when output outruns the client, so a burst never
+reached the local scrollback.
 
-- no alternate screen (`smcup@:rmcup@`): output lands in the local terminal's
-  own scrollback, so trackpad scroll, search and selection work as locally;
-- `escape-time 0`, `extended-keys` (Shift+Enter in Claude Code), truecolor,
-  OSC 52 clipboard (`set-clipboard on`), focus events, titles, no status bar;
-- a dropped connection reconnects to the same tmux session; closing the window
-  ends it; `--keep` and `ptxp tabs` / `attach --tab` reattach.
+- every byte lands in the local terminal's own scrollback, so trackpad scroll,
+  search and selection work as locally; the program's own escapes (truecolor,
+  OSC 52, titles, extended keys, the alternate screen of a full-screen app)
+  reach the terminal as they are;
+- the holder keeps the last 4 MiB with their offsets: a dropped connection
+  resumes at the byte it lost; a burst is slowed (backpressure), never dropped;
+- the PTY is sized with `stty` before the session starts and with `stty` on
+  the holder client's tty on every SIGWINCH (it resizes the session's PTY):
+  a resize never injects bytes;
+- a blank window says `⬡ <box>…` after 250 ms, which the first output clears;
+- closing the window ends its session; `--keep` and `ptxp tabs` /
+  `attach --tab` reattach; a box that restarted under a window says so.
 
 New windows connect to the box remembered in `~/.config/platinum/boxes.json`
 without listing sandboxes; a stale entry costs one failed connect.
@@ -721,12 +774,12 @@ has: a **private preview** (token-gated, WebSocket pass-through) of the box's
 link agent on port 47000. No new platform endpoint.
 
 ```text
-Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private preview) ══▶ box: pt box link-agent (dev, :47000)
+Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private preview) ══▶ box: ptxp agent (dev, :47000)
        │ binds localhost:<port>       /tcp?port=N  raw TCP to 127.0.0.1:N (bytes untouched: Host stays localhost:N)
        │ answers box requests         /ports       listening ports, from /proc/net/tcp{,6}
        │                              /link        the box → Mac request channel
        ▼                                                     ▲ unix socket /tmp/pt-link-1000.sock
-     files, open URL, clipboard, notify, (exec)        ptxp local … · BROWSER="ptxp local open"
+     files, open URL, clipboard, notify, (exec)        ptxp local … · BROWSER=/usr/local/bin/pt-open (ptxp local open)
 ```
 
 - **Ports** (as VS Code Remote): every port a box process listens on is bound
@@ -734,16 +787,25 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   127.0.0.1 and ::1, with a notification. `http://localhost:3000` printed in
   the box is clickable and opens the real app, cookies, OAuth callbacks and
   HMR included. Ports below 1024, 22 and 47000 are not forwarded.
-- **The box reaches this computer** through `pt local`: `ls`, `cat`, `cp`
-  (`mac:` paths both ways), `open <url>`, `copy` / `paste` (clipboard),
-  `notify`, and `exec` only when allowed. What is allowed is the user's answer
-  at onboarding, stored in `~/.config/platinum/link.json`:
-  `{ "files": ["~"], "write": true, "open": true, "clipboard": true, "exec": false }`.
+- **The box reaches this computer** through `ptxp local`: `ls`, `cat`, `cp`
+  (`mac:` paths both ways; over 4 MiB in chunks, so `/link` keeps answering
+  during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
+  `pbpaste` on the box), `notify`, and `exec` only when allowed. What is
+  allowed is `~/.config/platinum/link.json`, by default:
+  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "open": true, "clipboard": true, "exec": false }`.
   Paths are resolved and must stay under an allowed root (symlinks resolved).
+  Whatever the policy says, this computer's Platinum login and link files,
+  `~/.ssh` and the Keychains are never read or written, and nothing that runs
+  on its own is written (shell startup files, `~/.local/bin`, this binary's
+  folder, LaunchAgents, git config and any `.git` folder): such a write is code
+  execution here, which `exec: false` refuses.
 - **Trust:** the preview token gates the internet side; a per-link secret
-  (sent through the sandbox files API, moved into place as `/run/pt-link/secret`, root:dev 0640; it rides as the WebSocket subprotocol `ptxp-link.<secret>` because the preview proxy forwards only an allowlist of headers on the WS path)
-  is required on every link-agent request; on the box, only local processes
-  reach the unix socket (0600, dev).
+  (sent through the sandbox files API, moved into place as
+  `/run/pt-link/secrets/<computer id>`, root:dev 0640, one per linked
+  computer so two never lock each other out; it rides as the WebSocket
+  subprotocol `ptxp-link.<secret>` because the preview proxy forwards only an
+  allowlist of headers on the WS path) is required on every link-agent
+  request; on the box, only local processes reach the unix socket (0600, dev).
 - `ptxp attach` starts the daemon (one per box, pidfile in
   `~/.config/platinum/link-<box>.pid`) when it is not running, and onboarding
   starts it at the end. It starts the link agent on the box when it is not
@@ -764,7 +826,11 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   `/terminal` goes through the API's Cloudflare edge, whose backbone can
   beat the public route (from Belgrade: `/terminal` 38 ms, the link 55 ms,
   region RTT 53 ms).
-- **Liveness.** The agent sends `{"hb":"<boot id>"}` every 15 s on `/ports`
+- **Ports** are the box's TCP listeners from NETLINK_SOCK_DIAG (listeners
+  only; /proc/net/tcp is the fallback), every 100 ms, off the runtime; a
+  forwarded connection tries loopback first.
+- **Liveness.** Terminals and tunnels over the link ping upstream every 20 s.
+  The agent sends `{"hb":"<boot id>"}` every 15 s on `/ports`
   and `/link`; no heartbeat for 45 s (pings alone are not enough: the edge
   answers them for a box that restarted) and the daemon redials; a
   connection the edge opens and closes (1011 "upstream error") without a
@@ -784,12 +850,12 @@ and the onboarding state from `/.pt/manifest.json`.
 
 | # | Piece | Status |
 |---|---|---|
-| 1 | `ptxp` CLI: scan, onboard (agent-guided or here), up, attach, tabs, fork, scale, resize, stop, rm, move, exec, hook, open, image, doctor | built, 8 unit tests + 188 CLI tests green |
-| 2 | Box image `pt-experience`, setup script, tmux that feels local | built; image rev 2 pending rebuild (uid 1000 fix) |
+| 1 | `ptxp` CLI (Rust): scan, plan, onboard (agent-guided or here), up, attach, hold, tabs, fork, scale, resize, stop, rm, move, move-file, move-secret, exec, hook, link, local, open, image, doctor, save, restore, usage, login, metrics, bench | built; `cargo test --workspace` green |
+| 2 | Box image `pt-experience-3`, setup script | built (rev 3); the R20 tool additions wait for the next rebuild |
 | 3 | Home migration with history window, credentials in-process, path rewrite | built; measured on the author's Mac: 10.7 GB at 30 days |
 | 4 | Repo move: clone from remote + local-only bundle + diff + untracked + env files, worktrees as worktrees | built; live run in progress |
-| 5 | Web `/experience`: boxes, desktop, terminals as dev, setup | built against mocks; live check pending |
-| 6 | Link: ports, `pt local`, BROWSER | building |
+| 5 | Web `/ptxp/app`: boxes, desktop, terminals as dev, metrics, setup; `/ptxp` public page; `/ptxp/releases` | built; live in Development once deployed |
+| 6 | Link: ports, `ptxp local`, BROWSER | built; proven by the E2E |
 | 7 | API: a root-volume fork keeps mounts + metadata | done on `fix/root-fork-carries-mounts` (not deployed) |
 | 8 | Host: a root-volume box with env vars fails to boot | fixing on `fix/root-volume-boot-env`; boxes avoid env meanwhile |
 | 9 | Benchmark `verify/experience/bench.ts` (onboarding, dev loop, platform) | drives the binary; 42/42 green on suna + platinum (`reports/experience/benchmark.md`); found the stale-branch bundle and the revoked box key |

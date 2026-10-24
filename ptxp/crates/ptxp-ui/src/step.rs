@@ -121,6 +121,37 @@ impl Step {
         let took = self.took.map(fmt_duration);
         compose(&front, self.detail.as_deref(), true, took.as_deref(), caps)
     }
+
+    /// [`Step::render`] for a line that stays: a detail that does not fit
+    /// wraps under itself (hanging indent) instead of being cut.
+    pub fn render_rows(&self, caps: &Caps, label_w: usize) -> Vec<String> {
+        let one = self.render(caps, label_w);
+        let Some(d) = self.detail.as_deref().filter(|_| caps.tty && one.contains('…')) else { return vec![one] };
+        let head = front_only(self, caps, label_w);
+        let fw = width(&head) + 2;
+        let room = (caps.width as usize).saturating_sub(1 + fw);
+        if room < 16 {
+            return vec![one];
+        }
+        let mut rows = Vec::new();
+        for (i, chunk) in crate::wrap(d, room, 0).into_iter().enumerate() {
+            let lead = if i == 0 { format!("{head}  ") } else { " ".repeat(fw) };
+            rows.push(format!("{lead}{}", tint(Tone::Dim, chunk.trim_start(), caps)));
+        }
+        rows
+    }
+}
+
+fn front_only(s: &Step, caps: &Caps, label_w: usize) -> String {
+    let g = glyphs_for(caps);
+    let (glyph, tone, label_tone) = match s.status {
+        Status::Ok => (g.ok, Tone::Accent, Tone::Text),
+        Status::Warn => (g.warn, Tone::Warn, Tone::Text),
+        Status::Fail => (g.fail, Tone::Err, Tone::Text),
+        Status::Skip => (g.skip, Tone::Dim, Tone::Dim),
+        Status::Info => ("", Tone::Dim, Tone::Dim),
+    };
+    front(glyph, tone, &s.label, label_tone, label_w, caps)
 }
 
 /// The label column for a set of labels: at least [`LABEL_W`], at most [`LABEL_MAX`].
@@ -141,6 +172,12 @@ pub trait Sink: Send + Sync {
     /// A finished sub-step worth keeping on screen.
     fn step(&self, s: Step) {
         let _ = s;
+    }
+    /// A link the user may need to open by hand: `what` as a note, then the
+    /// whole URL on its own line (never cut, never split).
+    fn link(&self, what: &str, url: &str) {
+        let _ = crate::eprintln_whole(&note_line(crate::caps(), what));
+        let _ = crate::eprintln_whole(&format!("    {url}"));
     }
 }
 

@@ -437,6 +437,44 @@ try {
 
 // ── report ───────────────────────────────────────────────────────────────────
 
+/** The page's numbers block from a run's rows (the shape of reports/experience/numbers.json). */
+function numbers(meta: { at: string; api: string; size: string; ptxp: string }, rs: Row[], source: string) {
+  const find = (p: string) => rs.find((r) => r.phase.startsWith(p));
+  const sec = (ms?: number) => (ms === undefined ? '–' : (ms / 1000).toFixed(1));
+  const d = (r: Row | undefined) => (r?.detail ?? {}) as Record<string, any>;
+  const onb = find('onboarding total'), echo = find('keystroke echo'), first = find('window → prompt (first)');
+  const cached = rs.filter((r) => r.phase === 'window → prompt (cached)').map((r) => r.ms);
+  const win = cached.length ? Math.min(...cached) : undefined;
+  const scale = find('scale'), fork = find('fork'), resize = find('resize'), start = find('start a stopped'), home = find('home: write');
+  const e = d(echo);
+  const [cpu, ram] = meta.size.split('c/');
+  return {
+    label: 'Kortix benchmark',
+    date: meta.at.slice(0, 10),
+    where: `${new URL(meta.api).host} · eu-west`,
+    box: `box ${cpu} vCPU · ${Number.parseInt(ram)} GB`,
+    source,
+    note: `One run of verify/experience/bench.ts (${meta.ptxp}) against ${new URL(meta.api).host}. Node share off: boxes see each other’s home after a sync.`,
+    stats: [
+      { v: String(e.p50 ?? echo?.ms), unit: 'ms', k: 'Keystroke echo, p50', d: `p90 ${e.p90} ms, p99 ${e.p99} ms over ${e.n} keys` },
+      { v: sec(onb?.ms), unit: 's', k: 'Onboarding to a working box', d: 'home volume, box key, home move, boot, setup; repos not included' },
+      { v: sec(win), unit: 's', k: 'New window → prompt', d: `on a running box, cached; ${sec(first?.ms)} s for the first` },
+      { v: sec(scale?.ms), unit: 's', k: `Scale to ${d(scale).ok ?? ''}, in parallel`.replace('  ', ' '), d: 'boxes from main, every one running' },
+    ],
+    phases: [
+      { k: 'Onboarding total', v: `${sec(onb?.ms)} s`, d: 'no repos' },
+      ...rs.filter((r) => r.phase.startsWith('move ')).map((r) => ({ k: r.phase.replace(/^move /, 'Move '), v: `${sec(r.ms)} s` })),
+      { k: 'Keystroke echo', v: `${e.p50} ms`, d: `p50 · p90 ${e.p90} ms · p99 ${e.p99} ms · n = ${e.n}` },
+      { k: 'New window → prompt', v: `${sec(win)} s`, d: `cached · ${sec(first?.ms)} s the first` },
+      { k: 'Fork one box', v: `${sec(fork?.ms)} s` },
+      { k: 'Scale', v: `${sec(scale?.ms)} s`, d: `per box ${(d(scale).per_box ?? []).join(', ')}` },
+      { k: 'Resize', v: `${sec(resize?.ms)} s`, d: 'stop, resize, start' },
+      { k: 'Start a stopped box', v: `${sec(start?.ms)} s`, d: 'cold boot of its root volume' },
+      { k: 'Home write → visible on another box', v: `${sec(home?.ms)} s`, d: 'private mounts' },
+    ],
+  };
+}
+
 const stamp = STAMP, out = OUT;
 mkdirSync(out, { recursive: true });
 const meta = { at: new Date().toISOString(), ptxp: ver, api: API, api_sha: apiSha, home: HOMEVOL, box: BOX, size: `${a.cpu}c/${a.ram}`, only: a.only, repos: REPOS.map((p) => p.split('/').pop()), scale: Number(a.scale), run: ID, total_ms: Date.now() - T0 };
@@ -449,6 +487,11 @@ const md = [
   ...rows.map((r) => `| ${r.layer} | ${r.phase} | ${fmtMs(r.ms)} | ${r.ok ? '✓' : '✗'} | ${cell(r.detail)} |`),
 ].join('\n') + '\n';
 writeFileSync(join(out, `kortix-${stamp}.md`), md);
+// The public page's numbers (apps/web/app/ptxp/_public/content.ts reads
+// numbers.json): rewritten from every all-green run, so they never go stale.
+if (rows.length && rows.every((r) => r.ok)) {
+  writeFileSync(join(out, 'numbers.json'), JSON.stringify(numbers(meta, rows, `reports/experience/kortix-${stamp}.md`), null, 2) + '\n');
+}
 process.stdout.write(md);
 process.stdout.write(`BENCH ok=${rows.filter((r) => r.ok).length} failed=${rows.filter((r) => !r.ok).length} report=${join(a.out!, `kortix-${stamp}.md`)}\n`);
 process.exit(0);
