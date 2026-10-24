@@ -279,6 +279,17 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         })
         .collect();
     let mut env = crate::envclass::classify_repo(path, &env_files);
+    // Stale copies and key files nothing opens: listed, never moved.
+    let mut env_held = Vec::new();
+    for f in env.iter_mut() {
+        f.unused = crate::envclass::not_used(&f.path, &profiles);
+    }
+    let (unused, mut env): (Vec<_>, Vec<_>) = env.into_iter().partition(|f| f.unused.is_some());
+    let env_files: Vec<String> = env_files.into_iter().filter(|p| !unused.iter().any(|u| &u.path == p)).collect();
+    for u in &unused {
+        bytes = bytes.saturating_sub(path.join(&u.path).symlink_metadata().map(|m| m.len()).unwrap_or(0));
+    }
+    env_held.extend(unused);
     env.extend(crate::armor::candidates(path, &profiles));
     let setup = SETUP_STEPS.iter().filter(|(_, marker, _)| path.join(marker).exists()).map(|(n, _, _)| n.to_string()).collect();
     let prepare = prepare_steps(path, &env_files);
@@ -296,7 +307,7 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         env_files,
         env,
         env_drop: Vec::new(),
-        env_held: Vec::new(),
+        env_held,
         setup,
         worktree_cli: has_worktree_cli(path),
         bun: ci_bun_pin(path).filter(|v| v != BOX_BUN),
@@ -1770,6 +1781,9 @@ mod tests {
         put(&repo.join(".gitignore"), "node_modules\n.env.local\ndist\n.env.keys\n.vercel\n");
         put(&repo.join(".env.keys"), "DOTENV_PRIVATE_KEY=fake-local\nDOTENV_PRIVATE_KEY_DEV=fake-dev\nDOTENV_PRIVATE_KEY_STAGING=fake-stg\nDOTENV_PRIVATE_KEY_PROD=fake-prod\n");
         put(&repo.join(".vercel/.env.production.local"), "VERCEL_URL=fake\n");
+        // The keys open a tracked profile here (a key file nothing opens is only listed).
+        put(&repo.join(".env"), "DOTENV_PUBLIC_KEY=fake-pub\n");
+        g(&repo, &["add", ".env"]);
         let full = plan_repo(&repo, home);
         let class = |p: &RepoPlan, f: &str| p.env.iter().find(|e| e.path == f).map(|e| e.class);
         assert_eq!(class(&full, ".env.keys"), Some(SecretClass::Prod));
@@ -1798,6 +1812,33 @@ mod tests {
         let mut none = full.clone();
         none.no_env_files();
         assert!(none.env_files.is_empty() && none.env.is_empty() && none.env_held.len() == 3);
+    }
+
+    /// suna's `apps/{api,web}/.env.keys.stale-*` and root `.env.keys` (no
+    /// tracked profile beside it): listed in the plan, never moved, at any level.
+    #[test]
+    fn stale_key_copies_and_unused_key_files_are_listed_not_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_, repo) = fixture(home);
+        put(&repo.join(".gitignore"), "node_modules\n.env.local\ndist\n.env.keys*\n");
+        put(&repo.join("apps/api/.env.dev"), "DOTENV_PUBLIC_KEY_DEV=fake-pub\n");
+        g(&repo, &["add", ".gitignore", "apps/api/.env.dev"]);
+        put(&repo.join("apps/api/.env.keys"), "DOTENV_PRIVATE_KEY_DEV=fake-dev\n");
+        put(&repo.join("apps/api/.env.keys.stale-20260723"), "DOTENV_PRIVATE_KEY_DEV=fake-old\n");
+        put(&repo.join(".env.keys"), "DOTENV_PRIVATE_KEY=fake-root\n");
+        let p = plan_repo(&repo, home);
+        assert!(p.env_files.contains(&"apps/api/.env.keys".to_string()), "{:?}", p.env_files);
+        assert!(!p.env_files.iter().any(|f| f.contains("stale") || f == ".env.keys"), "{:?}", p.env_files);
+        let mut listed: Vec<(&str, Option<&str>)> = p.env_held.iter().map(|h| (h.path.as_str(), h.unused)).collect();
+        listed.sort();
+        assert_eq!(listed, [(".env.keys", Some("no tracked profile here uses it")), ("apps/api/.env.keys.stale-20260723", Some("a stale copy"))]);
+        let tmpd = home.join("t");
+        fs::create_dir_all(&tmpd).unwrap();
+        let st = stage_local(&p, &tmpd, false).unwrap();
+        assert!(!st.files.iter().any(|(n, _, _)| n.contains("stale") || n == "secrets/.env.keys"), "{:?}", st.files.iter().map(|f| &f.0).collect::<Vec<_>>());
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("a stale copy") && !json.contains("fake-"));
     }
 
     #[test]

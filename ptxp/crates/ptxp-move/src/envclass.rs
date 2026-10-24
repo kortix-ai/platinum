@@ -31,6 +31,9 @@ pub struct EnvFile {
     /// profile at a time ([`crate::armor`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub armor: bool,
+    /// Never moves at any level, only listed in the plan ([`not_used`]): why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unused: Option<&'static str>,
 }
 
 /// One key by its name alone: its lane, and a credential's floor (staging).
@@ -168,7 +171,7 @@ pub fn classify(rel: &str, text: &str) -> EnvFile {
 fn classify_lane(rel: &str, text: &str, lane: Option<SecretClass>) -> EnvFile {
     let keys: Vec<EnvKey> = key_names(text).into_iter().map(|n| EnvKey { class: key_class_in(&n, lane), name: n }).collect();
     let class = keys.iter().map(|k| k.class).chain(std::iter::once(name_class(rel))).max().unwrap_or(SecretClass::Dev);
-    EnvFile { path: rel.to_string(), class, keys, armor: false }
+    EnvFile { path: rel.to_string(), class, keys, armor: false, unused: None }
 }
 
 /// One file of a repo: [`classify`], and a file generated from one of the
@@ -193,6 +196,30 @@ pub fn classify_at(repo: &Path, rel: &str, text: &str) -> EnvFile {
 /// Each env file of a repo, read here (keys only).
 pub fn classify_repo(repo: &Path, files: &[String]) -> Vec<EnvFile> {
     files.iter().map(|f| classify_at(repo, f, &std::fs::read_to_string(repo.join(f)).unwrap_or_default())).collect()
+}
+
+/// A repo env file nothing reads, which no level moves (it is listed in the
+/// plan instead; docs/internal/ptxp-devflow-kortix.md section 3): a stale or
+/// backup copy (`.env.keys.stale-20260723`, `.env.bak`), or a `.env.keys`
+/// whose folder has no tracked dotenvx profile for it to open (suna's root
+/// `.env.keys`: its consumer is unknown). `tracked`: the repo's tracked
+/// `.env`/`.env.*` files. Names only.
+pub fn not_used(rel: &str, tracked: &[String]) -> Option<&'static str> {
+    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let b = base.to_ascii_lowercase();
+    if b.split(['.', '-', '_']).any(|w| matches!(w, "stale" | "bak" | "backup" | "orig" | "old")) {
+        return Some("a stale copy");
+    }
+    if b == ".env.keys" {
+        let profile = tracked.iter().any(|t| {
+            let (td, tb) = t.rsplit_once('/').unwrap_or(("", t));
+            td == dir && (tb == ".env" || tb.starts_with(".env.")) && !tb.starts_with(".env.keys")
+        });
+        if !profile {
+            return Some("no tracked profile here uses it");
+        }
+    }
+    None
 }
 
 /// Which repository secrets move (`--secrets all|dev|dev+staging`, default
@@ -257,8 +284,8 @@ pub fn limit(f: &EnvFile, level: SecretLevel) -> (Option<EnvFile>, Option<EnvFil
     }
     let (keep, held): (Vec<EnvKey>, Vec<EnvKey>) = f.keys.iter().cloned().partition(|k| k.class <= max);
     let class_of = |ks: &[EnvKey]| ks.iter().map(|k| k.class).chain(std::iter::once(name_class(&f.path))).max().unwrap_or(SecretClass::Dev);
-    let kept = EnvFile { path: f.path.clone(), class: class_of(&keep), keys: keep, armor: f.armor };
-    let held = EnvFile { path: f.path.clone(), class: class_of(&held), keys: held, armor: f.armor };
+    let kept = EnvFile { path: f.path.clone(), class: class_of(&keep), keys: keep, armor: f.armor, unused: None };
+    let held = EnvFile { path: f.path.clone(), class: class_of(&held), keys: held, armor: f.armor, unused: None };
     (Some(kept), Some(held))
 }
 
@@ -278,6 +305,19 @@ pub fn without_keys(text: &str, drop: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_copies_and_keys_without_a_profile_are_only_listed() {
+        let tracked: Vec<String> = ["apps/api/.env", "apps/api/.env.dev", "apps/web/.env.prod"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(not_used("apps/api/.env.keys.stale-20260723", &tracked), Some("a stale copy"));
+        assert_eq!(not_used(".env.bak", &tracked), Some("a stale copy"));
+        assert_eq!(not_used(".env.keys", &tracked), Some("no tracked profile here uses it"));
+        assert_eq!(not_used("apps/api/.env.keys", &tracked), None);
+        assert_eq!(not_used("apps/web/.env.keys", &tracked), None);
+        assert_eq!(not_used(".env.local", &tracked), None);
+        assert_eq!(not_used(".env.development", &tracked), None);
+        assert_eq!(not_used("apps/api/.env.keys", &[]), Some("no tracked profile here uses it"));
+    }
+
     use super::*;
 
     #[test]

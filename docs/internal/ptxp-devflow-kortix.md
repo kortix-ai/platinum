@@ -162,7 +162,7 @@ holds the rows below back. The table is what `--secrets dev` holds.
 | Armor token (Keychain `dotenvx`, `dotenvx-armor-automation-token`; also `DOTENV_ARMOR_TOKEN` in `company/.env`) | pulls every team key, prod included | not offered |
 | `company/.env` (74 plaintext keys, mode 0644: `DOTENV_ARMOR_TOKEN`, `STRIPE_SECRET_KEY`, `SLACK_BOT_TOKEN`, `AGENT_KORTIX_GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, …) | business/prod credentials, not needed by the dev flow | `ptxp move-file` per key, with approval |
 | `suna/apps/web/.vercel/.env.production.local` (41 keys) | production web env | not offered |
-| `suna/apps/{api,web}/.env.keys.stale-*`, root `suna/.env.keys` (unknown consumer) | stale/unknown | listed |
+| `suna/apps/{api,web}/.env.keys.stale-*`, root `suna/.env.keys` (unknown consumer) | stale/unknown | listed, at every `--secrets` level (`envclass::not_used`: a `stale`/`bak`/`backup`/`orig`/`old` name word, or a `.env.keys` with no tracked `.env`/`.env.*` profile in its folder; the plan's `env_held` entry carries `unused`) |
 | 10 credential keys in `suna/apps/api/.env.local` | org-wide tokens (Cloudflare global key, Supabase management PAT, legacy prod sources) | per-key approval |
 | `~/.kortix/{master.key,secrets.json,api-key,kortix.db}` | kortix CLI state and secrets | per-kind approval |
 
@@ -308,6 +308,26 @@ company C01–C03, C05, C06 pass (`kortix` v0.14.8 installed; `kortix validate`
 passes), C04 fails only on the suites that fail on the Mac at the same SHA.
 Not re-run: a fresh `ptxp onboard` of all three (the onboard gating fix is
 covered by unit tests and the live E2E onboarding, 230 passed).
+
+## Round 2 (2026-10-24): fresh onboard of all three
+
+A fresh `ptxp onboard --secrets dev` of suna, platinum and company onto the
+wiped `kortix-v1`: exit 0, every repo moved first try; devflow 113 pass,
+1 fail, 1 warn, 1 skip. The fail is C04 (`validate`, `negative-ponytail`,
+`negative-validator`, `bun-scripts-lib` 739/7), reproduced identically on the
+Mac in a scratch clone at company `15d434134` under a fixture HOME: company's
+own state at that SHA, no PTXP change. WARN S01 is suna's `pnpm dev`
+rewriting its tracked `content-timestamps.json`. Product findings, fixed:
+
+| Finding | Cause | Fix |
+|---|---|---|
+| `apps/{api,web}/.env.keys.stale-20260723` moved (key-filtered) | nothing skipped `*.stale-*` | `envclass::not_used` + `repos::plan_repo`: listed in `env_held` (`unused: "a stale copy"`), never staged |
+| root `suna/.env.keys` moved | the classifier had no notion of a key file nothing opens | the same: a `.env.keys` with no tracked profile in its folder is listed (`unused: "no tracked profile here uses it"`); `apps/{api,web}/.env.keys` still move key-filtered |
+| agent-browser 0.34.0 on the box, 0.38.1 on the Mac | the Mac's copy is under `~/.nvm/versions/node/*/bin` (not on a non-interactive PATH), and the install line kept any version already present | `tools::for_box` reads the newest npm-global install under nvm, volta, `~/.npm-global`, `~/.local` from its `package.json` (nothing run); the install line replaces a copy whose `--version` is not that version |
+
+The onboard plan line now says how many files stay because nothing uses them,
+separately from what `--secrets` holds. Still documented, not changed:
+platinum's `packages/cli` frozen install refusal under bun 1.4.2 (P13 passes).
 
 ## Unverified
 

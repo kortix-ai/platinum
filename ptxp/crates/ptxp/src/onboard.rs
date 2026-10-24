@@ -514,10 +514,12 @@ pub fn secrets_line(repos: &[&RepoPick], level: SecretLevel) -> Option<String> {
     if n(SecretClass::Prod) > 0 {
         tail.push_str(" (production access on every box; --skip-prod keeps them here)");
     }
+    let unused = held.iter().filter(|h| h.unused.is_some()).count();
+    let held: Vec<&&ptxp_move::envclass::EnvFile> = held.iter().filter(|h| h.unused.is_none()).collect();
     if !held.is_empty() {
         let (mut keys, mut whole) = (0usize, 0usize);
         for r in repos {
-            for h in &r.plan.env_held {
+            for h in r.plan.env_held.iter().filter(|h| h.unused.is_none()) {
                 if r.plan.env.iter().any(|f| f.path == h.path) {
                     keys += h.keys.len();
                 } else {
@@ -533,6 +535,9 @@ pub fn secrets_line(repos: &[&RepoPick], level: SecretLevel) -> Option<String> {
             what.push(plural(keys as u64, "key"));
         }
         tail.push_str(&format!("; {} stay here (--secrets {})", what.join(" and "), level.as_str()));
+    }
+    if unused > 0 {
+        tail.push_str(&format!("; {} nothing uses (stale copies, keys without a profile) stay{} here", plural(unused as u64, "file"), if unused == 1 { "s" } else { "" }));
     }
     let lead = if files.is_empty() { "no env files move".to_string() } else { format!("{}: {}", plural(files.len() as u64, "env file"), parts.join(", ")) };
     Some(format!("{lead}{tail}"))
