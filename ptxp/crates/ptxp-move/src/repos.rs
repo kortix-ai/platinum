@@ -37,6 +37,11 @@ pub struct RepoPlan {
     pub untracked: Vec<String>,
     /// Ignored files that are configuration (`.env*`, `*.local`, …), < 1 MiB.
     pub env_files: Vec<String>,
+    /// The same files classified key by key (names and classes, never values).
+    pub env: Vec<crate::envclass::EnvFile>,
+    /// Keys left out of a file that moves (`--skip-prod` on a mixed `.env.keys`).
+    #[serde(skip)]
+    pub env_drop: Vec<(String, Vec<String>)>,
     /// Stash entries (they move too).
     pub stashes: u64,
     /// Bytes of the untracked and env files.
@@ -186,6 +191,7 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
             _ => false,
         })
         .collect();
+    let env = crate::envclass::classify_repo(path, &env_files);
     RepoPlan {
         path: path.to_path_buf(),
         worktree_of: None,
@@ -198,8 +204,32 @@ pub fn plan_repo(path: &Path, base: &Path) -> RepoPlan {
         dirty,
         untracked,
         env_files,
+        env,
+        env_drop: Vec::new(),
         stashes,
         bytes,
+    }
+}
+
+impl RepoPlan {
+    /// `--skip-prod`: production-grade env files stay here; a file that is
+    /// production only through some keys (`.env.keys`) moves without them.
+    pub fn skip_prod(&mut self) {
+        use crate::envclass::{name_class, SecretClass};
+        let mut keep = Vec::new();
+        for f in std::mem::take(&mut self.env) {
+            if f.class < SecretClass::Prod {
+                keep.push(f);
+            } else if name_class(&f.path) < SecretClass::Prod {
+                let drop: Vec<String> = f.keys.iter().filter(|k| k.class == SecretClass::Prod).map(|k| k.name.clone()).collect();
+                self.env_drop.push((f.path.clone(), drop));
+                let keys = f.keys.into_iter().filter(|k| k.class < SecretClass::Prod).collect::<Vec<_>>();
+                let class = keys.iter().map(|k| k.class).max().unwrap_or(SecretClass::Dev).max(name_class(&f.path));
+                keep.push(crate::envclass::EnvFile { path: f.path, class, keys });
+            }
+        }
+        self.env_files.retain(|p| keep.iter().any(|f| &f.path == p));
+        self.env = keep;
     }
 }
 
@@ -385,6 +415,14 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
                 links.extend_from_slice(t.as_os_str().as_encoded_bytes());
                 links.push(0);
             }
+        } else if let Some((_, drop)) = plan.env_drop.iter().find(|(p, _)| p == f) {
+            // Rewritten key by key: the dropped keys never leave this computer.
+            let text = std::fs::read_to_string(&src).unwrap_or_default();
+            let kept = crate::envclass::without_keys(&text, drop);
+            let name = format!("envf-{}", st.files.len());
+            write(tmp, &name, kept.as_bytes())?;
+            st.bytes += kept.len() as u64;
+            st.files.push((format!("files/{f}"), tmp.join(&name), m.permissions().mode() & 0o777));
         } else if m.is_file() {
             st.bytes += m.len();
             st.files.push((format!("files/{f}"), src, m.permissions().mode() & 0o777));
@@ -1144,6 +1182,8 @@ mod tests {
             dirty: 0,
             untracked: vec![],
             env_files: vec![],
+            env: vec![],
+            env_drop: vec![],
             stashes: 0,
             bytes: 0,
         };

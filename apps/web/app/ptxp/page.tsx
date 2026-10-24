@@ -2,8 +2,8 @@
 // Server component on the landing's design system (landing.css tokens, sharp
 // hairlines, mono for the machined parts); the field, the copy button and the
 // terminal demo are the only client islands. Claims trace to
-// docs/internal/ptxp.md, numbers to reports/experience/bench-run4-2026-10-24.md
-// (see _public/content.ts). The app itself lives at /ptxp/app.
+// docs/internal/ptxp.md, numbers to reports/experience/numbers.json (see
+// _public/content.ts). The app itself lives at /ptxp/app.
 
 import type { Metadata, Viewport } from 'next';
 import '../_landing/landing.css';
@@ -11,7 +11,7 @@ import './_public/ptxp.css';
 import PtLogo from '@/components/pt-logo';
 import ThemeToggle from '../_landing/theme-toggle';
 import BrandField from './_public/brand-field';
-import CopyCommand, { INSTALL } from './_public/copy-command';
+import CopyCommand, { AGENT, INSTALL } from './_public/copy-command';
 import TerminalDemo from './_public/terminal-demo';
 import Art from './_public/art';
 import { FAQ, KINDS, PHASES, RUN, STATS } from './_public/content';
@@ -62,9 +62,9 @@ const ART: Record<string, string[]> = {
     '{f:  a new window}',
     '  ⌘N ─▶ zsh ─▶ {s:ptxp attach}',
     '                  │',
-    '                  └─▶ {a:main} · tmux',
+    '                  └─▶ {a:main} /work ›',
     '',
-    '{f:  scrollback · Esc · Shift+Enter}',
+    '{f:  every line in your scrollback}',
     '{f:  truecolor · OSC 52 · resize}',
   ],
   ports: [
@@ -77,12 +77,12 @@ const ART: Record<string, string[]> = {
     '{f:  cookies · OAuth callbacks}',
   ],
   local: [
-    '{a:  main $} ptxp local cp mac:~/x .',
-    '{a:  main $} gh auth login',
+    '{a:  main ›} ptxp local cp mac:~/x .',
+    '{a:  main ›} gh auth login',
     '{f:          └─▶ your browser}',
-    '{a:  main $} ptxp local copy < out',
+    '{a:  main ›} ptxp local copy < out',
     '{f:          └─▶ your clipboard}',
-    '{a:  main $} ptxp local notify done',
+    '{a:  main ›} ptxp local notify done',
     '',
   ],
 };
@@ -97,7 +97,7 @@ const HOW = [
   {
     n: '02',
     t: 'Every terminal on your box',
-    d: 'A shell hook opens each new window on the box, in a tmux session tuned to feel local: your terminal’s own scrollback, no Esc delay, extended keys, truecolor, clipboard. A dropped connection comes back to the same session.',
+    d: 'A shell hook opens each new window on the box, in the folder you were in, on a held shell whose every byte reaches your terminal: your own scrollback and search, no Esc delay, extended keys, truecolor, clipboard. A dropped connection comes back to the same shell, at the byte it lost.',
     art: ART.term,
   },
   {
@@ -126,8 +126,8 @@ const SEC = [
     icon: <path d="M4 6h16v5H4zM4 13h16v5H4zM8 8.5h.01M8 15.5h.01" />,
   },
   {
-    t: 'Approval per kind',
-    d: 'Onboarding asks before each kind: Claude, Codex, GitHub, AWS and the rest. Google Cloud and the Desktop stay off unless you say yes.',
+    t: 'One plan, one yes',
+    d: 'Onboarding shows one plan: every kind it found and every repository secret by class, production-grade ones marked. One Enter approves it; e edits it, and every choice has a flag (--skip-prod keeps production secrets here).',
     icon: <path d="M4 12l5 5L20 6" />,
   },
   {
@@ -198,16 +198,19 @@ export default function PtxpPage() {
                 <span className="dim">Nothing else changes.</span>
               </h1>
               <p className="ptxp-sub">
-                One command moves your <strong>coding agents, logins and repositories</strong> onto a Platinum box.
-                Every new terminal opens on it, its ports are on <strong>your localhost</strong>, and one box or thirty
-                share <strong>one home</strong>.
+                One sentence to your coding agent moves your <strong>agents, logins and repositories</strong> onto a
+                Platinum box. Every new terminal opens on it, its ports are on <strong>your localhost</strong>, and one
+                box or thirty share <strong>one home</strong>.
               </p>
+              <div className="ptxp-meta" style={{ marginBottom: 8 }}>paste this into Claude Code, Codex, opencode or pi</div>
+              <CopyCommand command={AGENT} label="Agent" prompt="›" />
+              <div className="ptxp-meta" style={{ margin: '14px 0 8px' }}>or, without an agent</div>
               <CopyCommand command={INSTALL} label="Install" />
               <div className="ptxp-actions">
                 <a href="/ptxp/app" className="pt-btn-primary">Open the app <span>→</span></a>
                 <a href="#demo" className="pt-btn-secondary">See it run</a>
               </div>
-              <div className="ptxp-meta">then run <span style={{ color: 'var(--pt-100)' }}>ptxp</span> · macOS and Linux · one static binary</div>
+              <div className="ptxp-meta">one plan, one Enter, everything overridable · macOS and Linux · one static binary</div>
             </div>
           </section>
 
@@ -261,10 +264,10 @@ export default function PtxpPage() {
 
           {/* ── what moves ───────────────────────────────────────────────── */}
           <section id="moves" className="ptxp-section ptxp-pad" aria-labelledby="ptxp-moves-h">
-            <div className="pt-band"><span className="pt-label">What moves</span><span className="pt-band-meta">● on by default · ○ asked</span></div>
+            <div className="pt-band"><span className="pt-label">What moves</span><span className="pt-band-meta">every kind found moves · e or a flag holds one back</span></div>
             <h2 id="ptxp-moves-h" className="ptxp-h2 ptxp-rise">Your agents and your logins, working on day one.</h2>
             <p className="ptxp-lede ptxp-rise">
-              ptxp scans this computer and moves what you say yes to, kind by kind. Agent memory comes too, re-keyed to
+              ptxp scans this computer and shows one plan of everything it found; one Enter moves it. Agent memory comes too, re-keyed to
               the new paths, so <code className="ptxp-mono" style={{ color: 'var(--pt-100)', whiteSpace: 'nowrap' }}>claude --continue</code> picks up where you left off.
               Claude Code, Codex, opencode, pi, gh, aws, node, bun, python, uv, git, tmux and zsh are already on the box.
             </p>
@@ -274,7 +277,7 @@ export default function PtxpPage() {
                   <div className="pt-label" style={{ marginBottom: 10 }}>{g.group}</div>
                   {g.items.map((k) => (
                     <div key={k.name} className="ptxp-kind">
-                      <span className={`ptxp-kind-dot${k.on ? '' : ' off'}`} aria-label={k.on ? 'on by default' : 'off until you say yes'}>{k.on ? '●' : '○'}</span>
+                      <span className={`ptxp-kind-dot${k.on ? '' : ' off'}`} aria-label={k.on ? 'moves by default' : 'stays unless you add it'}>{k.on ? '●' : '○'}</span>
                       <span className="ptxp-kind-n">{k.name}</span>
                       <span className="ptxp-kind-w">{k.what}</span>
                     </div>
@@ -333,7 +336,7 @@ export default function PtxpPage() {
 
           {/* ── security ─────────────────────────────────────────────────── */}
           <section id="security" className="ptxp-section ptxp-pad" aria-labelledby="ptxp-sec-h">
-            <div className="pt-band"><span className="pt-label">Security</span><span className="pt-band-meta">you approve every kind</span></div>
+            <div className="pt-band"><span className="pt-label">Security</span><span className="pt-band-meta">one plan · one yes</span></div>
             <h2 id="ptxp-sec-h" className="ptxp-h2 ptxp-rise">Your secrets go where you say, and nowhere else.</h2>
             <p className="ptxp-lede ptxp-rise">
               Moving a development machine means moving its keys. ptxp treats them as the most sensitive thing it touches.
@@ -352,8 +355,10 @@ export default function PtxpPage() {
               label="The default link policy"
               rows={[
                 '{f:# ~/.config/platinum/link.json}',
-                '{f:# your answers at onboarding}',
+                '{f:# the default; ptxp link changes it}',
                 '{ "files": ["~"], "write": true,',
+                '  "write_files": ["~/Desktop",',
+                '                  "~/Downloads"],',
                 '  "open": true, "clipboard": true,',
                 '  "exec": {s:false} }',
               ]}
@@ -379,9 +384,11 @@ export default function PtxpPage() {
 
           {/* ── CTA ──────────────────────────────────────────────────────── */}
           <section id="start" className="ptxp-section ptxp-pad ptxp-cta" aria-labelledby="ptxp-cta-h">
-            <div className="pt-band"><span className="pt-label">Move in</span><span className="pt-band-meta">one command · five questions at most</span></div>
+            <div className="pt-band"><span className="pt-label">Move in</span><span className="pt-band-meta">one plan · one Enter · everything overridable</span></div>
             <h2 id="ptxp-cta-h" className="ptxp-h2"><span className="pt-metal">Open a new window.</span> It’s on your box.</h2>
-            <p className="ptxp-lede">Install ptxp, run it, and let your own agent walk you through the rest.</p>
+            <p className="ptxp-lede">Paste one sentence into your coding agent, or install ptxp and run it.</p>
+            <CopyCommand command={AGENT} label="Agent again" prompt="›" />
+            <div style={{ height: 10 }} />
             <CopyCommand command={INSTALL} label="Install again" />
             <div className="ptxp-actions">
               <a href="/ptxp/app" className="pt-btn-primary">Open the app <span>→</span></a>

@@ -118,8 +118,84 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 real = allowed_path(policy, &real.join(name).to_string_lossy(), true, home).map_err(denied)?;
             }
             let shown = real.clone();
+            let size = data.len();
             blocking(move || write_atomic(&real, &data, mode).map_err(|e| io_err(&p, e))).await?;
-            Ok(json!({ "path": shown }))
+            // `~/…` for people; the real path for scripts.
+            let tilde = shown.strip_prefix(home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| shown.display().to_string());
+            Ok(json!({ "path": shown, "shown": tilde, "size": size }))
+        }
+        Op::FsReadAt => {
+            let p = path();
+            let real = allowed_path(policy, &p, false, home).map_err(denied)?;
+            let off = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let len = a.get("len").and_then(Value::as_u64).unwrap_or(super::protocol::CHUNK as u64).min(2 * super::protocol::CHUNK as u64) as usize;
+            blocking(move || {
+                use std::os::unix::fs::FileExt;
+                let f = std::fs::File::open(&real).map_err(|e| io_err(&p, e))?;
+                let md = f.metadata().map_err(|e| io_err(&p, e))?;
+                if md.is_dir() {
+                    return Err(format!("{p} is a directory"));
+                }
+                if md.len() > super::protocol::MAX_CHUNKED {
+                    return Err(format!("{p} is over 8 GB: put it on your home volume instead"));
+                }
+                let n = len.min(md.len().saturating_sub(off) as usize);
+                let mut buf = vec![0u8; n];
+                let mut got = 0;
+                while got < n {
+                    match f.read_at(&mut buf[got..], off + got as u64) {
+                        Ok(0) => break,
+                        Ok(k) => got += k,
+                        Err(e) => return Err(io_err(&p, e)),
+                    }
+                }
+                buf.truncate(got);
+                Ok(json!({ "b64": B64.encode(&buf), "size": md.len(), "mode": md.mode() & 0o777 }))
+            })
+            .await
+        }
+        Op::FsWriteAt => {
+            let p = path();
+            let mut real = allowed_path(policy, &p, true, home).map_err(denied)?;
+            if real.is_dir() {
+                let name = arg(a, "name").filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..");
+                let Some(name) = name else { return Err(format!("{p} is a directory")) };
+                real = allowed_path(policy, &real.join(name).to_string_lossy(), true, home).map_err(denied)?;
+            }
+            let part = arg(a, "part").filter(|x| (8..=40).contains(&x.len()) && x.bytes().all(|c| c.is_ascii_alphanumeric())).ok_or("fs.write_at: a part id is 8-40 letters and digits")?.to_string();
+            let off = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let done = a.get("done").and_then(Value::as_bool).unwrap_or(false);
+            let mode = a.get("mode").and_then(Value::as_u64).map(|m| m as u32 & 0o777);
+            let data = B64.decode(arg(a, "b64").unwrap_or("")).map_err(|_| "fs.write_at: b64 is not base64".to_string())?;
+            let shown = real.clone();
+            let total = off + data.len() as u64;
+            let home = home.to_path_buf();
+            blocking(move || {
+                use std::os::unix::fs::FileExt;
+                let dir = real.parent().unwrap_or(Path::new("/")).to_path_buf();
+                let base = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let tmp = dir.join(format!(".{base}.ptxp-part-{part}"));
+                let f = if off == 0 {
+                    std::fs::create_dir_all(&dir).map_err(|e| io_err(&p, e))?;
+                    std::fs::File::create(&tmp)
+                } else {
+                    std::fs::OpenOptions::new().write(true).open(&tmp)
+                }
+                .map_err(|e| io_err(&p, e))?;
+                f.write_all_at(&data, off).map_err(|e| io_err(&p, e))?;
+                if done {
+                    let mode = mode.or_else(|| std::fs::metadata(&real).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644);
+                    f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| io_err(&p, e))?;
+                    drop(f);
+                    std::fs::rename(&tmp, &real).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp);
+                        io_err(&p, e)
+                    })?;
+                }
+                let tilde = shown.strip_prefix(&home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| shown.display().to_string());
+                Ok(json!({ "path": shown, "shown": tilde, "size": total }))
+            })
+            .await
         }
         Op::FsMkdir => {
             let p = path();

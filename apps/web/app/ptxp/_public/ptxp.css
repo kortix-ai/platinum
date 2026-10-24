@@ -154,7 +154,9 @@
   background: transparent; min-width: 96px;
 }
 @media (max-width: 640px) {
-  .ptxp-root .ptxp-cmd { font-size: 12px; padding-left: 12px; height: 52px; gap: 8px; }
+  /* A phone shows the whole command, wrapped, never clipped in its box. */
+  .ptxp-root .ptxp-cmd { font-size: 12px; padding-left: 12px; height: auto; min-height: 52px; gap: 8px; }
+  .ptxp-root .ptxp-cmd-text { white-space: normal; overflow-wrap: anywhere; word-break: break-all; overflow-x: visible; padding: 10px 0; line-height: 1.5; }
   .ptxp-root .ptxp-cmd-copy { padding: 0 12px; min-width: 76px; }
 }
 

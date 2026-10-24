@@ -125,13 +125,14 @@ fn bytes() {
 #[test]
 fn durations() {
     let ms = Duration::from_millis;
-    assert_eq!(fmt_duration(ms(0)), "0ms");
-    assert_eq!(fmt_duration(ms(340)), "340ms");
-    assert_eq!(fmt_duration(ms(1_200)), "1.2s");
-    assert_eq!(fmt_duration(ms(9_960)), "10s");
-    assert_eq!(fmt_duration(ms(12_000)), "12s");
-    assert_eq!(fmt_duration(ms(184_000)), "3m04s");
-    assert_eq!(fmt_duration(ms(3_720_000)), "1h02m");
+    assert_eq!(fmt_duration(ms(0)), "0 ms");
+    assert_eq!(fmt_duration(ms(40)), "40 ms");
+    assert_eq!(fmt_duration(ms(340)), "0.3 s");
+    assert_eq!(fmt_duration(ms(1_200)), "1.2 s");
+    assert_eq!(fmt_duration(ms(9_960)), "10 s");
+    assert_eq!(fmt_duration(ms(12_000)), "12 s");
+    assert_eq!(fmt_duration(ms(184_000)), "3 min 04 s");
+    assert_eq!(fmt_duration(ms(3_720_000)), "1 h 02 min");
 }
 
 #[test]
@@ -174,7 +175,7 @@ fn step_plain_lines() {
     let s = Step::ok("signed in").detail("demo@platinum.dev").took(Duration::from_millis(340));
     let line = s.render(&PLAIN, 20);
     assert!(line.starts_with(&format!("  ok {:<20}  demo@platinum.dev", "signed in")), "{line:?}");
-    assert!(line.ends_with("340ms"));
+    assert!(line.ends_with("0.3 s"));
     assert_eq!(width(&line), 80, "timing right-aligns to the line width");
     assert_eq!(Step::fail("x").render(&PLAIN, 0), "  x  x");
     assert_eq!(Step::info("tip").detail("d").render(&PLAIN, 0), "     tip  d");
@@ -243,16 +244,16 @@ fn table_layout() {
     t.row(["研究", "16", ""]);
     t.row(["x"]);
     let s = t.render(&PLAIN);
-    assert_eq!(s, "NAME  CPU  NOTE\nmain    4  fine\n研究   16\nx");
+    assert_eq!(s, "  NAME  CPU  NOTE\n  main    4  fine\n  研究   16\n  x");
     // Cells may carry SGR; widths ignore it. The header is Dim.
     let mut t = Table::new(["A", "B"]);
     t.row([tint(Tone::Accent, "running", &RICH).as_str(), "z"]);
     let s = t.render(&RICH);
     let lines: Vec<&str> = s.lines().collect();
-    assert!(lines[0].starts_with("\x1b[38;2;140;140;150mA\x1b[0m"));
-    assert_eq!(strip(lines[1]), "running  z");
-    assert_eq!(strip(lines[0]), "A        B");
-    assert_eq!(Table::new(["only"]).render(&PLAIN), "only");
+    assert!(lines[0].starts_with("  \x1b[38;2;140;140;150mA\x1b[0m"));
+    assert_eq!(strip(lines[1]), "  running  z");
+    assert_eq!(strip(lines[0]), "  A        B");
+    assert_eq!(Table::new(["only"]).render(&PLAIN), "  only");
     assert_eq!(Table::default().render(&PLAIN), "");
 }
 
@@ -634,5 +635,57 @@ fn gallery_renders_everywhere() {
         assert!(g.contains("PTXP"));
         let p = gallery(&PLAIN.at_width(w));
         assert!(!p.contains('\x1b'));
+    }
+}
+
+#[test]
+fn notices_and_errors_wrap_with_a_hanging_indent() {
+    let s = "  ! home changes reach other boxes in about 1-3 s (node share is off for your org)";
+    let rows = crate::wrap(s, 40, crate::hanging(s));
+    assert!(rows.len() > 1 && rows.iter().all(|r| crate::width(r) <= 40), "{rows:?}");
+    assert!(rows[0].starts_with("  ! home") && rows[1].starts_with("    ") && !rows[1].starts_with("     "), "{rows:?}");
+    assert_eq!(crate::strip(&rows.join(" ")).split_whitespace().collect::<Vec<_>>(), s.split_whitespace().collect::<Vec<_>>(), "nothing lost");
+    // A word longer than a row is split, never cut.
+    let long = format!("  x {}", "a".repeat(100));
+    let rows = crate::wrap(&long, 30, 4);
+    assert_eq!(rows.iter().map(|r| r.matches('a').count()).sum::<usize>(), 100);
+    assert!(rows.iter().all(|r| crate::width(r) <= 30));
+    // Fits: untouched.
+    assert_eq!(crate::wrap("  ✓ short", 40, 4), vec!["  ✓ short".to_string()]);
+}
+
+#[test]
+fn a_finished_step_wraps_its_detail() {
+    let caps = Caps { tty: true, width: 50, ..Caps::plain() };
+    let s = Step::warn("Doctor").detail("Failed to log in to github.com account marko (/home/dev/.config/gh/hosts.yml) because the token is invalid");
+    let rows = s.render_rows(&caps, 20);
+    assert!(rows.len() > 1 && rows.iter().all(|r| crate::width(r) <= 49), "{rows:?}");
+    assert!(crate::strip(&rows.join(" ")).contains("token is invalid"));
+}
+
+/// install.sh plays the binary's own band: its copy of the frames is this
+/// code's (`PTXP_BLESS=1 cargo test -p ptxp-ui installer` rewrites it).
+#[test]
+fn the_installer_plays_the_same_band() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (begin, end) = ("# >>> ptxp brand frames >>>\n", "# <<< ptxp brand frames <<<");
+    let a = text.find(begin).expect("the frames block") + begin.len();
+    let b = text.find(end).expect("the frames block's end");
+    let frames = brand::installer_frames();
+    assert!(!frames.contains('\''), "single-quoted in sh");
+    let want = format!("ptxp_frames='{frames}'\n");
+    if std::env::var("PTXP_BLESS").as_deref() == Ok("1") {
+        std::fs::write(&path, format!("{}{want}{}", &text[..a], &text[b..])).unwrap();
+        return;
+    }
+    assert!(text[a..b] == want, "install.sh's band drifted from brand::installer_frames: PTXP_BLESS=1 cargo test -p ptxp-ui installer");
+    // The frozen frame is the still the binary leaves on screen.
+    let caps = Caps::plain();
+    let still: Vec<String> = brand::rows_still(brand::INSTALLER_FRAMES - 1, brand::INSTALLER_W, &caps);
+    let s_rows: Vec<&str> = frames.lines().filter_map(|l| l.strip_prefix("S ")).map(|l| l.split('\t').next().unwrap_or("")).collect();
+    assert_eq!(s_rows.len(), brand::BAND_H);
+    for (a, b) in s_rows.iter().zip(&still) {
+        assert_eq!(a.trim_end(), b.trim_end());
     }
 }

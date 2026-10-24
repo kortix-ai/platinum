@@ -22,8 +22,8 @@ const POLL: Duration = Duration::from_millis(250);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Creates in flight at once (the org's in-flight cap is 10 at the lowest tier).
 const SPAWN_CONCURRENCY: usize = 8;
-/// Box-side tmux socket (uid 1000), as attach uses it.
-const TMUX: &str = "tmux -S /tmp/tmux-1000/default";
+/// The held shells behind windows, as attach uses them (`ptxp hold`, as dev).
+const HOLD: &str = "runuser -u dev -- /usr/local/bin/ptxp hold";
 
 pub(super) struct Bench<'a> {
     pub ctx: &'a Ctx,
@@ -482,8 +482,8 @@ impl Bench<'_> {
 
     // ── the terminal ─────────────────────────────────────────────────────────
 
-    /// The terminal WebSocket to a shell in tmux (`attach`: connect →
-    /// first byte → shell), then `keys` keystrokes, each timed to its echo.
+    /// The terminal WebSocket to a held shell (`attach`: connect → first
+    /// byte → shell), then `keys` keystrokes, each timed to its echo.
     async fn attach_echo(&self, b: &DevBox) {
         self.sink.status(&format!("attaching to {}", b.name));
         let t0 = Instant::now();
@@ -506,7 +506,7 @@ impl Bench<'_> {
         // As attach starts a tab, minus the user's size; `READY-$((40+2))`
         // only reads READY-42 once the shell has run it, never in its echo.
         let init = format!(
-            "export TERM=xterm-256color; stty cols 120 rows 40 -echo 2>/dev/null; exec su - dev -c \"tmux -u new-session -A -s {session} \\; set -g status off\"\n"
+            "export TERM=xterm-256color; stty cols 120 rows 40 -echo 2>/dev/null; exec su - dev -c \"exec /usr/local/bin/ptxp hold {session} --cols 120 --rows 40\"\n"
         );
         let mut buf: Vec<u8> = Vec::new();
         let shell: anyhow::Result<()> = async {
@@ -573,7 +573,7 @@ impl Bench<'_> {
     }
 
     async fn kill_session(&self, b: &DevBox, session: &str) {
-        let _ = exec(self.ctx, b, &format!("{TMUX} kill-session -t {session} 2>/dev/null; true"), Duration::from_secs(15)).await;
+        let _ = exec(self.ctx, b, &format!("{HOLD} --kill {session} 2>/dev/null; true"), Duration::from_secs(15)).await;
     }
 
     // ── the link ─────────────────────────────────────────────────────────────

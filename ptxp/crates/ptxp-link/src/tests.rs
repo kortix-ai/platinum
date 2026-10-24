@@ -736,19 +736,32 @@ async fn the_box_reaches_this_computer_through_the_socket() {
     let boxdir = tempfile::tempdir().unwrap();
     let boxdir = std::fs::canonicalize(boxdir.path()).unwrap();
     let to = local::cp("mac:~/Projects/a.txt", boxdir.to_str().unwrap()).await.unwrap();
-    assert_eq!(to, boxdir.join("a.txt").display().to_string());
+    assert_eq!((to.path.as_str(), to.bytes), (boxdir.join("a.txt").to_str().unwrap(), 5));
     assert_eq!(std::fs::read(boxdir.join("a.txt")).unwrap(), b"hello");
     let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(boxdir.join("out.bin"), &big).unwrap();
     std::fs::set_permissions(boxdir.join("out.bin"), std::fs::Permissions::from_mode(0o751)).unwrap();
     let to = local::cp(boxdir.join("out.bin").to_str().unwrap(), "mac:~/Projects/").await.unwrap();
-    assert_eq!(to, format!("mac:{}", h.path.join("Projects/out.bin").display()));
+    assert_eq!((to.path.as_str(), to.bytes), ("mac:~/Projects/out.bin", 3_000_000), "the computer's path as a person reads it");
     assert!(std::fs::read(h.path.join("Projects/out.bin")).unwrap() == big);
     assert_eq!(std::fs::metadata(h.path.join("Projects/out.bin")).unwrap().permissions().mode() & 0o777, 0o751);
     // A folder destination without the slash keeps the name too.
     std::fs::write(boxdir.join("n.txt"), "n").unwrap();
     let to = local::cp(boxdir.join("n.txt").to_str().unwrap(), "mac:~/Projects").await.unwrap();
-    assert_eq!(to, format!("mac:{}", h.path.join("Projects/n.txt").display()));
+    assert_eq!(to.path, "mac:~/Projects/n.txt");
+    // Over a chunk: in chunks both ways, every byte, the mode kept, no part file left.
+    let huge: Vec<u8> = (0..(9u32 << 20)).map(|i| (i % 253) as u8).collect();
+    std::fs::write(boxdir.join("huge.bin"), &huge).unwrap();
+    let to = local::cp(boxdir.join("huge.bin").to_str().unwrap(), "mac:~/Projects/").await.unwrap();
+    assert_eq!((to.path.as_str(), to.bytes), ("mac:~/Projects/huge.bin", 9 << 20));
+    assert!(std::fs::read(h.path.join("Projects/huge.bin")).unwrap() == huge);
+    let back = boxdir.join("back");
+    std::fs::create_dir(&back).unwrap();
+    let to = local::cp("mac:~/Projects/huge.bin", back.to_str().unwrap()).await.unwrap();
+    assert_eq!(to.bytes, 9 << 20);
+    assert!(std::fs::read(back.join("huge.bin")).unwrap() == huge);
+    let left: Vec<_> = std::fs::read_dir(h.path.join("Projects")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("ptxp-part")).collect();
+    assert!(left.is_empty() && std::fs::read_dir(&back).unwrap().count() == 1);
     let e = local::cp("a", "b").await.unwrap_err();
     assert_eq!(e.downcast_ref::<ptxp_api::CliError>().unwrap().code, 2);
     let e = local::cp(boxdir.join("x.txt").to_str().unwrap(), "mac:~/secret/").await.unwrap_err().to_string();
@@ -987,7 +1000,7 @@ async fn real_proc_ports_and_specific_addresses() {
     let Some(ip) = ip else { return };
     let l = TcpListener::bind((ip, 0)).await.unwrap();
     let p = l.local_addr().unwrap().port();
-    assert!(super::ports::dial_addrs(p).contains(&std::net::IpAddr::V4(ip)));
+    assert!(super::ports::bound_addrs(p).contains(&std::net::IpAddr::V4(ip)));
     tokio::spawn(async move {
         let (mut s, _) = l.accept().await.unwrap();
         s.write_all(b"eth0").await.unwrap();
@@ -1158,4 +1171,34 @@ async fn the_endpoint_says_when_ports_forward() {
     }
     ch.abort();
     h.abort();
+}
+
+#[test]
+fn logins_link_settings_and_startup_files_are_never_reachable() {
+    let h = home();
+    for d in [".config/platinum", ".local/bin", ".ssh", "Projects/r/.git/hooks", "Desktop"] {
+        std::fs::create_dir_all(h.path.join(d)).unwrap();
+    }
+    std::fs::write(h.path.join(".config/platinum/credentials"), "k").unwrap();
+    std::fs::write(h.path.join(".zshrc"), "").unwrap();
+    let all = policy(&["~"], true, false);
+    // Reads: the operator key and the policy a box could rewrite.
+    for p in ["~/.config/platinum/credentials", "~/.config/platinum/link.json", "~/.ssh/id_ed25519"] {
+        assert!(denied(allowed_path(&all, p, false, &h.path)).contains("never shared"), "{p}");
+    }
+    // Writes: anything that runs here on its own.
+    for p in ["~/.config/platinum/link.json", "~/.local/bin/ptxp", "~/.zshrc", "~/Library/LaunchAgents/x.plist", "~/Projects/r/.git/hooks/pre-commit"] {
+        assert!(allowed_path(&all, p, true, &h.path).is_err(), "{p}");
+    }
+    assert!(denied(allowed_path(&all, "~/.zshrc", true, &h.path)).contains("runs code"));
+    // A symlink pointing at a protected file is the protected file.
+    symlink(h.path.join(".zshrc"), h.path.join("Projects/rc")).unwrap();
+    assert!(allowed_path(&all, "~/Projects/rc", true, &h.path).is_err());
+    assert!(allowed_path(&all, "~/.zshrc", false, &h.path).is_ok());
+    // The onboarding default writes only to Desktop and Downloads.
+    let d = LinkPolicy { write_files: vec!["~/Desktop".into(), "~/Downloads".into()], ..all.clone() };
+    assert!(allowed_path(&d, "~/Desktop/x.txt", true, &h.path).is_ok());
+    assert!(allowed_path(&d, "~/Downloads/new/x.txt", true, &h.path).is_ok());
+    assert!(denied(allowed_path(&d, "~/Projects/x.txt", true, &h.path)).contains("only to"));
+    assert!(allowed_path(&d, "~/Projects/a.txt", false, &h.path).is_ok());
 }

@@ -252,9 +252,9 @@ a="$(sh "$installer" --dump-field 80 5)"
 b="$(sh "$installer" --dump-field 80 5)"
 [ "$a" = "$b" ] || die "a frame is a pure function of (frame, width)"
 [ "$(printf '%s\n' "$a" | wc -l | tr -d ' ')" = 6 ] || die "the band is 6 rows"
-printf '%s\n' "$a" | sed -n 2p | cut -f1 | grep -q "██▀▀▀▀▄" || die "the mark is on row 1"
+sh "$installer" --dump-field 80 40 | sed -n 2p | cut -f1 | grep -q "██▀▀▀▀▄" || die "the mark is on row 1 once condensed"
 [ "$(sh "$installer" --dump-field 80 5)" != "$(sh "$installer" --dump-field 80 6)" ] || die "frames move"
-ok "field: deterministic, 6 rows, mark on row 1, animates"
+ok "field: the binary's band (brand::installer_frames), 6 rows, mark on row 1, animates"
 
 # ── other shells ─────────────────────────────────────────────────────────────
 for s in dash "bash --posix"; do
@@ -281,6 +281,19 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     fi
   ' > "$work/alpine" || die "alpine (busybox sh + wget)"
   ok "alpine: busybox sh, wget, musl target, file://$(grep -q http "$work/alpine" && echo ' and http')"
+fi
+
+# ── the real default base ────────────────────────────────────────────────────
+# PTXP_TEST_LIVE=1: the installer as users run it, no base and no GitHub
+# token: platinum.dev/ptxp/releases must serve the newest release.
+if [ "${PTXP_TEST_LIVE:-}" = 1 ]; then
+  fresh_home
+  env -u PTXP_DOWNLOAD_BASE -u PTXP_RELEASES_API -u GITHUB_TOKEN -u GH_TOKEN HOME="$HOME" sh "$installer" </dev/null 2>"$work/err" || die "the default base installs (platinum.dev/ptxp/releases)"
+  "$HOME/.local/bin/ptxp" --version </dev/null | grep -q '^ptxp ' || die "and the binary runs"
+  ok "the default base: platinum.dev/ptxp/releases, no token"
+else
+  printf 'ok %d - # SKIP the real default base (PTXP_TEST_LIVE=1)\n' "$((pass + 1))"
+  pass=$((pass + 1))
 fi
 
 printf '1..%d\n' "$pass"

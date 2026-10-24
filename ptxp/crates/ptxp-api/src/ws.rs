@@ -1,6 +1,10 @@
 //! WebSockets on the same rustls stack: the terminal and the link.
 //! TCP_NODELAY, no permessage-deflate (tungstenite never offers it), and one
-//! deadline for TCP + TLS + upgrade.
+//! deadline for TCP + TLS + upgrade. TCP is Happy Eyeballs (RFC 8305): the
+//! host's addresses raced, IPv6 first and IPv4 250 ms later, so a broken
+//! IPv6 route costs 250 ms, not the OS connect timeout (reqwest's hyper does
+//! the same for every API call; tungstenite's own connect tries addresses
+//! one after another).
 use super::{ApiError, Client, Result};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
@@ -24,12 +28,77 @@ pub async fn connect(url: &str, headers: &[(&str, &str)], timeout: Duration) -> 
         let value = http::HeaderValue::from_str(v).map_err(|_| ApiError::Invalid(format!("{w}: bad value for header {k}")))?;
         req.headers_mut().insert(name, value);
     }
-    let fut = tokio_tungstenite::connect_async_tls_with_config(req, None, true, None);
+    let fut = connect_request(req, None);
     match tokio::time::timeout(timeout, fut).await {
         Err(_) => Err(ApiError::Timeout(w)),
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(e)) => Err(upgrade_error(&w, e)),
     }
+}
+
+/// The stagger between address families (RFC 8305's recommended 250 ms).
+const FAMILY_STAGGER: Duration = Duration::from_millis(250);
+
+/// TCP to `host:port`, every resolved address raced: IPv6 and IPv4
+/// interleaved, the next one started [`FAMILY_STAGGER`] after the last (or
+/// at once when it failed); the first to connect wins. TCP_NODELAY on.
+pub async fn tcp_happy(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
+    let mut order = Vec::new();
+    let (mut a, mut b) = (v6.into_iter(), v4.into_iter());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => break,
+            (x, y) => order.extend(x.into_iter().chain(y)),
+        }
+    }
+    let mut pending = order.into_iter();
+    let mut tries = FuturesUnordered::new();
+    let mut last_err = std::io::Error::new(std::io::ErrorKind::NotFound, format!("{host}: no address"));
+    if let Some(first) = pending.next() {
+        tries.push(tokio::net::TcpStream::connect(first));
+    }
+    loop {
+        if tries.is_empty() && pending.len() == 0 {
+            return Err(last_err);
+        }
+        let next = tokio::time::sleep(FAMILY_STAGGER);
+        tokio::pin!(next);
+        tokio::select! {
+            Some(r) = tries.next(), if !tries.is_empty() => match r {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    return Ok(s);
+                }
+                Err(e) => {
+                    last_err = e;
+                    // A failure starts the next address at once.
+                    if let Some(a) = pending.next() {
+                        tries.push(tokio::net::TcpStream::connect(a));
+                    }
+                }
+            },
+            _ = &mut next, if pending.len() > 0 => {
+                if let Some(a) = pending.next() {
+                    tries.push(tokio::net::TcpStream::connect(a));
+                }
+            }
+        }
+    }
+}
+
+/// The upgrade for `req` over a [`tcp_happy`] connection (TLS for `wss`).
+pub async fn connect_request(
+    req: http::Request<()>,
+    config: Option<tungstenite::protocol::WebSocketConfig>,
+) -> std::result::Result<(Ws, tungstenite::handshake::client::Response), tungstenite::Error> {
+    let uri = req.uri();
+    let host = uri.host().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let tcp = tcp_happy(&host, port).await.map_err(tungstenite::Error::Io)?;
+    tokio_tungstenite::client_async_tls_with_config(req, tcp, config, None).await
 }
 
 /// [`connect`] with the client's bearer, only to an origin the client may
@@ -99,6 +168,19 @@ fn upgrade_error(w: &str, e: tungstenite::Error) -> ApiError {
 mod tests {
     use super::*;
     use crate::Secret;
+
+    /// An address that never answers (a blackholed IPv6 route) costs the
+    /// stagger, not the connect timeout.
+    #[tokio::test]
+    async fn a_dead_address_loses_the_race() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        // `localhost` resolves to ::1 and 127.0.0.1 here; only v4 listens.
+        let t = std::time::Instant::now();
+        let s = tcp_happy("localhost", port).await.unwrap();
+        assert!(s.peer_addr().unwrap().is_ipv4());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
 
     #[tokio::test]
     async fn refuses_foreign_origins() {

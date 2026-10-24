@@ -12,6 +12,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 const READ_BUF: usize = 64 * 1024;
+/// A ping this often keeps a quiet tunnel (a dev server's idle WebSocket)
+/// from being idled out by the preview edge, as `/ports` and `/link` do.
+pub(crate) const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub(crate) async fn pump<S>(ws: WebSocketStream<S>, tcp: TcpStream)
 where
@@ -25,8 +28,15 @@ where
         // TCP → WebSocket. Ok(()) once EOF was passed on.
         let up = async {
             let mut buf = vec![0u8; READ_BUF];
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
             loop {
-                let n = tr.read(&mut buf).await.map_err(drop)?;
+                let n = tokio::select! {
+                    n = tr.read(&mut buf) => n.map_err(drop)?,
+                    _ = tick.tick() => {
+                        wtx.send(Message::Ping(Vec::new().into())).await.map_err(drop)?;
+                        continue;
+                    }
+                };
                 if n == 0 {
                     wtx.send(Message::Binary(Vec::new().into())).await.map_err(drop)?;
                     return Ok::<_, ()>(());

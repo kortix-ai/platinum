@@ -219,8 +219,9 @@ pub async fn loopback(dash: &str, org: Option<&str>, timeout: Duration, sink: &d
     let state = util::rand_hex(16);
     let callback = format!("http://127.0.0.1:{port}/callback");
     let url = cli_auth_url(dash, &callback, &state, &util::hostname(), org);
-    sink.status(&format!("opening {dash}/cli-auth to authorize"));
-    sink.step(Step::new(Status::Info, format!("if your browser did not open, visit {url}")));
+    sink.status("waiting for you to authorize in the browser");
+    // The fallback for no browser, SSH and headless use: the whole link.
+    sink.link("if your browser did not open, open this link:", &url);
     if open {
         open_browser(&url);
     }
@@ -474,6 +475,9 @@ mod tests {
             }
             fn step(&self, s: Step) {
                 self.0.lock().unwrap().push(s.label);
+            }
+            fn link(&self, _: &str, url: &str) {
+                self.0.lock().unwrap().push(format!("visit {url}"));
             }
         }
         let spy = Spy(Default::default());

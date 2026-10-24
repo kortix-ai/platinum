@@ -23,9 +23,10 @@ pub use reqwest::Method;
 pub use serde_json::Value;
 
 pub use client::{pinnable_origin, Call, Client, Ctx};
-pub use error::{ApiError, CliError};
+pub use error::{ApiError, CliError, Reported};
 
 pub mod auth;
+pub mod billing;
 pub mod boxes;
 pub mod cache;
 mod client;
@@ -93,6 +94,15 @@ pub mod spec {
         std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "main".into())
     }
 
+    /// `8 cpu · 16 GB`: the one way a size is written, everywhere.
+    pub fn size_text(cpu: u32, ram_mb: u32) -> String {
+        if ram_mb.is_multiple_of(1024) {
+            format!("{cpu} cpu · {} GB", ram_mb / 1024)
+        } else {
+            format!("{cpu} cpu · {:.1} GB", ram_mb as f64 / 1024.0)
+        }
+    }
+
     /// `box-<name>`.
     pub fn sandbox_name(box_name: &str) -> String {
         format!("{BOX_PREFIX}{box_name}")
@@ -132,6 +142,10 @@ pub mod paths {
     }
     pub fn link_log(box_name: &str) -> PathBuf {
         config_dir().join(format!("link-{box_name}.log"))
+    }
+    /// The ports the link forwards here (`{"<box port>": <local port>}`), for `ptxp status`.
+    pub fn link_ports(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.ports"))
     }
     /// The link's terminal endpoint while its daemon runs: `{"port","token"}`, 0600.
     pub fn link_term(box_name: &str) -> PathBuf {

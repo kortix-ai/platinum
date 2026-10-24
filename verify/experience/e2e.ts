@@ -220,6 +220,12 @@ async function shLong(id: string, script: string, timeoutMs = 15 * 60_000): Prom
   }
 }
 
+/** A command as root that keeps running (a managed process: an exec's children are reaped). */
+async function spawnOn(id: string, script: string): Promise<void> {
+  await api('POST', `/v1/sandboxes/${id}/processes`, { body: { cmd: ['sh', '-c', `${script} < /dev/null > /dev/null 2>&1; sleep 1`], timeout_ms: 60_000 }, tries: 2 });
+  await sleep(1500);
+}
+
 // ── the binary ───────────────────────────────────────────────────────────────
 
 interface Run { code: number; stdout: string; stderr: string; ms: number; firstMs: number | null; json: any }
@@ -484,7 +490,8 @@ async function r1Onboard(): Promise<void> {
   await check('R1', 'shell hook installed in the fixture ~/.zshrc', async () => {
     const rc = readFileSync(join(fx.home, '.zshrc'), 'utf8');
     const st = await ptxp(['hook', 'status'], { token: null });
-    return { ok: rc.includes('# >>> platinum experience >>>') && rc.includes('# <<< platinum experience <<<') && rc.trimEnd().endsWith('# <<< platinum experience <<<'), detail: `hook status: ${tail(st)}` };
+    // At the top: a window going to the box skips the local init below it.
+    return { ok: rc.startsWith('# >>> platinum experience >>>') && rc.includes('# <<< platinum experience <<<') && rc.includes('--cwd "$PWD"'), detail: `hook status: ${tail(st)}` };
   });
   await check('R1', 'link policy recorded (files ~, write, no exec)', async () => {
     const p = JSON.parse(readFileSync(join(fx.home, '.config/platinum/link.json'), 'utf8'));
@@ -546,13 +553,18 @@ async function r2Kinds(): Promise<void> {
     return { ok: !moved.length, detail: moved.join(', ') };
   });
   await check('R2', 'ptxp doctor: every check passes', async () => {
+    // The login CLIs onboarding installs in the background: done first.
+    await until(async () => !(await sh(b.id, 'test -e /tmp/ptxp-clis.running && echo busy')).stdout.includes('busy'), 300_000, 2000);
     const r = await ptxp(['doctor', BOX, '-o', 'json'], { timeoutMs: 180_000 });
     const checks: any[] = Array.isArray(r.json) ? r.json : r.json?.checks ?? [];
     // The fixture's credentials are fake: the checks that ask the provider
-    // (gh auth status, aws sts) are rejected by it, which proves the login
-    // moved and was used. Only those may fail; the exit code then is 1.
-    // R2 runs before any link: "your computer" and "ports" say so (R9 proves them).
-    const rejected = new Set(['github', 'aws', ...(daemon ? [] : ['your computer', 'ports'])]);
+    // (gh auth status, aws sts, codex login status) are rejected by it, which
+    // proves the login moved and was used: they must fail with the provider's
+    // own answer, never "not installed". Only those may fail; the exit code then is 1.
+    // R2 runs before any link: "Your computer" and "Ports" say so (R9 proves them).
+    const rejected = new Set(['Claude Code', 'GitHub', 'AWS', 'Codex', 'npm', 'Google Cloud', 'Supabase', ...(daemon ? [] : ['Your computer', 'Ports'])]);
+    const missing = checks.filter((c) => !c.ok && /not installed|no answer/.test(String(c.detail)));
+    if (missing.length) return { ok: false, detail: missing.map((c) => `${c.check}: ${c.detail}`).join('; ') };
     const bad = checks.filter((c) => !c.ok && !rejected.has(c.check)).map((c) => `${c.check}: ${c.detail}`);
     const expected = checks.length > 0 && checks.every((c) => c.ok || rejected.has(c.check));
     return { ok: (r.code === 0 || (r.code === 1 && expected)) && checks.length > 0 && !bad.length, detail: bad.length ? bad.join('; ') : `${checks.length} checks · exit ${r.code} ${r.code ? tail(r) : ''}` };
@@ -677,13 +689,22 @@ async function r8Attach(): Promise<void> {
   ran.add('attach');
   emit('R8', 'no alternate screen (native scrollback)', !/\x1b\[\?(1049|1047|47)h/.test(t.raw), '');
 
-  // Live resize: the PTY grows; tmux and stty must follow without injected bytes.
+  // Native scrollback: a burst arrives whole, every line in order (tmux dropped
+  // frames: seq 1 3000 left ~300 lines locally).
+  const sb0 = t.raw.length;
+  t.send('seq 1 5000; echo SEQ-$((1+1))-DONE\r');
+  const seqMs = await t.waitFor('SEQ-2-DONE', 30_000, sb0);
+  const got = t.text(sb0).split('\n').map((l) => l.trim()).filter((l) => /^\d+$/.test(l)).map(Number);
+  const contiguous = got.length === 5000 && got.every((n, i) => n === i + 1);
+  emit('R8', 'seq 1 5000 lands as 5000 contiguous lines (native scrollback)', seqMs !== null && contiguous, `${got.length} lines${contiguous ? '' : `, first gap after ${got.findIndex((n, i) => n !== i + 1)}`}`, seqMs ?? 0);
+
+  // Live resize: the PTY grows; the session follows (SIGWINCH), no injected bytes.
   const s0 = t.raw.length;
+  const tr = performance.now();
   t.ctl('resize 30 100');
-  const resizeMs = await until(async () => /100x30/.test((await sh(b.id, `tmux -S /tmp/tmux-1000/default display -p -t tab-${tab} '#{window_width}x#{window_height}'`, 10_000)).stdout), 8000, 150);
-  t.send('stty size\r');
-  const stty = await t.waitFor('30 100', 5000, s0);
-  emit('R8', 'live resize reaches tmux and the PTY', resizeMs !== null && stty !== null, `tmux ${resizeMs === null ? 'unchanged' : fmtMs(resizeMs)} · stty ${stty === null ? 'unchanged' : 'ok'}`, resizeMs ?? 0);
+  // Asked again until the debounced resize (an exec) has landed.
+  const stty = await until(async () => { const from = t.raw.length; t.send('stty size\r'); return (await t.waitFor('30 100', 400, from)) !== null; }, 8000, 0);
+  emit('R8', 'live resize reaches the session PTY', stty !== null, stty === null ? `unchanged: ${t.text(s0).slice(-80)}` : '', stty === null ? 0 : performance.now() - tr);
 
   // Keystroke echo: one frame per keystroke, timed to its echo.
   const echo: number[] = [];
@@ -707,8 +728,8 @@ async function r8Attach(): Promise<void> {
   await sleep(300);
   t.ctl('kill');
   await t.exit;
-  const alive = await sh(b.id, `tmux -S /tmp/tmux-1000/default has-session -t tab-${tab} && echo alive`);
-  emit('R8', 'a dropped connection leaves the session running', alive.stdout.includes('alive'), '');
+  const alive = await sh(b.id, `runuser -u dev -- /usr/local/bin/ptxp hold --has tab-${tab}`);
+  emit('R8', 'a dropped connection leaves the session running', alive.stdout.includes('yes'), '');
   const t2 = new Term(['attach', BOX, '--tab', tab], 30, 100);
   t2.send('echo TAB=$E2E_TAB\r');
   const back = await t2.waitFor(`TAB=keep-${ID}`, 20_000);
@@ -716,8 +737,17 @@ async function r8Attach(): Promise<void> {
   // The window closes (SIGHUP): the session ends with it (no --keep).
   t2.ctl('hup');
   await Promise.race([t2.exit, sleep(10_000)]);
-  const gone = await until(async () => !(await sh(b.id, `tmux -S /tmp/tmux-1000/default has-session -t tab-${tab} 2>/dev/null && echo alive`)).stdout.includes('alive'), 10_000, 500);
+  const gone = await until(async () => (await sh(b.id, `runuser -u dev -- /usr/local/bin/ptxp hold --has tab-${tab}`)).stdout.includes('no'), 10_000, 500);
   emit('R8', 'closing the window ends its session', gone !== null, '');
+
+  // A new window opens where the last one was (the hook passes $PWD): ~/x/y → /work/x/y.
+  const here = join(FIX!.home, 'Projects');
+  const t3 = new Term(['attach', BOX, '--cwd', here]);
+  t3.send('echo AT=$PWD\r');
+  const at = await t3.waitFor('AT=/work/Projects', 20_000);
+  emit('R26', 'a window opens in the box path of the directory it was opened in', at !== null, at === null ? t3.text().slice(-200) : '', at ?? 0);
+  t3.ctl('hup');
+  await Promise.race([t3.exit, sleep(10_000)]);
 }
 
 async function startDaemon(): Promise<boolean> {
@@ -835,7 +865,8 @@ async function r10Local(): Promise<void> {
 async function r18Resize(): Promise<void> {
   const b0 = await mustBox(BOX);
   const tmuxTab = `tab-e2e${ID}r`;
-  await sh(b0.id, dev(`tmux new-session -d -s ${tmuxTab} 2>/dev/null; true`));
+  // A held session open before the restart (a detached one, as a window that is open).
+  await spawnOn(b0.id, `runuser -l dev -c '/usr/local/bin/ptxp hold ${tmuxTab} --spawn --dir /work'`);
   const r = await ptxp(['resize', BOX, '--cpu', '4', '--ram', '8g', '--yes'], { timeoutMs: 10 * 60_000 });
   emit('R18', 'ptxp resize 2c/4g → 4c/8g', r.code === 0, r.code ? tail(r) : '', r.ms);
   emit('R5', 'resize completes', r.code === 0, '', r.ms);
@@ -851,9 +882,9 @@ async function r18Resize(): Promise<void> {
     emit('R5', 'resize keeps files and home', ok, '');
     return { ok, detail: x.code ? x.stderr.slice(0, 120) : '' };
   });
-  await check('R18', 'tmux sessions restored', async () => {
-    const x = await sh(b.id, `tmux -S /tmp/tmux-1000/default has-session -t ${tmuxTab} && echo alive`);
-    return { ok: x.stdout.includes('alive'), detail: x.stdout.includes('alive') ? '' : 'the session is gone after the restart' };
+  await check('R18', 'terminal sessions restored', async () => {
+    const x = await sh(b.id, `runuser -u dev -- /usr/local/bin/ptxp hold --has ${tmuxTab}`);
+    return { ok: x.stdout.includes('yes'), detail: x.stdout.includes('yes') ? '' : 'the session is gone after the restart' };
   });
   if (!daemon) return;
   const linkMs = await until(async () => (await sh(b.id, dev('ptxp local info -o json'), 15_000)).code === 0, 120_000, 1000);
@@ -917,6 +948,16 @@ async function r5Fork(): Promise<void> {
   await check('R4', 'the login works on the other box (same gh token)', async () => {
     const x = await sh(f.id, dev('gh auth token'));
     return { ok: x.stdout.trim() === FIX!.ghToken, detail: x.code ? x.stderr.slice(0, 120) : '' };
+  });
+  // A login done on one box (not one moved at onboarding) is used on the other:
+  // npm reads the token box A just wrote into ~/.npmrc.
+  await check('R4', 'a login done on one box is used on the other', async () => {
+    const tok = `npm_e2e${nonce}`;
+    await sh(a0.id, dev(`npm config set //registry.e2e.invalid/:_authToken ${tok} && sync`));
+    // `npm config get` prints "(protected)" for a token: the file, as npm reads it.
+    const got = await until(async () => (await sh(f.id, dev('cat ~/.npmrc'), 10_000)).stdout.includes(`_authToken=${tok}`), nodeShare ? 15_000 : 180_000, 500);
+    await sh(a0.id, dev('npm config delete //registry.e2e.invalid/:_authToken')).catch(() => {});
+    return { ok: got !== null, detail: got === null ? 'box B never saw the login box A wrote' : `${fmtMs(got)} after the write` };
   });
   await sh(a0.id, `rm -f /home/dev/.pt/e2e-r4-${nonce}`).catch(() => {});
 }

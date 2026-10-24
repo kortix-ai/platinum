@@ -5,13 +5,17 @@
 //! straight to fd 1. The platform side ([`Remote`]) and the terminal side
 //! ([`Term`]) are traits and channels so the tests drive a real WebSocket.
 //!
+//! The box side is a held shell ([`crate::hold`]): the bytes after its
+//! [`crate::READY`] marker are counted, so a reconnect resumes the stream at
+//! the byte it lost, and [`crate::hold::END`] says the shell ended.
+//!
 //! Lessons kept from attach.ts: close 1000 is the shell exiting; a cached box
 //! that never connected is looked up once and woken; any other drop comes back
 //! to the same session (300 ms × n, cap 5 s, 30 tries), waking a box that went
 //! to sleep; SIGHUP ends the session unless `--keep`.
 
 use crate::reveal::Reveal;
-use crate::{has_session_script, init_line_via, kill_script, raw, resize_script, AttachOpts, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
+use crate::{has_session_script, init_line_via, kill_script, raw, resize_script, AttachOpts, ENDED_AT_ONCE, EXIT_SHELL_ENDED, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
 use futures_util::{SinkExt, StreamExt};
 use ptxp_api::boxes::DevBox;
 use ptxp_api::ws::{Message, Ws};
@@ -201,9 +205,9 @@ pub struct Timings {
     pub connect_ms: Option<u64>,
     /// The first byte from the box.
     pub first_byte_ms: Option<u64>,
-    /// The marker: tmux is starting, output and keys flow.
+    /// The marker: the session is attached, output and keys flow.
     pub ready_ms: Option<u64>,
-    /// The first output after the marker (tmux drawing).
+    /// The first output after the marker (the prompt drawing).
     pub drawn_ms: Option<u64>,
     /// Lookups (and wakes) of the box.
     pub lookups: u32,
@@ -287,6 +291,11 @@ pub(crate) async fn run_timed<R: Remote>(
         slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
         slow_shown: false,
         echo_at: None,
+        stream: None,
+        typed: false,
+        ready_at: None,
+        ended: false,
+        size_seen: None,
     };
     let r = s.run().await;
     // Raw mode off before the caller prints anything (the error, the shell).
@@ -294,8 +303,9 @@ pub(crate) async fn run_timed<R: Remote>(
     (r, s.times)
 }
 
-/// A new window that is still blank after this says what it is waiting for.
-const SLOW: Duration = Duration::from_secs(1);
+/// A new window that is still blank after this says what it is waiting for
+/// (one faint line the first output clears).
+const SLOW: Duration = Duration::from_millis(250);
 
 struct Session<'a, R: Remote> {
     remote: &'a R,
@@ -316,6 +326,18 @@ struct Session<'a, R: Remote> {
     /// The keystroke whose echo is awaited (one at a time: typing faster
     /// than the round trip samples every other key).
     echo_at: Option<Instant>,
+    /// Where the session's stream is, once a marker named it: the offset a
+    /// reconnect resumes at.
+    stream: Option<u64>,
+    /// The user sent something (a session that ends untouched right away is
+    /// a broken box shell, not the user's exit).
+    typed: bool,
+    /// The first connection's marker.
+    ready_at: Option<Instant>,
+    /// The holder said the shell ended.
+    ended: bool,
+    /// The box's cpu/ram when the last connection opened.
+    size_seen: Option<(u32, u32)>,
 }
 
 impl<R: Remote> Session<'_, R> {
@@ -339,8 +361,22 @@ impl<R: Remote> Session<'_, R> {
     }
 
     fn slow(&mut self) {
-        self.slow_note(&format!("connecting to {}…", self.b.name));
+        self.slow_note(&format!("⬡ {}…", self.b.name));
     }
+
+    /// The shell ended: 0, or [`EXIT_SHELL_ENDED`] when it ended at once
+    /// in a window the hook opened and the user never touched (the hook then
+    /// stays local instead of closing every new window).
+    fn shell_ended(&mut self) -> anyhow::Result<i32> {
+        let at_once = self.ready_at.is_some_and(|t| t.elapsed() < ENDED_AT_ONCE);
+        if self.opts.from_hook && !self.typed && at_once {
+            self.note(&format!("ptxp: the shell on {} exited at once, staying local (ptxp doctor {})", self.b.name, self.b.name));
+            return Ok(EXIT_SHELL_ENDED);
+        }
+        Ok(0)
+    }
+
+
 
     /// One status line while the window is blank; the first output clears it.
     fn slow_note(&mut self, s: &str) {
@@ -451,6 +487,7 @@ impl<R: Remote> Session<'_, R> {
                 if self.term.tty && d.contains(&CTRL_C) {
                     return Some(self.give_up(ever_ready));
                 }
+                self.typed = true;
                 if self.held.len() + d.len() <= HOLD_INPUT_MAX {
                     self.held.extend_from_slice(&d);
                 }
@@ -501,7 +538,9 @@ impl<R: Remote> Session<'_, R> {
             self.times.link = true;
         }
         self.echo_at = None;
-        if ws.send(Message::Text(init_line_via(self.session, size.0, size.1, link).into())).await.is_err() {
+        let asked = self.stream;
+        let init = init_line_via(self.session, size.0, size.1, link, self.opts.dir.as_deref(), asked);
+        if !send(&mut ws, Message::Text(init.into()), self.tune.dead).await {
             return End::Dropped;
         }
         let mut reveal = Reveal::new();
@@ -518,7 +557,7 @@ impl<R: Remote> Session<'_, R> {
         let mut last_rx = Instant::now();
         let mut pong_seen = false;
         let mut idle_at = self.stdin_ended.then(|| tokio::time::Instant::now() + tune.idle);
-        // tmux's last words: `[exited]`, `[detached (from session …)]`, `[server exited]`.
+        // The last output (a box running tmux itself: `[exited]`, `[detached …]`).
         let mut tail: Vec<u8> = Vec::new();
 
         macro_rules! ready {
@@ -527,13 +566,23 @@ impl<R: Remote> Session<'_, R> {
                 *attempt = 0;
                 $self.slow_at = None;
                 $self.times.ready_ms.get_or_insert($self.ms());
+                $self.ready_at.get_or_insert_with(Instant::now);
+                $self.stream = reveal.offset();
+                let seen = $self.size_seen.replace((b.cpu, b.ram_mb));
+                // Asked to resume, got a new session: the box restarted under us.
+                if let (Some(a), Some(got)) = (asked, $self.stream) {
+                    if got < a {
+                        let why = if seen.is_some_and(|z| z != (b.cpu, b.ram_mb)) { format!(" (resized to {})", ptxp_api::spec::size_text(b.cpu, b.ram_mb)) } else { String::new() };
+                        $self.note(&format!("{} restarted{why}: running processes stopped; /work and your home are kept", b.name));
+                    }
+                }
                 if !$self.held.is_empty() {
                     let keys = Bytes::from(std::mem::take(&mut $self.held));
-                    if ws.send(Message::Binary(keys)).await.is_err() {
+                    if !send(&mut ws, Message::Binary(keys), $self.tune.dead).await {
                         return End::Dropped;
                     }
                 }
-                // A resize while tmux was starting (the first one rides on the first output).
+                // A resize while the session was starting (the first one rides on the first output).
                 want = ($self.term.size)();
                 if want != applied {
                     resize_at = Some(tokio::time::Instant::now());
@@ -572,6 +621,16 @@ impl<R: Remote> Session<'_, R> {
                         }
                         o
                     };
+                    let shown = shown.map(|mut o| {
+                        if let Some(i) = crate::reveal::find(&o, crate::hold::END) {
+                            o.drain(i..i + crate::hold::END.len());
+                            self.ended = true;
+                        }
+                        if let Some(st) = self.stream.as_mut() {
+                            *st += o.len() as u64;
+                        }
+                        o
+                    });
                     if let Some(o) = shown {
                         if !o.is_empty() {
                             if !drawn {
@@ -593,13 +652,15 @@ impl<R: Remote> Session<'_, R> {
                     Some(Input::Data(d)) => {
                         if reveal.is_open() {
                             let key = d.len() <= ECHO_KEY_MAX;
-                            if ws.send(Message::Binary(d)).await.is_err() {
+                            self.typed = true;
+                            if !send(&mut ws, Message::Binary(d), self.tune.dead).await {
                                 return End::Dropped;
                             }
                             if key && self.echo_at.is_none() {
                                 self.echo_at = Some(Instant::now());
                             }
                         } else if self.held.len() + d.len() <= HOLD_INPUT_MAX {
+                            self.typed = true;
                             self.held.extend_from_slice(&d);
                         }
                     }
@@ -612,7 +673,7 @@ impl<R: Remote> Session<'_, R> {
                         self.stdin_ended = true;
                         let eot = Bytes::from_static(&[0x04]);
                         if reveal.is_open() {
-                            let _ = ws.send(Message::Binary(eot)).await;
+                            let _ = send(&mut ws, Message::Binary(eot), self.tune.dead).await;
                         } else {
                             self.held.push(0x04);
                         }
@@ -658,7 +719,7 @@ impl<R: Remote> Session<'_, R> {
                     if last_rx.elapsed() > dead {
                         return End::Dropped;
                     }
-                    if ws.send(Message::Ping(Bytes::new())).await.is_err() {
+                    if !send(&mut ws, Message::Ping(Bytes::new()), self.tune.dead).await {
                         return End::Dropped;
                     }
                 }
@@ -671,23 +732,26 @@ impl<R: Remote> Session<'_, R> {
     }
 
     async fn closed(&mut self, code: u16, reason: &str, reveal: &Reveal, tail: &[u8]) -> End {
+        if self.ended {
+            return End::Done(self.shell_ended());
+        }
         match code {
             1000 => {
                 if !reveal.is_open() {
-                    // The shell exited before tmux started (no dev, no tmux): show why.
-                    return End::Done(Err(CliError::new(format!("the shell on {} exited before tmux started", self.b.name))
-                        .hint(format!("ptxp doctor {}", self.b.name))
+                    // The shell exited before the session started (no dev, an old ptxp): show why.
+                    return End::Done(Err(CliError::new(format!("the shell on {} exited before the session started", self.b.name))
+                        .hint(format!("ptxp up {}, then ptxp doctor {}", self.b.name, self.b.name))
                         .into()));
                 }
                 let said = |w: &[u8]| crate::reveal::find(tail, w).is_some();
                 if said(b"[exited]") || said(b"[detached") || said(b"[server exited]") || said(b"[terminated]") {
-                    return End::Done(Ok(0));
+                    return End::Done(self.shell_ended());
                 }
-                // 1000 without tmux's last words: the API lost the box, or the
+                // 1000 without the holder's end: the API lost the box, or the
                 // shell really ended. One exec tells.
                 match self.remote.exec(&self.b, has_session_script(self.session)).await {
                     Some(o) if o.trim() == "yes" => End::Dropped,
-                    _ => End::Done(Ok(0)),
+                    _ => End::Done(self.shell_ended()),
                 }
             }
             // Policy (forbidden, no terminal for this runtime): retrying will not help.
@@ -704,6 +768,13 @@ fn fatal(e: &ApiError, b: &DevBox) -> Option<anyhow::Error> {
         403 => Some(CliError::new(format!("this key may not open a terminal on {}: {e}", b.name)).hint("ptxp login").into()),
         _ => None,
     }
+}
+
+/// Send, or give up on a connection that cannot take it (a dead TCP
+/// connection holds a large write for minutes: the dead check, Ctrl-C and
+/// SIGHUP must keep running).
+async fn send(ws: &mut Ws, m: Message, dead: Duration) -> bool {
+    matches!(tokio::time::timeout(dead, ws.send(m)).await, Ok(Ok(())))
 }
 
 /// A close frame, never waiting long on a dead connection.

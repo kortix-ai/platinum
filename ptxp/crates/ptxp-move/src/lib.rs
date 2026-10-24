@@ -19,6 +19,7 @@ pub use repos::RepoPlan;
 
 pub mod agents;
 pub mod collect;
+pub mod envclass;
 pub mod home;
 pub mod kinds;
 pub mod manifest;

@@ -168,7 +168,9 @@ impl Agent {
                 if ptx.receiver_count() <= 1 {
                     continue;
                 }
-                let now = r2();
+                // Off the runtime's workers: a slow read never stalls a tunnel.
+                let r3 = r2.clone();
+                let Ok(now) = tokio::task::spawn_blocking(move || r3()).await else { continue };
                 ptx.send_if_modified(|cur| {
                     if *cur != now {
                         *cur = now;
@@ -242,14 +244,25 @@ pub(crate) fn parse_head(buf: &[u8]) -> Option<(Head, usize)> {
 }
 
 /// Constant time in the secret's length; whitespace around either is ignored.
+/// `got` is the secret in `secret_file`, or any in the `secrets/` folder
+/// beside it (one per linked computer). Each compared in constant time.
 pub(crate) fn secret_ok(got: Option<&str>, secret_file: &Path) -> bool {
-    let Ok(want) = std::fs::read(secret_file) else { return false };
-    let want = want.trim_ascii();
     let got = got.unwrap_or("").trim().as_bytes();
-    if want.is_empty() || got.len() != want.len() {
+    if got.is_empty() {
         return false;
     }
-    got.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    let same = |want: &[u8]| {
+        let want = want.trim_ascii();
+        !want.is_empty() && got.len() == want.len() && got.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    };
+    let mut ok = std::fs::read(secret_file).is_ok_and(|w| same(&w));
+    if let Some(dir) = secret_file.parent().map(|d| d.join("secrets")) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            // Every file is read and compared: no early exit to time.
+            ok |= std::fs::read(e.path()).is_ok_and(|w| same(&w));
+        }
+    }
+    ok
 }
 
 pub(crate) async fn reply(mut sock: TcpStream, status: &str, body: &str) {
@@ -331,10 +344,18 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
     }
 }
 
+/// Loopback first (almost every server answers there): the listener table
+/// is read only when both refuse.
 async fn dial(port: u16) -> Option<TcpStream> {
-    for ip in ports::dial_addrs(port) {
-        let at = SocketAddr::new(ip, port);
-        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(at)).await {
+    let try_at = |ip: std::net::IpAddr| async move { tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(SocketAddr::new(ip, port))).await.ok()?.ok() };
+    for ip in ports::LOOPBACK {
+        if let Some(s) = try_at(ip).await {
+            return Some(s);
+        }
+    }
+    let more = tokio::task::spawn_blocking(move || ports::bound_addrs(port)).await.unwrap_or_default();
+    for ip in more {
+        if let Some(s) = try_at(ip).await {
             return Some(s);
         }
     }

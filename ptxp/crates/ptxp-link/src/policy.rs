@@ -125,5 +125,48 @@ pub fn allowed_path(policy: &LinkPolicy, p: &str, for_write: bool, home: &Path) 
     if !roots.iter().any(|r| real.starts_with(r)) {
         return Err(LinkError::Denied(format!("{p} is outside what boxes may reach ({})", policy.files.join(", "))));
     }
+    if let Some(why) = protected(&real, for_write, home) {
+        return Err(LinkError::Denied(format!("{p}: {why}; no policy allows it")));
+    }
+    if for_write && !policy.write_files.is_empty() {
+        let w: Vec<PathBuf> = policy.write_files.iter().filter_map(|r| resolve(&expand(r, home)).ok()).collect();
+        if !w.iter().any(|r| real.starts_with(r)) {
+            let to = policy.write_files.join(", ");
+            return Err(LinkError::Denied(format!("boxes may write only to {to} here (ptxp link --allow-write)")));
+        }
+    }
     Ok(real)
+}
+
+/// Never reachable from a box, whatever link.json says. Reads: this
+/// computer's Platinum login (an operator key, wider than the box's) and
+/// the link files a box could rewrite to lift its own limits; ssh keys.
+/// Writes, in addition: anything that runs or authenticates on its own (shell
+/// startup, login items, `~/.local/bin` and this binary, git config and
+/// hooks), which would make `exec: false` meaningless.
+fn protected(real: &Path, for_write: bool, home: &Path) -> Option<&'static str> {
+    let canon = |p: PathBuf| resolve(&p).unwrap_or(p);
+    let h = canon(home.to_path_buf());
+    let mut secret = vec![h.join(".config/platinum"), h.join(".ssh"), h.join("Library/Keychains")];
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        secret.push(canon(PathBuf::from(x).join("platinum")));
+    }
+    secret.push(canon(ptxp_api::paths::config_dir()));
+    if secret.iter().any(|d| real.starts_with(d)) {
+        return Some("this computer's logins and link settings are never shared with boxes");
+    }
+    if !for_write {
+        return None;
+    }
+    const RUNS: &[&str] = &[
+        ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login",
+        ".bash_logout", ".profile", ".config/fish", ".oh-my-zsh", ".local/bin", "Library/LaunchAgents",
+        "Library/LaunchDaemons", ".config/autostart", ".gitconfig", ".config/git", ".npmrc", ".config/environment.d",
+    ];
+    let mut runs: Vec<PathBuf> = RUNS.iter().map(|r| h.join(r)).collect();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        runs.push(canon(dir));
+    }
+    let git = real.components().any(|c| c.as_os_str() == ".git");
+    (git || runs.iter().any(|d| real.starts_with(d))).then_some("a file that runs code on this computer")
 }

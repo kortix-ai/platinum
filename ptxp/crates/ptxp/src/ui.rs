@@ -61,6 +61,10 @@ pub struct Tk {
 }
 
 impl Tk {
+    /// A stopwatch that draws nothing.
+    pub fn none() -> Tk {
+        Tk { task: None, t0: Instant::now() }
+    }
     pub fn set(&self, s: &str) {
         if let Some(t) = &self.task {
             t.set(s);
@@ -117,9 +121,10 @@ impl Sink for Tk {
 
 /// The first line of an error, for a task's detail.
 pub fn short(e: &anyhow::Error) -> String {
-    let s = match e.downcast_ref::<ptxp_api::CliError>() {
-        Some(c) => c.message.clone(),
-        None => format!("{e:#}"),
+    let s = match (e.downcast_ref::<ptxp_api::CliError>(), e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>())) {
+        (Some(c), _) => c.message.clone(),
+        (None, Some(a)) => a.human(),
+        _ => format!("{e:#}"),
     };
-    ptxp_ui::truncate(s.lines().next().unwrap_or(""), 90)
+    s.lines().next().unwrap_or("").to_string()
 }

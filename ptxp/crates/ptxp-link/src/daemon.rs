@@ -9,7 +9,7 @@
 use super::answer::{self, PortMap};
 use super::protocol::{
     parse_heartbeat, ws_config, Request, Response, AGENT_LOG, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_LIMIT_MS, PREVIEW_TOKEN_HEADER, SECRET_HEADER,
-    SECRET_PATH, SECRET_PROTOCOL,
+    SECRETS_DIR, SECRET_PATH, SECRET_PROTOCOL,
 };
 use super::{clock, policy, tunnel, LinkPolicy};
 use futures_util::{SinkExt, StreamExt};
@@ -97,6 +97,12 @@ impl Pidlock {
         let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         for _ in 0..8 {
             if flock(&f, libc::LOCK_EX).is_ok() {
+                // A holder that stopped meanwhile removed the path: this lock
+                // is on a deleted file, which no probe can see. Open it again.
+                if !same_file(&f, path) {
+                    f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+                    continue;
+                }
                 f.set_len(0)?;
                 writeln!(f, "{}", std::process::id())?;
                 return Ok(Some(Pidlock { _file: f, path: path.to_path_buf() }));
@@ -107,9 +113,21 @@ impl Pidlock {
     }
 }
 
+/// `f` is what `path` names now (same device and inode).
+fn same_file(f: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (f.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 impl Drop for Pidlock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Only while the path is still ours: a successor may hold a new file there.
+        if same_file(&self._file, &self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -201,6 +219,19 @@ pub(crate) fn ws_base(url: &str) -> String {
     }
 }
 
+/// This computer, as the box's secrets folder names it: a hash of its
+/// hostname and config dir (a fixture HOME is another computer).
+pub fn client_id() -> String {
+    // FNV-1a: stable across builds (DefaultHasher is not).
+    let key = format!("{}:{}", ptxp_api::util::hostname(), ptxp_api::paths::config_dir().display());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Root on the box: the secret (already on disk at `tmp`, root 0600) moved
 /// into place root:dev 0640; the agent started as dev unless one runs this
 /// binary. One whose binary was replaced (`/proc/<pid>/exe … (deleted)`,
@@ -209,10 +240,14 @@ pub(crate) fn prepare_script(tmp: &str) -> String {
     let dir = Path::new(SECRET_PATH).parent().and_then(Path::to_str).unwrap_or("/run/pt-link");
     let bin = ptxp_api::spec::BOX_BIN;
     let start = format!("setsid {bin} agent >>{AGENT_LOG} 2>&1 </dev/null &");
+    let mine = format!("{SECRETS_DIR}/{}", client_id());
+    // Ours replaced, a week-old one of a computer gone pruned; the shared file
+    // too, for an agent older than the folder (it is restarted below anyway).
     format!(
         r#"set -e
-install -d -m 750 -o root -g dev {dir}
-chown root:dev {tmp} && chmod 640 {tmp} && mv -f {tmp} {SECRET_PATH}
+install -d -m 750 -o root -g dev {dir} {SECRETS_DIR}
+find {SECRETS_DIR} -type f -mtime +7 -delete 2>/dev/null || true
+chown root:dev {tmp} && chmod 640 {tmp} && cp -f {tmp} {mine}.new && mv -f {mine}.new {mine} && mv -f {tmp} {SECRET_PATH}
 pidf={AGENT_PIDFILE}
 pid=$(cat "$pidf" 2>/dev/null || true)
 alive=
@@ -301,6 +336,8 @@ pub(crate) struct Session {
     pub ports_live: std::sync::atomic::AtomicBool,
     /// Where `port.forward` goes (the daemon's; tests record nothing).
     metrics: OnceLock<Metrics>,
+    /// Where the forwarded ports are written for `ptxp status` (the daemon's only).
+    pub ports_file: OnceLock<PathBuf>,
 }
 
 /// The API client's recorder and the box an event is about.
@@ -352,6 +389,7 @@ impl Session {
             beating: Default::default(),
             ports_live: Default::default(),
             metrics: OnceLock::new(),
+            ports_file: OnceLock::new(),
         })
     }
 
@@ -368,6 +406,11 @@ impl Session {
     }
 
     /// The transport, once there is one.
+    /// A transport is in place now (not being prepared).
+    pub fn has_transport(&self) -> bool {
+        self.transport.borrow().is_some()
+    }
+
     pub async fn current(&self) -> Transport {
         let mut rx = self.transport.subscribe();
         let t = rx.wait_for(Option::is_some).await.expect("sender lives in self");
@@ -403,7 +446,7 @@ impl Session {
             let p = format!("{SECRET_PROTOCOL}{}", t.secret.expose());
             h.insert("sec-websocket-protocol", HeaderValue::from_str(&p).map_err(|_| DialError::Other("a secret that is not a token".into()))?);
         }
-        match tokio::time::timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async_with_config(req, Some(ws_config()), true)).await {
+        match tokio::time::timeout(DIAL_TIMEOUT, ptxp_api::ws::connect_request(req, Some(ws_config()))).await {
             Err(_) => Err(DialError::Other(format!("{path}: timed out"))),
             Ok(Ok((ws, _))) => Ok(ws),
             Ok(Err(E::Http(r))) if matches!(r.status().as_u16(), 401 | 403 | 404) => Err(DialError::Refused(r.status().as_u16())),
@@ -600,6 +643,7 @@ impl Session {
             log(&format!("forwarding {s}"));
             ready.push(s);
         }
+        self.write_ports();
         if self.notify && !ready.is_empty() {
             let body = if ready.len() == 1 { format!("{} is ready", ready[0]) } else { format!("{} are ready", ready.join(", ")) };
             answer::notify(&format!("Platinum · {}", self.label), &body);
@@ -631,6 +675,16 @@ impl Session {
     pub fn stop_all(&self) {
         for (_, f) in std::mem::take(&mut *self.forwards.lock().unwrap()) {
             f.tasks.iter().for_each(JoinHandle::abort);
+        }
+        self.write_ports();
+    }
+
+    /// `{"<box port>": <local port>}`, replaced whole.
+    fn write_ports(&self) {
+        let Some(p) = self.ports_file.get() else { return };
+        let m: BTreeMap<String, u16> = self.forwards.lock().unwrap().iter().map(|(k, f)| (k.to_string(), f.local)).collect();
+        if let Ok(t) = serde_json::to_vec(&m) {
+            let _ = ptxp_api::config::write_atomic(p, &t, 0o600);
         }
     }
 }
@@ -692,6 +746,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     let home = ptxp_api::paths::home();
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
     let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
+    let _ = s.ports_file.set(ptxp_api::paths::link_ports(&b.name));
     log(&format!("link to {} ({})", b.name, b.id));
     let mut channels = s.spawn_channels();
     // Terminals over the link (term.rs); attach uses the platform's without it.

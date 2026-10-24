@@ -157,7 +157,12 @@ pub async fn create_api_key(ctx: &Ctx, name: &str, scopes: &[&str]) -> Result<Se
 
 /// [`create_api_key`] with the key's id (to revoke it later).
 pub async fn mint_api_key(ctx: &Ctx, name: &str, scopes: &[&str]) -> Result<ApiKey> {
-    let v: Value = ctx.client.post("/v1/auth/api-keys").json(&serde_json::json!({ "name": name, "scopes": scopes })).send().await?;
+    mint_api_key_until(ctx, name, scopes, None).await
+}
+
+/// [`mint_api_key`] that lapses at `expires_at` (ISO 8601).
+pub async fn mint_api_key_until(ctx: &Ctx, name: &str, scopes: &[&str], expires_at: Option<&str>) -> Result<ApiKey> {
+    let v: Value = ctx.client.post("/v1/auth/api-keys").json(&serde_json::json!({ "name": name, "scopes": scopes, "expires_at": expires_at })).send().await?;
     let token = v.get("token").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).ok_or_else(|| super::ApiError::Decode("POST /v1/auth/api-keys".into(), "no token".into()))?;
     Ok(ApiKey {
         id: v.get("id").and_then(|t| t.as_str()).unwrap_or("").to_string(),

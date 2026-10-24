@@ -34,43 +34,54 @@ macro_rules! dev {
     };
 }
 
+/// A CLI that onboarding installs in the background: missing is a failure,
+/// "still installing" while the installer runs.
+macro_rules! cli {
+    ($bin:literal, $then:expr) => {
+        dev!(concat!("if ! command -v ", $bin, " >/dev/null; then if [ -e /tmp/ptxp-clis.running ]; then echo ", $bin, " is still installing in the background; else echo ", $bin, " is not installed; fi; exit 1; fi; ", $then))
+    };
+}
+
 pub fn checks() -> Vec<Check> {
     let c = |name, script, fix, kind| Check { name, script, fix, kind };
     vec![
-        c("home volume", "mountpoint -q /home/dev || grep -q ' /home/dev ' /proc/mounts; echo mounted at /home/dev", "ptxp stop && ptxp up", None),
-        c("user dev", concat!("test \"$(id -u dev)\" = 1000 && ", dev!("test -w ~ && echo uid 1000, home writable")), "ptxp up   (re-runs box setup)", None),
-        c("work disk", dev!("test -w /work && df -h /work | tail -1"), "ptxp up   (re-runs box setup)", None),
+        c("Home volume", "mountpoint -q /home/dev || grep -q ' /home/dev ' /proc/mounts; echo mounted at /home/dev", "ptxp stop && ptxp up", None),
+        c("User dev", concat!("test \"$(id -u dev)\" = 1000 && ", dev!("test -w ~ && echo uid 1000, home writable")), "ptxp up   (re-runs box setup)", None),
+        c("Work disk", dev!("test -w /work && df -BG --output=avail,size /work | tail -1 | awk \"{ sub(/G/,\\\"\\\",\\$1); sub(/G/,\\\"\\\",\\$2); print \\$1 \\\" GB free of \\\" \\$2 \\\" GB\\\" }\""), "ptxp up   (re-runs box setup)", None),
         c("ptxp on the box", "/usr/local/bin/ptxp --version", "ptxp up   (installs it)", None),
-        c("box signed in", dev!("ptxp whoami -o json >/dev/null && echo the box has its own key"), "ptxp onboard --yes   (writes the box's key)", None),
+        c("Box signed in", dev!("ptxp whoami -o json >/dev/null && echo the box has its own key"), "ptxp onboard --yes   (writes the box's key)", None),
         c(
-            "preinstalled",
+            "Preinstalled",
             dev!("m=; for t in tmux zsh git gh aws node bun python3 uv claude codex opencode pi; do command -v $t >/dev/null || m=\"$m $t\"; done; if [ -n \"$m\" ]; then echo missing:$m; exit 1; fi; echo tmux zsh git gh aws node bun python uv and the agents"),
             "ptxp image --rebuild",
             None,
         ),
-        c("claude code", dev!("claude --version | head -1 && (test -s ~/.claude/.credentials.json || test -n \"$CLAUDE_CODE_OAUTH_TOKEN\")"), "ptxp onboard --yes --only claude", Some(KindId::Claude)),
+        // Each kind asks its provider (or its CLI's own status), not just whether a file arrived.
+        c("Claude Code", dev!("o=$(claude auth status 2>&1); s=$?; if [ $s != 0 ] || echo \"$o\" | grep -q \"loggedIn.: *false\"; then echo not signed in; exit 1; fi; echo \"$o\" | grep -o \"email.: *.[^\\\"]*\" | head -1 | sed \"s/.*: *.//\"; echo signed in"), "on the box: claude auth login   (ptxp attach <box>)", Some(KindId::Claude)),
         c(
-            "claude hooks",
+            "Claude hooks",
             "f=/home/dev/.claude/settings.json; if [ -f $f ] && grep -Eq 'osascript|afplay|pbcopy|terminal-notifier|/Applications/|/opt/homebrew' $f; then echo hooks call macOS-only tools: use ptxp local notify / copy / open; exit 1; fi; echo no macOS-only hooks",
             "edit ~/.claude/settings.json on the box (ptxp local notify replaces osascript)",
             Some(KindId::Claude),
         ),
-        c("codex", dev!("codex --version | head -1 && test -s ~/.codex/auth.json"), "ptxp onboard --yes --only codex", Some(KindId::Codex)),
-        c("opencode", dev!("opencode --version | head -1 && (test -s ~/.local/share/opencode/auth.json || test -d ~/.config/opencode)"), "ptxp onboard --yes --only opencode", Some(KindId::Opencode)),
-        c("pi", dev!("command -v pi >/dev/null && test -d ~/.pi && echo pi with its config"), "ptxp onboard --yes --only pi", Some(KindId::Pi)),
+        c("Codex", dev!("o=$(codex login status 2>&1); s=$?; echo \"$o\" | head -1; exit $s"), "on the box: codex login   (ptxp attach <box>)", Some(KindId::Codex)),
+        // opencode has no provider ping: its login and config, and the CLI that reads them.
+        c("opencode", dev!("opencode --version >/dev/null 2>&1 && (test -s ~/.local/share/opencode/auth.json || test -d ~/.config/opencode) && echo login and config, opencode $(opencode --version 2>/dev/null | head -1)"), "on the box: opencode auth login   (ptxp attach <box>)", Some(KindId::Opencode)),
+        c("pi", dev!("pi --version >/dev/null 2>&1 && test -d ~/.pi/agent && echo pi $(pi --version 2>/dev/null | head -1) with its config"), "ptxp onboard --yes --only pi", Some(KindId::Pi)),
         // The failure line too ("Failed to log in …"): a rejected token says why.
-        c("github", dev!("o=$(gh auth status 2>&1); s=$?; echo \"$o\" | grep -m1 -iE \"logged in|failed|invalid|not logged\"; exit $s"), "ptxp onboard --yes --only gh", Some(KindId::Gh)),
+        c("GitHub", dev!("o=$(gh auth status 2>&1); s=$?; echo \"$o\" | grep -m1 -iE \"logged in|failed|invalid|not logged\"; exit $s"), "on the box: gh auth login   (ptxp attach <box>)", Some(KindId::Gh)),
         c("git identity", dev!("git config user.email"), "ptxp onboard --yes --only git", Some(KindId::Git)),
-        c("aws", dev!("aws sts get-caller-identity --query Arn --output text"), "aws sso login on the box, or ptxp onboard --yes --only aws", Some(KindId::Aws)),
-        c("gcloud", dev!("test -d ~/.config/gcloud && (command -v gcloud >/dev/null && gcloud auth list --format=\"value(account)\" | head -1 || echo config moved, gcloud not installed)"), "ptxp onboard --yes --only gcloud", Some(KindId::Gcloud)),
-        c("npm", dev!("test -s ~/.npmrc && (npm whoami 2>/dev/null || echo registry config moved)"), "ptxp onboard --yes --only npm", Some(KindId::Npm)),
-        c("vercel", dev!("test -d ~/.local/share/com.vercel.cli && (command -v vercel >/dev/null && vercel whoami 2>/dev/null | tail -1 || echo login moved)"), "ptxp onboard --yes --only vercel", Some(KindId::Vercel)),
-        c("cloudflare", dev!("test -s ~/.config/.wrangler/config/default.toml && echo wrangler login moved"), "ptxp onboard --yes --only cloudflare", Some(KindId::Cloudflare)),
-        c("supabase", dev!("test -s ~/.supabase/access-token && echo supabase login moved"), "ptxp onboard --yes --only supabase", Some(KindId::Supabase)),
-        c("shell", dev!("test -f ~/.zsh_history -o -f ~/.zshrc.local && echo history and aliases"), "ptxp onboard --yes --only shell", Some(KindId::Shell)),
-        c("desktop", dev!("test -d ~/Desktop && echo $(ls ~/Desktop | wc -l) items"), "ptxp onboard --yes --only desktop", Some(KindId::Desktop)),
-        c("link agent", "curl -s -o /dev/null -m 3 -w '%{http_code}\\n' http://127.0.0.1:47000/health | grep -q 200 && echo answering on :47000", "ptxp link   (or ptxp up re-runs setup)", None),
-        c("your computer", dev!("ptxp local status -o json | grep -Eq \"connected.{1,3}true\" && echo connected"), "ptxp attach, or ptxp link <box> on your computer", None),
+        c("AWS", dev!("aws sts get-caller-identity --query Arn --output text"), "on the box: aws sso login   (ptxp attach <box>)", Some(KindId::Aws)),
+        c("Google Cloud", cli!("gcloud", "o=$(gcloud auth print-access-token 2>&1 >/dev/null); s=$?; if [ $s != 0 ]; then echo \"$o\" | grep -v \"^ *$\" | head -1; exit $s; fi; gcloud config get-value account 2>/dev/null"), "on the box: gcloud auth login   (ptxp attach <box>)", Some(KindId::Gcloud)),
+        // A registry config without a login is not a failure; a login must answer.
+        c("npm", dev!("if grep -q _authToken ~/.npmrc 2>/dev/null; then npm whoami; else echo registry config, no login; fi"), "on the box: npm login   (ptxp attach <box>)", Some(KindId::Npm)),
+        c("Vercel", cli!("vercel", "vercel whoami 2>/dev/null | tail -1"), "on the box: vercel login   (ptxp attach <box>)", Some(KindId::Vercel)),
+        c("Cloudflare", cli!("wrangler", "o=$(wrangler whoami 2>&1); if echo \"$o\" | grep -qi \"not authenticated\"; then echo not signed in; exit 1; fi; echo \"$o\" | grep -m1 -iE \"associated with|logged in\" || echo signed in"), "on the box: wrangler login   (ptxp attach <box>)", Some(KindId::Cloudflare)),
+        c("Supabase", cli!("supabase", "o=$(supabase projects list 2>&1 >/dev/null); s=$?; if [ $s != 0 ]; then echo \"$o\" | grep -v \"^ *$\" | head -1; exit $s; fi; echo projects listed"), "on the box: supabase login   (ptxp attach <box>)", Some(KindId::Supabase)),
+        c("Shell", dev!("test -f ~/.zsh_history -o -f ~/.zshrc.local && echo history and aliases"), "ptxp onboard --yes --only shell", Some(KindId::Shell)),
+        c("Desktop", dev!("test -d ~/Desktop && echo $(ls ~/Desktop | wc -l) items"), "ptxp onboard --yes --only desktop", Some(KindId::Desktop)),
+        c("Link agent", "curl -s -o /dev/null -m 3 -w '%{http_code}\\n' http://127.0.0.1:47000/health | grep -q 200 && echo answering on :47000", "ptxp up   (re-runs setup, which starts it)", None),
+        c("Your computer", dev!("ptxp local status -o json | grep -Eq \"connected.{1,3}true\" && echo connected"), "ptxp attach, or ptxp link <box> on your computer", None),
     ]
 }
 
@@ -137,13 +148,14 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
         .enumerate()
         .map(|(i, c)| {
             let (ok, detail) = got.iter().find(|g| g.0 == i).map(|g| (g.1, g.2.clone())).unwrap_or((false, "no answer".into()));
-            CheckResult { check: c.name.into(), ok, detail, fix: if ok { String::new() } else { c.fix.into() } }
+            let detail = if detail.is_empty() { if ok { "ok".into() } else { "failed, nothing printed".into() } } else { detail };
+            CheckResult { check: c.name.into(), ok, detail, fix: if ok { String::new() } else { c.fix.replace("<box>", &b.name) } }
         })
         .collect();
     out.push(match port {
         Some(p) => port_check(p).await,
         None => CheckResult {
-            check: "ports".into(),
+            check: "Ports".into(),
             ok: false,
             detail: "the link is not running on this computer".into(),
             fix: format!("ptxp link {}   (attach starts it)", b.name),
@@ -172,7 +184,7 @@ async fn port_check(p: u16) -> CheckResult {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     CheckResult {
-        check: "ports".into(),
+        check: "Ports".into(),
         ok,
         detail: if ok { format!("box :{p} answered on localhost:{p} in {}", ptxp_ui::fmt_duration(t0.elapsed())) } else { format!("box :{p} did not reach localhost:{p}") },
         fix: if ok { String::new() } else { "ptxp link --stop && ptxp link   (restarts the link)".into() },

@@ -68,6 +68,9 @@ The box the user is typing in must stay responsive. Before a heavy job, check
   `gh auth login` and OAuth flows work).
 - Files: `ptxp local ls ~/Downloads`, `ptxp local cat <path>`,
   `ptxp local cp mac:~/x.csv .`, `ptxp local cp report.pdf mac:~/Desktop/`.
+  By default the box reads the user's home and writes only to `~/Desktop` and
+  `~/Downloads`; their Platinum login, ssh keys and startup files are never
+  reachable. Big files copy in chunks.
 - `echo text | ptxp local copy`, `ptxp local paste`, `ptxp local notify "done"`.
 - `ptxp local exec -- <cmd>` runs on their computer only if they allowed it
   (`ptxp local info` shows what is allowed). Ask before every use.
@@ -90,25 +93,36 @@ The full procedure is the migration prompt: `ptxp migrate --print`. In short:
 
 1. `ptxp whoami -o json`. If not signed in, `ptxp login` (opens the browser; the
    user clicks Authorize) and wait.
-2. `ptxp plan -o json`: what can move (agents, logins, shell, Desktop), the
-   repositories with their local-only commits, uncommitted and untracked files
-   and env files (secrets by class, production-grade marked), and the box size.
+2. `ptxp plan -o json` (run it in the repo the user works in: that repo moves
+   first and new windows open there): what can move (agents, logins, shell,
+   Desktop), the repositories with their local-only commits, uncommitted and
+   untracked files and env files (`env`: each file and key classed `dev`,
+   `staging` or `prod`, never a value; `--skip-prod` keeps production-grade
+   ones here), and the box size.
 3. Show the user ONE plan and get ONE yes. Say plainly that credentials are
    copied as files onto their private home volume.
 4. `ptxp onboard --yes -o json` with any of `--only k,k`, `--skip k,k`,
    `--history 30|all|none`, `--repos <path,…>`, `--all-repos`, `--worktrees`,
-   `--cpu N --ram 16g`. Report the phases and timings it returns.
+   `--skip-prod`, `--region <r>`, `--cpu N --ram 16g`. Report the phases and
+   timings it returns.
 5. Extras: `ptxp move <path>` (another repo), `ptxp move-file <path>` (one more
-   credential or config file), `ptxp exec main -- '<install commands>'`, then
-   `ptxp save`.
+   credential or config file), `ptxp move-secret --keychain <service>` (a
+   Keychain item; on the box `security find-generic-password -s <service> -w`
+   answers it) or `ptxp move-secret --env <NAME>` (a login-shell variable; box
+   login shells export it), `ptxp move-secret --list`,
+   `ptxp exec main -- '<install commands>'`, then `ptxp save`.
 6. `ptxp doctor -o json`; fix what it flags (it prints each fix).
 7. Tell the user: new terminal windows open on the box (`PT_LOCAL=1` or
    `ptxp hook off` for a local one), box ports are on their `localhost`, links
    open in their browser, `ptxp open` shows boxes and files on the web.
 
 What boxes may do on the computer is the user's choice:
-`ptxp link --allow-files ~ --allow-write`, `--allow-exec` only if they say yes,
-`ptxp link --status` to show it.
+`ptxp link --allow-files ~ --allow-write` (write anywhere in `~`, not only
+Desktop and Downloads), `--allow-exec` only if they say yes, `ptxp link --status`
+to show it.
+
+Cost: `ptxp usage -o json` (this period, per box and kind, the run rate, the
+month at this pace). `ptxp scale` shows the hourly rate before it creates boxes.
 
 ## Rules
 

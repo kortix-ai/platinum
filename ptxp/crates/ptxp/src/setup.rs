@@ -9,6 +9,7 @@
 //! unpacks it beside the old one, checks its sha256, renames it into place
 //! (a running `ptxp agent` makes an in-place write fail with ETXTBSY) and
 //! runs the bootstrap.
+//! A box just made ([`setup_new_box`]) gets the binary while the probe runs.
 //! What keeps running (dockerd, the link agent) starts last as a managed
 //! process: the box reaps an exec's children when it answers.
 
@@ -74,6 +75,44 @@ pub fn probe_script(box_name: &str, expected: Option<&str>) -> String {
 
 fn field<'a>(out: &'a str, k: &str) -> &'a str {
     out.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("").trim()
+}
+
+/// [`setup_box`] for a box just created or forked from the image, which is
+/// known not to have this build: the binary goes up while the probe runs
+/// (one round trip less on every spawn, fork and scale member).
+pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result<SetupReport> {
+    let t0 = Instant::now();
+    let Some((bytes, sha)) = tokio::task::spawn_blocking(|| local_binary(LIKELY_TARGET).ok().flatten().map(|(b, _)| { let s = sha_hex(&b); (b, s) })).await.ok().flatten() else {
+        return setup_box(ctx, b, sink).await;
+    };
+    sink.status(&format!("installing ptxp on {}", b.name));
+    let up = async {
+        let sum = sha.clone();
+        let packed = tokio::task::spawn_blocking(move || gzipped(&bytes, &sum)).await?;
+        sandbox::put_file(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600, true).await?;
+        anyhow::Ok(())
+    };
+    let script = probe_script(&b.name, Some(&sha));
+    let probe = exec::exec(ctx, b, &script, Duration::from_secs(80));
+    let (up, probe) = tokio::join!(up, probe);
+    let probe = probe?;
+    let arch = field(&probe.stdout, "arch").to_string();
+    if probe.ok() && probe.stdout.lines().last().map(str::trim) == Some("ok") {
+        // It had this build after all (an image that carries it): set up already.
+        exec::spawn(ctx, b, &image::daemons_script(), Duration::from_secs(60)).await?;
+        return Ok(SetupReport { binary_current: true, arch, ms: t0.elapsed().as_millis() as u64 });
+    }
+    // Another arch, no gzip or a failed upload: the general path.
+    if up.is_err() || !probe.ok() || target_for(&arch) != Some(LIKELY_TARGET) || field(&probe.stdout, "gz") != "yes" {
+        return setup_box(ctx, b, sink).await;
+    }
+    sink.status("setting up the box");
+    let r = exec::exec(ctx, b, &format!("{}\n{}", unpack_script(&sha), image::bootstrap_script()), Duration::from_secs(80)).await?;
+    if !r.ok() || r.stdout.lines().last().map(str::trim) != Some("ok") {
+        anyhow::bail!(CliError::new(format!("box setup failed on {}: {}", b.name, r.tail(400))).hint(format!("ptxp doctor {}", b.name)));
+    }
+    exec::spawn(ctx, b, &image::daemons_script(), Duration::from_secs(60)).await?;
+    Ok(SetupReport { binary_current: false, arch, ms: t0.elapsed().as_millis() as u64 })
 }
 
 /// Name, binary, bootstrap. Idempotent; runs on create, fork, resize and up.

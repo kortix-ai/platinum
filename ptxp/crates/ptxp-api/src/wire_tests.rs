@@ -532,13 +532,14 @@ async fn calls_are_timed_without_their_query() {
 }
 
 #[tokio::test]
-async fn hashing_a_missing_source_fails_the_upload() {
+async fn a_source_gone_since_the_walk_is_left_out() {
     let st = Arc::new(Mutex::new(Store::default()));
     let m = Mock::start(volume_server(st)).await;
     let vol = Volume::open(&client(&m), "home-e2e-mock").await.unwrap();
     let mut up = Uploader::new();
     up.files.push(crate::volumes::Planned { dst: "/gone".into(), size: 3, mode: 0o644, mtime_ms: 0, source: Source::Path { path: "/nonexistent/ptxp-test".into(), nofollow: true } });
-    assert!(vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await.is_err());
+    let r = vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await.unwrap();
+    assert_eq!(r.vanished, ["/gone"]);
     assert_eq!(m.count("POST", "/files/upload"), 0, "nothing planned");
 }
 

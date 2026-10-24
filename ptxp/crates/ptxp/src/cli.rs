@@ -24,33 +24,37 @@ pub struct Cli {
 #[derive(Args, Debug, Clone, Default)]
 pub struct Global {
     /// Output: table for people, json for agents and scripts.
-    #[arg(short = 'o', long, global = true, value_enum, default_value_t = Output::Table)]
+    #[arg(short = 'o', long, global = true, help_heading = "Global options", value_enum, default_value_t = Output::Table)]
     pub output: Output,
     /// The profile to use (~/.config/platinum, shared with pt).
-    #[arg(long, global = true, env = "PLATINUM_PROFILE")]
+    #[arg(long, global = true, help_heading = "Global options", env = "PLATINUM_PROFILE")]
     pub profile: Option<String>,
     /// The Platinum API (default https://api.platinum.dev).
-    #[arg(long, global = true, value_name = "URL")]
+    #[arg(long, global = true, help_heading = "Global options", value_name = "URL")]
     pub api_url: Option<String>,
     /// A release lane: dev, staging or prod (sets the API and web URLs).
-    #[arg(long, global = true, value_name = "LANE")]
+    #[arg(long, global = true, help_heading = "Global options", value_name = "LANE")]
     pub lane: Option<String>,
     /// Only results and errors.
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "Global options")]
     pub quiet: bool,
     /// Never ask; fail where a question would be needed.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     pub no_input: bool,
     /// No color, no animation, ASCII glyphs.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     pub plain: bool,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Your boxes, the home volume and the shell hook.
+    /// Your boxes, the home volume, the shell hook and the link.
     #[command(visible_aliases = ["ls", "list"])]
-    Status,
+    Status {
+        /// Also each box's sandbox id.
+        #[arg(long)]
+        wide: bool,
+    },
     /// What onboarding would do here: kinds, repositories, the box (no side effects).
     Plan(PlanArgs),
     /// Create or start a box (a new one boots from your saved machine).
@@ -68,7 +72,12 @@ pub enum Command {
         /// Copy this box's live disk (default: your saved machine, else main).
         #[arg(long)]
         from: Option<String>,
+        /// No confirmation of the run rate.
+        #[arg(short, long)]
+        yes: bool,
     },
+    /// What your boxes cost: this period, per box and kind, the run rate, the month.
+    Usage(UsageArgs),
     /// Change CPU and RAM: live where the platform can, else a quick stop and start.
     Resize(ResizeArgs),
     /// Put a box to sleep (its disk is saved).
@@ -94,6 +103,8 @@ pub enum Command {
     },
     /// Copy one file from this computer's home to the same path on your home volume (treated as a credential).
     MoveFile { path: String },
+    /// Move one Keychain item or login-shell variable to your home volume (never printed).
+    MoveSecret(MoveSecretArgs),
     /// Run a command on a box as dev (long commands stream).
     Exec {
         name: String,
@@ -189,6 +200,9 @@ pub enum Command {
     /// (on a box) the box side of the link.
     #[command(hide = true)]
     Agent,
+    /// (on a box) the held shell behind a window.
+    #[command(hide = true)]
+    Hold(HoldArgs),
     /// (on a box) ~/.pt/context.md: this box, the others, the machine, the link.
     #[command(hide = true)]
     Context {
@@ -203,9 +217,10 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct Size {
+    /// vCPUs.
     #[arg(long)]
     pub cpu: Option<u32>,
-    /// RAM in MiB, or with a unit: 16g.
+    /// RAM: 16g, 512m, or GB as a bare number up to 64 (16 = 16 GB).
     #[arg(long, value_parser = parse_ram)]
     pub ram: Option<u32>,
     /// Disk in GiB.
@@ -237,18 +252,72 @@ pub struct AttachArgs {
     /// Started by the shell hook: fail fast and quietly so the local shell takes over.
     #[arg(long, hide = true)]
     pub from_hook: bool,
+    /// The directory here whose box path a new session starts in (default: this one).
+    #[arg(long, hide = true)]
+    pub cwd: Option<String>,
+}
+
+/// `ptxp hold` (on a box): the held shell behind each window.
+#[derive(Args, Debug)]
+pub struct HoldArgs {
+    pub session: Option<String>,
+    #[arg(long, default_value_t = 80)]
+    pub cols: u16,
+    #[arg(long, default_value_t = 24)]
+    pub rows: u16,
+    #[arg(long)]
+    pub dir: Option<String>,
+    #[arg(long)]
+    pub from: Option<u64>,
+    /// Start it detached.
+    #[arg(long)]
+    pub spawn: bool,
+    #[arg(long, value_name = "SESSION")]
+    pub has: Option<String>,
+    #[arg(long, value_name = "SESSION")]
+    pub kill: Option<String>,
+    /// Size SESSION's PTY to --cols/--rows.
+    #[arg(long, value_name = "SESSION")]
+    pub resize: Option<String>,
+    #[arg(long)]
+    pub list: bool,
+}
+
+impl HoldArgs {
+    pub fn action(&self) -> ptxp_term::hold::Action {
+        use ptxp_term::hold::{Action, HoldOpts};
+        if let Some(s) = &self.has {
+            return Action::Has(s.clone());
+        }
+        if let Some(s) = &self.kill {
+            return Action::Kill(s.clone());
+        }
+        if let Some(s) = &self.resize {
+            return Action::Resize(s.clone(), self.cols, self.rows);
+        }
+        let o = HoldOpts { session: self.session.clone().unwrap_or_default(), cols: self.cols, rows: self.rows, dir: self.dir.clone(), from: self.from };
+        match (self.list, self.spawn) {
+            (true, _) => Action::List,
+            (_, true) => Action::Spawn(o),
+            _ => Action::Attach(o),
+        }
+    }
 }
 
 #[derive(Args, Debug)]
 pub struct ResizeArgs {
+    /// Box name (default main).
     pub name: Option<String>,
+    /// vCPUs.
     #[arg(long)]
     pub cpu: Option<u32>,
+    /// RAM: 16g, 512m, or GB as a bare number up to 64 (16 = 16 GB).
     #[arg(long, value_parser = parse_ram)]
     pub ram: Option<u32>,
     /// Grow the disk (GiB): a copy of the box on a larger disk.
     #[arg(long)]
     pub disk: Option<u32>,
+    /// No confirmation.
     #[arg(short, long)]
     pub yes: bool,
 }
@@ -268,6 +337,12 @@ pub struct PlanArgs {
     pub no_repos: bool,
     #[arg(long)]
     pub worktrees: bool,
+    /// Leave production-grade repository secrets on this computer.
+    #[arg(long)]
+    pub skip_prod: bool,
+    /// The region for the box (default: the nearest).
+    #[arg(long)]
+    pub region: Option<String>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -305,6 +380,35 @@ pub struct OnboardArgs {
     pub no_agent: bool,
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct UsageArgs {
+    /// 24h, 7d, an ISO date (default: this billing period).
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Only this box.
+    #[arg(long = "box")]
+    pub box_name: Option<String>,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct MoveSecretArgs {
+    /// A Keychain item's service; on a box, `security find-generic-password -s … -w` answers it.
+    #[arg(long, value_name = "SERVICE", conflicts_with_all = ["env", "list", "rm"])]
+    pub keychain: Option<String>,
+    /// The Keychain item's account.
+    #[arg(long, requires = "keychain")]
+    pub account: Option<String>,
+    /// A variable from your login shell; box login shells export it.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["list", "rm"])]
+    pub env: Option<String>,
+    /// Names and sources of moved secrets (never values).
+    #[arg(long, conflicts_with = "rm")]
+    pub list: bool,
+    /// Remove one (env/NAME, keychain/SERVICE, or the bare name).
+    #[arg(long, value_name = "NAME")]
+    pub rm: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -391,8 +495,10 @@ pub enum LocalCmd {
 
 #[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillCmd {
-    /// Into every local coding agent's skills folder.
+    /// Into ~/.claude/skills/ptxp and ~/.agents/skills/ptxp (Codex, opencode, pi).
     Install,
+    /// Remove the copies install made.
+    Uninstall,
     /// The SKILL.md on stdout.
     Print,
 }
@@ -465,21 +571,26 @@ pub struct BenchArgs {
     pub windows: usize,
 }
 
-/// `16384`, `16g`, `16G`, `512m`, `1.5g` → MiB.
+/// `16g`, `16G`, `512m`, `1.5g`, `16384` → MiB. A bare number up to 64 is
+/// GB (`--ram 4` meant 4 GB: no box has 4 MiB); 65–127 is refused.
 pub fn parse_ram(s: &str) -> Result<u32, String> {
     let t = s.trim().to_ascii_lowercase();
     let t = t.strip_suffix('b').unwrap_or(&t);
-    let (num, mul) = if let Some(n) = t.strip_suffix('g') {
-        (n, 1024.0)
+    let t = t.strip_suffix('i').unwrap_or(t);
+    let (num, mul, bare) = if let Some(n) = t.strip_suffix('g') {
+        (n, 1024.0, false)
     } else if let Some(n) = t.strip_suffix('m') {
-        (n, 1.0)
+        (n, 1.0, false)
     } else {
-        (t, 1.0)
+        (t, 1.0, true)
     };
-    let v: f64 = num.trim().parse().map_err(|_| format!("{s:?} is not a size: 16g, 512m or MiB"))?;
-    let mb = v * mul;
-    if !(mb.is_finite() && (1.0..=1_048_576.0).contains(&mb)) {
-        return Err(format!("{s:?} is out of range"));
+    let v: f64 = num.trim().parse().map_err(|_| format!("{s:?} is not a size: 16g, 512m"))?;
+    let mb = if bare && v > 0.0 && v <= 64.0 { v * 1024.0 } else { v * mul };
+    if bare && mb < 128.0 {
+        return Err(format!("{s} MiB is too small; did you mean --ram {}g?", v.round()));
+    }
+    if !(mb.is_finite() && (128.0..=1_048_576.0).contains(&mb)) {
+        return Err(format!("{s:?} is out of range (128m to 1024g)"));
     }
     Ok(mb.round() as u32)
 }
@@ -507,18 +618,20 @@ impl Command {
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
         match self {
-            Command::Status => "cmd.status",
+            Command::Status { .. } => "cmd.status",
             Command::Plan(_) => "cmd.plan",
             Command::Up(_) => "cmd.up",
             Command::Attach(_) => "cmd.attach",
             Command::Tabs { .. } => "cmd.tabs",
             Command::Fork { .. } => "cmd.fork",
             Command::Scale { .. } => "cmd.scale",
+            Command::Usage(_) => "cmd.usage",
             Command::Resize(_) => "cmd.resize",
             Command::Stop { .. } => "cmd.stop",
             Command::Rm { .. } => "cmd.rm",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
+            Command::MoveSecret(_) => "cmd.move_secret",
             Command::Exec { .. } => "cmd.exec",
             Command::Scan { .. } => "cmd.scan",
             Command::Repos { .. } => "cmd.repos",
@@ -542,6 +655,7 @@ impl Command {
             Command::Version => "cmd.version",
             Command::Update => "cmd.update",
             Command::Agent => "cmd.agent",
+            Command::Hold(_) => "cmd.hold",
             Command::UiDemo => "cmd.ui_demo",
             Command::Context { .. } => "cmd.context",
         }
@@ -560,7 +674,12 @@ mod tests {
         assert_eq!(parse_ram("8192"), Ok(8192));
         assert_eq!(parse_ram("1.5g"), Ok(1536));
         assert_eq!(parse_ram("4GB"), Ok(4096));
-        assert!(parse_ram("lots").is_err() && parse_ram("0").is_err());
+        assert_eq!(parse_ram("4GiB"), Ok(4096));
+        // A bare small number is GB: `--ram 4` never sends 4 MiB.
+        assert_eq!(parse_ram("4"), Ok(4096));
+        assert_eq!(parse_ram("64"), Ok(65536));
+        assert!(parse_ram("100").unwrap_err().contains("did you mean --ram 100g"));
+        assert!(parse_ram("lots").is_err() && parse_ram("0").is_err() && parse_ram("64m").is_err());
     }
 
     #[test]
@@ -571,7 +690,7 @@ mod tests {
         assert!(matches!(c.command, Some(Command::Resize(ResizeArgs { ram: Some(16384), yes: true, .. }))));
         let c = Cli::try_parse_from(["ptxp", "config", "get", "api-url", "--lane", "dev"]).unwrap();
         assert_eq!(c.global.lane.as_deref(), Some("dev"));
-        let c = Cli::try_parse_from(["ptxp", "onboard", "--yes", "--repos", "~/a,~/b", "--only", "gh,git", "--ram", "4g"]).unwrap();
+        let c = Cli::try_parse_from(["ptxp", "onboard", "--yes", "--repos", "~/a,~/b", "--only", "gh,git", "--ram", "4g", "--skip-prod", "--region", "eu-west"]).unwrap();
         let Some(Command::Onboard(o)) = c.command else { panic!() };
         assert_eq!((o.plan.repos.len(), o.only.len(), o.size.ram), (2, 2, Some(4096)));
         assert!(Cli::try_parse_from(["ptxp", "--no-agent"]).unwrap().no_agent);
@@ -583,12 +702,21 @@ mod tests {
     }
 
     #[test]
+    fn the_box_help_hides_sign_in_flags() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command().mut_arg("profile", |a| a.hide(true)).mut_arg("api_url", |a| a.hide(true)).mut_arg("lane", |a| a.hide(true));
+        let help = cmd.render_help().to_string();
+        assert!(!help.contains("--api-url") && help.contains("--output"), "{help}");
+    }
+
+    #[test]
     fn local_commands_need_no_runtime() {
         let c = |a: &[&str]| Cli::try_parse_from(a).unwrap().command.unwrap();
         assert!(c(&["ptxp", "scan"]).is_local());
         assert!(c(&["ptxp", "config", "get", "lane"]).is_local());
         assert!(!c(&["ptxp", "metrics", "--push"]).is_local());
         assert!(!c(&["ptxp", "status"]).is_local() && c(&["ptxp", "status"]).needs_auth());
+        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true }));
         assert!(!c(&["ptxp", "agent"]).needs_auth() && !c(&["ptxp", "local", "status"]).needs_auth());
     }
 }

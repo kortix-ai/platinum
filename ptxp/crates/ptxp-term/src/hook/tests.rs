@@ -38,7 +38,7 @@ fn never_touches_the_real_home() {
 }
 
 #[test]
-fn installs_once_at_the_end_and_uninstalls_cleanly() {
+fn installs_once_at_the_top_and_uninstalls_cleanly() {
     let h = fixture();
     let rc = h.path().join(".zshrc");
     let orig = "export PATH=\"/opt/homebrew/bin:$PATH\"\nalias ll=\"ls -la\"\n";
@@ -50,8 +50,8 @@ fn installs_once_at_the_end_and_uninstalls_cleanly() {
     let text = fs::read_to_string(&rc).unwrap();
     assert_eq!(once, text, "re-install changes nothing");
     assert_eq!(text.matches(BEGIN).count(), 1);
-    assert!(text.find("alias ll").unwrap() < text.find(BEGIN).unwrap());
-    assert!(text.ends_with(&format!("{END}\n")));
+    assert!(text.starts_with(BEGIN), "before the user's init: a window going to the box skips it");
+    assert!(text.ends_with(orig));
     assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::On);
     set_enabled_at(&off_in(h.path()), false).unwrap();
     assert_eq!(state_in(h.path(), "/bin/zsh"), HookState::Off);
@@ -65,14 +65,14 @@ fn installs_once_at_the_end_and_uninstalls_cleanly() {
 }
 
 #[test]
-fn an_old_block_in_the_middle_moves_to_the_end() {
+fn an_old_block_in_the_middle_moves_to_the_top() {
     let h = fixture();
     let rc = h.path().join(".zshrc");
     fs::write(&rc, format!("a=1\n\n{BEGIN}\nold stuff\n{END}\nexport PATH=/x:$PATH\n")).unwrap();
     install_in(h.path(), "/bin/zsh").unwrap();
     let t = fs::read_to_string(&rc).unwrap();
     assert!(!t.contains("old stuff"));
-    assert!(t.starts_with("a=1\nexport PATH=/x:$PATH\n\n"));
+    assert!(t.starts_with(BEGIN) && t.ends_with(&format!("{END}\n\na=1\nexport PATH=/x:$PATH\n")), "{t}");
     assert_eq!(t.matches(BEGIN).count(), 1);
 }
 
@@ -99,13 +99,17 @@ fn bash_gets_its_own_block() {
 
 #[test]
 fn strip_cases() {
-    let blk = block(Shell::Zsh);
+    let blk = block(Shell::Zsh, None);
     assert_eq!(strip("a\n"), "a\n");
     assert_eq!(strip(&format!("a\n\n{blk}\n")), "a\n");
     assert_eq!(strip(&format!("a\n{blk}\nb\n")), "a\nb\n");
     assert_eq!(strip(&format!("{blk}\nb\n")), "b\n");
     assert_eq!(strip(&format!("a\n\n{blk}\n\n{blk}\n")), "a\n");
     assert_eq!(strip(&blk), "");
+    assert_eq!(strip(&format!("{blk}\n\nb\n")), "b\n");
+    let abs = block(Shell::Zsh, Some(Path::new("/opt/x y/ptxp")));
+    assert!(abs.contains("__ptxp='/opt/x y/ptxp'"));
+    assert!(!block(Shell::Zsh, Some(Path::new("/a'b"))).contains("/a'b"), "never a quote it cannot hold");
     // A half block (no end marker) is kept as it is.
     let half = format!("a\n{BEGIN}\nb\n");
     assert_eq!(strip(&half), half);
@@ -152,7 +156,7 @@ fn the_blocks_are_valid_shell() {
         if !have(sh) {
             continue;
         }
-        let o = Command::new(sh).arg("-n").arg("-c").arg(block(shell)).output().unwrap();
+        let o = Command::new(sh).arg("-n").arg("-c").arg(block(shell, Some(Path::new("/usr/local/bin/ptxp")))).output().unwrap();
         assert!(o.status.success(), "{sh}: {}", String::from_utf8_lossy(&o.stderr));
     }
 }
@@ -232,7 +236,8 @@ fn a_failing_attach_falls_through_to_the_local_shell() {
         let out = in_pty(&[sh, "-i", "-c", "echo still-local"], &shell_env(home, &path));
         assert!(out.contains("still-local"), "{sh}: {out}");
         assert!(out.contains("ptxp: staying local"), "{sh}: {out}");
-        assert_eq!(runs(h.path()), vec!["ran attach --from-hook inside=1"], "{sh}");
+        let r = runs(h.path());
+        assert!(r.len() == 1 && r[0].starts_with("ran attach --from-hook --cwd /") && r[0].ends_with(" inside=1"), "{sh}: {r:?}");
     }
 }
 
@@ -328,5 +333,25 @@ fn no_ptxp_is_silent_and_local_bin_is_found() {
     fs::rename(&bin, h.path().join(".local/bin")).unwrap();
     let out = in_pty(&["zsh", "-i", "-c", "echo still-local"], &shell_env(home, "/usr/bin:/bin"));
     assert!(out.contains("still-local") && out.contains("staying local"), "{out}");
+    assert_eq!(runs(h.path()).len(), 1);
+}
+
+/// The block is at the top: a window that goes to the box never runs the
+/// user's own init below it (oh-my-zsh, nvm, compinit: here a 2 s stand-in).
+#[test]
+fn a_window_going_to_the_box_skips_the_local_init() {
+    if !have("zsh") {
+        return;
+    }
+    let h = fixture();
+    fs::write(h.path().join(".zshrc"), "sleep 2  # a heavy local init\necho LOCAL-INIT-RAN\n").unwrap();
+    install_in(h.path(), "/bin/zsh").unwrap();
+    let bin = fake_ptxp(h.path(), 0);
+    let home = h.path().to_str().unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let t = Instant::now();
+    let out = in_pty(&["zsh", "-i"], &shell_env(home, &path));
+    assert!(!out.contains("LOCAL-INIT-RAN"), "{out}");
+    assert!(t.elapsed() < Duration::from_secs(2), "the local init ran first: {:?}", t.elapsed());
     assert_eq!(runs(h.path()).len(), 1);
 }

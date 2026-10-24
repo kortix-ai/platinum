@@ -91,6 +91,11 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
     };
     let dim = |k: &str, d: u16| head.param(k).and_then(|v| v.parse::<u16>().ok()).filter(|v| (1..=1000).contains(v)).unwrap_or(d);
     let (cols, rows) = (dim("cols", 80), dim("rows", 24));
+    // Being prepared again (after a wake or a restart): say so at once, so
+    // attach starts `/terminal` now instead of after its head start.
+    if !s.has_transport() {
+        return reply(sock, "503 Service Unavailable", "the link is being prepared\n").await;
+    }
     let Ok(t) = tokio::time::timeout(TRANSPORT_WAIT, s.current()).await else {
         return reply(sock, "503 Service Unavailable", "the link is not up\n").await;
     };
@@ -129,6 +134,8 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
 }
 
 /// Frames both ways until either side closes (its close frame passed on).
+/// The client's pings are answered here, so the box side (`b`) gets its own
+/// every [`super::tunnel::KEEPALIVE`]: the edge never idles a quiet terminal out.
 async fn relay<A, B>(a: A, b: B)
 where
     A: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
@@ -137,7 +144,18 @@ where
     let (mut atx, mut arx) = a.split();
     let (mut btx, mut brx) = b.split();
     let ab = async {
-        while let Some(Ok(m)) = arx.next().await {
+        let k = super::tunnel::KEEPALIVE;
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + k, k);
+        loop {
+            let m = tokio::select! {
+                m = arx.next() => match m { Some(Ok(m)) => m, _ => break },
+                _ = tick.tick() => {
+                    if btx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let close = matches!(m, Message::Close(_));
             if matches!(m, Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) {
                 continue;
