@@ -4,7 +4,8 @@
 //! host's addresses raced, IPv6 first and IPv4 250 ms later, so a broken
 //! IPv6 route costs 250 ms, not the OS connect timeout (reqwest's hyper does
 //! the same for every API call; tungstenite's own connect tries addresses
-//! one after another).
+//! one after another), and a connect still pending after 750 ms is dialed
+//! again on a new socket (a dropped SYN would otherwise cost 5–6 s).
 use super::{ApiError, Client, Result};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
@@ -38,13 +39,39 @@ pub async fn connect(url: &str, headers: &[(&str, &str)], timeout: Duration) -> 
 
 /// The stagger between address families (RFC 8305's recommended 250 ms).
 const FAMILY_STAGGER: Duration = Duration::from_millis(250);
+/// No connection after this: dial every address again from a new source
+/// port while the first attempts keep going. Under the 1 s initial SYN
+/// retransmit, and far above a healthy handshake (tens of ms).
+const REDIAL_AFTER: Duration = Duration::from_millis(750);
+/// Connects started for one call, at most: the first round plus redials.
+const MAX_REDIALS: usize = 6;
 
 /// TCP to `host:port`, every resolved address raced: IPv6 and IPv4
 /// interleaved, the next one started [`FAMILY_STAGGER`] after the last (or
 /// at once when it failed); the first to connect wins. TCP_NODELAY on.
+///
+/// A SYN that is dropped (some edges drop a few percent of them, per flow)
+/// stalls a connect for the kernel's retransmits, 5–6 s or for good. So
+/// while nothing has connected, every [`REDIAL_AFTER`] the addresses are
+/// dialed again on a fresh socket (a new source port, so a new flow) next
+/// to the ones still trying: a lost SYN costs under a second.
 pub async fn tcp_happy(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
-    use futures_util::stream::{FuturesUnordered, StreamExt};
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{host}: no address")));
+    }
+    let s = race(addrs, tokio::net::TcpStream::connect, FAMILY_STAGGER, REDIAL_AFTER).await?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
+}
+
+/// [`tcp_happy`]'s race over `connect`.
+pub(crate) async fn race<T, F, Fut>(addrs: Vec<std::net::SocketAddr>, connect: F, stagger: Duration, redial: Duration) -> std::io::Result<T>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt};
     let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
     let mut order = Vec::new();
     let (mut a, mut b) = (v6.into_iter(), v4.into_iter());
@@ -54,38 +81,121 @@ pub async fn tcp_happy(host: &str, port: u16) -> std::io::Result<tokio::net::Tcp
             (x, y) => order.extend(x.into_iter().chain(y)),
         }
     }
-    let mut pending = order.into_iter();
+    let mut pending: std::collections::VecDeque<_> = order.iter().copied().collect();
+    let mut redials = 0usize;
     let mut tries = FuturesUnordered::new();
-    let mut last_err = std::io::Error::new(std::io::ErrorKind::NotFound, format!("{host}: no address"));
-    if let Some(first) = pending.next() {
-        tries.push(tokio::net::TcpStream::connect(first));
+    let mut last_err = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
+    if let Some(first) = pending.pop_front() {
+        tries.push(connect(first));
     }
     loop {
-        if tries.is_empty() && pending.len() == 0 {
+        if tries.is_empty() && pending.is_empty() {
             return Err(last_err);
         }
-        let next = tokio::time::sleep(FAMILY_STAGGER);
+        // The first round staggers by family; after it, redial while waiting.
+        let next = tokio::time::sleep(if pending.is_empty() { redial } else { stagger });
         tokio::pin!(next);
         tokio::select! {
             Some(r) = tries.next(), if !tries.is_empty() => match r {
-                Ok(s) => {
-                    let _ = s.set_nodelay(true);
-                    return Ok(s);
-                }
+                Ok(s) => return Ok(s),
                 Err(e) => {
                     last_err = e;
                     // A failure starts the next address at once.
-                    if let Some(a) = pending.next() {
-                        tries.push(tokio::net::TcpStream::connect(a));
+                    if let Some(a) = pending.pop_front() {
+                        tries.push(connect(a));
                     }
                 }
             },
-            _ = &mut next, if pending.len() > 0 => {
-                if let Some(a) = pending.next() {
-                    tries.push(tokio::net::TcpStream::connect(a));
+            _ = &mut next, if !pending.is_empty() || (redials < MAX_REDIALS && !tries.is_empty()) => {
+                if pending.is_empty() {
+                    // Still nothing: the same addresses again on new sockets.
+                    redials += 1;
+                    pending.extend(order.iter().copied());
+                }
+                if let Some(a) = pending.pop_front() {
+                    tries.push(connect(a));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::race;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const A: &str = "192.0.2.1:443";
+
+    /// The first SYN is lost (that connect never completes): a redial on a
+    /// new socket connects instead of waiting out the kernel's retransmits.
+    #[tokio::test]
+    async fn a_lost_syn_is_redialed_not_waited_out() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let t = Instant::now();
+        let got = race(vec![A.parse().unwrap()], move |_| {
+            let i = n2.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if i == 0 {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<usize, std::io::Error>(i)
+            }
+        }, Duration::from_millis(250), Duration::from_millis(100))
+        .await
+        .unwrap();
+        assert_eq!(got, 1, "the redial won");
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// A healthy connect is one attempt: no redial races it.
+    #[tokio::test]
+    async fn a_quick_connect_is_one_attempt() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        race(vec![A.parse().unwrap()], move |_| {
+            n2.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<(), std::io::Error>(()) }
+        }, Duration::from_millis(250), Duration::from_millis(100))
+        .await
+        .unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    /// Refused everywhere: the error at once, no redials (a redial helps a
+    /// lost SYN, not a closed port).
+    #[tokio::test]
+    async fn refused_everywhere_fails_at_once() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let t = Instant::now();
+        let e = race(vec![A.parse().unwrap(), "[2001:db8::1]:443".parse().unwrap()], move |_| {
+            n2.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)) }
+        }, Duration::from_millis(250), Duration::from_millis(100))
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
+
+    /// Nothing ever connects: redials stop at the cap (the caller's deadline ends the wait).
+    #[tokio::test]
+    async fn redials_are_capped() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let r = tokio::time::timeout(Duration::from_millis(1500), race(vec![A.parse().unwrap()], move |_| {
+            n2.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<std::io::Result<()>>()
+        }, Duration::from_millis(250), Duration::from_millis(50)))
+        .await;
+        assert!(r.is_err(), "still waiting on the attempts in flight");
+        assert_eq!(n.load(Ordering::SeqCst), 1 + super::MAX_REDIALS);
     }
 }
 

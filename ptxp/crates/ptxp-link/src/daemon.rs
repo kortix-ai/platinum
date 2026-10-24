@@ -33,6 +33,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 /// Next free port tries when the box's port is taken here.
 pub const PORT_TRIES: u16 = 20;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A forwarded connection slower than this to reach the box is logged.
+const SLOW_TUNNEL: Duration = Duration::from_secs(2);
 /// A send that does not complete in this long is a dead connection.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -701,23 +703,40 @@ impl Session {
 
     async fn accept(self: Arc<Self>, l: TcpListener, box_port: u16) {
         loop {
-            let Ok((sock, _)) = l.accept().await else {
-                // Out of fds and the like: do not spin.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+            let (sock, peer) = match l.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    // Out of fds and the like: do not spin.
+                    log(&format!("box port {box_port}: accept on {}: {e}", l.local_addr().map(|a| a.to_string()).unwrap_or_default()));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             let _ = sock.set_nodelay(true);
-            tokio::spawn(self.clone().tunnel(sock, box_port));
+            tokio::spawn(self.clone().tunnel(sock, box_port, peer));
         }
     }
 
     /// Bytes read before the WebSocket opens wait in the socket: nothing is lost.
-    async fn tunnel(self: Arc<Self>, sock: TcpStream, box_port: u16) {
-        let Ok(t) = tokio::time::timeout(Duration::from_secs(30), self.current()).await else { return };
-        match self.dial(&t, &format!("/tcp?port={box_port}")).await {
+    /// A connection that could not reach the box says why in the log.
+    async fn tunnel(self: Arc<Self>, sock: TcpStream, box_port: u16, peer: SocketAddr) {
+        let t0 = Instant::now();
+        let Ok(t) = tokio::time::timeout(Duration::from_secs(30), self.current()).await else {
+            log(&format!("box port {box_port}: a connection from {peer} dropped: no link for 30 s"));
+            return;
+        };
+        let res = self.dial(&t, &format!("/tcp?port={box_port}")).await;
+        let took = t0.elapsed();
+        if took > SLOW_TUNNEL {
+            log(&format!("box port {box_port}: a connection from {peer} took {} ms to reach the box", took.as_millis()));
+        }
+        match res {
             Ok(ws) => tunnel::pump(ws, sock).await,
-            Err(DialError::Refused(_)) => self.invalidate(&t),
-            Err(DialError::Other(_)) => {}
+            Err(DialError::Refused(code)) => {
+                log(&format!("box port {box_port}: a connection from {peer} was refused ({code}): preparing the link again"));
+                self.invalidate(&t)
+            }
+            Err(DialError::Other(e)) => log(&format!("box port {box_port}: a connection from {peer} dropped: {e}")),
         }
     }
 

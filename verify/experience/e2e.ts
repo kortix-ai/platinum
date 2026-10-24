@@ -798,8 +798,9 @@ async function r9Ports(): Promise<void> {
     return { ok: r.stdout === `host=localhost:${P1}`, detail: r.stdout.slice(0, 80) || `curl exit ${r.status}; daemon: ${daemonLog(8)}` };
   });
   await check('R9', 'bound on ::1 too', async () => {
-    const r = spawnSync('curl', ['-s', '-g', '-m', '5', `http://[::1]:${P1}/`], { encoding: 'utf8' });
-    return { ok: r.stdout.startsWith('host='), detail: r.stdout.slice(0, 80) || `no answer on [::1]; daemon: ${daemonLog(8)}` };
+    const r = spawnSync('curl', ['-s', '-g', '-m', '5', '-w', '\n@%{time_connect} %{time_total} %{exitcode}', `http://[::1]:${P1}/`], { encoding: 'utf8' });
+    const [body, timing] = r.stdout.split('\n@');
+    return { ok: body.startsWith('host='), detail: body.slice(0, 80) || `no answer on [::1] (curl connect/total/exit ${timing}); daemon: ${daemonLog(8)}` };
   });
   await check('R9', 'WebSocket echo through localhost (HMR)', async () => {
     await until(async () => (await httpGet(`http://127.0.0.1:${P2}/`, 1000)) !== null, 10_000, 100);
