@@ -27,7 +27,7 @@ jobs:
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -38,7 +38,7 @@ jobs:
 
   edge-typecheck:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -49,7 +49,7 @@ jobs:
 
   sdk-py-typecheck:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -68,7 +68,7 @@ jobs:
 
   web:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -93,7 +93,7 @@ jobs:
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test')))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
       contents: read
@@ -218,7 +218,7 @@ jobs:
 
   route-coverage:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
     services:
@@ -284,7 +284,7 @@ jobs:
 
   go-quality:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -313,7 +313,7 @@ jobs:
   # continue-on-error) once it has been observed green.
   nft-syntax:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
