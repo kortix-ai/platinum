@@ -579,6 +579,8 @@ per running hour, 8c/16g ≈ $0.43.
 | Staging repo state through the home volume is invisible to a running private mount | fixed: a fresh read-only mount is attached for the copy |
 | Node share is off for the org in production | needs the author's go-ahead |
 | `ptxp plan` run in `~/Projects/kortix` reports "0 repos in ~/Projects" (Rust build, 2026-10-24) | must start from the current directory (R26) and find suna, platinum, company |
+| A repo's local branches whose commits are on a remote-tracking ref the remote no longer has (deleted on GitHub, never pruned here) were left out of the bundle and skipped on the box (suna: 25 of 2,056) | fixed: the bundle excludes what `git ls-remote` says the clone will have, not the local `--remotes` |
+| Onboarding kept a box key on the home that had been revoked ("already there"), so boxes were signed out | fixed: the key on the home is checked against `/v1/auth/api-keys` and minted again when revoked or expired |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 
 ## Measured (platinum.dev, box 4c/8g, eu-west)
@@ -586,13 +588,13 @@ per running hour, 8c/16g ≈ $0.43.
 | What | Time |
 |---|---|
 | Box image build (first time) | ~3 min |
-| Home: gh + git | ~6 s |
-| Clone `suna` on the box | ~35 s |
+| Home: gh + git | ~6 s (TS) · 2.2 s; onboarding without repos 9.0 s (`reports/experience/benchmark.md`) |
+| Clone `suna` on the box | ~35 s; 52–58 s full (739 MB of history), 4.7 s blobless. Moving suna whole (2,056 branches, a 96 MB bundle): 84 s, platinum 15 s |
 | Terminal: connect → shell in tmux (cold) | 6.8 s |
-| Fork one box | 12.8 s |
-| Scale 3 (parallel) | 14.2 s |
-| Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s |
-| Home write on one box → visible on another (private mounts) | 8.5 s |
+| Fork one box | 12.8 s (TS) · 5.2–10.5 s (commit of the source 0.6–4.9 s + boot 3.7 s) |
+| Scale 3 (parallel) | 14.2 s (TS) · 5.3–6.3 s |
+| Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s (TS) · 6.9–8.4 s |
+| Home write on one box → visible on another (private mounts) | 8.5 s (TS) · 0.4–5.2 s (guest clocks) |
 | New window → prompt, running box (link terminal · `/terminal`) | 0.4–0.6 s · ~0.5–0.9 s; the first window of a new box 0.66 s once box setup prebuilds zsh's completion dump (2.1 s before: 0.56 s dump, cold page cache, and a box listing before the WebSocket) |
 | Keystroke echo p50, zsh with plugins (link · `/terminal`), region RTT 31 ms from Berlin | 38 ms · 42–44 ms; zsh's plugins cost 3 ms of it (measured on the box) |
 | Keystroke echo p90 | ~100–120 ms on either path: the Wi-Fi of the measuring Mac (ICMP to the host: p50 31 ms, p90 101 ms) |
@@ -683,7 +685,7 @@ are copied too: agent memory is part of the experience.
 | `ptxp attach [name] [--tab id]` | terminal on the box, in tmux session `tab-<id>` |
 | `ptxp fork <from> <to>` / `scale <n>` | more boxes on the same home |
 | `ptxp resize <name> --cpu --ram` | stop, resize, start |
-| `ptxp move <path>` | move a local repo onto a box |
+| `ptxp move <path> [--no-env-files]` | move a local repo onto a box (`--no-env-files` leaves ignored env files here) |
 | `ptxp hook install\|uninstall` | the shell hook: new terminal windows open on the box |
 | `ptxp open` | the web surface |
 
@@ -790,6 +792,6 @@ and the onboarding state from `/.pt/manifest.json`.
 | 6 | Link: ports, `pt local`, BROWSER | building |
 | 7 | API: a root-volume fork keeps mounts + metadata | done on `fix/root-fork-carries-mounts` (not deployed) |
 | 8 | Host: a root-volume box with env vars fails to boot | fixing on `fix/root-volume-boot-env`; boxes avoid env meanwhile |
-| 9 | Benchmark `verify/experience/bench.ts` (onboarding, dev loop, platform) | built; first live runs found #8 and the uid bug |
+| 9 | Benchmark `verify/experience/bench.ts` (onboarding, dev loop, platform) | drives the binary; 42/42 green on suna + platinum (`reports/experience/benchmark.md`); found the stale-branch bundle and the revoked box key |
 | 10 | The author's real move (all credentials, suna + platinum) | after #2, #6 and a green benchmark, with the author's approval |
 | 11 | Node share for the org in production | needs the author's go-ahead (production config) |

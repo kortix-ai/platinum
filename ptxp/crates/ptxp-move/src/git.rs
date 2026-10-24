@@ -47,6 +47,30 @@ pub fn git(cwd: &Path, args: &[&str]) -> Out {
     }
 }
 
+/// [`git`] with `input` on stdin.
+pub fn git_in(cwd: &Path, args: &[&str], input: &[u8]) -> Out {
+    use std::io::Write;
+    let child = command(cwd).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return Out { ok: false, out: vec![], err: format!("git: {e}") },
+    };
+    let mut stdin = child.stdin.take();
+    let input = input.to_vec();
+    // Written apart from the read, so a large answer cannot deadlock on a full pipe.
+    let writer = std::thread::spawn(move || {
+        if let Some(i) = stdin.as_mut() {
+            let _ = i.write_all(&input);
+        }
+    });
+    let o = child.wait_with_output();
+    let _ = writer.join();
+    match o {
+        Ok(o) => Out { ok: o.status.success(), out: o.stdout, err: String::from_utf8_lossy(&o.stderr).trim().to_string() },
+        Err(e) => Out { ok: false, out: vec![], err: format!("git: {e}") },
+    }
+}
+
 /// Stdout straight into `file` (bundles and diffs can be large).
 pub fn git_to(cwd: &Path, args: &[&str], file: &Path) -> Out {
     let f = match std::fs::File::create(file) {

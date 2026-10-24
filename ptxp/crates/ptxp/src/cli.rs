@@ -88,6 +88,9 @@ pub enum Command {
         /// Also recreate linked worktrees.
         #[arg(long)]
         worktrees: bool,
+        /// Leave ignored env files (`.env*`, `*.local`) on this computer.
+        #[arg(long)]
+        no_env_files: bool,
     },
     /// Copy one file from this computer's home to the same path on your home volume (treated as a credential).
     MoveFile { path: String },
