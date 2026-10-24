@@ -128,6 +128,18 @@ Host rollout was not source-required or qualified; the earlier #1926 host-gate
 failure remains preserved. Live QA, Darwin framing and fleet qualification
 remain blocked or unproven; metrics stay empty and frozen C8 is not rescored.
 
+Entry twenty-six fixes discrete load-evidence integrity. Fractional primary
+progress and boolean final ownership cannot qualify work or cleanup. The
+synthetic inventory control incorrectly credited 549 definitions before; it
+credits zero after. That is detector proof, not a live bank pass. The owning
+harness passes 459 tests; a real local producer/socket smoke completes 52
+controlled rounds and shuts down both threads. Its
+[release proof](improvement-evidence/2026-10-24-discrete-load-release.json) binds
+25 green PR checks and main's 10 successes plus one informational coverage skip.
+No CP/host deployment is source-required; API/edge trees and the live Development
+source remain unchanged. QA recording remains blocked; timing metrics stay empty.
+
+
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
 improvements retain raw durations so their p95 can be recomputed;
