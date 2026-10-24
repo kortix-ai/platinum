@@ -36,11 +36,10 @@ promotion, rollout or certified `WIN`.
 Each line records a stable ID, improvement kind, exact source/main commits,
 PR and Development deployment receipts, before/after behavior, scoped
 correctness proof, workload, metrics and qualification limits. Correctness,
-measurement and presentation fixes have no invented speedup. The initial
-Unshipped trials keep release fields null, metrics empty and qualification
-blocked; publishing their source/raw is not a product release or a win.
-backfill contains eleven improvements from PRs #1899–#1902, not eleven
-independent experiments.
+measurement and presentation fixes have no invented speedup. Unshipped trials
+keep release fields null, metrics empty and qualification blocked; publishing
+their source/raw is not a product release or a win. The initial backfill contains
+eleven improvements from PRs #1899–#1902, not eleven independent experiments.
 The next two entries retain PR #1905's historical-evidence authority repair and
 complete Worker/version enumeration under competing load. Their artifact
 includes the failed-before observations, fixed-load proof, cleanup checks,
@@ -151,10 +150,27 @@ No query code, speedup or score shipped. Frozen C8 bytes remain unchanged.
 The [class-aware replay](improvement-evidence/2026-10-24-native-list-history-replay.py)
 checks every evidence reference without turning UNQUALIFIED into PASS.
 
+Entry twenty-eight keeps the original host-command trial unqualified: its final
+control exhausted bounded PostgreSQL storage after 66 of 72 samples. The
+[original record](improvement-evidence/2026-10-24-host-command-native-coverage.json)
+retains failed/partial data and the withdrawn source; it authorizes no release
+or optimization credit.
+
+Entry twenty-nine records PR #1937's host-local row-locking scan. A separately
+approved, fresh WAL-bounded cohort passed all six conditions and 72 samples,
+with unchanged comparison guards and explicit checkpoint/headroom settings.
+The [work record](improvement-evidence/2026-10-24-host-command-query-work.json)
+retains logical buffer counters, complete plans, native overlap invariants and
+the deliberately failing cap mutant—not a latency, writer or fleet WIN. Its
+[release proof](improvement-evidence/2026-10-24-host-command-release.json)
+binds exact PR/main checks, the configured Development node's source version,
+fresh public TLS reads and executed authenticated smoke. Global score stays null.
+
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
-sources, correctness observations and release receipts. Measured component
-improvements retain raw durations so their p95 can be recomputed;
-failed guards and invalid producer attempts remain alongside the accepted
+sources, correctness observations and release receipts. Timing improvements
+retain raw durations so their p95 can be recomputed; logical query-work
+improvements retain complete plans and counter samples instead.
+Failed guards and invalid producer attempts remain alongside the accepted
 experiment. Machine-local paths inside captured receipts are historical
 metadata, not the sole evidence location. Journal evidence paths are relative
 to the repository root, with SHA256 and JSON Pointer selectors.
