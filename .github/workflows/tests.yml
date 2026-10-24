@@ -216,16 +216,12 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          # One copy of the migrated database per test worker (see the test
-          # step). CREATE DATABASE … TEMPLATE copies the files, so it is exact
-          # and takes well under a second each. Four workers, whatever the core
-          # count: every test process opens a pool of up to 17 connections
-          # (db/client.ts: 8 + 8 control + 1 meter) and the service allows 100.
+          # Keep the migrated database pristine. Each integration file clones
+          # a fresh leased slot in test-files.sh, including sequential reuse.
+          # Four workers: each process may open 17 connections (8 app, 8
+          # control, 1 meter), and the service allows 100.
           jobs=$(nproc); [ "$jobs" -le 4 ] || jobs=4
           echo "API_INT_JOBS=$jobs" >> "$GITHUB_ENV"
-          for k in $(seq 1 "$jobs"); do
-            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
-          done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
           # The step speaks plain S3 (SigV4 via curl) with the job's PT_INT_S3_*
@@ -251,13 +247,14 @@ jobs:
           # empty match so this BLOCKING lane can't pass vacuously.
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
-          # Each running file gets its own database (platinum_test_w<slot>,
-          # cloned by the migrate step), so files run side by side without
-          # seeing each other's rows, advisory locks or LISTEN channels.
+          # Every file starts from the pristine migrated database, even when
+          # a worker slot is reused. File-global billing/configuration checks
+          # must not see earlier files' retained rows.
           # selfHeal.reuseport asserts which process answers on a kernel port,
           # and the port space is shared by every process on the machine, so it
           # runs alone after the others.
           find src scripts -name '*.int.test.ts' | sort | \
+            TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
             bash scripts/test-files.sh "$RUNNER_TEMP/api-int" "$API_INT_JOBS" 2>&1 | tee "$RUNNER_TEMP/api-int.log"

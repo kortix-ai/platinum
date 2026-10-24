@@ -62,6 +62,23 @@ test('startup overrides, implicit connection identities, and malformed URLs fail
   }
 });
 
+test('worker patterns cannot alias leases onto a fixed database or vary connection identity', () => {
+  const env = { TEST_DATABASE_TEMPLATE_URL: template, DATABASE_URL: target };
+  for (const pattern of [target, `${target}?application_name={slot}`,
+    template.replace('guard:', 'guard{slot}:') + '_w1']) {
+    expect(() => testDatabaseResetPlan({ ...env, TEST_SLOT_DATABASE_URL: pattern }))
+      .toThrow('Slot URL must use');
+  }
+  expect(() => testDatabaseResetPlan({
+    ...env, TEST_SLOT_DATABASE_URL: `${template}_w{slot}?application_name=other`,
+  })).toThrow('Only the slot database path');
+  for (let slot = 1; slot <= 4; slot++) {
+    expect(testDatabaseResetPlan({
+      ...env, DATABASE_URL: `${template}_w${slot}`, TEST_SLOT_DATABASE_URL: `${template}_w{slot}`,
+    }).slotDatabase).toBe(`platinum_test_w${slot}`);
+  }
+});
+
 test('CLI guard errors fail closed without exposing connection credentials', () => {
   const credential = 'guard-credential-must-not-appear';
   const child = Bun.spawnSync([process.execPath, '--no-env-file',

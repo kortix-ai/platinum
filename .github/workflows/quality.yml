@@ -132,20 +132,13 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          # One copy of the migrated database per integration worker, as in
-          # tests.yml's api-int (four: each process may open 17 connections and
-          # the service allows 100).
-          for k in 1 2 3 4; do
-            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
-          done
       - name: apps/api per-file coverage
         working-directory: apps/api
         # The two blocking lanes of tests.yml, run side by side with coverage
         # on: one bun process per file (mock.module is process-global and leaks
         # across files), unit files with no database like api-unit, integration
-        # files on their own database copy like api-int. Serially this took
-        # 523 s, the longest job of a pull request. One lcov.info per test file;
-        # a failing file only warns — tests.yml is the correctness gate.
+        # files cloned afresh from the migrated template like api-int. One
+        # lcov.info per file; failures warn here — tests.yml gates correctness.
         run: |
           cov="$RUNNER_TEMP/cov"
           jobs=$(nproc); [ "$jobs" -le 8 ] || jobs=8
@@ -155,6 +148,7 @@ jobs:
           unit=$!
           find src scripts -name '*.int.test.ts' | sort | \
             TEST_COVERAGE_DIR="$cov" \
+            TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
             bash scripts/test-files.sh "$RUNNER_TEMP/int" 4 > "$RUNNER_TEMP/int.log" 2>&1 || true

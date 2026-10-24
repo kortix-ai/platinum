@@ -95,38 +95,31 @@ Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 
 ### Platinum CI execution
 
-The Platinum controller runs workflow YAML in disposable Development sandboxes and posts `Platinum / …` commit statuses.
-Add `ready-for-test` to a non-draft PR to run its checks.
-Pushes rerun checks while that label remains.
-Remove the label or convert to draft to cancel checks and reclaim the guest.
+Native GitHub Actions currently execute the workflow YAML. The `CI_RUNNER_*`
+repository variables select the runner classes. The retired Platinum controller
+is not a prerequisite for PR checks; do not restart it to replace missing
+GitHub Actions results.
 
-Remove and re-add the label to retry the same commit.
-Wait one controller poll between removal and addition, normally 30 seconds.
-Unlabelled PRs allocate no sandbox, and PR results do not block merging.
-The blocking suite must pass on a SHA before it deploys to any lane. It runs
-once per exact SHA: a promotion of a SHA main already tested deploys on that
-run's receipt (infra/ci/README.md, Test once per SHA).
+Add `ready-for-test` to a non-draft PR for its first admission. Further pushes
+run checks while that label remains. Preserve a failed run and repair the
+source on a new SHA; do not toggle labels or rerun a failed SHA to obtain green.
 
-This execution path is independent of GitHub Actions billing.
-Each PR/commit run shares one guest.
-Independent PR checks use two executor lanes with separate tool caches; all
-service-backed jobs share one sequential lane with fresh per-job containers.
-Matrix legs stay sequential within each lane. Deployments retain their dependency
-graph and sequential executor.
-
-Use the repository's `PLATINUM_CI_URL` and provide `PLATINUM_CI_TOKEN` through
-the process environment. Never place the token in a command argument. Dispatch
-and wait for an exact deployment with:
+PR checks and main deployment gates are separate executions. `tests.yml` has no
+standalone main-push trigger: the deployment workflows call its blocking suite.
+Check both `deploy-cp.yml` and `deploy-hosts.yml` when their source paths apply;
+one successful deployment does not qualify the other. A failed test blocks that
+workflow's deployment.
 
 ```bash
-node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref main --sha <full-sha> --wait
+gh pr checks <number> --watch
+gh run list --commit <full-sha>
+gh run view <run-id> --json headSha,status,conclusion,jobs
 ```
 
-The returned `/runs/<id>` receipt binds the workflow, branch and SHA to its
-conclusion; `/logs/<id>` holds the execution log. A branch update or an accepted
-dispatch is not deployment proof. Controller setup, lane credential mirroring,
-backup opt-out bootstrap order and independent physical cleanup verification
-are documented in [`infra/ci/README.md`](../infra/ci/README.md).
+Record the exact SHA, workflow and job conclusions, per-node version proof,
+public TLS health/manifest/auth-gate results and authenticated smoke. A green
+PR, branch update or successful dispatch is not live deployment proof.
+Push-only informational coverage skips are not passing tests.
 
 ## Promote Development to Staging
 

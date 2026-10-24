@@ -2,7 +2,11 @@ import postgres from 'postgres';
 
 class ResetRefusal extends Error {}
 
-type ResetEnvironment = { TEST_DATABASE_TEMPLATE_URL?: string; DATABASE_URL?: string };
+type ResetEnvironment = {
+  TEST_DATABASE_TEMPLATE_URL?: string;
+  TEST_SLOT_DATABASE_URL?: string;
+  DATABASE_URL?: string;
+};
 
 // Pure guard: no connection is opened until both explicit URLs pass every check.
 export function testDatabaseResetPlan(env: ResetEnvironment) {
@@ -38,6 +42,23 @@ export function testDatabaseResetPlan(env: ResetEnvironment) {
   }
   if (![1, 2, 3, 4].some((slot) => slotDatabase === `${templateDatabase}_w${slot}`)) {
     throw new ResetRefusal('Target must be exactly the template database plus _w1 through _w4.');
+  }
+  if (env.TEST_SLOT_DATABASE_URL !== undefined) {
+    // A fixed target or a token in a query/user field can alias several leases
+    // onto one database. Only the database path may vary with the slot.
+    let pattern: URL;
+    try {
+      pattern = new URL(env.TEST_SLOT_DATABASE_URL);
+    } catch {
+      throw new ResetRefusal('Slot URL must use the template database plus _w{slot}.');
+    }
+    if (pattern.pathname !== `/${templateDatabase}_w%7Bslot%7D`) {
+      throw new ResetRefusal('Slot URL must use the template database plus _w{slot}.');
+    }
+    pattern.pathname = target.pathname;
+    if (pattern.href !== target.href) {
+      throw new ResetRefusal('Only the slot database path may vary between worker leases.');
+    }
   }
   template.pathname = '/postgres';
   target.pathname = '/postgres';

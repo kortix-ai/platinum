@@ -74,6 +74,12 @@ need a migrated database, and host tests need Linux capabilities.
     interpreter, then invokes that environment's `python -m pip` and
     `python -m pytest`. Never bypass externally managed Python protections.
     Live E2E remains separately credential-gated, not an offline passing claim.
+19. Integration worker slots are leases, not shared fixture state. Both blocking
+    and coverage lanes set `TEST_DATABASE_TEMPLATE_URL` to the pristine migrated
+    test database and `TEST_SLOT_DATABASE_URL` to its `_w{slot}` copies. Reset
+    each slot before every file, including sequential reuse. Missing ownership
+    settings or a failed reset must fail the file before its tests start.
+    Never scope a global billing verifier to fixture IDs to hide ambient rows.
 
 ## Running everything against a region
 
