@@ -329,6 +329,21 @@ The onboard plan line now says how many files stay because nothing uses them,
 separately from what `--secrets` holds. Still documented, not changed:
 platinum's `packages/cli` frozen install refusal under bun 1.4.2 (P13 passes).
 
+## Round 3 (2026-10-24): fresh onboard after the round-2 fixes
+
+`kortix-v1` wiped again (`/work/{suna,platinum,company}`, `/work/.kortix`,
+pg data, docker containers and volumes, `~/.pt/secrets`) and all three
+onboarded fresh: devflow `--deep` 113 pass, 1 fail, 1 warn, 1 skip. C04 is
+the same four suites at the same company `15d434134` as round 2 (company's
+own state, no PTXP change). WARN S01 as before; SKIP B04's optional stripe
+CLI. The round-2 env fixes held: the stale and unused `.env.keys` files
+stayed on the Mac, and a second onboard on top of the moved repos was a
+no-op. Product finding, fixed:
+
+| Finding | Cause | Fix |
+|---|---|---|
+| a first onboard from a non-interactive context kept agent-browser 0.34.0 | round 2's diagnosis was incomplete: Homebrew's 0.34.0 (`/opt/homebrew/bin`, first on that PATH) shadowed nvm's 0.38.1, because `tools::for_box` took the PATH copy's version and read nvm only when PATH had none | `for_box` always reads the node-manager installs too and takes the newest version of all of them (`tools::newest`), so the box gets the copy the login shell runs whatever PATH ptxp started under |
+
 ## Unverified
 
 - pnpm 8.11 `ignore-scripts=true` skipping the root `prepare` is inferred from
