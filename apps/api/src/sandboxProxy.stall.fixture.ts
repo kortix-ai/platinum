@@ -1,10 +1,12 @@
 // Run in its own process by sandboxProxy.stall.int.test.ts: a fast upstream
 // that would send 256 MiB, proxied by forwardOverTcp behind Bun.serve, to a raw
 // TCP client that stops reading after its first bytes.
-import net from 'node:net';
+import { release as kernelRelease } from 'node:os';
+import { connectStalledClient, eagerlyBuffer } from './stalledTcpClient.fixture';
 import { forwardOverTcp, sandboxProxyMeteringDiagnostics } from './sandboxProxy';
 
 const MiB = 1024 * 1024;
+const greedy = process.argv.includes('--greedy');
 const enc = (s: string) => new TextEncoder().encode(s);
 
 type Up = { total: number; sent: number; seed: number };
@@ -48,28 +50,31 @@ const upstream = Bun.listen<Up>({
 let settled = 0;
 const proxy = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 60,
-  fetch(req) {
+  async fetch(req) {
     const path = new URL(req.url).pathname;
-    return forwardOverTcp({
+    const response = await forwardOverTcp({
       hostname: '127.0.0.1', port: upstream.port,
       reqBytes: enc(`GET ${path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n`), reqBodyBytes: null,
       signal: req.signal, onTransferSettled: () => { settled++; },
     });
+    if (greedy && path === '/') {
+      return new Response(eagerlyBuffer(response.body!), { status: response.status, headers: response.headers });
+    }
+    return response;
   },
 });
 if (proxy.port == null) throw new Error('fixture proxy did not bind');
 
 const rssBefore = process.memoryUsage().rss;
-const client = net.createConnection({ host: '127.0.0.1', port: proxy.port });
-client.on('error', () => {});
-client.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
-let clientBytes = 0;
-client.on('data', (d) => { clientBytes += d.length; client.pause(); });
+const { client, diagnostics: clientDiagnostics } = await connectStalledClient(proxy.port);
 
-await Bun.sleep(2_000);
+await Bun.sleep(1_500);
+const producedBeforeStall = produced;
+await Bun.sleep(500);
 const stalled = {
+  producedBeforeStall,
   producedBytes: produced,
-  clientBytes,
+  ...clientDiagnostics(),
   rssGrowthBytes: process.memoryUsage().rss - rssBefore,
   pausedTcpForwards: sandboxProxyMeteringDiagnostics().pausedTcpForwards,
   settled,
@@ -101,6 +106,8 @@ for (let i = 0; i < 50 && settled < 2; i++) await Bun.sleep(10);
 
 console.log(JSON.stringify({
   bun: Bun.version,
+  kernel: kernelRelease(),
+  greedy,
   stalled,
   producedAtCancel,
   producedAfterCancel: produced,
