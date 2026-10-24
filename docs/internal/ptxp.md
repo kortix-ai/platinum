@@ -10,9 +10,10 @@ This page is the spec. `ptxp` (a Rust workspace in `ptxp/`, one static
 binary), the web app and public page (`apps/web/app/ptxp/`), the skill
 (`skills/platinum-experience/`, installed as `ptxp`) and the end-to-end suite
 (`verify/experience/`) all build against it. The TypeScript prototype in
-`packages/cli/src/commands/box/` is the reference implementation the Rust
-binary replaces; it proved the design on the live platform. Change a name here
-first, then in every consumer.
+`packages/cli/src/commands/box/` (`pt box …`) is **superseded** by the Rust
+binary, which carries every behaviour and fix it proved on the live platform.
+It stays in the tree until the first `ptxp` release ships; then it goes. Change
+a name here first, then in every consumer.
 
 ## Goal
 
@@ -618,24 +619,39 @@ per running hour, 8c/16g ≈ $0.43.
 | `platinum.dev/ptxp/releases` needs `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of the private repository) on the web deployment | needs the author's go-ahead (production config); until then `PTXP_DOWNLOAD_BASE` points elsewhere |
 | The template (rev 3) predates node 22, bun 1.4.3, corepack pnpm, cloudflared and gitleaks in `ptxp/image/setup.sh` | the next rebuild (`ptxp image --rebuild`, a new template rev) carries them |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
+| Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), `devflow-kortix.sh` on a migrated box (R22), docker/`unshare -Ur` on a box (R20), `tmux -V` ≥ 3.6a (the E2E checks presence only) | open; each needs a deploy, a template rebuild or a test the platform can force |
+| Deferred client perf: a pre-dialed spare `/pty` and lazy `/tcp` in the link (agent protocol change), pipelined upload batches (~3 % of a cold home), setup's bootstrap and daemons as one managed process | open; every R15 budget is met without them (`reports/experience/perf.md`) |
+| Platform hill-climb backlog: serialized creates per org (scale), 3.7–8.5 s 404 for a deleted sandbox, 25–30 s no-op upload commit, 2.6–4.8 s running-disk commit, link route off Cloudflare, home visibility without node share | `reports/experience/perf.md` "Platform hill-climb backlog"; two need production config (`limits.spawn_skip_lock_unlimited_orgs`, node share) |
 
-## Measured (platinum.dev, box 4c/8g, eu-west)
+## Measured (platinum.dev, eu-west, from Belgrade)
 
-| What | Time |
-|---|---|
-| Box image build (first time) | ~3 min |
-| Home: gh + git | ~6 s (TS) · 2.2 s; onboarding without repos 9.0 s (`reports/experience/benchmark.md`) |
-| Clone `suna` on the box | ~35 s; 52–58 s full (739 MB of history), 4.7 s blobless. Moving suna whole (2,056 branches, a 96 MB bundle): 84 s, platinum 15 s |
-| Terminal: connect → shell in tmux (cold) | 6.8 s |
-| Fork one box | 12.8 s (TS) · 5.2–10.5 s (commit of the source 0.6–4.9 s + boot 3.7 s) |
-| Scale 3 (parallel) | 14.2 s (TS) · 5.3–6.3 s |
-| Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s (TS) · 6.9–8.4 s |
-| Home write on one box → visible on another (private mounts) | 8.5 s (TS) · 0.4–5.2 s (guest clocks) |
-| New window → prompt, running box (link terminal · `/terminal`) | 0.4–0.6 s · ~0.5–0.9 s; the first window of a new box 0.66 s once box setup prebuilds zsh's completion dump (2.1 s before: 0.56 s dump, cold page cache, and a box listing before the WebSocket) |
-| Keystroke echo p50, zsh with plugins (link · `/terminal`), region RTT 31 ms from Berlin | 38 ms · 42–44 ms; zsh's plugins cost 3 ms of it (measured on the box) |
-| Keystroke echo p90 | ~100–120 ms on either path: the Wi-Fi of the measuring Mac (ICMP to the host: p50 31 ms, p90 101 ms) |
-| Review pass, live E2E 184/184 (`reports/experience/e2e-2026-10-24T13-29-52.md`) | `seq 1 5000` → 5000 contiguous lines locally in 0.11 s (held shell); window → prompt 0.68 s; echo p50 60 ms at RTT 60 ms; port → localhost 0.32 s; start a stopped box 3.1 s; fork 6.7 s; resize 5.4 s; onboarding by the one Enter in 15 s (`reports/experience/ui/onboarding.cast`) |
-| Budget pass from Belgrade (`reports/experience/perf.md`, 2026-10-24) | window → prompt 0.33–0.43 s cached, 0.55–0.61 s uncached; echo through `ptxp attach` p50 38 ms / p90 39 ms on the faster route (`/terminal`; the link 55 ms, region RTT 53 ms); port → localhost 0.46 s after listening; a 2.2 GB, 17k-file home in 306 s at 4.6 MiB/s on the wire (7.0 MiB/s of files), unchanged in 2.1 s; first `ptxp save` 8.1 s |
+Sources: `reports/experience/benchmark.md` (kortix benchmark, box 4c/8g,
+42/42, run `kortix-2026-10-24T11-09-05`), `reports/experience/perf.md`
+(budget pass) and the final E2E `reports/experience/e2e-2026-10-24T13-44-18.md`
+(184/0 on `c9e0274a4`). "TS" is run 4 of the superseded prototype.
+
+| What | TS | ptxp (Rust) | Budget |
+|---|---:|---|---|
+| Cold start → first output | – | 1–3.5 ms | < 15 ms ✓ |
+| Install from a local release · warm CDN | – | 0.43–0.59 s · not measured (no release served yet) | < 5 s |
+| `ptxp scan`, 20k-file home | – | 46–50 ms warm, 0.13–0.35 s first | < 1 s ✓ |
+| Home upload, fresh 2.2 GB / 17k files | – | 306 s: 7.0 MiB/s of files, 4.6 MiB/s on the wire (deflated 2.24 → 1.49 GB) | link speed ✓ |
+| Home re-upload, unchanged | – | 0 bytes in 2.1 s | never resent ✓ |
+| Onboarding to a working box, no repos | 11.8 s | 9.0 s (boot 3.4 · setup 2.3 · home 2.2); the one-Enter flow 15 s (`reports/experience/ui/onboarding.cast`) | reported |
+| Move suna (2,056 branches, 2,836 local-only commits) · platinum | 40.7 s failed · 8.2 s failed | 83.8 s ✓ · 14.7 s ✓, same HEAD and `git status` | reported |
+| New window → prompt, running box | 6.8 s | 0.33–0.48 s cached, 0.55–0.68 s uncached | < 1 s ✓ |
+| Keystroke echo p50 / p90 / p99 | 87 / 175 / 349 ms | 38–57 / 39–59 / 46–111 ms at a 53–62 ms region RTT | RTT + 10 ms ✓ |
+| Box port → `localhost` after listening | – | 0.22–0.48 s | < 1 s ✓ |
+| Fast output → local scrollback | – | `seq 1 5000`: 5000 contiguous lines in 0.11 s | – |
+| Start a stopped box · stop | 7.2 s (stop → start) | 2.5–3.9 s · 2.0–3.2 s | platform floor |
+| Fork one box | 12.8 s | 5.3–9.1 s (source commit 0.6–4.9 s + boot 3.7 s) | platform floor |
+| Scale 3 · scale 5 (parallel) | 14.2 s · – | 6.2 s · 11.0 s (creates serialize per org) | reported |
+| Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s | 4.8–8.4 s | reported |
+| `ptxp save` first · later · box from the reference | – | 8.1 s · 4.5 s · 4.1 s | reported |
+| Home write → visible on another box (private mounts) | 6.2–8.5 s | 0.4–5.2 s | reported (instant with node share) |
+| On the box: `git status` suna · platinum (Mac) | – | 59 ms (78) · 16 ms (56) | – |
+| On the box: suna `pnpm install` cold · warm · no-op | – | 38.4 · 15.8 · 2.4 s | – |
+| Binary size: darwin-arm64 · linux x86_64 · aarch64 (musl) | – | 6.0 · 7.7–7.9 · 6.6 MiB | < 16 MiB ✓ |
 
 ## Objects
 
@@ -848,16 +864,42 @@ and the onboarding state from `/.pt/manifest.json`.
 
 ## Plan and status
 
-| # | Piece | Status |
-|---|---|---|
-| 1 | `ptxp` CLI (Rust): scan, plan, onboard (agent-guided or here), up, attach, hold, tabs, fork, scale, resize, stop, rm, move, move-file, move-secret, exec, hook, link, local, open, image, doctor, save, restore, usage, login, metrics, bench | built; `cargo test --workspace` green |
-| 2 | Box image `pt-experience-3`, setup script | built (rev 3); the R20 tool additions wait for the next rebuild |
-| 3 | Home migration with history window, credentials in-process, path rewrite | built; measured on the author's Mac: 10.7 GB at 30 days |
-| 4 | Repo move: clone from remote + local-only bundle + diff + untracked + env files, worktrees as worktrees | built; live run in progress |
-| 5 | Web `/ptxp/app`: boxes, desktop, terminals as dev, metrics, setup; `/ptxp` public page; `/ptxp/releases` | built; live in Development once deployed |
-| 6 | Link: ports, `ptxp local`, BROWSER | built; proven by the E2E |
-| 7 | API: a root-volume fork keeps mounts + metadata | done on `fix/root-fork-carries-mounts` (not deployed) |
-| 8 | Host: a root-volume box with env vars fails to boot | fixing on `fix/root-volume-boot-env`; boxes avoid env meanwhile |
-| 9 | Benchmark `verify/experience/bench.ts` (onboarding, dev loop, platform) | drives the binary; 42/42 green on suna + platinum (`reports/experience/benchmark.md`); found the stale-branch bundle and the revoked box key |
-| 10 | The author's real move (all credentials, suna + platinum) | after #2, #6 and a green benchmark, with the author's approval |
-| 11 | Node share for the org in production | needs the author's go-ahead (production config) |
+As of `c9e0274a4` (2026-10-24). Evidence paths are under `reports/experience/`;
+"E2E" is `e2e-2026-10-24T13-44-18.md` (184 passed, 0 failed, run on that
+commit against production with a fixture home).
+
+| # | Requirement | Status | Evidence |
+|---|---|---|---|
+| R1 | One-step migration | met | E2E R1 (6); `ui/onboarding.cast`: bare `ptxp` → Enter → working box in 15 s; every choice has a flag (`--region`, `--skip-prod` included) |
+| R2 | Everything moves | partial | E2E R2 (22): 14 kinds arrive 0600, byte-for-byte, paths rewritten; doctor asks each provider. With fake fixture credentials only gh is proven live (benchmark: `gh auth status` 319 ms); the other providers are proven by the real move |
+| R3 | Repos with their state | met | `benchmark.md`: suna and platinum, same HEAD and `git status`; E2E R3 (5) incl. worktrees |
+| R4 | One identity across N boxes | met | E2E R4 (3): home write visible on another box in 1.4 s; a login made on one box used on another |
+| R5 | Fork, scale, resize | partial | E2E R5 (9): fork carries `/work`, packages, home and `pt.*` metadata; scale 2, resize. Largest scale run: 5 (`perf.md`), not 30+ |
+| R6 | Crash-safe machine | partial | E2E R6 (4): a package survives stop/start and fork. Host loss and `ptxp image --rebuild` not exercised |
+| R7 | Preinstalled | met | E2E R7 (14), `ptxp doctor`; tmux version not asserted (open) |
+| R8 | Terminals on the box, feel local | met | E2E R8 (9): no alternate screen, `seq 1 5000` whole in scrollback, resize, reconnect, echo p50 58 ms at RTT 62 ms; hook never locks out (exit 3 falls through) |
+| R9 | Ports like VS Code Remote | met | E2E R9 (6): `Host: localhost:P`, `::1`, WebSocket/HMR, notification; 0.22 s |
+| R10 | The box reaches the computer | met | E2E R10 (12): `local cp` both ways, `open`, `BROWSER`, clipboard, symlink-escape and denylist refusals |
+| R11 | Web | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); typecheck and `next build` pass; screenshots predate the review-fix pass and the signed-in app is not visually re-verified; not deployed |
+| R12 | One skill | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` green |
+| R13 | Proven | met | E2E 184/0; `benchmark.md` 42/42 on the author's suna and platinum |
+| R14 | Beautiful | met | `ui/install.cast`, `onboarding.cast` (splash, plan, one Enter), `plan.cast`, `attach.cast`, `status.cast`, `doctor.cast`, `scale.cast`, `components.cast`; installer frames equal `brand::installer_frames` (test) |
+| R15 | Fast | partial | every measured budget met (see Measured); warm-CDN install not measured until `/ptxp/releases` is live |
+| R16 | Measured from the client | met | E2E R16 (17): scrubbed events incl. `link.prepare`, `port.forward`, onboarding `scan`; `ptxp bench --suite quick`; `loop.sh` seeded `trend.md` |
+| R17 | Login and configuration | met | E2E R17 (7): `--token -`, lanes, config, whoami, logout revokes; loopback `/cli-auth` and `--no-browser` unit-tested |
+| R18 | Resize | v1 met; live is v1.1 | E2E R18 (6): stop-resize-start 6.1 s, sessions, link and ports back by themselves; live CPU/RAM on `feat/live-resize` (not deployed, not host-validated) |
+| R19 | Machine as a reference | met | E2E R19 (9): save, list, scale from the reference, restore |
+| R20 | The right Linux | partial | template `pt-experience` rev 3 (node 24, bun 1.4.4); `ptxp/image/setup.sh` has node 22, bun 1.4.3, corepack pnpm, cloudflared, gitleaks, cache vars, PATH order, inotify limits, waiting for the next rebuild; docker and `unshare -Ur` not checked |
+
+Beyond R1–R20: R26 met (E2E: the first window opens in the start repo's
+`/work` path); R28 `ptxp usage` built, default size the tier maximum; R22 not
+yet run (`devflow-kortix.sh` needs the real migrated box); R21, R24, R27 are v1.1.
+
+| Piece | Status |
+|---|---|
+| `ptxp` (Rust) | built; `cargo test --workspace` and clippy green; darwin + static musl binaries under 16 MiB; no release tag yet |
+| TS prototype (`packages/cli/src/commands/box/`) | superseded; removed after the first `ptxp` release |
+| API `fix/root-fork-carries-mounts` · host `fix/root-volume-boot-env` · `feat/live-resize` | local branches, not pushed or deployed; ptxp works around the first two |
+| `/ptxp/releases` on the web | built; needs `PTXP_RELEASES_GITHUB_TOKEN` on the web deployment (production config) |
+| Node share for the org in production | needs the author's go-ahead (production config) |
+| The author's real move (all credentials, suna + platinum + company) | not started; needs the author's approval, after the release is installable |
