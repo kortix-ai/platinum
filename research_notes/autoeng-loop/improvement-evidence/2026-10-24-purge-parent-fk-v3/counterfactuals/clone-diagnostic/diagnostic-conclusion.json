@@ -1,0 +1,1422 @@
+{
+  "status": "DIAGNOSTIC_ONLY_MECHANISM_CONFIRMED_ORIGINAL_CAUSE_INCONCLUSIVE",
+  "acceptedPerformanceWin": false,
+  "originalV2StillDeliveryInvalid": true,
+  "noCandidateIndexBuilt": true,
+  "fixedSixWindowCohort": [
+    {
+      "label": "wal_log0",
+      "strategy": "WAL_LOG",
+      "exit": 0
+    },
+    {
+      "label": "wal_log1",
+      "strategy": "WAL_LOG",
+      "exit": 0
+    },
+    {
+      "label": "wal_log2",
+      "strategy": "WAL_LOG",
+      "exit": 0
+    },
+    {
+      "label": "file_copy0",
+      "strategy": "FILE_COPY",
+      "exit": 0
+    },
+    {
+      "label": "file_copy1",
+      "strategy": "FILE_COPY",
+      "exit": 0
+    },
+    {
+      "label": "file_copy2",
+      "strategy": "FILE_COPY",
+      "exit": 0
+    }
+  ],
+  "equivalence": {
+    "uniqueFullRowDigests": [
+      "bc20ea7a662ed54147727f0ac8a9c54f"
+    ],
+    "allDataChildRetentionBucketAuditOraclesPass": true,
+    "writes": 240,
+    "parentDeletes": 114,
+    "legacyAuditPreservedPerWindow": 5,
+    "allSampleDatabasesIndependentlyAbsent": true
+  },
+  "confirmedMechanism": [
+    "WAL_LOG clone inserts/writes about290.667MB WAL per327.982MB template, whereas FILE_COPY clone writes2552/2784/2992bytes and completes2 requested checkpoints before local window.",
+    "Fullrow warmup and equivalence did NOT quiesce clone-induced storage writes: WAL_LOG fixed windows record159.093\u2013174.424MB cgroup device writes, versus FILE_COPY2.236\u20132.626MB. This is direct fixture IO contamination across readiness, not a latency score.",
+    "First WAL_LOG checkpoint(log reason wal) starts00:12:34.201 and completes00:12:42.194, overlapping the entire00:12:36.694\u201300:12:41.694 load window. All three FILE_COPY pre/post checkpoints finish before their ready-bound windows.",
+    "DROP DATABASE also generates immediate force wait checkpoint logs after each window; source/readbacks/log timeline retained.",
+    "Producer and PostgreSQL window cpu.stat deltas show0 nr_throttled/throttled_usec; memory high/max/OOM events show0. This excludes observed cgroup quota/OOM events in these six windows, not global host interference."
+  ],
+  "limits": [
+    "Original V2 failed run captured no WAL/checkpoint/cgroup/server telemetry. The exact cause of its128.385ms late timer CANNOT be established retrospectively.",
+    "This six-window diagnostic did not reproduce >100ms dispatch or >4000ms completion failure. WAL_LOG1 has91.069ms diagnostic writep95 (>original50ms), explicitly not admitted/rescored; other diagnostic latencies are not acceptance evidence.",
+    "Three WAL_LOG then three FILE_COPY is order-confounded. No causal latency benefit or global/fleet WIN follows.",
+    "cpu.pressure and io.pressure files unavailable in both cgroups; flags/errors retained. Native IO timings disabled and not enabled; cumulative pg stats may lag. Global-host CPU/IO pressure therefore not fully observed."
+  ],
+  "proposalNotExecuted": {
+    "fixtureOnly": "For a separately approved future producer, explicit CREATE DATABASE ... TEMPLATE ... STRATEGY FILE_COPY, native command completion of pre/post checkpoints BEFORE identical fullrow warmup/equivalence and local-clock publication. Retain WAL/checkpoint/IO boundary receipts to audit fixture isolation.",
+    "notClaimed": "Not a proven fix for original V2 timer; not a new admitted protocol or index acceptance; no timings authorized/run beyond these six diagnostic windows.",
+    "unchanged": "Actual production SQL/common audit, original40writes/50ms burst,5s localwindow,100msdispatch/4000mscompletion,800write epoch50ms,objective50%,resourcecaps/fsync/planner/GUC/pools and oracle placement must stay unchanged.",
+    "approvalRequired": true
+  },
+  "primaryReference": "https://www.postgresql.org/docs/16/sql-createdatabase.html#CREATE-DATABASE-STRATEGY",
+  "windowSummaries": [
+    {
+      "label": "wal_log0",
+      "strategy": "WAL_LOG",
+      "cloneMs": 1500.600331,
+      "cloneWalWriteBytes": 290666728,
+      "cloneWalInsertBytes": 290666728,
+      "warmupWalWriteBytes": 56,
+      "windowWalWriteBytes": 1058720,
+      "templateBytes": "327982103",
+      "relationBytes": "311713792",
+      "heapBytes": "272998400",
+      "digest": "bc20ea7a662ed54147727f0ac8a9c54f",
+      "checkpoints": {
+        "checkpoints_timed": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "checkpoints_req": [
+          1,
+          2,
+          2,
+          2
+        ],
+        "checkpoint_write_time": [
+          56,
+          56,
+          56,
+          56
+        ],
+        "checkpoint_sync_time": [
+          356,
+          356,
+          356,
+          356
+        ],
+        "buffers_checkpoint": [
+          923,
+          2365,
+          2365,
+          2365
+        ],
+        "buffers_backend": [
+          119900,
+          153961,
+          161040,
+          161125
+        ],
+        "buffers_backend_fsync": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "windowCpuDelta": {
+        "producer": {
+          "usage_usec": 63445,
+          "user_usec": 51687,
+          "system_usec": 11759,
+          "nice_usec": 0,
+          "nr_periods": 30,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "postgres": {
+          "usage_usec": 1421685,
+          "user_usec": 1055068,
+          "system_usec": 366618,
+          "nice_usec": 0,
+          "nr_periods": 33,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        }
+      },
+      "memory": {
+        "producer": {
+          "before": "38957056\n",
+          "after": "44650496\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        },
+        "postgres": {
+          "before": "1212502016\n",
+          "after": "1270611968\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      "utcStart": "2026-10-24T00:12:36.694000+00:00",
+      "utcEnd": "2026-10-24T00:12:41.694000+00:00",
+      "diagnosticDeleteMs": 1198.969263,
+      "diagnosticWriteP95Ms": 9.80721799999992,
+      "guardFailures": [],
+      "allExactOracles": true,
+      "cleanup": [
+        {
+          "name": "pfkd_wal_log0_0",
+          "absent": true
+        }
+      ],
+      "statsUnavailable": [
+        [
+          "before_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "io.pressure"
+        ]
+      ],
+      "postgresIoDelta": {
+        "clone": {
+          "rbytes": 60432384,
+          "wbytes": 588267520,
+          "rios": 1214,
+          "wios": 739
+        },
+        "warmup": {
+          "rbytes": 42536960,
+          "wbytes": 2174976,
+          "rios": 122,
+          "wios": 90
+        },
+        "window": {
+          "rbytes": 4767744,
+          "wbytes": 166850560,
+          "rios": 57,
+          "wios": 254
+        }
+      },
+      "checkpointIntervalsOverlappingWindow": [
+        {
+          "start": "2026-10-24T00:12:34.201729230Z",
+          "reason": "wal",
+          "startLine": "2026-10-24T00:12:34.201729230Z 2026-10-24 00:12:34.201 UTC [62] LOG:  checkpoint starting: wal",
+          "end": "2026-10-24T00:12:42.194519132Z",
+          "completeLine": "2026-10-24T00:12:42.194519132Z 2026-10-24 00:12:42.194 UTC [62] LOG:  checkpoint complete: wrote 1445 buffers (8.8%); 0 WAL file(s) added, 0 removed, 33 recycled; write=7.795 s, sync=0.047 s, total=7.993 s; sync files=979, longest=0.017 s, average=0.001 s; distance=535425 kB, estimate=535425 kB; lsn=0/2A095B40, redo lsn=0/223FF530"
+        }
+      ]
+    },
+    {
+      "label": "wal_log1",
+      "strategy": "WAL_LOG",
+      "cloneMs": 606.99499,
+      "cloneWalWriteBytes": 290666928,
+      "cloneWalInsertBytes": 290666928,
+      "warmupWalWriteBytes": 0,
+      "windowWalWriteBytes": 193152,
+      "templateBytes": "327982103",
+      "relationBytes": "311713792",
+      "heapBytes": "272998400",
+      "digest": "bc20ea7a662ed54147727f0ac8a9c54f",
+      "checkpoints": {
+        "checkpoints_timed": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "checkpoints_req": [
+          3,
+          3,
+          3,
+          3
+        ],
+        "checkpoint_write_time": [
+          7852,
+          7852,
+          7852,
+          7852
+        ],
+        "checkpoint_sync_time": [
+          407,
+          407,
+          407,
+          407
+        ],
+        "buffers_checkpoint": [
+          2366,
+          2366,
+          2366,
+          2366
+        ],
+        "buffers_backend": [
+          161126,
+          185730,
+          201814,
+          201814
+        ],
+        "buffers_backend_fsync": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "windowCpuDelta": {
+        "producer": {
+          "usage_usec": 64257,
+          "user_usec": 54980,
+          "system_usec": 9277,
+          "nice_usec": 0,
+          "nr_periods": 31,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "postgres": {
+          "usage_usec": 1351778,
+          "user_usec": 1048092,
+          "system_usec": 303685,
+          "nice_usec": 0,
+          "nr_periods": 27,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        }
+      },
+      "memory": {
+        "producer": {
+          "before": "18714624\n",
+          "after": "21057536\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        },
+        "postgres": {
+          "before": "1510731776\n",
+          "after": "1549578240\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      "utcStart": "2026-10-24T00:12:45.381000+00:00",
+      "utcEnd": "2026-10-24T00:12:50.381000+00:00",
+      "diagnosticDeleteMs": 1197.846615,
+      "diagnosticWriteP95Ms": 91.0694940000003,
+      "guardFailures": [],
+      "allExactOracles": true,
+      "cleanup": [
+        {
+          "name": "pfkd_wal_log1_0",
+          "absent": true
+        }
+      ],
+      "statsUnavailable": [
+        [
+          "before_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "io.pressure"
+        ]
+      ],
+      "postgresIoDelta": {
+        "clone": {
+          "rbytes": 1007616,
+          "wbytes": 290996224,
+          "rios": 75,
+          "wios": 299
+        },
+        "warmup": {
+          "rbytes": 0,
+          "wbytes": 3563520,
+          "rios": 0,
+          "wios": 74
+        },
+        "window": {
+          "rbytes": 0,
+          "wbytes": 174424064,
+          "rios": 0,
+          "wios": 332
+        }
+      },
+      "checkpointIntervalsOverlappingWindow": []
+    },
+    {
+      "label": "wal_log2",
+      "strategy": "WAL_LOG",
+      "cloneMs": 581.4976919999999,
+      "cloneWalWriteBytes": 290667152,
+      "cloneWalInsertBytes": 290667152,
+      "warmupWalWriteBytes": 0,
+      "windowWalWriteBytes": 189216,
+      "templateBytes": "327982103",
+      "relationBytes": "311713792",
+      "heapBytes": "272998400",
+      "digest": "bc20ea7a662ed54147727f0ac8a9c54f",
+      "checkpoints": {
+        "checkpoints_timed": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "checkpoints_req": [
+          4,
+          4,
+          4,
+          4
+        ],
+        "checkpoint_write_time": [
+          7854,
+          7854,
+          7854,
+          7854
+        ],
+        "checkpoint_sync_time": [
+          418,
+          418,
+          418,
+          418
+        ],
+        "buffers_checkpoint": [
+          2367,
+          2367,
+          2367,
+          2367
+        ],
+        "buffers_backend": [
+          201944,
+          226734,
+          234926,
+          242665
+        ],
+        "buffers_backend_fsync": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "windowCpuDelta": {
+        "producer": {
+          "usage_usec": 65598,
+          "user_usec": 50928,
+          "system_usec": 14671,
+          "nice_usec": 0,
+          "nr_periods": 27,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "postgres": {
+          "usage_usec": 1361743,
+          "user_usec": 1054877,
+          "system_usec": 306865,
+          "nice_usec": 0,
+          "nr_periods": 27,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        }
+      },
+      "memory": {
+        "producer": {
+          "before": "17670144\n",
+          "after": "20160512\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        },
+        "postgres": {
+          "before": "1632870400\n",
+          "after": "1667588096\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      "utcStart": "2026-10-24T00:12:53.560000+00:00",
+      "utcEnd": "2026-10-24T00:12:58.560000+00:00",
+      "diagnosticDeleteMs": 1176.8180360000001,
+      "diagnosticWriteP95Ms": 9.035187999999835,
+      "guardFailures": [],
+      "allExactOracles": true,
+      "cleanup": [
+        {
+          "name": "pfkd_wal_log2_0",
+          "absent": true
+        }
+      ],
+      "statsUnavailable": [
+        [
+          "before_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "io.pressure"
+        ]
+      ],
+      "postgresIoDelta": {
+        "clone": {
+          "rbytes": 0,
+          "wbytes": 291004416,
+          "rios": 0,
+          "wios": 377
+        },
+        "warmup": {
+          "rbytes": 0,
+          "wbytes": 3203072,
+          "rios": 0,
+          "wios": 79
+        },
+        "window": {
+          "rbytes": 0,
+          "wbytes": 159092736,
+          "rios": 0,
+          "wios": 401
+        }
+      },
+      "checkpointIntervalsOverlappingWindow": []
+    },
+    {
+      "label": "file_copy0",
+      "strategy": "FILE_COPY",
+      "cloneMs": 3313.1032290000003,
+      "cloneWalWriteBytes": 2552,
+      "cloneWalInsertBytes": 2552,
+      "warmupWalWriteBytes": 0,
+      "windowWalWriteBytes": 1158504,
+      "templateBytes": "327982103",
+      "relationBytes": "311713792",
+      "heapBytes": "272998400",
+      "digest": "bc20ea7a662ed54147727f0ac8a9c54f",
+      "checkpoints": {
+        "checkpoints_timed": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "checkpoints_req": [
+          5,
+          7,
+          7,
+          7
+        ],
+        "checkpoint_write_time": [
+          7857,
+          7861,
+          7861,
+          7861
+        ],
+        "checkpoint_sync_time": [
+          424,
+          432,
+          432,
+          432
+        ],
+        "buffers_checkpoint": [
+          2368,
+          2371,
+          2371,
+          2371
+        ],
+        "buffers_backend": [
+          242797,
+          242797,
+          242797,
+          242797
+        ],
+        "buffers_backend_fsync": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "windowCpuDelta": {
+        "producer": {
+          "usage_usec": 69151,
+          "user_usec": 60938,
+          "system_usec": 8212,
+          "nice_usec": 0,
+          "nr_periods": 30,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "postgres": {
+          "usage_usec": 1295576,
+          "user_usec": 1075321,
+          "system_usec": 220254,
+          "nice_usec": 0,
+          "nr_periods": 27,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        }
+      },
+      "memory": {
+        "producer": {
+          "before": "17760256\n",
+          "after": "20627456\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        },
+        "postgres": {
+          "before": "1633144832\n",
+          "after": "1667399680\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      "utcStart": "2026-10-24T00:13:04.555000+00:00",
+      "utcEnd": "2026-10-24T00:13:09.555000+00:00",
+      "diagnosticDeleteMs": 1178.1171400000003,
+      "diagnosticWriteP95Ms": 7.996121999999559,
+      "guardFailures": [],
+      "allExactOracles": true,
+      "cleanup": [
+        {
+          "name": "pfkd_file_copy0_0",
+          "absent": true
+        }
+      ],
+      "statsUnavailable": [
+        [
+          "before_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "io.pressure"
+        ]
+      ],
+      "postgresIoDelta": {
+        "clone": {
+          "rbytes": 0,
+          "wbytes": 333021184,
+          "rios": 0,
+          "wios": 3611
+        },
+        "warmup": {
+          "rbytes": 0,
+          "wbytes": 0,
+          "rios": 0,
+          "wios": 0
+        },
+        "window": {
+          "rbytes": 0,
+          "wbytes": 2547712,
+          "rios": 0,
+          "wios": 206
+        }
+      },
+      "checkpointIntervalsOverlappingWindow": []
+    },
+    {
+      "label": "file_copy1",
+      "strategy": "FILE_COPY",
+      "cloneMs": 1584.2103200000001,
+      "cloneWalWriteBytes": 2784,
+      "cloneWalInsertBytes": 40440,
+      "warmupWalWriteBytes": 80272,
+      "windowWalWriteBytes": 1160256,
+      "templateBytes": "327982103",
+      "relationBytes": "311713792",
+      "heapBytes": "272998400",
+      "digest": "bc20ea7a662ed54147727f0ac8a9c54f",
+      "checkpoints": {
+        "checkpoints_timed": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "checkpoints_req": [
+          8,
+          10,
+          10,
+          10
+        ],
+        "checkpoint_write_time": [
+          7864,
+          7867,
+          7867,
+          7867
+        ],
+        "checkpoint_sync_time": [
+          436,
+          443,
+          443,
+          443
+        ],
+        "buffers_checkpoint": [
+          2372,
+          2375,
+          2375,
+          2375
+        ],
+        "buffers_backend": [
+          242869,
+          242869,
+          242869,
+          242869
+        ],
+        "buffers_backend_fsync": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "windowCpuDelta": {
+        "producer": {
+          "usage_usec": 48914,
+          "user_usec": 39936,
+          "system_usec": 8977,
+          "nice_usec": 0,
+          "nr_periods": 27,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "postgres": {
+          "usage_usec": 1372311,
+          "user_usec": 1038205,
+          "system_usec": 334106,
+          "nice_usec": 0,
+          "nr_periods": 24,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        }
+      },
+      "memory": {
+        "producer": {
+          "before": "19066880\n",
+          "after": "20713472\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        },
+        "postgres": {
+          "before": "887922688\n",
+          "after": "926543872\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      "utcStart": "2026-10-24T00:13:13.495000+00:00",
+      "utcEnd": "2026-10-24T00:13:18.495000+00:00",
+      "diagnosticDeleteMs": 1247.412068,
+      "diagnosticWriteP95Ms": 8.657861000000139,
+      "guardFailures": [],
+      "allExactOracles": true,
+      "cleanup": [
+        {
+          "name": "pfkd_file_copy1_0",
+          "absent": true
+        }
+      ],
+      "statsUnavailable": [
+        [
+          "before_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "io.pressure"
+        ]
+      ],
+      "postgresIoDelta": {
+        "clone": {
+          "rbytes": 3301376,
+          "wbytes": 333074432,
+          "rios": 144,
+          "wios": 3631
+        },
+        "warmup": {
+          "rbytes": 285179904,
+          "wbytes": 417792,
+          "rios": 276,
+          "wios": 9
+        },
+        "window": {
+          "rbytes": 3383296,
+          "wbytes": 2625536,
+          "rios": 164,
+          "wios": 205
+        }
+      },
+      "checkpointIntervalsOverlappingWindow": []
+    },
+    {
+      "label": "file_copy2",
+      "strategy": "FILE_COPY",
+      "cloneMs": 1698.6221460000002,
+      "cloneWalWriteBytes": 2992,
+      "cloneWalInsertBytes": 3048,
+      "warmupWalWriteBytes": 56,
+      "windowWalWriteBytes": 1161352,
+      "templateBytes": "327819791",
+      "relationBytes": "311713792",
+      "heapBytes": "272998400",
+      "digest": "bc20ea7a662ed54147727f0ac8a9c54f",
+      "checkpoints": {
+        "checkpoints_timed": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "checkpoints_req": [
+          11,
+          13,
+          13,
+          13
+        ],
+        "checkpoint_write_time": [
+          7870,
+          7873,
+          7873,
+          7873
+        ],
+        "checkpoint_sync_time": [
+          459,
+          467,
+          467,
+          467
+        ],
+        "buffers_checkpoint": [
+          2376,
+          2379,
+          2379,
+          2379
+        ],
+        "buffers_backend": [
+          242946,
+          242946,
+          242946,
+          242946
+        ],
+        "buffers_backend_fsync": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "windowCpuDelta": {
+        "producer": {
+          "usage_usec": 67876,
+          "user_usec": 58705,
+          "system_usec": 9171,
+          "nice_usec": 0,
+          "nr_periods": 27,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "postgres": {
+          "usage_usec": 1384785,
+          "user_usec": 1099855,
+          "system_usec": 284931,
+          "nice_usec": 0,
+          "nr_periods": 30,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        }
+      },
+      "memory": {
+        "producer": {
+          "before": "17948672\n",
+          "after": "20631552\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        },
+        "postgres": {
+          "before": "928784384\n",
+          "after": "964435968\n",
+          "eventsDelta": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      "utcStart": "2026-10-24T00:13:22.435000+00:00",
+      "utcEnd": "2026-10-24T00:13:27.435000+00:00",
+      "diagnosticDeleteMs": 1255.3368990000004,
+      "diagnosticWriteP95Ms": 9.459597999999914,
+      "guardFailures": [],
+      "allExactOracles": true,
+      "cleanup": [
+        {
+          "name": "pfkd_file_copy2_0",
+          "absent": true
+        }
+      ],
+      "statsUnavailable": [
+        [
+          "before_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "before_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_clone",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_warmup_before_local_clock",
+          "postgres",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "producer",
+          "io.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "cpu.pressure"
+        ],
+        [
+          "after_fixed_window",
+          "postgres",
+          "io.pressure"
+        ]
+      ],
+      "postgresIoDelta": {
+        "clone": {
+          "rbytes": 0,
+          "wbytes": 332886016,
+          "rios": 0,
+          "wios": 3585
+        },
+        "warmup": {
+          "rbytes": 0,
+          "wbytes": 12288,
+          "rios": 0,
+          "wios": 3
+        },
+        "window": {
+          "rbytes": 0,
+          "wbytes": 2236416,
+          "rios": 0,
+          "wios": 187
+        }
+      },
+      "checkpointIntervalsOverlappingWindow": []
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "authority": "Main explicit source-fix approval",
+  "purpose": "Semantic guard-scope repair before comparisons, not threshold change.",
+  "originalInvocationRetained": "delayedreadiness.json and harness.mjs-sample-delayedreadiness.log.json remain GUARD_FAILED, writeP95Ms445.703431 diagnostic; never relabeled/rescored. Original producer retained as harness.pre-guard-scope-fix.mjs and committed draft222c7b1ed.",
+  "epochContract": "mode=epoch asserts exactly20 samples/800 writes/20 DB cleanup receipts before unchanged <=50ms write p95 acceptance.",
+  "sampleContract": "mode=sample asserts1 sample/40 writes/1 DB cleanup plus all existing exact data/readiness/full5s/overlap/100ms dispatch/4000ms completion gates. Write p95 is computed and labeled UNQUALIFIED_DIAGNOSTIC_CORRECTNESS_ONLY; acceptedPerformanceWin=false, cannot admit comparisons.",
+  "unchanged": [
+    "pools",
+    "GUCs",
+    "rates",
+    "fixed local window",
+    "row model",
+    "mutation load",
+    "performance objective",
+    "all comparative guards"
+  ],
+  "mandatoryNextAction": "New actual6000ms delayed-setup correctness-only smoke on a fresh clone with distinct label; parent reviews before new explicit comparative quiet approval.",
+  "hashes": {
+    "harness.mjs": "0f300b406ffa6d59bc8a48ba5cfb00bc6e39368047a32856b9a600dc2dc44ab4",
+    "harness.pre-guard-scope-fix.mjs": "dc57811840ea125e08aa419eaaea792916f443e05db76f66ba68a1f78a84a209",
+    "preregistration.json": "1b53f831b2e63c5669b6cd2b219975a4da45d4417d8d86db84a7db18dd85379f",
+    "analyze.py": "a65a50f9919662e4d42ba6d376db6d180ec9e08b1bb233b4a6159534b3da1ec4",
+    "run-comparisons.py": "027692a22226b12ee2ade215047dfe7a686b24c90fc496003fd79a599fccd818"
+  }
+}

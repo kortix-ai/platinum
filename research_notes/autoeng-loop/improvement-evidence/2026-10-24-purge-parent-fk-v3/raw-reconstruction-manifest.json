@@ -1,0 +1,65 @@
+{
+  "encoding": "pt-native-json-cas-v1",
+  "scope": "Lossless native snapshots/rows/telemetry refs only. ALL individual writes, RETURNING/readbacks, deletion returns, endstates, ordinal/completion order and scalar timings remain directly readable.",
+  "nativeValueFile": "native-values.json",
+  "epochs": [
+    {
+      "label": "AA1",
+      "file": "epochs/AA1.json",
+      "rawFile": "AA1.json",
+      "rawSha256": "aec98b25c475a8bbffb56497e4fea4b27d427eb70aae9ca63fafb31ee5339783",
+      "rawBytes": 12072917,
+      "writes": 800,
+      "samples": 20
+    },
+    {
+      "label": "AA2",
+      "file": "epochs/AA2.json",
+      "rawFile": "AA2.json",
+      "rawSha256": "394c4ca1de616ec905081c9f9de7b88fcf894c8ee4c48349d288901bb339a094",
+      "rawBytes": 12074134,
+      "writes": 800,
+      "samples": 20
+    },
+    {
+      "label": "A1",
+      "file": "epochs/A1.json",
+      "rawFile": "A1.json",
+      "rawSha256": "16be4d0abc0911aaba5f24b774ff6efa7f2064a86c7a1e554ee615a6cafddb8d",
+      "rawBytes": 12070857,
+      "writes": 800,
+      "samples": 20
+    },
+    {
+      "label": "B1",
+      "file": "epochs/B1.json",
+      "rawFile": "B1.json",
+      "rawSha256": "86715bb8895a2262804d0b5a5e82507f39827e8f693e1d8daa0ea66e4b75d56a",
+      "rawBytes": 12066299,
+      "writes": 800,
+      "samples": 20
+    },
+    {
+      "label": "B2",
+      "file": "epochs/B2.json",
+      "rawFile": "B2.json",
+      "rawSha256": "dbf750944c93d477683ed831c77eda86adbc7d2156ceb78be406199054628103",
+      "rawBytes": 12067351,
+      "writes": 800,
+      "samples": 20
+    },
+    {
+      "label": "A2",
+      "file": "epochs/A2.json",
+      "rawFile": "A2.json",
+      "rawSha256": "e7e9e958dc5159559146294ebd65a58dbdd43313595bc15ddddfec454a3d2d9f",
+      "rawBytes": 12072398,
+      "writes": 800,
+      "samples": 20
+    }
+  ],
+  "totalWrites": 4800,
+  "totalSamples": 120,
+  "nativeValues": 8960,
+  "nativeValueFileSha256": "98cf86469af76ac8158c81bfa4fd26ce386737945e92d52f0d3f1ba60dd1fb39"
+}

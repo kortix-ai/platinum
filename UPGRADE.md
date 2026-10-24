@@ -221,15 +221,75 @@ A cleanup-only `parent_id` FK-support index was created **after** the final
 comparative epoch; it is not part of this candidate or any measured HTTP epoch.
 Its separate diagnostic plans and source references are retained with the
 cleanup record. The unindexed self-FK probe scanned 33,373 buffers versus 2
-after indexing; this identifies a future investigation, not an additional
-production index or a qualified hard-delete performance claim.
+after indexing; those cleanup-only numbers did not qualify that earlier HTTP
+candidate for a hard-delete performance claim.
 
 Deletion audit migration `0153` adds nullable descriptor and bucket locators
 and updates the existing tombstone/hard-delete recording function. It changes
 neither trigger firing rules nor 30/90-day retention. Existing history remains
 NULL where those locators were never recorded; do not backfill it from today's
 storage configuration. This transactional migration creates no hot-table index.
-The unqualified parent-FK experiment is not part of this correctness release.
+That audit-only correctness release did not include the then-unqualified
+parent-FK experiment.
+
+`2026-10-24-sandboxes-parent-fk-index.sql` is a separately qualified follow-on.
+It adds `sandboxes_parent_fk_idx` on `(parent_id) WHERE parent_id IS NOT NULL`.
+The self-FK's `ON DELETE SET NULL` action must find **all** children, including
+soft-deleted rows and rows in other organizations. Keep the existing
+`sandboxes_parent_idx` live-child inventory index: its `(org_id, parent_id)`
+key and live-row predicate serve a different query and cannot cover this check.
+No organization, state, runtime or deletion-state restriction belongs on the
+FK-support index; no purge/failed-start predicate or 30/90-day retention changes.
+
+Drizzle `0154`, generated from audit migration `0153`, records metadata only.
+Run the concurrent hand file against the direct endpoint, outside the
+transactional migrator, before deployment; verify `pg_index.indisvalid` and
+`indisready`. If an interrupted build leaves an invalid index, drop only that
+invalid index concurrently and rerun the hand file: `IF NOT EXISTS` will not
+repair it. Non-null parent inserts, parent changes and deletes pay the
+additional B-tree maintenance cost; null-root rows occupy no index entries.
+
+The separate FK V3 experiment admitted A/A (p95 ratio 1.050) before ABBA.
+Its one registered objective was at least 50% lower **DB DELETE+RETURNING
+round-trip p95** in both pairs, using the SQL captured from the unmodified
+production purge export. It did not measure the held-count query, asynchronous
+S3 completion, public API latency or fleet behavior.
+
+| Arm | DELETE p95 (ms) | Writer p95 including independent readback (ms) |
+|---|---:|---:|
+| A1 | 1,336.73 | 8.68 |
+| B1 | 247.72 | 10.08 |
+| B2 | 254.00 | 11.94 |
+| A2 | 1,376.88 | 9.84 |
+
+The two DELETE pairs improved 81.47% and 81.55%. Writer p95 **increased**,
+but remained inside the registered per-epoch 50 ms and paired guards; this is
+not an all-latencies-lower or statistical/global WIN claim. Every epoch kept
+20 samples, 800 verified writes and 20 independently absent sample databases.
+All 120 samples began from equivalent 200,000-row clones; all 4,800 mutation
+RETURNING/separate-SELECT oracles and native-microsecond row/child/retention/
+audit guards passed. Maximum dispatch lag was 44.001 ms, with no early, late,
+over-4-second or dropped operations. The index stayed 16 KiB; sandbox relation
+growth was 0.0053%.
+
+These were isolated five-second load windows with variable setup gaps:
+40 writes at 50 ms offsets in the first two seconds (20/s burst, 40% duty,
+8/s window average), with the purge at +500 ms. All sample and plan clones
+used native `FILE_COPY` pre/post-checkpoint completion before identical
+read-only full-row warmup and clock publication. Durability, planner, pool and
+resource settings stayed unchanged. PostgreSQL-native JSON retained timestamp
+microseconds; a committed +1 microsecond/same-millisecond child mutation was
+rejected by the same full-row validator. Prior setup/delivery-invalid attempts,
+the zero-row timestamp-bind control and diagnostic-only clone probes remain
+retained and unqualified, not rescored.
+
+Separate actual-DELETE EXPLAINs attributed 1,077.429 / 3.214 / 1,064.201 ms to
+the parent self-FK's 19 trigger calls before/with/after the index. They do not
+expose the internal RI statement's plan. The separately prepared external
+lookup is **only an analogous planner diagnostic**, not proof of that internal
+plan. Full raw epochs, all writes, plans, source bindings, controls and
+independent audit-retaining physical cleanup are retained in
+[`2026-10-24-purge-parent-fk-v3`](research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-parent-fk-v3/result.json).
 
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)

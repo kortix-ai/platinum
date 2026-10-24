@@ -1,0 +1,157 @@
+{
+  "scope": "Identical owned DB metadata fixture for both arms, not S3 bytes or async completion timing.",
+  "traces": [
+    {
+      "expected": {
+        "id": "pfk-user31",
+        "org_id": "pfk-target",
+        "backup_s3_key": "owned/user31",
+        "backup_s3_bucket": "pfk-backup",
+        "archive_s3_key": "owned/user31/archive.tar.zst",
+        "archive_s3_bucket": "pfk-archive",
+        "snap_refs_descriptor_key": null,
+        "snap_refs_bucket": null
+      },
+      "returned": [
+        {
+          "id": "pfk-user31",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/user31",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": "owned/user31/archive.tar.zst",
+          "archive_s3_bucket": "pfk-archive",
+          "snap_refs_descriptor_key": null,
+          "snap_refs_bucket": null
+        }
+      ],
+      "readback": [
+        {
+          "id": "pfk-user31",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/user31",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": "owned/user31/archive.tar.zst",
+          "archive_s3_bucket": "pfk-archive",
+          "snap_refs_descriptor_key": null,
+          "snap_refs_bucket": null
+        }
+      ],
+      "returnOracle": true,
+      "readbackOracle": true
+    },
+    {
+      "expected": {
+        "id": "pfk-system91",
+        "org_id": "pfk-target",
+        "backup_s3_key": "owned/system91",
+        "backup_s3_bucket": "pfk-backup",
+        "archive_s3_key": null,
+        "archive_s3_bucket": null,
+        "snap_refs_descriptor_key": "owned/system91/immutable-resume-v2.json",
+        "snap_refs_bucket": "pfk-snapshot"
+      },
+      "returned": [
+        {
+          "id": "pfk-system91",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/system91",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": null,
+          "archive_s3_bucket": null,
+          "snap_refs_descriptor_key": "owned/system91/immutable-resume-v2.json",
+          "snap_refs_bucket": "pfk-snapshot"
+        }
+      ],
+      "readback": [
+        {
+          "id": "pfk-system91",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/system91",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": null,
+          "archive_s3_bucket": null,
+          "snap_refs_descriptor_key": "owned/system91/immutable-resume-v2.json",
+          "snap_refs_bucket": "pfk-snapshot"
+        }
+      ],
+      "returnOracle": true,
+      "readbackOracle": true
+    },
+    {
+      "expected": {
+        "id": "pfk-archived31",
+        "org_id": "pfk-target",
+        "backup_s3_key": "owned/archived31",
+        "backup_s3_bucket": "pfk-backup",
+        "archive_s3_key": null,
+        "archive_s3_bucket": null,
+        "snap_refs_descriptor_key": null,
+        "snap_refs_bucket": null
+      },
+      "returned": [
+        {
+          "id": "pfk-archived31",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/archived31",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": null,
+          "archive_s3_bucket": null,
+          "snap_refs_descriptor_key": null,
+          "snap_refs_bucket": null
+        }
+      ],
+      "readback": [
+        {
+          "id": "pfk-archived31",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/archived31",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": null,
+          "archive_s3_bucket": null,
+          "snap_refs_descriptor_key": null,
+          "snap_refs_bucket": null
+        }
+      ],
+      "returnOracle": true,
+      "readbackOracle": true
+    },
+    {
+      "expected": {
+        "id": "pfk-system45",
+        "org_id": "pfk-target",
+        "backup_s3_key": "owned/system45",
+        "backup_s3_bucket": "pfk-backup",
+        "archive_s3_key": null,
+        "archive_s3_bucket": null,
+        "snap_refs_descriptor_key": null,
+        "snap_refs_bucket": null
+      },
+      "returned": [
+        {
+          "id": "pfk-system45",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/system45",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": null,
+          "archive_s3_bucket": null,
+          "snap_refs_descriptor_key": null,
+          "snap_refs_bucket": null
+        }
+      ],
+      "readback": [
+        {
+          "id": "pfk-system45",
+          "org_id": "pfk-target",
+          "backup_s3_key": "owned/system45",
+          "backup_s3_bucket": "pfk-backup",
+          "archive_s3_key": null,
+          "archive_s3_bucket": null,
+          "snap_refs_descriptor_key": null,
+          "snap_refs_bucket": null
+        }
+      ],
+      "returnOracle": true,
+      "readbackOracle": true
+    }
+  ]
+}

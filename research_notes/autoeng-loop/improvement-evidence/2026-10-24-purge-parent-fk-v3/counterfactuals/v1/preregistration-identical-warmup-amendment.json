@@ -1,0 +1,14 @@
+{
+  "parentApproval": "QUIET APPROVAL after final common-source/model smoke and preregistration pass; identical read-only warmup required before measured schedules.",
+  "treatment": "Existing per-clone snapshot() performs identical full-table read-only md5(s::text) over all 200000 complete sandbox rows, plus exact same child/special/audit reads in A and B after cloning candidate/baseline template. This touches the entire heap before every sample, neutralizing candidate index-build heap warming. No warmup DELETE, mutation, planner setting or disabled trigger.",
+  "additionalEvidenceBeforeTimings": "Added EXPLAIN (FORMAT JSON), without ANALYZE, of the unchanged full-row digest query and actual warmup begin/completed/row/digest timestamps to every sample raw trace. Warmup is wholly before fixed measured schedules and is not the objective.",
+  "unchanged": "All original preregistration objective, A/A/ABBA epochs, sample sizes, arrival rates, 5000ms schedule, 19-row eligibility, writer, space, delivery and cleanup gates. Prior source bindings and plans remain retained.",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024/harness.ts": "1b738a7455fafc06fcee19419519aed0320a03d589e98a13af9fdf5cdb9ef669",
+    "/tmp/pt-purge-fk-20261024/run-comparisons.py": "bf2870da54dbdad252737dc24de5e4e7f6d2f1320e3ce6ee6de80a7cdb1191d3",
+    "/tmp/pt-purge-fk-20261024/analyze.py": "60b62b392e54267be3943496c0fa117680e0e9a0ad26eef1eac6c29ea51f80be",
+    "/tmp/pt-purge-fk-20261024/production-query-audit154.json": "8efc96081a00de89aa0ae3885d63726588453ebfa443a29580f657df74cc1b15",
+    "/tmp/pt-purge-fk-20261024/preregistration-audit154-amendment.json": "8f9472c61501357367816b4c787305f4d5d9c740a608ce066aea4914323a4d34",
+    "/tmp/pt-purge-fk-20261024/preregistration.json": "c6039560f3cfca6ef1be923fe59e889fc7ae47cc7b77846a0ac30e33d9501d60"
+  }
+}

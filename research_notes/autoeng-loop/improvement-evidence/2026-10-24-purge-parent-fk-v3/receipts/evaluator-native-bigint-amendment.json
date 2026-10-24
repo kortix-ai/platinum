@@ -1,0 +1,6 @@
+{
+  "scope": "Before any V3comparison; no harness/model/clock/threshold change",
+  "reason": "PostgreSQL generic_plans is bigintOID20; postgres.js defaultsunknown types tostring (src/types.js:5-14 excludes20). Losslessint()normalization required before >0 generic-plan gate, matchingexisting int()size/counter patterns.",
+  "change": "int(r[generic_plans])>0 instead of directstring>0; no predicate or acceptancebudget change.",
+  "analyzerSha256": "5e565e6ce0dd33234dd82efec5809ebc1aa0de1439f3ecfe2cb0610b34a2c395"
+}

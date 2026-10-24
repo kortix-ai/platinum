@@ -1,0 +1,79 @@
+{
+  "encoding": "pt-native-json-cas-v1",
+  "rawEpochRootSha256": "18d34b5c77cc7a625ef52f3a7524e3483e9d9adb119d8a9cf66032d7672e4514",
+  "rootHashDefinition": "SHA256 of UTF8 lines <rawFile> TAB <rawBytes> TAB <rawSha256> LF in AA1,AA2,A1,B1,B2,A2 order. Exact lines included.",
+  "rootHashLines": "AA1.json\t12072917\taec98b25c475a8bbffb56497e4fea4b27d427eb70aae9ca63fafb31ee5339783\nAA2.json\t12074134\t394c4ca1de616ec905081c9f9de7b88fcf894c8ee4c48349d288901bb339a094\nA1.json\t12070857\t16be4d0abc0911aaba5f24b774ff6efa7f2064a86c7a1e554ee615a6cafddb8d\nB1.json\t12066299\t86715bb8895a2262804d0b5a5e82507f39827e8f693e1d8daa0ea66e4b75d56a\nB2.json\t12067351\tdbf750944c93d477683ed831c77eda86adbc7d2156ceb78be406199054628103\nA2.json\t12072398\te7e9e958dc5159559146294ebd65a58dbdd43313595bc15ddddfec454a3d2d9f\n",
+  "originalRawEpochBytes": 72423956,
+  "fullDirectMutationRecords": 4800,
+  "decodeCommand": "bun source/decode-native-evidence.mjs <this_bundle_directory> <new_output_directory>",
+  "roundtrip": "roundtrip-result.json: independent decoder process reads ONLY bundle/manifest, verifies8960nativevaluehashes then all6rawbyteSHA256+lengths exactly;120windows/4800records. No values,field names,microseconds,numbers,keyorder or completion-array order lost.",
+  "nativeRefs": "Only repeated native snapshots/rows/telemetry/warmupplans use content-addressed refs. Every writes[] record including actualRETURNING+separateSELECT values, allscalar timings, deletions/endstate remain direct plainJSON. NativeJSONstrings never Date-converted.",
+  "ordering": "writes[] is actual completion order, NOT dispatch order; unique i is the scheduled ordinal. Preserve originalorder; replay checks ordinals and overlapsets, not list insertion order.",
+  "sourceGitIdentities": [
+    {
+      "path": "apps/api",
+      "git_tree_oid": "3bf74c13a0a7462f5077d9e2fb3731d30362cbde",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f"
+    },
+    {
+      "path": ".",
+      "git_commit_oid": "378248fa9e384da155f1d551fca3ba6c84228aca",
+      "role": "actual-mainbase"
+    }
+  ],
+  "productSourceReconstruction": [
+    {
+      "path": "apps/api/src/reconciler.ts",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/src/db/schema.ts",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/migrations/2026-10-24-sandboxes-parent-fk-index.sql",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "8205cfe53552601eb156a32174756c26861dc6d8a78a3b1e93f77b2f4598daf0",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/drizzle/migrations/0154_sandbox_parent_fk.sql",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "30d907badec072d5cf314762046cb23df5f1a9354f1fdf0e7e743e44d284b038",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/drizzle/migrations/meta/0153_snapshot.json",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "fec2aca97ad4601715a7dc7260fa64414326eab4e392597edf536802149f161c",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/drizzle/migrations/meta/0154_snapshot.json",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "76f20b161ec4680d6c0fa88123815387917002bcac28f5be55091a3478ea3b34",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    },
+    {
+      "path": "apps/api/drizzle/migrations/meta/_journal.json",
+      "git_commit_oid": "53d2db8fdfaa20db680850873783ae7556be066f",
+      "sha256": "ce7212e40a00ec4cffa33547ffe07cd1d98d5c8ab56893d8a4277ad9d0e326ee",
+      "reconstruction": "git show <git_commit_oid>:<path>"
+    }
+  ],
+  "measurementAndCodecSource": "source/: frozen producer/capture/evaluator/telemetry/preparation files plus encoder/independentdecoder, verbatim copied; receipts/final-source-binding.json preserves original22 hashes.",
+  "independentReplay": "independent-replay/checker.py/result.json preserved verbatim fromParent. Checker originalpaths are intentional provenance; for a newoffline replay use a localcopy changing ONLY R/outputpath to reconstructedroot, placing receipts/baseline-state-main153-native.json,its-preimages,production-query-main153.json beside decodedepochfiles. OriginalParentreceipt/checker are not rewritten or rerun.",
+  "counterfactuals": "counterfactuals/ preserves all oldtop-levelV1/V2/clone-diagnosticraw/source/invalid/cleanup files verbatim; their oldlatencies remain unqualified. Initialnative\u00b5scontrol zeroCAS/rawgap/badclaim correction remainunder receipts/.",
+  "completeOriginalRawArchive": "full-raw-archive.json binds full-raw.tar.gz (3449008 bytes, SHA256 126d22b13139375ba466982683d221ab5fff9912060a5a0e76fc0e0b2452a1f4). It includes all four full original /tmp proof roots, original parent replay and actual product source/indexmetadata; full-raw-input-manifest.json hashes the 715 raw/source inputs. bundle-manifest.json separately binds all published plaintext/shared-native/codec/archive files.",
+  "noSecretSources": "Only owned syntheticDB/source/cgroup/log data; no dotenv/privateenvfiles/personalProductionQA or actualS3objects. Canonicaltracked-export scanner receipt is recorded separately."
+}
