@@ -80,6 +80,18 @@ need a migrated database, and host tests need Linux capabilities.
     each slot before every file, including sequential reuse. Missing ownership
     settings or a failed reset must fail the file before its tests start.
     Never scope a global billing verifier to fixture IDs to hide ambient rows.
+20. Host command handoff is not guest execution. `host-command-claims` uses
+    real PostgreSQL row locks and overlapping pollers to check archive caps,
+    unique delivery, lock release and backup → delete → post-delete ordering.
+    Run against a fully migrated owned database; skipped integration cases
+    provide no correctness credit. Native direct-claim receipts and query plans
+    do not certify a live host, fleet, or end-to-end archive.
+21. Budget bounded PostgreSQL fixtures for WAL and `VACUUM FULL` rewrite space,
+    not just table bytes. `max_wal_size` is a checkpoint target, not a hard
+    storage ceiling. Preregister fixed housekeeping and free-space gates;
+    resource exhaustion leaves that cohort unqualified. A separately
+    preregistered runtime/cohort cannot rewrite the failed original. Logical
+    query-buffer reductions do not establish latency, writer or fleet wins.
 
 ## Running everything against a region
 
@@ -138,6 +150,7 @@ bun --no-env-file tests/test.ts inventory
 bun tests/test.ts run sdk-ts cli mcp
 bun run test:flows:offline
 bun tests/test.ts recorder sandbox-lifecycle > /tmp/flow.mjs
+bun --no-env-file tests/test.ts run host-command-claims # owned migrated PostgreSQL required
 ```
 
 ### Read-only journey inventory

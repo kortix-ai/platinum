@@ -138,3 +138,61 @@ dbTest('a user-facing boot is handed out before older background byte-movers', a
   expect(got).toEqual([start, create].sort());
   for (const id of bg) expect(got).not.toContain(id);
 });
+
+dbTest('overlapping polls skip locked archives without exceeding the cap or crossing a delete fence', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  const archives: string[] = [];
+  for (let i = 0; i < 8; i++) archives.push(await enqueue('sandbox.archive', 1000 - i));
+  for (let i = 0; i < 6; i++) await enqueue('sandbox.backup', 500 - i);
+  const backup = await enqueue('sandbox.backup', 400);
+  const [{ sandbox_id: sbx }] = await pg!`SELECT sandbox_id FROM host_commands WHERE id = ${backup}`;
+  const del = `cmd_claimtest_locked_delete_${seq++}`;
+  const post = `cmd_claimtest_locked_post_${seq++}`;
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+            VALUES (${del}, ${HOST}, ${sbx}, 'sandbox.delete', ${pg!.json({ sandboxId: sbx })},
+                    'pending', now() - interval '300 seconds'),
+                   (${post}, ${HOST}, ${sbx}, 'sandbox.stop', ${pg!.json({ sandboxId: sbx })},
+                    'pending', now() - interval '200 seconds')`;
+
+  const pair = async () => {
+    const batches = await Promise.all([poll(4), poll(4)]);
+    const ids = batches.flat().map((row) => row.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(await held()).toBeLessThanOrEqual(CAP);
+    expect(ids).not.toContain(del);
+    expect(ids).not.toContain(post);
+    return ids;
+  };
+  let lock: postgres.ReservedSql | undefined = await pg!.reserve();
+  try {
+    // Keep a real competing transaction's row locks throughout both polls.
+    // No sleeps: neither poll may receive these two rows until COMMIT below.
+    await lock`BEGIN`;
+    await lock`SELECT id FROM host_commands WHERE id = ANY(${archives.slice(0, 2)}) FOR UPDATE`;
+    const first = await pair();
+    for (const id of archives.slice(0, 2)) expect(first).not.toContain(id);
+    expect(await held()).toBe(CAP - 2);
+
+    await lock`COMMIT`;
+    lock.release();
+    lock = undefined;
+    const second = await pair();
+    for (const id of archives.slice(0, 2)) expect(second).toContain(id);
+    expect(await held()).toBe(CAP);
+    const third = await pair();
+    for (const id of archives) expect(third).not.toContain(id);
+    const delivered = [...first, ...second, ...third];
+    expect(new Set(delivered).size).toBe(delivered.length);
+    expect(delivered).toContain(backup);
+
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${backup}`;
+    expect((await poll(8)).map((row) => row.id)).toEqual([del]);
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${del}`;
+    expect((await poll(8)).map((row) => row.id)).toEqual([post]);
+  } finally {
+    if (lock) {
+      try { await lock`ROLLBACK`; }
+      finally { lock.release(); }
+    }
+  }
+});
