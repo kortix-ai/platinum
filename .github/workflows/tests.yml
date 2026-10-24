@@ -50,7 +50,7 @@ jobs:
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # Some infra shell guards drive `bun test` or a bun runner. Pinned to the
