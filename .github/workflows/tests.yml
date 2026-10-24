@@ -332,8 +332,11 @@ jobs:
         working-directory: packages/sdk-py
         run: |
           set -o pipefail
-          pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
-          pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          # Keep installs and pytest on the selected interpreter, outside the
+          # runner's externally managed system Python.
+          python -m venv "$RUNNER_TEMP/sdk-py-tests"
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
