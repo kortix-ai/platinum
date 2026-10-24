@@ -1,11 +1,15 @@
 """Synthetic offline receipt falsification, not live load/correctness certification."""
 import copy
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from functools import lru_cache
 
 import loadlab_decision as decision
 import benchmark_catalog
 import benchmark_plan
+import benchmark_receipts
 import dynamic_cases
 import loadlab_variations as variations
 import loadlab_identity as identity_evidence
@@ -171,6 +175,55 @@ class CorrectnessFirstDecisionTests(unittest.TestCase):
             result = self.evaluate(manifest, reference, candidate)
             self.assert_no_metric(result)
             self.assertIn("duplicate_load" if duplicate_load else "duplicate_case", self.codes(result))
+
+    def test_distinct_exported_runs_of_one_load_cannot_inflate_unique_case_coverage(self):
+        # Reference export accepts eight unique run IDs, not necessarily eight load IDs.
+        # These intentionally incomplete native artifacts establish accounting, never a platform PASS.
+        for arm in ("reference", "candidate"):
+            manifest, reference, candidate = experiment()
+            original = reference if arm == "reference" else candidate
+            load = original["loads"][0]
+            run_ids = [f"ll-offline-duplicate-{index}" for index in range(len(manifest["loads"]))]
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for run_id in run_ids:
+                    folder = root / run_id
+                    folder.mkdir()
+                    spec = copy.deepcopy(load["payload"])
+                    spec["expected_runtime_identity"] = manifest["arms"][arm]["product_identity"]
+                    summary = {
+                        "running_window": load["window"], "load_evidence": load["load_evidence"],
+                        "evidence": {"source": {
+                            **original["source"], "product_observation": load["product_identity_proof"],
+                            "product_identity": load["product_identity_proof"]["before"]["control_plane_version"]}},
+                        "cleanup": {"leaked": 0, "left": [], "unverified": []}}
+                    bank = {
+                        "case_set_id": original["source"]["case_set_id"],
+                        "case_set_sha256": original["source"]["case_set_sha256"], "results": load["cases"],
+                        "cleanup": {"status": "pass", "remaining_sandboxes": 0, "remaining_snapshots": 0,
+                                    "failure_categories": [], "pending_operations": [], "quarantined": False}}
+                    for name, value in (("spec.json", spec), ("status.json", {"state": "done", "created": 1}),
+                                        ("summary.json", summary), ("dynamic-cases.json", bank)):
+                        (folder / name).write_text(json.dumps(value))
+                exported, context = benchmark_receipts.export_runs(root, run_ids, arm)
+            self.assertEqual(context["native_verdict"], "INVALID")
+            if arm == "reference":
+                reference = exported
+                manifest["arms"]["reference"]["receipt_sha256"] = digest(reference)
+            else:
+                candidate = exported
+            with self.subTest(arm=arm):
+                result = self.evaluate(manifest, reference, candidate)
+                self.assert_no_metric(result)
+                self.assertIn("duplicate_load", self.codes(result))
+                self.assertIn("missing_load", self.codes(result))
+                coverage = result["coverage"]["arms"][arm]
+                self.assertEqual(coverage["observed_loads"], 1)
+                self.assertEqual(coverage["valid_case_passes"], len(manifest["required_cases"]))
+                records = coverage["loads"][load["load_id"]]
+                self.assertEqual(len(records), len(run_ids))
+                self.assertEqual(sum(record["observed_case_records"] for record in records),
+                                 len(run_ids) * len(manifest["required_cases"]))
 
     def test_omitted_hard_load_reference_swap_and_payload_hash_change_are_blocked(self):
         for mutation in ("omit", "reference_swap", "payload", "payload_hash", "unknown_load"):

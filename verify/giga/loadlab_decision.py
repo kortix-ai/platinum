@@ -357,6 +357,7 @@ def evaluate(manifest, reference, candidate, *, manifest_sha256):
             add("malformed_loads", "receipt loads must be an append-only list", arm=arm)
             rows = []
         seen_loads = set()
+        arm_valid_cases = set()
         for load in rows:
             if not isinstance(load, dict) or not isinstance(load.get("load_id"), str):
                 add("malformed_load", "actual load record is malformed", arm=arm)
@@ -479,10 +480,11 @@ def evaluate(manifest, reference, candidate, *, manifest_sha256):
             counts = {"expected_cases": expected, "observed_case_records": len(observed),
                       "observed_case_keys": len(seen_cases), "valid_case_passes": len(valid_cases),
                       "missing_cases": missing, "observed_samples": len(samples), "verified_journey_samples": len(values)}
-            # Duplicates are already INVALID; keep all records in aggregate coverage.
+            # Preserve per-record observations, but retries cannot inflate unique cohort coverage.
             arm_coverage["loads"].setdefault(load_id, []).append(counts)
-            arm_coverage["valid_case_passes"] += len(valid_cases)
+            arm_valid_cases.update((load_id, cid, rep) for cid, rep in valid_cases)
         arm_coverage["observed_loads"] = len(seen_loads)
+        arm_coverage["valid_case_passes"] = len(arm_valid_cases)
         for load_id in loads.keys() - seen_loads:
             add("missing_load", "required fixed load has no actual receipt; no renormalization", arm=arm, load_id=load_id)
     return result()

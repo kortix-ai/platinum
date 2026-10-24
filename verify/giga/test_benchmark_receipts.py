@@ -2,6 +2,7 @@
 import concurrent.futures
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import benchmark_plan
 import benchmark_receipts as receipts
+import dynamic_cases
 import loadlab_decision as decision
 import loadlab_variations as variations
 from test_loadlab_decision import experiment, set_tail
@@ -101,6 +103,51 @@ class ImmutableCandidateAdmissionTests(unittest.TestCase):
         verdict = decision.evaluate(None, {}, receipt, manifest_sha256=None)
         self.assertEqual(verdict['status'], 'FAIL')
         self.assertIsNone(verdict['metric'])
+
+    def test_missing_summary_cannot_erase_measured_final_native_residue(self):
+        self.persist_pin()
+        for resource in ("remaining_sandboxes", "remaining_snapshots"):
+            with self.subTest(resource=resource):
+                run_ids = ['ll-' + resource + '-' + str(i) for i in range(8)]
+                folder = self.root / run_ids[0]
+                folder.mkdir()
+                (folder / 'spec.json').write_text(json.dumps(self.spec))
+                (folder / 'status.json').write_text(json.dumps({"state": "failed", "created": 1}))
+                # The family aggregator persists the bank before the run summary.
+                # Failed final deletion converts passing cases to error, not fail.
+                case = copy.deepcopy(dynamic_cases.catalog()[0])
+                case.update(status="error", oracle_outcome="pass", executed=True, oracle_verified=False,
+                            failure_category="cleanup")
+                cleanup = {"status": "error", "failure_categories": ["family_cleanup_unproven"],
+                           "remaining_sandboxes": 0, "remaining_snapshots": 0,
+                           "pending_operations": [], "quarantined": False}
+                cleanup[resource] = 1
+                bank = {"case_set_id": self.spec["dynamic_cases"]["case_set_id"],
+                        "case_set_sha256": self.spec["dynamic_cases"]["case_set_sha256"],
+                        "results": [case], "cleanup": cleanup}
+                (folder / 'dynamic-cases.json').write_text(json.dumps(bank))
+                receipt, context = receipts.export_runs(self.root, run_ids, 'candidate')
+                self.assertEqual(receipt['status'], 'fail')
+                self.assertEqual(context['native_verdict'], 'FAIL')
+                result = decision.evaluate(None, {}, receipt, manifest_sha256=None)
+                self.assertEqual(result['status'], 'FAIL')
+                self.assertFalse(result['eligible'])
+                self.assertIsNone(result['metric'])
+                # Invalid commitment acquisition must preserve the same saved failure.
+                record = receipts.decide(self.root, self.pin_id, 'sha256:' + '0' * 64, run_ids)
+                self.assertEqual(record['result']['status'], 'FAIL')
+                self.assertFalse(record['result']['eligible'])
+                self.assertIsNone(record['result']['metric'])
+
+    def test_reusable_family_guests_are_not_final_native_residue(self):
+        case = {"status": "pass", "cleanup": {"status": "pass", "remaining_sandboxes": 1,
+                                             "remaining_snapshots": 0}}
+        bank = {"case_set_id": dynamic_cases.CASE_SET_ID, "results": [case],
+                "cleanup": {"status": "pass", "remaining_sandboxes": 0, "remaining_snapshots": 0}}
+        self.assertFalse(receipts.demonstrated_failure(bank))
+        # An unfinished final sweep alone is uncertainty, not a measured failure.
+        bank["cleanup"] = {"status": "error", "failure_categories": ["unfinished_worker"]}
+        self.assertFalse(receipts.demonstrated_failure(bank))
 
     def test_unfinished_new_attempt_blocks_older_eligible_record(self):
         old_id = 'bd-00000000000000000001-aaaaaaaa'

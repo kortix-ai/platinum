@@ -581,6 +581,10 @@ observations per arm**. Fail, skip, error, duplicate, missing, out-of-window,
 unknown identity or unverified cleanup cannot earn a metric. Independent
 generator progress must cover the measured window; C11 credits verified file
 roundtrips, not generic operations or lifetime byte totals.
+Aggregate valid-case coverage is unique by `(load_id, case_id, rep)` within
+each arm. Distinct stored run IDs for one load retain separate raw observations
+but cannot multiply cohort coverage. Duplicate or missing loads remain invalid
+and unscored.
 
 The lower-is-better descriptive objective is the maximum, across all eight
 loads, of candidate W1 p95 divided by pinned-reference W1 p95. Each load needs
@@ -596,6 +600,10 @@ failure/pending-operation lists and `quarantined: false`.
 Absent or malformed authority never means an empty inventory. A later clean
 sweep cannot erase earlier unqualified proof; both pinned arms need complete
 cleanup authority. Even a faster candidate remains unscored when it is missing.
+Positive measured final-bank sandbox or snapshot residue remains FAIL even when
+the summary or other acquisition metadata is unavailable. Reusable per-case
+family guests are not final residue; unmeasured cleanup remains unproven rather
+than an invented failure.
 
 For live work, the nightly runner first reads `/benchmark/runtime` and binds its
 actual source/archive and configured CP/host identity. Reference cohorts omit

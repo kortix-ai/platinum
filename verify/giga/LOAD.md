@@ -81,6 +81,13 @@ rollback is state-loss evidence.
 exceptions are harness rows; they do not inflate platform errors or disappear from
 offered load. Consumers must reject generator-invalid measurements before interpreting
 latency/rate guardrails, retaining independently observed product failures.
+Completed futures are drained during arrival generation rather than retained
+until the load ends. Future tracking is bounded by active/between-dispatch
+completions; the complete result ledger still grows with offered arrivals.
+Worker aborts must propagate during dispatch or the final joined drain, never
+return a partial batch that surviving operations could make look successful.
+A missing joined completion invalidates the entire invocation, including a
+handoff exception that the standard Future callback mechanism logs and suppresses.
 
 Open arrivals and closed-loop capacity deadlines use monotonic time; an observer
 wall-clock correction cannot compress or extend the declared load. Wall samples

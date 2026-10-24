@@ -96,6 +96,13 @@ def demonstrated_failure(value):
             or any(str(value.get(key, "")).upper() == "FAIL" for key in ("verdict", "product_verdict"))
             or (isinstance(value.get("grades"), dict) and "✗" in value["grades"].values())):
         return True
+    # Only the final bank ownership report is a residue authority. Per-case
+    # cleanup legitimately retains reusable family guests until the bank closes.
+    cleanup = value.get("cleanup")
+    if (value.get("case_set_id") == dynamic_cases.CASE_SET_ID and isinstance(cleanup, dict)
+            and any(type(cleanup.get(key)) is int and cleanup[key] > 0
+                    for key in ("remaining_sandboxes", "remaining_snapshots"))):
+        return True
     checks = value.get("checks")
     if isinstance(checks, dict) and any(isinstance(row, dict) and type(row.get("fail")) is int and row["fail"] > 0 for row in checks.values()):
         return True

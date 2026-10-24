@@ -2,6 +2,7 @@
 import copy
 import threading
 import unittest
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -44,8 +45,12 @@ class InlineExecutor:
         pass
 
     def submit(self, fn):
-        result = fn()
-        return SimpleNamespace(result=lambda: result)
+        future = Future()
+        try:
+            future.set_result(fn())
+        except BaseException as error:
+            future.set_exception(error)
+        return future
 
     def map(self, fn, values):
         return map(fn, values)
@@ -57,16 +62,22 @@ class MeasurementTests(unittest.TestCase):
 
         class DeferredExecutor:
             def __init__(self, _workers):
-                pass
+                self.pending = []
 
             def __enter__(self):
                 return self
 
             def __exit__(self, *_exc):
-                pass
+                for future, fn in self.pending:
+                    try:
+                        future.set_result(fn())
+                    except BaseException as error:
+                        future.set_exception(error)
 
             def submit(self, fn):
-                return SimpleNamespace(result=fn)
+                future = Future()
+                self.pending.append((future, fn))
+                return future
 
         loop = lk.OpenLoop(10, 1, lambda _i, _t: {"code": 200, "ok": True}, max_inflight=1)
         loop.rng = SimpleNamespace(expovariate=Mock(side_effect=[0.1, 0.1, 0.1, 1.0]))
@@ -84,6 +95,44 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(summary["harness_n"], 2)
         self.assertEqual(summary["error_rate"], 0)
         self.assertEqual(summary["achieved_offered_per_s"], 3)
+
+    def test_worker_abort_never_becomes_partial_success_during_dispatch_or_final_drain(self):
+        class WorkerAbort(BaseException):
+            pass
+
+        for failing_index in (0, 2):
+            with self.subTest(failing_index=failing_index):
+                abort = WorkerAbort(f"worker {failing_index} aborted")
+                def operation(i, _intended):
+                    if i == failing_index:
+                        raise abort
+                    return {"op": "verified", "code": 200, "ok": True}
+
+                loop = lk.OpenLoop(10, 0.4, operation, max_inflight=1)
+                loop.rng = SimpleNamespace(expovariate=Mock(side_effect=[0.1, 0.1, 0.1, 1.0]))
+                with patch.object(lk.cf, "ThreadPoolExecutor", InlineExecutor), patch.object(lk, "time", Clock()):
+                    with self.assertRaises(WorkerAbort) as raised:
+                        loop.run()
+                self.assertIs(raised.exception, abort)
+
+    def test_lost_completion_handoff_invalidates_instead_of_returning_surviving_rows(self):
+        class FailingCompletionQueue(lk.SimpleQueue):
+            def __init__(self):
+                super().__init__()
+                self.failed_once = False
+
+            def put(self, value):
+                if not self.failed_once:
+                    self.failed_once = True
+                    raise MemoryError("owned completion handoff allocation failure")
+                super().put(value)
+
+        loop = lk.OpenLoop(10, 0.4, lambda *_: {"code": 200, "ok": True}, max_inflight=1)
+        loop.rng = SimpleNamespace(expovariate=Mock(side_effect=[0.1, 0.1, 0.1, 1.0]))
+        with patch.object(lk.cf, "ThreadPoolExecutor", InlineExecutor), \
+             patch.object(lk, "SimpleQueue", FailingCompletionQueue), patch.object(lk, "time", Clock()):
+            with self.assertLogs("concurrent.futures", level="ERROR"), self.assertRaises(RuntimeError):
+                loop.run()
 
     def test_generator_boundaries_reject_invalid_limits(self):
         for rate, duration, cap in [(0, 1, 1), (1, 0, 1), (float("inf"), 1, 1),

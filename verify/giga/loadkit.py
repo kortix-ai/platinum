@@ -30,6 +30,7 @@ import concurrent.futures as cf
 import json
 import math
 import os
+from queue import SimpleQueue
 import random
 import re
 import subprocess
@@ -136,13 +137,16 @@ class OpenLoop:
         clock = _LoadClock()
         t0 = clock.wall
         end = clock.after + self.duration
-        futures = []
+        completed = SimpleQueue()
         with cf.ThreadPoolExecutor(self.max_inflight) as ex:
             t, i = clock.after, 0
             while True:
                 t += self.rng.expovariate(self.rate)
                 if t >= end:
                     break
+                # Retain completed rows, not a Future for every offered operation.
+                while not completed.empty():
+                    rows.append(completed.get().result())
                 intended = t0 + (t - clock.after)
                 delay = t - clock.sample()
                 if delay > 0:
@@ -164,10 +168,13 @@ class OpenLoop:
                     finally:
                         with lock:
                             inflight[0] -= 1
-                futures.append(ex.submit(go))
+                ex.submit(go).add_done_callback(completed.put)
                 i += 1
-            for f in futures:
-                rows.append(f.result())
+        # Shutdown joins the workers and their completion callbacks before draining.
+        while not completed.empty():
+            rows.append(completed.get().result())
+        if len(rows) != i:
+            raise RuntimeError(f"load worker completion missing: {len(rows)}/{i} intended arrivals")
         for r in rows:
             r["loop"] = "open"
             r.update(window_start=t0, window_end=t0 + self.duration, target_per_s=self.rate)

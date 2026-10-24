@@ -1,0 +1,26 @@
+{
+  "recorded_at": "2026-10-24T23:45:49.485743+00:00",
+  "owned_root": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/load-arrival-20261025-g1964ybd",
+  "root_removed": true,
+  "logical_footprint_removed": {
+    "regular_files": 119,
+    "logical_file_bytes": 30761970,
+    "symlinks": 0
+  },
+  "physical_disk_freed_bytes_claimed": null,
+  "archive_verified_before_reclamation": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-load-arrival-evidence.tar.xz",
+    "sha256": "48e8c1b2876cd9d87e999b28087efdcbeceae9372795fc08ee3833070374be4f",
+    "bytes": 1373408,
+    "regular_members": 116,
+    "member_bytes": 30648418,
+    "all_members_hash_verified": true
+  },
+  "private_profiles_protected_worktrees_touched": false,
+  "qa_resources_created": 0,
+  "shared_dev_or_prod_load": false,
+  "loopback_server_threads_joined": true,
+  "docker_or_live_runtimes_created": 0,
+  "legacy_c8_or_failed_index_calibration_rerated": false,
+  "timing_score": null
+}
