@@ -167,6 +167,8 @@ install -d -o dev -g dev /work/.kortix /work/.cache/pnpm-store /work/.data
 # Links and logins open in the browser of the computer you work from.
 printf '#!/bin/sh\nexec {bin} local open "$@"\n' > /usr/local/bin/pt-open && chmod 755 /usr/local/bin/pt-open
 ln -sf /usr/local/bin/pt-open /usr/local/bin/xdg-open
+# `open <url|file>` as on a Mac (scripts and agents call it): this computer's browser.
+ln -sf /usr/local/bin/pt-open /usr/local/bin/open
 if [ -f $H/.config/gh/hosts.yml ] && command -v gh >/dev/null 2>&1; then as_dev "gh auth setup-git >/dev/null 2>&1 || true"; fi
 echo ok
 "#,
@@ -196,7 +198,12 @@ if [ -d $H/.ssh ]; then
   chown -R dev:dev $H/.ssh 2>/dev/null || true; chmod 700 $H/.ssh 2>/dev/null || true
   find $H/.ssh -type f ! -name '*.pub' -exec chmod 600 {} + 2>/dev/null || true
 fi
-find $H -maxdepth 2 -xdev ! -user dev ! -path "$H/lost+found*" -exec chown -h dev:dev {} + 2>/dev/null || true
+# ~/.pt/manifest.json has one writer, ptxp through the files API: a chown
+# here is a change the mount syncs back, racing the next API write into
+# "manifest (conflict …).json" copies. It stays root's (0644, readable);
+# copies an older build left are removed (only ptxp's own).
+find $H -maxdepth 2 -xdev ! -user dev ! -path "$H/lost+found*" ! -path "$H/.pt/manifest*" -exec chown -h dev:dev {} + 2>/dev/null || true
+for f in "$H/.pt/manifest (conflict "*")".json; do [ -f "$f" ] && rm -f "$f"; done
 true
 "#
 }
@@ -205,7 +212,7 @@ true
 /// credentials, then every file the volume API wrote as root, whole. Only
 /// non-dev files are changed; a home of 17k files is a few seconds of stat.
 pub fn own_uploaded_script() -> String {
-    format!("{}\nfind /home/dev -xdev ! -user dev ! -path '/home/dev/lost+found*' -exec chown -h dev:dev {{}} + 2>/dev/null; true\n", own_home_script())
+    format!("{}\nfind /home/dev -xdev ! -user dev ! -path '/home/dev/lost+found*' ! -path '/home/dev/.pt/manifest*' -exec chown -h dev:dev {{}} + 2>/dev/null; true\n", own_home_script())
 }
 
 /// /etc/pt-experience/env-extra.sh, for every shell (zshenv, profile.d):
@@ -230,11 +237,13 @@ export COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 # login on a box (platinum's infra/env.sh honours this).
 export PT_ENV_NO_ARMOR=1
 # Moved secrets (ptxp move-secret --env): login shells only, never printed.
+# By name (never a glob: zsh stops on one that matches nothing, which an
+# empty folder is, and printed that into every login shell).
 if [ -n "$__l" ] && [ -d "$HOME/.pt/secrets/env" ]; then
-  for __f in "$HOME"/.pt/secrets/env/*; do
-    [ -f "$__f" ] || continue
-    __n=${__f##*/}
+  for __n in $(ls -A "$HOME/.pt/secrets/env" 2>/dev/null); do
     case "$__n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    __f="$HOME/.pt/secrets/env/$__n"
+    [ -f "$__f" ] || continue
     export "$__n=$(cat "$__f")"
   done
   unset __f __n
@@ -371,7 +380,7 @@ if [ -x $B ] && ! live {agent_pid}; then
 fi
 # The agent writes the box context now: an older build's separate writer stops.
 if [ -f {old_ctx_pid} ]; then kill "$(cat {old_ctx_pid})" 2>/dev/null; rm -f {old_ctx_pid}; fi
-setsid sh -c 'find /home/dev -xdev ! -user dev ! -path "/home/dev/lost+found*" -exec chown -h dev:dev {{}} + 2>/dev/null' >/dev/null 2>&1 </dev/null &
+setsid sh -c 'find /home/dev -xdev ! -user dev ! -path "/home/dev/lost+found*" ! -path "/home/dev/.pt/manifest*" -exec chown -h dev:dev {{}} + 2>/dev/null' >/dev/null 2>&1 </dev/null &
 # pytest and httpx for the system python3 (Ubuntu's is externally managed:
 # no pip install): platinum's offline flow runs `python3 -m pytest` for its
 # SDK (round 1, P13). In the background, once.
@@ -526,6 +535,11 @@ mod tests {
             };
             assert_eq!(zsh(true), format!("/opt/pt/npm/bin:/usr/bin:/bin:{}|t0k", hb.display()));
             assert!(zsh(false).ends_with('|'), "not a login shell: no secrets");
+            // An empty secrets folder: nothing printed (zsh's no-match error was, in every login shell).
+            std::fs::remove_file(e.join("MY_TOKEN")).unwrap();
+            std::fs::remove_file(e.join("bad-name")).unwrap();
+            let o = std::process::Command::new("/bin/zsh").args(["-f", "-l", "-c"]).arg(format!(". {}; echo ok", extra.display())).env("HOME", h.path()).env("PATH", &path).output().unwrap();
+            assert_eq!((String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()), ("ok", ""));
         }
     }
 
@@ -724,6 +738,29 @@ mod dump {
     fn dump_bootstrap() {
         if let Ok(p) = std::env::var("PTXP_DUMP") {
             std::fs::write(p, super::bootstrap_script()).unwrap();
+        }
+    }
+
+    /// Box setup never touches the manifest (its one writer is the files
+    /// API) and removes only ptxp's own stray conflict copies.
+    #[test]
+    fn box_setup_leaves_the_manifest_to_the_api_and_removes_its_conflict_copies() {
+        let h = tempfile::tempdir().unwrap();
+        let pt = h.path().join(".pt");
+        std::fs::create_dir_all(&pt).unwrap();
+        for f in ["manifest.json", "manifest (conflict 2026-10-24 0857).json", "manifest (conflict 2026-10-24 0857 2).json", "notes (conflict 2026-10-24 0857).json"] {
+            std::fs::write(pt.join(f), "{}").unwrap();
+        }
+        let s = crate::image::own_home_script().replacen("H=/home/dev", &format!("H={}", h.path().display()), 1);
+        let o = std::process::Command::new("sh").arg("-c").arg(&s).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mut left: Vec<String> = std::fs::read_dir(&pt).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["manifest.json", "notes (conflict 2026-10-24 0857).json"]);
+        for script in [crate::image::own_home_script().to_string(), crate::image::own_uploaded_script(), crate::image::daemons_script()] {
+            for l in script.lines().filter(|l| l.contains("chown -h dev:dev")) {
+                assert!(l.contains(".pt/manifest*"), "a chown that reaches the manifest: {l}");
+            }
         }
     }
 }

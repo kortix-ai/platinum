@@ -125,6 +125,9 @@ pub fn allowed_path(policy: &LinkPolicy, p: &str, for_write: bool, home: &Path) 
     if !roots.iter().any(|r| real.starts_with(r)) {
         return Err(LinkError::Denied(format!("{p} is outside what boxes may reach ({})", policy.files.join(", "))));
     }
+    if policy.deny.iter().any(|d| resolve(&expand(d, home)).is_ok_and(|d| real.starts_with(&d))) {
+        return Err(LinkError::Denied(format!("{p}: held back on this computer when you moved (ptxp link --status lists them)")));
+    }
     if let Some(why) = protected(&real, for_write, home) {
         return Err(LinkError::Denied(format!("{p}: {why}; no policy allows it")));
     }
@@ -136,6 +139,35 @@ pub fn allowed_path(policy: &LinkPolicy, p: &str, for_write: bool, home: &Path) 
         }
     }
     Ok(real)
+}
+
+/// Logins and keys under the home that are never read from a box: other
+/// providers' credentials (the box gets its own through the move, never
+/// these files over the link), signing keys, browsers' cookie and password
+/// stores.
+const SECRET_STORES: &[&str] = &[
+    ".aws", ".config/gh", ".netrc", ".gnupg", ".docker/config.json", ".kube", ".config/gcloud", ".azure",
+    ".config/op", ".password-store", ".config/dotenvx", ".dotenvx", "Library/Application Support/dotenvx",
+    ".npmrc", ".pypirc", ".config/hub", ".git-credentials", ".config/git/credentials", ".pgpass", ".my.cnf",
+    ".claude/.credentials.json", ".codex/auth.json", ".local/share/opencode/auth.json", ".config/vercel",
+    "Library/Application Support/com.vercel.cli", ".wrangler", "Library/Preferences/.wrangler", ".supabase",
+    "Library/Cookies", "Library/Containers/com.apple.Safari", "Library/Safari", "Library/Mail",
+    "Library/Messages", "Library/Group Containers/group.com.apple.notes",
+];
+
+/// A file name that holds a lane's keys or production values: dotenvx's
+/// key files (every lane's private key), production profiles, and a
+/// browser's cookie and login databases (wherever its profile lives).
+fn secret_name(real: &Path, home: &Path) -> bool {
+    let Some(name) = real.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
+    if name.starts_with(".env.keys") || name.starts_with(".env.prod") || name.starts_with(".env.production") || name.starts_with(".env.prd") {
+        return true;
+    }
+    let browser = real.starts_with(home.join("Library/Application Support")) || real.starts_with(home.join(".mozilla")) || real.starts_with(home.join(".config/google-chrome"));
+    browser
+        && (name.starts_with("cookies")
+            || name.starts_with("login data")
+            || matches!(name.as_str(), "local state" | "key4.db" | "logins.json" | "cookies.sqlite" | "web data"))
 }
 
 /// Never reachable from a box, whatever link.json says. Reads: this
@@ -155,18 +187,42 @@ fn protected(real: &Path, for_write: bool, home: &Path) -> Option<&'static str> 
     if secret.iter().any(|d| real.starts_with(d)) {
         return Some("this computer's logins and link settings are never shared with boxes");
     }
+    if SECRET_STORES.iter().any(|r| real.starts_with(canon(h.join(r)))) || secret_name(real, &h) {
+        return Some("a login, key or production secret: it stays on this computer (move a login with ptxp move-file or ptxp onboard)");
+    }
     if !for_write {
         return None;
     }
+    // Shell, login items, git, package managers, and agents' and editors'
+    // configs: each runs commands (hooks, tasks, scripts) on its own.
     const RUNS: &[&str] = &[
         ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login",
-        ".bash_logout", ".profile", ".config/fish", ".oh-my-zsh", ".local/bin", "Library/LaunchAgents",
-        "Library/LaunchDaemons", ".config/autostart", ".gitconfig", ".config/git", ".npmrc", ".config/environment.d",
+        ".bash_logout", ".profile", ".inputrc", ".config/fish", ".config/zsh", ".oh-my-zsh", ".zsh", ".local/bin",
+        "bin", "Library/LaunchAgents", "Library/LaunchDaemons", "Library/Application Scripts", "Library/Services",
+        "Library/Workflows", ".config/autostart", ".gitconfig", ".config/git", ".npmrc", ".yarnrc", ".yarnrc.yml",
+        ".bunfig.toml", ".config/environment.d", ".claude", ".claude.json", ".codex", ".config/opencode", ".opencode",
+        ".pi", ".agents", ".cursor", ".gemini", ".config/goose", ".tmux.conf", ".config/tmux", ".vimrc", ".vim",
+        ".config/nvim", ".emacs", ".emacs.d", ".cargo", ".rustup", ".config/mise", ".mise.toml", ".tool-versions",
+        ".asdf", ".nvm", ".pyenv", ".direnvrc", ".config/direnv", ".hammerspoon", ".config/karabiner",
+        "Library/Application Support/Code/User", "Library/Application Support/Cursor/User", ".vscode",
+        ".vscode-insiders", ".config/Code",
     ];
     let mut runs: Vec<PathBuf> = RUNS.iter().map(|r| h.join(r)).collect();
+    if let Some(x) = ptxp_term_zdotdir() {
+        runs.push(canon(x));
+    }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         runs.push(canon(dir));
     }
-    let git = real.components().any(|c| c.as_os_str() == ".git");
-    (git || runs.iter().any(|d| real.starts_with(d))).then_some("a file that runs code on this computer")
+    // In any folder (a repository's): what its tools run on their own.
+    const RUN_NAMES: &[&str] = &[".envrc", "package.json", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile", ".tool-versions", "mise.toml", ".mise.toml", "mise.local.toml", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", "lefthook.yml", ".pre-commit-config.yaml", "Taskfile.yml", "Procfile", "turbo.json", "build.rs"];
+    let in_tree = real.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".husky" | ".vscode" | ".idea" | ".claude" | ".codex" | ".cursor" | ".githooks")))
+        || real.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "node_modules" && w[1].as_os_str() == ".bin");
+    let named = real.file_name().and_then(|n| n.to_str()).is_some_and(|n| RUN_NAMES.contains(&n) || n.ends_with(".command") || n.ends_with(".app") || n.ends_with(".workflow") || n.ends_with(".terminal"));
+    (in_tree || named || runs.iter().any(|d| real.starts_with(d))).then_some("a file that runs code on this computer")
+}
+
+/// zsh's `ZDOTDIR` when it is set here (its rc files run like ~/.zshrc).
+fn ptxp_term_zdotdir() -> Option<PathBuf> {
+    std::env::var_os("ZDOTDIR").filter(|v| !v.is_empty()).map(PathBuf::from)
 }

@@ -937,6 +937,10 @@ BEGIN {
 
 /// Where [`worktree_register_script`] logs on the box.
 pub const WORKTREE_LOG: &str = "/tmp/ptxp-worktrees.log";
+/// While the worktree job runs: its shell's pid (`ptxp verify` waits for it).
+pub const WORKTREE_MARKER: &str = "/tmp/ptxp-worktrees.running";
+/// While the prepare job runs: its shell's pid (`ptxp verify` waits for it).
+pub const PREPARE_MARKER: &str = "/tmp/ptxp-prepare.running";
 
 /// Moved linked worktrees of a repo with kortix's worktree CLI (suna),
 /// registered in their primary on the box: `pnpm worktree create --name
@@ -970,7 +974,7 @@ pub fn worktree_register_script(plans: &[&RepoPlan]) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    Some(format!("L={WORKTREE_LOG}; touch /tmp/ptxp-worktrees.running\n{s}rm -f /tmp/ptxp-worktrees.running\n"))
+    Some(format!("L={WORKTREE_LOG}; echo $$ > {WORKTREE_MARKER}\n{s}rm -f {WORKTREE_MARKER}\n"))
 }
 
 /// Where [`prepare_script`] logs on the box.
@@ -1050,9 +1054,9 @@ fi
         return None;
     }
     Some(format!(
-        "L={PREPARE_LOG}; umask 077; touch /tmp/ptxp-prepare.running
+        "L={PREPARE_LOG}; umask 077; echo $$ > {PREPARE_MARKER}
 dockerok() {{ for i in $(seq 1 60); do docker info >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }}
-{s}rm -f /tmp/ptxp-prepare.running
+{s}rm -f {PREPARE_MARKER}
 "
     ))
 }
@@ -1781,9 +1785,12 @@ mod tests {
         put(&repo.join(".gitignore"), "node_modules\n.env.local\ndist\n.env.keys\n.vercel\n");
         put(&repo.join(".env.keys"), "DOTENV_PRIVATE_KEY=fake-local\nDOTENV_PRIVATE_KEY_DEV=fake-dev\nDOTENV_PRIVATE_KEY_STAGING=fake-stg\nDOTENV_PRIVATE_KEY_PROD=fake-prod\n");
         put(&repo.join(".vercel/.env.production.local"), "VERCEL_URL=fake\n");
-        // The keys open a tracked profile here (a key file nothing opens is only listed).
+        // The keys open a tracked profile here (a key file nothing opens is
+        // only listed); production has its own profile, so `.env` is the
+        // local lane and its unsuffixed key is dev (suna's layout).
         put(&repo.join(".env"), "DOTENV_PUBLIC_KEY=fake-pub\n");
-        g(&repo, &["add", ".env"]);
+        put(&repo.join(".env.prod"), "DOTENV_PUBLIC_KEY_PROD=fake-pub\n");
+        g(&repo, &["add", ".env", ".env.prod"]);
         let full = plan_repo(&repo, home);
         let class = |p: &RepoPlan, f: &str| p.env.iter().find(|e| e.path == f).map(|e| e.class);
         assert_eq!(class(&full, ".env.keys"), Some(SecretClass::Prod));

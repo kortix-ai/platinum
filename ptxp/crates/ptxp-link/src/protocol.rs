@@ -155,12 +155,38 @@ pub struct LinkPolicy {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_files: Vec<String>,
     pub open: bool,
+    /// Box → this computer's clipboard (`ptxp local copy`).
     pub clipboard: bool,
+    /// This computer's clipboard → a box (`ptxp local paste`). Off by
+    /// default: people copy passwords and one-time codes, and any process on
+    /// a box could poll for them. Each paste is announced here when on.
+    pub paste: bool,
     pub exec: bool,
+    /// Never read or written from a box, whatever `files` says: absolute
+    /// paths or `~/…`. Onboarding and `ptxp move` add every repository
+    /// secret they held back (`--skip-prod`, `--secrets`), so the link
+    /// cannot hand a box what the move kept here. The file lives under
+    /// this computer's config, which no box can reach.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
 }
 
 impl Default for LinkPolicy {
     fn default() -> LinkPolicy {
-        LinkPolicy { files: Vec::new(), write: false, write_files: Vec::new(), open: true, clipboard: true, exec: false }
+        LinkPolicy { files: Vec::new(), write: false, write_files: Vec::new(), open: true, clipboard: true, paste: false, exec: false, deny: Vec::new() }
+    }
+}
+
+impl LinkPolicy {
+    /// `paths` added to [`LinkPolicy::deny`] (once each). True when it changed.
+    pub fn deny_paths<I: IntoIterator<Item = String>>(&mut self, paths: I) -> bool {
+        let mut changed = false;
+        for p in paths {
+            if !p.is_empty() && !self.deny.contains(&p) {
+                self.deny.push(p);
+                changed = true;
+            }
+        }
+        changed
     }
 }

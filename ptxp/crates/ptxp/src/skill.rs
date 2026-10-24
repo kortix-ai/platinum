@@ -109,6 +109,24 @@ pub fn install_report(home: &Path) -> std::io::Result<Installed> {
     Ok(r)
 }
 
+/// A copy of ours here is not this build's: one in a skill home differs
+/// from [`SKILL_MD`], or an older build's is where agents list it twice.
+/// False when no copy of ours exists (nothing was ever installed here).
+pub fn stale(home: &Path) -> bool {
+    let differs = SKILL_HOMES.iter().map(|d| home.join(d).join(SKILL_DIR).join("SKILL.md")).any(|p| std::fs::read_to_string(&p).is_ok_and(|t| t != SKILL_MD && is_ours_text(&t)));
+    let missing_beside = SKILL_HOMES.iter().any(|d| !home.join(d).join(SKILL_DIR).join("SKILL.md").exists()) && SKILL_HOMES.iter().any(|d| is_ours(&home.join(d).join(SKILL_DIR)));
+    differs || missing_beside || old_dirs(home).iter().any(|d| is_ours(d))
+}
+
+/// The upgrade path: [`install_report`] when a copy of ours here is
+/// [`stale`] (cheap, idempotent); nothing when none was ever installed.
+pub fn refresh(home: &Path) -> std::io::Result<Option<Installed>> {
+    if !stale(home) {
+        return Ok(None);
+    }
+    install_report(home).map(Some)
+}
+
 /// [`install_report`]'s installed paths.
 pub fn install_locally(home: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(install_report(home)?.installed)
@@ -184,6 +202,33 @@ pub fn named_commands(md: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// The author's computer: copies in all three NOT_HERE places, none in
+    /// ~/.agents, an old one in ~/.claude. A refresh makes it current; a
+    /// computer with no copy of ours gets none.
+    #[test]
+    fn a_stale_computer_is_refreshed_and_a_clean_one_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        assert!(!stale(h) && refresh(h).unwrap().is_none(), "nothing ever installed: nothing written");
+        assert!(!h.join(".claude").exists());
+        let put = |rel: &str, text: &str| {
+            let d = h.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), text).unwrap();
+        };
+        for d in NOT_HERE {
+            put(&format!("{d}/ptxp"), "---\nname: ptxp\ndescription: old\n---\n");
+        }
+        put(".claude/skills/ptxp", "---\nname: ptxp\ndescription: old\n---\n");
+        assert!(stale(h));
+        let r = refresh(h).unwrap().unwrap();
+        assert_eq!((r.installed.len(), r.removed.len()), (2, 3));
+        assert!(!stale(h) && refresh(h).unwrap().is_none(), "current: nothing to do");
+        // A copy in one home only: the other one is written.
+        std::fs::remove_dir_all(h.join(".agents")).unwrap();
+        assert!(stale(h));
+    }
 
     #[test]
     fn installs_where_agents_look_and_nowhere_else() {

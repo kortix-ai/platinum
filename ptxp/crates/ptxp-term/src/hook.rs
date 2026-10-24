@@ -247,11 +247,54 @@ pub fn state_in(home: &Path, shell_env: &str) -> HookState {
     state_at(home, shell_env, &off_in(home), None)
 }
 
+/// The ptxp the block names: the installed `~/.local/bin/ptxp` when there
+/// is one (by that path, not through a symlink into a build folder, which a
+/// `cargo build` or `cargo clean` would change under every new window),
+/// else this binary.
+pub fn hook_exe(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let installed = home.join(".local/bin/ptxp");
+    if fs::metadata(&installed).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        return Some(installed);
+    }
+    std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok())
+}
+
 /// [`install_in`] on `$HOME` and `$SHELL`.
 pub fn install() -> io::Result<Vec<PathBuf>> {
-    let exe = std::env::current_exe().ok().and_then(|e| fs::canonicalize(e).ok());
     let home = ptxp_api::paths::home();
+    let exe = hook_exe(&home);
     install_at(&home, &shell_env(), &ptxp_api::paths::hook_off(), exe.as_deref(), env_zdotdir(&home).as_deref())
+}
+
+/// An installed block that is not this build's (an older one: at the end
+/// of the file, without `--cwd`, naming another ptxp), or one left where zsh
+/// no longer looks. Never true without a block.
+pub fn needs_update() -> bool {
+    let home = ptxp_api::paths::home();
+    needs_update_at(&home, &shell_env(), hook_exe(&home).as_deref(), env_zdotdir(&home).as_deref())
+}
+
+pub fn needs_update_at(home: &Path, shell_env: &str, exe: Option<&Path>, zdotdir: Option<&Path>) -> bool {
+    let has = |t: &str| LEGACY_MARKERS.iter().any(|(b, _)| t.contains(b));
+    let now = rc_files_at(home, shell_env, zdotdir);
+    let stale_here = now.iter().any(|(p, shell)| read_opt(p).ok().flatten().is_some_and(|t| has(&t) && with_block(&t, *shell, exe) != t));
+    let stale_elsewhere = all_rc_files(home, shell_env, zdotdir).iter().filter(|(p, _)| !now.iter().any(|(q, _)| q == p)).any(|(p, _)| read_opt(p).ok().flatten().is_some_and(|t| has(&t)));
+    stale_here || stale_elsewhere
+}
+
+/// [`install`] again when [`needs_update`], keeping `hook off` as it was.
+/// The files rewritten (empty: nothing to do).
+pub fn refresh() -> io::Result<Vec<PathBuf>> {
+    if !needs_update() {
+        return Ok(Vec::new());
+    }
+    let off = ptxp_api::paths::hook_off().exists();
+    let files = install()?;
+    if off {
+        set_enabled(false)?;
+    }
+    Ok(files)
 }
 pub fn uninstall() -> io::Result<Vec<PathBuf>> {
     let home = ptxp_api::paths::home();

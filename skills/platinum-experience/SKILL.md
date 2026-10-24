@@ -73,7 +73,7 @@ The box the user is typing in must stay responsive. Before a heavy job, check
   By default the box reads the user's home and writes only to `~/Desktop` and
   `~/Downloads`; their Platinum login, ssh keys and startup files are never
   reachable. Big files copy in chunks.
-- `echo text | ptxp local copy`, `ptxp local paste`, `ptxp local notify "done"`.
+- `echo text | ptxp local copy`, `ptxp local notify "done"`; `ptxp local paste` only when the user allowed it (`ptxp link --allow-paste` on their computer).
 - `ptxp local exec -- <cmd>` runs on their computer only if they allowed it
   (`ptxp local info` shows what is allowed). Ask before every use.
 
@@ -104,7 +104,7 @@ The full procedure is the migration prompt: `ptxp migrate --print`. In short:
 3. Show the user ONE plan and get ONE yes. Say plainly that credentials are
    copied as files onto their private home volume.
 4. `ptxp onboard --yes -o json` with any of `--only k,k`, `--skip k,k`,
-   `--history 30|all|none`, `--repos <path,…>`, `--all-repos`, `--worktrees`,
+   `--history 30|all|none`, `--repos <path,…>`, `--all-repos`, `--no-worktrees` (worktrees move by default),
    `--skip-prod`, `--region <r>`, `--cpu N --ram 16g`. Report the phases and
    timings it returns.
 5. Extras: `ptxp move <path>` (another repo), `ptxp move-file <path>` (one more

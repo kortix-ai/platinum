@@ -269,11 +269,11 @@ ptxp usage [--since] [--box]  this period, per box and kind, run rate, the month
 ptxp resize [name] --cpu --ram [-y]
 ptxp stop [name]
 ptxp rm | delete <name> [-y]
-ptxp move <path> [--box] [--worktrees]
+ptxp move <path> [--box] [--no-worktrees]
 ptxp exec <name> -- <cmd…>
 ptxp scan [--history 30|all|none]
-ptxp repos <folder> [--worktrees]
-ptxp onboard [-y] [--only k,k] [--repos DIR] [--worktrees] [--history] [--box] [--hook]
+ptxp repos <folder> [--no-worktrees]
+ptxp onboard [-y] [--only k,k] [--repos DIR] [--no-worktrees] [--history] [--box] [--hook]
              [--skip-prod] [--region R] [--link-files ~,…] [--link-write] [--link-exec] [--cpu --ram --disk]
 ptxp move-secret --keychain SVC [--account A] | --env NAME | --list | --rm NAME
 ptxp hook install | uninstall | on | off | status

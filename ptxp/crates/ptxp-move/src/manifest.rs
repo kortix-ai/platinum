@@ -60,6 +60,9 @@ pub struct RepoEntry {
     pub dest: String,
     pub dirty_files: u64,
     pub moved_at: String,
+    /// A linked worktree: its main repo's box path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_of: Option<String>,
 }
 
 impl Manifest {
@@ -97,6 +100,7 @@ impl Manifest {
             dest: plan.dest.clone(),
             dirty_files: plan.dirty + plan.untracked.len() as u64,
             moved_at: now.into(),
+            worktree_of: plan.worktree_of.clone(),
         };
         match self.repos.iter_mut().find(|r| r.box_name == entry.box_name && (r.dest == entry.dest || (r.dest.is_empty() && r.name == entry.name))) {
             Some(r) => *r = entry,
@@ -122,8 +126,14 @@ pub async fn read(vol: &Volume) -> anyhow::Result<Option<Manifest>> {
     Ok(vol.read_opt(MANIFEST).await?.and_then(|b| parse(&b)))
 }
 
-/// Read (or start), patch, stamp `updated_at`, write.
+/// Read (or start), patch, stamp `updated_at`, write. The manifest has one
+/// writer: ptxp through the files API (never a box through its mount: box
+/// setup leaves it alone, see `ptxp::image::own_home_script`), and on this
+/// computer one update at a time ([`lock_at`]), so parallel ptxp runs (an
+/// agent moving several repos at once) neither lose an entry nor race.
 pub async fn update(vol: &Volume, patch: impl FnOnce(&mut Manifest) + Send) -> anyhow::Result<Manifest> {
+    let lock_path = ptxp_api::paths::state_dir().join("manifest.lock");
+    let _held = tokio::task::spawn_blocking(move || lock_at(&lock_path)).await.ok().flatten();
     let now = super::sys::now_iso();
     let mut m = read(vol).await?.unwrap_or_else(|| Manifest::new(&now));
     if m.version == 0 {
@@ -138,9 +148,37 @@ pub async fn update(vol: &Volume, patch: impl FnOnce(&mut Manifest) + Send) -> a
     Ok(m)
 }
 
+/// An exclusive lock on `path` (made when missing), held until the file is
+/// dropped; None when it cannot be made (the update goes on unlocked).
+pub fn lock_at(path: &std::path::Path) -> Option<std::fs::File> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).ok()?;
+    }
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_manifest_update_at_a_time_here() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state/manifest.lock");
+        let held = lock_at(&p).unwrap();
+        let other = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        assert!(other.try_lock().is_err(), "a second writer got in");
+        drop(held);
+        // Another test's fork may hold a copy of the fd until its exec
+        // closes it (flock follows the open file): a short retry, not a race.
+        let t0 = std::time::Instant::now();
+        while other.try_lock().is_err() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the lock was never released");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn reads_the_ts_manifest_and_keeps_unknown_keys() {
@@ -169,7 +207,7 @@ mod tests {
         let mut m = Manifest::new("t0");
         assert_eq!(m.version, 1);
         let found = Found { kind: KindId::Gh, label: "", default_on: true, secret: true, files: 1, bytes: 0, present: vec![".config/gh/hosts.yml".into()] };
-        let res = HomeResult { kinds: vec![super::super::home::HomeReport { kind: "gh".into(), files: 1, bytes: 90 }], uploaded_bytes: 90, ms: 1 };
+        let res = HomeResult { kinds: vec![super::super::home::HomeReport { kind: "gh".into(), files: 1, bytes: 90 }], uploaded_bytes: 90, ms: 1, logins: vec![] };
         m.record_home(std::slice::from_ref(&found), &res, "t1");
         m.record_home(std::slice::from_ref(&found), &res, "t2");
         assert_eq!(m.imported.len(), 1);

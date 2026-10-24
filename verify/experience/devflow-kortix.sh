@@ -9,7 +9,10 @@
 #
 # Env: PTXP_CODE (code root, default: the first of /work /home/dev/code holding suna),
 # PTXP_APPROVED_STAGING=1 (staging keys were approved), PTXP_APPROVED_COMPANY_ENV=1,
-# DEVFLOW_TIMEOUT (seconds per server wait, default 900).
+# DEVFLOW_TIMEOUT (seconds per server wait, default 900), DEVFLOW_C04_MAC_FAILS
+# (space-separated company suites that fail on the Mac at the same commit:
+# C04 then passes on parity) with DEVFLOW_C04_MAC_HEAD (that commit). The Mac
+# baseline: `scripts/company-suites [--fast] | sed -nE 's/^suite: ([^ ]+) FAIL .*/\1/p'`.
 #
 # Prints one line per item: PASS|FAIL|WARN|SKIP <id> <what>, then a summary.
 # Exit 0 only when no item FAILed. Never prints a secret value: decrypt checks
@@ -504,8 +507,25 @@ if want company; then
   else res FAIL C02 "kortix CLI missing (company-suites skips kortix validate)"; res SKIP C03 "kortix validate"; fi
   for t in bun node jq; do have $t || res FAIL C02 "$t missing"; done
 
-  if [ "$DEEP" = 1 ]; then run C04 "scripts/company-suites (full)" co-suites timeout 3600 scripts/company-suites || true
-  else run C04 "scripts/company-suites --fast" co-suites timeout 1800 scripts/company-suites --fast || true; fi
+  # C04 is parity, not company's own health: suites that fail the same way
+  # on the Mac at the same commit are company's state, which PTXP must not
+  # change. With the Mac baseline (DEVFLOW_C04_MAC_FAILS, its HEAD in
+  # DEVFLOW_C04_MAC_HEAD) the item passes when the box fails exactly those.
+  if [ "$DEEP" = 1 ]; then c4what="scripts/company-suites (full)"; c4args=(); c4t=3600; else c4what="scripts/company-suites --fast"; c4args=(--fast); c4t=1800; fi
+  c4rc=0; timeout "$c4t" scripts/company-suites "${c4args[@]}" >"$LOGS/co-suites.log" 2>&1 || c4rc=$?
+  box_fails=$(sed -nE 's/^suite: ([^ ]+) FAIL .*/\1/p' "$LOGS/co-suites.log" | sort -u | tr '\n' ' ' | sed 's/ $//')
+  mac_fails=$(printf '%s\n' ${DEVFLOW_C04_MAC_FAILS:-} | sort -u | tr '\n' ' ' | sed 's/ $//')
+  head_now=$(git rev-parse --short HEAD 2>/dev/null || true)
+  if [ "$c4rc" = 0 ]; then res PASS C04 "$c4what"
+  elif [ -z "${DEVFLOW_C04_MAC_FAILS+set}" ]; then
+    res FAIL C04 "$c4what (exit $c4rc; failing: ${box_fails:-none parsed}; no Mac baseline: set DEVFLOW_C04_MAC_FAILS to the suites failing on the Mac at $head_now, log $LOGS/co-suites.log)"; tail_log "$LOGS/co-suites.log"
+  elif [ -n "${DEVFLOW_C04_MAC_HEAD:-}" ] && [ "${DEVFLOW_C04_MAC_HEAD:0:7}" != "${head_now:0:7}" ]; then
+    res FAIL C04 "$c4what: the Mac baseline is for ${DEVFLOW_C04_MAC_HEAD}, the box is at $head_now"
+  elif [ "$box_fails" = "$mac_fails" ]; then
+    res PASS C04 "$c4what: parity with the Mac at $head_now (the same ${box_fails:+suites fail on both: }${box_fails:-none})"
+  else
+    res FAIL C04 "$c4what: box fails [${box_fails}], the Mac fails [${mac_fails}] at $head_now (log $LOGS/co-suites.log)"; tail_log "$LOGS/co-suites.log"
+  fi
   if [ -f .env ]; then
     # R23: a dev-lane move carries the file filtered to its non-credential keys;
     # only credential-bearing names (by name, never by value) mean secrets arrived.

@@ -253,12 +253,14 @@ function childEnv(home: string, o: { token?: string | null; extra?: Record<strin
   return { ...env, ...(o.extra ?? {}) };
 }
 
-async function ptxp(args: string[], o: { home?: string; stdin?: string; timeoutMs?: number; token?: string | null; extra?: Record<string, string> } = {}): Promise<Run> {
+async function ptxp(args: string[], o: { home?: string; cwd?: string; stdin?: string; timeoutMs?: number; token?: string | null; extra?: Record<string, string>; unset?: string[] } = {}): Promise<Run> {
   const home = o.home ?? FIX!.home;
   const t = performance.now();
   let firstMs: number | null = null;
   return await new Promise<Run>((done) => {
-    const p = spawn(BIN, args, { cwd: dirname(home), env: childEnv(home, o), stdio: ['pipe', 'pipe', 'pipe'] });
+    const env = childEnv(home, o);
+    for (const k of o.unset ?? []) delete env[k];
+    const p = spawn(BIN, args, { cwd: o.cwd ?? dirname(home), env, stdio: ['pipe', 'pipe', 'pipe'] });
     live.add(p);
     let out = '', err = '';
     const first = () => { if (firstMs === null) firstMs = performance.now() - t; };
@@ -468,9 +470,11 @@ async function r1Onboard(): Promise<void> {
   const args = ['onboard', '--yes', '--no-input', '--only', kinds.join(','), '--repos', '~/Projects', '--worktrees', '--history', '30',
     '--box', BOX, '--hook', '--link-files', '~', '--link-write', '--cpu', '2', '--ram', '4g', '-o', 'json'];
   log(`R1 ptxp onboard (box ${BOX}, home ${HOMEVOL})`);
-  const r = await ptxp(args, { timeoutMs: 30 * 60_000 });
-  onboarded = r.code === 0;
-  emit('R1', 'ptxp onboard --yes (non-interactive, end to end)', onboarded, onboarded ? { phases: r.json?.phases?.map((p: any) => `${p.name} ${fmtMs(p.ms)}`), node_share: r.json?.node_share } : `exit ${r.code}: ${tail(r)}`, r.ms);
+  // Started inside the repo (R26): it moves first and new windows open in its /work path.
+  const r = await ptxp(args, { timeoutMs: 30 * 60_000, cwd: fx.repo!.path });
+  // 0: moved and verified; 4: moved, verify left items for the user (R29 below says which).
+  onboarded = r.code === 0 || r.code === 4;
+  emit('R1', 'ptxp onboard --yes (non-interactive, end to end)', onboarded, onboarded ? { exit: r.code, phases: r.json?.phases?.map((p: any) => `${p.name} ${fmtMs(p.ms)}`), node_share: r.json?.node_share } : `exit ${r.code}: ${tail(r)}`, r.ms);
   budget('onboarding total (no questions)', r.ms, 'reported', onboarded, `first output ${fmtMs(r.firstMs ?? NaN)}`);
   if (!onboarded) return;
   ran.add('onboard');
@@ -481,6 +485,11 @@ async function r1Onboard(): Promise<void> {
     ok: res.box_name === BOX && res.home === HOMEVOL && Array.isArray(res.phases) && res.phases.length > 0 && typeof res.total_ms === 'number',
     detail: { box_name: res.box_name, home: res.home, phases: res.phases?.length, total_ms: res.total_ms },
   }));
+  emit('R26', 'onboarding started in a repo: new windows open in its /work path', res.first_dir === fx.repo!.dest, { first_dir: res.first_dir ?? null });
+  await check('R26', 'the start repo moved first', async () => {
+    const moves = (res.phases ?? []).filter((p: any) => /^move repo /.test(p.name)).map((p: any) => p.name.slice(10));
+    return { ok: moves[0] === 'hello-world', detail: moves };
+  });
   await check('R1', 'the box runs on the fixture home volume (pt.experience=box)', async () => {
     const b = await mustBox(BOX);
     const mounts = rowsOf(await api('GET', `/v1/sandboxes/${b.id}/volumes`));
@@ -493,9 +502,15 @@ async function r1Onboard(): Promise<void> {
     // At the top: a window going to the box skips the local init below it.
     return { ok: rc.startsWith('# >>> platinum experience >>>') && rc.includes('# <<< platinum experience <<<') && rc.includes('--cwd "$PWD"'), detail: `hook status: ${tail(st)}` };
   });
-  await check('R1', 'link policy recorded (files ~, write, no exec)', async () => {
+  await check('R1', 'link policy recorded (files ~, write, no exec, copy but no paste)', async () => {
     const p = JSON.parse(readFileSync(join(fx.home, '.config/platinum/link.json'), 'utf8'));
-    return { ok: JSON.stringify(p.files) === '["~"]' && p.write === true && p.exec === false && p.open !== false && p.clipboard !== false, detail: p };
+    return { ok: JSON.stringify(p.files) === '["~"]' && p.write === true && p.exec === false && p.open !== false && p.clipboard !== false && p.paste !== true, detail: p };
+  });
+  // R29: onboarding converges: its JSON carries the verify report, and the exit says whether it is green.
+  await check('R29', 'onboard runs verify --fix and reports it (exit 4 when items are left)', async () => {
+    const v = res.verify;
+    const ok = !!v && Array.isArray(v.rows) && v.rows.length > 0 && typeof v.ok === 'boolean' && (v.ok ? r.code === 0 : r.code === 4) && Array.isArray(res.user_actions);
+    return { ok, detail: v ? { ok: v.ok, rounds: v.rounds, failed: v.rows.filter((x: any) => !x.ok).map((x: any) => `${x.scope}/${x.check}: ${x.detail}`), user_actions: res.user_actions } : 'no verify in the onboard JSON' };
   });
   await check('R1', 'manifest on the home volume records kinds and repos', async () => {
     const m = await api('GET', `/v1/volumes/${HOMEVOL}/files/content`, { query: { path: '/.pt/manifest.json' }, raw: true }).then((x: Response) => x.json());
@@ -759,7 +774,13 @@ async function startDaemon(): Promise<boolean> {
   ran.add('link');
   return true;
 }
-const daemonLog = () => { try { return readFileSync(join(FIX!.logs, 'link-daemon.log'), 'utf8').trim().split('\n').slice(-3).join(' | '); } catch { return ''; } };
+// The daemon that runs: onboarding's (its log in the fixture's config), else the one started here.
+const daemonLog = (n = 3) => {
+  for (const f of [join(FIX!.home, `.config/platinum/link-${BOX}.log`), join(FIX!.logs, 'link-daemon.log')]) {
+    try { const t = readFileSync(f, 'utf8').trim(); if (t) return t.split('\n').slice(-n).join(' | '); } catch {}
+  }
+  return '';
+};
 
 async function r9Ports(): Promise<void> {
   const b = await mustBox(BOX);
@@ -774,11 +795,11 @@ async function r9Ports(): Promise<void> {
   if (first === null) return;
   await check('R9', `curl localhost:${P1} reaches the box with Host: localhost:${P1}`, async () => {
     const r = spawnSync('curl', ['-s', '-m', '5', `http://localhost:${P1}/`], { encoding: 'utf8' });
-    return { ok: r.stdout === `host=localhost:${P1}`, detail: r.stdout.slice(0, 80) };
+    return { ok: r.stdout === `host=localhost:${P1}`, detail: r.stdout.slice(0, 80) || `curl exit ${r.status}; daemon: ${daemonLog(8)}` };
   });
   await check('R9', 'bound on ::1 too', async () => {
     const r = spawnSync('curl', ['-s', '-g', '-m', '5', `http://[::1]:${P1}/`], { encoding: 'utf8' });
-    return { ok: r.stdout.startsWith('host='), detail: r.stdout.slice(0, 80) || 'no answer on [::1]' };
+    return { ok: r.stdout.startsWith('host='), detail: r.stdout.slice(0, 80) || `no answer on [::1]; daemon: ${daemonLog(8)}` };
   });
   await check('R9', 'WebSocket echo through localhost (HMR)', async () => {
     await until(async () => (await httpGet(`http://127.0.0.1:${P2}/`, 1000)) !== null, 10_000, 100);
@@ -842,12 +863,33 @@ async function r10Local(): Promise<void> {
     const r = await sh(b.id, dev('echo "$BROWSER"; case "$BROWSER" in /*) cat "$BROWSER" 2>/dev/null | head -c 400;; esac'));
     return { ok: /ptxp local open|\/ptxp"? local open/.test(r.stdout), detail: r.stdout.trim().split('\n')[0] };
   });
-  await check('R10', 'clipboard: copy and paste', async () => {
+  await check('R10', 'clipboard: copy on, paste refused by default', async () => {
     const c = await L('copy', `clip-${ID}`);
     const copied = await until(async () => { try { return readFileSync(join(fx.logs, 'clipboard'), 'utf8') === `clip-${ID}`; } catch { return false; } }, 3000);
     writeFileSync(join(fx.logs, 'clipboard'), `paste-${ID}`);
     const p = await L('paste');
-    return { ok: c.code === 0 && copied !== null && p.stdout === `paste-${ID}`, detail: { copy: c.code, copied: copied !== null, paste: p.stdout.slice(0, 40) } };
+    return { ok: c.code === 0 && copied !== null && p.code !== 0 && !p.stdout.includes(`paste-${ID}`) && /allow-paste/.test(p.stderr), detail: { copy: c.code, copied: copied !== null, paste: p.code, stderr: p.stderr.trim().slice(0, 100) } };
+  });
+  await check('R10', 'clipboard: paste after ptxp link --allow-paste, with a notification', async () => {
+    const a = await ptxp(['link', BOX, '--allow-paste'], { token: null });
+    const p = await L('paste');
+    const told = await until(async () => { try { return /read your clipboard/.test(readFileSync(join(fx.logs, 'notify.log'), 'utf8')); } catch { return false; } }, 3000);
+    await ptxp(['link', BOX, '--deny-paste'], { token: null });
+    return { ok: a.code === 0 && p.code === 0 && p.stdout === `paste-${ID}` && told !== null, detail: { allow: a.code, paste: p.stdout.slice(0, 40), notified: told !== null } };
+  });
+  // R23 over the link: what --skip-prod held back, and production env files, are never readable from a box.
+  await check('R23', '--skip-prod: the held-back file is denied over the link (and listed in link.json)', async () => {
+    const held = join(fx.skipRepo.path, '.vercel/.env.production.local');
+    if (!existsSync(held)) return { ok: false, detail: 'no held file in the fixture' };
+    const r = await L(`cat ${q(`mac:${held}`)}`);
+    const pol = JSON.parse(readFileSync(join(fx.home, '.config/platinum/link.json'), 'utf8'));
+    const denied = (pol.deny ?? []).some((d: string) => d.endsWith('/other/skiprepo/.vercel/.env.production.local'));
+    const keys = await L(`cat ${q(`mac:${join(fx.skipRepo.path, '.env.keys')}`)}`);
+    return { ok: r.code !== 0 && r.stdout === '' && keys.code !== 0 && keys.stdout === '' && denied, detail: { prod: r.stderr.trim().slice(0, 100), keys: keys.stderr.trim().slice(0, 100), in_deny: denied } };
+  });
+  await check('R10', 'other logins on this computer are never readable from a box', async () => {
+    const r = await L(`cat mac:~/.config/gh/hosts.yml`);
+    return { ok: r.code !== 0 && r.stdout === '', detail: r.stderr.trim().slice(0, 120) };
   });
   await check('R10', 'notify', async () => {
     const r = await L(`notify ${q(`note-${ID}`)}`);
@@ -1179,6 +1221,382 @@ function leakScan(): void {
   emit('R16', 'no secret in anything ptxp printed', !leaks.length, leaks.length ? `${leaks.join(', ')} (in ${transcript.length} streams)` : `${transcript.length} streams`);
 }
 
+// ── v1: start where you are, secrets by class, credential tools, skill, hook, size ──
+
+const SKILL_SRC = () => readFileSync(join(REPO, 'skills/platinum-experience/SKILL.md'));
+/** A value of the fixture's fake secrets in a text: never in anything ptxp prints. */
+const hasMarker = (t: string) => !!FIX && t.includes(FIX.marker);
+
+// R26: `ptxp plan` started inside a repo puts it first; in a folder of repos finds them all.
+async function r26Plan(): Promise<void> {
+  const fx = FIX!, repo = fx.repo!;
+  await check('R26', 'plan in a repo: it moves first, new windows open in its /work path', async () => {
+    const r = await ptxp(['plan', '-o', 'json'], { token: null, cwd: repo.path });
+    const j = r.json ?? {};
+    const first = j.repos?.[0];
+    const ok = r.code === 0 && j.start_repo === repo.dest && j.first_dir === repo.dest && first?.dest === repo.dest && first?.selected === true && /here/.test(first?.reason ?? '');
+    return { ok, detail: r.code ? tail(r) : { start_repo: j.start_repo ?? null, first_dir: j.first_dir ?? null, first: first ? { dest: first.dest, reason: first.reason } : null } };
+  });
+  await check('R26', 'plan in a subfolder of a repo: the repo moves first, the window opens in the subfolder', async () => {
+    const sub = join(repo.path, '.ptxp-e2e-sub');   // empty: git never shows it
+    mkdirSync(sub, { recursive: true });
+    const r = await ptxp(['plan', '-o', 'json'], { token: null, cwd: sub });
+    rmSync(sub, { recursive: true, force: true });
+    const j = r.json ?? {};
+    return { ok: r.code === 0 && j.start_repo === repo.dest && j.first_dir === `${repo.dest}/.ptxp-e2e-sub`, detail: { start_repo: j.start_repo ?? null, first_dir: j.first_dir ?? null } };
+  });
+  await check('R26', 'plan in a folder of repos finds the repos under it (no start repo)', async () => {
+    const r = await ptxp(['plan', '-o', 'json'], { token: null, cwd: join(fx.home, 'Projects') });
+    const j = r.json ?? {};
+    const names = (j.repos ?? []).map((x: any) => x.name);
+    return { ok: r.code === 0 && !j.start_repo && names.includes('hello-world'), detail: { repos: names, code_folder: j.code_folder } };
+  });
+  await check('R26', 'plan outside any repo has no start repo', async () => {
+    const r = await ptxp(['plan', '-o', 'json'], { token: null });
+    return { ok: r.code === 0 && !r.json?.start_repo && !r.json?.first_dir, detail: r.code ? tail(r) : '' };
+  });
+}
+
+// R23: every env file by class, production-grade marked, all moving by default; --skip-prod holds them back; never a value.
+async function r23Plan(): Promise<void> {
+  const fx = FIX!, repo = fx.repo!;
+  const r = await ptxp(['plan', '-o', 'json'], { token: null, cwd: repo.path });
+  const env: any[] = r.json?.repos?.[0]?.env ?? [];
+  const byFile = new Map(env.map((f) => [f.path, f]));
+  await check('R23', 'plan -o json classifies every env file (dev, staging, prod)', async () => {
+    const wrong = fx.env.filter((e) => byFile.get(e.file)?.class !== e.cls).map((e) => `${e.file}: ${byFile.get(e.file)?.class ?? 'missing'} (want ${e.cls})`);
+    return { ok: r.code === 0 && !wrong.length, detail: wrong.length ? wrong : env.map((f) => `${f.path}=${f.class}`) };
+  });
+  await check('R23', 'by default everything moves (secrets all, nothing held back)', async () => {
+    const files: string[] = r.json?.repos?.[0]?.env_files ?? [];
+    const missing = fx.env.filter((e) => !files.includes(e.file)).map((e) => e.file);
+    return { ok: r.json?.secrets === 'all' && r.json?.skip_prod === false && !(r.json?.repos?.[0]?.env_held ?? []).length && !missing.length, detail: { secrets: r.json?.secrets, missing } };
+  });
+  await check('R23', 'keys are listed by name and class, never a value', async () => {
+    const keys = byFile.get('.env.keys')?.keys ?? [];
+    const cls = Object.fromEntries(keys.map((k: any) => [k.name, k.class]));
+    const ok = cls.DOTENV_PRIVATE_KEY_DEV === 'dev' && cls.DOTENV_PRIVATE_KEY_STAGING === 'staging' && cls.DOTENV_PRIVATE_KEY_PROD === 'prod' && !hasMarker(r.stdout + r.stderr);
+    return { ok, detail: hasMarker(r.stdout + r.stderr) ? 'a value is in the plan output' : cls };
+  });
+  await check('R23', 'the plan screen marks production-grade secrets, no values', async () => {
+    const t = await ptxp(['plan'], { token: null, cwd: repo.path });
+    const text = t.stdout + t.stderr;
+    return { ok: t.code === 0 && /production/.test(text) && /--skip-prod/.test(text) && !hasMarker(text), detail: text.split('\n').filter((l) => /env file|production/.test(l)).join(' | ').slice(0, 300) };
+  });
+  await check('R23', 'plan --skip-prod holds production-grade files and keys back', async () => {
+    const s = await ptxp(['plan', '--skip-prod', '-o', 'json'], { token: null, cwd: repo.path });
+    const rp = s.json?.repos?.[0] ?? {};
+    const held = new Map((rp.env_held ?? []).map((f: any) => [f.path, (f.keys ?? []).map((k: any) => k.name)]));
+    const moving = new Map((rp.env ?? []).map((f: any) => [f.path, f]));
+    const keysMoving = ((moving.get('.env.keys') as any)?.keys ?? []).map((k: any) => k.name);
+    const bad = [
+      !held.has('.vercel/.env.production.local') && 'the production env file is not held',
+      moving.has('.vercel/.env.production.local') && 'the production env file still moves',
+      !(held.get('.env.keys') as string[] | undefined)?.includes('DOTENV_PRIVATE_KEY_PROD') && '.env.keys PROD key not held',
+      keysMoving.includes('DOTENV_PRIVATE_KEY_PROD') && '.env.keys PROD key still moves',
+      !keysMoving.includes('DOTENV_PRIVATE_KEY_DEV') && '.env.keys DEV key does not move',
+      !(held.get('.env.armor') as string[] | undefined)?.includes('DOTENVX_ARMOR_TOKEN') && 'Armor token not held',
+      !moving.has('.env.staging') && 'staging no longer moves',
+      s.json?.skip_prod !== true && 'skip_prod not set',
+      hasMarker(s.stdout + s.stderr) && 'a value in the output',
+    ].filter(Boolean);
+    return { ok: s.code === 0 && !bad.length, detail: bad.length ? bad : { held: [...held.keys()] } };
+  });
+}
+
+// R23 on the box: the onboarding moved every env file (prod included) as a 0600 secret on the home, the repo file a link to it.
+// R29: `ptxp verify` on the e2e box: every failure names a repair or an
+// action; after `--fix` every check outside the repos passes; `--fix`
+// repairs a broken Mac shim on its own.
+async function r29Verify(): Promise<void> {
+  const b = await mustBox(BOX);
+  // The fixture's credentials are fake (as in R2's doctor row): the checks
+  // that ask the provider are rejected by it; only those may stay red.
+  const rejected = new Set(['Claude Code', 'GitHub', 'AWS', 'Codex', 'npm', 'Google Cloud', 'Supabase']);
+  const boxBad = (rows: any[]) => rows.filter((x) => x.scope === 'box' && !x.ok && (!rejected.has(x.check) || /not installed|no answer/.test(String(x.detail))));
+  await check('R29', 'ptxp verify -o json: a row per check, each failure with a repair or an action', async () => {
+    const r = await ptxp(['verify', BOX, '-o', 'json'], { timeoutMs: 20 * 60_000 });
+    const rows: any[] = r.json?.rows ?? [];
+    const silent = rows.filter((x) => !x.ok && !x.action);
+    return { ok: rows.length > 0 && rows.some((x) => x.scope !== 'box') && !silent.length && (r.code === 0) === !!r.json?.ok, detail: { rows: rows.length, failing: rows.filter((x) => !x.ok).map((x) => `${x.scope}/${x.check}`), without_action: silent.map((x) => x.check) } };
+  });
+  await check('R29', 'ptxp verify --fix: every non-repo check passes (fake fixture logins aside)', async () => {
+    const r = await ptxp(['verify', BOX, '--fix', '-o', 'json'], { timeoutMs: 20 * 60_000 });
+    const bad = boxBad(r.json?.rows ?? []).map((x) => `${x.check}: ${x.detail}`);
+    const fixed = (r.json?.rows ?? []).filter((x: any) => (x.repaired ?? []).length).map((x: any) => `${x.check}: ${x.repaired.join('; ')}`);
+    return { ok: (r.json?.rows ?? []).length > 0 && !bad.length, detail: bad.length ? bad : { rounds: r.json?.rounds, repaired: fixed } };
+  });
+  await check('R29', 'verify --fix repairs a removed Mac shim', async () => {
+    await sh(b.id, 'rm -f /usr/local/bin/pbcopy');
+    const r = await ptxp(['verify', BOX, '--fix', '-o', 'json'], { timeoutMs: 20 * 60_000 });
+    const row = (r.json?.rows ?? []).find((x: any) => x.scope === 'box' && x.check === 'Mac shims');
+    const back = await sh(b.id, 'test -x /usr/local/bin/pbcopy && echo yes');
+    return { ok: !!row?.ok && (row.repaired ?? []).length > 0 && back.stdout.trim() === 'yes', detail: row ?? 'no Mac shims row' };
+  });
+}
+
+async function r23Moved(): Promise<void> {
+  const fx = FIX!, repo = fx.repo!;
+  const b = await mustBox(BOX);
+  const sdir = `/home/dev/.pt/secrets${repo.dest.slice('/work'.length)}`;
+  await check('R23', 'every env file arrived (prod included), as a link to a 0600 secret on the home', async () => {
+    const script = fx.env.map((e) => `f=${q(`${repo.dest}/${e.file}`)}; t=$(readlink "$f"); printf '%s|%s|%s\\n' "$t" "$(stat -L -c '%U %a' "$f" 2>/dev/null)" "$(sha256sum < "$f" 2>/dev/null | cut -c1-64)"`).join('; ');
+    const r = await sh(b.id, script);
+    const got = r.stdout.trim().split('\n');
+    const bad = fx.env.map((e, i) => {
+      const [t, mode, h] = (got[i] ?? '').split('|');
+      const want = sha(readFileSync(join(repo.path, e.file)));
+      return t !== `${sdir}/${e.file}` ? `${e.file}: not a link to the home (${t || 'plain file'})` : mode !== 'dev 600' ? `${e.file}: ${mode}` : h !== want ? `${e.file}: content differs` : '';
+    }).filter(Boolean);
+    return { ok: !bad.length, detail: bad.length ? bad : `${fx.env.length} files` };
+  });
+}
+
+// R23: `ptxp move --skip-prod` leaves production-grade files and keys on this computer.
+async function r23SkipProd(): Promise<void> {
+  const fx = FIX!, sk = fx.skipRepo;
+  const b = await mustBox(BOX);
+  const r = await ptxp(['move', sk.path, '--box', BOX, '--skip-prod', '-o', 'json'], { timeoutMs: 10 * 60_000 });
+  const row = Array.isArray(r.json) ? r.json[0] : r.json;
+  const dest = row?.dest ?? '/work/other/skiprepo';
+  emit('R23', 'ptxp move --skip-prod', r.code === 0 && row?.ok !== false, r.code ? tail(r) : { dest }, r.ms);
+  if (r.code !== 0) return;
+  await check('R23', '--skip-prod: the production file stayed here, the keys file moved without its prod key', async () => {
+    const x = await sh(b.id, [
+      `cd ${q(dest)} || exit 9`,
+      `[ -e .vercel/.env.production.local ] && echo PRODFILE`,
+      // grep -c prints 0 AND exits 1 on no match: one line each, whatever the exit.
+      `n=$(grep -c '^DOTENV_PRIVATE_KEY_PROD=' .env.keys 2>/dev/null); echo "\${n:-0}"`,
+      `n=$(grep -c '^DOTENVX_ARMOR_TOKEN=' .env.armor 2>/dev/null); echo "\${n:-0}"`,
+      `sha256sum < .env.keys | cut -c1-64`,
+      `sha256sum < .env.staging | cut -c1-64`,
+    ].join('; '));
+    const [l0, ...rest] = x.stdout.trim().split('\n');
+    const lines2 = l0 === 'PRODFILE' ? rest : [l0, ...rest];
+    const keysText = readFileSync(join(sk.path, '.env.keys'), 'utf8').split('\n').filter((l) => !l.startsWith('DOTENV_PRIVATE_KEY_PROD=')).join('\n');
+    const bad = [
+      x.code !== 0 && `exit ${x.code}`,
+      l0 === 'PRODFILE' && '.vercel/.env.production.local moved',
+      lines2[0] !== '0' && 'the PROD key moved',
+      lines2[1] !== '0' && 'the Armor token moved',
+      lines2[2] !== sha(keysText) && '.env.keys is not the local file without the PROD key',
+      lines2[3] !== sha(readFileSync(join(sk.path, '.env.staging'))) && '.env.staging differs',
+    ].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+}
+
+// R2 (credential discovery): move-file, move-secret --env/--keychain, and the box's security shim.
+async function r2CredTools(): Promise<void> {
+  const fx = FIX!;
+  const b = await mustBox(BOX);
+  // move-file: a config naming this home, as a credential.
+  const kube = `apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority: ${fx.home}/.kube/ca.crt\n  name: e2e\nusers:\n- name: e2e\n  user:\n    token: ${fx.marker}-kube\n`;
+  mkdirSync(join(fx.home, '.kube'), { recursive: true });
+  writeFileSync(join(fx.home, '.kube/config'), kube, { mode: 0o600 });
+  const mf = await ptxp(['move-file', '~/.kube/config', '-o', 'json'], { timeoutMs: 120_000 });
+  emit('R2', 'ptxp move-file ~/.kube/config', mf.code === 0 && mf.json?.mode === '0600', mf.code ? tail(mf) : mf.json, mf.ms);
+  await check('R2', 'move-file: on the box 0600, owned by dev, home path rewritten', async () => {
+    const x = await sh(b.id, `stat -c '%U %a' /home/dev/.kube/config; sha256sum < /home/dev/.kube/config | cut -c1-64`);
+    const [mode, h] = x.stdout.trim().split('\n');
+    const want = sha(kube.split(fx.home).join('/home/dev'));
+    return { ok: mode === 'dev 600' && h === want, detail: { mode, content: h === want ? 'rewritten' : 'differs' } };
+  });
+  await check('R2', 'move-file refuses what only works here (outside the home)', async () => {
+    const x = await ptxp(['move-file', '/etc/hosts'], { timeoutMs: 60_000 });
+    return { ok: x.code !== 0, detail: tail(x).slice(0, 120) };
+  });
+  // move-secret --env: from the login shell (the fixture's ~/.zshrc exports it).
+  const env = await ptxp(['move-secret', '--env', 'OPENAI_API_KEY', '-o', 'json'], { timeoutMs: 120_000 });
+  emit('R2', 'ptxp move-secret --env OPENAI_API_KEY', env.code === 0, env.code ? tail(env) : env.json, env.ms);
+  await check('R2', 'move-secret --env: box login shells export it (0600 on the home)', async () => {
+    const x = await sh(b.id, `stat -c '%U %a' /home/dev/.pt/secrets/env/OPENAI_API_KEY; ${dev('printf %s "$OPENAI_API_KEY" | sha256sum | cut -c1-64')}`);
+    const [mode, h] = x.stdout.trim().split('\n');
+    return { ok: mode === 'dev 600' && h === sha(`${fx.marker}-shell`), detail: { mode, value: h === sha(`${fx.marker}-shell`) ? 'matches' : 'differs' } };
+  });
+  // move-secret --keychain: the stub `security` answers two fake items (never the real Keychain).
+  const kc = fx.keychain;
+  if (!mac) { skip('R2', 'move-secret --keychain', 'macOS only'); }
+  else {
+    const k1 = await ptxp(['move-secret', '--keychain', kc.service, '-o', 'json'], { timeoutMs: 120_000, unset: ['PTXP_NO_KEYCHAIN'] });
+    emit('R2', 'ptxp move-secret --keychain <service>', k1.code === 0, k1.code ? tail(k1) : k1.json, k1.ms);
+    const k2 = await ptxp(['move-secret', '--keychain', kc.acctService, '--account', kc.account, '-o', 'json'], { timeoutMs: 120_000, unset: ['PTXP_NO_KEYCHAIN'] });
+    emit('R2', 'ptxp move-secret --keychain <service> --account <a>', k2.code === 0, k2.code ? tail(k2) : k2.json, k2.ms);
+    await check('R2', 'the box security shim answers find-generic-password -w (with -a, and without it for a one-account service)', async () => {
+      const x = await sh(b.id, dev([
+        `printf %s "$(security find-generic-password -s ${q(kc.service)} -w)" | sha256sum | cut -c1-64`,
+        `printf %s "$(security find-generic-password -s ${q(kc.acctService)} -a ${q(kc.account)} -w)" | sha256sum | cut -c1-64`,
+        `printf %s "$(security find-generic-password -s ${q(kc.acctService)} -w)" | sha256sum | cut -c1-64`,
+        `security find-generic-password -s ptxp-e2e-absent-${ID} -w >/dev/null 2>&1; echo "absent=$?"`,
+      ].join('; ')));
+      const [a1, a2, a3, absent] = x.stdout.trim().split('\n');
+      const bad = [a1 !== sha(kc.value) && '-s service', a2 !== sha(kc.acctValue) && '-s -a', a3 !== sha(kc.acctValue) && '-s without -a (one account)', absent !== 'absent=44' && `absent → ${absent}`].filter(Boolean);
+      return { ok: !bad.length, detail: bad.join(', ') };
+    });
+  }
+  await check('R2', 'move-secret --list names every moved secret, never a value', async () => {
+    const l = await ptxp(['move-secret', '--list', '-o', 'json'], { timeoutMs: 60_000 });
+    const names = (Array.isArray(l.json) ? l.json : []).map((x: any) => x.name);
+    const want = ['env/OPENAI_API_KEY', ...(mac ? [`keychain/${kc.service}`, `keychain/${kc.acctService}@${kc.account}`] : [])];
+    const missing = want.filter((n) => !names.includes(n));
+    return { ok: l.code === 0 && !missing.length && !hasMarker(l.stdout + l.stderr), detail: missing.length ? { missing, names } : names };
+  });
+  await check('R2', 'move-secret --rm removes one', async () => {
+    const x = await ptxp(['move-secret', '--rm', 'env/OPENAI_API_KEY', '-o', 'json'], { timeoutMs: 60_000 });
+    const l = await ptxp(['move-secret', '--list', '-o', 'json'], { timeoutMs: 60_000 });
+    const names = (Array.isArray(l.json) ? l.json : []).map((y: any) => y.name);
+    return { ok: x.code === 0 && !names.includes('env/OPENAI_API_KEY'), detail: x.code ? tail(x) : names };
+  });
+}
+
+// R25 on this computer: the skill in Claude Code's and the cross-agent folder; old copies of ours removed; a user's own kept.
+async function r25SkillLocal(): Promise<void> {
+  const root = FIX!.root;
+  const src = SKILL_SRC();
+  const put = (home: string, rel: string, body: string) => { mkdirSync(dirname(join(home, rel)), { recursive: true }); writeFileSync(join(home, rel), body); };
+  const a = join(root, 'skill-home-a');
+  put(a, '.codex/skills/ptxp/SKILL.md', '---\nname: ptxp\n---\nold\n');
+  put(a, '.pi/agent/skills/platinum-experience/SKILL.md', '---\nname: platinum-experience\n---\nold\n');
+  const foreignOc = '---\nname: someone-else\n---\nmine\n';
+  put(a, '.config/opencode/skills/ptxp/SKILL.md', foreignOc);
+  await check('R25', 'skill install: ~/.claude/skills/ptxp and ~/.agents/skills/ptxp, real copies of the skill', async () => {
+    const r = await ptxp(['skill', 'install', '-o', 'json'], { home: a, token: null });
+    const bad = ['.claude/skills/ptxp/SKILL.md', '.agents/skills/ptxp/SKILL.md'].filter((p) => {
+      const f = join(a, p);
+      return !existsSync(f) || statSync(f).isSymbolicLink() || sha(readFileSync(f)) !== sha(src);
+    });
+    return { ok: r.code === 0 && !bad.length, detail: r.code ? tail(r) : bad.length ? `missing or different: ${bad.join(', ')}` : (r.json?.installed ?? []).length };
+  });
+  await check('R25', 'skill install removes older copies of ours (~/.codex/skills, the old name) and keeps a user\'s own', async () => {
+    const bad = [
+      existsSync(join(a, '.codex/skills/ptxp')) && '~/.codex/skills/ptxp still there',
+      existsSync(join(a, '.pi/agent/skills/platinum-experience')) && 'the old platinum-experience copy still there',
+      (!existsSync(join(a, '.config/opencode/skills/ptxp/SKILL.md')) || readFileSync(join(a, '.config/opencode/skills/ptxp/SKILL.md'), 'utf8') !== foreignOc) && 'a user\'s own skill folder was touched',
+    ].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R25', 'skill install again rewrites nothing', async () => {
+    const f = join(a, '.claude/skills/ptxp/SKILL.md');
+    const m0 = statSync(f).mtimeMs;
+    await sleep(20);
+    const r = await ptxp(['skill', 'install'], { home: a, token: null });
+    return { ok: r.code === 0 && statSync(f).mtimeMs === m0, detail: statSync(f).mtimeMs === m0 ? '' : 'rewritten' };
+  });
+  const bHome = join(root, 'skill-home-b');
+  const mine = '---\nname: my-ptxp\n---\nmy own\n';
+  put(bHome, '.agents/skills/ptxp/SKILL.md', mine);
+  await check('R25', 'a ptxp folder whose SKILL.md is not ours is left alone', async () => {
+    const r = await ptxp(['skill', 'install', '-o', 'json'], { home: bHome, token: null });
+    const kept = readFileSync(join(bHome, '.agents/skills/ptxp/SKILL.md'), 'utf8') === mine;
+    return { ok: r.code === 0 && kept && (r.json?.kept ?? []).length === 1 && existsSync(join(bHome, '.claude/skills/ptxp/SKILL.md')), detail: { kept: r.json?.kept?.length ?? null } };
+  });
+  await check('R25', 'skill uninstall removes only ours', async () => {
+    const r = await ptxp(['skill', 'uninstall'], { home: bHome, token: null });
+    return { ok: r.code === 0 && !existsSync(join(bHome, '.claude/skills/ptxp')) && readFileSync(join(bHome, '.agents/skills/ptxp/SKILL.md'), 'utf8') === mine, detail: tail(r).slice(0, 120) };
+  });
+}
+
+// R25 on the box: skill copies on the home, the live context file, the agents' wiring, the pointer blocks.
+async function r25SkillBox(): Promise<void> {
+  const b = await mustBox(BOX);
+  const src = sha(SKILL_SRC());
+  await check('R25', 'home volume: both skill folders are the current skill; the older ~/.codex/skills copy is gone', async () => {
+    const x = await sh(b.id, `for f in /home/dev/.claude/skills/ptxp/SKILL.md /home/dev/.agents/skills/ptxp/SKILL.md; do sha256sum < $f | cut -c1-64 || echo missing; done; [ -e /home/dev/.codex/skills/ptxp ] && echo OLD; true`);
+    const l = x.stdout.trim().split('\n');
+    const bad = [l[0] !== src && '~/.claude/skills/ptxp', l[1] !== src && '~/.agents/skills/ptxp', l.includes('OLD') && '~/.codex/skills/ptxp left'].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R25', 'context: ~/.pt/context.md → /run/pt/context.md, fresh, this box\'s facts, ≤ 2,000 chars', async () => {
+    const x = await sh(b.id, `readlink /home/dev/.pt/context.md; echo $(( $(date +%s) - $(stat -c %Y /run/pt/context.md) )); python3 -c ${q(`t=open('/run/pt/context.md').read(); print(len(t)); print(int(${JSON.stringify(BOX)} in t)); print(t.splitlines()[1][:160] if len(t.splitlines()) > 1 else '')`)}`);
+    const [link, age, len, named, line2] = x.stdout.trim().split('\n');
+    const ok = link === '/run/pt/context.md' && Number(age) <= 45 && Number(len) > 0 && Number(len) <= 2000 && named === '1';
+    return { ok, detail: { link, age_s: Number(age), chars: Number(len), names_box: named === '1', ...(named === '1' ? {} : { line2 }) } };
+  });
+  await check('R25', 'Claude Code managed SessionStart hook and opencode instructions print the context', async () => {
+    const x = await sh(b.id, `python3 -c ${q(`import json
+m=json.load(open('/etc/claude-code/managed-settings.d/ptxp.json'))
+cmd=m['hooks']['SessionStart'][0]['hooks'][0]['command']
+o=json.load(open('/etc/opencode/opencode.json'))
+print(int('context.md' in cmd), int('~/.pt/context.md' in o.get('instructions',[])))`)}`);
+    return { ok: x.code === 0 && x.stdout.trim() === '1 1', detail: x.code ? x.stderr.slice(-160) : x.stdout.trim() };
+  });
+  await check('R25', 'Codex and pi: one pointer block in their AGENTS.md, the user\'s text kept', async () => {
+    const x = await sh(b.id, `for f in /home/dev/.codex/AGENTS.md /home/dev/.pi/agent/AGENTS.md; do n=$(grep -c '<!-- >>> ptxp >>> -->' $f 2>/dev/null); printf '%s ' "\${n:-0}"; done; n=$(grep -c 'codex e2e' /home/dev/.codex/AGENTS.md 2>/dev/null); echo "\${n:-0}"`);
+    const [codex, pi, kept] = x.stdout.trim().split(/\s+/);
+    const ok = codex === '1' && pi === '1' && kept === '1';
+    const head = ok ? '' : (await sh(b.id, 'head -c 160 /home/dev/.codex/AGENTS.md; echo; echo ---; ls -la /home/dev/.codex/ | head -20')).stdout;
+    return { ok, detail: { codex, pi, user_text: kept, ...(ok ? {} : { head }) } };
+  });
+  await check('R25', 'ptxp skill check --only context passes on the box', async () => {
+    const x = await sh(b.id, dev('ptxp skill check --only context -o json'), 60_000);
+    let j: any = null; try { j = JSON.parse(x.stdout); } catch { /* text */ }
+    return { ok: x.code === 0 && j?.ok === true, detail: (j?.checks ?? []).filter((c: any) => !c.ok).map((c: any) => `${c.what}: ${c.detail}`).join('; ') || x.stderr.slice(-160) };
+  });
+}
+
+// R8 (the shell hook): install replaces an older block wherever and under whatever marker; ZDOTDIR; bash profiles.
+async function r8HookReplace(): Promise<void> {
+  const h = join(FIX!.root, 'hook-home');
+  mkdirSync(h, { recursive: true });
+  const user = '# user init\nexport FOO=1\nalias k=kubectl\n';
+  writeFileSync(join(h, '.zshrc'), `${user}\n# >>> ptxp >>>\necho old-ptxp-block\n# <<< ptxp <<<\n\n# >>> pt box >>>\necho older\n# <<< pt box <<<\n`);
+  writeFileSync(join(h, '.bash_profile'), '# my bash profile\n');
+  const realBin = spawnSync('realpath', [BIN], { encoding: 'utf8' }).stdout.trim() || BIN;
+  const BEGIN = '# >>> platinum experience >>>';
+  const count = (t: string, s: string) => t.split(s).length - 1;
+  const legacy = /# >>> (ptxp|pt box|platinum-experience) >>>/;
+  const r = await ptxp(['hook', 'install'], { home: h, token: null, extra: { SHELL: '/bin/bash' } });
+  await check('R8', 'hook install: one block at the top of ~/.zshrc, older blocks under old markers replaced, user init kept', async () => {
+    const z = readFileSync(join(h, '.zshrc'), 'utf8');
+    const bad = [r.code !== 0 && `exit ${r.code}`, !z.startsWith(BEGIN) && 'not at the top', count(z, BEGIN) !== 1 && `${count(z, BEGIN)} blocks`, legacy.test(z) && 'an old block left', /old-ptxp-block|echo older/.test(z) && 'old block body left',
+      !z.includes(user.trim()) && 'user init changed', !z.includes(`__ptxp='${realBin}'`) && 'ptxp not named by its absolute path', !z.includes('--cwd "$PWD"') && 'no --cwd'].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R8', 'hook install (bash): ~/.bashrc and the existing ~/.bash_profile get it; no profile created', async () => {
+    const bp = readFileSync(join(h, '.bash_profile'), 'utf8');
+    const br = existsSync(join(h, '.bashrc')) ? readFileSync(join(h, '.bashrc'), 'utf8') : '';
+    const bad = [!bp.startsWith(BEGIN) && '.bash_profile', !bp.includes('# my bash profile') && '.bash_profile text lost', !br.includes(BEGIN) && '.bashrc', existsSync(join(h, '.bash_login')) && '.bash_login created'].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R8', 'hook install with ZDOTDIR: the block goes to $ZDOTDIR/.zshrc and the stale one in ~/.zshrc goes', async () => {
+    const zd = join(h, 'zdot');
+    mkdirSync(zd, { recursive: true });
+    writeFileSync(join(zd, '.zshrc'), '# zdot init\n');
+    const x = await ptxp(['hook', 'install'], { home: h, token: null, extra: { SHELL: '/bin/zsh', ZDOTDIR: zd } });
+    const zz = readFileSync(join(zd, '.zshrc'), 'utf8'), z = readFileSync(join(h, '.zshrc'), 'utf8');
+    const st = await ptxp(['hook', 'status'], { home: h, token: null, extra: { SHELL: '/bin/zsh', ZDOTDIR: zd } });
+    const bad = [x.code !== 0 && `exit ${x.code}`, !zz.startsWith(BEGIN) && '$ZDOTDIR/.zshrc has no block at the top', !zz.includes('# zdot init') && 'zdot text lost', z.includes(BEGIN) && '~/.zshrc still has one', !z.includes(user.trim()) && 'user init changed', !/on/.test(tail(st)) && `status: ${tail(st)}`].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R8', 'hook uninstall removes every block, user text intact', async () => {
+    const zd = join(h, 'zdot');
+    const x = await ptxp(['hook', 'uninstall'], { home: h, token: null, extra: { SHELL: '/bin/bash', ZDOTDIR: zd } });
+    const files = ['.zshrc', 'zdot/.zshrc', '.bashrc', '.bash_profile'].map((f) => [f, existsSync(join(h, f)) ? readFileSync(join(h, f), 'utf8') : ''] as const);
+    const left = files.filter(([, t]) => t.includes(BEGIN) || legacy.test(t)).map(([f]) => f);
+    const z = files[0][1];
+    return { ok: x.code === 0 && !left.length && z.includes(user.trim()) && files[3][1].includes('# my bash profile'), detail: left.length ? `blocks left in ${left.join(', ')}` : '' };
+  });
+}
+
+// R28: a new box with no --cpu/--ram is the org's largest (the tier's per-box cap, at most 16c/32g).
+async function r28DefaultSize(): Promise<void> {
+  const tier = await api('GET', '/v1/billing/tier').catch(() => null);
+  const quota = tier?.limits?.maxCpu ? null : await api('GET', '/v1/auth/orgs/quota').catch(() => null);
+  const lim = tier?.limits?.maxCpu ? tier.limits : quota?.perSandbox;
+  const want = lim?.maxCpu ? { cpu: Math.min(lim.maxCpu, 16), ram_mb: Math.min(lim.maxRamMb, 32768) } : { cpu: 4, ram_mb: 8192 };
+  const D = `${BOX}-d`;
+  const r = await ptxp(['up', D], { timeoutMs: 10 * 60_000 });
+  emit('R28', `ptxp up ${D} (no size given)`, r.code === 0, r.code ? tail(r) : '', r.ms);
+  if (r.code === 0) {
+    await check('R28', 'the default size is the tier\'s largest box (≤ 16c/32g)', async () => {
+      const b = await mustBox(D);
+      return { ok: b.cpu === want.cpu && b.ram_mb === want.ram_mb, detail: { got: { cpu: b.cpu, ram_mb: b.ram_mb }, want, from: tier?.limits?.maxCpu ? 'tier' : quota ? 'quota' : 'fallback' } };
+    });
+  }
+  const rm = await ptxp(['rm', D, '--yes'], { timeoutMs: 5 * 60_000 });
+  if (rm.code !== 0) log(`rm ${D}: ${tail(rm)} (cleanup deletes it)`);
+}
+
 // ── cleanup ──────────────────────────────────────────────────────────────────
 
 async function cleanup(): Promise<void> {
@@ -1299,11 +1717,15 @@ async function main(): Promise<void> {
   if (want('R12') && ready) await r12Skill();
   if (want('R17') && ready) await r17Login();
   if (want('R15') && ready) await r15Local();
+  if (want('R26') && ready) await r26Plan();
+  if (want('R23') && ready) await r23Plan();
+  if (want('R25') && ready) await r25SkillLocal();
+  if (want('R8') && ready) await r8HookReplace();
   if (DRY) { log(`dry run: fixture at ${fx.root}${a.keep ? ' (kept)' : ''}`); return; }
   if (!ready || !(await setupLive())) return;
   if (want('R28')) await r28Usage();
 
-  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16'];
+  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16', 'R23', 'R25', 'R26', 'R28', 'R29'];
   if (!boxReqs.some(want)) return;
   await r1Onboard();
   if (!onboarded) { for (const r of boxReqs.slice(1)) emit(r, 'blocked', false, 'onboarding failed'); return; }
@@ -1313,15 +1735,21 @@ async function main(): Promise<void> {
   };
   await phase(['R2'], r2Kinds);
   await phase(['R3'], r3Repos);
+  await phase(['R23'], r23Moved);
+  await phase(['R23'], r23SkipProd);
+  await phase(['R2'], r2CredTools);
   await phase(['R7'], r7Tools);
   await phase(['R19'], r19FirstSave);
   await phase(['R6', 'R19'], r6Packages);
   await phase(['R19'], r19SecondSave);
   await phase(['R8'], r8Attach);
   await phase(['R9', 'R10', 'R18'], r9Ports);
-  await phase(['R10'], r10Local);
+  await phase(['R10', 'R23'], r10Local);
+  await phase(['R29'], r29Verify);
+  await phase(['R25'], r25SkillBox);
   await phase(['R18', 'R5'], r18Resize);
   await phase(['R5', 'R19'], r19Scale);
+  await phase(['R28'], r28DefaultSize);
   await phase(['R5', 'R4'], r5Fork);
   await phase(['R19'], r19Restore);
   await phase(['R16'], r16Metrics);

@@ -94,9 +94,12 @@ pub enum Command {
         path: String,
         #[arg(long = "box")]
         box_name: Option<String>,
-        /// Also recreate linked worktrees.
-        #[arg(long)]
+        /// Linked worktrees move too (the default); kept for scripts.
+        #[arg(long, hide = true)]
         worktrees: bool,
+        /// Leave linked worktrees on this computer (by default they move as worktrees).
+        #[arg(long)]
+        no_worktrees: bool,
         /// Leave ignored env files (`.env*`, `*.local`) on this computer.
         #[arg(long)]
         no_env_files: bool,
@@ -125,8 +128,11 @@ pub enum Command {
     /// Preview the repositories under a folder and what of each would move.
     Repos {
         folder: String,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         worktrees: bool,
+        /// Leave linked worktrees out.
+        #[arg(long)]
+        no_worktrees: bool,
     },
     /// Move this computer onto Platinum: agents, logins and configs to your home, repos onto a box.
     Onboard(OnboardArgs),
@@ -158,7 +164,21 @@ pub enum Command {
         rebuild: bool,
     },
     /// Check that your box and everything you moved actually work.
-    Doctor { name: Option<String> },
+    Doctor {
+        name: Option<String>,
+        /// Repair what it can: /Users/<you> paths in agent configs, the Claude login, stray ptxp files.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Check your box the way you use it (agents, logins, every moved repo's dev flow); --fix repairs until it works.
+    Verify {
+        name: Option<String>,
+        /// Repair and check again, at most 5 rounds.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Bring a running box to the current image (re-runs the image script; keeps what is installed).
+    Upgrade { name: Option<String> },
     /// Keep a box's whole disk as your machine: new boxes and scale start from it.
     Save {
         /// Box to save (default main).
@@ -341,8 +361,13 @@ pub struct PlanArgs {
     pub all_repos: bool,
     #[arg(long)]
     pub no_repos: bool,
-    #[arg(long)]
+    /// Linked worktrees move too (the default); kept for scripts.
+    #[arg(long, hide = true)]
     pub worktrees: bool,
+    /// Leave linked worktrees on this computer (by default the ones with
+    /// uncommitted work or recent activity move, as worktrees).
+    #[arg(long)]
+    pub no_worktrees: bool,
     /// Leave production-grade repository secrets on this computer (= --secrets dev+staging).
     #[arg(long)]
     pub skip_prod: bool,
@@ -389,6 +414,9 @@ pub struct OnboardArgs {
     pub no_agent: bool,
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
+    /// Hand over without `ptxp verify --fix` (onboarding converges by default).
+    #[arg(long)]
+    pub no_verify: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -453,6 +481,9 @@ pub struct LinkArgs {
     /// Folders boxes may read, comma separated (~ = home); "none" to stop.
     #[arg(long, value_delimiter = ',')]
     pub allow_files: Option<Vec<String>>,
+    /// Boxes may write anywhere under the folders they read. Writing into a
+    /// repository is running code here (its scripts, hooks, package.json);
+    /// shell, agent and editor configs and `.git` stay refused.
     #[arg(long)]
     pub allow_write: bool,
     #[arg(long)]
@@ -461,6 +492,12 @@ pub struct LinkArgs {
     pub allow_exec: bool,
     #[arg(long)]
     pub deny_exec: bool,
+    /// Boxes may read this computer's clipboard (`ptxp local paste`); each
+    /// read shows a notification. Off by default.
+    #[arg(long)]
+    pub allow_paste: bool,
+    #[arg(long)]
+    pub deny_paste: bool,
     /// Stop the background link.
     #[arg(long)]
     pub stop: bool,
@@ -667,6 +704,8 @@ impl Command {
             Command::Open => "cmd.open",
             Command::Image { .. } => "cmd.image",
             Command::Doctor { .. } => "cmd.doctor",
+            Command::Verify { .. } => "cmd.verify",
+            Command::Upgrade { .. } => "cmd.upgrade",
             Command::Save { .. } => "cmd.save",
             Command::Restore { .. } => "cmd.restore",
             Command::Login(_) => "cmd.login",
