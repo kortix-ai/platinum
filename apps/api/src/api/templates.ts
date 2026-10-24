@@ -20,7 +20,7 @@ import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
@@ -31,6 +31,7 @@ import { buildPathError } from '../buildPaths';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
 import { GENERAL_POOL } from '../hostPools';
+import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { s3Cfg, presignObjectUrl } from '../s3';
@@ -113,7 +114,9 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-): Promise<{ id: string; region: string | null } | null> {
+  opts: { avoidHostIds?: readonly string[] } = {},
+): Promise<{ id: string; region: string | null; freeSlots: number } | null> {
+  const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
   // TWO-TIER liveness. Tier 1 is a fresh heartbeat; tier 2 tolerates a host that
@@ -157,26 +160,34 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
-  // LEAST-LOADED next. A host runs its builds one at a time and reports the
-  // queued ones as in_progress before they start. Ordered by heartbeat alone,
-  // builds piled onto one host while others sat idle.
-  // PROD 2026-10-24: one eu-west host took 8 builds in a row from 18:06. Each
-  // waited behind the one before it, and Kortix's dev release-gate build sat
-  // 73 min before it started. Kortix dev sessions waited 12 min each for it.
+  // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
+  // while others sat idle; one waited 73 min for a slot):
+  //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
+  //   2. a free build slot (slots minus pending + in_progress builds);
+  //   3. the fewest open builds;
+  //   4. the freshest heartbeat.
+  // A host with no free slot is still a valid answer: the build waits there as
+  // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
-      SELECT id, region FROM hosts
-       WHERE state='ready'
-         AND pool = ${GENERAL_POOL}
-         AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
-         ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
-         AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC,
-                (SELECT count(*) FROM host_commands hc
-                  WHERE hc.host_id = hosts.id
-                    AND hc.status IN ('pending', 'in_progress')
-                    AND hc.op IN ${BUILD_PRODUCING_OPS_SQL}) ASC,
-                last_heartbeat DESC
+      SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots"
+        FROM hosts
+        CROSS JOIN LATERAL (
+          SELECT count(*)::int AS open FROM host_commands hc
+           WHERE hc.host_id = hosts.id
+             AND hc.status IN ('pending', 'in_progress')
+             AND hc.op IN ${BUILD_GATED_OPS_SQL}
+        ) load
+       WHERE hosts.state='ready'
+         AND hosts.pool = ${GENERAL_POOL}
+         AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
+         ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
+         AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+       ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
+                ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
+                (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                load.open ASC,
+                hosts.last_heartbeat DESC
        LIMIT 1`);
     return (rows as any[])[0] ?? null;
   };
@@ -275,7 +286,9 @@ async function pickBuildHost(
   // the scheduler — hosts store DC codes (nl-ams), so a literal `region = 'eu-west'`
   // match finds nothing and 503s. null region = build anywhere. Delegates to
   // pickHealthyBuildHost (above) for the actual selection query.
-  const host = await pickHealthyBuildHost(args.region);
+  const host = await pickHealthyBuildHost(args.region, null, {
+    avoidHostIds: await lineageAvoidHosts(auth.orgId, args.name),
+  });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
@@ -338,7 +351,13 @@ async function admitBaseTemplateBuild(
 
     // The admitting member pays for the build minutes in their per-member
     // total (buildMetering.ts); the org pays either way.
-    await tx.insert(templates).values({ ...values, createdBy: values.createdBy ?? auth.userId ?? null });
+    // A new build starts 'queued': it is a pending command until a host with a
+    // free build slot claims it. The host's first log post clears it.
+    await tx.insert(templates).values({
+      ...values,
+      createdBy: values.createdBy ?? auth.userId ?? null,
+      ...(values.state === 'building' && values.buildPhase === undefined ? { buildPhase: 'queued' } : {}),
+    });
     return { kind: 'created' };
   });
 }

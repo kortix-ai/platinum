@@ -47,6 +47,7 @@ import { poolPlacementForSandbox } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
@@ -1613,6 +1614,11 @@ async function cycle(): Promise<void> {
   // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
   // (bottom of file) for the full writeup of the bug and the fix.
   await reconcileWedgedTemplateBuilds();
+
+  // 1.56) TEMPLATE-BUILD queue — a pending build on a host with no free build
+  // slot moves to one that has a slot. See buildScheduler.ts.
+  try { await reconcileQueuedBuilds(); }
+  catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
 
   // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
   // because (a) the warmPool ping was producing false negatives under burst load
@@ -5583,7 +5589,9 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
     const host = budgetLeft && !carriedSecret
-      ? await pickHealthyBuildHost(replacementRegion, deadHostId)
+      ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
+          avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
+        })
       : null;
 
     // The atomic claim: terminalize the stuck command, conditional on it STILL
@@ -5837,6 +5845,9 @@ export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS',
 // supervisor is gone, not just quiet), but a host-agent restart is a normal,
 // frequent event (32 in 8 days on prod), so give a restart room to resume
 // before declaring the build dead.
+// Case (C) below: a delivered build that never sent a heartbeat. Longer than the
+// host's 15 min build-context download, which runs before the first heartbeat.
+export const PT_BUILD_START_GRACE_MS = safeIntEnv('PT_BUILD_START_GRACE_MS', 1_800_000, { min: 300_000, max: 6 * 3600_000 });
 export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
 
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
@@ -5920,7 +5931,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     SELECT t.id AS template_id, t.org_id, t.name AS template_name,
            hc.id AS cmd_id, hc.host_id AS host_id,
            EXTRACT(EPOCH FROM (NOW() - t.build_last_output_at))::int    AS progress_age_s,
-           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s
+           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s,
+           (t.build_last_heartbeat_at IS NULL AND t.build_last_output_at IS NULL) AS never_started
       FROM templates t
       JOIN ${hostCommands} hc
         ON hc.payload->>'templateId' = t.id
@@ -5929,13 +5941,12 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
       JOIN ${hosts} h ON h.id = hc.host_id
      WHERE t.state = 'building'
        AND h.state <> 'lost'
-       AND t.build_last_output_at IS NOT NULL
-       AND t.build_last_heartbeat_at IS NOT NULL
        AND (
          -- (A) WEDGED CHILD, LIVE SUPERVISOR. The agent is still heartbeating
          -- for this build but the build itself has produced nothing: a hung
          -- fetch, a runaway RUN. The original case.
-         (    t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+         (    t.build_last_output_at IS NOT NULL AND t.build_last_heartbeat_at IS NOT NULL
+          AND t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
           AND t.build_last_output_at    < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
          -- (B) SUPERVISOR GONE, HOST ALIVE. The heartbeat itself stopped while
          -- the host kept running — a host-agent restart (deploy, roll, crash)
@@ -5946,7 +5957,19 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
          -- and the matching host-side podman orphans were 4.0-6.3 DAYS old).
          -- A longer grace than (A) so a brief restart blip cannot terminalize a
          -- build that was about to resume reporting.
-         OR   t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+         OR (     t.build_last_output_at IS NOT NULL
+              AND t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
+         -- (C) DELIVERED, NEVER STARTED. The host acked the build and never sent
+         -- one heartbeat. With the claim capped at the host's build slots
+         -- (hostCommandClaim.ts) a delivered build starts at once, so silence
+         -- past the grace (which covers the context download) means it never
+         -- will. Before this case nothing reaped it short of the 100 min
+         -- visibility timeout (PROD 2026-10-24).
+         -- Both columns NULL: an old agent's running build still streams output
+         -- (build_last_output_at), so this cannot catch one.
+         OR (     t.build_last_heartbeat_at IS NULL AND t.build_last_output_at IS NULL
+              AND hc.status = 'in_progress' AND hc.acked_at IS NOT NULL
+              AND hc.picked_at < NOW() - (${PT_BUILD_START_GRACE_MS / 1000} || ' seconds')::INTERVAL)
        )
        AND ${regionScope(sql`h.region`)}
      LIMIT 50
@@ -5955,6 +5978,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 
   const { recordHostEvent } = await import('./hostEvents');
   const graceMin = Math.round(PT_BUILD_STALL_TIMEOUT_MS / 60_000);
+  const startGraceMin = Math.round(PT_BUILD_START_GRACE_MS / 60_000);
+  const neverStartedNote = `[reconcile: build delivered but no heartbeat for > ${startGraceMin} min — the host never started it]`;
 
   for (const row of (rows as any[])) {
     // OBSERVE-ONLY (rollout gate): enforcement globally disabled → detect + emit
@@ -5980,7 +6005,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
          SET status = 'failed', finished_at = NOW(),
-             error_message = COALESCE(error_message || ' ', '') || '[reconcile: build produced no output for > ' || ${graceMin} || ' min on a live host — stalled/wedged build]'
+             error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id
     `);
@@ -5995,8 +6020,9 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     const failedTpl = await dbGlobal.execute(sql`
       UPDATE templates
          SET state = 'failed',
-             build_logs = COALESCE(NULLIF(build_logs, ''), '')
-               || E'\n[reconcile] build produced no output for > ' || ${graceMin} || E' min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).'
+             build_logs = COALESCE(NULLIF(build_logs, ''), '') || E'\n' || ${row.never_started
+               ? `${neverStartedNote} — terminalized so callers stop polling (see host_commands for the underlying command).`
+               : `[reconcile] build produced no output for > ${graceMin} min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).`}
        WHERE id = ${row.template_id} AND state = 'building'
       RETURNING id
     `);
@@ -6022,9 +6048,11 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     }
     recordHostEvent({
       hostId: row.host_id,
-      kind: 'template_build_stalled',
+      kind: row.never_started ? 'template_build_never_started' : 'template_build_stalled',
       severity: 'error',
-      message: `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
+      message: row.never_started
+        ? `template ${row.template_name} build was delivered and never started (no heartbeat in ${startGraceMin} min) — terminalized to failed`
+        : `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
       context: { templateId: row.template_id, orgId: row.org_id, name: row.template_name },
       dedupeWithinMinutes: 60,
     });

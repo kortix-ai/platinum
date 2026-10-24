@@ -1588,6 +1588,10 @@ func register() (string, error) {
 			// Caught by a real cross-host e2e, where the second dev host had not
 			// been rolled yet.
 			"netPolicyV": netPolicyVersion,
+			// The control plane hands this host at most this many builds at
+			// once (hostCommandClaim.ts) and keeps the rest pending, where
+			// they can still move to an idle host.
+			"buildSlots": cap(buildGate),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud

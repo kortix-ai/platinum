@@ -72,6 +72,30 @@ export const BUILD_PRODUCING_OPS_SQL = sql`(${sql.join(
   sql`, `,
 )})`;
 
+// Ops that take a slot of the host's build gate (`buildGate`, buildio.go).
+// template.patch is producing but runs behind the separate heavy-ops gate.
+export const BUILD_GATED_OPS = [
+  'template.build_from_image',
+  'template.build_from_spec',
+  'template.build_from_context',
+  'template.build_from_git',
+] as const;
+
+export const BUILD_GATED_OPS_SQL = sql`(${sql.join(
+  BUILD_GATED_OPS.map((o) => sql`${o}`),
+  sql`, `,
+)})`;
+
+// Build slots of a host that does not report `metadata.buildSlots` (an agent
+// older than the report). Equals the size of the agent's hard-coded buildGate.
+export const DEFAULT_HOST_BUILD_SLOTS = 2;
+
+// `hosts.metadata.buildSlots` as SQL, for a query that has `hosts` in scope.
+// A value that is not a positive integer falls back to the default: a bad cast
+// here would fail every claim on the host.
+export const HOST_BUILD_SLOTS_SQL = sql`(CASE WHEN hosts.metadata->>'buildSlots' ~ '^[1-9][0-9]{0,2}$'
+  THEN (hosts.metadata->>'buildSlots')::int ELSE ${DEFAULT_HOST_BUILD_SLOTS} END)`;
+
 // Payload fields that carry a SECRET and must never be (a) replayed to a
 // replacement host on recovery, or (b) left sitting in a terminalized command's
 // payload as durable "terminal command history". Scrubbed by the reconciler when

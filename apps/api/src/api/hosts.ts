@@ -4402,7 +4402,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
              build_last_heartbeat_at = NOW(),
              build_last_output_at = ${isProgress ? sql`NOW()` : sql`build_last_output_at`},
-             build_phase = COALESCE(${body.phase ?? null}, build_phase)
+             build_phase = COALESCE(${body.phase ?? null}, NULLIF(build_phase, 'queued'))
        WHERE id = ${body.templateId} AND state = 'building'
          AND EXISTS (
            SELECT 1 FROM host_commands hc

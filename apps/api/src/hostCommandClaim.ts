@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
+import { BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from './buildOps';
 
 /**
  * The most sandbox.archive commands a host holds at once. Anything past this
@@ -25,6 +26,12 @@ import { hostCommands } from './db/schema';
  */
 export const ARCHIVE_CLAIM_INFLIGHT_PER_HOST = 4;
 
+// Builds follow the same rule, capped at the host's build slots (buildGate,
+// buildio.go) and not at twice them: a pending build can still be moved to an
+// idle host (reconcileQueuedBuilds), one delivered early cannot. Prod
+// 2026-10-24: a 2-slot host was handed 8 builds at once; the extras waited up to
+// 90 min for a slot on the host, invisible and on the visibility clock.
+
 /** Hand `hostId` up to `max` of its runnable commands, oldest first, and mark
  *  them in_progress. The ONLY thing that gives a command to a host; the poll
  *  route decides only when it runs. */
@@ -37,6 +44,13 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        WHERE host_id = ${hostId} AND op = 'sandbox.archive'
          AND status = 'in_progress' AND finished_at IS NULL
          AND (acked_at IS NOT NULL OR picked_at >= now() - interval '3 seconds')
+    ), build_held AS (
+      SELECT COUNT(*)::int AS n FROM ${hostCommands}
+       WHERE host_id = ${hostId} AND op IN ${BUILD_GATED_OPS_SQL}
+         AND status = 'in_progress' AND finished_at IS NULL
+         AND (acked_at IS NOT NULL OR picked_at >= now() - interval '3 seconds')
+    ), build_slots AS (
+      SELECT ${HOST_BUILD_SLOTS_SQL} AS n FROM hosts WHERE hosts.id = ${hostId}
     ), runnable AS (
       SELECT hc.id, hc.op, hc.created_at FROM ${hostCommands} hc
        WHERE hc.host_id = ${hostId} AND hc.finished_at IS NULL AND (
@@ -68,12 +82,18 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        WHERE op = 'sandbox.archive'
        ORDER BY created_at ASC, id ASC
        LIMIT GREATEST(0, ${ARCHIVE_CLAIM_INFLIGHT_PER_HOST} - (SELECT n FROM archive_held))
+    ), build_next AS (
+      SELECT id FROM runnable
+       WHERE op IN ${BUILD_GATED_OPS_SQL}
+       ORDER BY created_at ASC, id ASC
+       LIMIT GREATEST(0, COALESCE((SELECT n FROM build_slots), 0) - (SELECT n FROM build_held))
     ), picked AS (
       SELECT hc.id FROM ${hostCommands} hc
        -- Keep this row-locking scan host-local even when runnable is materialized.
        WHERE hc.host_id = ${hostId}
          AND hc.id IN (SELECT id FROM runnable)
          AND (hc.op <> 'sandbox.archive' OR hc.id IN (SELECT id FROM archive_next))
+         AND (hc.op NOT IN ${BUILD_GATED_OPS_SQL} OR hc.id IN (SELECT id FROM build_next))
          -- Restated on the row itself: runnable is read from the snapshot, and
          -- only these predicates are rechecked once the row lock is taken, so
          -- they are what stop a row a concurrent poll just claimed going twice.

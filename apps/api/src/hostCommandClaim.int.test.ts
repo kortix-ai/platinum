@@ -13,6 +13,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { claimHostCommands, ARCHIVE_CLAIM_INFLIGHT_PER_HOST as CAP } from './hostCommandClaim';
+import { DEFAULT_HOST_BUILD_SLOTS } from './buildOps';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', HOST = '';
@@ -197,4 +198,63 @@ dbTest('overlapping polls skip locked archives without exceeding the cap or cros
       finally { lock.release(); }
     }
   }
+});
+
+// A build burst must queue in the control plane too.
+//
+// Prod 2026-10-24: a host with 2 build slots was handed every build placed on it
+// and marked each one in_progress on delivery. The extra builds waited on the
+// host for a slot, reporting nothing, with the 6000 s visibility clock running:
+// one waited 73 min, another hit the timeout before it ever started. Pending,
+// the same builds can be moved to an idle host and carry no deadline.
+async function enqueueBuild(op: string, ageS: number): Promise<string> {
+  const id = `cmd_claimtest_build_${Date.now().toString(36)}_${seq++}`;
+  await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at)
+            VALUES (${id}, ${HOST}, ${op}, ${pg!.json({ templateId: `tpl_claimtest_${seq}` })}, 'pending',
+                    now() - (${ageS} || ' seconds')::interval)`;
+  return id;
+}
+const buildsHeld = async () => Number((await pg!`
+  SELECT count(*)::int n FROM host_commands
+   WHERE host_id = ${HOST} AND op LIKE 'template.build_from_%' AND status = 'in_progress'`)[0]!.n);
+
+dbTest('a build burst reaches the host one build slot at a time', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+  const builds: string[] = [];
+  for (let i = 0; i < 6; i++) builds.push(await enqueueBuild(i % 2 ? 'template.build_from_spec' : 'template.build_from_context', 600 - i));
+
+  const got: string[] = [];
+  for (let i = 0; i < 4; i++) got.push(...(await poll(4)).map((r) => r.id));
+  expect(got.sort()).toEqual(builds.slice(0, DEFAULT_HOST_BUILD_SLOTS).sort());
+  expect(await buildsHeld()).toBe(DEFAULT_HOST_BUILD_SLOTS);
+  const [{ n: waiting }] = await pg!`SELECT count(*)::int n FROM host_commands
+     WHERE id = ANY(${builds}) AND status = 'pending' AND picked_at IS NULL`;
+  expect(waiting).toBe(6 - DEFAULT_HOST_BUILD_SLOTS);
+
+  // A slot frees: exactly the next oldest goes out.
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${builds[0]}`;
+  expect((await poll(4)).map((r) => r.id)).toEqual([builds[DEFAULT_HOST_BUILD_SLOTS]]);
+});
+
+dbTest('the slot count the host reports wins, and a malformed one falls back to the default', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  for (let i = 0; i < 6; i++) await enqueueBuild('template.build_from_context', 600 - i);
+  await pg!`UPDATE hosts SET metadata = '{"buildSlots": 3}'::jsonb WHERE id = ${HOST}`;
+  expect((await poll(8)).length).toBe(3);
+
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  for (let i = 0; i < 6; i++) await enqueueBuild('template.build_from_context', 600 - i);
+  await pg!`UPDATE hosts SET metadata = '{"buildSlots": "lots"}'::jsonb WHERE id = ${HOST}`;
+  expect((await poll(8)).length).toBe(DEFAULT_HOST_BUILD_SLOTS);
+  await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+});
+
+dbTest('a cancel and a patch are never held behind full build slots', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  for (let i = 0; i < 4; i++) await enqueueBuild('template.build_from_context', 600 - i);
+  expect((await poll(8)).length).toBe(DEFAULT_HOST_BUILD_SLOTS);
+  const cancel = await enqueueBuild('template.build_cancel', 10);
+  const patch = await enqueueBuild('template.patch', 5);
+  expect((await poll(8)).map((r) => r.id).sort()).toEqual([cancel, patch].sort());
 });

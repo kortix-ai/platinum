@@ -38,7 +38,7 @@ import { expect, test, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand } from './test/factories';
-import { reconcileStalledTemplateBuilds, PT_BUILD_STALL_TIMEOUT_MS, stallEnforcementEnabled } from './reconciler';
+import { reconcileStalledTemplateBuilds, PT_BUILD_STALL_TIMEOUT_MS, PT_BUILD_START_GRACE_MS, stallEnforcementEnabled } from './reconciler';
 
 const agoDate = (ms: number) => new Date(Date.now() - ms);
 // Comfortable margin either side of the exact threshold so CI clock jitter
@@ -479,6 +479,54 @@ dbTest('(b) a build with a fresh heartbeat AND fresh output is still never touch
 
   await reconcileStalledTemplateBuilds();
 
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('building');
+});
+
+// ── (C) delivered, never started (PROD 2026-10-24) ─────────────────────────
+// A build the host acked and never sent one byte or heartbeat for. Before (C)
+// only the 100 min visibility timeout reaped it.
+async function delivered(pickedAgoMs: number, tplOpts: Parameters<typeof makeTemplate>[1] = {}) {
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({ state: 'building', hostId: h, buildLastOutputAt: null, buildLastHeartbeatAt: null, ...tplOpts });
+  const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_context', status: 'in_progress' });
+  await pg!`UPDATE host_commands SET picked_at = ${agoDate(pickedAgoMs)}, acked_at = ${agoDate(pickedAgoMs)} WHERE id = ${cmd}`;
+  return { h, t, cmd };
+}
+
+dbTest('(C) a delivered build that never started is failed after the start grace, with its own reason', async () => {
+  if (!stallEnforcementEnabled()) return;
+  const { t, cmd, h } = await delivered(PT_BUILD_START_GRACE_MS + BOUNDARY_MARGIN_MS);
+  await reconcileStalledTemplateBuilds();
+  const [tplRow] = await pg!`SELECT state, build_logs FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('failed');
+  expect(tplRow.build_logs).toContain('the host never started it');
+  const [cmdRow] = await pg!`SELECT status, error_message FROM host_commands WHERE id = ${cmd}`;
+  expect(cmdRow.status).toBe('failed');
+  expect(cmdRow.error_message).toContain('never started');
+  const [ev] = await pg!`SELECT count(*)::int n FROM host_events WHERE host_id = ${h} AND kind = 'template_build_never_started'`;
+  expect(ev.n).toBe(1);
+});
+
+dbTest('(C) inside the start grace a delivered build is left alone (context download runs first)', async () => {
+  const { t } = await delivered(PT_BUILD_START_GRACE_MS - 60_000);
+  await reconcileStalledTemplateBuilds();
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('building');
+});
+
+dbTest('(C) an old agent streaming output without a heartbeat is never caught by (C)', async () => {
+  const { t } = await delivered(PT_BUILD_START_GRACE_MS + BOUNDARY_MARGIN_MS, { buildLastOutputAt: new Date() });
+  await reconcileStalledTemplateBuilds();
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('building');
+});
+
+dbTest('(C) an undelivered (pending) build is never caught by (C): it has no start to miss', async () => {
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({ state: 'building', hostId: h, buildLastOutputAt: null, buildLastHeartbeatAt: null });
+  await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_context', createdAt: agoDate(PT_BUILD_START_GRACE_MS * 3) });
+  await reconcileStalledTemplateBuilds();
   const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
   expect(tplRow.state).toBe('building');
 });
