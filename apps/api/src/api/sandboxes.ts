@@ -1570,13 +1570,70 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
 }
 
 /**
+ * What a fork/clone of a root-volume sandbox may set on the copy. Each one is
+ * validated by the create it goes through, exactly as on POST /v1/sandboxes.
+ * `volumes` replaces the carried mounts (`{}` = none), `metadata` is merged
+ * over the carried metadata, `name` names the copy (the source's name is
+ * never carried: names are unique per org).
+ */
+const RootForkBody = z.object({
+  name: z.string().optional(),
+  metadata: z.record(z.unknown()).optional(),
+  volumes: z.union([z.array(z.unknown()), z.record(z.unknown())]).optional(),
+});
+type RootForkOpts = z.infer<typeof RootForkBody>;
+
+function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
+  const r = RootForkBody.safeParse(raw ?? {});
+  if (r.success) return r.data;
+  return err(c, 400, 'bad_request', r.error.errors.map((e) => `${e.path.join('.') || 'body'}: ${e.message}`).join('; '));
+}
+
+/**
+ * Metadata keys the control plane writes on a sandbox row and reads back as
+ * state of THAT sandbox. A copy starts without them: its exposures, network
+ * policy, agent report, recovery records and lineage are its own. (`pool`,
+ * `maintenance` and `vmDisk` are stripped by the create too.) Every other key
+ * is the caller's and is carried.
+ */
+const UNCARRIED_METADATA = new Set([
+  'pool', 'maintenance', 'vmDisk',
+  'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
+  'clonedFrom', 'forkedFrom', 'snapshotId',
+  'migratingSince', 'last_start', 'restore_fallback', 'resize_prev', 'nodeShareMove',
+  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts',
+]);
+
+function carriedMetadata(meta: unknown): Record<string, unknown> {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
+  return Object.fromEntries(Object.entries(meta as Record<string, unknown>).filter(([k]) => !UNCARRIED_METADATA.has(k)));
+}
+
+/**
+ * The source's live mounts other than its root disk, as the create body's
+ * `volumes` map: same volume, path, read_only, subdir and pinned ref, and the
+ * share mode it ASKED for (the copy's placement decides the effective one).
+ */
+async function carriedMounts(sandboxId: string): Promise<Record<string, Record<string, unknown>>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const m of await sandboxMounts(sandboxId)) {
+    if (m.mount_path === '/') continue;
+    out[m.mount_path] = {
+      volume: m.volume_id, read_only: m.read_only, subdir: m.subdir, share: m.share,
+      ...(m.pinned_commit_id ? { ref: m.pinned_commit_id } : {}),
+    };
+  }
+  return out;
+}
+
+/**
  * Clone or fork of a sandbox whose root disk is a volume: no memory image is
  * involved. A running source commits its root disk first, the head is forked
  * (metadata only, blocks shared) and a new sandbox boots the fork, which it
  * owns. Created through the create route itself, so every admission rule of a
  * create applies.
  */
-async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, via: 'clone' | 'fork') {
+async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, via: 'clone' | 'fork', opts: RootForkOpts = {}) {
   const rootVol = await import('../vol/rootVolume');
   const m = await rootVol.sandboxRootMount(sbx.id);
   if (!m) return err(c, 409, 'conflict', 'sandbox has no root volume');
@@ -1598,11 +1655,18 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
     if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
     throw e;
   }
+  // The copy is the same box: it mounts what the source mounts and carries its
+  // metadata. Both go through the create below, so its scope and single-writer
+  // rules grade them as if the caller had asked for them.
+  const carried = opts.volumes === undefined ? await carriedMounts(sbx.id) : null;
   const body: Record<string, unknown> = {
     template: sbx.templateId, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb,
     root_volume: { volume: fork.id, delete_with_sandbox: true },
-    metadata: { [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
+    metadata: { ...carriedMetadata(sbx.metadata), ...(opts.metadata ?? {}), [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
   };
+  if (carried && Object.keys(carried).length) body.volumes = carried;
+  else if (opts.volumes !== undefined) body.volumes = opts.volumes;
+  if (opts.name !== undefined) body.name = opts.name;
   if (sbx.region) body.region = sbx.region;
   // The same parent a memory fork/clone gets (confinedCopyParent). Left to the
   // create below, a `sandbox:<id>` key's copy went under its FIRST scope root,
@@ -1619,6 +1683,15 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   const out = await res.json().catch(() => ({})) as Record<string, unknown>;
   if (res.status >= 300) {
     // The fork belongs to no sandbox: the root-volume reaper removes it.
+    if (carried && out.code === 'insufficient_scope' && body.volumes) {
+      // Not a silent drop: say which mounts made the copy need the scope.
+      const paths = Object.keys(carried);
+      return c.json({
+        ...out,
+        error: `the source sandbox mounts volumes at ${paths.join(', ')}; a ${via} mounts them too, which needs the ${String(out.required ?? 'volumes:write')} scope. Pass "volumes": {} to ${via} without them`,
+        mounts: paths,
+      }, res.status);
+    }
     return c.json(out, res.status);
   }
   await audit(auth, via === 'clone' ? 'sandbox.clone' : 'sandbox.fork', String(out.id ?? ''), c);
@@ -7735,7 +7808,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/:id/clone', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    const rawBody = await c.req.json().catch(() => ({}));
+    const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
@@ -7752,7 +7826,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Same spawn budget as POST / — a clone mints a new billed VM.
     const throttledClone = await spawnThrottled(c, auth);
     if (throttledClone) return throttledClone;
-    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) return forkRootVolumeSandbox(c, auth, sbx, 'clone');
+    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+      const opts = parseRootForkBody(c, rawBody);
+      if (opts instanceof Response) return opts;
+      return forkRootVolumeSandbox(c, auth, sbx, 'clone', opts);
+    }
 
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
@@ -7862,7 +7940,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
       if (gate === 'org_suspended') return suspendedResponse(c, auth.orgId);
       if (gate === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
-      return forkRootVolumeSandbox(c, auth, sbx, 'fork');
+      const opts = parseRootForkBody(c, await c.req.json().catch(() => ({})));
+      if (opts instanceof Response) return opts;
+      return forkRootVolumeSandbox(c, auth, sbx, 'fork', opts);
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
