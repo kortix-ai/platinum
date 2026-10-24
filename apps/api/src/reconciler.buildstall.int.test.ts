@@ -504,8 +504,14 @@ dbTest('(C) a delivered build that never started is failed after the start grace
   const [cmdRow] = await pg!`SELECT status, error_message FROM host_commands WHERE id = ${cmd}`;
   expect(cmdRow.status).toBe('failed');
   expect(cmdRow.error_message).toContain('never started');
-  const [ev] = await pg!`SELECT count(*)::int n FROM host_events WHERE host_id = ${h} AND kind = 'template_build_never_started'`;
-  expect(ev.n).toBe(1);
+  // recordHostEvent writes in the background: wait for the row, bounded.
+  let events = 0;
+  for (let i = 0; i < 100 && events === 0; i++) {
+    events = Number((await pg!`SELECT count(*)::int n FROM host_events
+                                WHERE host_id = ${h} AND kind = 'template_build_never_started'`)[0].n);
+    if (events === 0) await new Promise((r) => setTimeout(r, 20));
+  }
+  expect(events).toBe(1);
 });
 
 dbTest('(C) inside the start grace a delivered build is left alone (context download runs first)', async () => {

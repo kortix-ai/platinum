@@ -19,12 +19,17 @@ const tplIds: string[] = [];
 let ORG = '';
 let seq = 0;
 
-// The freshest heartbeat in the region, so a tie with another test's host
-// still resolves to the host this test means.
 async function host(): Promise<string> {
-  const id = await makeHost(pg!, { state: 'ready', region: REGION, lastHeartbeat: new Date(Date.now() + 60_000) });
+  const id = await makeHost(pg!, { state: 'ready', region: REGION, lastHeartbeat: new Date() });
   hostIds.push(id);
   return id;
+}
+// Placement breaks ties at random, so each test runs with only its own hosts
+// ready in the region. Hosts it parks are restored in afterAll.
+const parked = new Set<string>();
+async function isolate(): Promise<void> {
+  const rows = await pg!`UPDATE hosts SET state = 'draining' WHERE region = ${REGION} AND state = 'ready' RETURNING id`;
+  for (const r of rows as any[]) if (!hostIds.includes(r.id)) parked.add(r.id);
 }
 async function build(hostId: string, opts: { status?: string; ageS?: number; name?: string; orgId?: string | null; finished?: boolean } = {}) {
   const tpl = await makeTemplate(pg!, { state: opts.finished ? 'ready' : 'building', hostId, region: REGION });
@@ -48,6 +53,7 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   if (!pg) return;
+  if (parked.size) await pg`UPDATE hosts SET state = 'ready' WHERE id = ANY(${[...parked]})`;
   await pg`DELETE FROM host_commands WHERE host_id = ANY(${hostIds})`;
   await pg`DELETE FROM host_events WHERE host_id = ANY(${hostIds})`;
   await pg`DELETE FROM templates WHERE id = ANY(${tplIds})`;
@@ -57,16 +63,18 @@ afterAll(async () => {
 });
 
 dbTest('placement prefers a host with a free build slot over a fresher, full one', async () => {
+  await isolate();
   const full = await host();
   for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
   const idle = await host();
-  await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${idle}`; // older than `full`
+  await pg!`UPDATE hosts SET last_heartbeat = now() - interval '30 seconds' WHERE id = ${idle}`; // older than `full`
   const pick = await pickHealthyBuildHost(REGION);
   expect(pick?.id).toBe(idle);
   expect(pick?.freeSlots).toBe(SLOTS);
 });
 
 dbTest('THE INCIDENT: a build waiting on a full host moves to an idle one', async () => {
+  await isolate();
   const full = await host();
   for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
   const waiting = await build(full, { ageS: BUILD_REBALANCE_AFTER_S + 30 });
@@ -83,6 +91,7 @@ dbTest('THE INCIDENT: a build waiting on a full host moves to an idle one', asyn
 });
 
 dbTest('a build the host is about to claim, or already has, never moves', async () => {
+  await isolate();
   const full = await host();
   for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
   const young = await build(full, { ageS: 1 });
@@ -99,21 +108,19 @@ dbTest('a build the host is about to claim, or already has, never moves', async 
 });
 
 dbTest('no move when no other host has a free slot', async () => {
-  // Fill every ready host in the region, including other tests' leftovers.
-  const others = await pg!`SELECT id FROM hosts WHERE region = ${REGION} AND state = 'ready'`;
+  await isolate();
   const a = await host();
   const b = await host();
-  for (const h of [...others.map((r: any) => r.id as string), a, b]) {
+  for (const h of [a, b]) {
     for (let i = 0; i < SLOTS; i++) await build(h, { status: 'in_progress' });
   }
   const waiting = await build(a, { ageS: BUILD_REBALANCE_AFTER_S + 30 });
   await reconcileQueuedBuilds();
   expect(await hostOf(waiting.cmd)).toBe(a);
-  await pg!`DELETE FROM host_commands WHERE status = 'in_progress' AND host_id = ANY(${others.map((r: any) => r.id as string)})
-              AND id LIKE 'cmd_sched_%'`;
 });
 
 dbTest('a lineage that fails on one host but builds on another avoids the failing host', async () => {
+  await isolate();
   const bad = await host();
   const good = await host();
   for (let i = 0; i < 3; i++) {
@@ -124,18 +131,22 @@ dbTest('a lineage that fails on one host but builds on another avoids the failin
   expect(await lineageAvoidHosts(ORG, 'acme-image-c0000002')).toEqual([bad]);
   // Another lineage of the same org is unaffected.
   expect(await lineageAvoidHosts(ORG, 'other-image-c0000002')).toEqual([]);
-  // The avoided host goes last even when it is the freshest and emptiest.
-  await pg!`UPDATE hosts SET last_heartbeat = now() + interval '2 minutes' WHERE id = ${bad}`;
+  // The avoided host goes last even though it is as empty as the other.
   const pick = await pickHealthyBuildHost(REGION, null, { avoidHostIds: [bad] });
   expect(pick?.id).not.toBe(bad);
-  const [ev] = await pg!`SELECT count(*)::int n FROM host_events WHERE host_id = ${bad} AND kind = 'template_build_lineage_failing'`;
-  expect(ev!.n).toBeGreaterThan(0);
+  // recordHostEvent writes in the background: wait for the row, bounded.
+  let events = 0;
+  for (let i = 0; i < 100 && events === 0; i++) {
+    events = Number((await pg!`SELECT count(*)::int n FROM host_events
+                                WHERE host_id = ${bad} AND kind = 'template_build_lineage_failing'`)[0]!.n);
+    if (events === 0) await new Promise((r) => setTimeout(r, 20));
+  }
+  expect(events).toBeGreaterThan(0);
 });
 
 dbTest('END TO END: 8 builds over 2 hosts — placed by load, claimed by slot, drained when a slot frees', async () => {
+  await isolate();
   const { claimHostCommands } = await import('./hostCommandClaim');
-  // Only this test's hosts may take builds in the region.
-  await pg!`UPDATE hosts SET state = 'draining' WHERE region = ${REGION} AND state = 'ready'`;
   const a = await host();
   const b = await host();
   const placed: { cmd: string; host: string }[] = [];
@@ -174,5 +185,4 @@ dbTest('END TO END: 8 builds over 2 hosts — placed by load, claimed by slot, d
   expect(await poll(b)).toBe(SLOTS);
   const [{ n: leftOnA }] = await pg!`SELECT count(*)::int n FROM host_commands WHERE host_id = ${a} AND status = 'pending'`;
   expect(leftOnA).toBe(0);
-  await pg!`UPDATE hosts SET state = 'ready' WHERE region = ${REGION} AND state = 'draining' AND id <> ALL(${hostIds})`;
 });

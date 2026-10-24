@@ -22,9 +22,10 @@ import { BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOp
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
 
-// How long a build waits as `pending` on a full host before it may move. Long
-// enough for a slot that is about to free to take it; short next to a build.
-export const BUILD_REBALANCE_AFTER_S = safeIntEnv('PT_BUILD_REBALANCE_AFTER_S', 60, { min: 10, max: 3600 });
+// How long a build waits as `pending` on a full host before it may move. It
+// only moves to a host with a free slot now, so moving early never delays it;
+// the floor only absorbs the race with the source host's next poll.
+export const BUILD_REBALANCE_AFTER_S = safeIntEnv('PT_BUILD_REBALANCE_AFTER_S', 15, { min: 5, max: 3600 });
 
 // How far back a lineage's outcomes count toward host health.
 const LINEAGE_WINDOW_H = 6;

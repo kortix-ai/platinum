@@ -168,6 +168,9 @@ export async function pickHealthyBuildHost(
   //   4. the freshest heartbeat.
   // A host with no free slot is still a valid answer: the build waits there as
   // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
+  // Concurrent picks read the same loads, so a parallel burst can land on one
+  // host (Development 2026-10-24: 9 parallel builds → 6, 3, 0); the same pass
+  // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots"
