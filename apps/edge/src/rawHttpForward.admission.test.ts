@@ -3,6 +3,7 @@ import net from 'node:net';
 import { forwardViaRawSocket, rawHttpForwardDiagnostics } from './rawHttpForward';
 import { createEdgeTransportAdmission, edgeTransportLimitsFromEnv } from './transportAdmission';
 import { createBackpressuredWriter, type BackpressuredWriter } from './socketWrite';
+import { constrainClientReceiveBuffer } from './socketReceiveBuffer.fixture';
 
 // The edge listens on the guest bridge, so a guest can drive requests here
 // itself. A guest that opens streams against its own sandbox and never reads
@@ -22,6 +23,8 @@ const MiB = 1024 * 1024;
 const RESPONSE_BYTES = 64 * MiB;
 const responseHead = new TextEncoder().encode(`HTTP/1.1 200 OK\r\ncontent-length: ${RESPONSE_BYTES}\r\n\r\n`);
 const responseChunk = new Uint8Array(256 * 1024);
+for (let i = 0; i < responseChunk.length; i++) responseChunk[i] = (i * 13 + 7) % 251;
+const expectedChunk = Buffer.from(responseChunk.buffer);
 type GuestResponse = {
   sandbox: string;
   sent: number;
@@ -70,7 +73,8 @@ function pump(s: Bun.Socket<GuestResponse>) {
     return n;
   })) return;
   while (state.sent < RESPONSE_BYTES) {
-    const bytes = responseChunk.subarray(0, Math.min(responseChunk.length, RESPONSE_BYTES - state.sent));
+    const offset = state.sent % responseChunk.length;
+    const bytes = responseChunk.subarray(offset, Math.min(responseChunk.length, offset + RESPONSE_BYTES - state.sent));
     const n = s.write(bytes);
     if (!(n > 0)) return;
     state.sent += n;
@@ -93,12 +97,20 @@ const edge = Bun.serve({
 afterAll(() => { edge.stop(true); app.stop(true); });
 
 function stalledClient(sandbox: string): Promise<net.Socket> {
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host: '127.0.0.1', port: edge.port! });
-    socket.on('error', () => {});
-    socket.write(`GET / HTTP/1.1\r\nHost: guest\r\nx-sandbox: ${sandbox}\r\n\r\n`);
-    socket.once('data', () => { socket.pause(); resolve(socket); });
+  const { promise, resolve, reject } = Promise.withResolvers<net.Socket>();
+  const socket = net.createConnection({ host: '127.0.0.1', port: edge.port! });
+  socket.on('error', reject);
+  socket.once('connect', () => {
+    try {
+      constrainClientReceiveBuffer(socket);
+      socket.write(`GET / HTTP/1.1\r\nHost: guest\r\nx-sandbox: ${sandbox}\r\n\r\n`);
+    } catch (error) {
+      socket.destroy();
+      reject(error);
+    }
   });
+  socket.once('data', () => { socket.pause(); resolve(socket); });
+  return promise;
 }
 const waitActive = async (n: number) => {
   for (let i = 0; i < 100 && edgeTransportDiagnostics().active !== n; i++) await Bun.sleep(10);
@@ -128,7 +140,11 @@ test('a guest stalling streams on its own sandbox cannot exhaust admission for t
     try {
       const res = await fetch(`http://127.0.0.1:${edge.port}/`, { headers: { 'x-sandbox': client.sandbox } });
       client.status = res.status;
-      client.bytes = (await res.arrayBuffer()).byteLength;
+      const body = Buffer.from(await res.arrayBuffer());
+      client.bytes = body.byteLength;
+      for (let offset = 0; offset < body.length; offset += expectedChunk.length) {
+        expect(body.subarray(offset, offset + expectedChunk.length).equals(expectedChunk)).toBe(true);
+      }
       return { status: res.status, bytes: client.bytes };
     } catch (error) {
       client.error = String(error);
@@ -157,6 +173,11 @@ test('a guest stalling streams on its own sandbox cannot exhaust admission for t
     throw new AggregateError(failures, diagnostics);
   }
   expect(victims).toEqual([0, 1, 2].map(() => ({ status: 200, bytes: 64 * MiB })));
+  expect(edgeTransportDiagnostics()).toMatchObject({ active: 3, sandboxes: 1, busiestSandbox: 3 });
+  for (const response of responses.filter((response) => response.sandbox === 'sbx-guest')) {
+    expect(response.ended).toBe(false);
+    expect(response.sent).toBeLessThanOrEqual(32 * MiB);
+  }
 
   // The guest's streams are released when it goes away.
   for (const s of guest) s.destroy();
