@@ -13,7 +13,7 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm, safeUser, tmuxAs } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Mouse-tracking DECSET/DECRST params. When an app (Claude Code does) enables mouse
@@ -38,7 +38,11 @@ function monoFamily(): string {
 // SURVIVES browser close / refresh / reconnect — the tmux server keeps it detached,
 // and reopening /tabs reattaches to the same live session with full scrollback.
 // Falls back to plain bash where tmux isn't installed (no persistence, still works).
-type Props = { sandboxId: string; session: string; active: boolean; running: boolean; onStart: () => void; onSessionGone: (session: string) => void };
+// `user`: run the session as this guest user (a Platinum Experience box's `dev`)
+// instead of root. Its tmux server, login shell and dotfiles are that user's, so a
+// session the CLI's `pt box attach` opened is the same session here. No ble.sh: the
+// user's own shell config (on the shared home volume) is the shell.
+type Props = { sandboxId: string; session: string; active: boolean; running: boolean; onStart: () => void; onSessionGone: (session: string) => void; user?: string };
 
 // tmux switches the terminal to its alternate screen buffer when a client attaches
 // (create OR reattach). We use that as the "screen is ready, reveal it" signal.
@@ -60,7 +64,9 @@ function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   return -1;
 }
 
-export function TerminalTab({ sandboxId, session, active, running, onStart, onSessionGone }: Props) {
+export function TerminalTab({ sandboxId, session, active, running, onStart, onSessionGone, user }: Props) {
+  const asUser = safeUser(user);
+  const tmux = tmuxAs(asUser);
   const prefs = usePrefs();
   const runningRef = useRef(running);
   runningRef.current = running;
@@ -116,7 +122,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     const cols = Math.max(2, term.cols | 0), rows = Math.max(2, term.rows | 0);
     if (cols === sizeRef.current.cols && rows === sizeRef.current.rows) return;
     sizeRef.current = { cols, rows };
-    if (s) exec(sandboxId, `tmux resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
+    if (s) exec(sandboxId, `${tmux} resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
   };
   const scheduleResize = () => {
     if (resizeTimer.current) clearTimeout(resizeTimer.current);
@@ -131,7 +137,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     // resurrect it as an empty impostor shell — probe first. exec failure = unknown →
     // proceed (never brick on a flaky probe); a definite "no" ends this tab.
     if (reconnectRef.current.tries > 0 && sessRef.current) {
-      const exists = await hasTmuxSession(sandboxId, sessRef.current);
+      const exists = await hasTmuxSession(sandboxId, sessRef.current, asUser);
       if (disposedRef.current) return;
       if (exists === false) { setGone(true); setStatus('closed'); return; }
     }
@@ -200,7 +206,10 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
         // still applies, 3 concurrent sessions, no crash).
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -w window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        (asUser
+          // the CLI's exact launch: a login shell for the user, tmux on the user's server
+          ? `exec su - ${asUser} -c "tmux new-session -A -s ${s} \\; set -g status off \\; set -w window-size manual \\; resize-window -x ${cols} -y ${rows}"; else exec su - ${asUser}; `
+          : `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -w window-size manual \\; resize-window -x ${cols} -y ${rows}; `) +
         `fi\n`
       );
       // Force the window to our grid once tmux is up (the in-chain resize doesn't always
@@ -210,7 +219,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
         const t = termRef.current, sn = sessRef.current;
         if (disposedRef.current || !t || !sn || !visible()) return;
         const c = Math.max(2, (t.cols | 0) || 80), r = Math.max(2, (t.rows | 0) || 24);
-        exec(sandboxId, `tmux resize-window -t ${sn} -x ${c} -y ${r} 2>/dev/null; true`).catch(() => {});
+        exec(sandboxId, `${tmux} resize-window -t ${sn} -x ${c} -y ${r} 2>/dev/null; true`).catch(() => {});
       }, 500);
       termRef.current?.focus();
     };
@@ -388,6 +397,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
         // enhanced shell back — it silently connected plain bash forever.
         // silent when ble.sh is already there (cached/fast); only surface a note if we
         // fall back to plain bash while it installs in the background.
+        if (asUser) { connect(); return; }
         try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = ''; }
         if (!enhancedRef.current && !disposedRef.current) { setNote('setting up shell…'); setTimeout(() => setNote(null), 2500); }
         if (!disposedRef.current) connect();
@@ -490,7 +500,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     setNote('loading scrollback…');
     try {
       let text: string | null = null;
-      if (sessRef.current) text = await capturePane(sandboxId, sessRef.current);
+      if (sessRef.current) text = await capturePane(sandboxId, sessRef.current, asUser);
       if (text === null) {
         const t = termRef.current, buf = t?.buffer?.active;
         if (buf) {

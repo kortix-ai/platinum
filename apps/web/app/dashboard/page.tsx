@@ -2177,6 +2177,14 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
     ),
+    // Experience — the cloud-first dev surface (app/experience); a page, not a tab.
+    h('a', {
+      href: '/experience',
+      className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
+    },
+      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.shell?.()),
+      h('span', { className: 'truncate' }, 'Experience'),
+    ),
     // Docs — a nav-item-styled external link pinned below the scrollable
     // list (it's a page link, not a tab, so it lives outside `groups`)
     h('a', {

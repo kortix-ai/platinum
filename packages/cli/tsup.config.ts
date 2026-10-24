@@ -4,8 +4,8 @@ import { defineConfig } from 'tsup';
 // resolution at boot). Credentials live in a 0600 file (see auth.ts) — there is
 // no native dependency, so the single bundle runs anywhere node 18+ does.
 // The shebang on src/main.ts is preserved by tsup, which also chmod +x's output.
-export default defineConfig({
-  entry: { pt: 'src/main.ts' },
+const base = {
+  entry: { pt: 'src/main.ts', ptxp: 'src/ptxp.ts' },
   format: ['esm'],
   target: 'node18',
   platform: 'node',
@@ -20,5 +20,12 @@ export default defineConfig({
   // dist/pt.js mcp start` can only work if it's bundled in. The SDK rides along
   // so the single file (and the bun --compile bin) is self-contained.
   noExternal: ['@platinum-dev/mcp', '@platinum-dev/sdk'],
-  loader: { '.json': 'json' },
-});
+  loader: { '.json': 'json' } as const,
+};
+
+export default defineConfig([
+  base,
+  // The same CLI with every dependency inlined: the one file onboarding puts on
+  // a box's home volume (~/.local/bin/pt), where no node_modules exists.
+  { ...base, entry: { 'pt-standalone': 'src/main.ts', 'ptxp-standalone': 'src/ptxp.ts' }, clean: false, noExternal: [/.*/] },
+]);

@@ -8,7 +8,8 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "pt": "./dist/pt.js"
+    "pt": "./dist/pt.js",
+    "ptxp": "./dist/ptxp.js"
   },
   "files": [
     "dist",

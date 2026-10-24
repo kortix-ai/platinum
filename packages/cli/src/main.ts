@@ -34,6 +34,8 @@ import { mcpCommand } from './commands/mcp';
 import { openCommand } from './commands/open';
 import { completionCommand } from './commands/completion';
 import { updateCommand } from './commands/update';
+import { boxCommand } from './commands/box';
+import { localCommand } from './commands/box/link/local';
 
 const main = defineCommand({
   meta: { name: 'pt', version: VERSION, description: 'Platinum — sandboxes, templates & apps from your terminal.' },
@@ -44,6 +46,8 @@ const main = defineCommand({
     configure: configureCommand,
     config: configCommand,
     whoami: whoamiCommand,
+    box: boxCommand,
+    local: localCommand,
     sandbox: sandboxCommand,
     shell: shellCommand,
     vol: volumeCommand,
@@ -86,11 +90,21 @@ function hoistGlobalFlags(argv: string[]): string[] {
 // Shown after the auto-generated usage, keyed by command path.
 const EXAMPLES: Record<string, [string, string][]> = {
   'pt': [
+    ['ptxp', 'the Platinum Experience: move your development onto a cloud box'],
     ['pt init', 'authenticate + print next steps'],
     ['pt sandbox create', "create a sandbox (auto-picks a ready template), wait until running"],
     ["pt sandbox exec <id> 'echo hi'", 'run a command inside it'],
     ['pt sandbox list -o json', 'machine-readable output for scripting'],
     ['pt api /v1/sandboxes', 'authenticated call to any API endpoint'],
+  ],
+  'pt box': [
+    ['ptxp', 'onboarding: agents, logins, configs and repos onto your box'],
+    ['ptxp attach', 'this terminal, on your box'],
+    ['ptxp fork main exp', 'a second box with the same home, instantly'],
+    ['ptxp scale 5', 'five forks of main'],
+    ['ptxp resize main --cpu 8 --ram 16384', 'a bigger box'],
+    ['ptxp local cp mac:~/Downloads/a.csv .', 'on a box: a file from your computer'],
+    ['ptxp doctor', 'check everything you moved works'],
   ],
   'pt sandbox': [
     ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],
@@ -204,13 +218,22 @@ function unknownCommand(w: Walked): never {
 }
 
 async function printUsage(w: Walked): Promise<void> {
-  await showUsage(w.cmd, w.parent);
+  // Under ptxp, `pt box` is the top level: name it that way in the usage text.
+  const ptxp = process.env.PT_PROGRAM === 'ptxp';
+  const log = console.log, write = process.stdout.write.bind(process.stdout);
+  const rename = (x: unknown) => (typeof x === 'string' ? x.replace(/pt box\b/g, 'ptxp') : x);
+  if (ptxp) {
+    console.log = (...a: unknown[]) => log(...a.map(rename));
+    process.stdout.write = ((c: any, ...rest: any[]) => write(rename(c) as any, ...rest)) as typeof process.stdout.write;
+  }
+  try { await showUsage(w.cmd, w.parent); } finally { console.log = log; process.stdout.write = write; }
   const ex = EXAMPLES[w.path.join(' ')];
   if (ex) {
     const pad = Math.max(...ex.map(([c]) => c.length)) + 3;
     process.stdout.write('EXAMPLES\n\n' + ex.map(([c, d]) => `  ${paint.cyan(c.padEnd(pad))}${paint.dim(d)}`).join('\n') + '\n\n');
   }
   if (w.path.length === 1) {
+    process.stdout.write(paint.dim('Cloud-first development? Run ') + paint.cyan('ptxp') + '\n');
     process.stdout.write(paint.dim('New here? Run ') + paint.cyan('pt init') + paint.dim(' · Docs: ') + paint.cyan('https://platinum.dev/docs') + paint.dim(' · Dashboard: ') + paint.cyan('pt open') + '\n\n');
   }
 }
@@ -239,6 +262,13 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
+  // A bare `ptxp` typed by a person is the Platinum Experience (src/ptxp.ts);
+  // scripts and pipes still get the usage text. `pt box` alone is the box status.
+  if (rawArgs.length === 0 && process.env.PT_EXPERIENCE === '1' && process.stdin.isTTY && process.stderr.isTTY) {
+    await runExperience();
+    return;
+  }
+  if (rawArgs.length === 1 && rawArgs[0] === 'box') rawArgs.push('status');
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
@@ -254,3 +284,19 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
     process.exit(1);
   }
 })();
+
+async function runExperience(): Promise<void> {
+  const { resolveCtx } = await import('./context');
+  const { getToken } = await import('./auth');
+  const { interactiveOnboarding, BANNER } = await import('./commands/box/onboard');
+  try {
+    let ctx = resolveCtx({}, false);
+    if (!getToken(ctx.profile)) {
+      process.stderr.write(BANNER + '\n  first, sign in to Platinum.\n\n');
+      const { performLogin } = await import('./commands/login');
+      await performLogin(ctx, {});
+      ctx = resolveCtx({}, true);
+    }
+    await interactiveOnboarding(ctx);
+  } catch (e) { fail(e); }
+}
