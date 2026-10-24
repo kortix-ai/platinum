@@ -238,6 +238,10 @@
     "timingClaim": false
   },
   "invalidExperiments": {
+    "durableBundleManifest": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle-manifest.json",
+    "originalRawMembersIndependentlyVerified": 548,
+    "publishedProofFiles": 3,
+    "packaging": "All 12 original delivery files remain byte-exact inside bundle.tar.gz; extract before using the original decoder. No standalone 71MB native-store JSON blob is published.",
     "v4": {
       "status": "INVALID_EVALUATOR",
       "accepted": false,
