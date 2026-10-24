@@ -60,6 +60,14 @@ fn node_global(home: &Path, name: &str) -> Option<String> {
         .max_by_key(|v| semver(v))
 }
 
+/// Of several installs on this computer, the newest version.
+fn newest(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if semver(&b) > semver(&a) { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// What the box should get: each tool this computer has (its version) or a
 /// moved repo needs (the latest). `PTXP_NO_TOOLS=1`: none.
 pub fn for_box(home: &Path, repos: &[&RepoPlan]) -> Vec<BoxTool> {
@@ -69,7 +77,11 @@ pub fn for_box(home: &Path, repos: &[&RepoPlan]) -> Vec<BoxTool> {
     let mut out = Vec::new();
     for (name, markers, extra) in TOOLS {
         let here = local(home, name, extra);
-        let global = if here.is_none() { node_global(home, name) } else { None };
+        // Always looked at, not only when PATH has nothing: a ptxp started
+        // from a non-interactive context (Homebrew first on PATH) found
+        // Homebrew's agent-browser 0.34.0 and shadowed nvm's 0.38.1, the one
+        // the user's login shell runs (kortix parity round 3).
+        let global = node_global(home, name);
         let needed = repos.iter().find(|r| r.worktree_of.is_none() && markers.iter().any(|m| r.path.join(m).is_file()));
         let why = match (&here, needed) {
             (Some(_), _) => "on this computer".to_string(),
@@ -77,7 +89,8 @@ pub fn for_box(home: &Path, repos: &[&RepoPlan]) -> Vec<BoxTool> {
             (None, Some(r)) => format!("{} needs it", r.name),
             (None, None) => continue,
         };
-        let version = here.and_then(|p| crate::sys::run(&p.to_string_lossy(), &["--version"], None, Duration::from_secs(5), true)).and_then(|o| parse_version(&String::from_utf8_lossy(&o))).or(global);
+        let on_path = here.and_then(|p| crate::sys::run(&p.to_string_lossy(), &["--version"], None, Duration::from_secs(5), true)).and_then(|o| parse_version(&String::from_utf8_lossy(&o)));
+        let version = newest(on_path, global);
         out.push(BoxTool { name, version, why });
     }
     out
@@ -150,6 +163,11 @@ mod tests {
             std::fs::write(p.join("lib/node_modules/agent-browser/package.json"), format!("{{\"name\":\"agent-browser\",\"version\":\"{v}\"}}")).unwrap();
         }
         assert_eq!(node_global(h.path(), "agent-browser").as_deref(), Some("0.38.1"));
+        // Homebrew's older copy first on PATH does not shadow nvm's newer one.
+        assert_eq!(newest(Some("0.34.0".into()), Some("0.38.1".into())).as_deref(), Some("0.38.1"));
+        assert_eq!(newest(Some("0.40.0".into()), Some("0.38.1".into())).as_deref(), Some("0.40.0"));
+        assert_eq!(newest(None, Some("0.38.1".into())).as_deref(), Some("0.38.1"));
+        assert_eq!(newest(Some("0.34.0".into()), None).as_deref(), Some("0.34.0"));
         let s = install_lines(&[BoxTool { name: "agent-browser", version: Some("0.38.1".into()), why: "on this computer".into() }]);
         let fake = tempfile::tempdir().unwrap();
         let bin = fake.path().join("agent-browser");
