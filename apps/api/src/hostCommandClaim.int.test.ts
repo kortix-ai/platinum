@@ -58,6 +58,8 @@ afterAll(async () => {
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
+  // Hard deletes retain history after the fixture organization is gone.
+  await pg`DELETE FROM sandbox_deletions WHERE org_id = ${ORG}`;
   await pg.end();
 });
 

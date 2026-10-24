@@ -71,7 +71,11 @@ afterAll(async () => {
   }
   if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`;
   if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
-  if (orgId) await cleanupOrg(pg, orgId);
+  if (orgId) {
+    await cleanupOrg(pg, orgId);
+    // Hard deletes retain history after the fixture organization is gone.
+    await pg`DELETE FROM sandbox_deletions WHERE org_id = ${orgId}`;
+  }
   await pg.end();
 });
 
@@ -217,6 +221,46 @@ describe('sandbox.delete is a causal fence', () => {
     const rows = await claim(hostId);
     expect(rows.map((r: any) => r.id)).toContain(first);
     expect(rows.map((r: any) => r.id)).not.toContain(second);
+  });
+
+  dbTest('tied commands respect the sandbox fence without blocking global work or crossing hosts', async () => {
+    let subject = '', other = '', sandbox = '';
+    try {
+      subject = await makeHost(pg!, { state: 'ready' });
+      other = await makeHost(pg!, { state: 'ready' });
+      sandbox = await makeSandbox(pg!, { orgId, templateId: tplId, hostId: subject }, { state: 'stopped' });
+      const prefix = `cmd_tied_fence_${subject}`;
+      const backup = `${prefix}_a_backup`, del = `${prefix}_b_delete`, stop = `${prefix}_c_stop`;
+      const global = `${prefix}_gc`, foreign = `${prefix}_foreign`;
+      const payload = pg!.json({ sandboxId: sandbox });
+      // now() is identical throughout this INSERT: id breaks the sandbox ties.
+      // The foreign delete models work left on a sandbox's previous host.
+      await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+                VALUES (${backup}, ${subject}, ${sandbox}, 'sandbox.backup', ${payload}, 'pending', now()),
+                       (${del}, ${subject}, ${sandbox}, 'sandbox.delete', ${payload}, 'pending', now()),
+                       (${stop}, ${subject}, ${sandbox}, 'sandbox.stop', ${payload}, 'pending', now()),
+                       (${global}, ${subject}, NULL, 'cas.gc', '{}', 'pending', now()),
+                       (${foreign}, ${other}, ${sandbox}, 'sandbox.delete', ${payload}, 'pending',
+                        now() - interval '1 second')`;
+
+      const first = await claim(subject, 8);
+      const firstIds = first.map(row => row.id).sort();
+      expect(firstIds).toEqual([backup, global].sort());
+      // Keep the host-wide command held while the sandbox fence advances.
+      await pg!`UPDATE host_commands SET acked_at=now() WHERE id = ANY(${firstIds})`;
+      await pg!`UPDATE host_commands SET status='done', finished_at=now() WHERE id=${backup}`;
+      expect((await claim(subject, 8)).map(row => row.id)).toEqual([del]);
+      await pg!`UPDATE host_commands SET status='done', finished_at=now() WHERE id=${del}`;
+      expect((await claim(subject, 8)).map(row => row.id)).toEqual([stop]);
+      const [foreignRow] = await pg!`SELECT status, finished_at FROM host_commands WHERE id=${foreign}`;
+      expect(foreignRow).toEqual({ status: 'pending', finished_at: null });
+    } finally {
+      if (sandbox) {
+        await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id=${sandbox}`;
+        await pg!`DELETE FROM sandboxes WHERE id=${sandbox}`;
+      }
+      await pg!`DELETE FROM hosts WHERE id IN (${subject}, ${other})`;
+    }
   });
 });
 

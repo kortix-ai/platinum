@@ -83,6 +83,12 @@ need a migrated database, and host tests need Linux capabilities.
 20. Host command handoff is not guest execution. `host-command-claims` uses
     real PostgreSQL row locks and overlapping pollers to check archive caps,
     unique delivery, lock release and backup → delete → post-delete ordering.
+    Equal timestamps retain command-ID order; a former host's work cannot fence
+    current-host commands or host-wide CAS collection. The focused command runs
+    claim and long-poll files in separate processes.
+    Teardown removes only its test organization's deletion history, after every
+    sandbox deletion and organization cleanup; hard-delete triggers retain it
+    even after those fixtures are gone.
     Run against a fully migrated owned database; skipped integration cases
     provide no correctness credit. Native direct-claim receipts and query plans
     do not certify a live host, fleet, or end-to-end archive.
@@ -92,6 +98,11 @@ need a migrated database, and host tests need Linux capabilities.
     resource exhaustion leaves that cohort unqualified. A separately
     preregistered runtime/cohort cannot rewrite the failed original. Logical
     query-buffer reductions do not establish latency, writer or fleet wins.
+22. A failed reference calibration blocks candidate timing. Preserve every
+    scheduled slot and its done/error/missing state; missing or failed windows
+    have null percentiles. Stop on the first preregistered correctness, resource,
+    dispatch or precision failure. A complete earlier window is an observation,
+    not a replacement A/A pair or proof of writer nonregression.
 
 ## Running everything against a region
 
