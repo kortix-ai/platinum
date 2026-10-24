@@ -2,12 +2,14 @@
 //!
 //! Keeps /ports and /link connected to the box's agent through its private
 //! preview, binds every box port here, and answers the box's requests within
-//! the policy, re-read per request so `ptxp link --allow-…` applies at once.
+//! the policy, re-read per request so `ptxp link --allow-…` applies at once,
+//! and serves the box's terminals on localhost (term.rs).
 //! The pidfile is held with flock: a stale pid (the daemon crashed, the pid
 //! was reused) never reads as running, and two daemons for one box cannot start.
 use super::answer::{self, PortMap};
 use super::protocol::{
-    ws_config, Request, Response, AGENT_LOG, AGENT_PIDFILE, AGENT_PORT, PREVIEW_TOKEN_HEADER, SECRET_HEADER, SECRET_PATH, SECRET_PROTOCOL,
+    parse_heartbeat, ws_config, Request, Response, AGENT_LOG, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_LIMIT_MS, PREVIEW_TOKEN_HEADER, SECRET_HEADER,
+    SECRET_PATH, SECRET_PROTOCOL,
 };
 use super::{clock, policy, tunnel, LinkPolicy};
 use futures_util::{SinkExt, StreamExt};
@@ -18,7 +20,7 @@ use std::fs::File;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -31,9 +33,26 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 /// Next free port tries when the box's port is taken here.
 pub const PORT_TRIES: u16 = 20;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-const PING_EVERY: Duration = Duration::from_secs(20);
-/// No frame for this long (pongs included): the connection is dead, redial.
-const IDLE_LIMIT: Duration = Duration::from_secs(50);
+/// A send that does not complete in this long is a dead connection.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// When a connection counts as dead.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Liveness {
+    /// WebSocket pings, so proxies never idle the connection out.
+    pub ping: Duration,
+    /// No frame for this long (pongs included): dead.
+    pub idle: Duration,
+    /// No heartbeat for this long, once the agent sent one: dead, though the
+    /// preview edge may still answer pings (it does after a box restart).
+    pub heartbeat: Duration,
+}
+
+impl Default for Liveness {
+    fn default() -> Liveness {
+        Liveness { ping: Duration::from_secs(20), idle: Duration::from_secs(50), heartbeat: Duration::from_millis(HEARTBEAT_LIMIT_MS) }
+    }
+}
 const PREVIEW_TTL: Duration = Duration::from_secs(7 * 86_400);
 const LOG_MAX: u64 = 1 << 20;
 
@@ -221,8 +240,11 @@ exit 1
 
 /// A fresh secret on the box (files API, then chown/chmod/mv over exec),
 /// the agent started when it is not answering, the private preview minted.
-pub async fn prepare(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Transport> {
+/// `span` gets the two halves, which run at once: `agent` (secret + start)
+/// and `preview` (minted).
+pub async fn prepare(ctx: &Ctx, b: &DevBox, span: &mut ptxp_api::metrics::Span) -> anyhow::Result<Transport> {
     use ptxp_api::{exec, sandbox, util};
+    let t0 = Instant::now();
     let secret = Secret::new(util::rand_token(24));
     // Never in a command line: the box's process list would show it.
     let tmp = format!("/run/.pt-link-secret-{}", util::rand_hex(6));
@@ -234,10 +256,14 @@ pub async fn prepare(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Transport> {
         if !r.ok() {
             return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, r.tail(300)))));
         }
-        Ok(())
+        Ok(t0.elapsed())
     };
-    let preview = async { anyhow::Ok(sandbox::expose(ctx, b, AGENT_PORT, PREVIEW_TTL).await?) };
-    let ((), preview) = tokio::try_join!(agent, preview)?;
+    let preview = async {
+        let p = sandbox::expose(ctx, b, AGENT_PORT, PREVIEW_TTL).await?;
+        anyhow::Ok((p, t0.elapsed()))
+    };
+    let (agent_took, (preview, preview_took)) = tokio::try_join!(agent, preview)?;
+    span.phase_took("agent", agent_took).phase_took("preview", preview_took);
     Ok(Transport { base: ws_base(&preview.url), token: preview.token, secret })
 }
 
@@ -264,6 +290,22 @@ pub(crate) struct Session {
     policy: PolicyFn,
     home: PathBuf,
     pub notify: bool,
+    pub live: Liveness,
+    /// The box's boot id from its last heartbeat.
+    boot: Mutex<Option<String>>,
+    /// The agent sends heartbeats: from then on a connection that carries
+    /// none within the limit is dead from its start.
+    beating: std::sync::atomic::AtomicBool,
+    /// Where `port.forward` goes (the daemon's; tests record nothing).
+    metrics: OnceLock<Metrics>,
+}
+
+/// The API client's recorder and the box an event is about.
+struct Metrics {
+    client: ptxp_api::Client,
+    /// The sandbox now behind the name (a first `ptxp save` makes a new one).
+    id: Mutex<String>,
+    region: Option<String>,
 }
 
 pub(crate) fn log(s: &str) {
@@ -276,7 +318,30 @@ fn backoff(n: u32, base_ms: u64, cap: Duration) -> Duration {
 
 impl Session {
     pub fn new(label: impl Into<String>, policy: PolicyFn, home: PathBuf, notify: bool) -> Arc<Session> {
-        Arc::new(Session { label: label.into(), transport: watch::channel(None).0, forwards: Mutex::default(), policy, home, notify })
+        Session::with_liveness(label, policy, home, notify, Liveness::default())
+    }
+
+    pub fn with_liveness(label: impl Into<String>, policy: PolicyFn, home: PathBuf, notify: bool, live: Liveness) -> Arc<Session> {
+        Arc::new(Session {
+            label: label.into(),
+            transport: watch::channel(None).0,
+            forwards: Mutex::default(),
+            policy,
+            home,
+            notify,
+            live,
+            boot: Mutex::default(),
+            beating: Default::default(),
+            metrics: OnceLock::new(),
+        })
+    }
+
+    fn record(&self, mut span: ptxp_api::metrics::Span, ok: bool, error: Option<&str>) {
+        if let Some(m) = self.metrics.get() {
+            let id = m.id.lock().unwrap().clone();
+            span.on_box(&self.label, &id, m.region.as_deref());
+            m.client.record(span.end(ok, error));
+        }
     }
 
     pub fn set_transport(&self, t: Option<Transport>) {
@@ -333,17 +398,33 @@ impl Session {
         ["/ports", "/link"].into_iter().map(|p| tokio::spawn(self.clone().channel(p))).collect()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn channel_for_tests(self: Arc<Self>, path: &'static str) {
+        self.channel(path).await
+    }
+
     async fn channel(self: Arc<Self>, path: &'static str) {
         let mut fails = 0u32;
         loop {
             let t = self.current().await;
             match self.dial(&t, path).await {
                 Ok(ws) => {
-                    fails = 0;
                     log(&format!("{path} connected"));
-                    let why = self.drive(path, ws).await;
+                    let (why, answered) = self.drive(path, ws).await;
                     log(&format!("{path} disconnected: {why}"));
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if answered {
+                        fails = 0;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    // Opened and closed with nothing from the agent: the edge
+                    // answered for a box whose agent is gone (1011 "upstream
+                    // error" after a restart). Prepare again, which starts it.
+                    fails += 1;
+                    if fails >= 2 {
+                        self.invalidate(&t);
+                    }
+                    tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
                 }
                 Err(DialError::Refused(code)) => {
                     log(&format!("{path}: {code}, preparing the link again"));
@@ -365,13 +446,24 @@ impl Session {
         }
     }
 
-    /// One connection until it drops; pings keep proxies from idling it out.
-    async fn drive(self: &Arc<Self>, path: &str, ws: Ws) -> String {
+    /// One connection until it drops; pings keep proxies from idling it out,
+    /// the agent's heartbeat proves the box itself is still behind it.
+    /// The reason it ended, and whether the agent itself ever said anything.
+    async fn drive(self: &Arc<Self>, path: &str, ws: Ws) -> (String, bool) {
+        let mut answered = false;
+        let why = self.drive_inner(path, ws, &mut answered).await;
+        (why, answered)
+    }
+
+    async fn drive_inner(self: &Arc<Self>, path: &str, ws: Ws, answered: &mut bool) -> String {
         let (mut tx, mut rx) = ws.split();
         let (out, mut queue) = mpsc::unbounded_channel::<Message>();
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let live = self.live;
+        let mut ping = tokio::time::interval(live.ping.min(live.heartbeat / 3));
         ping.tick().await;
+        use std::sync::atomic::Ordering::Relaxed;
         let mut last = Instant::now();
+        let mut beat = self.beating.load(Relaxed).then_some(last);
         loop {
             tokio::select! {
                 m = rx.next() => {
@@ -387,7 +479,12 @@ impl Session {
                         Message::Close(f) => return f.map(|f| format!("{} {}", f.code, f.reason)).unwrap_or_else(|| "closed".into()),
                         _ => continue,
                     };
-                    if path == "/ports" {
+                    *answered = true;
+                    if let Some(boot) = parse_heartbeat(&text) {
+                        beat = Some(last);
+                        self.beating.store(true, Relaxed);
+                        self.saw_boot(boot);
+                    } else if path == "/ports" {
                         if let Ok(ports) = serde_json::from_str::<Vec<u16>>(&text) {
                             self.on_ports(ports).await;
                         }
@@ -396,20 +493,36 @@ impl Session {
                     }
                 }
                 Some(m) = queue.recv() => {
-                    if let Err(e) = tx.send(m).await {
-                        return e.to_string();
+                    match tokio::time::timeout(SEND_TIMEOUT, tx.send(m)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return e.to_string(),
+                        Err(_) => return "a send did not complete".into(),
                     }
                 }
                 _ = ping.tick() => {
-                    if last.elapsed() > IDLE_LIMIT {
+                    if last.elapsed() > live.idle {
                         return "no answer to pings".into();
                     }
-                    if let Err(e) = tx.send(Message::Ping(Vec::new().into())).await {
-                        return e.to_string();
+                    if beat.is_some_and(|b| b.elapsed() > live.heartbeat) {
+                        return "the box stopped answering (no heartbeat)".into();
+                    }
+                    match tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Ping(Vec::new().into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return e.to_string(),
+                        Err(_) => return "a ping did not go out".into(),
                     }
                 }
             }
         }
+    }
+
+    /// A boot id unlike the last one: the box restarted under the link.
+    fn saw_boot(&self, boot: String) {
+        let mut cur = self.boot.lock().unwrap();
+        if cur.as_ref().is_some_and(|c| *c != boot && !boot.is_empty()) {
+            log(&format!("{} restarted", self.label));
+        }
+        *cur = Some(boot);
     }
 
     fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>) {
@@ -447,10 +560,17 @@ impl Session {
         }
         let mut ready = Vec::new();
         for p in new {
+            // From the box's port list arriving to bound here (the box polls
+            // its listeners every PORTS_POLL_MS on top of this).
+            let mut span = ptxp_api::metrics::Span::start("port.forward");
+            span.attr("port", p);
             let Some((local, listeners)) = bind_local(p).await else {
                 log(&format!("box port {p}: no free port here from {p} to {}", p.saturating_add(PORT_TRIES - 1)));
+                self.record(span, false, Some("no_free_port"));
                 continue;
             };
+            span.attr("remapped", local != p);
+            self.record(span, true, None);
             let tasks = listeners.into_iter().map(|l| tokio::spawn(self.clone().accept(l, p))).collect();
             self.forwards.lock().unwrap().insert(p, Forward { local, tasks });
             let s = if local == p { format!("localhost:{local}") } else { format!("localhost:{local} (box port {p}; {p} is busy here)") };
@@ -548,10 +668,22 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     };
     let home = ptxp_api::paths::home();
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
+    let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
     log(&format!("link to {} ({})", b.name, b.id));
-    let channels = s.spawn_channels();
+    let mut channels = s.spawn_channels();
+    // Terminals over the link (term.rs); attach uses the platform's without it.
+    let _endpoint = match super::term::bind(&ptxp_api::paths::link_term(&b.name)).await {
+        Ok((l, token, ep)) => {
+            channels.push(tokio::spawn(super::term::serve(s.clone(), l, token)));
+            Some(ep)
+        }
+        Err(e) => {
+            log(&format!("terminals over the link are off: {e}"));
+            None
+        }
+    };
 
-    let id = b.id.clone();
+    let mut id = b.id.clone();
     let preparer = async {
         let mut rx = s.transport.subscribe();
         let mut waiting_for: Option<BoxState> = None;
@@ -560,7 +692,25 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
             let mut tries = 0u32;
             loop {
                 let b = match boxes::get(ctx, &id).await {
-                    Err(e) if e.is_not_found() => return anyhow::Ok(()),
+                    // The box by its name: a first `ptxp save` replaces the
+                    // sandbox under it. Gone only when no box has the name.
+                    Err(e) if e.is_not_found() => match boxes::find(ctx, Some(&s.label)).await {
+                        Ok(Some(nb)) if nb.name == s.label && nb.id != id => {
+                            log(&format!("{} is now {}", s.label, nb.id));
+                            id = nb.id.clone();
+                            if let Some(m) = s.metrics.get() {
+                                *m.id.lock().unwrap() = nb.id.clone();
+                            }
+                            continue;
+                        }
+                        Ok(_) => return anyhow::Ok(()),
+                        Err(e) => {
+                            log(&format!("link: {e}"));
+                            tries += 1;
+                            tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                            continue;
+                        }
+                    },
                     Err(e) => {
                         log(&format!("link: {e}"));
                         tries += 1;
@@ -579,15 +729,18 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                     Ok(b) => b,
                 };
                 waiting_for = None;
-                let started = Instant::now();
-                match prepare(ctx, &b).await {
+                let mut span = ptxp_api::metrics::Span::start("link.prepare");
+                span.attr("attempt", tries + 1);
+                match prepare(ctx, &b, &mut span).await {
                     Ok(t) => {
-                        log(&format!("prepared in {} ms", started.elapsed().as_millis()));
+                        log(&format!("prepared in {} ms", span.elapsed().as_millis()));
+                        s.record(span, true, None);
                         s.set_transport(Some(t));
                         break;
                     }
                     Err(e) => {
                         log(&format!("link: {e:#}"));
+                        s.record(span, false, Some(&ptxp_api::metrics::error_code_of(&e)));
                         tries += 1;
                         tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
                     }

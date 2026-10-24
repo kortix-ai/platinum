@@ -133,6 +133,10 @@ pub mod paths {
     pub fn link_log(box_name: &str) -> PathBuf {
         config_dir().join(format!("link-{box_name}.log"))
     }
+    /// The link's terminal endpoint while its daemon runs: `{"port","token"}`, 0600.
+    pub fn link_term(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.term"))
+    }
     /// Present = the shell hook stays local (`ptxp hook off`).
     pub fn hook_off() -> PathBuf {
         config_dir().join("hook-off")

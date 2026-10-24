@@ -22,7 +22,7 @@
 // line written to the report is scrubbed.
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -155,7 +155,7 @@ async function api(method: string, path: string, o: { body?: unknown; query?: Re
     return body;
   }
 }
-const rowsOf = (r: any): any[] => (Array.isArray(r) ? r : r?.data ?? r?.sandboxes ?? r?.volumes ?? r?.items ?? []);
+const rowsOf = (r: any): any[] => (Array.isArray(r) ? r : r?.data ?? r?.sandboxes ?? r?.volumes ?? r?.mounts ?? r?.items ?? []);
 
 interface Sbx { id: string; name: string; state: string; cpu: number; ram_mb: number; metadata: Record<string, string>; api_url?: string; created_at?: string }
 async function sandboxes(): Promise<Sbx[]> {
@@ -167,7 +167,8 @@ async function sandboxes(): Promise<Sbx[]> {
     cursor = Array.isArray(r) ? undefined : r?.next_cursor ?? r?.nextCursor;
     if (!cursor) break;
   }
-  return out.filter((s) => s.state !== 'deleted');
+  // The API answers camelCase (ramMb, apiUrl); the checks read snake_case.
+  return out.filter((s) => s.state !== 'deleted').map((s: any) => ({ ...s, ram_mb: s.ram_mb ?? s.ramMb, api_url: s.api_url ?? s.apiUrl }));
 }
 /** Ours: on this run's home volume, or named after this run. Never anything else. */
 const ours = (s: Sbx) => s.metadata?.['pt.home'] === HOMEVOL || String(s.name ?? '').startsWith(`box-${BOX}`) || String(s.name ?? '').startsWith(BOX);
@@ -203,7 +204,10 @@ const dev = (script: string) => `su - dev -s /bin/bash -c ${q(script)}`;
 async function shLong(id: string, script: string, timeoutMs = 15 * 60_000): Promise<Exec> {
   const n = `/tmp/e2e-${ID}-${randomBytes(3).toString('hex')}`;
   const b64 = Buffer.from(script).toString('base64');
-  await sh(id, `echo ${b64} | base64 -d > ${n}.sh && (nohup bash ${n}.sh < /dev/null > ${n}.log 2>&1; echo $? > ${n}.rc) < /dev/null >/dev/null 2>&1 &`);
+  // A managed process: a job backgrounded inside an exec dies when the exec
+  // returns (its cgroup is reaped), so the .rc never appears.
+  await sh(id, `echo ${b64} | base64 -d > ${n}.sh`);
+  await api('POST', `/v1/sandboxes/${id}/processes`, { body: { cmd: ['sh', '-c', `bash ${n}.sh < /dev/null > ${n}.log 2>&1; echo $? > ${n}.rc`], timeout_ms: timeoutMs + 60_000 }, tries: 2 });
   const t = Date.now();
   for (;;) {
     await sleep(2000);
@@ -221,6 +225,7 @@ async function shLong(id: string, script: string, timeoutMs = 15 * 60_000): Prom
 interface Run { code: number; stdout: string; stderr: string; ms: number; firstMs: number | null; json: any }
 const transcript: string[] = [];   // every byte the binary printed, for the leak scan
 const ran = new Set<string>();      // commands run (for R16's event expectations)
+const live = new Set<ChildProcess>(); // killed on SIGINT, so an onboard in flight cannot outlive cleanup
 
 function childEnv(home: string, o: { token?: string | null; extra?: Record<string, string> } = {}): Record<string, string> {
   // A minimal environment: nothing of the operator's (GH_TOKEN, AWS_*, ZDOTDIR,
@@ -248,6 +253,7 @@ async function ptxp(args: string[], o: { home?: string; stdin?: string; timeoutM
   let firstMs: number | null = null;
   return await new Promise<Run>((done) => {
     const p = spawn(BIN, args, { cwd: dirname(home), env: childEnv(home, o), stdio: ['pipe', 'pipe', 'pipe'] });
+    live.add(p);
     let out = '', err = '';
     const first = () => { if (firstMs === null) firstMs = performance.now() - t; };
     p.stdout.on('data', (d) => { first(); out += d; });
@@ -255,6 +261,7 @@ async function ptxp(args: string[], o: { home?: string; stdin?: string; timeoutM
     const timer = setTimeout(() => { err += `\n[e2e] timed out after ${o.timeoutMs ?? 120_000} ms`; p.kill('SIGKILL'); }, o.timeoutMs ?? 120_000);
     p.on('error', (e) => { err += String(e); });
     p.on('close', (code) => {
+      live.delete(p);
       clearTimeout(timer);
       transcript.push(out, err);
       let json: any = null;
@@ -344,6 +351,12 @@ async function until(fn: () => Promise<unknown>, ms: number, every = 50): Promis
   const t = performance.now();
   while (performance.now() - t < ms) { if (await fn().catch(() => false)) return performance.now() - t; await sleep(every); }
   return null;
+}
+/** The box's preview hostname (resolves to its host), for the lanes whose sandbox domain is known. */
+function boxHost(b: { id: string }): string | null {
+  const sbx: Record<string, string> = { 'api.platinum.dev': 'sbx.platinum.dev', 'api-staging.platinum.dev': 'sbx-staging.platinum.dev' };
+  const d = sbx[new URL(API).hostname];
+  return d ? `47000-${b.id.toLowerCase()}.${d}` : null;
 }
 function tcpRtt(host: string): Promise<number> {
   return new Promise((r) => { const t = performance.now(); const s = connect(443, host, () => { r(performance.now() - t); s.destroy(); }); s.on('error', () => r(NaN)); });
@@ -521,8 +534,10 @@ async function r2Kinds(): Promise<void> {
   });
   await check('R2', 'gitconfig: identity and aliases kept, machine lines dropped', async () => {
     const t = (await sh(b.id, 'cat /home/dev/.gitconfig')).stdout;
+    // The bare [credential] (osxkeychain) is the machine line; the box's own
+    // `gh auth setup-git` adds [credential "https://github.com"], which is R2.
     const bad = [!/name = PTXP E2E/.test(t) && 'user.name lost', !/st = status -sb/.test(t) && 'alias lost',
-      /osxkeychain|\/Applications\/|op-ssh-sign|opendiff|code --wait|\[credential/i.test(t) && 'a macOS-only line survived', t.includes(fx.home) && 'the local home survived'].filter(Boolean);
+      /osxkeychain|\/Applications\/|op-ssh-sign|opendiff|code --wait|\[credential\]/i.test(t) && 'a macOS-only line survived', t.includes(fx.home) && 'the local home survived'].filter(Boolean);
     return { ok: !bad.length, detail: bad.join(', ') };
   });
   await check('R2', 'history window, caches and other state stay behind', async () => {
@@ -533,8 +548,14 @@ async function r2Kinds(): Promise<void> {
   await check('R2', 'ptxp doctor: every check passes', async () => {
     const r = await ptxp(['doctor', BOX, '-o', 'json'], { timeoutMs: 180_000 });
     const checks: any[] = Array.isArray(r.json) ? r.json : r.json?.checks ?? [];
-    const bad = checks.filter((c) => !c.ok).map((c) => `${c.check}: ${c.detail}`);
-    return { ok: r.code === 0 && checks.length > 0 && !bad.length, detail: bad.length ? bad.join('; ') : `${checks.length} checks · exit ${r.code} ${r.code ? tail(r) : ''}` };
+    // The fixture's credentials are fake: the checks that ask the provider
+    // (gh auth status, aws sts) are rejected by it, which proves the login
+    // moved and was used. Only those may fail; the exit code then is 1.
+    // R2 runs before any link: "your computer" and "ports" say so (R9 proves them).
+    const rejected = new Set(['github', 'aws', ...(daemon ? [] : ['your computer', 'ports'])]);
+    const bad = checks.filter((c) => !c.ok && !rejected.has(c.check)).map((c) => `${c.check}: ${c.detail}`);
+    const expected = checks.length > 0 && checks.every((c) => c.ok || rejected.has(c.check));
+    return { ok: (r.code === 0 || (r.code === 1 && expected)) && checks.length > 0 && !bad.length, detail: bad.length ? bad.join('; ') : `${checks.length} checks · exit ${r.code} ${r.code ? tail(r) : ''}` };
   });
 }
 
@@ -636,8 +657,11 @@ async function r19SecondSave(): Promise<void> {
 async function r8Attach(): Promise<void> {
   const b = await mustBox(BOX);
   const tab = `e2e${ID}a`;
-  const host = new URL(b.api_url || API).hostname;
-  const rtts = (await Promise.all([1, 2, 3, 4, 5].map(() => tcpRtt(host)))).filter((x) => !Number.isNaN(x));
+  // The region's RTT: the box's own host (its previews are DNS-only, Caddy on
+  // the host), not the API, which sits behind an anycast edge a few ms away.
+  const host = boxHost(b) ?? new URL(b.api_url || API).hostname;
+  const rtts: number[] = [];
+  for (let i = 0; i < 7; i++) { const x = await tcpRtt(host); if (!Number.isNaN(x)) rtts.push(x); }
   const rtt = pct(rtts, 0.5);
 
   const t = new Term(['attach', BOX, '--tab', tab]);
@@ -675,7 +699,7 @@ async function r8Attach(): Promise<void> {
   t.send('\x15');
   const p50 = pct(echo, 0.5), p90 = pct(echo, 0.9);
   emit('R8', 'keystroke echo p50/p90', echo.length >= 55, { p50: Math.round(p50), p90: Math.round(p90), p99: Math.round(pct(echo, 0.99)), n: echo.length, rtt: Math.round(rtt) }, p50);
-  budget('keystroke echo', p50, 'RTT + ≤ 10 ms', p50 <= rtt + 10, `RTT ${Math.round(rtt)} ms (TCP connect to ${host}) · p90 ${Math.round(p90)} ms`);
+  budget('keystroke echo', p50, 'RTT + ≤ 10 ms', p50 <= rtt + 10, `RTT ${Math.round(rtt)} ms (TCP connect to the box's host) · p90 ${Math.round(p90)} ms`);
 
   // A dropped client (no SIGHUP, no cleanup): the session must still be there to rejoin.
   t.send(`export E2E_TAB=keep-${ID}\r`);
@@ -783,8 +807,10 @@ async function r10Local(): Promise<void> {
     return { ok: r.code === 0 && t !== null, detail: t === null ? `recorded: ${existsSync(join(fx.logs, 'open.log')) ? readFileSync(join(fx.logs, 'open.log'), 'utf8').trim() : 'nothing'} ${r.stderr.slice(0, 100)}` : '' };
   });
   await check('R10', 'BROWSER on the box is ptxp local open', async () => {
-    const r = await sh(b.id, dev('echo "$BROWSER"'));
-    return { ok: /ptxp local open/.test(r.stdout), detail: r.stdout.trim() };
+    // BROWSER may be a wrapper (/usr/local/bin/pt-open, as the TS reference
+    // has it) that execs ptxp local open; its body counts.
+    const r = await sh(b.id, dev('echo "$BROWSER"; case "$BROWSER" in /*) cat "$BROWSER" 2>/dev/null | head -c 400;; esac'));
+    return { ok: /ptxp local open|\/ptxp"? local open/.test(r.stdout), detail: r.stdout.trim().split('\n')[0] };
   });
   await check('R10', 'clipboard: copy and paste', async () => {
     const c = await L('copy', `clip-${ID}`);
@@ -820,7 +846,7 @@ async function r18Resize(): Promise<void> {
   const b = await mustBox(BOX);
   await check('R18', 'the new size is applied', async () => ({ ok: b.cpu === 4 && b.ram_mb === 8192, detail: { cpu: b.cpu, ram_mb: b.ram_mb } }));
   await check('R18', 'files, home and installed packages are kept', async () => {
-    const x = await sh(b.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && cat ~/Desktop/notes.txt && command -v figlet`));
+    const x = await sh(b.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && cat ~/Desktop/notes.txt && { command -v figlet || { echo 'figlet missing' >&2; exit 1; }; }`));
     const ok = x.code === 0 && x.stdout.includes(localGit(FIX!.repo!.path, ['rev-parse', 'HEAD']));
     emit('R5', 'resize keeps files and home', ok, '');
     return { ok, detail: x.code ? x.stderr.slice(0, 120) : '' };
@@ -874,8 +900,9 @@ async function r5Fork(): Promise<void> {
   ran.add('fork');
   const a0 = await mustBox(BOX), f = await mustBox(F);
   await check('R5', 'the fork carries /work, the installed packages and the home', async () => {
-    const x = await sh(f.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && git status --porcelain | wc -l && cat ~/Desktop/notes.txt && command -v figlet`));
-    return { ok: x.code === 0 && x.stdout.includes(localGit(FIX!.repo!.path, ['rev-parse', 'HEAD'])) && f.metadata?.['pt.home'] === HOMEVOL, detail: x.code ? x.stderr.slice(0, 120) : '' };
+    const x = await sh(f.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && git status --porcelain | wc -l && cat ~/Desktop/notes.txt && { command -v figlet || { echo 'figlet missing' >&2; exit 1; }; }`));
+    const head = x.stdout.includes(localGit(FIX!.repo!.path, ['rev-parse', 'HEAD'])), home = f.metadata?.['pt.home'] === HOMEVOL;
+    return { ok: x.code === 0 && head && home, detail: x.code ? x.stderr.slice(0, 120) : [!head && `HEAD differs: ${x.stdout.trim().split('\n')[0]}`, !home && `pt.home=${f.metadata?.['pt.home'] ?? 'unset'}`].filter(Boolean).join(', ') };
   });
   // One identity: a write on one box appears on the other.
   const nonce = randomBytes(4).toString('hex');
@@ -968,9 +995,10 @@ async function r17Login(): Promise<void> {
   // Never hand a key to another lane's API: the login runs only against the one we test.
   const resolved = await lane(['config', 'get', 'api-url']);
   if (!resolved.includes(API)) { emit('R17', 'login --token -', false, `config resolves ${resolved.slice(0, 80)}, not ${API}: login not attempted`); return; }
-  // A key of its own: logout revokes what it holds.
+  // A key of its own: logout revokes what it holds. Full scope, as ptxp login
+  // mints: a scoped key cannot revoke itself (DELETE /api-keys needs '*').
   let key: any;
-  try { key = await api('POST', '/v1/auth/api-keys', { body: { name: `e2e-${ID}-login`, scopes: ['sandboxes:read'], expires_at: new Date(Date.now() + 3600_000).toISOString() } }); }
+  try { key = await api('POST', '/v1/auth/api-keys', { body: { name: `e2e-${ID}-login`, scopes: ['*'], expires_at: new Date(Date.now() + 3600_000).toISOString() } }); }
   catch (e: any) { emit('R17', 'login --token -', false, `could not mint a test key: ${e.message}`); return; }
   SECRETS.push(key.token); mintedKeys.push(key.id);
   const li = await ptxp(['login', '--token', '-'], { home, token: null, stdin: key.token + '\n' });
@@ -1085,6 +1113,19 @@ function leakScan(): void {
 
 async function cleanup(): Promise<void> {
   if (daemon && daemon.exitCode === null) { daemon.kill('SIGTERM'); await sleep(300); if (daemon.exitCode === null) daemon.kill('SIGKILL'); }
+  // ptxp attach starts its own detached link daemon (then ours exits: "already
+  // running"); every daemon of this run's boxes goes, by the pid files.
+  if (FIX) {
+    const dir = join(FIX.home, '.config/platinum');
+    let names: string[] = [];
+    try { names = readdirSync(dir).filter((n: string) => /^link-.*\.pid$/.test(n)); } catch { /* none */ }
+    for (const n of names) {
+      const pid = Number(readFileSync(join(dir, n), 'utf8').trim());
+      if (pid > 1) { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
+    }
+    if (names.length) await sleep(300);
+    spawnSync('pkill', ['-f', `${BIN} link ${BOX}`]);
+  }
   if (DRY || !OP) return;
   if (a.keep) { log(`--keep: left ${HOMEVOL}, boxes ${BOX}*, keys e2e-${ID}*`); return; }
   log('cleanup');
@@ -1156,6 +1197,7 @@ let finished = false;
 async function finish(code?: number): Promise<never> {
   if (!finished) {
     finished = true;
+    for (const p of live) p.kill('SIGKILL');
     await cleanup().catch((e) => log(`cleanup: ${e?.message ?? e}`));
     if (FIX && !a.keep) rmSync(FIX.root, { recursive: true, force: true });
     report();

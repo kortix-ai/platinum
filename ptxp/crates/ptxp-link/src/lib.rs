@@ -6,6 +6,7 @@
 //!   /tcp?port=N   raw TCP to 127.0.0.1:N (bytes untouched: Host stays localhost:N)
 //!   /ports        the box's listening ports, pushed when they change
 //!   /link         the box → computer request channel (the newest wins)
+//!   /pty          a terminal, one hop shorter than the platform's (term.rs)
 //! and a unix socket on the box for `ptxp local …`, whose requests go out over
 //! /link and come back with this computer's answer, within [`LinkPolicy`].
 //!
@@ -23,6 +24,8 @@ pub mod local;
 pub mod policy;
 pub mod ports;
 pub mod protocol;
+mod pty;
+pub mod term;
 mod tunnel;
 
 #[cfg(test)]

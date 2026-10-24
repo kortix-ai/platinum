@@ -6,10 +6,12 @@
 //!   /tcp?port=N          raw TCP to the box's port N (tunnel.rs)
 //!   /ports               the listening ports, pushed when they change
 //!   /link                the computer's request channel; the newest wins
+//!   /pty?cols=C&rows=R   a terminal: a new shell on a PTY (pty.rs)
 //! Every route but /health needs the link secret, re-read per request so a
 //! re-prepare rotates it without a restart, compared in constant time.
 use super::protocol::{
-    not_forwarded, ws_config, Op, Request, Response, AGENT_PIDFILE, AGENT_PORT, PORTS_POLL_MS, SECRET_HEADER, SECRET_PATH, SECRET_PROTOCOL, SOCKET_PATH,
+    boot_id, heartbeat, not_forwarded, ws_config, Op, Request, Response, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_MS, PORTS_POLL_MS, SECRET_HEADER,
+    SECRET_PATH, SECRET_PROTOCOL, SOCKET_PATH,
 };
 use super::{ports, tunnel};
 use anyhow::Context as _;
@@ -43,6 +45,8 @@ pub struct Opts {
     pub pidfile: Option<PathBuf>,
     /// The ports `/ports` pushes; tests pass a fixed list.
     pub ports: Option<PortsFn>,
+    /// How often /ports and /link carry a heartbeat.
+    pub heartbeat: Duration,
 }
 
 impl std::fmt::Debug for Opts {
@@ -63,6 +67,7 @@ impl Default for Opts {
             secret: SECRET_PATH.into(),
             pidfile: Some(AGENT_PIDFILE.into()),
             ports: None,
+            heartbeat: Duration::from_millis(HEARTBEAT_MS),
         }
     }
 }
@@ -102,6 +107,8 @@ struct State {
     gens: AtomicU64,
     ports: watch::Receiver<Vec<u16>>,
     read: PortsFn,
+    /// The heartbeat, with this boot's id.
+    hb: String,
 }
 
 pub type PortsFn = Arc<dyn Fn() -> Vec<u16> + Send + Sync>;
@@ -173,7 +180,15 @@ impl Agent {
             }
         });
         let st =
-            Arc::new(State { opts: self.opts, hub: Mutex::default(), seq: AtomicU64::new(0), gens: AtomicU64::new(0), ports: prx, read });
+            Arc::new(State {
+            opts: self.opts,
+            hub: Mutex::default(),
+            seq: AtomicU64::new(0),
+            gens: AtomicU64::new(0),
+            ports: prx,
+            read,
+            hb: heartbeat(&boot_id()),
+        });
         let (tcp, unix) = (self.tcp, self.unix);
         let s2 = st.clone();
         let local = async move {
@@ -237,13 +252,15 @@ pub(crate) fn secret_ok(got: Option<&str>, secret_file: &Path) -> bool {
     got.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-async fn reply(mut sock: TcpStream, status: &str, body: &str) {
+pub(crate) async fn reply(mut sock: TcpStream, status: &str, body: &str) {
     let msg = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     let _ = sock.write_all(msg.as_bytes()).await;
     let _ = sock.shutdown().await;
 }
 
-async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
+/// The request head (and what followed it in the same read), within
+/// [`HEAD_MAX`] and [`HEAD_TIMEOUT`].
+pub(crate) async fn read_head(sock: &mut TcpStream) -> Option<(Head, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let head = tokio::time::timeout(HEAD_TIMEOUT, async {
         let mut chunk = [0u8; 2048];
@@ -262,8 +279,12 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
         }
     })
     .await;
-    let Ok(Some((head, used))) = head else { return };
-    let rest = buf[used..].to_vec();
+    let Ok(Some((head, used))) = head else { return None };
+    Some((head, buf[used..].to_vec()))
+}
+
+async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
+    let Some((head, rest)) = read_head(&mut sock).await else { return };
 
     if head.method == "GET" && head.path == "/health" {
         return reply(sock, "200 OK", "ok\n").await;
@@ -276,7 +297,7 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
     }
     let is_ws = head.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     let Some(key) = head.header("sec-websocket-key").filter(|_| is_ws) else {
-        let known = matches!(head.path.as_str(), "/tcp" | "/ports" | "/link");
+        let known = matches!(head.path.as_str(), "/tcp" | "/ports" | "/link" | "/pty");
         return reply(sock, if known { "426 Upgrade Required" } else { "404 Not Found" }, "").await;
     };
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -299,6 +320,13 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
             let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
             serve_link(st, ws).await;
         }
+        "/pty" => {
+            let dim = |k: &str, d: u16| head.param(k).and_then(|v| v.parse::<u16>().ok()).filter(|v| (1..=1000).contains(v)).unwrap_or(d);
+            let (cols, rows) = (dim("cols", 80), dim("rows", 24));
+            let _ = sock.set_nodelay(true);
+            let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
+            super::pty::serve(ws, cols, rows).await;
+        }
         _ => reply(sock, "404 Not Found", "").await,
     }
 }
@@ -313,7 +341,7 @@ async fn dial(port: u16) -> Option<TcpStream> {
     None
 }
 
-async fn upgrade(mut sock: TcpStream, accept: &str, proto: Option<&str>, rest: Vec<u8>) -> Option<WebSocketStream<TcpStream>> {
+pub(crate) async fn upgrade(mut sock: TcpStream, accept: &str, proto: Option<&str>, rest: Vec<u8>) -> Option<WebSocketStream<TcpStream>> {
     let proto = proto.map(|p| format!("sec-websocket-protocol: {p}\r\n")).unwrap_or_default();
     let res = format!(
         "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n{proto}\r\n"
@@ -330,6 +358,10 @@ async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let (mut tx, mut inbound) = ws.split();
     let mut last: Option<Vec<u16>> = None;
     let mut first = Some(fresh);
+    // The first beat right after the first list: a connection made just as
+    // the box stops must not go 15 s without proving anything.
+    let mut beat = tokio::time::interval(st.opts.heartbeat);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let now = first.take().unwrap_or_else(|| rx.borrow_and_update().clone());
         if last.as_ref() != Some(&now) {
@@ -341,6 +373,7 @@ async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
         }
         tokio::select! {
             r = rx.changed() => if r.is_err() { return },
+            _ = beat.tick() => if tx.send(Message::Text(st.hb.clone().into())).await.is_err() { return },
             m = inbound.next() => match m {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                 Some(Ok(_)) => {} // pings are answered by tungstenite
@@ -349,9 +382,18 @@ async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     }
 }
 
+/// Ticks every `every`, the first one after a full period (the connection
+/// just carried its first message).
+fn beats(every: Duration) -> tokio::time::Interval {
+    let mut i = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    i
+}
+
 async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let id = st.gens.fetch_add(1, Ordering::Relaxed) + 1;
     let (out, mut queue) = mpsc::unbounded_channel::<Message>();
+    let hb_out = out.clone();
     let old = st.hub.lock().unwrap().link.replace((id, out));
     if let Some((_, old)) = old {
         let _ = old.send(Message::Close(Some(CloseFrame { code: CloseCode::Library(4000), reason: "replaced".into() })));
@@ -379,7 +421,17 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
             }
         }
     };
-    tokio::select! { _ = writer => {}, _ = reader => {} }
+    let heart = async {
+        let _ = hb_out.send(Message::Text(st.hb.clone().into()));
+        let mut beat = beats(st.opts.heartbeat);
+        loop {
+            beat.tick().await;
+            if hb_out.send(Message::Text(st.hb.clone().into())).is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! { _ = writer => {}, _ = reader => {}, _ = heart => {} }
     // Requests carried by this connection get no answer now: say so at once
     // (a replaced one too, not after the 120 s timeout).
     let mut hub = st.hub.lock().unwrap();

@@ -4,7 +4,7 @@
 //! clipboard and notify hooks record to a temp dir instead of acting.
 use super::agent::{self, Agent};
 use super::answer::{self, rewrite_local_url, PortMap};
-use super::daemon::{self, DialError, Pidlock, Session, Transport};
+use super::daemon::{self, DialError, Liveness, Pidlock, Session, Transport};
 use super::policy::{self, allowed_path};
 use super::ports::{listeners, listening_ports};
 use super::protocol::*;
@@ -428,6 +428,10 @@ struct Rig {
 
 /// An agent on an ephemeral port with its secret and socket in a temp dir.
 async fn agent_rig() -> Rig {
+    agent_rig_beating(Duration::from_millis(HEARTBEAT_MS)).await
+}
+
+async fn agent_rig_beating(heartbeat: Duration) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("secret");
     std::fs::write(&secret, format!("{SECRET}\n")).unwrap();
@@ -440,6 +444,7 @@ async fn agent_rig() -> Rig {
         secret,
         pidfile: Some(dir.path().join("agent.pid")),
         ports: Some(Arc::new(move || p2.lock().unwrap().clone())),
+        heartbeat,
     };
     let a = Agent::bind(opts).await.unwrap();
     let addr = a.local_addr();
@@ -821,6 +826,78 @@ async fn nonsense_on_the_socket_is_answered_not_fatal() {
     assert!(cli.hint.as_deref().unwrap().contains("ptxp attach"));
 }
 
+// ── liveness ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn heartbeats_round_trip_and_nothing_else_reads_as_one() {
+    assert_eq!(parse_heartbeat(&heartbeat("3f1c")).as_deref(), Some("3f1c"));
+    assert_eq!(parse_heartbeat(&heartbeat("")).as_deref(), Some(""));
+    for other in ["[3000,5173]", "[]", r#"{"id":1,"op":"info"}"#, r#"{"hb":1}"#, "hb"] {
+        assert_eq!(parse_heartbeat(other), None, "{other}");
+    }
+}
+
+#[tokio::test]
+async fn the_agent_beats_on_ports_and_at_once_on_link() {
+    let rig = agent_rig_beating(Duration::from_millis(60)).await;
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let t = transport(rig.addr, SECRET);
+    let first_text = |mut ws: daemon::Ws, skip_ports: bool| async move {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await.expect("a message in time") {
+                Some(Ok(Message::Text(m))) if skip_ports && m.starts_with('[') => continue,
+                Some(Ok(Message::Text(m))) => return m.to_string(),
+                Some(Ok(_)) => continue,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let ports = s.dial(&t, "/ports").await.ok().unwrap();
+    assert!(parse_heartbeat(&first_text(ports, true).await).is_some());
+    let t0 = std::time::Instant::now();
+    let link = s.dial(&t, "/link").await.ok().unwrap();
+    assert!(parse_heartbeat(&first_text(link, false).await).is_some());
+    assert!(t0.elapsed() < Duration::from_millis(50), "the first /link beat is immediate");
+}
+
+/// The preview edge after a box restart: it still answers pings, but the
+/// agent behind it is gone. The heartbeat running out is what redials.
+#[tokio::test]
+async fn a_box_gone_behind_a_live_edge_is_redialled() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let d2 = dials.clone();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            let n = d2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                let _ = ws.send(Message::Text("[]".into())).await;
+                // Later connections never beat: dead from their start, since
+                // this agent is known to.
+                if n == 0 {
+                    let _ = ws.send(Message::Text(heartbeat("boot-1").into())).await;
+                }
+                // Reading answers pings: the edge stays "alive" forever.
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    });
+    let live = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(30), heartbeat: Duration::from_millis(250) };
+    let s = Session::with_liveness("test", Arc::new(LinkPolicy::default), PathBuf::from("/"), false, live);
+    s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
+    let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
+    let t0 = std::time::Instant::now();
+    while dials.load(std::sync::atomic::Ordering::SeqCst) < 3 && t0.elapsed() < Duration::from_secs(4) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ch.iter().for_each(|c| c.abort());
+    assert!(dials.load(std::sync::atomic::Ordering::SeqCst) >= 3, "a silent connection was never redialled: {} dials", dials.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+
 // ── the daemon's process and the box script ──────────────────────────────────
 
 #[test]
@@ -903,4 +980,134 @@ async fn real_proc_ports_and_specific_addresses() {
     let (_tx, mut rx) = ws.split();
     let m = tokio::time::timeout(Duration::from_secs(5), rx.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(m.into_data().as_ref(), b"eth0");
+}
+
+// ── terminals over the link ──────────────────────────────────────────────────
+
+/// Output of a terminal until it closes: (text, close code).
+async fn drain_term(mut ws: ptxp_api::ws::Ws) -> (String, u16) {
+    let mut out = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("the terminal answers in time") {
+            Some(Ok(Message::Binary(b))) => out.extend_from_slice(&b),
+            Some(Ok(Message::Text(t))) => out.extend_from_slice(t.as_bytes()),
+            Some(Ok(Message::Close(f))) => return (String::from_utf8_lossy(&out).into_owned(), f.map(|f| u16::from(f.code)).unwrap_or(1005)),
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => return (String::from_utf8_lossy(&out).into_owned(), 1006),
+        }
+    }
+}
+
+async fn term_rig(rig: &Rig, transport_up: bool) -> (Arc<Session>, ptxp_api::ws::LinkTerm, tempfile::TempDir, tokio::task::JoinHandle<()>) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(Path::new("/"), LinkPolicy::default());
+    if transport_up {
+        s.set_transport(Some(transport(rig.addr, SECRET)));
+    }
+    let path = dir.path().join("link-main.term");
+    let (l, _token, ep) = super::term::bind(&path).await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let t: ptxp_api::ws::LinkTerm = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let s2 = s.clone();
+    let h = tokio::spawn(async move {
+        let _ep = ep;
+        super::term::serve(s2, l, _token).await
+    });
+    (s, t, dir, h)
+}
+
+async fn open_term(t: &ptxp_api::ws::LinkTerm, bearer: &str, q: &str) -> Result<ptxp_api::ws::Ws, ptxp_api::ApiError> {
+    let auth = format!("Bearer {bearer}");
+    ptxp_api::ws::connect(&format!("ws://127.0.0.1:{}/pty?{q}", t.port), &[("authorization", auth.as_str())], Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn a_terminal_over_the_link_is_a_sized_shell_that_closes_1000() {
+    let rig = agent_rig().await;
+    let (_s, t, _dir, h) = term_rig(&rig, true).await;
+    let mut ws = open_term(&t, &t.token, "cols=100&rows=30").await.unwrap();
+    ws.send(Message::Text("stty size; echo \"hi-$((1+1)) $HOME\"; exit\n".into())).await.unwrap();
+    let (out, code) = drain_term(ws).await;
+    assert!(out.contains("30 100"), "{out:?}");
+    // A login environment of its own (the passwd home), nothing of the agent's.
+    assert!(out.contains("hi-2 /"), "{out:?}");
+    assert_eq!(code, 1000);
+    h.abort();
+}
+
+#[tokio::test]
+async fn a_terminal_needs_the_bearer_and_a_link() {
+    let rig = agent_rig().await;
+    let (_s, t, _dir, h) = term_rig(&rig, true).await;
+    assert_eq!(open_term(&t, "wrong", "").await.unwrap_err().status(), Some(401));
+    assert_eq!(open_term(&t, &format!("{}x", t.token), "").await.unwrap_err().status(), Some(401));
+    h.abort();
+    // No transport yet: refused within the wait, so attach takes /terminal.
+    let (_s, t, _dir, h) = term_rig(&rig, false).await;
+    let t0 = std::time::Instant::now();
+    assert_eq!(open_term(&t, &t.token, "").await.unwrap_err().status(), Some(503));
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    h.abort();
+}
+
+#[tokio::test]
+async fn a_dropped_terminal_hangs_up_its_shell() {
+    let rig = agent_rig().await;
+    let (_s, t, dir, h) = term_rig(&rig, true).await;
+    let pidf = dir.path().join("shell.pid");
+    let mut ws = open_term(&t, &t.token, "").await.unwrap();
+    ws.send(Message::Text(format!("echo $$ > {}; exec sleep 60\n", pidf.display()).into())).await.unwrap();
+    let mut pid = None;
+    for _ in 0..200 {
+        if let Some(p) = std::fs::read_to_string(&pidf).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+            pid = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid = pid.expect("the shell ran");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(ws);
+    let mut gone = false;
+    for _ in 0..300 {
+        // SAFETY: probe only.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gone, "the shell outlived its connection");
+    h.abort();
+}
+
+/// After a box restart the edge answers the upgrade itself and closes with
+/// 1011: those connections are failures, and the link is prepared again.
+#[tokio::test]
+async fn an_edge_that_answers_for_a_gone_agent_gets_the_link_prepared_again() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                let _ = ws.close(Some(CloseFrame { code: CloseCode::Error, reason: "upstream error".into() })).await;
+            });
+        }
+    });
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
+    let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
+    let mut rx_gone = false;
+    for _ in 0..300 {
+        if tokio::time::timeout(Duration::from_millis(1), s.current()).await.is_err() {
+            rx_gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ch.iter().for_each(|c| c.abort());
+    assert!(rx_gone, "the transport was never invalidated");
 }

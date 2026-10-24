@@ -21,6 +21,20 @@ working without noticing the switch: same agents and logins, same files, same
 terminal feel, `localhost` links that work, and access to their own computer
 from the box. Then they scale it: fork, resize, run 30 boxes on one identity.
 
+## v1 scope
+
+v1 is what works cleanly on Platinum as it is today; everything that needs an
+unshipped platform change is v1.1, behind a switch that turns on by itself when
+the platform has it.
+
+| v1 | v1.1 |
+|---|---|
+| R1 R2 R3 R12 R17 R19 R20 R22 R23 R25 R26 R28 in full; R4 home shared (private mounts ≈ 1 s); R5 fork/scale; R8 R9 R10 R11 (web without Metrics); R13 E2E + kortix parity; R15 budgets measured; R16 events + `ptxp bench --suite quick`; R18 resize = fast restart with sessions restored | R27 shared `/work` (needs node share for the org: on automatically when `/v1/volumes/limits` says `node_share: true`); R18 live resize and R24 autopilot (need `feat/live-resize` deployed); R21 swarm suite; the scheduled hill-climb loop; web Metrics; the 10k primitive (`shared-fs-10k.md`) |
+
+v1 is done when: the live E2E suite is green, `devflow-kortix.sh` passes every
+check for suna, platinum and company on a box migrated with their dev-lane
+secrets, and `ptxp` is installed on the author's computer.
+
 ## State model
 
 Volumes are the source of truth; compute is disposable. The user works in
@@ -87,6 +101,7 @@ the fastest one within 1.5× of local, recorded here with its numbers.
 | R25 | **One PTXP skill, everywhere, with perfect context.** The skill is installed wherever each agent discovers skills (Claude Code, Codex, opencode, pi, the cross-agent `.agents/skills`, global and per-repo), and it is resource aware: it tells the agent the box it runs on, its size and load, the other boxes, and when to fork or scale instead of overloading | see "The skill" |
 | R26 | **Start where you are.** `ptxp` run inside a project directory makes that repo the first one moved and the first window's working directory, and the box can read that directory over the link from the start | `cd ~/Projects/kortix/suna && ptxp` → the first box window opens in `/work/kortix/suna` |
 | R27 | **One shared workspace.** `/work` is a shared volume every box mounts: all sessions work on the same repos and worktrees at once, across boxes and nodes, without copying code | a worktree created in one session is usable in another box's session immediately; git stays consistent under the swarm benchmark |
+| R28 | **Fat machines, charged only for use.** Boxes are big by default (the tier's maximum, today 16 vCPU / 32 GiB), billed per second only while running; idle boxes shrink (live resize) and sleep; `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
 | R17 | **Login and configuration are perfect.** `ptxp login` signs into the user's account in the browser (loopback flow, org choice, `--no-browser` paste fallback), `--api-url` / `--lane dev|staging|prod` / profiles, `ptxp whoami`, `ptxp logout`, `ptxp config`; shares `~/.config/platinum` with `pt`; onboarding starts with login when needed | a fresh computer → `ptxp` → signed in and onboarded without reading docs; switching lanes works |
 
 ## Performance budget
@@ -188,7 +203,9 @@ ublk update-size (newer host kernel) + a CH patch.
 
 **Fork.** Disk-only: commit the source (≤ 120 s wait), copy the head's
 metadata (blocks shared, sub-second), cold boot anywhere in the region
-(measured 12.8 s). Carried with `fix/root-fork-carries-mounts`: mounts,
+(measured 12.8 s). `ptxp fork` does it from the parts (commit, volume fork,
+create with the box metadata and the source's home) until the API's fork
+keeps the caller's metadata (Known issues). Carried with `fix/root-fork-carries-mounts`: mounts,
 metadata, name; never env vars or network policy. Memory-warm forks of
 root-volume boxes are not possible (and any mount, even the home, forces a
 cold boot even from a stateful template); deferred (4–6 weeks, high risk).
@@ -363,6 +380,23 @@ Large homes and many repos move in the background after the box is usable:
 the box opens first (logins, settings, the current repo), the rest streams in
 with a progress line in `ptxp status`.
 
+## Credential discovery
+
+The migration prompt discovers credentials instead of trusting a list (sweep:
+auth files under config dirs, provider CLIs, Keychain items the user's tools
+read, exported variables, ssh/gpg keys, git credential helpers, each repo's
+env needs, agent and MCP configs, password-manager usage), shows them as one
+table (name, kind, source, destination, production-grade), and proves each on
+the box (`gh auth status`, `aws sts get-caller-identity`, `dotenvx get` exit
+code, `ssh -T`, …). ptxp provides the tools:
+
+| Command | Does |
+|---|---|
+| `ptxp move-file <path>` | copies one file from this home to the same path on the home volume, 0600, treated as a credential |
+| `ptxp move-secret --keychain <service> [--account a]` | reads the Keychain item in-process and stores it at `~/.pt/secrets/keychain/<service>[@<account>]` (0600); on the box `/usr/local/bin/security` answers `find-generic-password -s <service> [-a a] -w` from it (exit 44 when absent, like macOS), so scripts work unchanged |
+| `ptxp move-secret --env <NAME>` | reads the variable from the user's login shell in-process (`$SHELL -lic`), stores it in `~/.pt/secrets/env/<NAME>` (0600); box login shells export every stored variable |
+| `ptxp move-secret --list` | names and sources of moved secrets (never values); `--rm <name>` removes one |
+
 ## Secrets in repositories
 
 The author's decision (2026-10-24): everything moves, for a flawless switch,
@@ -447,6 +481,34 @@ and comparable; `--real` runs Claude Code or Codex on a given task file for
 true end-to-end numbers. Results are events and reports like every other bench,
 so the hill-climb loop tracks them per lane.
 
+## Size and cost
+
+Platinum bills vCPU-seconds and GiB-seconds of RAM while a box runs (sampled
+every 60 s), disk and volumes per GiB-hour; a stopped box pays storage only
+(docs/billing.md). Effective rates from the author's org usage (2026-10):
+≈ $0.032 per vCPU-hour, ≈ $0.011 per GiB-hour of RAM: a 16c/32g box ≈ $0.86
+per running hour, 8c/16g ≈ $0.43.
+
+- **Default size:** the largest the org's tier allows for one box (t3 and up:
+  16c/32g; t2 8c/16g; lower tiers their cap), so builds, `tsc` and agents never
+  wait on the machine. `--cpu/--ram` override; `ptxp.toml` sets a personal default.
+- **Pay for use:** autopilot keeps the floor small and the ceiling fat once live
+  resize ships (boot 4c/8g with headroom to the tier max, grow on pressure,
+  shrink when idle); until then the box runs at its size and stops after the
+  idle window (`auto_stop_minutes`, default 30 for extra boxes, 60 for `main`).
+  Platinum bills allocation, not utilisation: shrinking idle boxes is what makes
+  the bill follow real use.
+- **`ptxp usage`:** this period's spend (total, compute, RAM, disk, volumes,
+  other), per box (`/v1/billing/usage?group=sandbox`), per day or hour
+  (`?series=day|hour`), volumes (`/v1/billing/volumes`), the run rate of the
+  boxes running now, a projection for the month, the tier and its box cap
+  (`/v1/billing/tier`, owner/admin), credits and limits (`/v1/billing/account`,
+  `/v1/billing/limits`). `--since`, `--box`, `-o json`. Every number comes from
+  the API; ptxp never estimates a charge it can read.
+- **Guard rails:** `ptxp scale N` shows the hourly run rate of the N boxes
+  before creating them; a spend limit set with `pt billing limits` is respected
+  and shown.
+
 ## Login and configuration
 
 - `ptxp login`: the `pt login` loopback flow (packages/cli/src/commands/login.ts:
@@ -510,11 +572,13 @@ so the hill-climb loop tracks them per lane.
 | Issue | Status |
 |---|---|
 | A root-volume box created with env vars fails to boot (`inject boot environment … not a regular file`) | host fix on `fix/root-volume-boot-env`; boxes set no env at create |
-| A root-volume fork dropped the home mount and metadata | API fix on `fix/root-fork-carries-mounts`; the client re-attaches and renames |
+| A root-volume fork dropped the home mount and metadata | API fix on `fix/root-fork-carries-mounts`; `forkRootVolumeSandbox` still builds the new box's metadata as `{forkedFrom}` only and ignores the caller's (and PATCH takes only `name`), so `ptxp fork` forks from the parts: commit the source's root volume → `POST /v1/volumes/<root>/fork {at: <commit>}` → one create with the metadata, the name and the source's home |
+| The preview edge keeps a link WebSocket open (and answers its pings) after the box behind it restarts | the agent sends an app-level heartbeat (`{"hb":"<boot id>"}` every 15 s on `/ports` and `/link`); the daemon redials after 45 s without one; `ptxp resize` restarts the daemon right after a cold restart |
 | Ubuntu's `ubuntu` user held uid 1000 | fixed: image removes it; box setup creates `dev` if missing |
 | Files written through the volume API are root-owned | fixed: box setup chowns the home to dev |
 | Staging repo state through the home volume is invisible to a running private mount | fixed: a fresh read-only mount is attached for the copy |
 | Node share is off for the org in production | needs the author's go-ahead |
+| `ptxp plan` run in `~/Projects/kortix` reports "0 repos in ~/Projects" (Rust build, 2026-10-24) | must start from the current directory (R26) and find suna, platinum, company |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 
 ## Measured (platinum.dev, box 4c/8g, eu-west)
@@ -529,6 +593,9 @@ so the hill-climb loop tracks them per lane.
 | Scale 3 (parallel) | 14.2 s |
 | Resize 4c/8g → 8c/16g (stop, resize, start) | 5.9 s |
 | Home write on one box → visible on another (private mounts) | 8.5 s |
+| New window → prompt, running box (link terminal · `/terminal`) | 0.4–0.6 s · ~0.5–0.9 s; the first window of a new box 0.66 s once box setup prebuilds zsh's completion dump (2.1 s before: 0.56 s dump, cold page cache, and a box listing before the WebSocket) |
+| Keystroke echo p50, zsh with plugins (link · `/terminal`), region RTT 31 ms from Berlin | 38 ms · 42–44 ms; zsh's plugins cost 3 ms of it (measured on the box) |
+| Keystroke echo p90 | ~100–120 ms on either path: the Wi-Fi of the measuring Mac (ICMP to the host: p50 31 ms, p90 101 ms) |
 
 ## Objects
 
@@ -675,8 +742,27 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   is required on every link-agent request; on the box, only local processes
   reach the unix socket (0600, dev).
 - `ptxp attach` starts the daemon (one per box, pidfile in
-  `~/.config/platinum/link-<box>.pid`) when it is not running. It starts the
-  link agent on the box when it is not answering.
+  `~/.config/platinum/link-<box>.pid`) when it is not running, and onboarding
+  starts it at the end. It starts the link agent on the box when it is not
+  answering.
+- **Terminals over the link.** The agent serves `/pty?cols=&rows=` (a shell
+  on a fresh PTY as dev, same contract as `/terminal`); the daemon serves it
+  on `ws://127.0.0.1:<port>/pty` with a bearer from the 0600
+  `~/.config/platinum/link-<box>.term`, dialling the agent before it answers
+  the upgrade and refusing it unless the box's shell sent data first.
+  `ptxp attach` tries it first; `/terminal` joins the race after 400 ms and
+  the first open socket wins (`PT_LINK_TERM=0` skips the link): one hop
+  shorter, with neither the API edge nor the API relaying keystrokes, and a
+  stale link costs at most the head start.
+- **Liveness.** The agent sends `{"hb":"<boot id>"}` every 15 s on `/ports`
+  and `/link`; no heartbeat for 45 s (pings alone are not enough: the edge
+  answers them for a box that restarted) and the daemon redials; a
+  connection the edge opens and closes (1011 "upstream error") without a
+  word from the agent counts as a failure, and two prepare the link again.
+  `ptxp resize`, `up`, `save` (first) and `restore` restart a running daemon,
+  and a daemon whose sandbox is gone follows the box's name to its new one.
+- **Events:** `link.prepare` (phases `agent`, `preview`) per prepare,
+  `port.forward` (attrs `port`, `remapped`) per port bound here.
 
 ## Web
 

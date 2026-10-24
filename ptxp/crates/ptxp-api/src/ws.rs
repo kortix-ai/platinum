@@ -49,6 +49,30 @@ pub async fn connect_authed(client: &Client, url: &str, headers: &[(&str, &str)]
     connect(url, &all, timeout).await
 }
 
+/// Where the link daemon serves terminals for one box (`paths::link_term`):
+/// a port on 127.0.0.1 and the bearer it wants. The file is 0600.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LinkTerm {
+    pub port: u16,
+    pub token: String,
+}
+
+impl LinkTerm {
+    pub fn read(box_name: &str) -> Option<LinkTerm> {
+        serde_json::from_slice(&std::fs::read(super::paths::link_term(box_name)).ok()?).ok()
+    }
+}
+
+/// A terminal on `box_name` through its link, when the daemon serves one:
+/// the same bytes as `/terminal`, without the API edge in between. None on
+/// any failure (no daemon, an older box agent, the box asleep): the caller
+/// takes the platform's terminal.
+pub async fn connect_link_term(box_name: &str, cols: u16, rows: u16, timeout: Duration) -> Option<Ws> {
+    let t = LinkTerm::read(box_name)?;
+    let bearer = format!("Bearer {}", t.token);
+    connect(&format!("ws://127.0.0.1:{}/pty?cols={cols}&rows={rows}", t.port), &[("authorization", bearer.as_str())], timeout).await.ok()
+}
+
 fn upgrade_error(w: &str, e: tungstenite::Error) -> ApiError {
     match e {
         tungstenite::Error::Http(res) => {

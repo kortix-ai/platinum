@@ -175,7 +175,8 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
             // Sandbox names are unique: the new box boots under a temporary
             // one (it is `pt.box` = the name already) and takes the name once
             // the old box is gone.
-            let made = boot_on_as(ctx, &b.name, &format!("{}-m{}", spec::sandbox_name(&b.name), ptxp_api::util::rand_hex(2)), size, &json!({ "volume": name }), "machine").await;
+            let tmp = format!("{}-m{}", spec::sandbox_name(&b.name), ptxp_api::util::rand_hex(2));
+            let made = boot_on_as(ctx, &b.name, &tmp, size, &json!({ "volume": name }), &b.home_volume(), "machine").await;
             let nb = match made {
                 Ok(nb) => nb,
                 Err(e) => {
@@ -315,9 +316,9 @@ pub async fn restore(ctx: &Ctx, version: &str, b: Option<DevBox>, sink: &dyn Sin
 }
 
 /// A new box that boots `root` (`{volume}` with or without the delete flag):
-/// the box metadata and the home, like [`boxes::create`].
-pub async fn boot_on(ctx: &Ctx, name: &str, size: spec::Size, root: &Value, from: &str) -> anyhow::Result<DevBox> {
-    boot_on_as(ctx, name, &spec::sandbox_name(name), size, root, from).await
+/// the box metadata and `home`, like [`boxes::create`].
+pub async fn boot_on(ctx: &Ctx, name: &str, size: spec::Size, root: &Value, home: &str, from: &str) -> anyhow::Result<DevBox> {
+    boot_on_as(ctx, name, &spec::sandbox_name(name), size, root, home, from).await
 }
 
 /// `box-<name>` once the sandbox that held the name is gone (deleting is
@@ -334,12 +335,12 @@ async fn rename(ctx: &Ctx, b: &DevBox) {
 }
 
 /// [`boot_on`] under an explicit sandbox name.
-pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::Size, root: &Value, from: &str) -> anyhow::Result<DevBox> {
+pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::Size, root: &Value, home: &str, from: &str) -> anyhow::Result<DevBox> {
     let mut span = ptxp_metrics::span("box.create");
     span.event().box_name = Some(name.to_string());
     span.event().attrs.insert("from".into(), from.into());
     let r = async {
-        let home = spec::home_volume();
+        let home = home.to_string();
         let mut body = boxes::create_body(name, size, &home, ctx.region());
         body["root_volume"] = root.clone();
         body["name"] = Value::from(sandbox_name);
@@ -373,7 +374,7 @@ pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::S
 /// A box booted from a fork of `volume` at `at` (a tag or commit): the
 /// volume fork is metadata only, then a cold boot. The fork is deleted again
 /// when the create fails (it counts toward the volume quota until a box owns it).
-pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec::Size, from: &str) -> anyhow::Result<DevBox> {
+pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec::Size, home: &str, from: &str) -> anyhow::Result<DevBox> {
     let fork_name = format!("root-box-{}-{}", name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect::<String>(), ptxp_api::util::rand_hex(3));
     let f: Value = ctx
         .client
@@ -384,7 +385,7 @@ pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec
         .send()
         .await?;
     let id = f.get("id").and_then(|x| x.as_str()).unwrap_or(&fork_name).to_string();
-    match boot_on(ctx, name, size, &json!({ "volume": id, "delete_with_sandbox": true }), from).await {
+    match boot_on(ctx, name, size, &json!({ "volume": id, "delete_with_sandbox": true }), home, from).await {
         Ok(b) => Ok(b),
         Err(e) => {
             let _ = ctx.client.delete(format!("/v1/volumes/{}", volume_segment(&id).unwrap_or(&id))).send_unit().await;
@@ -399,7 +400,30 @@ pub async fn create_from_reference(ctx: &Ctx, name: &str, size: spec::Size) -> a
     if !m.versions.iter().any(|v| v.current) {
         return Ok(None);
     }
-    Ok(Some(boot_from(ctx, &m.volume, REF, name, size, "reference").await?))
+    Ok(Some(boot_from(ctx, &m.volume, REF, name, size, &spec::home_volume(), "reference").await?))
+}
+
+/// `ptxp fork`: the source's disk committed, forked at that commit, and a
+/// box booted on the fork with the box metadata, its name and the source's
+/// home in the one create. The API's own root-volume fork (`POST /:id/fork`)
+/// drops the caller's metadata and name (Known issues): a fork without
+/// `pt.home` would resolve to the org's default home.
+pub async fn fork_box(ctx: &Ctx, src: &DevBox, name: &str) -> anyhow::Result<DevBox> {
+    let mut span = ptxp_metrics::span("box.fork");
+    span.event().box_name = Some(name.to_string());
+    span.event().attrs.insert("from".into(), src.id.clone().into());
+    let r = async {
+        let root = root_volume(ctx, src).await?.ok_or_else(|| CliError::new(format!("{} has no root volume to fork", src.name)))?;
+        let at = commit_head(ctx, volume_segment(&root)?, src).await?;
+        span.phase("commit");
+        let size = spec::Size { cpu: src.cpu.max(1), ram_mb: src.ram_mb.max(1024), disk_gb: src.disk_gb.max(1) };
+        let b = boot_from(ctx, &root, &at, name, size, &src.home_volume(), "fork").await?;
+        span.phase("boot");
+        span.event().sandbox_id = Some(b.id.clone());
+        anyhow::Ok(b)
+    }
+    .await;
+    span.result(r)
 }
 
 #[cfg(test)]
