@@ -1,0 +1,3 @@
+-- Metadata records sandboxes_deleted_at_idx; the hot-table index is
+-- built CONCURRENTLY outside this transaction by
+-- migrations/2026-10-24-sandboxes-deleted-at-index.sql.
