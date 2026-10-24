@@ -761,7 +761,7 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         tb.ok(Some(&format!("{} · {}", b.size_label(), b.region.as_deref().unwrap_or(""))));
         ph.add("boot box", tb.ms(), None);
         let ts = ui.task("Box setup");
-        let rep = if fresh { setup::setup_new_box(ctx, &b, &ts).await } else { setup::setup_box(ctx, &b, &ts).await }.inspect_err(|e| ts.fail(&short(e)))?;
+        let rep = if fresh { setup::setup_new_box(ctx, &b, &ts, true).await } else { setup::setup_box_with(ctx, &b, &ts, true).await }.inspect_err(|e| ts.fail(&short(e)))?;
         ts.ok(Some(&format!("{} · ptxp {}", rep.arch, if rep.binary_current { "current" } else { "installed" })));
         ph.add("box setup", ts.ms(), None);
         // The CLIs of moved logins the image does not carry: in the background.
@@ -802,10 +802,13 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
     keyed?;
     let (b, repos) = bx?;
 
-    // What was uploaded after the box mounted the home: visible, and dev's.
+    // What was uploaded after the box mounted the home: visible, and dev's;
+    // then the Codex/pi pointer blocks, written into the user's files now
+    // that they are there (box setup held them back: skill_box::HOME_PENDING).
     let to = ui.task("Your home on the box");
     setup::pull_home(ctx, &b).await;
-    let _ = ptxp_api::exec::exec(ctx, &b, &crate::image::own_uploaded_script(), Duration::from_secs(80)).await;
+    let script = format!("{}\n{}", crate::image::own_uploaded_script(), crate::skill_box::release_script());
+    let _ = ptxp_api::exec::exec(ctx, &b, &script, Duration::from_secs(80)).await;
     to.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
     ph.add("own home", to.ms(), None);
 

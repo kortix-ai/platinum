@@ -145,6 +145,13 @@ When `$PT_BOX` is set, this session runs on a PTXP box (Platinum). `~/.pt/contex
 <!-- <<< ptxp <<< -->
 ```
 
+The block is written only into a home that has arrived. During onboarding the
+box boots while the home uploads, and a box's write to a file the upload also
+sends wins when its private mount commits: a block written into a Codex or pi
+file not yet uploaded would replace the user's file. So box setup holds the
+blocks back for onboarding (`/run/pt-experience/home-pending`), and onboarding
+writes them (`ptxp skill install` on the box) after the home is pulled.
+
 Rejected:
 
 - A `` !`cat ~/.pt/context.md` `` line in the skill body. It works in Claude Code
