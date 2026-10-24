@@ -1,0 +1,180 @@
+{
+  "bundle": {
+    "bytes": 320992,
+    "lossless_members_verified": 20,
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-discrete-load-qualification.tar.gz",
+    "sha256": "720a94dc4b2b9a6b1f419594c94469f7e07ad4edc6c3a0016478c7ec8bd53d47",
+    "uncompressed_member_bytes": 2319791
+  },
+  "classification": "measurement_correctness_repair",
+  "members": [
+    {
+      "archive_path": "captured/before/report.json",
+      "bytes": 917423,
+      "sha256": "8fe21e4f8b5a5f9720acdff87db08f9cd55569393a1e2b6f285574b734ef130d"
+    },
+    {
+      "archive_path": "captured/before/loadlab_metrics.py",
+      "bytes": 41438,
+      "sha256": "fbe2fad8475505f392fba94260630f8ddfb5488e8aa52b2fea0f5aac059b50bf"
+    },
+    {
+      "archive_path": "captured/before/producer-smoke.json",
+      "bytes": 24363,
+      "sha256": "62f2ec02058eb285cf2fd4289a55c4cfab246019964e80a6b13722567ff6820d"
+    },
+    {
+      "archive_path": "captured/after/report.json",
+      "bytes": 917825,
+      "sha256": "ee414451d93df321c4892dc37e6305e94794b61fbaa016dbbad5ea29eddbe653"
+    },
+    {
+      "archive_path": "captured/after/loadlab_metrics.py",
+      "bytes": 41744,
+      "sha256": "94c00d5ee4fd75090e6cc47752c265480325e2128a4ccaa6b6e794ac60cd96c4"
+    },
+    {
+      "archive_path": "captured/after/producer-smoke.json",
+      "bytes": 23182,
+      "sha256": "41fa73ce67e626f8fddbeb6b76f4135236b6cf37fde07ea3d20b9456e90a9b4e"
+    },
+    {
+      "archive_path": "captured/probe.py",
+      "bytes": 2622,
+      "sha256": "c97269d2c71081781fa069f49bbd98975013211f7de905535960d515679eb87e"
+    },
+    {
+      "archive_path": "captured/producer_smoke.py",
+      "bytes": 6624,
+      "sha256": "0d5f6504fb426ff9157baa1b31afd5476529945b83432da9c1d08b8d4906a7c2"
+    },
+    {
+      "archive_path": "integrated/command.json",
+      "bytes": 1216,
+      "sha256": "24679a7de9c8ff01336fecb490ef74266632fd83fcedecdc0a36867363c27655"
+    },
+    {
+      "archive_path": "integrated/verification.json",
+      "bytes": 1935,
+      "sha256": "1cc4a309fc75b189b237eef8c66d7b7fb1847d35ac89aec77ad0f9583ae5ea8c"
+    },
+    {
+      "archive_path": "integrated/reproduce.py",
+      "bytes": 1839,
+      "sha256": "1fa99af361bfe8c154ef667aefeace9ff79a6ecc6c51027fff37750e425f9f7f"
+    },
+    {
+      "archive_path": "integrated/before-replay.json",
+      "bytes": 699,
+      "sha256": "d5f48cdb168eda3d796a4e3573409277ba887db01f8fd95ab190113bc1086e60"
+    },
+    {
+      "archive_path": "integrated/after-replay.json",
+      "bytes": 701,
+      "sha256": "077e201bd8bdeb82f4a6bf6144d24682c7786fc71d0db663d03a494976dac9d3"
+    },
+    {
+      "archive_path": "integrated/parent/producer-smoke.json",
+      "bytes": 23508,
+      "sha256": "b044e10e74ea9d0414b6047202442b9ee9c7a6f446bf60efd7a163fa5cdf050f"
+    },
+    {
+      "archive_path": "source/verify/giga/benchmark_inventory.py",
+      "bytes": 50381,
+      "sha256": "5f5c5d050d68b95e4ca4e61dd8b66a3effce827823e1466df160f10453f1bbb6"
+    },
+    {
+      "archive_path": "source/verify/giga/core.py",
+      "bytes": 20170,
+      "sha256": "6116c0f43e7a0db25667be6967b04642b2264e1711ca1ca6b6f93878ac1d8674"
+    },
+    {
+      "archive_path": "source/verify/giga/dynamic_cases.py",
+      "bytes": 64249,
+      "sha256": "277a6a50a265307742ac3c526bfd2c7f694073e0c6b123ed0760b93793e6dbaf"
+    },
+    {
+      "archive_path": "source/verify/giga/loadlab_engine.py",
+      "bytes": 119216,
+      "sha256": "7f4ad461d2035a801e038a2351027fd97b53874edac5079db41dca6dad51c32d"
+    },
+    {
+      "archive_path": "source/verify/giga/test_benchmark_native_proof.py",
+      "bytes": 18912,
+      "sha256": "7388c49547d82c83c9fcc8b0bf9ccbb2d980348987bc91677b9b32873ee3f5a1"
+    },
+    {
+      "archive_path": "source/verify/giga/loadlab_metrics.py",
+      "bytes": 41744,
+      "sha256": "94c00d5ee4fd75090e6cc47752c265480325e2128a4ccaa6b6e794ac60cd96c4"
+    }
+  ],
+  "qualification": {
+    "baseline_commit": "061c50b346d177d0c58c2c066079e8a33285f95d",
+    "counterexamples": {
+      "boolean_cleanup_qualified_case_credit_after": [
+        0,
+        0
+      ],
+      "boolean_cleanup_qualified_case_credit_before": [
+        549,
+        549
+      ],
+      "fractional_primary_verified_after": [
+        false,
+        false,
+        false,
+        false
+      ],
+      "fractional_primary_verified_before": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "flow_contract": {
+      "command": [
+        "bun",
+        "--no-env-file",
+        "run",
+        "test:flows"
+      ],
+      "observed_stdout": "$ bun tests/test.ts validate\nflow contract: 32 journeys, 43 suites, 20 explicit gaps\n",
+      "result": "success"
+    },
+    "full_owning_suite": {
+      "command": [
+        "env",
+        "PYTHONPATH=verify/giga",
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "verify/giga",
+        "-p",
+        "test_*.py"
+      ],
+      "evidence": "Observed host completion bg_650; ephemeral process log expired before archival. This is a structured observed receipt, not a fabricated raw stdout.",
+      "result": "OK",
+      "test_seconds": 169.165,
+      "tests": 459,
+      "wall_seconds": 169.72
+    },
+    "integrated_fix_commit": "94fc330c9",
+    "parent_socket_producer_smoke": {
+      "actual_integer_progress_verified": true,
+      "fractional_mutation_verified": false,
+      "full_bank_complete": false,
+      "integer_zero_cleanup_verified": true,
+      "measured_zero_verified": false,
+      "scenario_runs": 52,
+      "threads_joined": true
+    },
+    "scope": "Measurement reliability repair. Direct synthetic reducer/inventory counterexamples and actual ScenarioGen/Tap/Run scalar progress plus real core.Ctx sockets and OwnedFixture cleanup against a local synthetic endpoint. Not native Platinum guest/fleet/live bank qualification, load-capacity proof or performance WIN. No timing score or frozen-C8 rescore.",
+    "worker_fix_commit": "50b421a57"
+  },
+  "reproduction": "Extract archive; run integrated/reproduce.py REPO captured/before/loadlab_metrics.py BEFORE_OUT.json and captured/after/loadlab_metrics.py AFTER_OUT.json against the recorded source; the original captured probe has a historical machine-local path. Synthetic counterexamples and local producer sockets only; zero full-bank or performance credit.",
+  "schema": 1
+}

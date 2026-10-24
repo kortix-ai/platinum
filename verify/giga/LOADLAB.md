@@ -262,6 +262,12 @@ byte mismatches.
 
 Achieved-load progress uses distinct actual checkpoint timestamps. An increment
 visible only between duplicate timestamps cannot prove progress over time.
+Discrete primary progress counters (`response_2xx`, `verified_file_roundtrips`,
+`completed`, `ops`) must be native nonnegative integers at every checkpoint.
+Boolean, fractional, negative, missing and nonfinite values are unavailable,
+not measured zero or achieved work. A valid measured zero stays visible but
+cannot prove load. Finite fractional timestamps and continuous measurements keep
+their existing validation.
 Long-running worker plateaus remain recorded; this does not invent per-checkpoint
 throughput requirements or certify continuous physical resource pressure.
 
@@ -585,7 +591,8 @@ or statistically certified WIN is inferred from this scalar.
 
 Cleanup qualification requires explicit list-shaped `left` and `unverified`
 inventories for every recorded `cleanup`/`after_exit` sweep, plus final dynamic
-ownership counts, failure/pending-operation lists and `quarantined: false`.
+ownership counts (native integer zero, never boolean `false` or float `0.0`),
+failure/pending-operation lists and `quarantined: false`.
 Absent or malformed authority never means an empty inventory. A later clean
 sweep cannot erase earlier unqualified proof; both pinned arms need complete
 cleanup authority. Even a faster candidate remains unscored when it is missing.
