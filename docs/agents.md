@@ -99,3 +99,4 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 - [Webhooks](webhooks.md) — `sandbox.created`, `sandbox.state_updated`, and `sandbox.deleted` drive your agent's state machine. Stops arrive as `sandbox.state_updated`; there is no `sandbox.stopped` event.
 - [Snapshots](snapshots.md) — fork is the agent primitive: snapshot plus clone in one call.
 - [Templates](templates.md) — build templates with runtimes for `run_code`.
+
