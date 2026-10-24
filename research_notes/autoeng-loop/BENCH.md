@@ -117,6 +117,17 @@ Development control planes, authenticated smoke and fresh public TLS checks.
 The skipped push-only report is not counted as a passed test. Hosts, web and
 routing are unchanged; no Production promotion or impact is claimed.
 
+Entry twenty-five records native CI fixture and admission integrity, not a
+speedup. Its [release proof](improvement-evidence/2026-10-24-ci-fixture-release.json)
+binds 25 green PR checks with no skips/cancellations and main's 25 green checks
+plus one informational report skip to the exact configured Development CP.
+Fresh canonical-schema billing/ownership checks pass 17/17; 127 CI regressions
+and 24 workflow-transition observations are separately scoped. A retained
+foreign-row control still fails the unchanged global billing verifier.
+Host rollout was not source-required or qualified; the earlier #1926 host-gate
+failure remains preserved. Live QA, Darwin framing and fleet qualification
+remain blocked or unproven; metrics stay empty and frozen C8 is not rescored.
+
 `improvement-evidence/` retains content-hashed raw samples, comparison/fixture
 sources, correctness observations and release receipts. Measured component
 improvements retain raw durations so their p95 can be recomputed;
