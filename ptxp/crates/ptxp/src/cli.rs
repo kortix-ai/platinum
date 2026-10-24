@@ -1,0 +1,579 @@
+//! The command tree (DESIGN.md "Commands"). `ptxp --help` shows it; `agent`,
+//! `ui-demo` and the daemon/hook flags are hidden.
+
+use crate::output::Output;
+use clap::{Args, Parser, Subcommand};
+
+/// Cloud-first development on Platinum boxes that share one home.
+#[derive(Parser, Debug)]
+#[command(name = "ptxp", version, about, long_about = None, disable_help_subcommand = true)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    /// Run onboarding here, without handing it to your coding agent.
+    #[arg(long)]
+    pub no_agent: bool,
+    /// The coding agent that guides onboarding: claude, codex, opencode or pi.
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
+    /// No command: onboarding when you have no box yet, else your boxes.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct Global {
+    /// Output: table for people, json for agents and scripts.
+    #[arg(short = 'o', long, global = true, value_enum, default_value_t = Output::Table)]
+    pub output: Output,
+    /// The profile to use (~/.config/platinum, shared with pt).
+    #[arg(long, global = true, env = "PLATINUM_PROFILE")]
+    pub profile: Option<String>,
+    /// The Platinum API (default https://api.platinum.dev).
+    #[arg(long, global = true, value_name = "URL")]
+    pub api_url: Option<String>,
+    /// A release lane: dev, staging or prod (sets the API and web URLs).
+    #[arg(long, global = true, value_name = "LANE")]
+    pub lane: Option<String>,
+    /// Only results and errors.
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+    /// Never ask; fail where a question would be needed.
+    #[arg(long, global = true)]
+    pub no_input: bool,
+    /// No color, no animation, ASCII glyphs.
+    #[arg(long, global = true)]
+    pub plain: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Your boxes, the home volume and the shell hook.
+    #[command(visible_aliases = ["ls", "list"])]
+    Status,
+    /// What onboarding would do here: kinds, repositories, the box (no side effects).
+    Plan(PlanArgs),
+    /// Create or start a box (a new one boots from your saved machine).
+    #[command(visible_alias = "start")]
+    Up(UpArgs),
+    /// This terminal, on your box (a tmux session that survives a dropped connection).
+    Attach(AttachArgs),
+    /// Terminal sessions running on a box.
+    Tabs { name: Option<String> },
+    /// A new box from an existing one: same home, a copy of its disk (/work).
+    Fork { from: String, to: String },
+    /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
+    Scale {
+        n: u32,
+        /// Copy this box's live disk (default: your saved machine, else main).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Change CPU and RAM: live where the platform can, else a quick stop and start.
+    Resize(ResizeArgs),
+    /// Put a box to sleep (its disk is saved).
+    Stop { name: Option<String> },
+    /// Delete a box and its disk. The home volume is not touched.
+    #[command(visible_alias = "delete")]
+    Rm {
+        name: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Move a local repository (or a folder of them) onto a box, uncommitted work included.
+    Move {
+        path: String,
+        #[arg(long = "box")]
+        box_name: Option<String>,
+        /// Also recreate linked worktrees.
+        #[arg(long)]
+        worktrees: bool,
+    },
+    /// Copy one file from this computer's home to the same path on your home volume (treated as a credential).
+    MoveFile { path: String },
+    /// Run a command on a box as dev (long commands stream).
+    Exec {
+        name: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// What onboarding can move from this computer (reads no values).
+    Scan {
+        #[arg(long, value_name = "DAYS|all|none")]
+        history: Option<String>,
+    },
+    /// Preview the repositories under a folder and what of each would move.
+    Repos {
+        folder: String,
+        #[arg(long)]
+        worktrees: bool,
+    },
+    /// Move this computer onto Platinum: agents, logins and configs to your home, repos onto a box.
+    Onboard(OnboardArgs),
+    /// Hand onboarding to your coding agent (the migration prompt), or --print it.
+    Migrate {
+        /// Print the migration prompt instead.
+        #[arg(long)]
+        print: bool,
+        #[arg(long, value_name = "AGENT")]
+        agent: Option<String>,
+    },
+    /// The shell hook: new terminal windows open on your box.
+    Hook {
+        #[command(subcommand)]
+        action: HookCmd,
+    },
+    /// Link this computer to a box: its ports here, and the box reaching this computer.
+    Link(LinkArgs),
+    /// On a box: reach the computer you are working from.
+    Local {
+        #[command(subcommand)]
+        action: LocalCmd,
+    },
+    /// Your boxes, Desktop, files and metrics on the web.
+    Open,
+    /// The box image: its state, or --rebuild it.
+    Image {
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Check that your box and everything you moved actually work.
+    Doctor { name: Option<String> },
+    /// Keep a box's whole disk as your machine: new boxes and scale start from it.
+    Save {
+        /// Box to save (default main).
+        name: Option<String>,
+        /// The saved versions.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Go back to a saved version (vN): new boxes start from it; the saved box is reset to it.
+    Restore {
+        version: String,
+        /// The box to reset (default: the box your machine runs on).
+        name: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Sign in to Platinum in the browser (shares the pt CLI's login).
+    Login(LoginArgs),
+    /// Sign out: revokes this computer's key and removes it.
+    Logout {
+        /// Also revoke the key your boxes use.
+        #[arg(long)]
+        everywhere: bool,
+    },
+    /// Who you are signed in as.
+    Whoami,
+    /// Settings: get or set api-url, web-url, region, profile, lane.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
+    },
+    /// The ptxp skill for your coding agents.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+    /// Timings this computer recorded: p50/p90/p99 per operation.
+    Metrics(MetricsArgs),
+    /// The standard benchmark suite against Platinum (test boxes only).
+    Bench(BenchArgs),
+    /// This ptxp's version.
+    Version,
+    /// Install the newest ptxp over this one.
+    Update,
+    /// (on a box) the box side of the link.
+    #[command(hide = true)]
+    Agent,
+    /// (on a box) ~/.pt/context.md: this box, the others, the machine, the link.
+    #[command(hide = true)]
+    Context {
+        /// Rewrite it every 20 s (box setup starts this).
+        #[arg(long)]
+        watch: bool,
+    },
+    /// (design) every UI component once.
+    #[command(hide = true)]
+    UiDemo,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct Size {
+    #[arg(long)]
+    pub cpu: Option<u32>,
+    /// RAM in MiB, or with a unit: 16g.
+    #[arg(long, value_parser = parse_ram)]
+    pub ram: Option<u32>,
+    /// Disk in GiB.
+    #[arg(long)]
+    pub disk: Option<u32>,
+}
+
+#[derive(Args, Debug)]
+pub struct UpArgs {
+    /// Box name (default main).
+    pub name: Option<String>,
+    #[command(flatten)]
+    pub size: Size,
+    /// A new box from the image, not from your saved machine.
+    #[arg(long)]
+    pub fresh: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AttachArgs {
+    /// Box name (default $PT_BOX, else main).
+    pub name: Option<String>,
+    /// Reattach this tab (see ptxp tabs).
+    #[arg(long)]
+    pub tab: Option<String>,
+    /// Leave the session running when this window closes.
+    #[arg(long)]
+    pub keep: bool,
+    /// Started by the shell hook: fail fast and quietly so the local shell takes over.
+    #[arg(long, hide = true)]
+    pub from_hook: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ResizeArgs {
+    pub name: Option<String>,
+    #[arg(long)]
+    pub cpu: Option<u32>,
+    #[arg(long, value_parser = parse_ram)]
+    pub ram: Option<u32>,
+    /// Grow the disk (GiB): a copy of the box on a larger disk.
+    #[arg(long)]
+    pub disk: Option<u32>,
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct PlanArgs {
+    /// Agent session history: days (default 30), all, or none.
+    #[arg(long, value_name = "DAYS|all|none")]
+    pub history: Option<String>,
+    /// Folders or repositories to move, comma separated (default: your code folder).
+    #[arg(long, value_delimiter = ',')]
+    pub repos: Vec<String>,
+    /// Every repository in the code folder, not only the active ones.
+    #[arg(long)]
+    pub all_repos: bool,
+    #[arg(long)]
+    pub no_repos: bool,
+    #[arg(long)]
+    pub worktrees: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct OnboardArgs {
+    /// No questions: the defaults, or exactly what the flags say.
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Kinds to move, comma separated (see ptxp scan).
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Kinds to leave out.
+    #[arg(long, value_delimiter = ',')]
+    pub skip: Vec<String>,
+    #[command(flatten)]
+    pub plan: PlanArgs,
+    #[arg(long = "box")]
+    pub box_name: Option<String>,
+    /// Install the shell hook (the default).
+    #[arg(long, overrides_with = "no_hook")]
+    pub hook: bool,
+    /// New terminal windows stay local.
+    #[arg(long)]
+    pub no_hook: bool,
+    /// Folders here boxes may reach (~ = home), comma separated; "none" for none.
+    #[arg(long, value_delimiter = ',')]
+    pub link_files: Option<Vec<String>>,
+    #[arg(long)]
+    pub link_write: bool,
+    #[arg(long)]
+    pub link_exec: bool,
+    #[command(flatten)]
+    pub size: Size,
+    /// Do it here, without your coding agent.
+    #[arg(long)]
+    pub no_agent: bool,
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct LoginArgs {
+    /// Paste a key instead (read from the terminal, never an argument).
+    #[arg(long)]
+    pub no_browser: bool,
+    /// `-`: read the key from stdin.
+    #[arg(long, value_name = "-")]
+    pub token: Option<String>,
+    /// The org the key must belong to (id, slug or name).
+    #[arg(long)]
+    pub org: Option<String>,
+}
+
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookCmd {
+    Install,
+    Uninstall,
+    /// New windows open on your box.
+    On,
+    /// New windows stay local.
+    Off,
+    Status,
+}
+
+#[derive(Args, Debug)]
+pub struct LinkArgs {
+    pub name: Option<String>,
+    /// Folders boxes may read, comma separated (~ = home); "none" to stop.
+    #[arg(long, value_delimiter = ',')]
+    pub allow_files: Option<Vec<String>>,
+    #[arg(long)]
+    pub allow_write: bool,
+    #[arg(long)]
+    pub deny_write: bool,
+    #[arg(long)]
+    pub allow_exec: bool,
+    #[arg(long)]
+    pub deny_exec: bool,
+    /// Stop the background link.
+    #[arg(long)]
+    pub stop: bool,
+    /// The policy and whether the link runs.
+    #[arg(long)]
+    pub status: bool,
+    /// Run in the foreground as the daemon (what attach starts).
+    #[arg(long, hide = true)]
+    pub daemon: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LocalCmd {
+    /// The computer this box is linked to, and what it allows.
+    Info,
+    /// Is your computer connected, and which ports it forwards.
+    Status,
+    /// List a folder on your computer (default: its home).
+    Ls { path: Option<String> },
+    /// Print a file from your computer.
+    Cat { path: String },
+    /// Copy between your computer (mac:PATH) and this box.
+    Cp { src: String, dst: String },
+    /// Open a link in your computer's browser (localhost links reach this box).
+    Open { url: String },
+    /// Put stdin on your computer's clipboard.
+    Copy,
+    /// Print your computer's clipboard.
+    Paste,
+    /// Show a notification on your computer.
+    Notify {
+        message: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Run a command on your computer (only if you allowed it there).
+    Exec {
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillCmd {
+    /// Into every local coding agent's skills folder.
+    Install,
+    /// The SKILL.md on stdout.
+    Print,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// One setting (api-url, web-url, region, profile, lane).
+    Get { key: String },
+    /// Store a setting in the profile.
+    Set { key: String, value: String },
+}
+
+#[derive(Args, Debug, Default)]
+pub struct MetricsArgs {
+    /// Operations: box.create, attach.*, …
+    #[arg(long)]
+    pub op: Option<String>,
+    /// 24h, 7d, an ISO date. (`--lane` filters by lane.)
+    #[arg(long)]
+    pub since: Option<String>,
+    #[arg(long)]
+    pub region: Option<String>,
+    #[arg(long = "box")]
+    pub box_name: Option<String>,
+    /// JSON on stdout (same as -o json).
+    #[arg(long)]
+    pub json: bool,
+    /// Send what is new to the org's shared store now.
+    #[arg(long, hide = true)]
+    pub push: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BenchArgs {
+    /// quick or full.
+    #[arg(long, default_value = "quick")]
+    pub suite: String,
+    /// Parallel spawns (default: the suite's).
+    #[arg(long, default_value_t = 0)]
+    pub boxes: usize,
+    /// Leave the boxes running.
+    #[arg(long)]
+    pub keep: bool,
+    /// The test home volume the boxes mount (home-bench, home-e2e-*, home-perf-*).
+    #[arg(long, default_value = "home-bench")]
+    pub home: String,
+    /// Box names start with this (bench, perf or e2e).
+    #[arg(long, default_value = "bench")]
+    pub prefix: String,
+    /// Timed keystrokes.
+    #[arg(long, default_value_t = 200)]
+    pub keys: usize,
+    /// Append to this trend file (default reports/experience/trend.md in a checkout).
+    #[arg(long)]
+    pub trend: Option<String>,
+    /// Write the report here (default reports/experience in a checkout).
+    #[arg(long)]
+    pub out: Option<String>,
+}
+
+/// `16384`, `16g`, `16G`, `512m`, `1.5g` → MiB.
+pub fn parse_ram(s: &str) -> Result<u32, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix('b').unwrap_or(&t);
+    let (num, mul) = if let Some(n) = t.strip_suffix('g') {
+        (n, 1024.0)
+    } else if let Some(n) = t.strip_suffix('m') {
+        (n, 1.0)
+    } else {
+        (t, 1.0)
+    };
+    let v: f64 = num.trim().parse().map_err(|_| format!("{s:?} is not a size: 16g, 512m or MiB"))?;
+    let mb = v * mul;
+    if !(mb.is_finite() && (1.0..=1_048_576.0).contains(&mb)) {
+        return Err(format!("{s:?} is out of range"));
+    }
+    Ok(mb.round() as u32)
+}
+
+impl Command {
+    /// Runs without a tokio runtime or a token (instant, works offline).
+    pub fn is_local(&self) -> bool {
+        matches!(
+            self,
+            Command::Scan { .. }
+                | Command::Repos { .. }
+                | Command::Hook { .. }
+                | Command::Skill { .. }
+                | Command::Version
+                | Command::UiDemo
+                | Command::Migrate { print: true, .. }
+                | Command::Config { .. }
+                | Command::Plan(_)
+        ) || matches!(self, Command::Metrics(m) if !m.push)
+    }
+    /// Needs no Platinum login (runs on a box, or only touches this computer).
+    pub fn needs_auth(&self) -> bool {
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. })
+    }
+    /// The op name of this command's event (`cmd.<name>`).
+    pub fn op(&self) -> &'static str {
+        match self {
+            Command::Status => "cmd.status",
+            Command::Plan(_) => "cmd.plan",
+            Command::Up(_) => "cmd.up",
+            Command::Attach(_) => "cmd.attach",
+            Command::Tabs { .. } => "cmd.tabs",
+            Command::Fork { .. } => "cmd.fork",
+            Command::Scale { .. } => "cmd.scale",
+            Command::Resize(_) => "cmd.resize",
+            Command::Stop { .. } => "cmd.stop",
+            Command::Rm { .. } => "cmd.rm",
+            Command::Move { .. } => "cmd.move",
+            Command::MoveFile { .. } => "cmd.move_file",
+            Command::Exec { .. } => "cmd.exec",
+            Command::Scan { .. } => "cmd.scan",
+            Command::Repos { .. } => "cmd.repos",
+            Command::Onboard(_) => "cmd.onboard",
+            Command::Migrate { .. } => "cmd.migrate",
+            Command::Hook { .. } => "cmd.hook",
+            Command::Link(_) => "cmd.link",
+            Command::Local { .. } => "cmd.local",
+            Command::Open => "cmd.open",
+            Command::Image { .. } => "cmd.image",
+            Command::Doctor { .. } => "cmd.doctor",
+            Command::Save { .. } => "cmd.save",
+            Command::Restore { .. } => "cmd.restore",
+            Command::Login(_) => "cmd.login",
+            Command::Logout { .. } => "cmd.logout",
+            Command::Whoami => "cmd.whoami",
+            Command::Config { .. } => "cmd.config",
+            Command::Skill { .. } => "cmd.skill",
+            Command::Metrics(_) => "cmd.metrics",
+            Command::Bench(_) => "cmd.bench",
+            Command::Version => "cmd.version",
+            Command::Update => "cmd.update",
+            Command::Agent => "cmd.agent",
+            Command::UiDemo => "cmd.ui_demo",
+            Command::Context { .. } => "cmd.context",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram() {
+        assert_eq!(parse_ram("16g"), Ok(16384));
+        assert_eq!(parse_ram("16G"), Ok(16384));
+        assert_eq!(parse_ram("512m"), Ok(512));
+        assert_eq!(parse_ram("8192"), Ok(8192));
+        assert_eq!(parse_ram("1.5g"), Ok(1536));
+        assert_eq!(parse_ram("4GB"), Ok(4096));
+        assert!(parse_ram("lots").is_err() && parse_ram("0").is_err());
+    }
+
+    #[test]
+    fn parses() {
+        let c = Cli::try_parse_from(["ptxp", "exec", "main", "--", "ls", "-la"]).unwrap();
+        assert!(matches!(c.command, Some(Command::Exec { ref command, .. }) if command == &["ls", "-la"]));
+        let c = Cli::try_parse_from(["ptxp", "resize", "main", "--cpu", "8", "--ram", "16g", "-y"]).unwrap();
+        assert!(matches!(c.command, Some(Command::Resize(ResizeArgs { ram: Some(16384), yes: true, .. }))));
+        let c = Cli::try_parse_from(["ptxp", "config", "get", "api-url", "--lane", "dev"]).unwrap();
+        assert_eq!(c.global.lane.as_deref(), Some("dev"));
+        let c = Cli::try_parse_from(["ptxp", "onboard", "--yes", "--repos", "~/a,~/b", "--only", "gh,git", "--ram", "4g"]).unwrap();
+        let Some(Command::Onboard(o)) = c.command else { panic!() };
+        assert_eq!((o.plan.repos.len(), o.only.len(), o.size.ram), (2, 2, Some(4096)));
+        assert!(Cli::try_parse_from(["ptxp", "--no-agent"]).unwrap().no_agent);
+        assert!(Cli::try_parse_from(["ptxp", "save", "--list", "-o", "json"]).is_ok());
+        assert!(Cli::try_parse_from(["ptxp", "restore", "v2", "main", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from(["ptxp", "bench", "--suite", "quick", "--boxes", "2", "-o", "json"]).is_ok());
+        assert!(Cli::try_parse_from(["ptxp", "metrics", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ptxp", "login", "--token", "-"]).is_ok());
+    }
+
+    #[test]
+    fn local_commands_need_no_runtime() {
+        let c = |a: &[&str]| Cli::try_parse_from(a).unwrap().command.unwrap();
+        assert!(c(&["ptxp", "scan"]).is_local());
+        assert!(c(&["ptxp", "config", "get", "lane"]).is_local());
+        assert!(!c(&["ptxp", "metrics", "--push"]).is_local());
+        assert!(!c(&["ptxp", "status"]).is_local() && c(&["ptxp", "status"]).needs_auth());
+        assert!(!c(&["ptxp", "agent"]).needs_auth() && !c(&["ptxp", "local", "status"]).needs_auth());
+    }
+}

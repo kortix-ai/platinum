@@ -1,0 +1,906 @@
+//! The link's guard rails and its wire, end to end on this machine: a real
+//! agent on an ephemeral port, a daemon session dialing it over ws://, local
+//! servers standing in for the box's. Fixture HOMEs only; the open,
+//! clipboard and notify hooks record to a temp dir instead of acting.
+use super::agent::{self, Agent};
+use super::answer::{self, rewrite_local_url, PortMap};
+use super::daemon::{self, DialError, Pidlock, Session, Transport};
+use super::policy::{self, allowed_path};
+use super::ports::{listeners, listening_ports};
+use super::protocol::*;
+use super::{local, LinkError};
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use ptxp_api::Secret;
+use serde_json::{json, Value};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// The hooks' record dir, set once for the whole test binary.
+fn hooks() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("ptxp-link-hooks-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let clip = d.join("clip.sh");
+        std::fs::write(&clip, format!("#!/bin/sh\ncase \"$1\" in copy) cat > '{0}/clip' ;; paste) cat '{0}/clip' ;; esac\n", d.display()))
+            .unwrap();
+        std::fs::set_permissions(&clip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PT_LINK_OPEN_CMD", format!("printf '%s\\n' >> '{}/opened'", d.display()));
+        std::env::set_var("PT_LINK_CLIPBOARD_CMD", clip.display().to_string());
+        std::env::set_var("PT_LINK_NOTIFY_CMD", format!("printf '%s|%s\\n' >> '{}/notified'", d.display()));
+        d
+    })
+}
+
+/// The clipboard hook is one file: tests that use it take turns.
+static CLIPBOARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Home {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+/// ~/Projects/a.txt ("hello") and ~/secret/key, as link.test.ts sets up.
+fn home() -> Home {
+    hooks();
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(path.join("Projects")).unwrap();
+    std::fs::write(path.join("Projects/a.txt"), "hello").unwrap();
+    std::fs::create_dir(path.join("secret")).unwrap();
+    std::fs::write(path.join("secret/key"), "k").unwrap();
+    Home { _dir: dir, path }
+}
+
+fn policy(files: &[&str], write: bool, exec: bool) -> LinkPolicy {
+    LinkPolicy { files: files.iter().map(|s| s.to_string()).collect(), write, exec, ..LinkPolicy::default() }
+}
+
+fn denied(r: Result<PathBuf, LinkError>) -> String {
+    match r {
+        Err(LinkError::Denied(m)) => m,
+        other => panic!("expected a denial, got {other:?}"),
+    }
+}
+
+fn req(op: Op, args: Value) -> Request {
+    Request { id: 1, op, args }
+}
+
+// ── protocol ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn ops_keep_their_wire_names() {
+    let r: Request = serde_json::from_str(r#"{"op":"fs.read","args":{"path":"~"}}"#).unwrap();
+    assert_eq!((r.id, r.op), (0, Op::FsRead));
+    assert_eq!(serde_json::to_string(&Op::ClipboardCopy).unwrap(), r#""clipboard.copy""#);
+    assert!(serde_json::from_str::<Request>(r#"{"op":"fs.rm"}"#).is_err());
+    let ok = serde_json::to_string(&Response::ok(3, json!({}))).unwrap();
+    assert_eq!(ok, r#"{"id":3,"ok":true,"result":{}}"#);
+}
+
+#[test]
+fn default_policy_reaches_nothing() {
+    let p = LinkPolicy::default();
+    assert!(p.files.is_empty() && !p.write && !p.exec && p.open && p.clipboard);
+    assert!(not_forwarded(22) && not_forwarded(1023) && not_forwarded(AGENT_PORT) && !not_forwarded(3000));
+    assert_eq!(Op::Exec.timeout(), Duration::from_secs(15 * 60));
+}
+
+// ── policy ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn nothing_is_reachable_by_default() {
+    let h = home();
+    let m = denied(allowed_path(&LinkPolicy::default(), "~/Projects/a.txt", false, &h.path));
+    assert!(m.contains("may not reach files") && m.contains("--allow-files"), "{m}");
+}
+
+#[test]
+fn a_root_allows_what_is_under_it_and_nothing_beside_it() {
+    let h = home();
+    let p = policy(&["~/Projects"], false, false);
+    assert_eq!(allowed_path(&p, "~/Projects/a.txt", false, &h.path).unwrap(), h.path.join("Projects/a.txt"));
+    assert_eq!(allowed_path(&p, "~/Projects", false, &h.path).unwrap(), h.path.join("Projects"));
+    assert!(denied(allowed_path(&p, "~/secret/key", false, &h.path)).contains("outside"));
+    assert!(denied(allowed_path(&p, "~/Projects/../secret/key", false, &h.path)).contains("outside"));
+    std::fs::create_dir(h.path.join("Projects-evil")).unwrap();
+    assert!(denied(allowed_path(&p, &format!("{}/Projects-evil/x", h.path.display()), false, &h.path)).contains("outside"));
+    assert!(denied(allowed_path(&p, "/etc/passwd", false, &h.path)).contains("outside"));
+    // A path the box gives without ~ is under this computer's home, not the daemon's cwd.
+    assert_eq!(allowed_path(&p, "Projects/a.txt", false, &h.path).unwrap(), h.path.join("Projects/a.txt"));
+}
+
+#[test]
+fn a_symlink_inside_a_root_that_points_outside_it_is_refused() {
+    let h = home();
+    symlink(h.path.join("secret"), h.path.join("Projects/escape")).unwrap();
+    let p = policy(&["~/Projects"], true, false);
+    assert!(denied(allowed_path(&p, "~/Projects/escape/key", false, &h.path)).contains("outside"));
+    // A new file under the escaping link, and mkdir -p through it.
+    assert!(denied(allowed_path(&p, "~/Projects/escape/new.txt", true, &h.path)).contains("outside"));
+    assert!(denied(allowed_path(&p, "~/Projects/escape/a/b/c", true, &h.path)).contains("outside"));
+    // A symlink that stays inside is fine, and resolves to its target.
+    symlink(h.path.join("Projects/a.txt"), h.path.join("Projects/alias")).unwrap();
+    assert_eq!(allowed_path(&p, "~/Projects/alias", false, &h.path).unwrap(), h.path.join("Projects/a.txt"));
+}
+
+#[test]
+fn a_dangling_symlink_cannot_carry_a_write_outside() {
+    let h = home();
+    let p = policy(&["~/Projects"], true, false);
+    // Writing to ~/Projects/trap would create ~/secret/planted through the link.
+    symlink(h.path.join("secret/planted"), h.path.join("Projects/trap")).unwrap();
+    assert!(denied(allowed_path(&p, "~/Projects/trap", true, &h.path)).contains("outside"));
+    // A dangling link to a folder that does not exist, with more path after it.
+    symlink(h.path.join("secret/nope"), h.path.join("Projects/dir-trap")).unwrap();
+    assert!(denied(allowed_path(&p, "~/Projects/dir-trap/x/y", true, &h.path)).contains("outside"));
+    // Relative targets and chains resolve too.
+    symlink("../secret/planted2", h.path.join("Projects/rel-trap")).unwrap();
+    symlink(h.path.join("Projects/rel-trap"), h.path.join("Projects/chain")).unwrap();
+    assert!(denied(allowed_path(&p, "~/Projects/chain", true, &h.path)).contains("outside"));
+    // A dangling link that stays inside resolves to where the write lands.
+    symlink(h.path.join("Projects/later.txt"), h.path.join("Projects/ok-link")).unwrap();
+    assert_eq!(allowed_path(&p, "~/Projects/ok-link", true, &h.path).unwrap(), h.path.join("Projects/later.txt"));
+    // A loop is an error, not a hang.
+    symlink(h.path.join("Projects/loop-b"), h.path.join("Projects/loop-a")).unwrap();
+    symlink(h.path.join("Projects/loop-a"), h.path.join("Projects/loop-b")).unwrap();
+    assert!(allowed_path(&p, "~/Projects/loop-a", true, &h.path).is_err());
+}
+
+#[test]
+fn a_root_that_is_itself_a_symlink_is_its_target() {
+    let h = home();
+    symlink(h.path.join("Projects"), h.path.join("code")).unwrap();
+    let p = policy(&["~/code"], false, false);
+    assert_eq!(allowed_path(&p, "~/Projects/a.txt", false, &h.path).unwrap(), h.path.join("Projects/a.txt"));
+    assert!(denied(allowed_path(&p, "~/secret/key", false, &h.path)).contains("outside"));
+    let gone = policy(&["~/missing"], false, false);
+    assert!(denied(allowed_path(&gone, "~/missing/x", false, &h.path)).contains("none of the folders"));
+}
+
+#[test]
+fn writing_needs_write_and_a_new_file_is_checked_through_its_parent() {
+    let h = home();
+    let m = denied(allowed_path(&policy(&["~"], false, false), "~/Projects/new.txt", true, &h.path));
+    assert!(m.contains("writing") && m.contains("--allow-write"), "{m}");
+    let p = policy(&["~"], true, false);
+    assert_eq!(allowed_path(&p, "~/Projects/new.txt", true, &h.path).unwrap(), h.path.join("Projects/new.txt"));
+    assert_eq!(allowed_path(&p, "~/Projects/x/y/z.txt", true, &h.path).unwrap(), h.path.join("Projects/x/y/z.txt"));
+    // `..` in the part that does not exist yet cannot climb out.
+    let only = policy(&["~/Projects"], true, false);
+    assert!(denied(allowed_path(&only, "~/Projects/nope/../../secret/x", true, &h.path)).contains("outside"));
+    assert!(allowed_path(&only, "~/Projects/bad\0", true, &h.path).is_err());
+}
+
+#[test]
+fn the_policy_file_round_trips_over_the_defaults() {
+    let h = home();
+    let f = h.path.join(".config/platinum/link.json");
+    assert_eq!(policy::read_from(&f), LinkPolicy::default());
+    let p = policy(&["~", "/tmp"], true, true);
+    policy::write_to(&f, &p).unwrap();
+    assert_eq!(policy::read_from(&f), p);
+    assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&f).unwrap().ends_with("}\n"));
+    // A partial file keeps the defaults for what it leaves out; nonsense is the defaults.
+    std::fs::write(&f, r#"{"files":["~"]}"#).unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy { files: vec!["~".into()], ..LinkPolicy::default() });
+    std::fs::write(&f, "not json").unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy::default());
+}
+
+// ── answers ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn read_and_write_round_trip_through_answer() {
+    let h = home();
+    let p = policy(&["~"], true, false);
+    let none = PortMap::new();
+    let w = answer::answer(
+        &p,
+        &req(Op::FsWrite, json!({ "path": "~/Projects/b.txt", "b64": B64.encode("box"), "mode": 0o600 })),
+        &none,
+        &h.path,
+    )
+    .await
+    .unwrap();
+    assert_eq!(w["path"], json!(h.path.join("Projects/b.txt")));
+    let r = answer::answer(&p, &req(Op::FsRead, json!({ "path": "~/Projects/b.txt" })), &none, &h.path).await.unwrap();
+    assert_eq!(B64.decode(r["b64"].as_str().unwrap()).unwrap(), b"box");
+    assert_eq!(r["mode"], json!(0o600));
+    // Into a folder: the source's name is kept; nothing half-written is left beside it.
+    let w = answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects", "b64": B64.encode("x"), "name": "c.txt" })), &none, &h.path)
+        .await
+        .unwrap();
+    assert_eq!(w["path"], json!(h.path.join("Projects/c.txt")));
+    let e = answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects", "b64": "", "name": "../x" })), &none, &h.path)
+        .await
+        .unwrap_err();
+    assert!(e.contains("is a directory"), "{e}");
+    let names: Vec<String> =
+        std::fs::read_dir(h.path.join("Projects")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.iter().all(|n| !n.contains(".ptxp-")), "{names:?}");
+    // An existing file keeps its mode when none is asked for.
+    std::fs::set_permissions(h.path.join("Projects/a.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects/a.txt", "b64": B64.encode("new") })), &none, &h.path).await.unwrap();
+    assert_eq!(std::fs::metadata(h.path.join("Projects/a.txt")).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(std::fs::read_to_string(h.path.join("Projects/a.txt")).unwrap(), "new");
+}
+
+#[tokio::test]
+async fn listing_stat_mkdir_and_their_refusals() {
+    let h = home();
+    let p = policy(&["~/Projects"], true, false);
+    let none = PortMap::new();
+    std::fs::create_dir(h.path.join("Projects/sub")).unwrap();
+    let rows = answer::answer(&p, &req(Op::FsList, json!({ "path": "~/Projects" })), &none, &h.path).await.unwrap();
+    let mut rows: Vec<local::DirEntry> = serde_json::from_value(rows).unwrap();
+    local::sort_entries(&mut rows);
+    assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.dir)).collect::<Vec<_>>(), vec![("sub", true), ("a.txt", false)]);
+    assert_eq!(rows[1].size, 5);
+    assert!(rows[1].mtime > 1.0e12, "milliseconds since the epoch");
+    let st = answer::answer(&p, &req(Op::FsStat, json!({ "path": "~/Projects/a.txt" })), &none, &h.path).await.unwrap();
+    assert_eq!((st["size"].clone(), st["dir"].clone()), (json!(5), json!(false)));
+    let e = answer::answer(&p, &req(Op::FsRead, json!({ "path": "~/Projects/sub" })), &none, &h.path).await.unwrap_err();
+    assert!(e.contains("is a directory"));
+    let e = answer::answer(&p, &req(Op::FsRead, json!({ "path": "~/Projects/none" })), &none, &h.path).await.unwrap_err();
+    assert!(e.contains("no such file"), "{e}");
+    let e = answer::answer(&p, &req(Op::FsList, json!({ "path": "~" })), &none, &h.path).await.unwrap_err();
+    assert!(e.contains("outside"));
+    answer::answer(&p, &req(Op::FsMkdir, json!({ "path": "~/Projects/m/n" })), &none, &h.path).await.unwrap();
+    assert!(h.path.join("Projects/m/n").is_dir());
+    let ro = policy(&["~/Projects"], false, false);
+    let e = answer::answer(&ro, &req(Op::FsMkdir, json!({ "path": "~/Projects/o" })), &none, &h.path).await.unwrap_err();
+    assert!(e.contains("not allowed"));
+}
+
+#[tokio::test]
+async fn exec_is_refused_unless_allowed() {
+    let h = home();
+    let none = PortMap::new();
+    let e = answer::answer(&policy(&["~"], false, false), &req(Op::Exec, json!({ "cmd": "echo hi" })), &none, &h.path).await.unwrap_err();
+    assert!(e.contains("not allowed") && e.contains("--allow-exec"));
+    let p = policy(&[], false, true);
+    let r = answer::answer(&p, &req(Op::Exec, json!({ "cmd": "echo hi; pwd; echo err >&2; exit 3" })), &none, &h.path).await.unwrap();
+    assert_eq!(r["stdout"].as_str().unwrap().lines().collect::<Vec<_>>(), vec!["hi", h.path.to_str().unwrap()]);
+    assert_eq!((r["stderr"].as_str().unwrap(), r["code"].as_i64()), ("err\n", Some(3)));
+    // cwd: under home when no files are allowed; never outside what is.
+    let r = answer::answer(&p, &req(Op::Exec, json!({ "cmd": "pwd", "cwd": "~/Projects" })), &none, &h.path).await.unwrap();
+    assert_eq!(r["stdout"].as_str().unwrap().trim(), h.path.join("Projects").to_str().unwrap());
+    let e =
+        answer::answer(&policy(&["~/Projects"], false, true), &req(Op::Exec, json!({ "cmd": "pwd", "cwd": "~/secret" })), &none, &h.path)
+            .await
+            .unwrap_err();
+    assert!(e.contains("outside"));
+}
+
+#[tokio::test]
+async fn open_rewrites_localhost_and_refuses_what_it_should() {
+    let h = home();
+    let mut ports = PortMap::new();
+    ports.insert(3000, 3001);
+    let p = LinkPolicy { open: false, ..LinkPolicy::default() };
+    let e = answer::answer(&p, &req(Op::Open, json!({ "url": "http://localhost:3000" })), &ports, &h.path).await.unwrap_err();
+    assert!(e.contains("not allowed"));
+    let p = LinkPolicy::default();
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "-a Calculator", ""] {
+        let e = answer::answer(&p, &req(Op::Open, json!({ "url": bad })), &ports, &h.path).await.unwrap_err();
+        assert!(e.contains("only http"), "{bad}: {e}");
+    }
+    let marker = format!("http://127.0.0.1:3000/cb?code=x&state={}", std::process::id());
+    let r = answer::answer(&p, &req(Op::Open, json!({ "url": marker })), &ports, &h.path).await.unwrap();
+    let want = format!("http://localhost:3001/cb?code=x&state={}", std::process::id());
+    assert_eq!(r["url"], json!(want));
+    let opened = std::fs::read_to_string(hooks().join("opened")).unwrap();
+    assert!(opened.lines().any(|l| l == want), "{opened}");
+}
+
+#[tokio::test]
+async fn clipboard_and_notify_go_through_their_hooks() {
+    let h = home();
+    let none = PortMap::new();
+    let p = LinkPolicy::default();
+    let text = "it's \"quoted\" $HOME `x`\nline 2";
+    let clip = CLIPBOARD.lock().await;
+    answer::answer(&p, &req(Op::ClipboardCopy, json!({ "text": text })), &none, &h.path).await.unwrap();
+    let r = answer::answer(&p, &req(Op::ClipboardPaste, Value::Null), &none, &h.path).await.unwrap();
+    assert_eq!(r["text"], json!(text));
+    drop(clip);
+    let off = LinkPolicy { clipboard: false, ..LinkPolicy::default() };
+    for op in [Op::ClipboardCopy, Op::ClipboardPaste] {
+        assert!(answer::answer(&off, &req(op, json!({ "text": "x" })), &none, &h.path).await.unwrap_err().contains("not shared"));
+    }
+    let title = format!("t-{}", std::process::id());
+    answer::answer(&p, &req(Op::Notify, json!({ "title": title, "body": "\"; do shell script \"x" })), &none, &h.path).await.unwrap();
+    let want = format!("{title}|\"; do shell script \"x");
+    let mut seen = String::new();
+    for _ in 0..50 {
+        seen = std::fs::read_to_string(hooks().join("notified")).unwrap_or_default();
+        if seen.lines().any(|l| l == want) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen.lines().any(|l| l == want), "{seen}");
+}
+
+#[tokio::test]
+async fn info_names_this_computer_and_its_policy() {
+    let h = home();
+    let mut ports = PortMap::new();
+    ports.insert(5173, 5173);
+    let p = policy(&["~"], false, false);
+    let r = answer::answer(&p, &req(Op::Info, Value::Null), &ports, &h.path).await.unwrap();
+    assert_eq!(r["home"], json!(h.path));
+    assert_eq!(r["policy"], serde_json::to_value(&p).unwrap());
+    assert_eq!(r["forwarded"], json!({ "5173": 5173 }));
+    assert!(!r["hostname"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn localhost_urls_open_the_forwarded_port() {
+    let mut m = PortMap::new();
+    m.insert(3000, 3001);
+    m.insert(80, 8080);
+    let cases = [
+        ("http://localhost:3000", "http://localhost:3001"),
+        ("http://localhost:3000/a?b=c#d", "http://localhost:3001/a?b=c#d"),
+        ("HTTP://LOCALHOST:3000/x", "HTTP://localhost:3001/x"),
+        ("http://127.0.0.1:3000/", "http://localhost:3001/"),
+        ("http://0.0.0.0:3000", "http://localhost:3001"),
+        ("http://[::1]:3000/x", "http://localhost:3001/x"),
+        ("http://[::]:3000", "http://localhost:3001"),
+        ("https://localhost:3000/x", "https://localhost:3001/x"),
+        ("http://localhost/x", "http://localhost:8080/x"),
+        ("http://localhost:4000/x", "http://localhost:4000/x"),
+        ("https://localhost/x", "https://localhost/x"),
+        ("http://0.0.0.0/x", "http://localhost:8080/x"),
+        ("http://0.0.0.0:5000/x", "http://localhost:5000/x"),
+        ("https://[::1]/", "https://localhost/"),
+        // Not this box's localhost: untouched.
+        ("http://localhost.evil.com:3000/", "http://localhost.evil.com:3000/"),
+        ("http://localhost@evil.com/", "http://localhost@evil.com/"),
+        ("http://127.0.0.10:3000/", "http://127.0.0.10:3000/"),
+        ("http://localhost:99999/", "http://localhost:99999/"),
+        ("https://platinum.dev/x", "https://platinum.dev/x"),
+        ("mailto:a@b.c", "mailto:a@b.c"),
+    ];
+    for (from, to) in cases {
+        assert_eq!(rewrite_local_url(from, &m), to, "{from}");
+    }
+}
+
+// ── ports ────────────────────────────────────────────────────────────────────
+
+const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1
+   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1
+   2: 00000000:B798 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3 1
+   3: 0100007F:1F90 0100007F:D2F0 01 00000000:00000000 00:00000000 00000000  1000        0 4 1
+   4: 0F02000A:22B8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5 1";
+const TCP6: &str = "  sl  local_address                         remote_address                        st
+   0: 00000000000000000000000000000000:1538 00000000000000000000000000000000:0000 0A 00000000:00000000
+   1: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000
+   2: 0000000000000000FFFF00000100007F:1F91 00000000000000000000000000000000:0000 0A 00000000:00000000
+   3: 00000000000000000000000001000000:1F92 00000000000000000000000000000000:0000 06 00000000:00000000
+   garbage
+   5: zz:zz 0 0A";
+
+#[test]
+fn forwards_listening_ports_not_privileged_ones_the_agent_or_connections() {
+    // 3000 twice (v4 and v6) once; 22, 47000 and the ESTABLISHED/TIME_WAIT rows dropped.
+    assert_eq!(listening_ports(&[TCP, TCP6]), vec![3000, 5432, 8081, 8888]);
+    assert_eq!(listening_ports(&[]), Vec::<u16>::new());
+    assert_eq!(listening_ports(&["header only"]), Vec::<u16>::new());
+}
+
+#[test]
+fn listen_addresses_parse_in_native_order() {
+    #[cfg(target_endian = "little")]
+    {
+        let l = listeners(&[TCP, TCP6]);
+        let has = |p: u16, ip: &str| l.contains(&(p, ip.parse().unwrap()));
+        assert!(has(3000, "127.0.0.1") && has(22, "0.0.0.0") && has(8888, "10.0.2.15"));
+        assert!(has(5432, "::") && has(3000, "::1"));
+        assert!(has(8081, "127.0.0.1"), "v4-mapped v6 reads as v4");
+    }
+}
+
+// ── the wire: agent, session, tunnel ─────────────────────────────────────────
+
+const SECRET: &str = "s3cret-for-tests";
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    addr: std::net::SocketAddr,
+    socket: PathBuf,
+    ports: Arc<Mutex<Vec<u16>>>,
+}
+
+/// An agent on an ephemeral port with its secret and socket in a temp dir.
+async fn agent_rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, format!("{SECRET}\n")).unwrap();
+    let socket = dir.path().join("link.sock");
+    let ports = Arc::new(Mutex::new(Vec::new()));
+    let p2 = ports.clone();
+    let opts = agent::Opts {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        socket: socket.clone(),
+        secret,
+        pidfile: Some(dir.path().join("agent.pid")),
+        ports: Some(Arc::new(move || p2.lock().unwrap().clone())),
+    };
+    let a = Agent::bind(opts).await.unwrap();
+    let addr = a.local_addr();
+    assert!(dir.path().join("agent.pid").exists());
+    assert_eq!(std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
+    tokio::spawn(a.serve());
+    Rig { _dir: dir, addr, socket, ports }
+}
+
+fn transport(addr: std::net::SocketAddr, secret: &str) -> Transport {
+    Transport { base: format!("ws://{addr}"), token: Secret::new("preview-token"), secret: Secret::new(secret) }
+}
+
+fn session(home: &Path, p: LinkPolicy) -> Arc<Session> {
+    Session::new("test", Arc::new(move || p.clone()), home.to_path_buf(), false)
+}
+
+async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    // A 101 leaves the connection open: take what came within a second.
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn the_agent_checks_the_secret_on_everything_but_health() {
+    let rig = agent_rig().await;
+    let up = "upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    assert!(raw_http(rig.addr, "GET /health HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 200"));
+    assert!(raw_http(rig.addr, &format!("GET /link HTTP/1.1\r\n{up}\r\n")).await.starts_with("HTTP/1.1 401"));
+    assert!(raw_http(rig.addr, &format!("GET /link HTTP/1.1\r\n{up}x-pt-link-secret: wrong\r\n\r\n")).await.starts_with("HTTP/1.1 401"));
+    assert!(raw_http(rig.addr, &format!("GET /link HTTP/1.1\r\n{up}x-pt-link-secret: {SECRET}x\r\n\r\n"))
+        .await
+        .starts_with("HTTP/1.1 401"));
+    let ok = format!("X-PT-Link-Secret: {SECRET}\r\n");
+    assert!(raw_http(rig.addr, &format!("GET /link HTTP/1.1\r\n{ok}\r\n")).await.starts_with("HTTP/1.1 426"));
+    assert!(raw_http(rig.addr, &format!("GET /nope HTTP/1.1\r\n{up}{ok}\r\n")).await.starts_with("HTTP/1.1 404"));
+    assert!(raw_http(rig.addr, &format!("GET /tcp?port=abc HTTP/1.1\r\n{up}{ok}\r\n")).await.starts_with("HTTP/1.1 400"));
+    assert!(raw_http(rig.addr, &format!("GET /tcp?port=47000 HTTP/1.1\r\n{up}{ok}\r\n")).await.starts_with("HTTP/1.1 400"));
+    // A port with nothing on it: 502 before any upgrade.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    assert!(raw_http(rig.addr, &format!("GET /tcp?port={free} HTTP/1.1\r\n{up}{ok}\r\n")).await.starts_with("HTTP/1.1 502"));
+    let r = raw_http(rig.addr, &format!("GET /ports HTTP/1.1\r\nHost: x\r\n{up}{ok}\r\n")).await;
+    assert!(r.starts_with("HTTP/1.1 101") && r.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{r}");
+
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let bad = transport(rig.addr, "wrong");
+    s.set_transport(Some(bad.clone()));
+    assert!(matches!(s.dial(&bad, "/ports").await, Err(DialError::Refused(401))));
+    s.invalidate(&bad);
+    assert!(tokio::time::timeout(Duration::from_millis(50), s.current()).await.is_err(), "invalidated");
+    // Invalidating a transport that is no longer current changes nothing.
+    let good = transport(rig.addr, SECRET);
+    s.set_transport(Some(good.clone()));
+    s.invalidate(&bad);
+    assert_eq!(s.current().await.secret, good.secret);
+    assert!(s.dial(&good, "/ports").await.is_ok());
+}
+
+/// A box-side server: echoes every byte; at EOF writes `#<count>` and closes.
+async fn echo_server() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                let mut n_total = 0usize;
+                loop {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    n_total += n;
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = s.write_all(format!("#{n_total}").as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+async fn wait_forwarded(s: &Session, box_port: u16) -> u16 {
+    for _ in 0..200 {
+        if let Some(l) = s.port_map().get(&box_port) {
+            return *l;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("box port {box_port} never forwarded: {:?}", s.port_map());
+}
+
+#[tokio::test]
+async fn ports_forward_byte_exact_with_half_close() {
+    let rig = agent_rig().await;
+    let box_port = echo_server().await;
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+    // Here the "box" is this machine, so its port is taken: the next one is used.
+    assert_ne!(local, box_port);
+    assert!(local > box_port && local < box_port + daemon::PORT_TRIES);
+
+    // 8 MiB of every byte value, written while reading, back unchanged.
+    let data: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    let (mut r, mut w) = c.into_split();
+    let d2 = data.clone();
+    let writer = tokio::spawn(async move {
+        for chunk in d2.chunks(100_003) {
+            w.write_all(chunk).await.unwrap();
+        }
+        w.shutdown().await.unwrap(); // half-close: the server answers after EOF
+    });
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), r.read_to_end(&mut got)).await.unwrap().unwrap();
+    writer.await.unwrap();
+    let tail = format!("#{}", data.len());
+    assert_eq!(got.len(), data.len() + tail.len());
+    assert!(got[..data.len()] == data[..], "bytes changed in the tunnel");
+    assert_eq!(&got[data.len()..], tail.as_bytes());
+
+    // The same port on ::1 when this machine has an IPv6 loopback.
+    if let Ok(mut c6) = TcpStream::connect(("::1", local)).await {
+        c6.write_all(b"v6").await.unwrap();
+        c6.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        c6.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"v6#2");
+    }
+
+    // Many connections at once stay separate.
+    let mut js = tokio::task::JoinSet::new();
+    for i in 0..24u32 {
+        js.spawn(async move {
+            let mut c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+            let msg = format!("conn-{i}-").repeat(1000);
+            c.write_all(msg.as_bytes()).await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut got = String::new();
+            c.read_to_string(&mut got).await.unwrap();
+            assert_eq!(got, format!("{msg}#{}", msg.len()));
+        });
+    }
+    while let Some(r) = js.join_next().await {
+        r.unwrap();
+    }
+
+    // The port closes on the box: unbound here.
+    rig.ports.lock().unwrap().clear();
+    for _ in 0..200 {
+        if s.port_map().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(s.port_map().is_empty());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err(), "unbound");
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn a_free_port_binds_at_the_same_number_on_both_loopbacks() {
+    let free = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (local, ls) = daemon::bind_local(free).await.unwrap();
+    assert_eq!(local, free);
+    assert!(!ls.is_empty());
+    // Taken now (by us): the next bind moves on.
+    let (next, _ls2) = daemon::bind_local(free).await.unwrap();
+    assert_ne!(next, free);
+    drop(ls);
+}
+
+#[tokio::test]
+async fn a_wildcard_listener_here_is_never_shadowed() {
+    // A local dev server on *:P: binding 127.0.0.1:P would steal its localhost traffic on macOS.
+    let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let p = l.local_addr().unwrap().port();
+    let (local, _ls) = daemon::bind_local(p).await.unwrap();
+    assert_ne!(local, p);
+}
+
+#[tokio::test]
+async fn websockets_and_the_host_header_pass_through_untouched() {
+    let rig = agent_rig().await;
+    // The box's dev server: answers plain HTTP with the Host it saw, and
+    // upgrades /hmr to a WebSocket echo (as Vite's HMR socket).
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let box_port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut peek = [0u8; 1024];
+                let n = s.peek(&mut peek).await.unwrap();
+                let head = String::from_utf8_lossy(&peek[..n]).to_string();
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    while let Some(Ok(m)) = ws.next().await {
+                        if m.is_text() || m.is_binary() {
+                            ws.send(m).await.unwrap();
+                        }
+                    }
+                } else {
+                    let mut s = s;
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let host =
+                        req.lines().find_map(|l| l.strip_prefix("Host: ").or_else(|| l.strip_prefix("host: "))).unwrap_or("").to_string();
+                    let body = format!("host={host}");
+                    let res = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    s.write_all(res.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+
+    let r = raw_http(([127, 0, 0, 1], local).into(), &format!("GET / HTTP/1.1\r\nHost: localhost:{local}\r\n\r\n")).await;
+    assert!(r.ends_with(&format!("host=localhost:{local}")), "{r}");
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://localhost:{local}/hmr")).await.unwrap();
+    for m in [Message::Text("{\"type\":\"update\"}".into()), Message::Binary(vec![0u8, 255, 1, 254].into()), Message::Text("ü✓".into())]
+    {
+        ws.send(m.clone()).await.unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(back, m);
+    }
+    ws.close(None).await.unwrap();
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn the_box_reaches_this_computer_through_the_socket() {
+    let h = home();
+    let rig = agent_rig().await;
+    let none = Value::Null;
+    // Before this computer connects: status answers, everything else says how to connect.
+    let st = local::call_at(&rig.socket, Op::Status, none.clone()).await.unwrap();
+    assert_eq!(st["connected"], json!(false));
+    let e = local::call_at(&rig.socket, Op::Info, none.clone()).await.unwrap_err().to_string();
+    assert!(e.contains("not connected") && e.contains("ptxp attach"), "{e}");
+
+    let s = session(&h.path, policy(&["~/Projects"], true, false));
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    let mut connected = false;
+    for _ in 0..200 {
+        if local::call_at(&rig.socket, Op::Status, none.clone()).await.unwrap()["connected"] == json!(true) {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(connected);
+
+    let info = local::call_at(&rig.socket, Op::Info, none.clone()).await.unwrap();
+    assert_eq!(info["home"], json!(h.path));
+    let e = local::call_at(&rig.socket, Op::FsRead, json!({ "path": "~/secret/key" })).await.unwrap_err();
+    let cli = e.downcast_ref::<ptxp_api::CliError>().expect("a CliError the user reads");
+    assert!(cli.message.contains("outside"), "{}", cli.message);
+    let e = local::call_at(&rig.socket, Op::Exec, json!({ "cmd": "true" })).await.unwrap_err().to_string();
+    assert!(e.contains("not allowed"));
+
+    // The public client, as `ptxp local` runs it. PT_LINK_SOCKET is read by this test only.
+    std::env::set_var("PT_LINK_SOCKET", &rig.socket);
+    let rows = local::ls("mac:~/Projects").await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
+    assert_eq!(local::cat("mac:~/Projects/a.txt").await.unwrap(), b"hello");
+
+    // cp both ways; the box side is a temp dir here.
+    let boxdir = tempfile::tempdir().unwrap();
+    let boxdir = std::fs::canonicalize(boxdir.path()).unwrap();
+    let to = local::cp("mac:~/Projects/a.txt", boxdir.to_str().unwrap()).await.unwrap();
+    assert_eq!(to, boxdir.join("a.txt").display().to_string());
+    assert_eq!(std::fs::read(boxdir.join("a.txt")).unwrap(), b"hello");
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(boxdir.join("out.bin"), &big).unwrap();
+    std::fs::set_permissions(boxdir.join("out.bin"), std::fs::Permissions::from_mode(0o751)).unwrap();
+    let to = local::cp(boxdir.join("out.bin").to_str().unwrap(), "mac:~/Projects/").await.unwrap();
+    assert_eq!(to, format!("mac:{}", h.path.join("Projects/out.bin").display()));
+    assert!(std::fs::read(h.path.join("Projects/out.bin")).unwrap() == big);
+    assert_eq!(std::fs::metadata(h.path.join("Projects/out.bin")).unwrap().permissions().mode() & 0o777, 0o751);
+    // A folder destination without the slash keeps the name too.
+    std::fs::write(boxdir.join("n.txt"), "n").unwrap();
+    let to = local::cp(boxdir.join("n.txt").to_str().unwrap(), "mac:~/Projects").await.unwrap();
+    assert_eq!(to, format!("mac:{}", h.path.join("Projects/n.txt").display()));
+    let e = local::cp("a", "b").await.unwrap_err();
+    assert_eq!(e.downcast_ref::<ptxp_api::CliError>().unwrap().code, 2);
+    let e = local::cp(boxdir.join("x.txt").to_str().unwrap(), "mac:~/secret/").await.unwrap_err().to_string();
+    assert!(e.contains("x.txt"), "a missing source names it: {e}");
+
+    let clip = CLIPBOARD.lock().await;
+    local::copy("from the box").await.unwrap();
+    assert_eq!(local::paste().await.unwrap(), "from the box");
+    drop(clip);
+    local::open("http://localhost:1234/x").await.unwrap();
+    assert!(std::fs::read_to_string(hooks().join("opened")).unwrap().lines().any(|l| l == "http://localhost:1234/x"));
+    local::notify("built", Some("ptxp-test")).await.unwrap();
+    assert!(local::exec("true", None).await.unwrap_err().to_string().contains("not allowed"));
+
+    // A newer connection from the computer replaces the old one.
+    let second = session(&h.path, policy(&["~"], true, true));
+    second.set_transport(Some(transport(rig.addr, SECRET)));
+    let ch2 = second.spawn_channels();
+    channels.iter().for_each(|c| c.abort());
+    let mut out = None;
+    for _ in 0..200 {
+        if let Ok(v) = local::exec("echo $((6*7))", Some("mac:~/Projects")).await {
+            out = Some(v);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let out = out.expect("the second link answers exec");
+    assert_eq!((out.code, out.stdout.as_str()), (0, "42\n"));
+    ch2.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn a_request_whose_computer_goes_away_fails_at_once() {
+    let h = home();
+    let rig = agent_rig().await;
+    let s = session(&h.path, policy(&["~"], true, true));
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    for _ in 0..200 {
+        if local::call_at(&rig.socket, Op::Status, Value::Null).await.unwrap()["connected"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let socket = rig.socket.clone();
+    let slow = tokio::spawn(async move { local::call_at(&socket, Op::Exec, json!({ "cmd": "sleep 5" })).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = std::time::Instant::now();
+    channels.iter().for_each(|c| c.abort()); // drops /link mid-request
+    let e = slow.await.unwrap().unwrap_err().to_string();
+    assert!(e.contains("went away"), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn nonsense_on_the_socket_is_answered_not_fatal() {
+    let rig = agent_rig().await;
+    let mut s = tokio::net::UnixStream::connect(&rig.socket).await.unwrap();
+    s.write_all(b"{not json}\n{\"op\":\"status\"}\n").await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut got = String::new();
+    while got.lines().count() < 2 {
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    let lines: Vec<Response> = got.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(!lines[0].ok && lines[0].error.as_deref().unwrap().starts_with("bad request"));
+    assert!(lines[1].ok);
+    let missing = rig.socket.with_file_name("none.sock");
+    let e = local::call_at(&missing, Op::Info, Value::Null).await.unwrap_err();
+    let cli = e.downcast_ref::<ptxp_api::CliError>().unwrap();
+    assert_eq!(cli.message, "no link agent on this box");
+    assert!(cli.hint.as_deref().unwrap().contains("ptxp attach"));
+}
+
+// ── the daemon's process and the box script ──────────────────────────────────
+
+#[test]
+fn the_pidfile_lock_is_the_truth() {
+    let dir = tempfile::tempdir().unwrap();
+    let pf = dir.path().join("cfg/link-main.pid");
+    assert!(!daemon::running_at(&pf));
+    let lock = Pidlock::acquire(&pf).unwrap().expect("first one wins");
+    assert_eq!(std::fs::read_to_string(&pf).unwrap().trim(), std::process::id().to_string());
+    assert!(daemon::running_at(&pf));
+    assert!(Pidlock::acquire(&pf).unwrap().is_none(), "a second daemon for the box backs off");
+    drop(lock);
+    assert!(!pf.exists() && !daemon::running_at(&pf));
+    // A stale pidfile (a crashed daemon, a reused pid) is not running.
+    std::fs::write(&pf, "1\n").unwrap();
+    assert!(!daemon::running_at(&pf));
+    assert!(!daemon::stop_at(&pf).unwrap(), "never signals a pid nobody holds the lock for");
+}
+
+#[test]
+fn preview_urls_become_websocket_bases() {
+    assert_eq!(daemon::ws_base("https://47000-abc.sbx.platinum.dev/?t=1"), "wss://47000-abc.sbx.platinum.dev");
+    assert_eq!(daemon::ws_base("https://47000-abc.sbx.platinum.dev//"), "wss://47000-abc.sbx.platinum.dev");
+    assert_eq!(daemon::ws_base("http://127.0.0.1:9/"), "ws://127.0.0.1:9");
+}
+
+#[test]
+fn the_prepare_script_is_valid_sh_and_carries_no_secret() {
+    let s = daemon::prepare_script("/run/.pt-link-secret-abc123");
+    let out = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(&s).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(s.contains("mv -f /run/.pt-link-secret-abc123 /run/pt-link/secret"));
+    assert!(s.contains("root:dev") && s.contains("chmod 640") && s.contains("(deleted)"));
+    assert!(!s.contains("printf"), "the secret's bytes never pass through the script");
+}
+
+#[test]
+fn box_name_for_notifications() {
+    // PT_BOX is set by the hook on the box; the test binary has none unless the runner does.
+    if std::env::var_os("PT_BOX").is_none() && !Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
+        assert_eq!(local::box_name(), "box");
+    }
+    assert_eq!(local::mac_path("mac:~/x"), Some("~/x"));
+    assert_eq!(local::mac_path("local:/tmp"), Some("/tmp"));
+    assert_eq!(local::mac_path("./mac:x"), None);
+}
+
+/// The real /proc on a Linux box: a fresh listener shows up, and one bound only
+/// to a non-loopback address is still dialed (not just 127.0.0.1 and ::1).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_proc_ports_and_specific_addresses() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = l.local_addr().unwrap().port();
+    assert!(super::ports::read_ports().contains(&p));
+    drop(l);
+    // Any non-loopback v4 address this machine has (Docker's eth0, a box's).
+    let fib = std::fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
+    let ip = fib
+        .lines()
+        .zip(fib.lines().skip(1))
+        .filter(|(_, next)| next.contains("32 host LOCAL"))
+        .filter_map(|(l, _)| l.trim().trim_start_matches("|-- ").parse::<std::net::Ipv4Addr>().ok())
+        .find(|ip| !ip.is_loopback());
+    let Some(ip) = ip else { return };
+    let l = TcpListener::bind((ip, 0)).await.unwrap();
+    let p = l.local_addr().unwrap().port();
+    assert!(super::ports::dial_addrs(p).contains(&std::net::IpAddr::V4(ip)));
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        s.write_all(b"eth0").await.unwrap();
+    });
+    let rig = agent_rig().await;
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let t = transport(rig.addr, SECRET);
+    let ws = match s.dial(&t, &format!("/tcp?port={p}")).await {
+        Ok(ws) => ws,
+        Err(_) => panic!("the agent did not reach {ip}:{p}"),
+    };
+    let (_tx, mut rx) = ws.split();
+    let m = tokio::time::timeout(Duration::from_secs(5), rx.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(m.into_data().as_ref(), b"eth0");
+}

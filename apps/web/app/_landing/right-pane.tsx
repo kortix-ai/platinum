@@ -19,6 +19,7 @@ const TABS: Tab[] = [
   { id: 'usecases',     label: 'Use cases', short: 'Cases' },
   { id: 'features',     label: 'Features'     },
   { id: 'pricing',      label: 'Pricing'      },
+  { id: 'ptxp',         label: 'PTXP', href: '/ptxp', wide: true },
   { id: 'docs',         label: 'Docs', href: '/docs' },
 ];
 

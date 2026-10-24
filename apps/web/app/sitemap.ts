@@ -9,6 +9,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   const base = SITE_ORIGIN;
   const marketing: MetadataRoute.Sitemap = [
     { url: `${base}/`, priority: 1, changeFrequency: 'weekly' },
+    { url: `${base}/ptxp`, priority: 0.8, changeFrequency: 'weekly' },
     { url: `${base}/contact`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${base}/brand`, priority: 0.4, changeFrequency: 'yearly' },
     { url: `${base}/docs`, priority: 0.9, changeFrequency: 'weekly' },

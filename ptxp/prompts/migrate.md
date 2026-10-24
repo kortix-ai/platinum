@@ -1,0 +1,158 @@
+# Migrate this computer's development to PTXP
+
+The user pasted something like "Set me up on PTXP: follow
+https://platinum.dev/ptxp/migrate.md". From here you do everything: install
+`ptxp`, sign them in (their only action is one click in the browser), migrate,
+set up, verify. They answer at most one question: yes to the plan.
+
+You are moving the user's development from this computer onto PTXP, the
+Platinum Experience: their distributed cloud desktop: boxes that share one home volume. When you are done,
+every new terminal window the user opens is on their box, and they keep working
+as if nothing changed: same coding agents with the same logins, memory and
+sessions; same repositories with their uncommitted work; same tools, aliases
+and credentials; their dev servers reachable on `localhost`.
+
+`ptxp` is your only tool for the platform. Every `ptxp` command takes
+`-o json`. Use JSON for everything you parse, never scrape tables.
+
+## Rules
+
+1. **One approval.** Investigate everything first. Then show the user one plan
+   and get one "yes". After the yes, do not ask again unless something fails
+   in a way only they can decide. Never ask about things you can decide
+   yourself.
+2. **Secrets.** Credentials move only through `ptxp` (it reads values
+   in-process and writes them to the user's private home volume). Never print
+   a secret, never put one in a command argument, never paste one into a file
+   yourself, never send one anywhere else. When you inspect config files, say
+   "a token" rather than showing it.
+3. **Read-only on this computer.** Do not modify, delete or move anything
+   local. Migration copies; the user's computer keeps working.
+4. **Verify, don't assume.** Every item is done only when `ptxp doctor` or a
+   command on the box proves it works there.
+5. **Be brief.** One line per step while you work; a short report at the end.
+
+## 0. Install ptxp
+
+```bash
+command -v ptxp || curl -fsSL https://platinum.dev/ptxp/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"   # this session only; the installer told the user's shell already
+ptxp --version
+```
+
+## 1. Sign in and see the plan
+
+```bash
+ptxp whoami -o json          # signed in? if not:
+ptxp login                   # opens the browser; tell the user "click Authorize in the tab that just opened" and wait
+ptxp plan -o json            # what ptxp would move, the box it would create, the repos it found
+```
+
+`ptxp plan` is the deterministic baseline: every credential kind and agent it
+recognises, sizes, the code folder and its repositories (local-only commits,
+uncommitted and untracked files, env files), the box size and region it chose.
+
+## 2. Find what the baseline misses
+
+Look at this computer the way a developer setting up a new machine would. For
+each finding decide: **move** (ptxp can carry it), **install on the box**
+(the Linux equivalent), **skip** (macOS-only, or not development), or **ask**
+(only if it truly needs the user's judgement).
+
+- **Packages.** `brew list --formula --installed-on-request`, `brew list --cask`,
+  global `npm ls -g --depth=0`, `pnpm ls -g`, `bun pm ls -g`, `pipx list`,
+  `uv tool list`, `cargo install --list`, `go` binaries in `~/go/bin`, `gem list`,
+  version managers (`mise`, `asdf`, `nvm`, `pyenv`, `rbenv`, `volta`) and their
+  pinned versions. Map each to apt / mise / npm / uv / cargo on Ubuntu 26.04.
+  Skip GUI casks. The box already has: see `ptxp image -o json`.
+- **Shell.** `~/.zshrc`, `~/.zprofile`, `~/.bashrc`, aliases, functions,
+  exported variables, PATH entries. ptxp moves portable aliases; you decide
+  about functions and variables. Variables holding secrets move as a login
+  kind only if a CLI needs them; otherwise list them for the user, never move
+  values yourself.
+- **Agents.** Claude Code hooks, status lines, MCP servers and plugins that
+  call macOS-only programs (`osascript`, `afplay`, `pbcopy`, `open`, paths
+  under `/Applications` or `/opt/homebrew`): plan a Linux replacement
+  (`ptxp local notify`, `ptxp local copy`, `ptxp local open`) or disable them
+  on the box. MCP servers started with local binaries need those binaries on
+  the box.
+- **Credentials beyond the baseline.** `~/.ssh/config` hosts the user deploys
+  to, `~/.kube/config`, `~/.docker/config.json` registries, `~/.netrc`,
+  `~/.pgpass`, cloud CLIs (gcloud, az, doctl, fly, heroku, railway),
+  `~/.terraformrc`, package registry tokens. Prefer moving them as files
+  through `ptxp move-file <path>` (it treats them as credentials) only when
+  the box will need them; list the rest.
+- **Repositories.** `ptxp plan` lists the git repos in the code folder. Check
+  for repos elsewhere (`~/Desktop`, `~/Documents`, `~/src`, recent `cd`
+  targets in shell history) and for non-git project folders worth copying.
+  Note each repo's setup needs: `.tool-versions` / `mise.toml` /
+  `.nvmrc` / `package.json` engines, `docker-compose.yml` services, `.env*`
+  files, local databases they expect.
+- **Services and data.** Running dev services (`brew services list`,
+  `docker ps`, `lsof -iTCP -sTCP:LISTEN`): Postgres, Redis, etc. Plan to run
+  them on the box (docker compose or apt) and, if the user has local
+  development data, offer to dump and restore it (ask; this is the one place
+  user judgement is normal).
+- **Editor.** VS Code / Cursor settings and extensions lists (for reference on
+  the box), `.editorconfig`, git hooks managers.
+
+Keep it proportionate: minutes, not hours. Skip anything clearly not
+development.
+
+## 3. Show one plan, and ask which repositories
+
+One screen. What moves (with sizes), every login and credential by name (the
+user's yes approves each of them), what you will install on the box, what you
+will skip and why (one line each), the box size, and what changes for them
+afterwards (new windows open on the box; `ptxp hook off` undoes it).
+
+**Repositories are the one real choice.** List them numbered, grouped, with a
+pre-selection the user can accept as is:
+
+- **selected:** repos with commits, uncommitted work or file changes in the
+  last 30 days, and every repo with local-only commits or uncommitted work
+  (that work exists nowhere else);
+- **not selected:** older, clean repos (one line with their count and names;
+  they can be moved later with `ptxp move`).
+
+Show for each selected repo: name, branch, uncommitted / local-only counts,
+worktrees, and the setup you will run on the box. Then ask once:
+
+"Start with the selected repos? (yes / yes, plus 7 and 12 / only suna and
+platinum / tell me what to change)"
+
+Their answer covers the repos and approves the plan.
+
+## 4. Do it
+
+```bash
+ptxp onboard --yes -o json [--only …] [--skip …] [--history 30] [--repos <path,path,…>] [--worktrees] [--cpu N --ram MiB]
+ptxp move <other repo or folder> -o json          # repos outside the code folder
+ptxp move-file <path> -o json                     # an extra credential/config file
+ptxp exec main -- '<install commands>'            # the Linux equivalents you planned, as dev
+ptxp exec main -- 'cd /work/<repo> && <setup>'    # per repo: install deps, start compose services
+ptxp save -o json                                 # the box with everything installed becomes the reference
+```
+
+Install on the box in as few commands as possible (one apt line, one
+`mise use -g` line, one `npm i -g` line). Run independent repo setups in
+parallel where it is safe. Watch progress with `ptxp status -o json`.
+
+## 5. Prove it
+
+```bash
+ptxp doctor -o json            # every moved kind works on the box; the link and ports work
+```
+
+Then for each repository: on the box, `git status` matches this computer and
+the project's own quick check passes (install, typecheck or build, the fastest
+test command it has). For each coding agent: it starts and is signed in. Fix
+what fails; re-run doctor until it is clean.
+
+## 6. Hand over
+
+A short report: what moved, what was installed, what was skipped and why,
+anything the user must do themselves (rare: a login that needs their browser
+on the box, a database dump they declined). Then tell them: open a new
+terminal window, it is on the box; `localhost` links work; `ptxp open` shows
+their boxes and files on the web; `ptxp hook off` gives a local shell.

@@ -1,0 +1,1220 @@
+#!/usr/bin/env bun
+// The PTXP live end-to-end suite (docs/internal/ptxp.md R1–R19).
+//
+// Drives the ptxp BINARY as a black box with HOME set to a generated fixture
+// computer (fixtures/home.ts: fake credentials for every kind, stub CLIs, a
+// repository with every kind of local state), against the live platform, and
+// asserts through the Platinum API with the operator's own login.
+//
+//   bun verify/experience/e2e.ts [--only R2,R9] [--keep] [--dry-run] [--skip-bench]
+//                                [--id <id>] [--repo-url <git url>] [--out reports/experience]
+//   PTXP_BIN=ptxp/target/release/ptxp (default)   PTXP_LINUX_BIN_DIR=ptxp/dist (default when present)
+//
+// Resources: volume home-e2e-<id> (+ home-e2e-<id>-machine), boxes e2e-<id>*,
+// API keys e2e-<id>*; all deleted at the end unless --keep. Every check is a
+// row {req, check, ok, detail, ms}; reports/experience/e2e-<stamp>.{json,md};
+// the last line is "E2E passed=X failed=Y".
+//
+// Secrets: the operator's token is read in-process from ~/.config/platinum and
+// only used here; the binary gets a short-lived key minted for this run as
+// PLATINUM_API_KEY in its environment (R17 logs in with another one on stdin,
+// since logout revokes the key it holds). Nothing secret is printed, and every
+// line written to the report is scrubbed.
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { type HomeFixture, buildHeavyHome, buildHome, buildLoginHome, claudeKey, fixtureRoot } from './fixtures/home';
+
+const REPO = resolve(import.meta.dir, '../..');
+const { values: a } = parseArgs({
+  options: {
+    only: { type: 'string' }, keep: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, 'skip-bench': { type: 'boolean' },
+    id: { type: 'string' }, 'repo-url': { type: 'string' }, out: { type: 'string', default: 'reports/experience' },
+    profile: { type: 'string' },
+  },
+});
+const ID = (a.id ?? `${Date.now().toString(36).slice(-4)}${randomBytes(2).toString('hex')}`).toLowerCase().replace(/[^a-z0-9]/g, '');
+const HOMEVOL = `home-e2e-${ID}`;
+const MACHINEVOL = `home-e2e-${ID}-machine`;
+const METRICSVOL = `home-e2e-${ID}-metrics`;
+const BOX = `e2e-${ID}`;
+const BIN = resolve(REPO, process.env.PTXP_BIN ?? 'ptxp/target/release/ptxp');
+const LINUX_DIR = process.env.PTXP_LINUX_BIN_DIR ?? (existsSync(join(REPO, 'ptxp/dist')) ? join(REPO, 'ptxp/dist') : undefined);
+const ONLY = a.only ? new Set(a.only.split(',').map((s) => s.trim().toUpperCase())) : null;
+const want = (req: string) => req === 'R0' || !ONLY || ONLY.has(req);
+const DRY = !!a['dry-run'];
+const T0 = Date.now();
+const mac = process.platform === 'darwin';
+
+// ── rows ─────────────────────────────────────────────────────────────────────
+
+interface Row { req: string; check: string; ok: boolean; detail: string; ms: number; skipped?: boolean }
+const rows: Row[] = [];
+const SECRETS: string[] = [];
+let FIX: HomeFixture | null = null;
+const realHome = homedir();
+
+/** Tokens, fake markers and local paths out of anything that reaches a report or the terminal. */
+function scrub(s: string): string {
+  let o = String(s);
+  for (const t of SECRETS) if (t) o = o.split(t).join('[secret]');
+  if (FIX) o = o.split(FIX.root).join('<fixture>').split(FIX.marker).join('<marker>');
+  return o.split(realHome).join('~');
+}
+const log = (s: string) => process.stderr.write(`\x1b[2m${new Date().toISOString().slice(11, 19)}\x1b[0m ${scrub(s)}\n`);
+
+function emit(req: string, check: string, ok: boolean, detail: unknown = '', ms = 0, skipped = false): boolean {
+  if (!want(req)) return ok;
+  const d = scrub(typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 600);
+  rows.push({ req, check, ok, detail: d, ms: Math.round(ms), ...(skipped ? { skipped } : {}) });
+  process.stderr.write(`${skipped ? '\x1b[2m–' : ok ? '\x1b[32m✓' : '\x1b[31m✗'}\x1b[0m ${req} ${check}${ms ? ` \x1b[2m${fmtMs(ms)}\x1b[0m` : ''}${d ? ` \x1b[2m${d.slice(0, 160)}\x1b[0m` : ''}\n`);
+  return ok;
+}
+const skip = (req: string, check: string, why: string) => emit(req, check, true, `skipped: ${why}`, 0, true);
+/** Runs one check; a throw is a failed row, never an aborted suite. */
+async function check(req: string, name: string, fn: () => Promise<{ ok: boolean; detail?: unknown; ms?: number } | boolean>): Promise<boolean> {
+  if (!want(req)) return true;
+  const s = performance.now();
+  try {
+    const r = await fn();
+    const v = typeof r === 'boolean' ? { ok: r } : r;
+    return emit(req, name, v.ok, v.detail ?? '', v.ms ?? performance.now() - s);
+  } catch (e: any) {
+    return emit(req, name, false, `threw: ${e?.message ?? e}`, performance.now() - s);
+  }
+}
+const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
+const pct = (xs: number[], p: number) => { const s = [...xs].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : NaN; };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const sha = (b: string | Buffer) => createHash('sha256').update(b).digest('hex');
+
+/** Budget rows (R15), filled as the phases run. */
+const budgets: Array<{ step: string; value: number | null; limit: string; ok: boolean | null; detail: string }> = [];
+function budget(step: string, value: number | null, limit: string, ok: boolean | null, detail = '') {
+  budgets.push({ step, value, limit, ok, detail });
+}
+
+// ── the operator's login (in-process only) ───────────────────────────────────
+
+function operatorLogin(): { token: string; apiUrl: string } | null {
+  const dir = process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, 'platinum') : join(realHome, '.config', 'platinum');
+  let cfg = '';
+  try { cfg = readFileSync(join(dir, 'config.toml'), 'utf8'); } catch { /* defaults */ }
+  const profile = a.profile ?? process.env.PLATINUM_PROFILE ?? /^default_profile\s*=\s*"([^"]+)"/m.exec(cfg)?.[1] ?? 'default';
+  const section = cfg.split(/^\[/m).find((s) => s.startsWith(`profile.${profile}]`)) ?? '';
+  const apiUrl = (process.env.PLATINUM_API_URL ?? /^api_url\s*=\s*"([^"]+)"/m.exec(section)?.[1] ?? 'https://api.platinum.dev').replace(/\/+$/, '');
+  let token = process.env.PLATINUM_API_KEY ?? '';
+  if (!token) {
+    try {
+      for (const line of readFileSync(join(dir, 'credentials'), 'utf8').split('\n')) {
+        const m = /^([\w.-]+)\s*=\s*(.+)$/.exec(line.trim());
+        if (m && m[1] === profile) token = m[2].trim();
+      }
+    } catch { /* not signed in */ }
+  }
+  return token ? { token, apiUrl } : null;
+}
+const OP = DRY ? null : operatorLogin();
+if (OP) SECRETS.push(OP.token);
+let API = OP?.apiUrl ?? 'https://api.platinum.dev';
+/** The key the binary runs with (minted for this run; the operator's only as a fallback). */
+let BIN_TOKEN = '';
+const mintedKeys: string[] = [];
+
+// ── the Platinum API ─────────────────────────────────────────────────────────
+
+class ApiErr extends Error { constructor(public status: number, msg: string, public code?: string) { super(msg); } }
+
+async function api(method: string, path: string, o: { body?: unknown; query?: Record<string, unknown>; token?: string; raw?: boolean; tries?: number } = {}): Promise<any> {
+  const url = new URL(API + path);
+  for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+  const tries = o.tries ?? (method === 'GET' || method === 'DELETE' ? 4 : 1);
+  for (let i = 0; ; i++) {
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: { authorization: `Bearer ${o.token ?? OP!.token}`, accept: 'application/json', 'user-agent': 'ptxp-e2e', ...(o.body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        body: o.body !== undefined ? JSON.stringify(o.body) : undefined,
+      });
+    } catch (e: any) {
+      if (i + 1 < tries) { await sleep(1000 * (i + 1)); continue; }
+      throw new ApiErr(0, `network: ${e?.message ?? e}`);
+    }
+    if ((res.status === 429 || res.status >= 502) && i + 1 < tries) { await sleep(Number(res.headers.get('retry-after') ?? 0) * 1000 || 1500 * (i + 1)); continue; }
+    if (o.raw) return res;
+    const text = await res.text();
+    let body: any = text;
+    try { body = text ? JSON.parse(text) : null; } catch { /* text */ }
+    if (!res.ok) throw new ApiErr(res.status, `${method} ${path} → ${res.status} ${body?.code ?? ''} ${String(body?.error ?? body?.message ?? text).slice(0, 200)}`, body?.code);
+    return body;
+  }
+}
+const rowsOf = (r: any): any[] => (Array.isArray(r) ? r : r?.data ?? r?.sandboxes ?? r?.volumes ?? r?.items ?? []);
+
+interface Sbx { id: string; name: string; state: string; cpu: number; ram_mb: number; metadata: Record<string, string>; api_url?: string; created_at?: string }
+async function sandboxes(): Promise<Sbx[]> {
+  const out: Sbx[] = [];
+  let cursor: string | undefined;
+  for (let p = 0; p < 20; p++) {
+    const r = await api('GET', '/v1/sandboxes', { query: { limit: 200, cursor } });
+    out.push(...rowsOf(r));
+    cursor = Array.isArray(r) ? undefined : r?.next_cursor ?? r?.nextCursor;
+    if (!cursor) break;
+  }
+  return out.filter((s) => s.state !== 'deleted');
+}
+/** Ours: on this run's home volume, or named after this run. Never anything else. */
+const ours = (s: Sbx) => s.metadata?.['pt.home'] === HOMEVOL || String(s.name ?? '').startsWith(`box-${BOX}`) || String(s.name ?? '').startsWith(BOX);
+async function box(name: string): Promise<Sbx | null> {
+  const all = (await sandboxes()).filter(ours);
+  return all.find((s) => s.metadata?.['pt.box'] === name) ?? all.find((s) => s.name === `box-${name}`) ?? null;
+}
+async function mustBox(name: string): Promise<Sbx> {
+  const b = await box(name);
+  if (!b) throw new Error(`no box ${name} on ${HOMEVOL}`);
+  return b;
+}
+async function waitState(id: string, state: string, ms = 240_000): Promise<Sbx> {
+  const t = Date.now();
+  for (;;) {
+    const s: Sbx = await api('GET', `/v1/sandboxes/${id}`);
+    if (s.state === state) return s;
+    if (Date.now() - t > ms) throw new Error(`sandbox still ${s.state} after ${ms / 1000}s`);
+    await sleep(1000);
+  }
+}
+
+interface Exec { code: number; stdout: string; stderr: string }
+/** A short script as root on a box (≤ 80 s). */
+async function sh(id: string, script: string, timeoutMs = 60_000): Promise<Exec> {
+  const raw = await api('POST', `/v1/sandboxes/${id}/exec`, { body: { cmd: ['sh', '-c', script], timeout_ms: timeoutMs }, tries: 2 });
+  const r = raw?.result ?? raw ?? {};
+  return { code: typeof r.exit_code === 'number' ? r.exit_code : r.ok === false ? 1 : 0, stdout: String(r.stdout ?? ''), stderr: String(r.stderr ?? '') };
+}
+/** As dev, in a login shell (PATH from /etc/profile.d, like a terminal). */
+const dev = (script: string) => `su - dev -s /bin/bash -c ${q(script)}`;
+/** A long script as root: detached on the box, polled until it exits. */
+async function shLong(id: string, script: string, timeoutMs = 15 * 60_000): Promise<Exec> {
+  const n = `/tmp/e2e-${ID}-${randomBytes(3).toString('hex')}`;
+  const b64 = Buffer.from(script).toString('base64');
+  await sh(id, `echo ${b64} | base64 -d > ${n}.sh && (nohup bash ${n}.sh < /dev/null > ${n}.log 2>&1; echo $? > ${n}.rc) < /dev/null >/dev/null 2>&1 &`);
+  const t = Date.now();
+  for (;;) {
+    await sleep(2000);
+    const r = await sh(id, `cat ${n}.rc 2>/dev/null || echo running; echo ---; tail -c 4000 ${n}.log 2>/dev/null`).catch(() => null);
+    if (r) {
+      const [rc, ...rest] = r.stdout.split('\n---\n');
+      if (rc.trim() !== 'running') return { code: Number(rc.trim()), stdout: rest.join('\n---\n'), stderr: '' };
+    }
+    if (Date.now() - t > timeoutMs) return { code: 124, stdout: 'timed out', stderr: '' };
+  }
+}
+
+// ── the binary ───────────────────────────────────────────────────────────────
+
+interface Run { code: number; stdout: string; stderr: string; ms: number; firstMs: number | null; json: any }
+const transcript: string[] = [];   // every byte the binary printed, for the leak scan
+const ran = new Set<string>();      // commands run (for R16's event expectations)
+
+function childEnv(home: string, o: { token?: string | null; extra?: Record<string, string> } = {}): Record<string, string> {
+  // A minimal environment: nothing of the operator's (GH_TOKEN, AWS_*, ZDOTDIR,
+  // XDG_*, CLAUDE_CONFIG_DIR, CODEX_HOME …) may steer the binary to the real home.
+  const env: Record<string, string> = {
+    PATH: `${FIX?.bin ?? join(dirname(home), 'bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+    HOME: home, USER: process.env.USER ?? 'e2e', LOGNAME: process.env.USER ?? 'e2e', SHELL: '/bin/zsh',
+    LANG: 'en_US.UTF-8', TMPDIR: join(dirname(home), 'tmp'), TERM: 'dumb', NO_COLOR: '1', PTXP_NO_ANIM: '1',
+    XDG_CONFIG_HOME: join(home, '.config'), XDG_STATE_HOME: join(home, '.local/state'), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'),
+    PT_HOME_VOLUME: HOMEVOL, PTXP_MACHINE_VOLUME: MACHINEVOL, PTXP_METRICS_VOLUME: METRICSVOL, PT_BOX: BOX, PTXP_NO_KEYCHAIN: '1',
+  };
+  mkdirSync(env.TMPDIR, { recursive: true });
+  if (LINUX_DIR) env.PTXP_LINUX_BIN_DIR = LINUX_DIR;
+  if (process.env.PTXP_LINUX_BIN) env.PTXP_LINUX_BIN = process.env.PTXP_LINUX_BIN;
+  if (process.env.PTXP_RELEASE_BASE) env.PTXP_RELEASE_BASE = process.env.PTXP_RELEASE_BASE;
+  if (FIX) Object.assign(env, { PT_LINK_OPEN_CMD: join(FIX.bin, 'record-open'), PT_LINK_CLIPBOARD_CMD: join(FIX.bin, 'record-clipboard'), PT_LINK_NOTIFY_CMD: join(FIX.bin, 'record-notify') });
+  const token = o.token === undefined ? BIN_TOKEN : o.token;
+  if (token) { env.PLATINUM_API_KEY = token; env.PLATINUM_API_URL = API; }
+  return { ...env, ...(o.extra ?? {}) };
+}
+
+async function ptxp(args: string[], o: { home?: string; stdin?: string; timeoutMs?: number; token?: string | null; extra?: Record<string, string> } = {}): Promise<Run> {
+  const home = o.home ?? FIX!.home;
+  const t = performance.now();
+  let firstMs: number | null = null;
+  return await new Promise<Run>((done) => {
+    const p = spawn(BIN, args, { cwd: dirname(home), env: childEnv(home, o), stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const first = () => { if (firstMs === null) firstMs = performance.now() - t; };
+    p.stdout.on('data', (d) => { first(); out += d; });
+    p.stderr.on('data', (d) => { first(); err += d; });
+    const timer = setTimeout(() => { err += `\n[e2e] timed out after ${o.timeoutMs ?? 120_000} ms`; p.kill('SIGKILL'); }, o.timeoutMs ?? 120_000);
+    p.on('error', (e) => { err += String(e); });
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      transcript.push(out, err);
+      let json: any = null;
+      try { json = JSON.parse(out); } catch { /* not json */ }
+      if (code === 0) ran.add(args.filter((x) => !x.startsWith('-'))[0] ?? '');
+      done({ code: code ?? -1, stdout: out, stderr: err, ms: performance.now() - t, firstMs, json });
+    });
+    p.stdin.end(o.stdin ?? '');
+  });
+}
+const tail = (r: Run) => (r.stderr.trim() || r.stdout.trim()).split('\n').slice(-3).join(' | ');
+
+// The CLI shapes of the newer commands (save, restore, bench, metrics) are read
+// from --help, so the suite always names the box explicitly instead of letting
+// a default pick the operator's own `main`.
+const helpCache = new Map<string, string>();
+async function help(cmd: string[]): Promise<string> {
+  const k = cmd.join(' ');
+  if (!helpCache.has(k)) { const r = await ptxp([...cmd, '--help'], { token: null }); helpCache.set(k, r.stdout + r.stderr); }
+  return helpCache.get(k)!;
+}
+async function argsFor(cmd: string[], v: { box?: string; version?: string; n?: number } = {}): Promise<string[]> {
+  const h = await help(cmd);
+  const usage = /Usage:\s*(.+)/.exec(h)?.[1] ?? '';
+  const out: string[] = [];
+  for (const m of usage.matchAll(/[<[]([A-Za-z_-]+)(\.\.\.)?[>\]]/g)) {
+    const n = m[1].toUpperCase();
+    if (n === 'OPTIONS' || n === 'COMMAND') continue;
+    if (/NAME|BOX|FROM/.test(n) && v.box) out.push(v.box);
+    else if (/VERSION|REF|TAG/.test(n) && v.version) out.push(v.version);
+    else if (/^N$|COUNT/.test(n) && v.n !== undefined) out.push(String(v.n));
+  }
+  if (v.box && !out.includes(v.box)) {
+    if (/--box\b/.test(h)) out.push('--box', v.box);
+    else if (/--from\b/.test(h)) out.push('--from', v.box);
+  }
+  if (/--yes\b/.test(h)) out.push('--yes');
+  return out;
+}
+
+// ── a terminal window (R8) ───────────────────────────────────────────────────
+
+const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78DEHMNOc]|\r/g;
+class Term {
+  p: ChildProcess;
+  raw = '';
+  t0 = performance.now();
+  firstMs: number | null = null;
+  exit: Promise<number>;
+  constructor(args: string[], rows = 24, cols = 80) {
+    const env: Record<string, string> = { ...childEnv(FIX!.home), TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+    delete env.NO_COLOR;
+    this.p = spawn('python3', ['-I', join(import.meta.dir, 'fixtures/pty.py'), String(rows), String(cols), '--', BIN, ...args], { cwd: FIX!.home, env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+    this.p.stdout!.on('data', (d) => { if (this.firstMs === null) this.firstMs = performance.now() - this.t0; this.raw += d.toString('latin1'); });
+    this.p.stderr!.on('data', (d) => { this.raw += d.toString('latin1'); });
+    this.exit = new Promise((r) => this.p.on('close', (c) => { transcript.push(this.raw); r(c ?? -1); }));
+  }
+  send(s: string) { this.p.stdin!.write(s); }
+  ctl(s: string) { (this.p.stdio[3] as any).write(s + '\n'); }
+  text(from = 0) { return this.raw.slice(from).replace(ANSI, ''); }
+  async waitFor(needle: string | RegExp, ms: number, from = 0): Promise<number | null> {
+    const t = performance.now();
+    while (performance.now() - t < ms) {
+      const s = this.text(from);
+      if (typeof needle === 'string' ? s.includes(needle) : needle.test(s)) return performance.now() - t;
+      await sleep(2);
+    }
+    return null;
+  }
+}
+
+// ── local helpers ────────────────────────────────────────────────────────────
+
+function portFree(port: number): Promise<boolean> {
+  return new Promise((r) => { const s = createServer(); s.once('error', () => r(false)); s.listen(port, '127.0.0.1', () => s.close(() => r(true))); });
+}
+async function freePorts(n: number): Promise<number[]> {
+  const out: number[] = [];
+  while (out.length < n) { const p = 20000 + Math.floor(Math.random() * 9000); if (!out.includes(p) && await portFree(p)) out.push(p); }
+  return out;
+}
+async function httpGet(url: string, ms = 2000): Promise<string | null> {
+  try { const r = await fetch(url, { signal: AbortSignal.timeout(ms) }); return r.ok ? await r.text() : null; } catch { return null; }
+}
+/** Polls until fn is truthy; the time it took, or null. */
+async function until(fn: () => Promise<unknown>, ms: number, every = 50): Promise<number | null> {
+  const t = performance.now();
+  while (performance.now() - t < ms) { if (await fn().catch(() => false)) return performance.now() - t; await sleep(every); }
+  return null;
+}
+function tcpRtt(host: string): Promise<number> {
+  return new Promise((r) => { const t = performance.now(); const s = connect(443, host, () => { r(performance.now() - t); s.destroy(); }); s.on('error', () => r(NaN)); });
+}
+function localGit(cwd: string, args: string[]): string {
+  return spawnSync('git', args, { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: FIX!.home, GIT_CONFIG_NOSYSTEM: '1', LANG: 'C' } }).stdout.trimEnd();   // not trim(): porcelain's leading space is data
+}
+const lines = (s: string) => s.split('\n').map((l) => l.trimEnd()).filter(Boolean).sort();
+
+// ── the box-side servers (R9, R18) ───────────────────────────────────────────
+
+// Answers with the Host it received, so a forward that rewrote Host is caught.
+const HTTP_PY = `import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s):
+        b = ('host=' + str(s.headers.get('Host'))).encode()
+        s.send_response(200); s.send_header('content-length', str(len(b))); s.end_headers(); s.wfile.write(b)
+    def log_message(s, *a): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+`;
+// A WebSocket echo (HMR's transport) that also reports the upgrade's Host.
+const WS_JS = `const port = Number(process.argv[2]);
+Bun.serve({ hostname: '127.0.0.1', port,
+  fetch(r, s) { if (s.upgrade(r, { data: { host: r.headers.get('host') } })) return; return new Response('host=' + r.headers.get('host')); },
+  websocket: { open(ws) { ws.send('host=' + ws.data.host); }, message(ws, m) { ws.send(m); } } });
+`;
+async function serve(id: string, kind: 'http' | 'ws', port: number): Promise<number> {
+  const file = kind === 'http' ? `/tmp/e2e-http.py` : `/tmp/e2e-ws.js`;
+  const body = Buffer.from(kind === 'http' ? HTTP_PY : WS_JS).toString('base64');
+  const run = kind === 'http' ? `python3 ${file} ${port}` : `"$(command -v bun || echo ~/.bun/bin/bun)" ${file} ${port}`;
+  const r = await sh(id, dev(`echo ${body} | base64 -d > ${file}; nohup ${run} < /dev/null > /tmp/e2e-${kind}-${port}.log 2>&1 & for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && exit 0; sleep 0.05; done; tail -3 /tmp/e2e-${kind}-${port}.log; exit 1`));
+  if (r.code !== 0) throw new Error(`${kind} server on :${port} did not start: ${(r.stdout + r.stderr).trim().slice(-200)}`);
+  return performance.now();
+}
+function wsEcho(url: string, msg: string, ms = 5000): Promise<{ host: string; echo: string } | null> {
+  return new Promise((r) => {
+    let host = '';
+    const ws = new WebSocket(url);
+    const t = setTimeout(() => { try { ws.close(); } catch { /* closed */ } r(null); }, ms);
+    ws.onmessage = (e) => {
+      const d = String(e.data);
+      if (d.startsWith('host=')) { host = d.slice(5); ws.send(msg); return; }
+      clearTimeout(t); ws.close(); r({ host, echo: d });
+    };
+    ws.onerror = () => { clearTimeout(t); r(null); };
+  });
+}
+
+// ── state shared across phases ───────────────────────────────────────────────
+
+let onboarded = false;
+let daemon: ChildProcess | null = null;
+let ports: number[] = [];
+let saved: string[] = [];          // versions from ptxp save, oldest first
+let machineGuard = '';             // why R19 saves are refused, if they are
+let preexisting = new Set<string>();
+const boxKeyPrefixes: string[] = [];
+
+// ── phases ───────────────────────────────────────────────────────────────────
+
+async function preflight(): Promise<boolean> {
+  const v = existsSync(BIN) ? spawnSync(BIN, ['--version'], { encoding: 'utf8', timeout: 5000 }) : null;
+  const ready = !!v && v.status === 0 && /\d+\.\d+/.test(v.stdout);
+  emit('R0', 'binary runs', ready, ready ? `${v!.stdout.trim()} ${BIN.replace(REPO + '/', '')}` : `${BIN.replace(REPO + '/', '')}: ${existsSync(BIN) ? (v?.stderr ?? '').trim().split('\n')[0] || 'no version' : 'missing'}`);
+  if (!ready) return false;
+  // Safety, before anything live: the binary must honour the fixture switches,
+  // or a run would write fake credentials into the operator's real home volume.
+  const bytes = readFileSync(BIN).toString('latin1');
+  const has = (s: string) => bytes.includes(s);
+  const safeHome = has('PT_HOME_VOLUME');
+  emit('R0', 'binary honours PT_HOME_VOLUME (fixture home volume)', safeHome, safeHome ? '' : 'refusing every live check: the run would use the real home volume');
+  if (!has('PTXP_MACHINE_VOLUME')) machineGuard = 'the binary does not read PTXP_MACHINE_VOLUME: ptxp save would touch the org\'s real ptxp-machine';
+  if (has('/usr/bin/security') && !has('PTXP_NO_KEYCHAIN')) {
+    emit('R0', 'keychain isolation', false, 'the binary calls /usr/bin/security directly and has no PTXP_NO_KEYCHAIN: claude is left out of --only so the real Claude login cannot move');
+  }
+  for (const k of ['PT_LINK_OPEN_CMD', 'PT_LINK_CLIPBOARD_CMD', 'PT_LINK_NOTIFY_CMD']) if (!has(k)) log(`note: the binary has no ${k}; R10 records through PATH stubs only and fails that check`);
+  return safeHome;
+}
+
+async function setupLive(): Promise<boolean> {
+  if (!OP) { emit('R0', 'operator login', false, 'no Platinum login in ~/.config/platinum (pt login) or PLATINUM_API_KEY'); return false; }
+  const me = await api('GET', '/v1/auth/me').catch((e) => e);
+  if (me instanceof Error) { emit('R0', 'operator login', false, me.message); return false; }
+  // A key for the binary only, short-lived, revoked at the end.
+  try {
+    const k = await api('POST', '/v1/auth/api-keys', { body: { name: `e2e-${ID}`, scopes: ['*'], expires_at: new Date(Date.now() + 4 * 3600_000).toISOString() } });
+    BIN_TOKEN = k.token; SECRETS.push(k.token); mintedKeys.push(k.id);
+  } catch (e: any) {
+    BIN_TOKEN = OP.token;
+    log(`could not mint a run key (${e.message}); the binary uses the operator's login`);
+  }
+  const vols = rowsOf(await api('GET', '/v1/volumes', { query: { limit: 200 } }).catch(() => [])).map((v: any) => v.name);
+  preexisting = new Set(vols);
+  if (preexisting.has(HOMEVOL)) { emit('R0', 'fresh run id', false, `${HOMEVOL} already exists: pass another --id`); return false; }
+  emit('R0', 'operator login', true, `${API} · ${me?.user?.email ? 'user ok' : 'key'} · run ${ID}`);
+  return true;
+}
+
+async function r1Onboard(): Promise<void> {
+  const fx = FIX!;
+  const bytes = readFileSync(BIN).toString('latin1');
+  const kinds = fx.kinds.filter((k) => !(k === 'claude' && bytes.includes('/usr/bin/security') && !bytes.includes('PTXP_NO_KEYCHAIN')));
+  const args = ['onboard', '--yes', '--no-input', '--only', kinds.join(','), '--repos', '~/Projects', '--worktrees', '--history', '30',
+    '--box', BOX, '--hook', '--link-files', '~', '--link-write', '--cpu', '2', '--ram', '4g', '-o', 'json'];
+  log(`R1 ptxp onboard (box ${BOX}, home ${HOMEVOL})`);
+  const r = await ptxp(args, { timeoutMs: 30 * 60_000 });
+  onboarded = r.code === 0;
+  emit('R1', 'ptxp onboard --yes (non-interactive, end to end)', onboarded, onboarded ? { phases: r.json?.phases?.map((p: any) => `${p.name} ${fmtMs(p.ms)}`), node_share: r.json?.node_share } : `exit ${r.code}: ${tail(r)}`, r.ms);
+  budget('onboarding total (no questions)', r.ms, 'reported', onboarded, `first output ${fmtMs(r.firstMs ?? NaN)}`);
+  if (!onboarded) return;
+  ran.add('onboard');
+  const res = r.json ?? {};
+  const up = (res.phases ?? []).find((p: any) => /home|upload/i.test(p.name));
+  if (up) budget('home upload', up.ms, 'link speed', null, JSON.stringify(up.detail ?? {}).slice(0, 160));
+  await check('R1', 'onboard JSON names the box, the home and every phase', async () => ({
+    ok: res.box_name === BOX && res.home === HOMEVOL && Array.isArray(res.phases) && res.phases.length > 0 && typeof res.total_ms === 'number',
+    detail: { box_name: res.box_name, home: res.home, phases: res.phases?.length, total_ms: res.total_ms },
+  }));
+  await check('R1', 'the box runs on the fixture home volume (pt.experience=box)', async () => {
+    const b = await mustBox(BOX);
+    const mounts = rowsOf(await api('GET', `/v1/sandboxes/${b.id}/volumes`));
+    const home = mounts.find((m: any) => m.mount_path === '/home/dev');
+    return { ok: b.state === 'running' && b.metadata?.['pt.experience'] === 'box' && b.metadata?.['pt.home'] === HOMEVOL && !!home, detail: { state: b.state, cpu: b.cpu, ram_mb: b.ram_mb, home_mount: home ? (home.volume_name ?? home.volume ?? 'yes') : 'missing' } };
+  });
+  await check('R1', 'shell hook installed in the fixture ~/.zshrc', async () => {
+    const rc = readFileSync(join(fx.home, '.zshrc'), 'utf8');
+    const st = await ptxp(['hook', 'status'], { token: null });
+    return { ok: rc.includes('# >>> platinum experience >>>') && rc.includes('# <<< platinum experience <<<') && rc.trimEnd().endsWith('# <<< platinum experience <<<'), detail: `hook status: ${tail(st)}` };
+  });
+  await check('R1', 'link policy recorded (files ~, write, no exec)', async () => {
+    const p = JSON.parse(readFileSync(join(fx.home, '.config/platinum/link.json'), 'utf8'));
+    return { ok: JSON.stringify(p.files) === '["~"]' && p.write === true && p.exec === false && p.open !== false && p.clipboard !== false, detail: p };
+  });
+  await check('R1', 'manifest on the home volume records kinds and repos', async () => {
+    const m = await api('GET', `/v1/volumes/${HOMEVOL}/files/content`, { query: { path: '/.pt/manifest.json' }, raw: true }).then((x: Response) => x.json());
+    const kindsIn = new Set((m.imported ?? []).map((i: any) => i.kind));
+    const missing = kinds.filter((k) => !kindsIn.has(k));
+    const repo = (m.repos ?? []).find((x: any) => x.name === 'hello-world');
+    return { ok: m.version === 1 && !missing.length && !!repo, detail: { missing, repos: (m.repos ?? []).map((x: any) => x.name), default_agent: m.default_agent } };
+  });
+}
+
+async function r2Kinds(): Promise<void> {
+  const fx = FIX!;
+  const b = await mustBox(BOX);
+  const all = Object.entries(fx.expect).flatMap(([k, ps]) => ps.map((p) => [k, p] as const));
+  const st = await sh(b.id, all.map(([, p]) => `stat -c '%U %a %n' ${q('/home/dev/' + p)} 2>/dev/null || echo "missing - /home/dev/${p}"`).join('; '));
+  const byPath = new Map(st.stdout.trim().split('\n').map((l) => { const [u, m, ...n] = l.split(' '); return [n.join(' ').replace('/home/dev/', ''), { u, m }] as const; }));
+  for (const [kind, paths] of Object.entries(fx.expect)) {
+    const bad = paths.filter((p) => byPath.get(p)?.u !== 'dev').map((p) => `${p}: ${byPath.get(p)?.u ?? '?'}`);
+    emit('R2', `${kind}: arrives on the box, owned by dev`, !bad.length, bad.join(', '));
+  }
+  const loose = fx.secretFiles.filter((p) => byPath.has(p) && byPath.get(p)!.m !== '600').map((p) => `${p} ${byPath.get(p)!.m}`);
+  emit('R2', 'credentials are 0600', !loose.length, loose.join(', ') || `${fx.secretFiles.length} files`);
+  await check('R2', 'credential values arrive byte-for-byte (not the real Keychain)', async () => {
+    const files = ['.claude/.credentials.json', '.codex/auth.json', '.aws/credentials', '.npmrc'];
+    const r = await sh(b.id, files.map((f) => `sha256sum ${q('/home/dev/' + f)} | cut -c1-64`).join('; '));
+    const got = r.stdout.trim().split('\n');
+    const bad = files.filter((f, i) => got[i] !== sha(readFileSync(join(fx.home, f))));
+    return { ok: !bad.length, detail: bad.length ? `differs: ${bad.join(', ')}` : '' };
+  });
+  await check('R2', 'gh: hosts.yml carries the gh login, git over https', async () => {
+    const r = await sh(b.id, `cat /home/dev/.config/gh/hosts.yml; echo ---; ${dev('gh auth token 2>&1; git config --global --get-all url.https://github.com/.insteadof')}`);
+    return { ok: r.stdout.includes(fx.ghToken) && r.stdout.includes(fx.ghLogin) && /git@github\.com:/.test(r.stdout), detail: r.code ? r.stderr.slice(0, 200) : '' };
+  });
+  await check('R2', 'home path rewritten to /home/dev in text configs', async () => {
+    const r = await sh(b.id, fx.rewritten.map((p) => `cat ${q('/home/dev/' + p)}`).join('; echo; '));
+    return { ok: !r.stdout.includes(fx.home) && r.stdout.includes('/home/dev/.claude/statusline.sh') && r.stdout.includes('/home/dev/') , detail: r.stdout.includes(fx.home) ? 'the local home path is still there' : '' };
+  });
+  await check('R2', 'shell: aliases moved, secret exports and machine lines not', async () => {
+    const r = await sh(b.id, 'cat /home/dev/.zshrc.local');
+    const t = r.stdout;
+    const bad = [!t.includes("alias gs='git status'") && 'alias gs missing', t.includes(fx.marker) && 'a secret export moved', /OPENAI_API_KEY|GITHUB_TOKEN/.test(t) && 'a token variable moved', /homebrew|open -a/.test(t) && 'a machine line moved'].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R2', 'gitconfig: identity and aliases kept, machine lines dropped', async () => {
+    const t = (await sh(b.id, 'cat /home/dev/.gitconfig')).stdout;
+    const bad = [!/name = PTXP E2E/.test(t) && 'user.name lost', !/st = status -sb/.test(t) && 'alias lost',
+      /osxkeychain|\/Applications\/|op-ssh-sign|opendiff|code --wait|\[credential/i.test(t) && 'a macOS-only line survived', t.includes(fx.home) && 'the local home survived'].filter(Boolean);
+    return { ok: !bad.length, detail: bad.join(', ') };
+  });
+  await check('R2', 'history window, caches and other state stay behind', async () => {
+    const r = await sh(b.id, fx.notMoved.map((p) => `[ -e ${q('/home/dev/' + p)} ] && echo ${q(p)}`).join('; ') + '; true');
+    const moved = r.stdout.trim().split('\n').filter(Boolean);
+    return { ok: !moved.length, detail: moved.join(', ') };
+  });
+  await check('R2', 'ptxp doctor: every check passes', async () => {
+    const r = await ptxp(['doctor', BOX, '-o', 'json'], { timeoutMs: 180_000 });
+    const checks: any[] = Array.isArray(r.json) ? r.json : r.json?.checks ?? [];
+    const bad = checks.filter((c) => !c.ok).map((c) => `${c.check}: ${c.detail}`);
+    return { ok: r.code === 0 && checks.length > 0 && !bad.length, detail: bad.length ? bad.join('; ') : `${checks.length} checks · exit ${r.code} ${r.code ? tail(r) : ''}` };
+  });
+}
+
+async function r3Repos(): Promise<void> {
+  const fx = FIX!, repo = fx.repo!;
+  const b = await mustBox(BOX);
+  for (const [label, local, dest] of [['repo', repo.path, repo.dest], ['worktree', repo.wt, repo.wtDest]] as const) {
+    await check('R3', `${label}: same HEAD, branch and git status on the box`, async () => {
+      const head = localGit(local, ['rev-parse', 'HEAD']);
+      const br = localGit(local, ['rev-parse', '--abbrev-ref', 'HEAD']);
+      const status = lines(localGit(local, ['status', '--porcelain']));
+      const r = await sh(b.id, dev(`cd ${q(dest)} && git rev-parse HEAD && git rev-parse --abbrev-ref HEAD && echo --- && git status --porcelain`));
+      const [top, rest = ''] = r.stdout.split('---\n');
+      const [bh, bb] = top.trim().split('\n');
+      const bs = lines(rest);
+      const ok = r.code === 0 && bh === head && bb === br && JSON.stringify(bs) === JSON.stringify(status);
+      return { ok, detail: ok ? `${head.slice(0, 8)} ${br} · ${status.length} changes` : { local: { head: head.slice(0, 8), br, status }, box: { head: bh?.slice(0, 8), br: bb, status: bs, err: r.stderr.slice(0, 120) } } };
+    });
+  }
+  await check('R3', 'ignored .env.local and untracked files came along; node_modules did not', async () => {
+    const r = await sh(b.id, `cd ${q(repo.dest)} && sha256sum .env.local notes.md | cut -c1-64; [ -e node_modules ] && echo HEAVY; true`);
+    const want = [sha(readFileSync(join(repo.path, '.env.local'))), sha(readFileSync(join(repo.path, 'notes.md')))];
+    const got = r.stdout.trim().split('\n');
+    return { ok: got[0] === want[0] && got[1] === want[1] && !r.stdout.includes('HEAVY'), detail: r.stdout.includes('HEAVY') ? 'node_modules moved' : '' };
+  });
+  await check('R3', 'the worktree is a worktree of the moved repo', async () => {
+    const r = await sh(b.id, dev(`git -C ${q(repo.dest)} worktree list --porcelain`));
+    return { ok: r.stdout.includes(`worktree ${repo.wtDest}`) && r.stdout.includes(`branch refs/heads/${repo.wtBranch}`), detail: r.stdout.split('\n').filter((l) => l.startsWith('worktree')).join(', ') };
+  });
+  await check('R3', 'agent memory re-keyed to the box path', async () => {
+    const r = await sh(b.id, `ls /home/dev/.claude/projects/${claudeKey(repo.dest)}/memory/MEMORY.md && python3 -c ${q(`import json; d=json.load(open('/home/dev/.claude.json')); print('/work' in ''.join(d.get('projects',{}).keys()) and ${JSON.stringify(repo.dest)} in d['projects'])`)}`);
+    return { ok: r.code === 0 && r.stdout.trim().endsWith('True'), detail: (r.stdout + r.stderr).trim().split('\n').slice(-1)[0] };
+  });
+}
+
+async function r7Tools(): Promise<void> {
+  const b = await mustBox(BOX);
+  const tools = ['claude', 'codex', 'opencode', 'pi', 'gh', 'aws', 'node', 'bun', 'python3', 'uv', 'git', 'tmux', 'zsh', 'ptxp'];
+  const r = await sh(b.id, dev(tools.map((t) => `printf '%s ' ${t}; command -v ${t} >/dev/null && ${t} --version 2>&1 | head -1 || echo MISSING`).join('; ')), 120_000);
+  const got = new Map(r.stdout.trim().split('\n').map((l) => { const [t, ...v] = l.split(' '); return [t, v.join(' ')] as const; }));
+  for (const t of tools) {
+    const v = got.get(t) ?? 'MISSING';
+    emit('R7', `${t} on PATH`, !/MISSING|not found/.test(v), v.slice(0, 80));
+  }
+}
+
+async function r19FirstSave(): Promise<void> {
+  if (machineGuard) { emit('R19', 'ptxp save (first: the reference machine)', false, `blocked: ${machineGuard}`); return; }
+  const r = await ptxp(['save', ...(await argsFor(['save'], { box: BOX })), '-o', 'json'], { timeoutMs: 10 * 60_000 });
+  const v = r.json?.version ?? r.json?.tag ?? /\bv\d+\b/.exec(r.stdout + r.stderr)?.[0];
+  if (r.code === 0 && v) saved.push(String(v));
+  emit('R19', 'ptxp save (first: the reference machine)', r.code === 0, r.code ? `exit ${r.code}: ${tail(r)}` : r.json ?? r.stdout.trim().slice(0, 200), r.ms);
+  if (r.code !== 0) return;
+  await check('R19', 'the reference is a fixture volume (never the org ptxp-machine)', async () => {
+    const mine = await api('GET', `/v1/volumes/${MACHINEVOL}`).catch(() => null);
+    const real = !preexisting.has('ptxp-machine') && await api('GET', '/v1/volumes/ptxp-machine').catch(() => null);
+    return { ok: !!mine && !real, detail: real ? 'the run created ptxp-machine: cleanup deletes it' : '' };
+  });
+  await check('R19', 'the box still has /work and the home after the save', async () => {
+    const b = await mustBox(BOX);
+    const r2 = await sh(b.id, `test -d ${q(FIX!.repo!.dest + '/.git')} && test -f /home/dev/.gitconfig && echo ok`);
+    return { ok: r2.stdout.includes('ok') && b.state === 'running', detail: `state ${b.state}` };
+  });
+}
+
+async function r6Packages(): Promise<void> {
+  let b = await mustBox(BOX);
+  const inst = await check('R6', 'apt-get install figlet on the box', async () => {
+    const r = await shLong(b.id, 'set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq --no-install-recommends figlet; command -v figlet', 10 * 60_000);
+    return { ok: r.code === 0, detail: r.code ? r.stdout.slice(-200) : '' };
+  });
+  if (!inst) return;
+  const stop = await ptxp(['stop', BOX], { timeoutMs: 5 * 60_000 });
+  emit('R6', 'ptxp stop', stop.code === 0, stop.code ? tail(stop) : '', stop.ms);
+  const up = await ptxp(['up', BOX], { timeoutMs: 5 * 60_000 });
+  emit('R6', 'ptxp up (start the stopped box)', up.code === 0, up.code ? tail(up) : '', up.ms);
+  budget('start a stopped box', up.ms, 'platform floor', up.code === 0, `stop ${fmtMs(stop.ms)}`);
+  if (up.code === 0) ran.add('start');
+  b = await mustBox(BOX);
+  await check('R6', 'figlet survived stop/start', async () => {
+    const r = await sh(b.id, dev('figlet -v >/dev/null && command -v figlet'));
+    return { ok: r.code === 0, detail: r.stdout.trim() };
+  });
+}
+
+async function r19SecondSave(): Promise<void> {
+  if (machineGuard || !saved.length) return;
+  const r = await ptxp(['save', ...(await argsFor(['save'], { box: BOX })), '-o', 'json'], { timeoutMs: 10 * 60_000 });
+  const v = r.json?.version ?? r.json?.tag ?? /\bv\d+\b/.exec(r.stdout + r.stderr)?.[0];
+  if (r.code === 0 && v) saved.push(String(v));
+  emit('R19', 'ptxp save (after installing figlet)', r.code === 0 && saved.length === 2 && saved[0] !== saved[1], r.code ? tail(r) : { versions: saved }, r.ms);
+  await check('R19', 'ptxp save --list shows both versions', async () => {
+    const l = await ptxp(['save', '--list', ...(await argsFor(['save'], { box: BOX })).filter((x) => x !== '--yes'), '-o', 'json']);
+    const text = l.stdout;
+    return { ok: l.code === 0 && saved.every((s) => text.includes(s)), detail: l.code ? tail(l) : text.slice(0, 200) };
+  });
+}
+
+async function r8Attach(): Promise<void> {
+  const b = await mustBox(BOX);
+  const tab = `e2e${ID}a`;
+  const host = new URL(b.api_url || API).hostname;
+  const rtts = (await Promise.all([1, 2, 3, 4, 5].map(() => tcpRtt(host)))).filter((x) => !Number.isNaN(x));
+  const rtt = pct(rtts, 0.5);
+
+  const t = new Term(['attach', BOX, '--tab', tab]);
+  // Typed the instant the window opens: must reach the shell, not be eaten by setup.
+  t.send('echo READY-$((40+2))\r');
+  let promptMs = await t.waitFor('READY-42', 20_000);
+  const early = promptMs !== null;
+  if (!early) { t.send('echo READY-$((40+2))\r'); promptMs = await t.waitFor('READY-42', 20_000); }
+  emit('R8', 'attach: the shell answers (prompt)', promptMs !== null, `first byte ${fmtMs(t.firstMs ?? NaN)}`, promptMs ?? 0);
+  emit('R8', 'keystrokes typed at open reach the shell', early, early ? '' : 'the first line was lost');
+  budget('new terminal window → prompt (running box)', promptMs, '< 1 s', promptMs !== null && promptMs < 1000, `first byte ${fmtMs(t.firstMs ?? NaN)}`);
+  if (promptMs === null) { t.ctl('kill'); await t.exit; emit('R8', 'attach output', false, t.text().slice(-300)); return; }
+  ran.add('attach');
+  emit('R8', 'no alternate screen (native scrollback)', !/\x1b\[\?(1049|1047|47)h/.test(t.raw), '');
+
+  // Live resize: the PTY grows; tmux and stty must follow without injected bytes.
+  const s0 = t.raw.length;
+  t.ctl('resize 30 100');
+  const resizeMs = await until(async () => /100x30/.test((await sh(b.id, `tmux -S /tmp/tmux-1000/default display -p -t tab-${tab} '#{window_width}x#{window_height}'`, 10_000)).stdout), 8000, 150);
+  t.send('stty size\r');
+  const stty = await t.waitFor('30 100', 5000, s0);
+  emit('R8', 'live resize reaches tmux and the PTY', resizeMs !== null && stty !== null, `tmux ${resizeMs === null ? 'unchanged' : fmtMs(resizeMs)} · stty ${stty === null ? 'unchanged' : 'ok'}`, resizeMs ?? 0);
+
+  // Keystroke echo: one frame per keystroke, timed to its echo.
+  const echo: number[] = [];
+  for (let i = 0; i < 60; i++) {
+    const from = t.raw.length;
+    const mark = `w${i}v`;
+    const s = performance.now();
+    t.send(mark);
+    const got = await t.waitFor(mark, 3000, from);
+    if (got !== null) echo.push(performance.now() - s);
+    if (i % 8 === 7) { t.send('\x15'); await sleep(60); }
+  }
+  t.send('\x15');
+  const p50 = pct(echo, 0.5), p90 = pct(echo, 0.9);
+  emit('R8', 'keystroke echo p50/p90', echo.length >= 55, { p50: Math.round(p50), p90: Math.round(p90), p99: Math.round(pct(echo, 0.99)), n: echo.length, rtt: Math.round(rtt) }, p50);
+  budget('keystroke echo', p50, 'RTT + ≤ 10 ms', p50 <= rtt + 10, `RTT ${Math.round(rtt)} ms (TCP connect to ${host}) · p90 ${Math.round(p90)} ms`);
+
+  // A dropped client (no SIGHUP, no cleanup): the session must still be there to rejoin.
+  t.send(`export E2E_TAB=keep-${ID}\r`);
+  await t.waitFor(`keep-${ID}`, 3000);
+  await sleep(300);
+  t.ctl('kill');
+  await t.exit;
+  const alive = await sh(b.id, `tmux -S /tmp/tmux-1000/default has-session -t tab-${tab} && echo alive`);
+  emit('R8', 'a dropped connection leaves the session running', alive.stdout.includes('alive'), '');
+  const t2 = new Term(['attach', BOX, '--tab', tab], 30, 100);
+  t2.send('echo TAB=$E2E_TAB\r');
+  const back = await t2.waitFor(`TAB=keep-${ID}`, 20_000);
+  emit('R8', 'reconnect lands in the same session', back !== null, back === null ? t2.text().slice(-200) : '', back ?? 0);
+  // The window closes (SIGHUP): the session ends with it (no --keep).
+  t2.ctl('hup');
+  await Promise.race([t2.exit, sleep(10_000)]);
+  const gone = await until(async () => !(await sh(b.id, `tmux -S /tmp/tmux-1000/default has-session -t tab-${tab} 2>/dev/null && echo alive`)).stdout.includes('alive'), 10_000, 500);
+  emit('R8', 'closing the window ends its session', gone !== null, '');
+}
+
+async function startDaemon(): Promise<boolean> {
+  const fx = FIX!;
+  const logf = openSync(join(fx.logs, 'link-daemon.log'), 'a');
+  daemon = spawn(BIN, ['link', BOX, '--daemon'], { cwd: fx.root, env: childEnv(fx.home), stdio: ['ignore', logf, logf] });
+  closeSync(logf);
+  daemon.on('exit', (c) => log(`link daemon exited ${c}`));
+  ran.add('link');
+  return true;
+}
+const daemonLog = () => { try { return readFileSync(join(FIX!.logs, 'link-daemon.log'), 'utf8').trim().split('\n').slice(-3).join(' | '); } catch { return ''; } };
+
+async function r9Ports(): Promise<void> {
+  const b = await mustBox(BOX);
+  ports = await freePorts(4);
+  const [P1, P2, P3] = ports;
+  const tDaemon = performance.now();
+  await startDaemon();
+  await serve(b.id, 'http', P1);
+  await serve(b.id, 'ws', P2);
+  const first = await until(async () => (await httpGet(`http://127.0.0.1:${P1}/`, 1000)) !== null, 60_000, 100);
+  emit('R9', 'link up: the first box port is on localhost', first !== null, first === null ? `daemon: ${daemonLog()}` : `link ready ${fmtMs(performance.now() - tDaemon)}`, first ?? 0);
+  if (first === null) return;
+  await check('R9', `curl localhost:${P1} reaches the box with Host: localhost:${P1}`, async () => {
+    const r = spawnSync('curl', ['-s', '-m', '5', `http://localhost:${P1}/`], { encoding: 'utf8' });
+    return { ok: r.stdout === `host=localhost:${P1}`, detail: r.stdout.slice(0, 80) };
+  });
+  await check('R9', 'bound on ::1 too', async () => {
+    const r = spawnSync('curl', ['-s', '-g', '-m', '5', `http://[::1]:${P1}/`], { encoding: 'utf8' });
+    return { ok: r.stdout.startsWith('host='), detail: r.stdout.slice(0, 80) || 'no answer on [::1]' };
+  });
+  await check('R9', 'WebSocket echo through localhost (HMR)', async () => {
+    await until(async () => (await httpGet(`http://127.0.0.1:${P2}/`, 1000)) !== null, 10_000, 100);
+    const r = await wsEcho(`ws://localhost:${P2}/hmr`, `ping-${ID}`);
+    return { ok: r?.echo === `ping-${ID}` && r.host === `localhost:${P2}`, detail: r ?? 'no echo' };
+  });
+  // Steady state: a server started while the link is up.
+  const started = await serve(b.id, 'http', P3);
+  const reach = await until(async () => (await httpGet(`http://127.0.0.1:${P3}/`, 500)) !== null, 15_000, 25);
+  const reachMs = reach === null ? null : performance.now() - started;
+  emit('R9', 'a new box port reaches localhost', reach !== null, '', reachMs ?? 0);
+  budget('a box port → reachable on localhost', reachMs, '< 1 s', reachMs !== null && reachMs < 1000);
+  await check('R9', 'a notification for each forwarded port', async () => {
+    const t = await until(async () => { try { return readFileSync(join(FIX!.logs, 'notify.log'), 'utf8').includes(String(P1)); } catch { return false; } }, 3000);
+    return { ok: t !== null, detail: t === null ? 'PT_LINK_NOTIFY_CMD got nothing' : '' };
+  });
+}
+
+async function r10Local(): Promise<void> {
+  const fx = FIX!;
+  const b = await mustBox(BOX);
+  const L = (args: string, input?: string) => sh(b.id, dev(input !== undefined ? `printf %s ${q(input)} | ptxp local ${args}` : `ptxp local ${args}`), 30_000);
+  await check('R10', 'ptxp local info names this computer and its policy', async () => {
+    const r = await L('info -o json');
+    return { ok: r.code === 0 && /"files"/.test(r.stdout) && r.stdout.includes('"~"'), detail: r.code ? (r.stderr || r.stdout).slice(0, 200) : '' };
+  });
+  await check('R10', 'ptxp local ls mac:~/linkfiles', async () => {
+    const r = await L('ls mac:~/linkfiles');
+    return { ok: r.code === 0 && r.stdout.includes('hello.txt'), detail: r.code ? r.stderr.slice(0, 200) : '' };
+  });
+  await check('R10', 'ptxp local cat', async () => {
+    const r = await L('cat mac:~/linkfiles/hello.txt');
+    return { ok: r.stdout === readFileSync(join(fx.home, 'linkfiles/hello.txt'), 'utf8'), detail: r.code ? r.stderr.slice(0, 200) : '' };
+  });
+  await check('R10', 'ptxp local cp mac:… → box', async () => {
+    const r = await sh(b.id, dev(`ptxp local cp mac:~/linkfiles/hello.txt /tmp/e2e-cp-${ID}.txt && sha256sum /tmp/e2e-cp-${ID}.txt | cut -c1-64`));
+    return { ok: r.stdout.trim() === sha(readFileSync(join(fx.home, 'linkfiles/hello.txt'))), detail: r.code ? r.stderr.slice(0, 200) : '' };
+  });
+  await check('R10', 'ptxp local cp box → mac:…', async () => {
+    const r = await sh(b.id, dev(`printf up-${ID} > /tmp/e2e-up-${ID}.txt && ptxp local cp /tmp/e2e-up-${ID}.txt mac:~/linkfiles/`));
+    const p = join(fx.home, 'linkfiles', `e2e-up-${ID}.txt`);
+    return { ok: existsSync(p) && readFileSync(p, 'utf8') === `up-${ID}`, detail: r.code ? r.stderr.slice(0, 200) : '' };
+  });
+  await check('R10', 'a path outside the allowed root is refused', async () => {
+    const r = await L('cat mac:/etc/hosts');
+    return { ok: r.code !== 0 && !r.stdout.includes('localhost'), detail: r.stderr.trim().slice(0, 120) };
+  });
+  await check('R10', 'a symlink out of the allowed root is refused', async () => {
+    const r = await L('cat mac:~/linkfiles/escape/hosts');
+    return { ok: r.code !== 0 && !r.stdout.includes('localhost'), detail: r.stderr.trim().slice(0, 120) };
+  });
+  await check('R10', 'ptxp local open: the local browser, localhost rewritten', async () => {
+    const P = ports[0];
+    const r = await L(`open ${q(`http://127.0.0.1:${P}/cb?code=e2e`)}`);
+    const t = await until(async () => { try { return readFileSync(join(fx.logs, 'open.log'), 'utf8').includes(`http://localhost:${P}/cb?code=e2e`); } catch { return false; } }, 3000);
+    return { ok: r.code === 0 && t !== null, detail: t === null ? `recorded: ${existsSync(join(fx.logs, 'open.log')) ? readFileSync(join(fx.logs, 'open.log'), 'utf8').trim() : 'nothing'} ${r.stderr.slice(0, 100)}` : '' };
+  });
+  await check('R10', 'BROWSER on the box is ptxp local open', async () => {
+    const r = await sh(b.id, dev('echo "$BROWSER"'));
+    return { ok: /ptxp local open/.test(r.stdout), detail: r.stdout.trim() };
+  });
+  await check('R10', 'clipboard: copy and paste', async () => {
+    const c = await L('copy', `clip-${ID}`);
+    const copied = await until(async () => { try { return readFileSync(join(fx.logs, 'clipboard'), 'utf8') === `clip-${ID}`; } catch { return false; } }, 3000);
+    writeFileSync(join(fx.logs, 'clipboard'), `paste-${ID}`);
+    const p = await L('paste');
+    return { ok: c.code === 0 && copied !== null && p.stdout === `paste-${ID}`, detail: { copy: c.code, copied: copied !== null, paste: p.stdout.slice(0, 40) } };
+  });
+  await check('R10', 'notify', async () => {
+    const r = await L(`notify ${q(`note-${ID}`)}`);
+    const t = await until(async () => { try { return readFileSync(join(fx.logs, 'notify.log'), 'utf8').includes(`note-${ID}`); } catch { return false; } }, 3000);
+    return { ok: r.code === 0 && t !== null, detail: r.code ? r.stderr.slice(0, 120) : '' };
+  });
+  await check('R10', 'exec is refused when not allowed', async () => {
+    const marker = join(fx.logs, 'exec-ran');
+    const r = await L(`exec -- touch ${q(marker)}`);
+    await sleep(500);
+    return { ok: r.code !== 0 && !existsSync(marker), detail: r.stderr.trim().slice(0, 120) };
+  });
+}
+
+async function r18Resize(): Promise<void> {
+  const b0 = await mustBox(BOX);
+  const tmuxTab = `tab-e2e${ID}r`;
+  await sh(b0.id, dev(`tmux new-session -d -s ${tmuxTab} 2>/dev/null; true`));
+  const r = await ptxp(['resize', BOX, '--cpu', '4', '--ram', '8g', '--yes'], { timeoutMs: 10 * 60_000 });
+  emit('R18', 'ptxp resize 2c/4g → 4c/8g', r.code === 0, r.code ? tail(r) : '', r.ms);
+  emit('R5', 'resize completes', r.code === 0, '', r.ms);
+  budget('resize (stop, resize, start)', r.ms, 'reported (5.9 s measured)', r.code === 0);
+  if (r.code !== 0) return;
+  ran.add('resize');
+  const tDone = performance.now();
+  const b = await mustBox(BOX);
+  await check('R18', 'the new size is applied', async () => ({ ok: b.cpu === 4 && b.ram_mb === 8192, detail: { cpu: b.cpu, ram_mb: b.ram_mb } }));
+  await check('R18', 'files, home and installed packages are kept', async () => {
+    const x = await sh(b.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && cat ~/Desktop/notes.txt && command -v figlet`));
+    const ok = x.code === 0 && x.stdout.includes(localGit(FIX!.repo!.path, ['rev-parse', 'HEAD']));
+    emit('R5', 'resize keeps files and home', ok, '');
+    return { ok, detail: x.code ? x.stderr.slice(0, 120) : '' };
+  });
+  await check('R18', 'tmux sessions restored', async () => {
+    const x = await sh(b.id, `tmux -S /tmp/tmux-1000/default has-session -t ${tmuxTab} && echo alive`);
+    return { ok: x.stdout.includes('alive'), detail: x.stdout.includes('alive') ? '' : 'the session is gone after the restart' };
+  });
+  if (!daemon) return;
+  const linkMs = await until(async () => (await sh(b.id, dev('ptxp local info -o json'), 15_000)).code === 0, 120_000, 1000);
+  emit('R18', 'the link comes back by itself', linkMs !== null, daemonLog(), linkMs === null ? 0 : performance.now() - tDone);
+  const P4 = ports[3];
+  const started = await serve(b.id, 'http', P4).catch(() => null);
+  const reach = started === null ? null : await until(async () => (await httpGet(`http://127.0.0.1:${P4}/`, 500)) !== null, 30_000, 50);
+  emit('R18', 'forwarded ports come back by themselves', reach !== null, '', reach === null || started === null ? 0 : performance.now() - started);
+}
+
+async function r19Scale(): Promise<void> {
+  const r = await ptxp(['scale', '2', '--from', BOX, '-o', 'json'], { timeoutMs: 15 * 60_000 });
+  emit('R5', 'ptxp scale 2', r.code === 0, r.code ? tail(r) : '', r.ms);
+  if (r.code !== 0) return;
+  ran.add('scale');
+  for (const n of [`${BOX}-1`, `${BOX}-2`]) {
+    await check('R5', `${n}: running, carries /work and the home`, async () => {
+      const b = await mustBox(n);
+      const x = await sh(b.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && cat ~/Desktop/notes.txt`));
+      return { ok: b.state === 'running' && x.code === 0 && x.stdout.includes(localGit(FIX!.repo!.path, ['rev-parse', 'HEAD'])), detail: `state ${b.state}` };
+    });
+    if (saved.length >= 2) {
+      await check('R19', `${n} starts from the reference (figlet installed)`, async () => {
+        const b = await mustBox(n);
+        const x = await sh(b.id, dev('command -v figlet'));
+        return { ok: x.code === 0, detail: x.stdout.trim() || 'figlet missing' };
+      });
+    }
+  }
+  // Fewer boxes running for the rest of the run, and `ptxp rm` covered.
+  for (const n of [`${BOX}-1`, `${BOX}-2`]) {
+    const rm = await ptxp(['rm', n, '--yes'], { timeoutMs: 5 * 60_000 });
+    const gone = rm.code === 0 && await until(async () => !(await box(n)), 60_000, 2000) !== null;
+    emit('R5', `ptxp rm ${n} (home untouched)`, gone && !!(await api('GET', `/v1/volumes/${HOMEVOL}`).catch(() => null)), rm.code ? tail(rm) : '', rm.ms);
+  }
+}
+
+async function r5Fork(): Promise<void> {
+  const F = `${BOX}-f`;
+  const r = await ptxp(['fork', BOX, F, '-o', 'json'], { timeoutMs: 10 * 60_000 });
+  emit('R5', 'ptxp fork', r.code === 0, r.code ? tail(r) : '', r.ms);
+  budget('fork', r.ms, 'platform floor (12.8 s measured)', r.code === 0);
+  if (r.code !== 0) return;
+  ran.add('fork');
+  const a0 = await mustBox(BOX), f = await mustBox(F);
+  await check('R5', 'the fork carries /work, the installed packages and the home', async () => {
+    const x = await sh(f.id, dev(`cd ${q(FIX!.repo!.dest)} && git rev-parse HEAD && git status --porcelain | wc -l && cat ~/Desktop/notes.txt && command -v figlet`));
+    return { ok: x.code === 0 && x.stdout.includes(localGit(FIX!.repo!.path, ['rev-parse', 'HEAD'])) && f.metadata?.['pt.home'] === HOMEVOL, detail: x.code ? x.stderr.slice(0, 120) : '' };
+  });
+  // One identity: a write on one box appears on the other.
+  const nonce = randomBytes(4).toString('hex');
+  const shareInfo = await api('GET', '/v1/volumes/limits').catch(() => ({}));
+  const nodeShare = shareInfo?.node_share === true;
+  const t = performance.now();
+  await sh(a0.id, dev(`mkdir -p ~/.pt && echo ${nonce} > ~/.pt/e2e-r4-${nonce} && sync`));
+  const seen = await until(async () => (await sh(f.id, `cat /home/dev/.pt/e2e-r4-${nonce} 2>/dev/null`, 10_000)).stdout.includes(nonce), nodeShare ? 15_000 : 180_000, 250);
+  const ms = seen === null ? null : performance.now() - t;
+  emit('R4', `a home write on ${BOX} is visible on ${F}`, seen !== null, `${nodeShare ? 'node share' : 'private mounts (commit + pull)'}${seen === null ? ', not seen' : ''}`, ms ?? 0);
+  budget('home write → visible on another box', ms, nodeShare ? 'instant (node share)' : 'reported (private mounts)', seen !== null);
+  await check('R4', 'the login works on the other box (same gh token)', async () => {
+    const x = await sh(f.id, dev('gh auth token'));
+    return { ok: x.stdout.trim() === FIX!.ghToken, detail: x.code ? x.stderr.slice(0, 120) : '' };
+  });
+  await sh(a0.id, `rm -f /home/dev/.pt/e2e-r4-${nonce}`).catch(() => {});
+}
+
+async function r19Restore(): Promise<void> {
+  if (saved.length < 2) { emit('R19', 'ptxp restore <previous version>', false, machineGuard ? `blocked: ${machineGuard}` : 'needs two saves'); return; }
+  const prev = saved[0];
+  const r = await ptxp(['restore', ...(await argsFor(['restore'], { box: BOX, version: prev })), '-o', 'json'], { timeoutMs: 10 * 60_000 });
+  emit('R19', `ptxp restore ${prev}`, r.code === 0, r.code ? tail(r) : '', r.ms);
+  if (r.code !== 0) return;
+  ran.add('restore');
+  await check('R19', 'the box is back at the previous version (figlet gone, home kept)', async () => {
+    const b = await mustBox(BOX);
+    const x = await sh(b.id, dev('command -v figlet || echo none; cat ~/Desktop/notes.txt'));
+    return { ok: x.stdout.includes('none') && x.stdout.includes(`desktop ${ID}`), detail: x.stdout.trim().split('\n')[0] };
+  });
+}
+
+async function r12Skill(): Promise<void> {
+  const md = readFileSync(join(REPO, 'skills/platinum-experience/SKILL.md'), 'utf8');
+  // Every `ptxp <cmd> [<sub>] [--flag…]` the skill names, from code spans and blocks.
+  const code = [...md.matchAll(/```[\s\S]*?```|`[^`\n]+`/g)].map((m) => m[0]);
+  const uses = new Map<string, Set<string>>();
+  for (const c of code) {
+    for (const m of c.matchAll(/\bptxp((?:\s+[a-z][a-z-]*)*)((?:\s+(?:--?[a-z][\w-]*|[^\s`|;&]+))*)/g)) {
+      const words = m[1].trim().split(/\s+/).filter(Boolean);
+      const flags = [...m[0].matchAll(/[\s[](--[a-z][\w-]*)/g)].map((f) => f[1]);
+      if (!words.length) continue;
+      const key = words.slice(0, 2).join(' ');
+      if (!uses.has(key)) uses.set(key, new Set());
+      for (const f of flags) uses.get(key)!.add(f);
+    }
+  }
+  const top = await help([]);
+  const topCmds = new Set([...top.matchAll(/^\s{2}([a-z][a-z-]*)\b/gm)].map((m) => m[1]));
+  for (const [key, flags] of uses) {
+    const [cmd, sub] = key.split(' ');
+    await check('R12', `ptxp ${key}`, async () => {
+      if (!topCmds.has(cmd)) return { ok: false, detail: `${cmd} is not in ptxp --help` };
+      const h = await help([cmd]);
+      const subs = new Set([...h.matchAll(/^\s{2}([a-z][a-z-]*)\b/gm)].map((m) => m[1]));
+      const isSub = sub && /Commands:/.test(h);
+      if (isSub && !subs.has(sub)) return { ok: false, detail: `${cmd} has no ${sub}` };
+      const hh = isSub ? await help([cmd, sub]) : h;
+      const missing = [...flags].filter((f) => !new RegExp(`${f.replace(/[-]/g, '\\-')}\\b`).test(hh + top));
+      return { ok: !missing.length, detail: missing.length ? `missing flags ${missing.join(' ')}` : [...flags].join(' ') };
+    });
+  }
+}
+
+async function r17Login(): Promise<void> {
+  const root = FIX!.root;
+  const { home } = buildLoginHome(root);
+  const cfg = join(home, '.config/platinum');
+  const lane = async (args: string[]) => (await ptxp([...args], { home, token: null })).stdout.trim();
+  // Resolution only: never a login to another lane.
+  for (const [ln, url] of [['dev', 'https://api-dev.platinum.dev'], ['staging', 'https://api-staging.platinum.dev'], ['prod', 'https://api.platinum.dev']] as const) {
+    await check('R17', `--lane ${ln} resolves ${url}`, async () => {
+      const out = await lane(['config', 'get', 'api-url', '--lane', ln]);
+      return { ok: out.includes(url), detail: out.slice(0, 120) };
+    });
+  }
+  await check('R17', 'config set lane / api-url resolve', async () => {
+    const s1 = await ptxp(['config', 'set', 'lane', 'staging'], { home, token: null });
+    const g1 = await lane(['config', 'get', 'api-url']);
+    const s2 = await ptxp(['config', 'set', 'api-url', 'https://api.example.invalid'], { home, token: null });
+    const g2 = await lane(['config', 'get', 'api-url']);
+    const toml = existsSync(join(cfg, 'config.toml')) ? readFileSync(join(cfg, 'config.toml'), 'utf8') : '';
+    const ok = s1.code === 0 && g1.includes('https://api-staging.platinum.dev') && s2.code === 0 && g2.includes('https://api.example.invalid') && toml.includes('api.example.invalid');
+    // Back to the live API for the login below.
+    await ptxp(['config', 'set', 'lane', 'prod'], { home, token: null });
+    await ptxp(['config', 'set', 'api-url', API], { home, token: null });
+    return { ok, detail: { lane: g1.slice(0, 60), url: g2.slice(0, 60) } };
+  });
+  if (DRY || !OP) { skip('R17', 'login --token - / whoami / logout', DRY ? 'dry run' : 'no operator login'); return; }
+  // Never hand a key to another lane's API: the login runs only against the one we test.
+  const resolved = await lane(['config', 'get', 'api-url']);
+  if (!resolved.includes(API)) { emit('R17', 'login --token -', false, `config resolves ${resolved.slice(0, 80)}, not ${API}: login not attempted`); return; }
+  // A key of its own: logout revokes what it holds.
+  let key: any;
+  try { key = await api('POST', '/v1/auth/api-keys', { body: { name: `e2e-${ID}-login`, scopes: ['sandboxes:read'], expires_at: new Date(Date.now() + 3600_000).toISOString() } }); }
+  catch (e: any) { emit('R17', 'login --token -', false, `could not mint a test key: ${e.message}`); return; }
+  SECRETS.push(key.token); mintedKeys.push(key.id);
+  const li = await ptxp(['login', '--token', '-'], { home, token: null, stdin: key.token + '\n' });
+  const credPath = join(cfg, 'credentials');
+  const cred = existsSync(credPath) ? readFileSync(credPath, 'utf8') : '';
+  const mode = existsSync(credPath) ? (statSync(credPath).mode & 0o777).toString(8) : '-';
+  emit('R17', 'ptxp login --token - (stdin)', li.code === 0 && cred.includes(key.token) && mode === '600', li.code ? tail(li) : `credentials ${mode}`, li.ms);
+  await check('R17', 'whoami shows user, org and api', async () => {
+    const me = await api('GET', '/v1/auth/me', { token: key.token });
+    const w = await ptxp(['whoami', '-o', 'json'], { home, token: null });
+    const s = w.stdout;
+    const org = me?.org_id ?? me?.orgId ?? me?.org?.id ?? me?.activeOrg?.id ?? me?.orgs?.[0]?.id;
+    return { ok: w.code === 0 && s.includes(API.replace(/^https?:\/\//, '')) && (!me?.user?.email || s.includes(me.user.email)) && (!org || s.includes(org)), detail: w.code ? tail(w) : '' };
+  });
+  const lo = await ptxp(['logout'], { home, token: null });
+  const after = existsSync(credPath) ? readFileSync(credPath, 'utf8') : '';
+  const keys = rowsOf(await api('GET', '/v1/auth/api-keys').catch(() => []));
+  const k = keys.find((x: any) => x.id === key.id);
+  emit('R17', 'logout removes the credential and revokes the key', lo.code === 0 && !after.includes(key.token) && !!k?.revokedAt, { exit: lo.code, revoked: !!k?.revokedAt });
+}
+
+async function r15Local(): Promise<void> {
+  // Cold start: spawn → first byte, p50 of 15 (page cache warm, like a second
+  // window), less the same spawn of /bin/echo: bun's own spawn cost is not ptxp's.
+  const firstByte = async (cmd: string, args: string[]) => {
+    const runs: number[] = [];
+    for (let i = 0; i < 15; i++) {
+      const t = performance.now();
+      await new Promise<void>((r) => {
+        const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+        p.stdout.once('data', () => runs.push(performance.now() - t));
+        p.on('close', () => r());
+      });
+    }
+    return pct(runs, 0.5);
+  };
+  const raw = await firstByte(BIN, ['--version']);
+  const base = await firstByte('/bin/echo', ['x']);
+  const cold = Math.max(0, raw - base);
+  emit('R15', 'cold start → first output', cold < 15, { net_ms: +cold.toFixed(1), raw_ms: +raw.toFixed(1), spawn_baseline_ms: +base.toFixed(1) }, cold);
+  budget('ptxp cold start → first output', cold, '< 15 ms', cold < 15, `ptxp --version ${raw.toFixed(1)} ms less a /bin/echo spawn ${base.toFixed(1)} ms`);
+  const heavy = buildHeavyHome(FIX!.root);
+  const s = await ptxp(['scan', '-o', 'json'], { home: heavy, token: null, timeoutMs: 30_000 });
+  emit('R15', 'ptxp scan of a 20k-file home', s.code === 0 && s.ms < 1000, s.code ? tail(s) : '', s.ms);
+  budget('ptxp scan (20k files)', s.ms, '< 1 s', s.code === 0 && s.ms < 1000);
+  const install = process.env.PTXP_INSTALL_URL;
+  if (install) {
+    const d = join(FIX!.root, 'install-home');
+    mkdirSync(d, { recursive: true });
+    const t = performance.now();
+    const r = spawnSync('sh', ['-c', `curl -fsSL ${q(install)} | sh`], { env: { PATH: process.env.PATH, HOME: d }, encoding: 'utf8', timeout: 60_000 });
+    const ms = performance.now() - t;
+    emit('R15', 'install (curl | sh)', r.status === 0 && ms < 5000, r.status ? r.stderr.slice(-200) : '', ms);
+    budget('install, warm CDN', ms, '< 5 s', r.status === 0 && ms < 5000);
+  } else {
+    budget('install, warm CDN', null, '< 5 s', null, 'not measured: set PTXP_INSTALL_URL');
+  }
+}
+
+async function r16Metrics(): Promise<void> {
+  const fx = FIX!;
+  const file = join(fx.home, '.local/state/ptxp/metrics.jsonl');
+  if (!existsSync(file)) { emit('R16', 'events recorded in metrics.jsonl', false, 'no ~/.local/state/ptxp/metrics.jsonl in the fixture'); return; }
+  // R17 signs in on its own fixture computer: its events are in that home.
+  const loginFile = join(fx.root, 'login-home/.local/state/ptxp/metrics.jsonl');
+  const loginText = existsSync(loginFile) ? readFileSync(loginFile, 'utf8') : '';
+  const text = readFileSync(file, 'utf8') + loginText;
+  if (want('R17') && OP) emit('R16', 'login produced its event', /"op":\s*"login"/.test(loginText), loginText ? '' : 'no metrics.jsonl in the login fixture');
+  const events = text.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  const bad = events.filter((e) => !e || typeof e.op !== 'string' || typeof e.ms !== 'number' || typeof e.ok !== 'boolean' || !e.ts);
+  emit('R16', 'every line is an event {ts, op, ms, ok, …}', !bad.length && events.length > 0, `${events.length} events, ${bad.length} malformed`);
+  const ops = new Set(events.filter(Boolean).map((e: any) => e.op));
+  const expect: Record<string, RegExp[]> = {
+    onboard: [/^scan$/, /^upload$/, /^box\.create$/], attach: [/^attach\.connect$/, /^attach\.first_byte$/], link: [/^link\.prepare$/, /^port\.forward$/],
+    fork: [/^box\.fork$/], scale: [/^box\.(fork|create)$/], resize: [/^box\.resize$/], stop: [/^box\.stop$/], start: [/^box\.start$/],
+    save: [/^(save|volume\.commit|machine\.save)/], restore: [/restore/], doctor: [/^(doctor|exec)/],
+  };
+  for (const [cmd, res] of Object.entries(expect)) {
+    if (!ran.has(cmd)) continue;
+    const missing = res.filter((re) => ![...ops].some((o) => re.test(o))).map((re) => re.source);
+    emit('R16', `${cmd} produced its events`, !missing.length, missing.length ? `missing ${missing.join(', ')}` : '');
+  }
+  // R17's login ran on the login fixture's home: its own metrics file.
+  const leaks = [OP?.token && text.includes(OP.token) && 'operator token', BIN_TOKEN && text.includes(BIN_TOKEN) && 'run key', text.includes(fx.marker) && 'a fake credential', text.includes(fx.home) && 'the fixture home path', text.includes(realHome) && 'the real home path'].filter(Boolean);
+  emit('R16', 'events are scrubbed (no token, secret or home path)', !leaks.length, leaks.join(', '));
+  const m = await ptxp(['metrics', '--json'], { token: null });
+  const mj = m.json ?? (await ptxp(['metrics', '-o', 'json'], { token: null })).json;
+  const flat = JSON.stringify(mj ?? {});
+  emit('R16', 'ptxp metrics --json returns percentiles', !!mj && /p50/.test(flat) && /p90/.test(flat) && /p99/.test(flat), mj ? flat.slice(0, 160) : tail(m));
+}
+
+async function r16Bench(): Promise<void> {
+  if (a['skip-bench']) { skip('R16', 'ptxp bench --suite quick --boxes 2', '--skip-bench'); return; }
+  const before = new Set((await sandboxes()).map((s) => s.id));
+  const extra = /--from\b/.test(await help(['bench'])) ? ['--from', BOX] : /--box\b/.test(await help(['bench'])) ? ['--box', BOX] : [];
+  const r = await ptxp(['bench', '--suite', 'quick', '--boxes', '2', ...extra, '-o', 'json'], { timeoutMs: 30 * 60_000 });
+  emit('R16', 'ptxp bench --suite quick --boxes 2 completes', r.code === 0, r.code ? tail(r) : (r.json ? JSON.stringify(r.json).slice(0, 200) : ''), r.ms);
+  const leaked = (await sandboxes()).filter((s) => !before.has(s.id) && !ours(s) && /^box-bench|^bench/.test(s.name ?? ''));
+  if (leaked.length) emit('R16', 'bench boxes are on the fixture home', false, `${leaked.length} bench boxes on another home: ${leaked.map((s) => s.name).join(', ')} (left for the operator)`);
+}
+
+function leakScan(): void {
+  let dlog = '';
+  try { dlog = FIX ? readFileSync(join(FIX.logs, 'link-daemon.log'), 'utf8') : ''; } catch { /* no daemon */ }
+  const all = transcript.join('\n') + dlog;
+  const leaks: string[] = [...new Set(SECRETS)].filter((t) => t && all.includes(t)).map((t) => (t === OP?.token ? 'operator token' : t === BIN_TOKEN ? 'run key' : 'a test key'));
+  if (FIX && all.includes(FIX.marker)) leaks.push('a fake credential value');
+  emit('R16', 'no secret in anything ptxp printed', !leaks.length, leaks.length ? `${leaks.join(', ')} (in ${transcript.length} streams)` : `${transcript.length} streams`);
+}
+
+// ── cleanup ──────────────────────────────────────────────────────────────────
+
+async function cleanup(): Promise<void> {
+  if (daemon && daemon.exitCode === null) { daemon.kill('SIGTERM'); await sleep(300); if (daemon.exitCode === null) daemon.kill('SIGKILL'); }
+  if (DRY || !OP) return;
+  if (a.keep) { log(`--keep: left ${HOMEVOL}, boxes ${BOX}*, keys e2e-${ID}*`); return; }
+  log('cleanup');
+  // The box key onboarding minted lives on the home volume: revoke it by prefix.
+  try {
+    const cred = await api('GET', `/v1/volumes/${HOMEVOL}/files/content`, { query: { path: '/.config/platinum/credentials' }, raw: true }).then((r: Response) => (r.ok ? r.text() : ''));
+    for (const m of cred.matchAll(/(pt_live_[a-z0-9]+)_[a-z0-9]+/g)) { boxKeyPrefixes.push(m[1]); SECRETS.push(m[0]); }
+  } catch { /* no home */ }
+  const mine = (await sandboxes().catch(() => [])).filter(ours);
+  await Promise.allSettled(mine.map((s) => api('DELETE', `/v1/sandboxes/${s.id}`)));
+  for (let i = 0; i < 90; i++) {
+    const left = (await sandboxes().catch(() => [])).filter(ours);
+    if (!left.length) break;
+    await sleep(2000);
+  }
+  const vols = rowsOf(await api('GET', '/v1/volumes', { query: { limit: 200, q: `e2e-${ID}` } }).catch(() => [])).map((v: any) => v.name as string);
+  // Org-level names (ptxp-machine, ptxp-metrics) are never deleted here: another
+  // client may own them. One that appeared during the run is reported instead.
+  for (const n of ['ptxp-machine', 'ptxp-metrics']) {
+    if (!preexisting.has(n) && await api('GET', `/v1/volumes/${n}`).catch(() => null)) emit('R0', `org volume ${n} appeared during the run`, false, 'left in place: check whether this run created it');
+  }
+  for (const v of [...new Set([HOMEVOL, MACHINEVOL, METRICSVOL, ...vols.filter((n) => n.includes(`e2e-${ID}`))])]) {
+    for (let i = 0; i < 30; i++) {
+      try { await api('DELETE', `/v1/volumes/${v}`, { query: { missing_ok: 1 } }); break; }
+      catch (e: any) { if (e.status !== 409) { log(`volume ${v}: ${e.message}`); break; } await sleep(3000); }
+    }
+  }
+  const keys = rowsOf(await api('GET', '/v1/auth/api-keys').catch(() => []));
+  for (const k of keys) {
+    if (k.revokedAt) continue;
+    if (mintedKeys.includes(k.id) || boxKeyPrefixes.includes(k.prefix) || String(k.name ?? '').includes(`e2e-${ID}`)) {
+      await api('DELETE', `/v1/auth/api-keys/${k.id}`).catch((e) => log(`key ${k.id}: ${e.message}`));
+    }
+  }
+}
+
+// ── report ───────────────────────────────────────────────────────────────────
+
+function report(): void {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const out = resolve(REPO, a.out!);
+  mkdirSync(out, { recursive: true });
+  for (const b of budgets) emit('R15', `budget: ${b.step}`, b.ok !== false, `${b.value === null ? 'not measured' : fmtMs(b.value)} · budget ${b.limit}${b.detail ? ' · ' + b.detail : ''}`, b.value ?? 0, b.ok === null && b.value === null);
+  const all = rows.filter((r) => !r.skipped);
+  const p = all.filter((r) => r.ok).length, f = all.length - p;
+  const meta = { at: new Date().toISOString(), api: API, run: ID, home: HOMEVOL, box: BOX, bin: BIN.replace(REPO + '/', ''), dry: DRY, only: a.only ?? null, total_ms: Date.now() - T0 };
+  writeFileSync(join(out, `e2e-${stamp}.json`), scrub(JSON.stringify({ meta, rows, budgets }, null, 2)));
+  const reqs = [...new Set(rows.map((r) => r.req))];
+  const md = [
+    `# PTXP E2E — ${meta.at}`, '',
+    `API ${meta.api} · run \`${ID}\` · home \`${HOMEVOL}\` · box \`${BOX}\` · binary \`${meta.bin}\`${DRY ? ' · **dry run**' : ''} · ${fmtMs(meta.total_ms)}`, '',
+    `**${p} passed, ${f} failed**${rows.some((r) => r.skipped) ? `, ${rows.filter((r) => r.skipped).length} skipped` : ''}`, '',
+    '| Req | Passed | Failed |', '|---|---:|---:|',
+    ...reqs.map((r) => { const x = rows.filter((y) => y.req === r && !y.skipped); return `| ${r} | ${x.filter((y) => y.ok).length} | ${x.filter((y) => !y.ok).length} |`; }),
+    '', '## Performance budget', '', '| Step | Measured | Budget | Within | Detail |', '|---|---:|---|---|---|',
+    ...budgets.map((b) => `| ${b.step} | ${b.value === null ? '—' : fmtMs(b.value)} | ${b.limit} | ${b.ok === null ? '—' : b.ok ? 'yes' : '**no**'} | ${b.detail.replace(/\|/g, '/')} |`),
+    '', '## Checks', '', '| Req | Check | Result | Time | Detail |', '|---|---|---|---:|---|',
+    ...rows.map((r) => `| ${r.req} | ${r.check.replace(/\|/g, '/')} | ${r.skipped ? 'skipped' : r.ok ? 'pass' : '**fail**'} | ${r.ms ? fmtMs(r.ms) : ''} | ${r.detail.replace(/\|/g, '/').replace(/\n/g, ' ').slice(0, 240)} |`),
+    '',
+  ].join('\n');
+  writeFileSync(join(out, `e2e-${stamp}.md`), scrub(md));
+  log(`report: ${join(a.out!, `e2e-${stamp}.md`)}`);
+  process.stdout.write(`E2E passed=${p} failed=${f}\n`);
+}
+
+// ── main ─────────────────────────────────────────────────────────────────────
+
+let finished = false;
+async function finish(code?: number): Promise<never> {
+  if (!finished) {
+    finished = true;
+    await cleanup().catch((e) => log(`cleanup: ${e?.message ?? e}`));
+    if (FIX && !a.keep) rmSync(FIX.root, { recursive: true, force: true });
+    report();
+  }
+  process.exit(code ?? (rows.some((r) => !r.ok && !r.skipped) ? 1 : 0));
+}
+for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => { log(`${sig}: cleaning up`); void finish(130); });
+
+async function main(): Promise<void> {
+  const root = fixtureRoot(ID);
+  const t = performance.now();
+  FIX = buildHome(root, ID, { repoUrl: a['repo-url'] ?? undefined });
+  const fx = FIX;
+  emit('R0', 'fixture computer generated', true, { kinds: fx.kinds.length, secrets: fx.secretFiles.length, repo: fx.repo?.remote ? 'clone + local state' : 'no remote (offline)', worktree: !!fx.repo?.wt }, performance.now() - t);
+  // The fixture must itself be what the checks assume.
+  const st = lines(localGit(fx.repo!.path, ['status', '--porcelain', '--untracked-files=all']));
+  const ignored = localGit(fx.repo!.path, ['ls-files', '-o', '-i', '--exclude-standard']);
+  const localOnly = localGit(fx.repo!.path, ['rev-list', '--count', '--branches', '--not', '--remotes']);
+  const fixtureOk = st.some((l) => l.startsWith(' M README')) && st.some((l) => l === '?? notes.md') && ignored.includes('.env.local') && Number(localOnly) >= 1
+    && localGit(fx.repo!.wt, ['status', '--porcelain']).includes('wt-notes.md');
+  emit('R0', 'fixture repo has local-only, uncommitted, untracked, ignored and worktree state', fixtureOk, { status: st, local_only: localOnly });
+  const modes = fx.secretFiles.map((p) => (mac && p.startsWith('.local/share/com.vercel') ? 'Library/Application Support/com.vercel.cli/auth.json' : mac && p.startsWith('.config/.wrangler') ? 'Library/Preferences/.wrangler/config/default.toml' : p))
+    .filter((p) => existsSync(join(fx.home, p))).filter((p) => (statSync(join(fx.home, p)).mode & 0o777) !== 0o600);
+  emit('R0', 'fixture credentials are 0600 locally', !modes.length, modes.join(', '));
+  const gh = spawnSync('gh', ['auth', 'token'], { env: { PATH: `${fx.bin}:${process.env.PATH}`, HOME: fx.home }, encoding: 'utf8' });
+  emit('R0', 'stub gh answers with the fake login', gh.stdout.trim() === fx.ghToken, '');
+
+  const ready = await preflight();
+  if (want('R12') && ready) await r12Skill();
+  if (want('R17') && ready) await r17Login();
+  if (want('R15') && ready) await r15Local();
+  if (DRY) { log(`dry run: fixture at ${fx.root}${a.keep ? ' (kept)' : ''}`); return; }
+  if (!ready || !(await setupLive())) return;
+
+  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16'];
+  if (!boxReqs.some(want)) return;
+  await r1Onboard();
+  if (!onboarded) { for (const r of boxReqs.slice(1)) emit(r, 'blocked', false, 'onboarding failed'); return; }
+  const phase = async (reqs: string[], fn: () => Promise<void>) => {
+    if (!reqs.some(want)) return;
+    try { await fn(); } catch (e: any) { emit(reqs[0], 'phase aborted', false, e?.message ?? String(e)); }
+  };
+  await phase(['R2'], r2Kinds);
+  await phase(['R3'], r3Repos);
+  await phase(['R7'], r7Tools);
+  await phase(['R19'], r19FirstSave);
+  await phase(['R6', 'R19'], r6Packages);
+  await phase(['R19'], r19SecondSave);
+  await phase(['R8'], r8Attach);
+  await phase(['R9', 'R10', 'R18'], r9Ports);
+  await phase(['R10'], r10Local);
+  await phase(['R18', 'R5'], r18Resize);
+  await phase(['R5', 'R19'], r19Scale);
+  await phase(['R5', 'R4'], r5Fork);
+  await phase(['R19'], r19Restore);
+  await phase(['R16'], r16Metrics);
+  await phase(['R16'], r16Bench);
+}
+
+await main().catch((e) => emit('R0', 'suite crashed', false, e?.stack ?? String(e)));
+leakScan();
+await finish();
