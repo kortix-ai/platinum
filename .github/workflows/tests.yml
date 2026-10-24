@@ -171,7 +171,7 @@ jobs:
 
   api-int:
     if: *pr_checks
-    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
       postgres:
