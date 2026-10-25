@@ -24,7 +24,8 @@ import { wakeHost } from './commandWake';
 
 // How long a build waits as `pending` on a full host before it may move. It
 // only moves to a host with a free slot now, so moving early never delays it;
-// the floor only absorbs the race with the source host's next poll.
+// the floor only absorbs the race with the source host's next poll. The pass
+// runs every 5 s on its own loop (startReconciler).
 export const BUILD_REBALANCE_AFTER_S = safeIntEnv('PT_BUILD_REBALANCE_AFTER_S', 15, { min: 5, max: 3600 });
 
 // How far back a lineage's outcomes count toward host health.

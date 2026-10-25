@@ -989,7 +989,20 @@ export function startReconciler(): void {
       await Bun.sleep(CYCLE_MS);
     }
   })();
+  // The build queue drains on its own clock, not after the whole cycle: in prod
+  // one cycle ran ~80 s, so a build queued behind a full host waited that long
+  // for the move (2026-10-25). One cheap query over pending builds; every move
+  // is a fenced UPDATE, so another CP running the same loop cannot double-move.
+  (async () => {
+    while (true) {
+      try { await reconcileQueuedBuilds(); }
+      catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
+      await Bun.sleep(BUILD_QUEUE_LOOP_MS);
+    }
+  })();
 }
+
+const BUILD_QUEUE_LOOP_MS = 5_000;
 
 /**
  * "This host owes us a heartbeat and has not sent one."
@@ -1614,11 +1627,6 @@ async function cycle(): Promise<void> {
   // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
   // (bottom of file) for the full writeup of the bug and the fix.
   await reconcileWedgedTemplateBuilds();
-
-  // 1.56) TEMPLATE-BUILD queue — a pending build on a host with no free build
-  // slot moves to one that has a slot. See buildScheduler.ts.
-  try { await reconcileQueuedBuilds(); }
-  catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
 
   // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
   // because (a) the warmPool ping was producing false negatives under burst load
