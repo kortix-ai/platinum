@@ -13,12 +13,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // fakeIdentityGuest points the identity paths at a temp root and replaces the
 // ioctls and ssh-keygen with recorders.
 type fakeIdentityGuest struct {
+	mu         sync.Mutex // ssh-keygen runs one goroutine per key type
 	root       string
 	added      [][]byte
 	reseeds    int
@@ -37,8 +39,11 @@ func newFakeIdentityGuest(t *testing.T) *fakeIdentityGuest {
 	rngAddEntropy = func(b []byte) error { f.added = append(f.added, append([]byte(nil), b...)); return f.addErr }
 	rngReseed = func() error { f.reseeds++; return f.reseedErr }
 	sshKeygen = func(typ string, bits int, comment, out string) error {
+		f.mu.Lock()
 		f.keygens = append(f.keygens, typ)
-		if f.keygenFail[typ] {
+		fail := f.keygenFail[typ]
+		f.mu.Unlock()
+		if fail {
 			return errors.New("ssh-keygen not found; host key kept")
 		}
 		if err := os.WriteFile(out, []byte("NEW "+typ+" private"), 0o600); err != nil {
