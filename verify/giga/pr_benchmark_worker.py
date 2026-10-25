@@ -107,8 +107,11 @@ def load_config(path):
             or type(config.get("schema_version")) is not int or config["schema_version"] != 1
             or config.get("repository") != "kortix-ai/platinum"
             or not isinstance(config.get("source_sha256"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", config["source_sha256"])
-            or config.get("loadlab_api") != "http://127.0.0.1:8094/v1"):
+            or not re.fullmatch(r"[0-9a-f]{64}", config["source_sha256"])):
+        raise Blocked("configuration_invalid")
+    api = config.get("loadlab_api")
+    listener = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{4,5})/v1", api) if isinstance(api, str) else None
+    if listener is None or not 1024 <= int(listener[1]) <= 65535:
         raise Blocked("configuration_invalid")
     for key in ("root", "loadlab_root", "token_file", "targets_file", "source_root"):
         if not isinstance(config.get(key), str) or not Path(config[key]).is_absolute():

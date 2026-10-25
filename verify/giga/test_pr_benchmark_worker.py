@@ -219,6 +219,16 @@ class WorkerTests(unittest.TestCase):
             self.assertIn("candidate_source_mismatch", result["report"]["blockers"])
             self.assertEqual(self.backend.posts, [])
 
+    def test_configuration_refuses_bridge_token_egress_and_non_api_urls(self):
+        for endpoint in ("https://outside.example/v1", "http://127.0.0.1.evil:8094/v1",
+                         "http://user@127.0.0.1:8094/v1", "http://127.0.0.1:80/v1",
+                         "http://127.0.0.1:65536/v1", "http://127.0.0.1:8094/admin",
+                         "http://127.0.0.1:8094/v1?token=private", True, None):
+            self.config["loadlab_api"] = endpoint
+            self.config_path.write_text(json.dumps(self.config))
+            with self.subTest(endpoint=endpoint), self.assertRaises(worker.Blocked):
+                worker.load_config(self.config_path)
+
     def test_stale_requested_instrument_is_rejected_before_any_workload(self):
         self.request["instrument_sha256"] = "e" * 64
         self.submit()
