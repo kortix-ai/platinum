@@ -20,9 +20,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import secrets
 import shlex
 import re
+import threading
 import time
 from collections import Counter
 from functools import lru_cache
@@ -277,6 +279,31 @@ class Guard:
         time.sleep(min(0.1, self.timeout()))
 
 
+class MutationAdmission:
+    """Share monotonic mutation spacing without reserving slots for stopped work."""
+    def __init__(self, rate_per_s):
+        if not math.isfinite(rate_per_s) or rate_per_s <= 0:
+            raise ValueError("mutation admission rate must be finite and positive")
+        self.interval = 1 / rate_per_s
+        self.lock = threading.Lock()
+        self.next_at = 0
+
+    def admit(self, guard):
+        started = time.monotonic()
+        while True:
+            guard.check()
+            with self.lock:
+                guard.check()
+                now = time.monotonic()
+                remaining = self.next_at - now
+                if remaining <= 0:
+                    self.next_at = now + self.interval
+                    return now - started
+            # Recheck after every bounded sleep. Never hold the shared lock
+            # while waiting or accumulate overdue reservations into a burst.
+            time.sleep(min(0.1, remaining, guard.timeout(remaining)))
+
+
 class _BoundCtx:
     """Keep core ownership/accounting, but never inherit unbounded retry sleeps."""
     def __init__(self, fixture, guard):
@@ -302,42 +329,54 @@ class _BoundCtx:
         else:
             timeout = min(timeout, 30)
         pending, body = self.fixture.begin_operation(operation, path, body)
-        if operation and self.guard.deadline - time.monotonic() < timeout + self.fixture.cleanup_s:
-            if pending in self.fixture.pending:
-                self.fixture.pending.remove(pending)  # No POST was dispatched.
-            raise Incomplete("operation_budget")
-        bounded_timeout = self.guard.timeout(timeout)
-        self.fixture.executed = True
         started = time.monotonic()
+        dispatched = False
+        elapsed = None
         try:
-            deferred = {"_defer_born": True} if operation in ("create", "snapshot", "fork", "clone", "restore") else {}
-            code, value, ms = self.fixture.ctx.req(method, path, body,
-                timeout=bounded_timeout, retry_503=False, retry_429=False, **deferred)
-        except Exception:
-            self.fixture.finish_operation(pending, 0, None)
-            self.fixture.observe({"kind": "json", "method": method, "status": 0,
-                                  "elapsed_ms": (time.monotonic() - started) * 1000,
-                                  "response_window_s": bounded_timeout})
-            if pending is None and method == "POST":
-                self.fixture.uncertain_mutation(path, operation or "exec")
-            raise
-        finally:
+            waited = self.fixture.admit_mutation(method)
+            if operation and self.guard.deadline - time.monotonic() < timeout + self.fixture.cleanup_s:
+                raise Incomplete("operation_budget")
+            bounded_timeout = self.guard.timeout(timeout)
+            if pending is not None:
+                pending["started"] = time.monotonic()
+                pending["drain_until"] = pending["started"] + RESPONSE_WINDOWS[operation]
+            self.fixture.executed = dispatched = True
+            try:
+                deferred = {"_defer_born": True} if operation in ("create", "snapshot", "fork", "clone", "restore") else {}
+                code, value, _ = self.fixture.ctx.req(method, path, body,
+                    timeout=bounded_timeout, retry_503=False, retry_429=False, **deferred)
+            except Exception:
+                elapsed = (time.monotonic() - started) * 1000
+                self.fixture.finish_operation(pending, 0, None)
+                self.fixture.observe({"kind": "json", "method": method, "status": 0,
+                                      "elapsed_ms": elapsed,
+                                      "mutation_admission_wait_ms": waited * 1000,
+                                      "response_window_s": bounded_timeout})
+                if pending is None and method == "POST":
+                    self.fixture.uncertain_mutation(path, operation or "exec")
+                raise
             elapsed = (time.monotonic() - started) * 1000
+            self.fixture.observe({"kind": "json", "operation": operation or path.split("?")[0].rsplit("/", 1)[-1],
+                                  "method": method, "status": code, "elapsed_ms": elapsed,
+                                  "mutation_admission_wait_ms": waited * 1000,
+                                  "response_window_s": bounded_timeout, "response_sha256": _hash(value),
+                                  "api_code": _error_code(value) if code >= 400 else None})
+            self.fixture.finish_operation(pending, code, value)
+            if pending is not None and pending in self.fixture.pending and 200 <= code < 300:
+                self.fixture.validate_response(pending)
+            elif pending is None and method == "POST" and (code == 0 or code >= 500):
+                self.fixture.uncertain_mutation(path, operation or "exec")
+            # Complete responses must reach their oracle even if cancellation arrived
+            # in flight. The next dispatch and final case guard still forbid success.
+            if code == 0:
+                raise Incomplete("transport")
+            return code, value, elapsed
+        finally:
+            if not dispatched and pending in self.fixture.pending:
+                self.fixture.pending.remove(pending)  # Admission stopped before any HTTP mutation.
+            if elapsed is None:
+                elapsed = (time.monotonic() - started) * 1000
             self.fixture.metrics["request_elapsed_ms"] = self.fixture.metrics.get("request_elapsed_ms", 0) + elapsed
-        self.fixture.observe({"kind": "json", "operation": operation or path.split("?")[0].rsplit("/", 1)[-1],
-                              "method": method, "status": code, "elapsed_ms": elapsed,
-                              "response_window_s": bounded_timeout, "response_sha256": _hash(value),
-                              "api_code": _error_code(value) if code >= 400 else None})
-        self.fixture.finish_operation(pending, code, value)
-        if pending is not None and pending in self.fixture.pending and 200 <= code < 300:
-            self.fixture.validate_response(pending)
-        elif pending is None and method == "POST" and (code == 0 or code >= 500):
-            self.fixture.uncertain_mutation(path, operation or "exec")
-        # Complete responses must reach their oracle even if cancellation arrived
-        # in flight. The next dispatch and final case guard still forbid success.
-        if code == 0:
-            raise Incomplete("transport")
-        return code, value, ms
 
     def create(self, template=None, shape=None, metadata=None):
         ctx = self.fixture.ctx
@@ -369,6 +408,9 @@ class _BoundCtx:
         end = min(self.guard.deadline, time.monotonic() + timeout)
         while True:
             code, body, _ = self.req("GET", f"/v1/sandboxes/{sid}")
+            if code != 200:
+                raise Mismatch("state_http", operation="state", expected={"http": 200},
+                               observed={"http": code, "code": _error_code(body)})
             if code == 200 and isinstance(body, dict) and body.get("state") in states:
                 return body["state"]
             if time.monotonic() >= end:
@@ -382,9 +424,10 @@ class OwnedFixture:
     Full-bank create cost is declared by metadata(); target budgets are never
     silently raised. close() must be called even on errors.
     """
-    def __init__(self, ctx, *, request_timeout=300, cleanup_s=120):
+    def __init__(self, ctx, *, request_timeout=300, cleanup_s=120, mutation_admission=None):
         self.ctx = ctx
         self.request_timeout, self.cleanup_s = request_timeout, cleanup_s
+        self.mutation_admission = mutation_admission
         self.slots, self.owned, self.snapshots = {}, [], []
         self.root = "/root/giga-dynamic-" + secrets.token_hex(12)
         self.events, self.metrics = [], {}
@@ -401,6 +444,17 @@ class OwnedFixture:
     def observe(self, value):
         self.events.append(value)
         self.metrics["operations"] = self.metrics.get("operations", 0) + 1
+
+    def admit_mutation(self, method):
+        if self.mutation_admission is None or method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return 0
+        started = time.monotonic()
+        try:
+            self.mutation_admission.admit(self.guard)
+        finally:
+            waited = time.monotonic() - started
+            self.metrics["mutation_admission_wait_ms"] = self.metrics.get("mutation_admission_wait_ms", 0) + waited * 1000
+        return waited
 
 
     @staticmethod
@@ -660,25 +714,33 @@ class OwnedFixture:
         return self.slots[family]
 
     def raw(self, sid, method, suffix, data=None):
-        bounded_timeout = self.guard.timeout()
-        self.executed = True
+        started = time.monotonic()
         try:
-            code, body, headers, _ = _http(self.ctx, method, f"/v1/sandboxes/{sid}/files{suffix}",
-                data=data, headers={"Content-Type": "application/octet-stream"},
-                timeout=bounded_timeout, attempts=1, raise_transport=True)
-        except FileRequestFailure:
-            if method != "GET":
+            waited = self.admit_mutation(method)
+            bounded_timeout = self.guard.timeout()
+            self.executed = True
+            try:
+                code, body, headers, _ = _http(self.ctx, method, f"/v1/sandboxes/{sid}/files{suffix}",
+                    data=data, headers={"Content-Type": "application/octet-stream"},
+                    timeout=bounded_timeout, attempts=1, raise_transport=True)
+            except FileRequestFailure:
+                if method != "GET":
+                    self.uncertain_mutation(f"/v1/sandboxes/{sid}/files", "file_write")
+                raise
+            if method != "GET" and (code == 0 or code >= 500):
                 self.uncertain_mutation(f"/v1/sandboxes/{sid}/files", "file_write")
-            raise
-        if method != "GET" and (code == 0 or code >= 500):
-            self.uncertain_mutation(f"/v1/sandboxes/{sid}/files", "file_write")
-        self.observe({"kind": "files", "operation": "write" if method == "PUT" else
-                      "range" if "&offset=" in suffix else "read_all", "method": method, "status": code,
-                      "body_sha256": hashlib.sha256(body).hexdigest(),
-                      "headers": _header_summary(headers), "api_code": _error_code(body) if code >= 400 else None})
-        # Compare complete bytes/headers before cancellation can hide a mismatch.
-        # Pre-dispatch and final case guards still keep interrupted work unproven.
-        return code, body, headers
+            self.observe({"kind": "files", "operation": "write" if method == "PUT" else
+                          "range" if "&offset=" in suffix else "read_all", "method": method, "status": code,
+                          "elapsed_ms": (time.monotonic() - started) * 1000,
+                          "mutation_admission_wait_ms": waited * 1000, "response_window_s": bounded_timeout,
+                          "body_sha256": hashlib.sha256(body).hexdigest(),
+                          "headers": _header_summary(headers), "api_code": _error_code(body) if code >= 400 else None})
+            # Compare complete bytes/headers before cancellation can hide a mismatch.
+            # Pre-dispatch and final case guards still keep interrupted work unproven.
+            return code, body, headers
+        finally:
+            elapsed = (time.monotonic() - started) * 1000
+            self.metrics["request_elapsed_ms"] = self.metrics.get("request_elapsed_ms", 0) + elapsed
 
     def put(self, sid, path, data, mode=0o640):
         code, body, _ = self.raw(sid, "PUT", "?path=" + g.q(path) + f"&mode={mode:04o}", data)
@@ -832,7 +894,12 @@ class OwnedFixture:
                     code, _, _ = self.bound.req("DELETE", f"/v1/sandboxes/{sid}")
                     if code not in (200, 202, 204, 404):
                         raise Incomplete("cleanup_box")
-                    while self.bound.req("GET", f"/v1/sandboxes/{sid}")[0] != 404:
+                    while True:
+                        code, _, _ = self.bound.req("GET", f"/v1/sandboxes/{sid}")
+                        if code == 404:
+                            break
+                        if code != 200:
+                            raise Incomplete("cleanup_box")
                         self.guard.pause()
                     self.owned.remove(sid)
                     if sid in self.ctx.sandboxes:
@@ -1126,13 +1193,15 @@ def run_case(ctx, descriptor, fixture=None, *, deadline=None, cancel=None, reque
 
 
 def run_cases(ctx, case_ids, *, fixture=None, deadline_s=1800, per_case_s=600, cleanup_s=120,
-              cancel=None, request_timeout=300, rep=0, on_result=None):
+              cancel=None, request_timeout=300, rep=0, on_result=None, mutation_admission=None):
     """Run exactly the requested unique cases serially. Unstarted cases remain missing.
 
     All fixtures, including a supplied OwnedFixture, are closed before returning.
     No implicit case selection/substitution or retry can erase a failed attempt.
     Invocation request_timeout/cleanup_s apply even to supplied fixtures. The
     default 300-second cap does not lengthen ordinary calls beyond 30 seconds.
+    A supplied mutation_admission is shared by all writes, including bounded
+    cleanup; its wait consumes the active deadline and remains in request timing.
     Resource-creating requests use explicit response windows and a cleanup
     admission reserve. Pending ambiguous operations never become verified empty
     merely because a list is empty, a deadline expired or known IDs were deleted.
@@ -1143,10 +1212,13 @@ def run_cases(ctx, case_ids, *, fixture=None, deadline_s=1800, per_case_s=600, c
         raise ValueError("duplicate or unknown dynamic case IDs")
     if min(deadline_s, per_case_s, cleanup_s, request_timeout) <= 0:
         raise ValueError("dynamic case deadlines must be positive")
-    fixture = fixture or OwnedFixture(ctx, request_timeout=request_timeout, cleanup_s=cleanup_s)
+    fixture = fixture or OwnedFixture(ctx, request_timeout=request_timeout, cleanup_s=cleanup_s,
+                                      mutation_admission=mutation_admission)
     if fixture.ctx is not ctx or fixture.active_case or fixture.closed:
         raise ValueError("fixture context mismatch, closed or in use")
     fixture.request_timeout, fixture.cleanup_s = request_timeout, cleanup_s
+    if mutation_admission is not None:
+        fixture.mutation_admission = mutation_admission
     overall = Guard(time.monotonic() + deadline_s, cancel, request_timeout)
     results, stop_reason = [], None
     try:

@@ -1961,6 +1961,7 @@ class Run:
             import concurrent.futures as futures
             target = replace(ctx.t, budget_sandboxes=min(ctx.t.budget_sandboxes, self.spec["case_sandbox_budget"]),
                              run_budget=self.spec["case_sandbox_budget"], run_created=0)
+            mutation_admission = dynamic_cases.MutationAdmission(8)
             selected = set(ids)
             families = {}
             for definition in definitions:
@@ -1976,7 +1977,7 @@ class Run:
                 return dynamic_cases.run_cases(
                     case_ctx, case_ids, deadline_s=remaining, per_case_s=policy["per_case_s"],
                     cleanup_s=policy["cleanup_s"], cancel=self.stop, request_timeout=policy["request_timeout_s"],
-                    on_result=progress)
+                    on_result=progress, mutation_admission=mutation_admission)
 
             with futures.ThreadPoolExecutor(max_workers=policy["family_concurrency"]) as executor:
                 pending = [executor.submit(run_family, case_ids) for case_ids in families.values()]

@@ -277,6 +277,114 @@ class LocalPlatform:
         return 404, {"code": "unknown"}, {}
 
 
+class AdmissionClock:
+    """Advance only admission sleeps; HTTP and subprocess oracles stay real."""
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class MutationAdmissionTests(unittest.TestCase):
+    def test_rate_must_be_finite_and_positive(self):
+        for rate in (0, -1, float("inf"), float("nan")):
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                dynamic.MutationAdmission(rate)
+
+    def test_concurrent_waiters_are_spaced_and_do_not_hold_the_lock_asleep(self):
+        condition = threading.Condition()
+        state = {"now": 100.0, "sleeping": 0, "completed": 0}
+        barrier = threading.Barrier(6)
+        admitted, errors = [], []
+
+        def monotonic():
+            with condition:
+                return state["now"]
+
+        def sleep(seconds):
+            with condition:
+                until = state["now"] + seconds
+                state["sleeping"] += 1
+                condition.notify_all()
+                try:
+                    if not condition.wait_for(lambda: state["now"] >= until, timeout=3):
+                        raise TimeoutError("admission waiter did not wake")
+                finally:
+                    state["sleeping"] -= 1
+
+        admission = dynamic.MutationAdmission(8)
+
+        def worker():
+            try:
+                barrier.wait(timeout=3)
+                waited = admission.admit(dynamic.Guard(110))
+                with condition:
+                    admitted.append(waited)
+            except Exception as error:
+                with condition:
+                    errors.append(error)
+            finally:
+                with condition:
+                    state["completed"] += 1
+                    condition.notify_all()
+
+        with patch.object(dynamic.time, "monotonic", side_effect=monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=sleep):
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(5)]
+            for thread in threads:
+                thread.start()
+            try:
+                barrier.wait(timeout=3)
+                for completed in range(1, 5):
+                    with condition:
+                        self.assertTrue(condition.wait_for(
+                            lambda: state["completed"] == completed and state["sleeping"] == 5 - completed,
+                            timeout=3), state)
+                        state["now"] += 0.125
+                        condition.notify_all()
+                with condition:
+                    self.assertTrue(condition.wait_for(lambda: state["completed"] == 5, timeout=3), state)
+            finally:
+                with condition:
+                    state["now"] = 110
+                    condition.notify_all()
+                for thread in threads:
+                    thread.join(3)
+        self.assertFalse(errors, errors)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(admitted), [0, 0.125, 0.25, 0.375, 0.5])
+
+    def test_oversleep_never_accumulates_catchup_mutations(self):
+        clock = AdmissionClock()
+        admission = dynamic.MutationAdmission(8)
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+            guard = dynamic.Guard(120)
+            self.assertEqual(admission.admit(guard), 0)
+            with patch.object(dynamic.time, "sleep", side_effect=lambda seconds: clock.sleep(3)):
+                self.assertEqual(admission.admit(guard), 3)
+            # The delayed grant starts a fresh interval, not a backlog of grants.
+            self.assertAlmostEqual(admission.admit(guard), 0.125)
+
+    def test_cancelled_waiter_does_not_reserve_a_future_slot(self):
+        clock = AdmissionClock()
+        cancel = threading.Event()
+        admission = dynamic.MutationAdmission(8)
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+            admission.admit(dynamic.Guard(110))
+            cancel.set()
+            with self.assertRaises(dynamic.Incomplete) as error:
+                admission.admit(dynamic.Guard(110, cancel))
+            self.assertEqual(error.exception.category, "cancelled")
+            cancel.clear()
+            self.assertAlmostEqual(admission.admit(dynamic.Guard(110, cancel)), 0.125)
+
+
 class DynamicCasesTests(unittest.TestCase):
     def setUp(self):
         self.window_patch = patch.dict(dynamic.RESPONSE_WINDOWS, {key: 0.5 for key in dynamic.RESPONSE_WINDOWS})
@@ -409,6 +517,7 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertNotIn("verified_checkpoints", result["metrics"])
 
     def test_http_refusals_remain_failed_single_attempt_with_safe_operation_proof(self):
+        self.fixture.mutation_admission = dynamic.MutationAdmission(8)
         for fault, family, operation, category in (("write_refusal", "ranges", "write", "file_write_contract"),
                                                    ("exec_refusal", "execution", "exec", "exec_contract")):
             with self.subTest(fault=fault):
@@ -435,6 +544,241 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertNotIn("private-server-detail", serialized)
                 self.assertNotIn(self.ctx.t.key, serialized)
                 self.assertLess(len(result["detail"]), 1500)
+
+    def test_rate_limited_root_cleanup_stays_unproven_after_successful_final_deletion(self):
+        clock = AdmissionClock()
+        admission = dynamic.MutationAdmission(8)
+        original = self.platform.dispatch
+        refused = []
+
+        def reject_cleanup(method, path, data):
+            if method == "POST" and path.endswith("/exec"):
+                command = json.loads(data).get("cmd", "")
+                if "print(json.dumps(not os.path.lexists(root)))" in command:
+                    refused.append(path)
+                    return 429, {"code": "rate_limited"}, {}
+            return original(method, path, data)
+
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep), \
+             patch.object(self.platform, "dispatch", side_effect=reject_cleanup):
+            result = dynamic.run_cases(self.ctx, [self.case("ranges")["case_id"]],
+                                       fixture=self.fixture, mutation_admission=admission,
+                                       per_case_s=15, cleanup_s=3)
+        row = result["results"][0]
+        self.assertEqual(len(refused), 1)  # No retry of the actual 429.
+        self.assertEqual((row["status"], row["failure_category"]), ("error", "cleanup"))
+        self.assertEqual(row["oracle_outcome"], "pass")
+        self.assertFalse(row["oracle_verified"])
+        self.assertEqual(row["cleanup"]["failure_categories"], ["root"])
+        self.assertFalse(row["cleanup"]["quarantined"])
+        self.assertFalse(row["cleanup"]["pending_operations"])
+        self.assertEqual(result["cleanup"]["status"], "pass")
+        self.assertEqual(result["coverage"]["passing"], 0)
+        self.assertFalse(self.fixture.owned)
+        self.assertFalse(self.platform.disks)
+
+
+    def test_rate_limited_state_poll_is_failed_without_a_second_read(self):
+        original = self.platform.dispatch
+        refused = []
+
+        def reject_state(method, path, data):
+            if (method == "GET" and path.rstrip("/").split("/")[-2:-1] == ["sandboxes"]
+                    and not self.platform.deleted):
+                refused.append(path)
+                return 429, {"code": "rate_limited"}, {}
+            return original(method, path, data)
+
+        self.fixture.mutation_admission = dynamic.MutationAdmission(8)
+        with patch.object(self.platform, "dispatch", side_effect=reject_state):
+            result = self.run_one(self.case("ranges"))
+        self.assertEqual(len(refused), 1)
+        self.assertEqual((result["status"], result["failure_category"]), ("fail", "state_http"))
+        self.assertEqual(result["failure_evidence"]["observed"], {"http": 429, "code": "rate_limited"})
+        self.assertFalse(result["oracle_verified"])
+        self.assertEqual(result["cleanup"]["status"], "pass")
+        self.assertFalse(self.platform.disks)
+
+    def test_rate_limited_cleanup_inventory_cannot_be_polled_into_empty_proof(self):
+        self.assert_pass(self.run_one(self.case("ranges")))
+        sid = self.fixture.slots["ranges"]
+        original = self.platform.dispatch
+        refused = []
+
+        def reject_absence(method, path, data):
+            if method == "GET" and path == f"/v1/sandboxes/{sid}":
+                refused.append(path)
+                return 429, {"code": "rate_limited"}, {}
+            return original(method, path, data)
+
+        self.fixture.mutation_admission = dynamic.MutationAdmission(8)
+        with patch.object(self.platform, "dispatch", side_effect=reject_absence):
+            cleanup = self.fixture.close()
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(cleanup["status"], "error")
+        self.assertIn("sandbox", cleanup["failure_categories"])
+        self.assertEqual(cleanup["remaining_sandboxes"], 1)
+        self.assertIn(sid, self.fixture.owned)
+        self.assertIn(sid, self.ctx.sandboxes)
+        self.assertNotIn(sid, self.platform.disks)  # Deleted, but absence was not proved.
+        self.assertEqual(self.fixture.close()["status"], "pass")
+
+    def test_shared_admission_paces_json_files_and_owned_cleanup_with_visible_wait(self):
+        clock = AdmissionClock()
+        admission = dynamic.MutationAdmission(8)
+        sent = []
+        original = self.platform.dispatch
+
+        def dispatch(method, path, data):
+            sent.append((clock.now, method, urlsplit(path).path))
+            return original(method, path, data)
+
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep), \
+             patch.object(dynamic.time, "time", side_effect=lambda: 1000 + clock.now), \
+             patch.object(self.platform, "dispatch", side_effect=dispatch):
+            admission.admit(dynamic.Guard(200))
+            result = dynamic.run_cases(self.ctx, [self.case("snapshots", journey="fork")["case_id"]],
+                                       fixture=self.fixture, mutation_admission=admission,
+                                       per_case_s=30, cleanup_s=3)
+        row = result["results"][0]
+        self.assert_pass(row)
+        mutations = [(at, method, path) for at, method, path in sent if method in ("POST", "PUT", "PATCH", "DELETE")]
+        self.assertTrue(all(right[0] - left[0] >= 0.125 for left, right in zip(mutations, mutations[1:])))
+        self.assertTrue(any(method == "PUT" for _, method, _ in mutations))
+        self.assertTrue(any(method == "DELETE" and "/snapshots/" in path for _, method, path in mutations))
+        self.assertEqual(sum(method == "DELETE" and "/snapshots/" not in path for _, method, path in mutations), 2)
+        self.assertEqual(result["cleanup"]["status"], "pass")
+        self.assertFalse(self.platform.disks)
+        self.assertFalse(self.platform.snaps)
+        wait_ms = row["metrics"]["mutation_admission_wait_ms"]
+        self.assertGreater(wait_ms, 0)
+        self.assertGreaterEqual(row["metrics"]["request_elapsed_ms"], wait_ms)
+        self.assertGreaterEqual((row["t"][1] - row["t"][0]) * 1000 + 1e-6, wait_ms)
+        for event in row["request_evidence"]:
+            self.assertGreaterEqual(event["elapsed_ms"], event["mutation_admission_wait_ms"])
+
+    def test_admission_wait_is_not_counted_as_an_extra_http_operation(self):
+        self.assert_pass(self.run_one(self.case("ranges")))
+        sid = self.fixture.slots["ranges"]
+        clock = AdmissionClock()
+        self.fixture.mutation_admission = dynamic.MutationAdmission(8)
+        self.fixture.metrics = {}
+        before = len(self.platform.traces)
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+            self.fixture.guard = dynamic.Guard(110)
+            for _ in range(2):
+                code, _, _ = self.fixture.bound.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true"})
+                self.assertEqual(code, 200)
+        dispatched = len(self.platform.traces) - before
+        self.assertEqual(dispatched, 2)
+        self.assertEqual(self.fixture.metrics["operations"], dispatched)
+        self.assertGreater(self.fixture.metrics["mutation_admission_wait_ms"], 0)
+        self.fixture.mutation_admission = None
+
+    def test_admission_wait_stops_json_file_and_create_before_dispatch_on_cancel_or_deadline(self):
+        for operation in ("exec", "file_write", "create"):
+            for stop in ("cancelled", "deadline"):
+                with self.subTest(operation=operation, stop=stop):
+                    clock = AdmissionClock()
+                    cancel = threading.Event()
+                    admission = dynamic.MutationAdmission(8)
+                    self.fixture.mutation_admission = admission
+                    self.fixture.executed = False
+                    before = len(self.platform.traces)
+
+                    def sleep(seconds):
+                        clock.sleep(seconds)
+                        if stop == "cancelled":
+                            cancel.set()
+
+                    with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+                         patch.object(dynamic.time, "sleep", side_effect=sleep):
+                        admission.admit(dynamic.Guard(200))
+                        self.fixture.guard = dynamic.Guard(clock.now + (10 if stop == "cancelled" else 0.05), cancel)
+                        if operation == "create":
+                            # Keep the response/cleanup reserve check independent
+                            # from this queue-deadline boundary.
+                            self.fixture.cleanup_s = 0.001
+                            windows = patch.dict(dynamic.RESPONSE_WINDOWS, {"create": 0.001})
+                        else:
+                            windows = patch.dict(dynamic.RESPONSE_WINDOWS, {})
+                        with windows, self.assertRaises(dynamic.Incomplete) as error:
+                            if operation == "create":
+                                self.fixture.bound.create()
+                            elif operation == "exec":
+                                self.fixture.bound.req("POST", "/v1/sandboxes/sbx_unused/exec", {})
+                            else:
+                                self.fixture.raw("sbx_unused", "PUT", "?path=/unused", b"x")
+                    self.assertEqual(error.exception.category, stop)
+                    self.assertFalse(any(method != "GET" for method, *_ in self.platform.traces[before:]))
+                    self.assertFalse(self.fixture.pending)
+                    self.assertFalse(self.fixture.quarantined)
+                    if operation != "create":
+                        self.assertFalse(self.fixture.executed)
+                    # Ownership inventory reads may execute before create
+                    # admission, but no case mutation was dispatched.
+                    self.assertGreater(self.fixture.metrics["mutation_admission_wait_ms"], 0)
+                    self.assertGreater(self.fixture.metrics["request_elapsed_ms"], 0)
+        self.fixture.cleanup_s = 3
+
+    def test_queued_create_must_still_fit_response_and_cleanup_reserve(self):
+        clock = AdmissionClock()
+        admission = dynamic.MutationAdmission(1)
+        self.fixture.mutation_admission = admission
+        self.fixture.cleanup_s = 1
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+            admission.admit(dynamic.Guard(110))
+            self.fixture.guard = dynamic.Guard(102)
+            with self.assertRaises(dynamic.Incomplete) as error:
+                self.fixture.bound.create()
+        self.assertEqual(error.exception.category, "operation_budget")
+        self.assertFalse(any(method == "POST" for method, *_ in self.platform.traces))
+        self.assertFalse(self.fixture.pending)
+        self.assertFalse(self.fixture.quarantined)
+        self.assertAlmostEqual(self.fixture.metrics["mutation_admission_wait_ms"], 1000)
+
+    def test_json_and_file_reads_do_not_wait_for_mutation_admission(self):
+        self.assert_pass(self.run_one(self.case("ranges")))
+        sid = self.fixture.slots["ranges"]
+        clock = AdmissionClock()
+        admission = dynamic.MutationAdmission(8)
+        self.fixture.mutation_admission = admission
+        self.fixture.metrics = {}
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+            admission.admit(dynamic.Guard(110))
+            self.fixture.guard = dynamic.Guard(110)
+            self.assertEqual(self.fixture.bound.req("GET", f"/v1/sandboxes/{sid}")[0], 200)
+            self.assertEqual(self.fixture.raw(sid, "GET", "?path=" + self.fixture.root + "/removed")[0], 404)
+        self.assertEqual(clock.now, 100)
+        self.assertNotIn("mutation_admission_wait_ms", self.fixture.metrics)
+        self.fixture.mutation_admission = None
+
+    def test_cleanup_admission_deadline_never_dispatches_or_claims_empty_ownership(self):
+        self.assert_pass(self.run_one(self.case("ranges")))
+        sid = self.fixture.slots["ranges"]
+        clock = AdmissionClock()
+        admission = dynamic.MutationAdmission(8)
+        self.fixture.mutation_admission = admission
+        self.fixture.cleanup_s = 0.05
+        before = len(self.platform.traces)
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+            admission.admit(dynamic.Guard(110))
+            cleanup = self.fixture.cleanup(roots=[sid], boxes=[sid])
+        self.assertEqual(cleanup["status"], "error")
+        self.assertEqual(set(cleanup["failure_categories"]), {"root", "sandbox"})
+        self.assertEqual(cleanup["remaining_sandboxes"], 1)
+        self.assertEqual(self.fixture.owned, [sid])
+        self.assertIn(sid, self.ctx.sandboxes)
+        self.assertIn(sid, self.platform.disks)
+        self.assertEqual(len(self.platform.traces), before)
+        self.fixture.mutation_admission = None
+        self.fixture.cleanup_s = 3
 
     def test_header_and_stream_failures_expose_comparisons_without_payloads(self):
         self.platform.fault = "missing_mode"
@@ -976,6 +1320,7 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertEqual(len(set(born)), self.platform.serial - before_serial)
 
     def test_empty_inventory_does_not_prove_unknown_post_never_committed(self):
+        self.fixture.mutation_admission = dynamic.MutationAdmission(8)
         original = self.ctx._req
         attempts = []
 
