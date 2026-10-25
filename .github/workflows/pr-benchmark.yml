@@ -16,6 +16,8 @@ on:
 
 permissions:
   contents: read
+  # Label recovery lists repository issues, including merged pull requests.
+  issues: read
   pull-requests: write
   statuses: write
 

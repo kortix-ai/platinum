@@ -48,6 +48,11 @@ backend or an older completed report cannot qualify current defaults.
   comparison table; full source, scope and blockers stay collapsed. No external
   image host or additional image-publishing credential is needed.
 
+Label reconciliation reads GitHub's repository Issues API, which includes
+pull requests. Keep `issues: read` in the controller workflow: `pull-requests:
+write` permits PR comments but does not authorize that repository-wide list.
+A failed publication does not restart the durable workload attempt.
+
 `pr-benchmark.yml` runs trusted workflow code only, refuses forks, and uses
 the dedicated command-restricted `PR_BENCH_SSH_KEY` secret with the pinned
 `PR_BENCH_SSH_HOST` and `PR_BENCH_KNOWN_HOSTS` variables. The bridge accepts
