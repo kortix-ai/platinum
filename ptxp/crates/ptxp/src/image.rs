@@ -364,6 +364,9 @@ pub fn daemons_script() -> String {
     format!(
         r#"B={bin}
 if command -v dockerd >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null 2>&1; then
+  # A pid file or socket left by the last boot (the root disk survives stop/start)
+  # makes dockerd refuse to start: nothing is running, so they are stale.
+  rm -f /var/run/docker.pid /var/run/docker.sock
   setsid dockerd >/var/log/dockerd.log 2>&1 </dev/null &
 fi
 # Running on a binary that setup replaced: stopped, so the new one takes over.

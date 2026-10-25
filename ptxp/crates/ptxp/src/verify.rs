@@ -79,6 +79,10 @@ pub enum Repair {
     Upgrade,
     /// Box setup again (shims, the link agent, dockerd).
     Setup,
+    /// The box's daemons (dockerd, the link agent) started through
+    /// [`exec::spawn`], then dockerd waited for: a daemon started inside a
+    /// plain exec is reaped when that exec answers.
+    Daemons,
     /// [`doctor::fix`]: config paths, the Claude login, stray ptxp files.
     Doctor,
     /// The link daemon here (re)started on this build, then waited for
@@ -164,7 +168,7 @@ pub fn box_checks() -> Vec<VCheck> {
         c(
             "Docker",
             as_dev_in(None, "if docker info >/dev/null 2>&1; then echo Docker answers as dev; else pgrep -x dockerd >/dev/null && echo dockerd runs but does not answer dev || echo dockerd is not running; exit 1; fi"),
-            Some(Repair::Sh("pgrep -x dockerd >/dev/null || { setsid dockerd >/var/log/dockerd.log 2>&1 </dev/null & }; i=0; while [ $i -lt 30 ]; do docker info >/dev/null 2>&1 && { echo dockerd started; exit 0; }; sleep 1; i=$((i+1)); done; echo dockerd did not start: $(tail -n1 /var/log/dockerd.log 2>/dev/null | cut -c1-120); exit 1".into())),
+            Some(Repair::Daemons),
             "a box whose kernel cannot run Docker needs the current image: ptxp image --rebuild, then a new box (ptxp new)",
         ),
         c(
@@ -587,6 +591,18 @@ pub async fn run(ctx: &Ctx, b: &DevBox, fix: bool, max_rounds: u32, ui: &Ui) -> 
                     match upgrade(ctx, b, &tr).await {
                         Ok(u) => vec![format!("upgraded the box to image rev {}", u.rev)],
                         Err(e) => vec![format!("upgrade failed: {e}")],
+                    }
+                }
+                Repair::Daemons => {
+                    tr.set("starting the box's daemons");
+                    let started = exec::spawn(ctx, b, &crate::image::daemons_script(), Duration::from_secs(60)).await;
+                    let wait = "i=0; while [ $i -lt 30 ]; do docker info >/dev/null 2>&1 && { echo dockerd started; exit 0; }; sleep 1; i=$((i+1)); done; echo dockerd did not start: $(tail -n1 /var/log/dockerd.log 2>/dev/null | cut -c1-120); exit 1";
+                    match started {
+                        Err(e) => vec![format!("starting the daemons failed: {e}")],
+                        Ok(_) => match exec::run_long(ctx, b, wait, &|_| {}, Duration::from_secs(60)).await {
+                            Ok(r) => vec![format!("{} (exit {})", r.stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("started"), r.code)],
+                            Err(e) => vec![format!("waiting for dockerd failed: {e}")],
+                        },
                     }
                 }
                 Repair::Setup => {

@@ -32,7 +32,7 @@ the platform has it.
 |---|---|
 | R1 R2 R3 R12 R17 R19 R20 R22 R23 R25 R26 R28 in full; R4 home shared (private mounts ≈ 1 s); R5 fork/scale; R8 R9 R10 R11 (web without Metrics); R13 E2E + kortix parity; R15 budgets measured; R16 events + `ptxp bench --suite quick`; R18 resize = fast restart with sessions restored | R27 shared `/work` (needs node share for the org: on automatically when `/v1/volumes/limits` says `node_share: true`); R18 live resize and R24 autopilot (need `feat/live-resize` deployed); R21 swarm suite; the scheduled hill-climb loop; web Metrics; the 10k primitive (`shared-fs-10k.md`) |
 
-v1 is done when: the live E2E suite is green, `devflow-kortix.sh` passes every
+v1 is **done** (2026-10-25): E2E 237/0 (`reports/experience/e2e-2026-10-25T01-11-01.md`), kortix parity 115/0 (round 6), `ptxp` 0.1.0 installed on the author's computer. The criterion was: the live E2E suite is green, `devflow-kortix.sh` passes every
 check for suna, platinum and company on a box migrated with their dev-lane
 secrets, and `ptxp` is installed on the author's computer.
 
