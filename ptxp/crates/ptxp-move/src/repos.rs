@@ -168,6 +168,26 @@ pub fn find_worktrees(main: &Path, root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Detached HEADs of `main`'s worktrees (itself included): commits only a
+/// worktree may reach, so the main repo's bundle must carry them.
+fn detached_heads(main: &Path) -> Vec<String> {
+    let out = git(main, &["worktree", "list", "--porcelain", "-z"]);
+    let mut head = None;
+    let mut shas = Vec::new();
+    for f in out.fields() {
+        if let Some(s) = f.strip_prefix("HEAD ") {
+            head = Some(s.to_string());
+        } else if f == "detached" {
+            shas.extend(head.take());
+        } else if f.starts_with("worktree ") {
+            head = None;
+        }
+    }
+    shas.sort();
+    shas.dedup();
+    shas
+}
+
 // ── planning ─────────────────────────────────────────────────────────────────
 
 /// Plans for every repo under `root`, mains first, then (with
@@ -574,7 +594,9 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
     let stash_lines = if main { git(p, &["stash", "list", "--format=%H%x09%gs"]).text() } else { String::new() };
     let stash_shas: Vec<String> = stash_lines.lines().filter_map(|l| l.split('\t').next()).map(str::to_string).collect();
 
-    // Commits the box will not get from the remote. A worktree's are its main's.
+    // Commits the box will not get from the remote. A worktree's are its main's,
+    // a detached worktree HEAD too (no branch reaches it: `--branches` misses it).
+    let tips: Vec<String> = if main { stash_shas.iter().cloned().chain(detached_heads(p)).collect() } else { Vec::new() };
     if main && !plan.head.is_empty() {
         let mut args: Vec<String> = vec!["bundle".into(), "create".into(), tmp.join("local.bundle").to_string_lossy().into_owned(), "--branches".into()];
         match (&remote, clone) {
@@ -584,21 +606,21 @@ pub fn stage_local(plan: &RepoPlan, tmp: &Path, clone: bool) -> anyhow::Result<S
                 // the remote (never pruned here) is only in the bundle (bench:
                 // suna's 2,056 branches, dozens of them gone from GitHub).
                 Some(have) => {
-                    args.extend(stash_shas.iter().cloned());
+                    args.extend(tips.iter().cloned());
                     if !have.is_empty() {
                         args.push("--not".into());
                         args.extend(have);
                     }
                 }
-                None if plan.local_only_commits > 0 || !stash_shas.is_empty() => {
-                    args.extend(stash_shas.iter().cloned());
+                None if plan.local_only_commits > 0 || !tips.is_empty() => {
+                    args.extend(tips.iter().cloned());
                     args.extend(["--not".into(), format!("--remotes={name}")]);
                 }
                 None => args.clear(),
             },
             _ => {
                 args.push("--tags".into());
-                args.extend(stash_shas.iter().cloned());
+                args.extend(tips.iter().cloned());
             }
         }
         if !args.is_empty() {
@@ -1558,6 +1580,30 @@ mod tests {
         assert_eq!(fs::read_link(dest.join("link-to-a")).unwrap(), Path::new("a.txt"));
         assert_eq!(fs::metadata(dest.join(".env.local")).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(g(&dest, &["rev-parse", "--abbrev-ref", "main@{upstream}"]), "origin/main");
+    }
+
+    #[test]
+    fn a_detached_worktree_head_no_branch_reaches_moves_in_the_main_bundle() {
+        // kortix suna: an agent worktree detached at a commit on no branch,
+        // local or remote; `worktree add --detach` on the box needs it.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (root, repo) = fixture(home);
+        let wt = root.join("app-agent");
+        g(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "origin/main"]);
+        put(&wt.join("c.txt"), "agent\n");
+        g(&wt, &["add", "c.txt"]);
+        g(&wt, &["commit", "-qm", "agent"]);
+        let sha = g(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(detached_heads(&repo), [sha.clone()]);
+        let remote = home.join("remote.git");
+        for clone in [Some(remote.to_str().unwrap()), None] {
+            let dest = round_trip(&repo, home, clone);
+            g(&dest, &["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+            fs::remove_dir_all(home.join("box")).unwrap();
+            fs::remove_dir_all(home.join("stage")).unwrap();
+            fs::remove_dir_all(home.join("tmp")).unwrap();
+        }
     }
 
     #[test]

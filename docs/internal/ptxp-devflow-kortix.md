@@ -344,6 +344,16 @@ no-op. Product finding, fixed:
 |---|---|---|
 | a first onboard from a non-interactive context kept agent-browser 0.34.0 | round 2's diagnosis was incomplete: Homebrew's 0.34.0 (`/opt/homebrew/bin`, first on that PATH) shadowed nvm's 0.38.1, because `tools::for_box` took the PATH copy's version and read nvm only when PATH had none | `for_box` always reads the node-manager installs too and takes the newest version of all of them (`tools::newest`), so the box gets the copy the login shell runs whatever PATH ptxp started under |
 
+## Round 5 (2026-10-25): a detached worktree on no branch
+
+Fresh onboard of all three on `kortix-v1`: devflow `--deep` 114 pass, 1 fail
+(C04, company's own suites as before), 0 warn, 1 skip. The onboard itself
+exited 1 on one of suna's ~40 moved `.claude/worktrees`. Product finding, fixed:
+
+| Finding | Cause | Fix |
+|---|---|---|
+| `agent-a9e27da97d5bfe606`: `fatal: invalid reference: 961de41d76…`, adding the worktree failed (exit 128) | the worktree sits detached at a commit no local or remote branch contains; `stage_local` built the main repo's `local.bundle` from `--branches` plus stash SHAs, treating a worktree's commits as its main's, so that commit never reached the box | `stage_local` adds every detached worktree HEAD of the main repo (`detached_heads`, from `git worktree list --porcelain`) to the bundle tips, after `--not` what the remote has; a remote that cannot be asked still bundles them (`--not --remotes`). Test: `a_detached_worktree_head_no_branch_reaches_moves_in_the_main_bundle` (clone and no-remote paths) |
+
 ## Unverified
 
 - pnpm 8.11 `ignore-scripts=true` skipping the root `prepare` is inferred from
