@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-10-25T02:44:37.555372+00:00",
+  "scope": "only_owned_current_claim_scratch_and_native_runtime",
+  "root": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/current-claims-20261025-jumy3a83",
+  "rootAbsent": true,
+  "rootLogicalFilesRemoved": 36990,
+  "rootLogicalBytesRemoved": 438251289,
+  "physicalDiskBytesFreedClaim": null,
+  "rawArchiveSHA256": "f7d2905d188ba9699b2b760d0c2b2cd9be3d919ad9a4da11b7a215c7b98101c6",
+  "rawArchiveBytes": 6398224,
+  "archiveEveryMemberVerifiedBeforeRemoval": true,
+  "nativeRuntimeCleanup": {
+    "recordedAt": "2026-10-25T02:40:49.488299+00:00",
+    "scope": "exact_owned_native_runtime_only",
+    "owner": "current-claims-20261025-jumy3a83",
+    "preRemovalPostPoolCloseCounts": {
+      "hosts": 0,
+      "commands": 0,
+      "sandboxes": 0,
+      "templates": 0,
+      "orgs": 0,
+      "watermarks": 0,
+      "deletions": 0,
+      "hostEvents": 0,
+      "experimentalIndexes": 0,
+      "otherClientSessions": 0
+    },
+    "verifiedPGContainerId": "eb4f0b9d5cc244daeeed81f4a65d5346860f4b005f5fd14443f423f8bc3a77c7",
+    "pgRemoval": {
+      "name": "final-owned-pg-remove",
+      "at": "2026-10-25T02:40:49.016059+00:00",
+      "argv": [
+        "docker",
+        "rm",
+        "-f",
+        "current-claims-20261025-jumy3a83-pg"
+      ],
+      "exitCode": 0,
+      "stdout": "current-claims-20261025-jumy3a83-pg\n",
+      "stderr": "",
+      "elapsedSeconds": 0.2989254589192569
+    },
+    "networkRemoval": {
+      "name": "final-owned-network-remove",
+      "at": "2026-10-25T02:40:49.315478+00:00",
+      "argv": [
+        "docker",
+        "network",
+        "rm",
+        "current-claims-20261025-jumy3a83-internal"
+      ],
+      "exitCode": 0,
+      "stdout": "current-claims-20261025-jumy3a83-internal\n",
+      "stderr": "",
+      "elapsedSeconds": 0.0947817909764126
+    },
+    "remainingOwnedContainers": [],
+    "remainingOwnedVolumes": [],
+    "remainingOwnedNetworks": [],
+    "sharedImagesRemoved": false,
+    "worktreesRemovedThisCycle": 0,
+    "productionOrSharedDevTouched": false
+  },
+  "privateProfilesOrWorktreesRemoved": false,
+  "sharedImagesRemoved": false,
+  "externalProductionOrSharedDevResourcesCreated": 0
+}
