@@ -549,7 +549,7 @@ const fsRm = defineCommand({
   }),
 });
 const fsMkdir = defineCommand({
-  meta: { name: 'mkdir', description: 'Create a directory (-p) in a sandbox.' },
+  meta: { name: 'mkdir', description: 'Create a directory in a sandbox, with any missing parents.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     await ctx.client.post(`/v1/sandboxes/${args.id}/files/mkdir`, {}, { path: args.path });
@@ -658,11 +658,11 @@ const fsCmd = defineCommand({
 
 // ── snapshot / fork / clone ────────────────────────────────────────────────
 const snapshot = defineCommand({
-  meta: { name: 'snapshot', description: 'Snapshot a running sandbox (disk + memory).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Snapshot name' } },
+  meta: { name: 'snapshot', description: 'Snapshot a running sandbox\'s disk (memory and processes are not captured).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const sp = spinner('snapshotting');
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` snapshot ${r.snapshot_id || r.id || ''}`);
     render(r, ctx.output);
   }),
@@ -740,10 +740,18 @@ const fork = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' } },
   run: handler(async (ctx, args) => {
     const sp = spinner('forking');
-    const body: Record<string, unknown> = {};
-    if (args.name) body.name = args.name;
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, body).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
+    // The fork endpoint takes no body, so the name is set on the new sandbox
+    // afterwards. A failure here leaves the fork in place, unnamed.
+    if (args.name && r.id) {
+      try {
+        const named = await ctx.client.patch(`/v1/sandboxes/${resourceIdSegment(String(r.id), 'sandbox id')}`, { name: String(args.name) });
+        r.name = named?.name ?? String(args.name);
+      } catch (e: any) {
+        throw new CliError(`forked ${r.id} but could not name it: ${e?.message ?? e}`, `pt sandbox rename ${r.id} <name>`);
+      }
+    }
     render(r, ctx.output);
   }),
 });
@@ -1060,7 +1068,7 @@ export const shellCommand = defineCommand({
       template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
     }
     const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
-    const body: Record<string, unknown> = { template, type: 'ephemeral' };
+    const body: Record<string, unknown> = { template };
     if (volumes) body.volumes = volumes;
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     const waitMs = Number(args.timeout || 120) * 1000;

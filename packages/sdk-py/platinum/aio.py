@@ -62,6 +62,9 @@ from . import (
     _check_allow,
     _port_segment,
     _resource_id_segment,
+    _SNAPSHOT_NAME_DEPRECATED,
+    _TYPE_DEPRECATED,
+    _warn_deprecated,
     _secret_path,
     _serialize_secret_attach,
     _str,
@@ -254,14 +257,19 @@ class _AsyncSandboxes:
         contract — the egress a credential needs is derived and applied
         before first boot, nothing lands in the guest, and an unresolvable
         entry fails the create.
+
+        ``type`` is deprecated: the API ignores it, so it is no longer sent and
+        passing it emits a DeprecationWarning.
         """
+        if type is not None:
+            _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
         if template is not None:
             body["template"] = template
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
@@ -293,7 +301,7 @@ class _AsyncSandboxes:
         started = time.time()
         r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
         sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                           host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+                           host_id=r.get("host_id"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
             await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                                   poll_past_deadline=False, last=r)
@@ -573,11 +581,10 @@ class _AsyncWebhooks:
 class AsyncSandbox:
     def __init__(self, client: AsyncPlatinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
-                 host_id: Optional[str] = None, warm: Optional[bool] = None,
+                 host_id: Optional[str] = None,
                  exposed: Optional[list[dict[str, Any]]] = None):
         self._c = client
         self.id = sandbox_id
-        self.warm = bool(warm)
         self.name = name
         self.host_id = host_id
         self.exposed: list[dict[str, Any]] = exposed or []
@@ -715,8 +722,10 @@ class AsyncSandbox:
     async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                        clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
         """Async twin of Sandbox.snapshot — see its docstring for semantics."""
+        if name is not None:
+            _warn_deprecated(_SNAPSHOT_NAME_DEPRECATED)
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
-                                     json=_compact({"name": name, "scrub_env": scrub_env,
+                                     json=_compact({"scrub_env": scrub_env,
                                                     "clear_tmp": clear_tmp,
                                                     "clear_ssh_keys": clear_ssh_keys})))
 
@@ -748,6 +757,11 @@ class AsyncSandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return await self._c.sandboxes.update(self.id, auto_resume=enabled)
+
+    async def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
+        """Async twin of Sandbox.set_env — see its docstring for semantics."""
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/env", json={"env": env}))
 
     async def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(

@@ -41,6 +41,13 @@ test('setEnv preserves null removals and the server application timing', async (
   expect(JSON.parse(calls[0].body as string)).toEqual({ env: { KEEP: 'fixture', REMOVE: null } });
 });
 
+test('sandboxes.create never sends the deprecated `type` field', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'sbx_1', state: 'provisioning', host_id: 'h', warm: true }));
+  const sbx = await dn.sandboxes.create({ template: 't', type: 'ephemeral', auto_stop_minutes: 5 });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ template: 't', auto_stop_minutes: 5 });
+  expect('warm' in sbx).toBe(false);
+});
+
 test('expose({ protocol: "tcp" }) sends the protocol and returns the raw TCP address', async () => {
   const res = { port: 25565, url: 'tcp://25565-x.sbx.platinum.dev:20001', public: true, protocol: 'tcp', host: '25565-x.sbx.platinum.dev', public_port: 20001, sandbox_id: 'sbx_1' };
   const { dn, calls } = client(() => json(200, res));

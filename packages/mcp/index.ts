@@ -17,7 +17,7 @@ if (!TOKEN) {
   // up in a user's agent config could quietly authenticate against a
   // production cluster if the operator forgot to rotate the dev token.
   console.error('[platinum-mcp] PT_TOKEN env var is required — refusing to start.');
-  console.error('[platinum-mcp] Run `pt mcp start` (keychain auth), or mint a key in the dashboard and set PT_TOKEN.');
+  console.error('[platinum-mcp] Run `pt login` then `pt mcp start` (reads the saved credentials file), or mint a key in the dashboard and set PT_TOKEN.');
   process.exit(2);
 }
 
