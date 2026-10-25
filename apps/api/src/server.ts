@@ -786,6 +786,13 @@ fi
 #           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
+# Keep a copy of everything this script prints: it ends in a reboot, which takes
+# the terminal (and any stage output an operator did not save) with it.
+# Root-only: a failing stage can print a token or key it was handed.
+PT_INSTALL_LOG="\${PT_INSTALL_LOG:-/var/log/platinum-install.log}"
+( umask 077; : >> "\$PT_INSTALL_LOG" )
+exec > >(tee -a "\$PT_INSTALL_LOG") 2>&1
+echo "[install] \$(date -u +%Y-%m-%dT%H:%M:%SZ) start — full log: \$PT_INSTALL_LOG"
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
