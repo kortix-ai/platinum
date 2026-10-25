@@ -14,19 +14,27 @@ rating queue. Target `lane` is in `/opt/giga/targets.json` and in `verify/giga/d
 
 ## Code and setup
 
-- **CP:** runs prod's code (`GET /` → `git:c48504921870` since 2026-10-18 16:55 UTC). Unit
-  `platinum-lane-cp` (Bun 1.4.2 at `/opt/bun-1.4.2/bun`), env `/etc/platinum/control-plane.env`.
+- **CP:** observed at 2026-10-25 16:10:34 UTC on main
+  `git:73d0b150ada44009e8535678ed53885d01d1fbd9`, with `/health` HTTP 200 and
+  zero invalid indexes after both migration lanes (146 Drizzle / 37 dated SQL).
+  Unit `platinum-lane-cp` uses Bun 1.4.2 at `/opt/bun-1.4.2/bun` and
+  `/etc/platinum/control-plane.env`. This is an observation, not continued
+  deployment or live-correctness certification.
   - `PT_SBX_DOMAIN=78.232.61.154.sslip.io`, with Caddy terminating preview TLS.
   - `PT_SPAWN_BURST` and `PT_SPAWN_RATE_PER_S` copied from the bench CP, so the eval
     runner's single IP is not throttled.
-- **Hosts:** at prod parity:
-  - kernel 6.8.0-88;
-  - host-agent `git:c48504921870` (invm-agent, pt-ka and pt-volfs from the same build);
+- **Hosts:** both passed the rollout health gate in that observation:
+  - host-agent `git:73d0b150ada4` (invm-agent, pt-ka and pt-volfs from the same build);
   - CH `34667cc23b8a`, prod's patched build (patches 0001–0006, incl. the CVE-2026-99999 guard),
     copied off prod host 51.158.248.121; the old `f3bd0ce07581` is kept as `cloud-hypervisor.prev`;
   - `PT_GUEST_KVER=6.8.0-88-generic`, `PT_GUEST_KMOD=1`, `PT_CAS_COMPRESS=zstd`.
-- **To move the lane to a new prod head:** `research_notes/autoeng-loop/lane-roll.sh <sha> --proof`
-  (see "Rolling the lane" below). Never hand-roll pieces of it.
+- **To move the lane to an exact candidate:** `research_notes/autoeng-loop/lane-roll.sh <sha> --proof`
+  (see "Rolling the lane" below). The CP records the full SHA; host binary stamps
+  retain the verified 12-character form. Both optional proof commands must
+  succeed: failed or unproven Giga correctness and failed resume checks return
+  nonzero, never a `PASS roll` banner. Each SHA reserves its own evidence
+  directory; an earlier attempt is not deleted or replayed. SSH trust remains
+  strict and production configuration reads keep database credentials off argv.
 - **Access from the bench CP:**
   - hosts: `/root/.ssh/lane_hosts_ed25519` as ubuntu;
   - CP: `/root/.ssh/lane_cp_ed25519` as root.
