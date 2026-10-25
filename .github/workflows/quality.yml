@@ -332,9 +332,19 @@ jobs:
         run: |
           sudo mkdir -p /sys/fs/cgroup/pt-builds.slice
           sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/buildguard.nft
-      - name: check the /etc/nftables.conf template from 01-bootstrap.sh
+      - name: check the /etc/nftables.conf base ruleset and the file setup-vsock-rpc.sh persists
+        # The base ruleset 01-bootstrap.sh installs, then the same file after
+        # setup-vsock-rpc.sh prepends its :18048 block. The script runs with a
+        # stub nft (it only needs `list chain` to report the base default-deny);
+        # the real nft checks the result.
         run: |
-          awk "/^cat > \/etc\/nftables.conf << 'EOF'\$/{flag=1;next} /^EOF\$/{flag=0} flag" \
-            infra/01-bootstrap.sh > /tmp/nftables.conf
-          test -s /tmp/nftables.conf
+          sudo nft --check -f infra/scripts/nftables-base.nft
+          stub=$(mktemp -d)
+          printf '#!/bin/sh\ncase "$*" in *"list chain inet platinum_filter input"*) echo "ct state new drop";; esac\nexit 0\n' > "$stub/nft"
+          printf '#!/bin/sh\necho 0\n' > "$stub/id"
+          chmod +x "$stub/nft" "$stub/id"
+          cp infra/scripts/nftables-base.nft /tmp/nftables.conf
+          PATH="$stub:$PATH" PT_VSOCK_RPC_TOKEN=t PT_CP_IP=100.64.0.1 PT_VSOCK_TLS_DIR="$stub/tls" \
+            PT_NFTABLES_CONF=/tmp/nftables.conf PUBLIC_IP=203.0.113.5 bash infra/scripts/setup-vsock-rpc.sh
+          grep -q '^# BEGIN pt-vsock-rpc' /tmp/nftables.conf
           sudo nft --check -f /tmp/nftables.conf
