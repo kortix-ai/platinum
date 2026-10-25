@@ -164,6 +164,24 @@ const create = defineCommand({
   }),
 });
 
+// The API addresses a secret by id; names are unique within an org, and
+// create and bind take them, so the other commands take either.
+const SECRET_ID = /^sec_[0-9A-HJKMNP-TV-Z]{26}$/;  // the server's id shape (a ULID)
+export async function resolveSecretId(ctx: Ctx, ref: unknown): Promise<string> {
+  const want = String(ref ?? '').trim();
+  if (!want) throw new CliError('secret id or name is required');
+  if (SECRET_ID.test(want)) return want;
+  let cursor: string | undefined;
+  for (let page = 0; page < 50; page++) {
+    const r = await call(() => sdk(ctx).secrets.list({ limit: 200, cursor }));
+    const hit = r.items.find((s) => s.name === want);
+    if (hit) return hit.id;
+    if (!r.cursor) break;
+    cursor = r.cursor;
+  }
+  throw new CliError(`no secret named "${want}"`, 'see `pt secret list`');
+}
+
 const list = defineCommand({
   meta: { name: 'list', description: 'List secrets (metadata only).' },
   args: {
@@ -184,9 +202,10 @@ const list = defineCommand({
 
 const get = defineCommand({
   meta: { name: 'get', description: 'Show one secret and its live bindings.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret id (sec_…)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' } },
   run: handler(async (ctx, args) => {
-    const r = await call(() => sdk(ctx).secrets.get(String(args.id)));
+    const id = await resolveSecretId(ctx, args.id);
+    const r = await call(() => sdk(ctx).secrets.get(id));
     if (ctx.output !== 'table') return render(r, ctx.output);
     const { bindings, ...meta } = r;
     render(meta, 'table');
@@ -209,7 +228,7 @@ const update = defineCommand({
   meta: { name: 'update', description: 'Edit a secret’s name, description or routing. Never its value — that is `rotate`.' },
   args: {
     ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true, description: 'Secret id (sec_…)' },
+    id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' },
     name: { type: 'string', description: 'Rename (lowercase, starts with a letter)' },
     description: { type: 'string', description: 'What this credential is for' },
     allow: { type: 'string', description: 'REPLACE the allowed EXACT hostnames (comma-separated, no wildcards)' },
@@ -235,7 +254,8 @@ const update = defineCommand({
       throw new CliError('nothing to update',
         'pass --name, --description, --allow, --header or --on-echo (a new VALUE is `pt secret rotate`)');
     }
-    const r = await call(() => sdk(ctx).secrets.update(String(args.id), patch));
+    const id = await resolveSecretId(ctx, args.id);
+    const r = await call(() => sdk(ctx).secrets.update(id, patch));
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r, 'table');
     if (patch.allow || patch.headers || patch.on_echo) {
@@ -246,11 +266,12 @@ const update = defineCommand({
 
 const rotate = defineCommand({
   meta: { name: 'rotate', description: 'Store a new value. Bound sandboxes pick it up without being recreated.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret id (sec_…)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' } },
   run: handler(async (ctx, args) => {
     rejectValueFlag(args);
+    const id = await resolveSecretId(ctx, args.id);
     const value = await readSecretValue(ctx, 'rotate');
-    const r = await call(() => sdk(ctx).secrets.rotate(String(args.id), value));
+    const r = await call(() => sdk(ctx).secrets.rotate(id, value));
     if (ctx.output !== 'table') return render(r, ctx.output);
     note(ctx, paint.green('✓') + ` rotated ${r.name} to generation ${r.current_gen}`);
     note(ctx, paint.dim('  bindings are unchanged — every bound sandbox uses the new value on its next request'));
@@ -259,9 +280,10 @@ const rotate = defineCommand({
 
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a secret: revokes every binding and erases the stored value.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret id (sec_…)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' } },
   run: handler(async (ctx, args) => {
-    const r = await call(() => sdk(ctx).secrets.delete(String(args.id)));
+    const id = await resolveSecretId(ctx, args.id);
+    const r = await call(() => sdk(ctx).secrets.delete(id));
     if (ctx.output !== 'table') return render(r, ctx.output);
     note(ctx, paint.green('✓') + ` deleted ${r.name || args.id} — bindings revoked, stored value erased`);
   }),
