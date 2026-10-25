@@ -354,6 +354,23 @@ exited 1 on one of suna's ~40 moved `.claude/worktrees`. Product finding, fixed:
 |---|---|---|
 | `agent-a9e27da97d5bfe606`: `fatal: invalid reference: 961de41d76…`, adding the worktree failed (exit 128) | the worktree sits detached at a commit no local or remote branch contains; `stage_local` built the main repo's `local.bundle` from `--branches` plus stash SHAs, treating a worktree's commits as its main's, so that commit never reached the box | `stage_local` adds every detached worktree HEAD of the main repo (`detached_heads`, from `git worktree list --porcelain`) to the bundle tips, after `--not` what the remote has; a remote that cannot be asked still bundles them (`--not --remotes`). Test: `a_detached_worktree_head_no_branch_reaches_moves_in_the_main_bundle` (clone and no-remote paths) |
 
+## Round 6 (2026-10-25): every check passes
+
+On `7c97d00e7` (the round-5 fix). `kortix-v1` wiped as in round 3 and all
+three onboarded fresh (`--yes --no-agent --no-input --plain --only gh,git
+--secrets dev --repos suna,platinum,company --box kortix-v1`): exit 0 in
+5 min 37 s, every repo and worktree moved (`agent-a9e27da97d5bfe606`
+included), and onboarding's own verify found all 127 checks green, so
+`verify --fix` had nothing to repair. devflow `--deep` (script sha256
+`63b527dd…`, the worktree's copy): **115 pass, 0 fail, 0 warn, 1 skip**,
+exit 0: base 22 (SKIP B04, the optional stripe CLI; B12 no production key,
+prod profile or Armor token on the box), suna 49 (S01–S12), platinum 35
+(P03–P07, P13; staging and prod profiles do not decrypt), company 9 (C04 as
+parity: the box fails the same four suites as the Mac at `15d434134`, 739/7
+both sides; the Mac baseline came from a scratch clone at that SHA with
+identical tracked files, the checkout itself untouched). No product
+findings. Box `kortix-v1` and volume `home-kortix-v1` were deleted after it.
+
 ## Unverified
 
 - pnpm 8.11 `ignore-scripts=true` skipping the root `prepare` is inferred from
