@@ -337,24 +337,6 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.root.stop()
         self.tmp.cleanup()
 
-    def test_check_worker_preserves_actual_metrics_and_exact_observation_window(self):
-        result = {"status": "fail", "detail": "wrong bytes", "wall_ms": 4000,
-                  "metrics": {"verified_checkpoints": 2, "verified_logical_bytes": 128, "verification_failures": 1}}
-
-        def completed(*_args, **_kwargs):
-            self.run.stop.set()
-            return result
-
-        with patch.dict(core.REGISTRY, {"files.probe": object()}), \
-             patch.object(core, "run_check", side_effect=completed), \
-             patch.object(eng.time, "time", side_effect=[101.0, 101.125, 105.375, 105.5, 105.5]):
-            self.run._checks_loop(SimpleNamespace(t=None), 110)
-        record = self.run.checks["files.probe"]["observations"][0]
-        self.assertEqual(record["metrics"], result["metrics"])
-        self.assertEqual(record["t"], [101.125, 105.375])
-        self.assertEqual(self.run.checks["files.probe"]["fail"], 1)
-
-
     def test_run_evidence_passes_live_attempts_separately_from_logical_completions(self):
         self.run.t_run0, self.run.t_run1 = 100, 110
         self.run.tap.wrap(core.Ctx(core.Target("fixture", "http://unused.invalid", "unused"), "fixture"), "load")

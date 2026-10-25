@@ -244,17 +244,6 @@ class RunnerEvidenceTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "FAIL")
         self.assertIn("generator_correctness", {reason["code"] for reason in result["verdict_reasons"]})
 
-    def test_check_state_loss_metric_is_retained_as_severity(self):
-        self.run.spec["checks"] = ["files.probe"]
-        result = {"status": "fail", "detail": "wrong file bytes", "wall_ms": 1,
-                  "metrics": {"state_loss": 1}}
-        with patch.object(core, "REGISTRY", {"files.probe": object()}), \
-             patch.object(core, "run_check", return_value=result), \
-             patch.object(eng.time, "time", side_effect=[100, 100, 102, 102, 102, 102]):
-            self.run._checks_loop(SimpleNamespace(t=None), 101)
-        self.assertEqual(len(self.run.state_loss), 1)
-        self.assertEqual(self.run.checks["files.probe"]["fail"], 1)
-
 
 class CacheAndConsumerTests(unittest.TestCase):
     def test_cache_rejects_changed_template_config_build_and_unknown_identity(self):

@@ -536,6 +536,43 @@ class RegisteredCaseAdmissionTests(unittest.TestCase):
                     else:
                         self.assertGreater(ctx.metrics["mutation_admission_wait_ms"], 350)
 
+    def test_actual_byte_contradiction_preserves_verified_work_and_severity_in_window(self):
+        cid = "case.loopback.byte-contradiction"
+
+        def verify_bytes(ctx):
+            code, body = g.raw(ctx, "GET", self.url, retry_429=False)
+            if code != 200 or body != self.payload:
+                raise core.Fail("initial client byte oracle did not verify")
+            ctx.metric("verified_checkpoints", 1)
+            ctx.metric("verified_logical_bytes", len(self.payload))
+            self.platform.path(self.sid, self.path).write_bytes(self.payload + b"corruption")
+            code, body = g.raw(ctx, "GET", self.url, retry_429=False)
+            if code != 200 or body == self.payload:
+                raise core.Fail("corruption fixture did not reach the client")
+            ctx.metric("verification_failures", 1)
+            ctx.metric("state_loss", 1)
+            self.run.stop.set()
+            raise core.Fail("independent expected bytes contradicted by HTTP body")
+
+        check = core.Check(cid, verify_bytes, "files", "correctness", "light")
+        self.run.spec["checks"] = [cid]
+        start, end = time.time(), time.time() + 2
+        with patch.dict(core.REGISTRY, {cid: check}):
+            self.run._checks_loop(Ctx(self.target, self.run.id), end)
+        record = self.run.checks[cid]
+        self.assertEqual((record["pass"], record["fail"], record["skip"], record["error"]), (0, 1, 0, 0))
+        self.assertEqual(len(self.run.state_loss), 1)
+        self.assertEqual(len(self.platform.traces), 2)
+        observation = record["observations"][0]
+        self.assertEqual(observation["status"], "fail")
+        self.assertEqual(observation["metrics"]["verified_checkpoints"], 1)
+        self.assertEqual(observation["metrics"]["verified_logical_bytes"], len(self.payload))
+        self.assertEqual(observation["metrics"]["verification_failures"], 1)
+        self.assertEqual(observation["metrics"]["state_loss"], 1)
+        self.assertLessEqual(start, observation["t"][0])
+        self.assertLessEqual(observation["t"][0], observation["t"][1])
+        self.assertLessEqual(observation["t"][1], end)
+
     def test_healthy_repeated_checks_leave_observed_headroom_at_window_end(self):
         cid = "case.loopback.finite-window"
 
