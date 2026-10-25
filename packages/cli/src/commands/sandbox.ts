@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
@@ -97,18 +97,20 @@ const list = defineCommand({
     if (args.roots) q.parent_id = 'none';
     else if (args.parent) q.parent_id = args.parent;
     const r = await ctx.client.get('/v1/sandboxes', q);
-    render(r.rows ?? r, ctx.output, COLS);
+    renderSandboxes(ctx, r.rows ?? r);
   }),
 });
 
 // The tree view. Separate from `list --parent` because this goes through the
 // server's /children route, which 404s on a sandbox you don't own instead of
 // returning an empty list — so a wrong id reads as "not yours", not "no kids".
+// A child is a sandbox created with parent_id. A fork is not a child: it names
+// its source in forked_from_id instead.
 const children = defineCommand({
-  meta: { name: 'children', description: 'List the child sandboxes of a sandbox.' },
+  meta: { name: 'children', description: 'List the child sandboxes (created with parent_id) of a sandbox. Forks are not children; they carry forked_from_id.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Parent sandbox id' } },
   run: handler(async (ctx, args) => {
-    render(await ctx.client.get(`/v1/sandboxes/${args.id}/children`), ctx.output, COLS);
+    renderSandboxes(ctx, await ctx.client.get(`/v1/sandboxes/${args.id}/children`));
   }),
 });
 
@@ -125,6 +127,7 @@ export function publicSandbox(s: any): Record<string, unknown> {
     template: pick('templateName', 'template_name'),
     template_id: pick('templateId', 'template_id'),
     region: pick('region'),
+    runtime: pick('runtime'),
     cpu: pick('cpu'),
     ram_mb: pick('ramMb', 'ram_mb'),
     disk_gb: pick('diskGb', 'disk_gb'),
@@ -152,6 +155,13 @@ export function publicSandbox(s: any): Record<string, unknown> {
   if (mounts) out.volume_mounts = mounts;
   if (s?.recoverable) out.recoverable = true;
   return out;
+}
+
+/** Sandbox rows as a table, or, for -o json/yaml, the same user-facing view
+ *  (and snake_case field names) that `get` prints. */
+function renderSandboxes(ctx: Ctx, rows: unknown): void {
+  if ((ctx.output !== 'json' && ctx.output !== 'yaml') || !Array.isArray(rows)) return render(rows, ctx.output, COLS);
+  render(rows.map(publicSandbox), ctx.output);
 }
 
 const get = defineCommand({
@@ -473,17 +483,29 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, rawId, path] = d;
+      const [, rawId, target] = d;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
-      await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      // Like cp(1): a target that names a directory (a trailing slash, or an
+      // existing directory the API refuses to overwrite) receives the file
+      // under its own name.
+      const into = (dir: string) => posix.join(dir, basename(src));
+      let path = target.endsWith('/') ? into(target) : target;
+      try {
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'not_a_file') || path !== target) throw e;
+        path = into(target);
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      }
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
       const [, rawId, path] = s!;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
-      try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}
+      if (/[\\/]$/.test(dst)) out = join(dst, posix.basename(path));
+      else try { if (statSync(dst).isDirectory()) out = join(dst, posix.basename(path)); } catch {}
       writeFileSync(out, buf);
       note(ctx, paint.green('✓') + ` ${id}:${path} → ${out} (${buf.byteLength} B)`);
     }
