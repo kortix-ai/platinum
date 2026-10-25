@@ -30,11 +30,13 @@ backend or an older completed report cannot qualify current defaults.
 - `test-live` selects all eight fixed native loads with the entire dynamic bank,
   plus every fixture-safe check selected by the existing correctness battery.
   Account-wide, destructive and operator-only exclusions remain explicit.
-  Native fixture mutations share one fixed 8/s admission budget across all
-  families and bounded cleanup; load generators and W1 journeys are not paced
-  by it. Admission waits consume deadlines and remain in request/case elapsed
-  time and `mutation_admission_wait_ms`, not in the HTTP-operation count.
-  Actual HTTP errors still fail; admission never retries or forgives a refusal.
+  Native families and registered correctness checks share one fixed 8/s mutation
+  admission budget across JSON and both raw HTTP transports. Cleanup uses the
+  same budget with independent, bounded, thread-local guards. Load/continuity
+  generators, performance checks and measured W1/victim clients are not paced.
+  Admission consumes the caller's request and case deadlines; waiting remains
+  in wall time and `mutation_admission_wait_ms`, never extra HTTP operations.
+  Actual native HTTP errors still fail; admission adds no retries or forgiveness.
 - `benchmark` includes that correctness work and requires a preregistered,
   qualified eight-run reference in the protected worker configuration.
   Without one, correctness observations may run but the metric remains
@@ -43,8 +45,12 @@ backend or an older completed report cannot qualify current defaults.
 - Failed, skipped, missing, partial or wrong-source evidence cannot pass.
   One attempt is reserved per PR/source. Label toggles, duplicate events and a
   later benchmark label do not rerun or rescore that attempt.
-  A known correctness failure publishes immediately, even while other work
-  continues. Once post-exit recovery is final, missing or malformed artifacts
+  During paced queue submission, the worker observes at most one unfinished
+  native run per submission so known failures need not wait for the entire
+  queue. Planned tail jobs remain unfinished, not submission errors.
+  Positive persisted native failure progress fails immediately, even before
+  the final bank exists; aggregate observations never invent qualified IDs or
+  passing counts. Once post-exit recovery is final, missing or malformed artifacts
   finish `INVALID`/`FAIL` rather than waiting until the coordinator deadline.
 - The bounded worker outlives GitHub's job; scheduled collection updates one
   source-specific PR comment and commit statuses. Old-source results never
@@ -374,6 +380,13 @@ verified again after stop/start. Transport errors, HTTP refusals, missing overla
 and byte violations have separate counters; a timed-out write may have committed
 and is not silently replayed. This proves finite client request-interval overlap,
 not server syscall simultaneity, universal atomicity or crash consistency.
+
+Readers spend their bounded request budgets around admitted writer-dispatch
+generations, not while the writer is waiting for a mutation slot. The writer
+never waits for readers. Only actual HTTP I/O intervals count toward overlap;
+admission and dispatch-notification work are excluded, while wall timing retains
+them. Limits remain 24 writes, 96 reads per reader, 30 seconds and 8 seconds per
+request; changing offer scheduling does not relax any oracle threshold.
 
 A file-service 404 is not independently confirmed data loss: the API can also
 return 404 for guest/proxy read failures. A non-200 read remains a typed request

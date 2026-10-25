@@ -425,7 +425,7 @@ class NativeBackend:
 
     def outcome(self, entry, captured, expected_runtime, expected_sha):
         try:
-            return self._native_outcome(entry, captured, expected_runtime, expected_sha)
+            outcome = self._native_outcome(entry, captured, expected_runtime, expected_sha)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
             artifacts = captured.get("artifacts") or {}
             response = captured.get("response") or {}
@@ -434,12 +434,27 @@ class NativeBackend:
             failure = any(self.adapter.benchmark_receipts.demonstrated_failure(value) for value in
                           (artifacts.get("summary.json"), artifacts.get("dynamic-cases.json"), response.get("summary")))
             status = artifacts.get("status.json")
-            return {"id": entry["id"], "preset": entry["preset"], "target": "lane",
+            outcome = {"id": entry["id"], "preset": entry["preset"], "target": "lane",
                     "scenario_id": entry["spec"].get("scenario_id"), "requested_checks": entry["requested_checks"],
                     "state": status.get("state") if isinstance(status, dict) else None,
                     "verdict": "FAIL" if failure else "INVALID", "checks": {}, "ready": _observation_finalized(status),
                     "verdict_reasons": [{"outcome": "FAIL" if failure else "INVALID", "code": "native_evidence_incomplete",
                                          "scope": "run", "detail": "native artifacts could not be completely qualified"}]}
+        # The producer persists positive oracle failures before the final bank.
+        # This is failure-only evidence: it cannot qualify any case, load or pass.
+        artifacts = captured.get("artifacts")
+        status = artifacts.get("status.json") if isinstance(artifacts, dict) else None
+        progress = status.get("dynamic_progress") if isinstance(status, dict) else None
+        failed = progress.get("failed") if isinstance(progress, dict) else None
+        if type(failed) is int and failed > 0:
+            outcome["verdict"] = "FAIL"
+            outcome["native_failure_observation"] = {
+                "source": "status.json.dynamic_progress.failed", "failed": failed,
+                "scope": "aggregate oracle failures; not qualified case/load counts"}
+            outcome["verdict_reasons"].append({
+                "outcome": "FAIL", "code": "native_progress_failure", "scope": "run",
+                "detail": "positive persisted oracle failure progress; final bank qualification remains required"})
+        return outcome
 
     def _native_outcome(self, entry, captured, expected_runtime, expected_sha):
         response, artifacts = captured["response"], captured["artifacts"]
@@ -495,7 +510,7 @@ class NativeBackend:
         live = {"runs": runs,
                 "correctness_battery": True, "selection": manifest.get("selection", {}),
                 "native_plan": manifest.get("native_plan"),
-                "submission_errors": [entry for entry in manifest["jobs"] if entry["state"] != "submitted"],
+                "submission_errors": [entry for entry in manifest["jobs"] if entry["state"] == "submission_error"],
                 "unfinished": [entry.get("id", entry["preset"]) for entry in manifest["jobs"]
                                if not entry.get("outcome", {}).get("ready")]}
         self.nightly.report_verdict(live)
@@ -557,6 +572,21 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
             save_json(path / "runtime-evidence.json", evidence)
         if manifest["blockers"]:
             report = block_report(report, manifest["blockers"])
+
+    def observe_entry(entry):
+        try:
+            captured = backend.capture(path, entry)
+            outcome = backend.outcome(entry, captured, runtime, request["candidate_sha"])
+            previous = entry.get("outcome")
+            # Recovery or a later partial response must never erase an observed failure.
+            if previous and previous["verdict"] == "FAIL" and outcome["verdict"] != "FAIL":
+                outcome["verdict"] = "FAIL"
+                outcome["verdict_reasons"] = previous["verdict_reasons"] + outcome["verdict_reasons"]
+                if previous.get("native_failure_observation"):
+                    outcome["native_failure_observation"] = previous["native_failure_observation"]
+            entry["outcome"] = outcome
+        except Exception:
+            entry["observation_error"] = "run_observation_unavailable"
 
     persist()
     try:
@@ -623,25 +653,23 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
                 entry.update(id=rid, state="submitted")
             except Exception:
                 entry.update(state="submission_error", error_code="submission_ambiguous")
+            # Submission pacing can outlast the first native bank. Observe only
+            # the first unfinished native run, once per submission, not the whole
+            # growing cohort; this adds at most one GET per POST and no retries.
+            active_native = next((job for job in jobs if job["native"] and job.get("id")
+                                  and not job.get("outcome", {}).get("ready")), None)
+            if active_native is not None:
+                observe_entry(active_native)
+            update_report()
             persist()
-        pending = [entry for entry in jobs if entry.get("id")]
+        pending = [entry for entry in jobs if entry.get("id") and not entry.get("outcome", {}).get("ready")]
         while pending and clock() < deadline:
             for entry in list(pending):
                 if clock() >= deadline:
                     break
-                try:
-                    captured = backend.capture(path, entry)
-                    outcome = backend.outcome(entry, captured, runtime, request["candidate_sha"])
-                    previous = entry.get("outcome")
-                    # Recovery or a later partial response must never erase an observed failure.
-                    if previous and previous["verdict"] == "FAIL" and outcome["verdict"] != "FAIL":
-                        outcome["verdict"] = "FAIL"
-                        outcome["verdict_reasons"] = previous["verdict_reasons"] + outcome["verdict_reasons"]
-                    entry["outcome"] = outcome
-                    if outcome["ready"]:
-                        pending.remove(entry)
-                except Exception:
-                    entry["observation_error"] = "run_observation_unavailable"
+                observe_entry(entry)
+                if entry.get("outcome", {}).get("ready"):
+                    pending.remove(entry)
                 update_report()
                 persist()
             if pending:

@@ -190,6 +190,15 @@ def _live(live):
             if run.get("regressions"):
                 regressions.append({"kind": "regression", "check": run.get("preset")})
         status = native["verdict"]
+        failure_observations = []
+        for run in runs:
+            observation = _object(run.get("native_failure_observation"))
+            failed_oracles = _count(observation.get("failed"))
+            if observation.get("source") == "status.json.dynamic_progress.failed" and failed_oracles:
+                failure_observations.append({"run_id": run.get("id"), "failed": failed_oracles,
+                                             "source": observation["source"]})
+        if failure_observations:
+            status = "FAIL"
         dynamic = _dynamic_coverage(native)
         if (dynamic is not None and dynamic.get("failed_case_loads")
                 or any(_object(run.get("dynamic_cases")).get("observed_failures")
@@ -213,6 +222,7 @@ def _live(live):
                 "count_scope": "unique registered check IDs", "failed_runs": failed_runs, "unproven_runs": unproven_runs,
                 "excluded_checks": len(_object(native.get("selection")).get("excluded") or []),
                 "run_ids": [r.get("id") for r in runs], "loads": loads,
+                "native_failure_observations": failure_observations,
                 "dynamic": dynamic, "regressions": regressions, "blockers": blockers, "metadata_sha": None}
     return {"status": "INVALID", "required": None, "passed": None, "failed": None,
             "skipped": None, "errors": None, "missing": None, "run_ids": [], "loads": loads,
@@ -315,6 +325,10 @@ def build_report(*, repository, pr_number, expected_candidate_sha, runtime_evide
         lines.append(f"| Dynamic case/load observations | {_display(dynamic['passed_case_loads'])}/{_display(dynamic['required_case_loads'])} oracle passes; "
                      f"{_display(dynamic['failed_case_loads'])} failed; {_display(dynamic['unproven_case_loads'])} unproven; "
                      f"{_display(dynamic['complete_loads'])}/{_display(dynamic['required_loads'])} loads fully qualified |")
+    observations = live.get("native_failure_observations") or []
+    if observations:
+        lines.append(f"| Native failure progress · status.json | {sum(item['failed'] for item in observations)} failed oracle observations "
+                     f"across {len(observations)} runs; aggregate only, not qualified case/load counts |")
     if require_benchmark:
         for arm, coverage_counts in benchmark_loads.items():
             lines.append(f"| {arm} benchmark | {_display(coverage_counts['passed_cases'])}/{_display(coverage_counts['required_cases'])} verified case/load pairs; "

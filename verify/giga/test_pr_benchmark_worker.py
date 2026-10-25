@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import loadlab_decision
 import loadlab_identity
+import pr_benchmark_github as github
 import pr_benchmark_worker as worker
 from test_loadlab_identity import product_fixture
 
@@ -459,6 +460,181 @@ class WorkerTests(unittest.TestCase):
         outcome = backend.outcome(entry, captured, "sha256:" + "a" * 64, CANDIDATE)
         self.assertTrue(outcome["ready"])
         self.assertEqual(outcome["verdict"], "FAIL")
+
+    def test_persisted_native_failure_progress_reaches_running_commit_status_before_bank(self):
+        backend = worker.NativeBackend(self.config)
+        spec = {"target": "lane", "checks": ["exec.rtt", "wf.files.atomic_visibility"],
+                "workflows": [], "load": [], "duration_s": 600,
+                "benchmark_profile": {"baseline_id": "baseline"},
+                "dynamic_cases": {"selection": "all"}}
+        entry = {"id": "ll-progress-fixture", "preset": "load-0", "spec": spec,
+                 "requested_checks": spec["checks"], "state": "submitted"}
+        manifest = {"jobs": [entry], "selection": {"selected": spec["checks"]},
+                    "native_plan": {"load_ids": ["load-" + str(i) for i in range(8)],
+                                    "case_set_id": "fixture-bank", "case_set_sha256": "c" * 64,
+                                    "case_count": 549}}
+        run_path = Path(self.config["loadlab_root"]) / entry["id"]
+        run_path.mkdir(parents=True)
+        worker.save_json(run_path / "spec.json", spec)
+        response = {"state": "running", "summary": {"partial": True, "running_window": [1, 2]}}
+        snapshots = []
+        # Plausible producer snapshots: no bank is published while families run.
+        transitions = [
+            ({"state": "running", "dynamic_progress": {"defined": 549, "observed": 185,
+              "executed": 185, "oracle_pass": 182, "failed": 0, "unproven": 367}}, "INVALID", "pending", False),
+            ({"state": "running", "dynamic_progress": {"defined": 549, "observed": 195,
+              "executed": 195, "oracle_pass": 182, "failed": 10, "unproven": 357}}, "FAIL", "failure", False),
+            # Finalization alone still cannot qualify an absent bank.
+            ({"state": "done", "after_exit": {"done": True},
+              "dynamic_progress": {"failed": 10}}, "FAIL", "failure", True),
+        ]
+        for status, expected, commit_state, ready in transitions:
+            with self.subTest(state=status["state"], expected=expected):
+                worker.save_json(run_path / "status.json", status)
+                response["state"] = status["state"]
+                with patch.object(backend, "call", return_value={"run": response}):
+                    captured = backend.capture(Path(self.temporary.name) / "captures", entry)
+                snapshots.append(entry["capture_sha256"])
+                self.assertIsNone(captured["artifacts"]["dynamic-cases.json"])
+                entry["outcome"] = backend.outcome(entry, captured, "sha256:" + "a" * 64, CANDIDATE)
+                live, _, report = backend.report(self.request, manifest)
+                job = {**self.request, "state": "running", "report": report}
+                self.assertEqual(github.status_states(job, "benchmark"),
+                                 {"test-live": commit_state, "benchmark": commit_state})
+                self.assertEqual(report["status"], expected)
+                self.assertEqual(report["correctness"]["status"], expected)
+                self.assertEqual(entry["outcome"]["state"], status["state"])
+                self.assertEqual(entry["outcome"]["ready"], ready)
+                self.assertEqual(report["correctness"]["failed"], 0)  # No invented check IDs.
+                self.assertEqual(report["correctness"]["passed"], 0)
+                dynamic = report["correctness"]["dynamic"]
+                self.assertEqual(dynamic["passed_case_loads"], 0)
+                self.assertEqual(dynamic["failed_case_loads"], 0)
+                self.assertEqual(dynamic["complete_loads"], 0)
+                self.assertEqual(dynamic["unproven_case_loads"], 8 * 549)
+                self.assertIsNone(report["performance"]["metric"])
+                self.assertFalse(report["performance"]["eligible"])
+                self.assertIsNone(entry["outcome"].get("cleanup"))
+                if expected == "FAIL":
+                    self.assertEqual(report["correctness"]["native_failure_observations"],
+                                     [{"run_id": entry["id"], "failed": 10,
+                                       "source": "status.json.dynamic_progress.failed"}])
+                if not ready:
+                    self.assertEqual(live["unfinished"], [entry["id"]])
+        self.assertEqual(len(set(snapshots)), 3)
+        # Later captures never rewrite the earlier persisted observation.
+        first = worker.read_json(Path(self.temporary.name) / "captures" / "runs" / entry["id"] / (snapshots[0] + ".json"))
+        self.assertEqual(first["artifacts"]["status.json"]["dynamic_progress"]["failed"], 0)
+        job["state"] = "finished"
+        self.assertEqual(github.status_states(job, "benchmark"),
+                         {"test-live": "failure", "benchmark": "failure"})
+
+    def test_native_progress_requires_positive_integer_and_survives_malformed_summary(self):
+        backend = worker.NativeBackend(self.config)
+        spec = {"target": "lane", "benchmark_profile": {"baseline_id": "baseline"}}
+        entry = {"id": "ll-progress-malformed", "preset": "fixture", "spec": spec, "requested_checks": []}
+        for progress in (None, [], "failed", {}, {"failed": 0}, {"failed": -1},
+                         {"failed": True}, {"failed": "10"}, {"failed": 1.5}, {"failed": float("nan")},
+                         {"failed": 10}):
+            for window in ([1, 2], [1]):
+                with self.subTest(progress=progress, window=window):
+                    captured = {"response": {"summary": {"running_window": window}}, "artifacts": {
+                        "spec.json": spec, "status.json": {"state": "running", "dynamic_progress": progress},
+                        "dynamic-cases.json": None}}
+                    outcome = backend.outcome(entry, captured, "sha256:" + "a" * 64, CANDIDATE)
+                    positive = isinstance(progress, dict) and type(progress.get("failed")) is int and progress["failed"] > 0
+                    self.assertEqual(outcome["verdict"], "FAIL" if positive else "INVALID")
+                    self.assertEqual("native_failure_observation" in outcome, positive)
+                    self.assertFalse(outcome["ready"])
+                    self.assertEqual(outcome["state"], "running")
+
+    def test_execute_reports_native_failure_during_sixty_five_exactly_once_submissions(self):
+        owner = self
+
+        class SubmittingBackend(OfflineBackend):
+            def __init__(self, config, clock):
+                super().__init__(config, clock)
+                self.during_submission = []
+                self.native_reads = 0
+
+            def prepare(self):
+                compiled, jobs, selection = super().prepare()
+                for index in range(2, 57):
+                    cid = "fixture.stable-" + str(index)
+                    jobs.append({"preset": "correctness-" + str(index), "native": False,
+                                 "spec": {"target": "lane", "checks": [cid], "workflows": [], "load": []}})
+                    selection["selected"].append(cid)
+                return compiled, jobs, selection
+
+            def call(self, method, suffix, body=None):
+                if method == "GET":
+                    self.native_reads += 1
+                    return {"run": {"state": "running", "summary": {"partial": True, "running_window": [1, 2]}}}
+                if suffix == "/runs" and self.posts:
+                    path = worker.job_path(self.config, worker.job_id(owner.request))
+                    self.during_submission.append({
+                        "submitted": len(self.posts), "report": worker.read_json(path / "report.json"),
+                        "status": worker.read_json(path / "status.json"),
+                        "live": worker.read_json(path / "live-report.json")})
+                if suffix == "/runs":
+                    self.clock.sleep(10.1)  # Model the real paced submission tail without wall-clock sleeps.
+                return super().call(method, suffix, body)
+
+            def capture(self, path, entry):
+                if entry["id"] != "ll-offline-0":
+                    return super().capture(path, entry)
+                # Producer-shaped progress without a bank. Later recovery loses
+                # the aggregate, so the coordinator must retain known failure.
+                count = len(self.posts)
+                failed = count >= 12
+                status = {"state": "running", "dynamic_progress": {
+                    "defined": 549, "observed": 195 if failed else 185,
+                    "executed": 195 if failed else 185, "oracle_pass": 182,
+                    "failed": 10 if failed else 0, "unproven": 357 if failed else 367}}
+                if count == 65:
+                    status = {"state": "done", "after_exit": {"done": True}}
+                directory = Path(self.config["loadlab_root"]) / entry["id"]
+                directory.mkdir(parents=True, exist_ok=True)
+                worker.save_json(directory / "spec.json", entry["spec"])
+                worker.save_json(directory / "status.json", status)
+                return worker.NativeBackend.capture(self, path, entry)
+
+            def outcome(self, entry, captured, expected_runtime, expected_sha):
+                if entry["id"] == "ll-offline-0":
+                    return worker.NativeBackend.outcome(self, entry, captured, expected_runtime, expected_sha)
+                return super().outcome(entry, captured, expected_runtime, expected_sha)
+
+        self.backend = SubmittingBackend(self.config, self.clock)
+        self.submit()
+        result = self.execute()
+        self.assertEqual(len(self.backend.posts), 65)
+        self.assertEqual(self.backend.native_reads, 65)  # One active-run read per submission, not a growing sweep.
+        path = worker.job_path(self.config, worker.job_id(self.request))
+        for index in range(65):
+            receipt = worker.read_json(path / ("submission-" + str(index) + ".json"))
+            self.assertEqual(receipt["id"], "ll-offline-" + str(index))
+        manifest = self.manifest()
+        self.assertEqual(len({entry["id"] for entry in manifest["jobs"]}), 65)
+        first = self.backend.during_submission[0]
+        failed = next(snapshot for snapshot in self.backend.during_submission
+                      if snapshot["report"]["correctness"]["status"] == "FAIL")
+        self.assertEqual((first["submitted"], failed["submitted"]), (1, 12))
+        self.assertGreater(result["updated_at"] - failed["status"]["updated_at"], 500)
+        self.assertEqual(first["report"]["status"], "INVALID")
+        self.assertEqual(first["live"]["submission_errors"], [])
+        self.assertEqual(len(first["live"]["unfinished"]), 65)
+        self.assertEqual(failed["live"]["submission_errors"], [])
+        self.assertEqual(failed["status"]["state"], "running")
+        self.assertEqual(failed["report"]["correctness"]["status"], "FAIL")
+        self.assertEqual(github.status_states({**self.request, "state": "running", "report": failed["report"]}, "benchmark"),
+                         {"test-live": "failure", "benchmark": "failure"})
+        self.assertEqual(failed["report"]["correctness"]["failed"], 0)
+        self.assertEqual(failed["report"]["correctness"]["dynamic"]["complete_loads"], 0)
+        self.assertIsNone(failed["report"]["performance"]["metric"])
+        self.assertEqual(result["state"], "finished")
+        self.assertEqual(result["report"]["correctness"]["status"], "FAIL")
+        self.assertEqual(manifest["jobs"][0]["outcome"]["native_failure_observation"]["failed"], 10)
+        self.assertTrue(manifest["jobs"][0]["outcome"]["ready"])
 
     def test_incomplete_reference_config_keeps_full_correctness_available(self):
         self.config["reference_run_ids"] = ["ll-reference-" + str(i) for i in range(3)]
