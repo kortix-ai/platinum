@@ -30,6 +30,11 @@ backend or an older completed report cannot qualify current defaults.
 - `test-live` selects all eight fixed native loads with the entire dynamic bank,
   plus every fixture-safe check selected by the existing correctness battery.
   Account-wide, destructive and operator-only exclusions remain explicit.
+  Native fixture mutations share one fixed 8/s admission budget across all
+  families and bounded cleanup; load generators and W1 journeys are not paced
+  by it. Admission waits consume deadlines and remain in request/case elapsed
+  time and `mutation_admission_wait_ms`, not in the HTTP-operation count.
+  Actual HTTP errors still fail; admission never retries or forgives a refusal.
 - `benchmark` includes that correctness work and requires a preregistered,
   qualified eight-run reference in the protected worker configuration.
   Without one, correctness observations may run but the metric remains
@@ -38,14 +43,18 @@ backend or an older completed report cannot qualify current defaults.
 - Failed, skipped, missing, partial or wrong-source evidence cannot pass.
   One attempt is reserved per PR/source. Label toggles, duplicate events and a
   later benchmark label do not rerun or rescore that attempt.
+  A known correctness failure publishes immediately, even while other work
+  continues. Once post-exit recovery is final, missing or malformed artifacts
+  finish `INVALID`/`FAIL` rather than waiting until the coordinator deadline.
 - The bounded worker outlives GitHub's job; scheduled collection updates one
   source-specific PR comment and commit statuses. Old-source results never
   bless a new PR head. The comment links the exact Actions evidence.
   Periodic label reconciliation also admits a labeled request whose original
   GitHub event was replaced in the concurrency queue; an existing attempt is
   never replayed.
-  The compact comment uses a GitHub-native rendered gate diagram and numeric
-  comparison table; full source, scope and blockers stay collapsed. No external
+  The compact comment uses a GitHub-native gate diagram with high-contrast
+  connectors and a numeric comparison table; full source, scope and blockers
+  stay collapsed. No external
   image host or additional image-publishing credential is needed.
 
 Label reconciliation reads GitHub's repository Issues API, which includes

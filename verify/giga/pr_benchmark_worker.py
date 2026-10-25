@@ -75,6 +75,12 @@ def read_json(path):
         return None
 
 
+def _observation_finalized(status):
+    return (isinstance(status, dict) and status.get("state") in TERMINAL
+            and isinstance(status.get("after_exit"), dict)
+            and status["after_exit"].get("done") is True)
+
+
 def _sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -431,7 +437,7 @@ class NativeBackend:
             return {"id": entry["id"], "preset": entry["preset"], "target": "lane",
                     "scenario_id": entry["spec"].get("scenario_id"), "requested_checks": entry["requested_checks"],
                     "state": status.get("state") if isinstance(status, dict) else None,
-                    "verdict": "FAIL" if failure else "INVALID", "checks": {}, "ready": False,
+                    "verdict": "FAIL" if failure else "INVALID", "checks": {}, "ready": _observation_finalized(status),
                     "verdict_reasons": [{"outcome": "FAIL" if failure else "INVALID", "code": "native_evidence_incomplete",
                                          "scope": "run", "detail": "native artifacts could not be completely qualified"}]}
 
@@ -460,9 +466,9 @@ class NativeBackend:
         if (self.adapter.benchmark_receipts.demonstrated_failure(bank)
                 or self.adapter.benchmark_receipts.demonstrated_failure(artifacts.get("summary.json"))):
             summary["verdict"] = "FAIL"
-        ready = (status.get("state") in TERMINAL and isinstance(artifacts.get("summary.json"), dict)
-                 and (not spec.get("benchmark_profile") or isinstance(bank, dict))
-                 and (status.get("after_exit") or {}).get("done") is True)
+        # Recovery is the final-artifact barrier. Missing or malformed artifacts
+        # remain INVALID/FAIL, but cannot keep a dead run pending until timeout.
+        ready = _observation_finalized(status)
         if not ready and summary["verdict"] != "FAIL":
             summary["verdict"] = "INVALID"
         return {"id": entry["id"], "preset": entry["preset"], "target": "lane",

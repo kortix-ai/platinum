@@ -251,6 +251,23 @@ class StatusTests(unittest.TestCase):
             value["report"] = {}
             self.assertEqual(self.states(value), {"test-live": "pending", "benchmark": "pending"})
 
+    def test_running_known_failures_are_published_before_other_work_finishes(self):
+        changes = ({"status": "FAIL"}, {"failed": 1}, {"native_status": "FAIL"})
+        for change in changes:
+            value = job(state="running")
+            value["report"]["correctness"].update(change)
+            with self.subTest(change=change):
+                self.assertEqual(self.states(value), {"test-live": "failure", "benchmark": "failure"})
+        value = job(state="running")
+        value["report"]["correctness"]["status"] = "INVALID"
+        value["report"]["correctness"]["dynamic"]["failed_case_loads"] = 1
+        self.assertEqual(self.states(value), {"test-live": "failure", "benchmark": "failure"})
+
+    def test_running_performance_failure_does_not_certify_unfinished_live_work(self):
+        value = job(state="running")
+        value["report"]["performance"]["status"] = "FAIL"
+        self.assertEqual(self.states(value), {"test-live": "pending", "benchmark": "failure"})
+
     def test_live_attempt_cannot_be_upgraded_or_rescored(self):
         old = job(pull(labels=("test-live",)))
         control = controller(transport=FakeTransport(old))

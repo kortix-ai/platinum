@@ -260,11 +260,19 @@ def exact_binding(report, arm, sha):
 def status_states(job, requested_mode):
     report = obj(job.get("report"))
     correctness, performance = obj(report.get("correctness")), obj(report.get("performance"))
+    dynamic = obj(correctness.get("dynamic"))
+    failed_count = correctness.get("failed")
+    known_failure = (correctness.get("status") == "FAIL" or correctness.get("native_status") == "FAIL"
+                     or (type(failed_count) is int and failed_count > 0) or bool(correctness.get("regressions"))
+                     or (type(dynamic.get("failed_case_loads")) is int and dynamic["failed_case_loads"] > 0))
     if job.get("state") in ("queued", "running"):
-        return {mode: "pending" for mode in MODES if mode == "test-live" or requested_mode == "benchmark"}
+        states = {mode: "failure" if known_failure else "pending"
+                  for mode in MODES if mode == "test-live" or requested_mode == "benchmark"}
+        if requested_mode == "benchmark" and performance.get("status") == "FAIL":
+            states["benchmark"] = "failure"
+        return states
     required = correctness.get("required")
     loads = obj(correctness.get("loads"))
-    dynamic = obj(correctness.get("dynamic"))
     dynamic_counts = ("required_loads", "complete_loads", "required_case_loads",
                       "passed_case_loads", "failed_case_loads", "unproven_case_loads")
     full_dynamic = (all(type(dynamic.get(key)) is int for key in dynamic_counts)
@@ -279,10 +287,6 @@ def status_states(job, requested_mode):
                and type(loads.get("completed")) is int and loads["completed"] == loads["required"]
                and full_dynamic
                and exact_binding(report, "live", job["candidate_sha"]))
-    failed_count = correctness.get("failed")
-    known_failure = (correctness.get("status") == "FAIL" or correctness.get("native_status") == "FAIL"
-                     or (type(failed_count) is int and failed_count > 0) or bool(correctness.get("regressions"))
-                     or (type(dynamic.get("failed_case_loads")) is int and dynamic["failed_case_loads"] > 0))
     live = "failure" if known_failure else "success" if correct else "error"
     states = {"test-live": live}
     if requested_mode == "benchmark":
@@ -318,7 +322,7 @@ def gate_image(job, states):
     label = "Compare p95" if "benchmark" in states else "Live result"
     return "\n".join([
         "```mermaid",
-        '%%{init: {"theme":"base","themeVariables":{"fontFamily":"monospace","fontSize":"13px"},"flowchart":{"curve":"linear","nodeSpacing":12,"rankSpacing":18}}}%%',
+        '%%{init: {"theme":"base","themeVariables":{"fontFamily":"monospace","fontSize":"13px","lineColor":"#927ca6"},"flowchart":{"curve":"linear","nodeSpacing":12,"rankSpacing":18}}}%%',
         "flowchart LR",
         '  checks["Correctness"] --> loads["Loaded flows"] --> result["' + label + '"]',
         "  classDef success fill:#10251c,stroke:#56d6a1,color:#dcffef",
@@ -341,14 +345,17 @@ def comment_body(job, current, run_url):
     report = obj(job.get("report"))
     checks, performance = obj(report.get("correctness")), obj(report.get("performance"))
     dynamic = obj(checks.get("dynamic"))
+    required, passed, failed = (checks.get(key) for key in ("required", "passed", "failed"))
+    unproven_checks = (required - passed - failed
+                       if all(type(value) is int and value >= 0 for value in (required, passed, failed))
+                       and passed + failed <= required else None)
     lines = [marker_for(job), "## Benchmaxxer · " + status, "",
              f"`{job['candidate_sha'][:12]}` · `{job['mode']}` · [evidence]({run_url}#artifacts)", ""]
     if not same_source:
         lines += ["**STALE:** this result does not qualify the current PR source.", ""]
     lines += [gate_image(job, states), "", "| Correctness | Observed |", "| --- | --- |",
-              "| Registered check IDs | " + _number_cell(checks.get("passed")) + "/" + _number_cell(checks.get("required"))
-              + " · failed " + _number_cell(checks.get("failed")) + " · skipped " + _number_cell(checks.get("skipped"))
-              + " · errors " + _number_cell(checks.get("errors")) + " · missing " + _number_cell(checks.get("missing")) + " |",
+              "| Registered check IDs | " + _number_cell(passed) + "/" + _number_cell(required)
+              + " · failed " + _number_cell(failed) + " · unproven " + _number_cell(unproven_checks) + " |",
               "| Dynamic case/load pairs | " + _number_cell(dynamic.get("passed_case_loads")) + "/"
               + _number_cell(dynamic.get("required_case_loads")) + " · failed " + _number_cell(dynamic.get("failed_case_loads"))
               + " · unproven " + _number_cell(dynamic.get("unproven_case_loads")) + " |",
@@ -382,6 +389,8 @@ def comment_body(job, current, run_url):
     lines += ["", "<details><summary>Source, scope and blockers</summary>", "",
               f"Requested `{job['candidate_sha']}`; observed `{observed}`.",
               f"Original PR head `{job['pr_head_sha']}`.",
+              "Check diagnostics: skipped " + _number_cell(checks.get("skipped")) + ", errors "
+              + _number_cell(checks.get("errors")) + ", never observed " + _number_cell(checks.get("missing")) + ".",
               "Scope: full native bank across eight loads plus fixture-safe registered checks; excluded checks "
               + _number_cell(checks.get("excluded_checks")) + ". Operator/destructive/account-wide work is not certified.",
               "Gate blockers: " + (", ".join("`" + code + "`" for code in blockers[:8]) if blockers else "none")

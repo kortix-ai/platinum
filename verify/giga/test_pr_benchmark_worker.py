@@ -434,6 +434,32 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(outcome["ready"])
         self.assertEqual(outcome["verdict_reasons"][0]["code"], "native_evidence_incomplete")
 
+    def test_recovered_terminal_missing_bank_finishes_without_correctness_credit(self):
+        backend = worker.NativeBackend(self.config)
+        spec = {"target": "lane", "benchmark_profile": {"baseline_id": "baseline"}}
+        entry = {"id": "ll-never-started", "preset": "fixture", "spec": spec, "requested_checks": []}
+        for state in ("done", "failed", "stopped"):
+            with self.subTest(state=state):
+                captured = {"response": {}, "artifacts": {
+                    "spec.json": spec, "status.json": {"state": state, "after_exit": {"done": True}},
+                    "summary.json": None, "dynamic-cases.json": None}}
+                outcome = backend.outcome(entry, captured, "sha256:" + "a" * 64, CANDIDATE)
+                self.assertTrue(outcome["ready"])
+                self.assertNotEqual(outcome["verdict"], "PASS")
+                captured["artifacts"]["status.json"]["after_exit"]["done"] = False
+                self.assertFalse(backend.outcome(entry, captured, "sha256:" + "a" * 64, CANDIDATE)["ready"])
+
+    def test_recovered_malformed_native_evidence_finishes_and_keeps_known_failure(self):
+        backend = worker.NativeBackend(self.config)
+        spec = {"target": "lane", "benchmark_profile": {"baseline_id": "baseline"}}
+        entry = {"id": "ll-final-malformed", "preset": "fixture", "spec": spec, "requested_checks": []}
+        captured = {"response": {"summary": {"running_window": [1]}}, "artifacts": {
+            "spec.json": spec, "status.json": {"state": "failed", "after_exit": {"done": True}},
+            "dynamic-cases.json": {"results": [{"status": "fail"}]}}}
+        outcome = backend.outcome(entry, captured, "sha256:" + "a" * 64, CANDIDATE)
+        self.assertTrue(outcome["ready"])
+        self.assertEqual(outcome["verdict"], "FAIL")
+
     def test_incomplete_reference_config_keeps_full_correctness_available(self):
         self.config["reference_run_ids"] = ["ll-reference-" + str(i) for i in range(3)]
         self.config_path.write_text(json.dumps(self.config))
