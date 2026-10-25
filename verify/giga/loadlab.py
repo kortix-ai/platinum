@@ -367,6 +367,7 @@ def launch(rid, spec):
            f"--property=RuntimeMaxSec={rt}", "--property=KillSignal=SIGINT", f"--property=TimeoutStopSec={STOP_TIMEOUT_S}",
            f"--property=WorkingDirectory={here}",
            f"--property=StandardOutput=append:{d}/runner.log", f"--property=StandardError=append:{d}/runner.log",
+           *(["/usr/bin/env", f"GIGA_SDK_DIR={os.environ['GIGA_SDK_DIR']}"] if os.environ.get("GIGA_SDK_DIR") else []),
            "/usr/bin/python3", "-u", GIGA, "loadlab-run", "--spec", f"{d}/spec.json", "--id", rid]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     st = _read(os.path.join(d, "status.json"), {}) or {}

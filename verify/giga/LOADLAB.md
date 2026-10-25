@@ -71,6 +71,11 @@ from the panel, canonical evidence and existing timers. A source mismatch,
 unavailable bridge, missing fixture or failed reference is visible as
 `INVALID`/error rather than an empty green check.
 
+Set `GIGA_SDK_DIR` to an isolated copy of the pinned SDK dependencies for the PR
+worker. SDK checks generate scripts there; owned run processes inherit this
+directory at exec, so the shared environment file cannot redirect their writes
+into canonical SDK scratch.
+
 ## Safety rules (hard)
 
 - **Targets:** `twin`, `lane` and `dev` (small scale) only. **Never `prod`**: the API rejects it, and the runner refuses it again.
