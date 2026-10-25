@@ -536,6 +536,48 @@ class RegisteredCaseAdmissionTests(unittest.TestCase):
                     else:
                         self.assertGreater(ctx.metrics["mutation_admission_wait_ms"], 350)
 
+    def test_healthy_repeated_checks_leave_observed_headroom_at_window_end(self):
+        cid = "case.loopback.finite-window"
+
+        def healthy(ctx):
+            for _ in range(2):
+                code, _, _ = self.mutate("json", ctx)
+                if code != 200:
+                    raise core.Fail("healthy loopback mutation failed")
+
+        check = core.Check(cid, healthy, "exec", "correctness", "light")
+        self.run.spec["checks"] = [cid]
+        start, end = time.time(), time.time() + 0.7
+        with patch.dict(core.REGISTRY, {cid: check}):
+            self.run._checks_loop(Ctx(self.target, self.run.id), end)
+        observed = self.run.checks[cid]
+        self.assertGreaterEqual(observed["pass"], 1)
+        self.assertEqual((observed["fail"], observed["skip"], observed["error"]), (0, 0, 0))
+        self.assertEqual(len(self.platform.traces), 2 * observed["pass"])
+        self.assertTrue(all(row["status"] == "pass" and start <= row["t"][0] <= row["t"][1] < end
+                            for row in observed["observations"]))
+
+    def test_repeat_headroom_never_erases_an_observed_oracle_failure(self):
+        cid = "case.loopback.real-failure"
+        attempts = []
+
+        def detects_failure(ctx):
+            code, _, _ = self.mutate("json", ctx)
+            self.assertEqual(code, 200)
+            attempts.append(code)
+            if len(attempts) == 2:
+                raise core.Fail("observed second-probe contradiction")
+
+        check = core.Check(cid, detects_failure, "exec", "correctness", "light")
+        self.run.spec["checks"] = [cid]
+        with patch.dict(core.REGISTRY, {cid: check}):
+            self.run._checks_loop(Ctx(self.target, self.run.id), time.time() + 0.7)
+        observed = self.run.checks[cid]
+        self.assertGreaterEqual(observed["pass"], 1)
+        self.assertEqual(observed["fail"], 1)
+        self.assertTrue(any(row["status"] == "fail" for row in observed["observations"]))
+        self.assertEqual(len(self.platform.traces), len(attempts))
+
     def test_existing_retry_attempts_each_admit_once_and_keep_real_http_outcomes(self):
         original = self.platform.dispatch
         for kind in ("json", "raw", "files"):

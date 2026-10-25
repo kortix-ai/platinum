@@ -1913,11 +1913,20 @@ class Run:
         if not ids:
             return
         i = 0
+        reserve = {}
         while time.time() < end and not self.stop.is_set():
             cid = ids[i % len(ids)]
+            check = core.REGISTRY[cid]
+            remaining = end - time.time()
+            if (check.kind == "correctness" and check.category not in ("load", "continuity")
+                    and cid in reserve and remaining < reserve[cid]):
+                self.rd.event("check_admission", check=cid, status="insufficient_repeat_budget",
+                              remaining_s=remaining, observed_headroom_s=reserve[cid])
+                return
             i += 1
             st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None})
             started = time.time()
+            clock0 = time.monotonic()
             try:
                 r = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=end, stop=self.stop,
                                    prepare=self._prepare_case)
@@ -1929,6 +1938,7 @@ class Run:
                 self.worker_errors.append(f"check {cid}: {st['last_error']}")
                 return
             ended = time.time()
+            reserve[cid] = max(reserve.get(cid, 0), 2 * (time.monotonic() - clock0))
             key = r["status"] if r["status"] in ("pass", "skip", "fail") else "error"
             st[key] += 1
             st.setdefault("observations", []).append({"status": key, "t": [started, ended],

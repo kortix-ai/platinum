@@ -37,6 +37,12 @@ backend or an older completed report cannot qualify current defaults.
   Admission consumes the caller's request and case deadlines; waiting remains
   in wall time and `mutation_admission_wait_ms`, never extra HTTP operations.
   Actual native HTTP errors still fail; admission adds no retries or forgiveness.
+  Before repeating a registered correctness probe, the scheduler reserves twice
+  its longest observed elapsed span. If that headroom no longer fits, it records
+  `insufficient_repeat_budget` and leaves generators running for their full
+  declared window. This is an estimate, not a timeout guarantee: initial missing
+  coverage, actual failures and overruns remain unqualified/nonpassing. No
+  observations are discarded or relabeled to make the gate green.
 - `benchmark` includes that correctness work and requires a preregistered,
   qualified eight-run reference in the protected worker configuration.
   Without one, correctness observations may run but the metric remains
