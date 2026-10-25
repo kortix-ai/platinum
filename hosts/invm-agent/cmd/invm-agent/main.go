@@ -85,6 +85,13 @@ type req struct {
 	// in-sync guest is left alone (0 = always set).
 	UnixNs     int64 `json:"unix_ns,omitempty"`
 	MinDriftNs int64 `json:"min_drift_ns,omitempty"`
+	// reseed (identity.go): host entropy for the CRNG, and the sandbox id the
+	// disk should carry; new_identity says this is a new sandbox.
+	Entropy     []byte `json:"entropy,omitempty"`
+	Identity    string `json:"identity,omitempty"`
+	NewIdentity bool   `json:"new_identity,omitempty"`
+	// Host keys the host generated for this guest, by type (identity.go).
+	SSHHostKeys map[string]providedKey `json:"ssh_host_keys,omitempty"`
 	// Group is a POINTER because its default is true: absent must mean "signal
 	// the whole process group", which is the only form that stops a shell's
 	// children, while an explicit false must still mean the direct child only.
@@ -209,6 +216,8 @@ type resp struct {
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
 	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
+	// reseed (identity.go): what the reseed and the identity step did.
+	Reseed *reseedResult `json:"reseed,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -527,6 +536,8 @@ func handle(c net.Conn) {
 			out = doAgentInfo()
 		case "clock_set":
 			out = doClockSet(r)
+		case "reseed":
+			out = doReseed(r)
 		// Volume disks, addressed by serial. See vol.go.
 		case "vol_mount":
 			out = doVolMount(r)
