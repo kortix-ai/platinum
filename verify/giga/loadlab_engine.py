@@ -974,7 +974,7 @@ def instrument_fingerprint():
                 e.name == "benchmark_catalog.json" or (e.name.endswith(".py") and not e.name.startswith("test_"))))
         if not modules:
             return None
-        for name in modules:
+        for name in sorted([*modules, "deploy/loadlab_nightly.py"]):
             instrument.update(name.encode() + b"\0")
             with open(os.path.join(directory, name), "rb") as source:
                 instrument.update(source.read())

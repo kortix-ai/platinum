@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""Trusted GitHub controller for immutable, exact-source PR benchmark jobs.
+
+CLI: pr_benchmark_github.py event [--output-dir DIRECTORY]. The event and token
+come from GITHUB_EVENT_PATH and GITHUB_TOKEN; no PR-controlled code is executed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+
+from loadlab_engine import instrument_fingerprint
+from pr_benchmark_worker import block_report
+
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+MODES = ("test-live", "benchmark")
+CONTEXTS = {"test-live": "Benchmaxxer / live", "benchmark": "Benchmaxxer / benchmark"}
+MAX_REPLY = 2 * 1024 * 1024
+
+
+class ControllerError(Exception):
+    """A fixed, credential-free diagnostic code (never a remote response body)."""
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def decode_json(value):
+    def reject_constant(_):
+        raise ValueError("nonfinite JSON")
+    return json.loads(value, parse_constant=reject_constant)
+
+
+class GitHub:
+    def __init__(self, repository, token, api_url="https://api.github.com"):
+        if not REPOSITORY.fullmatch(repository) or not token:
+            raise ControllerError("github_configuration_missing")
+        # Credentials are never sent to an event-provided URL or pagination link.
+        if api_url != "https://api.github.com":
+            raise ControllerError("github_api_not_trusted")
+        self.repository, self.token, self.api_url = repository, token, api_url
+
+    def request(self, method, path, payload=None):
+        data = None if payload is None else json.dumps(payload, allow_nan=False).encode()
+        request = urllib.request.Request(
+            self.api_url + "/repos/" + self.repository + path, data=data, method=method,
+            headers={"Authorization": "Bearer " + self.token,
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                content = response.read(MAX_REPLY + 1)
+            if len(content) > MAX_REPLY:
+                raise ControllerError("github_response_too_large")
+            return decode_json(content) if content else None
+        except (urllib.error.URLError, ValueError, OSError):
+            raise ControllerError("github_api_error") from None
+
+    def pages(self, path):
+        separator = "&" if "?" in path else "?"
+        for page in range(1, 101):
+            rows = self.request("GET", f"{path}{separator}per_page=100&page={page}")
+            if not isinstance(rows, list):
+                raise ControllerError("github_response_invalid")
+            yield from rows
+            if len(rows) < 100:
+                return
+        raise ControllerError("github_pagination_limit")
+
+    def pull(self, number):
+        return self.request("GET", f"/pulls/{number}")
+
+    def can_dispatch(self, actor):
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,100}", actor):
+            return False
+        permission = obj(self.request("GET", f"/collaborators/{actor}/permission")).get("permission")
+        return permission in ("admin", "maintain", "write")
+
+    def upsert_comment(self, number, marker, body):
+        for comment in self.pages(f"/issues/{number}/comments"):
+            user = obj(comment.get("user"))
+            if (user.get("type") == "Bot" and user.get("login") == "github-actions[bot]"
+                    and str(comment.get("body", "")).startswith(marker + "\n")):
+                if comment["body"] != body:
+                    self.request("PATCH", f"/issues/comments/{int(comment['id'])}", {"body": body})
+                return
+        self.request("POST", f"/issues/{number}/comments", {"body": body})
+
+    def status(self, sha, context, state, run_url):
+        current = self.request("GET", f"/commits/{sha}/status?per_page=100")
+        statuses = obj(current).get("statuses")
+        if not isinstance(statuses, list):
+            raise ControllerError("github_response_invalid")
+        if any(obj(row).get("context") == context and obj(row).get("state") == state for row in statuses):
+            return
+        self.request("POST", f"/statuses/{sha}", {
+            "state": state, "context": context, "target_url": run_url,
+            "description": {"pending": "Exact-source checks queued or running",
+                            "success": "Required exact-source gates satisfied; no statistical win claimed",
+                            "failure": "Required correctness failed or observed performance regressed",
+                            "error": "INVALID: exact-source evidence or prerequisites unavailable"}[state]})
+
+
+class SSHTransport:
+    """One fixed command, verified host, temporary private key, JSON on stdin."""
+    def __init__(self, environ):
+        self.environ = environ
+
+    def call(self, request):
+        env = self.environ
+        host, hosts, key = (env.get(k, "") for k in
+                            ("PR_BENCH_SSH_HOST", "PR_BENCH_KNOWN_HOSTS", "PR_BENCH_SSH_KEY"))
+        root = env.get("RUNNER_TEMP", "")
+        if not all((host, hosts, key, root)):
+            raise ControllerError("benchmark_transport_missing")
+        if (not re.fullmatch(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*", host)
+                or not Path(root).is_dir()):
+            raise ControllerError("benchmark_transport_configuration_invalid")
+        try:
+            with tempfile.TemporaryDirectory(prefix="pr-benchmark-", dir=root) as temporary:
+                key_path, hosts_path = Path(temporary) / "identity", Path(temporary) / "known_hosts"
+                for path, content in ((key_path, key), (hosts_path, hosts)):
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w") as stream:
+                        stream.write(content.rstrip("\n") + "\n")
+                command = ["ssh", "-F", "/dev/null", "-i", str(key_path),
+                           "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                           "-o", "StrictHostKeyChecking=yes",
+                           "-o", "UserKnownHostsFile=" + str(hosts_path),
+                           "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=20",
+                           "-o", "ClearAllForwardings=yes", "--", host, "pr-benchmark-json-v1"]
+                completed = subprocess.run(command, input=json.dumps(request, allow_nan=False).encode(),
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                           timeout=90, check=False)
+                if completed.returncode or len(completed.stdout) > MAX_REPLY:
+                    raise ControllerError("benchmark_transport_error")
+                result = decode_json(completed.stdout)
+                if not isinstance(result, dict) or result.get("schema_version") != 1:
+                    raise ControllerError("benchmark_protocol_invalid")
+                return result
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ControllerError("benchmark_transport_error") from None
+
+
+def admission(pr, repository):
+    """Resolve source only from a fresh trusted API PR, never from event text."""
+    if (not isinstance(pr, dict) or pr.get("draft") is not False
+            or obj(obj(pr.get("base")).get("repo")).get("full_name") != repository
+            or obj(obj(pr.get("head")).get("repo")).get("full_name") != repository):
+        return None
+    labels = {row.get("name") for row in pr.get("labels", []) if isinstance(row, dict)}
+    mode = "benchmark" if "benchmark" in labels else "test-live" if "test-live" in labels else None
+    if not mode or not (pr.get("state") == "open" or pr.get("merged") is True):
+        return None
+    head = obj(pr.get("head")).get("sha")
+    candidate = pr.get("merge_commit_sha") if pr.get("merged") is True else head
+    if not isinstance(head, str) or not SHA.fullmatch(head):
+        raise ControllerError("pr_head_sha_unavailable")
+    if not isinstance(candidate, str) or not SHA.fullmatch(candidate):
+        raise ControllerError("pr_candidate_sha_unavailable")
+    number = pr.get("number")
+    if type(number) is not int or number < 1:
+        raise ControllerError("pr_number_invalid")
+    return {"repository": repository, "pr_number": number, "candidate_sha": candidate,
+            "pr_head_sha": head, "mode": mode}
+
+
+# Export only the worker's documented safe report fields. Never persist arbitrary
+# transport output, exception bodies, requests, local paths or remote logs.
+REPORT_KEYS = {
+    "status", "correctness", "performance", "source", "live", "benchmark", "blockers", "markdown",
+    "required", "passed", "failed", "skipped", "errors", "missing", "native_status", "run_ids",
+    "loads", "completed", "regressions", "kind", "check", "metadata_sha", "metric", "eligible",
+    "statistical_performance_win", "causal_performance_win", "reference", "candidate", "observed",
+    "required_cases", "passed_cases", "exact", "before", "after", "runtime_identity", "reason",
+    "dynamic", "required_loads", "complete_loads", "required_case_loads", "passed_case_loads",
+    "failed_case_loads", "unproven_case_loads", "count_scope", "failed_runs", "unproven_runs",
+    "tails", "load_id", "reference_ms", "candidate_ms", "ratio", "excluded_checks",
+}
+
+
+def project_report(value, depth=0):
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        return {key: project_report(item, depth + 1) for key, item in value.items() if key in REPORT_KEYS}
+    if isinstance(value, list):
+        return [project_report(item, depth + 1) for item in value]
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def safe_evidence(value, depth=0):
+    if depth > 4:
+        return None
+    if isinstance(value, dict):
+        return {key: safe_evidence(item, depth + 1) for key, item in value.items()
+                if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key)
+                and (key.endswith(("_id", "_ids", "_sha256", "_url", "_urls"))
+                     or key in ("sha256", "links"))}
+    if isinstance(value, list):
+        return [safe_evidence(item, depth + 1) for item in value[:1000]]
+    if isinstance(value, str):
+        if re.fullmatch(r"[A-Za-z0-9_.:/-]{1,500}", value):
+            return value
+    return None
+
+
+def safe_job(response, expected):
+    job = obj(response.get("job")) if "job" in response else response
+    for key in ("repository", "pr_number", "candidate_sha", "pr_head_sha"):
+        if job.get(key) != expected[key]:
+            raise ControllerError("benchmark_source_association_invalid")
+    if job.get("mode") not in MODES or job.get("state") not in ("queued", "running", "finished"):
+        raise ControllerError("benchmark_job_invalid")
+    if not isinstance(job.get("run_ids", []), list):
+        raise ControllerError("benchmark_job_invalid")
+    if not isinstance(obj(job.get("report")).get("markdown", ""), str):
+        raise ControllerError("benchmark_report_invalid")
+    result = {key: job[key] for key in ("repository", "pr_number", "candidate_sha", "pr_head_sha", "mode", "state")}
+    result.update(schema_version=1, report=project_report(obj(job.get("report"))),
+                  evidence=safe_evidence(obj(job.get("evidence"))))
+    for key in ("job_id", "created_at", "updated_at"):
+        value = job.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:+/-]{1,240}", value):
+            result[key] = value
+    result["run_ids"] = [value for value in job.get("run_ids", [])
+                         if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", value)][:1000]
+    return result
+
+
+def invalid_job(expected, code):
+    return {"schema_version": 1, **expected, "state": "finished", "run_ids": [], "evidence": {},
+            "report": {"status": "INVALID", "correctness": {"status": "INVALID"},
+                       "performance": {"status": "INVALID", "eligible": False, "metric": None},
+                       "blockers": [code], "markdown": "**INVALID:** " + code + ". No result was inferred.\n"}}
+
+
+def exact_binding(report, arm, sha):
+    binding = obj(obj(report.get("source")).get(arm))
+    return (binding.get("exact") is True
+            and binding.get("before") == binding.get("after") == "git:" + sha)
+
+
+def status_states(job, requested_mode):
+    report = obj(job.get("report"))
+    correctness, performance = obj(report.get("correctness")), obj(report.get("performance"))
+    if job.get("state") in ("queued", "running"):
+        return {mode: "pending" for mode in MODES if mode == "test-live" or requested_mode == "benchmark"}
+    required = correctness.get("required")
+    loads = obj(correctness.get("loads"))
+    dynamic = obj(correctness.get("dynamic"))
+    dynamic_counts = ("required_loads", "complete_loads", "required_case_loads",
+                      "passed_case_loads", "failed_case_loads", "unproven_case_loads")
+    full_dynamic = (all(type(dynamic.get(key)) is int for key in dynamic_counts)
+                    and dynamic["required_loads"] == dynamic["complete_loads"] == 8
+                    and dynamic["required_case_loads"] >= 8 * 500 and dynamic["required_case_loads"] % 8 == 0
+                    and dynamic["required_case_loads"] == dynamic["passed_case_loads"]
+                    and dynamic["failed_case_loads"] == dynamic["unproven_case_loads"] == 0)
+    correct = (correctness.get("status") == "PASS" and type(required) is int and required > 0
+               and type(correctness.get("passed")) is int and correctness["passed"] == required
+               and all(type(correctness.get(key)) is int and correctness[key] == 0 for key in ("failed", "skipped", "errors", "missing"))
+               and type(loads.get("required")) is int and loads["required"] > 0
+               and type(loads.get("completed")) is int and loads["completed"] == loads["required"]
+               and full_dynamic
+               and exact_binding(report, "live", job["candidate_sha"]))
+    failed_count = correctness.get("failed")
+    known_failure = (correctness.get("status") == "FAIL" or correctness.get("native_status") == "FAIL"
+                     or (type(failed_count) is int and failed_count > 0) or bool(correctness.get("regressions"))
+                     or (type(dynamic.get("failed_case_loads")) is int and dynamic["failed_case_loads"] > 0))
+    live = "failure" if known_failure else "success" if correct else "error"
+    states = {"test-live": live}
+    if requested_mode == "benchmark":
+        metric = performance.get("metric")
+        numeric = type(metric) in (int, float) and math.isfinite(metric) and metric > 0
+        failed = (live == "failure" or performance.get("status") == "FAIL" or report.get("status") == "FAIL"
+                  or (performance.get("eligible") is True and numeric and metric > 1))
+        eligible = (job.get("mode") == "benchmark" and report.get("status") == "PASS"
+                    and performance.get("status") == "PASS" and performance.get("eligible") is True
+                    and numeric and metric <= 1 and exact_binding(report, "benchmark", job["candidate_sha"]))
+        states["benchmark"] = "failure" if failed else "success" if correct and eligible else "error"
+    return states
+
+
+def marker_for(job):
+    return f"<!-- platinum-pr-benchmark:{job['repository']}:{job['pr_number']}:{job['candidate_sha']} -->"
+
+
+def _number_cell(value):
+    return f"{value:g}" if type(value) in (int, float) and math.isfinite(value) and value >= 0 else "—"
+
+
+def gate_image(job, states):
+    """GitHub renders the gate dependency image without external asset storage."""
+    report = obj(job.get("report"))
+    dynamic = obj(obj(report.get("correctness")).get("dynamic"))
+    loaded = ("failure" if type(dynamic.get("failed_case_loads")) is int and dynamic["failed_case_loads"] > 0
+              else "success" if all(type(dynamic.get(key)) is int and dynamic[key] == 8
+                                   for key in ("complete_loads", "required_loads"))
+              and exact_binding(report, "live", job["candidate_sha"])
+              else "pending" if job["state"] in ("queued", "running") else "error")
+    final = states.get("benchmark", states["test-live"])
+    label = "Compare p95" if "benchmark" in states else "Live result"
+    return "\n".join([
+        "```mermaid",
+        '%%{init: {"theme":"base","themeVariables":{"fontFamily":"monospace","fontSize":"13px"},"flowchart":{"curve":"linear","nodeSpacing":12,"rankSpacing":18}}}%%',
+        "flowchart LR",
+        '  checks["Correctness"] --> loads["Loaded flows"] --> result["' + label + '"]',
+        "  classDef success fill:#10251c,stroke:#56d6a1,color:#dcffef",
+        "  classDef failure fill:#2a121b,stroke:#ed7898,color:#ffe4ed",
+        "  classDef error fill:#291d10,stroke:#ed9856,color:#ffecd9",
+        "  classDef pending fill:#21182e,stroke:#b993f1,color:#eee2ff",
+        "  class checks " + states["test-live"],
+        "  class loads " + loaded,
+        "  class result " + final,
+        "```",
+    ])
+
+
+def comment_body(job, current, run_url):
+    same_source = (current is not None and current["candidate_sha"] == job["candidate_sha"]
+                   and current["pr_head_sha"] == job["pr_head_sha"])
+    states = status_states(job, current["mode"] if current else job["mode"])
+    status = ("FAIL" if "failure" in states.values() else "INVALID" if "error" in states.values()
+              else "RUNNING" if "pending" in states.values() else "PASS")
+    report = obj(job.get("report"))
+    checks, performance = obj(report.get("correctness")), obj(report.get("performance"))
+    dynamic = obj(checks.get("dynamic"))
+    lines = [marker_for(job), "## Benchmaxxer · " + status, "",
+             f"`{job['candidate_sha'][:12]}` · `{job['mode']}` · [evidence]({run_url}#artifacts)", ""]
+    if not same_source:
+        lines += ["**STALE:** this result does not qualify the current PR source.", ""]
+    lines += [gate_image(job, states), "", "| Correctness | Observed |", "| --- | --- |",
+              "| Registered check IDs | " + _number_cell(checks.get("passed")) + "/" + _number_cell(checks.get("required"))
+              + " · failed " + _number_cell(checks.get("failed")) + " · skipped " + _number_cell(checks.get("skipped"))
+              + " · errors " + _number_cell(checks.get("errors")) + " · missing " + _number_cell(checks.get("missing")) + " |",
+              "| Dynamic case/load pairs | " + _number_cell(dynamic.get("passed_case_loads")) + "/"
+              + _number_cell(dynamic.get("required_case_loads")) + " · failed " + _number_cell(dynamic.get("failed_case_loads"))
+              + " · unproven " + _number_cell(dynamic.get("unproven_case_loads")) + " |",
+              "| Qualified native loads | " + _number_cell(dynamic.get("complete_loads")) + "/"
+              + _number_cell(dynamic.get("required_loads")) + " |"]
+    if checks.get("failed_runs") or checks.get("unproven_runs"):
+        lines.append("| Run-level gates | failed " + _number_cell(checks.get("failed_runs"))
+                     + " · unproven " + _number_cell(checks.get("unproven_runs")) + " |")
+    tails = performance.get("tails")
+    tails = tails if isinstance(tails, list) else []
+    measured = [row for row in tails if isinstance(row, dict)
+                and all(type(row.get(key)) in (int, float) and math.isfinite(row[key]) and row[key] > 0
+                        for key in ("reference_ms", "candidate_ms", "ratio"))
+                and isinstance(row.get("load_id"), str) and re.fullmatch(r"[a-z0-9._-]{1,96}", row["load_id"])]
+    if "benchmark" in states:
+        lines += ["", "| Worst-load journey p95 | Reference | Candidate | Ratio · lower is better |",
+                  "| --- | ---: | ---: | ---: |"]
+        if measured and performance.get("eligible") is True:
+            worst = max(measured, key=lambda row: row["ratio"])
+            lines.append("| `" + worst["load_id"] + "` | " + _number_cell(worst["reference_ms"]) + " ms | "
+                         + _number_cell(worst["candidate_ms"]) + " ms | " + _number_cell(performance.get("metric")) + "× |")
+        else:
+            lines.append("| Unqualified comparison | — | — | unavailable |")
+    if current and current["mode"] == "benchmark" and job["mode"] != "benchmark":
+        lines += ["", "Benchmark unavailable: the immutable live-only attempt cannot be upgraded, rerun or rescored."]
+    binding = obj(obj(report.get("source")).get("live"))
+    observed = binding.get("after") or binding.get("before")
+    observed = observed if isinstance(observed, str) and re.fullmatch(r"(?:git:[0-9a-f]{12,40}|sha256:[0-9a-f]{64})", observed) else "unavailable"
+    blockers = [code for code in report.get("blockers") or []
+                if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_:-]{1,120}", code)]
+    lines += ["", "<details><summary>Source, scope and blockers</summary>", "",
+              f"Requested `{job['candidate_sha']}`; observed `{observed}`.",
+              f"Original PR head `{job['pr_head_sha']}`.",
+              "Scope: full native bank across eight loads plus fixture-safe registered checks; excluded checks "
+              + _number_cell(checks.get("excluded_checks")) + ". Operator/destructive/account-wide work is not certified.",
+              "Gate blockers: " + (", ".join("`" + code + "`" for code in blockers[:8]) if blockers else "none")
+              + (f"; {len(blockers) - 8} more in the artifact" if len(blockers) > 8 else "") + ".",
+              "Observed comparison only; no statistical/causal WIN or deployment approval.",
+              "", "</details>"]
+    return "\n".join(lines) + "\n"
+
+
+class Controller:
+    def __init__(self, github, transport, repository, run_url):
+        self.github, self.transport = github, transport
+        self.repository, self.run_url = repository, run_url
+        self.exports = []
+        self.instrument_sha256 = instrument_fingerprint()
+        if not isinstance(self.instrument_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.instrument_sha256):
+            raise ControllerError("controller_instrument_unavailable")
+
+    def publish(self, job):
+        # Resolve again AFTER transport work: synchronize/merge/label changes may
+        # have occurred while admission or the durable run was in flight.
+        current = admission(self.github.pull(job["pr_number"]), self.repository)
+        if current is None:
+            return
+        observed_instrument = obj(job.get("evidence")).get("instrument_sha256")
+        if (job.get("state") == "finished" or observed_instrument is not None) and observed_instrument != self.instrument_sha256:
+            job = {**job, "report": block_report(job["report"], ["instrument_policy_mismatch"])}
+        self.github.upsert_comment(job["pr_number"], marker_for(job), comment_body(job, current, self.run_url))
+        self.exports.append(job)
+        if current["candidate_sha"] != job["candidate_sha"] or current["pr_head_sha"] != job["pr_head_sha"]:
+            return
+        for mode, state in status_states(job, current["mode"]).items():
+            self.github.status(job["candidate_sha"], CONTEXTS[mode], state, self.run_url)
+
+    def submit(self, number):
+        expected = admission(self.github.pull(number), self.repository)
+        if expected is None:
+            return
+        try:
+            response = self.transport.call({"op": "submit", **expected, "run_url": self.run_url,
+                                            "instrument_sha256": self.instrument_sha256})
+            job = safe_job(response, expected)
+        except ControllerError as error:
+            job = invalid_job(expected, str(error))
+        self.publish(job)
+
+    def refresh(self):
+        try:
+            response = self.transport.call({"op": "list"})
+            jobs = response.get("jobs")
+            if not isinstance(jobs, list) or len(jobs) > 100:
+                raise ControllerError("benchmark_protocol_invalid")
+        except ControllerError as error:
+            # A broken scheduler/transport must not disappear as an empty green
+            # run. Surface it on currently admitted open PRs without submitting.
+            for pr in self.github.pages("/pulls?state=open"):
+                expected = admission(pr, self.repository)
+                if expected:
+                    self.publish(invalid_job(expected, str(error)))
+            raise
+        errors = False
+        # A global Actions concurrency group retains only one pending run.
+        # Reconcile durable label intent so replacing an event cannot lose it.
+        seen = {(row.get("pr_number"), row.get("candidate_sha")) for row in jobs if isinstance(row, dict)}
+        labelled = set()
+        for mode in MODES:
+            for issue in self.github.pages("/issues?state=all&labels=" + mode):
+                number = issue.get("number")
+                if isinstance(issue.get("pull_request"), dict) and type(number) is int:
+                    labelled.add(number)
+        for number in sorted(labelled):
+            expected = admission(self.github.pull(number), self.repository)
+            if expected is not None and (number, expected["candidate_sha"]) not in seen:
+                self.submit(number)
+        for summary in jobs:
+            if not isinstance(summary, dict) or summary.get("repository") != self.repository:
+                continue
+            number, sha = summary.get("pr_number"), summary.get("candidate_sha")
+            if type(number) is not int or number < 1 or not isinstance(sha, str) or not SHA.fullmatch(sha):
+                errors = True
+                continue
+            current = admission(self.github.pull(number), self.repository)
+            if current is None:
+                continue
+            # Keep an old attempt's exact identity, even after a merge or push.
+            head = summary.get("pr_head_sha")
+            if not isinstance(head, str) or not SHA.fullmatch(head):
+                errors = True
+                continue
+            expected = {**current, "candidate_sha": sha, "pr_head_sha": head}
+            try:
+                job = safe_job(self.transport.call({"op": "status", "pr_number": number, "candidate_sha": sha}), expected)
+            except ControllerError as error:
+                errors = True
+                job = invalid_job(expected, str(error))
+            self.publish(job)
+        if errors:
+            raise ControllerError("benchmark_refresh_incomplete")
+
+    def event(self, name, event, actor):
+        if name == "schedule":
+            self.refresh()
+        elif name == "workflow_dispatch":
+            if not self.github.can_dispatch(actor):
+                raise ControllerError("maintainer_permission_required")
+            raw = obj(event.get("inputs")).get("pr_number", "")
+            if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", raw):
+                raise ControllerError("pr_number_invalid")
+            self.submit(int(raw))
+        elif name == "pull_request_target":
+            action = event.get("action")
+            if action not in ("labeled", "synchronize", "ready_for_review", "reopened"):
+                return
+            if action == "labeled" and obj(event.get("label")).get("name") not in MODES:
+                return
+            number = event.get("number")
+            if type(number) is not int or number < 1:
+                raise ControllerError("pr_number_invalid")
+            self.submit(number)
+        else:
+            raise ControllerError("github_event_not_supported")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("event",))
+    parser.add_argument("--output-dir", default=os.environ.get("PR_BENCH_ARTIFACT_DIR", "pr-benchmark-artifacts"))
+    args = parser.parse_args(argv)
+    exports, error = [], None
+    try:
+        repository = os.environ.get("GITHUB_REPOSITORY", "")
+        run_id = os.environ.get("GITHUB_RUN_ID", "")
+        if not REPOSITORY.fullmatch(repository) or not re.fullmatch(r"[0-9]+", run_id):
+            raise ControllerError("github_run_identity_missing")
+        github = GitHub(repository, os.environ.get("GITHUB_TOKEN", ""),
+                        os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+        run_url = f"https://github.com/{repository}/actions/runs/{run_id}"
+        controller = Controller(github, SSHTransport(os.environ), repository, run_url)
+        exports = controller.exports
+        event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+        with open(event_path, "rb") as stream:
+            data = stream.read(MAX_REPLY + 1)
+        if len(data) > MAX_REPLY:
+            raise ControllerError("github_event_too_large")
+        event = decode_json(data)
+        if not isinstance(event, dict):
+            raise ControllerError("github_event_invalid")
+        controller.event(os.environ.get("GITHUB_EVENT_NAME", ""), event, os.environ.get("GITHUB_ACTOR", ""))
+    except ControllerError as failure:
+        error = str(failure)
+    except (OSError, ValueError, TypeError, KeyError):
+        error = "benchmark_controller_error"
+    directory = Path(args.output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    artifact = {"schema_version": 1, "jobs": exports, "error": error}
+    (directory / "results.json").write_text(json.dumps(artifact, indent=2, allow_nan=False) + "\n")
+    if error:
+        print("::error::" + error)
+        return 1
+    print(f"Benchmark controller exported {len(exports)} source-bound result(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,6 +15,48 @@ Building blocks that already exist:
 
 The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 
+## PR live and benchmark feedback
+
+Deploy the intended full commit to the isolated lane with `lane-roll.sh <sha>`,
+then label its PR `test-live` or `benchmark`. For a merged PR, the requested
+source is its merge commit; otherwise it is the PR head. The observed lane
+manifest must report that full SHA before any work starts. Labels never deploy
+code, promote branches, or run mutating workloads against Production.
+The request also pins the trusted workflow's instrument SHA, covering runner
+and oracle modules, the catalog and the stable-check selection policy. A stale
+backend or an older completed report cannot qualify current defaults.
+
+
+- `test-live` selects all eight fixed native loads with the entire dynamic bank,
+  plus every fixture-safe check selected by the existing correctness battery.
+  Account-wide, destructive and operator-only exclusions remain explicit.
+- `benchmark` includes that correctness work and requires a preregistered,
+  qualified eight-run reference in the protected worker configuration.
+  Without one, correctness observations may run but the metric remains
+  unavailable. An eligible worst-load journey-p95 ratio above `1` fails the
+  observed nonregression gate; no statistical or causal win is inferred.
+- Failed, skipped, missing, partial or wrong-source evidence cannot pass.
+  One attempt is reserved per PR/source. Label toggles, duplicate events and a
+  later benchmark label do not rerun or rescore that attempt.
+- The bounded worker outlives GitHub's job; scheduled collection updates one
+  source-specific PR comment and commit statuses. Old-source results never
+  bless a new PR head. The comment links the exact Actions evidence.
+  Periodic label reconciliation also admits a labeled request whose original
+  GitHub event was replaced in the concurrency queue; an existing attempt is
+  never replayed.
+  The compact comment uses a GitHub-native rendered gate diagram and numeric
+  comparison table; full source, scope and blockers stay collapsed. No external
+  image host or additional image-publishing credential is needed.
+
+`pr-benchmark.yml` runs trusted workflow code only, refuses forks, and uses
+the dedicated command-restricted `PR_BENCH_SSH_KEY` secret with the pinned
+`PR_BENCH_SSH_HOST` and `PR_BENCH_KNOWN_HOSTS` variables. The bridge accepts
+only validated JSON submit/status/list requests, not a shell or file transfer.
+Its frozen instrument, private API/root and target configuration are separate
+from the panel, canonical evidence and existing timers. A source mismatch,
+unavailable bridge, missing fixture or failed reference is visible as
+`INVALID`/error rather than an empty green check.
+
 ## Safety rules (hard)
 
 - **Targets:** `twin`, `lane` and `dev` (small scale) only. **Never `prod`**: the API rejects it, and the runner refuses it again.

@@ -55,7 +55,7 @@ export const suites: Suite[] = [
   { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
   { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
   { id: "giga-harness", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "verify/giga", "-p", "test_*.py"], description: "Load measurement, independent durability oracles, evidence validity and non-green failure/skip verdicts" },
-  { id: "eval-honesty", tier: "offline", command: ["bash", "-lc", "python3 -m unittest discover -s research_notes/autoeng-loop -p 'test_eval*.py' && python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke"], description: "Actual paired-evaluator falsification: missing cohorts/clients, invalid A/A references, retained correctness failures and protected sequential decisions; synthetic evidence, not live calibration" },
+  { id: "eval-honesty", tier: "offline", command: ["bash", "--noprofile", "--norc", "-c", "python3 -m unittest discover -s research_notes/autoeng-loop -p 'test_eval*.py' && python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke"], description: "Actual paired-evaluator falsification: missing cohorts/clients, invalid A/A references, retained correctness failures and protected sequential decisions; synthetic evidence, not live calibration" },
   { id: "native-http-calibration", tier: "integration", cwd: "apps/edge", command: ["bun", "--no-env-file", "run", "calibrate:runtime"], description: "Native runtime/OS qualification: two competing processes, 32 complete 64 MiB downloads; malformed, missing or partial responses hard-fail without retries; no database or live API" },
   { id: "giga-durability-live", tier: "development", command: ["python3", "verify/giga/giga.py", "run", "--target", "dev", "--parallel", "1", "--check", "wf.files.stop_start,wf.files.fork_isolation,wf.files.snapshot_clone", "--cost", "light"], description: "QA-only byte-exact file/mode/link preservation through resume, fork isolation and snapshot clone/restore; requires QA GIGA_TARGETS" },
   { id: "giga-load-nightly", tier: "manual", command: ["python3", "verify/giga/deploy/loadlab_nightly.py", "--target", "lane", "--no-alert"], description: "Isolated lane mixed-load battery with concurrent workflow/check probes and independent post-run cleanup guard; run on the bench CP" },
@@ -96,6 +96,13 @@ export const suites: Suite[] = [
 ];
 
 export const flows: Flow[] = [
+  {
+    id: "pr-benchmark-feedback",
+    journey: "Tag a PR for full isolated-lane live and dynamic checks, then read source-bound correctness and regression evidence",
+    surfaces: ["cli", "rest", "host"], suites: ["giga-harness", "eval-honesty"],
+    edgeCases: ["forks and unadmitted events cannot receive execution credentials", "merged PRs bind to their merge commit, not their former head", "wrong or shortened deployed source identity blocks before workloads", "duplicate events and label toggles retain the first attempt", "all eight native loads and every pinned dynamic case are required", "skipped, missing or failed correctness cannot earn a fast metric", "reference is committed before candidate submission", "partial or stale results never bless a new PR source", "live-only work cannot acquire benchmark credit after a label upgrade", "durable completion updates one source-specific comment without rerunning work"],
+    gap: "End-to-end execution needs the restricted bridge, real isolated-lane fixtures at the requested full SHA, and a qualified preregistered reference for benchmark credit. Offline guards do not certify live correctness or a performance win.",
+  },
   {
     id: "load-correctness",
     journey: "Keep real user workflows and durable data correct while independent tenants generate mixed load",

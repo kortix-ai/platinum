@@ -428,12 +428,19 @@ class RunnerIntegrationTests(unittest.TestCase):
         module.write_text("metrics v1")
         test = folder / "test_loadlab_metrics.py"
         test.write_text("test v1")
+        policy = folder / "deploy" / "loadlab_nightly.py"
+        policy.parent.mkdir()
         with patch.object(eng, "__file__", str(folder / "loadlab_engine.py")):
+            self.assertIsNone(eng.instrument_fingerprint())
+            policy.write_text("correctness policy v1")
             initial = eng.instrument_fingerprint()
             test.write_text("test v2")
             self.assertEqual(eng.instrument_fingerprint(), initial)
             module.write_text("metrics v2")
             self.assertNotEqual(eng.instrument_fingerprint(), initial)
+            current = eng.instrument_fingerprint()
+            policy.write_text("correctness policy v2")
+            self.assertNotEqual(eng.instrument_fingerprint(), current)
 
 
 

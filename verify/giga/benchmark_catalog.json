@@ -6,7 +6,8 @@
     "description": "Shared correctness baseline: additive refs to executable registries, never copied commands or run results.",
     "flow_refs": [
       "load-correctness",
-      "eval-honesty"
+      "eval-honesty",
+      "pr-benchmark-feedback"
     ],
     "suites": [],
     "eval_suites": [

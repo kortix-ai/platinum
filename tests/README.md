@@ -164,6 +164,16 @@ bun tests/test.ts recorder sandbox-lifecycle > /tmp/flow.mjs
 bun --no-env-file tests/test.ts run host-command-claims # owned migrated PostgreSQL required
 ```
 
+PR authors can request the existing isolated-lane live/dynamic battery with
+`test-live`, or include a preregistered performance comparison with `benchmark`.
+The candidate must already be deployed to that lane at its full commit SHA.
+See [the PR gate contract](../verify/giga/LOADLAB.md#pr-live-and-benchmark-feedback)
+for exact-source results, default coverage, exclusions and one-attempt behavior.
+
+`eval-honesty` uses the caller-selected `python3` without a login-shell PATH
+reset. Select Python 3.11 or newer before running it; macOS's bundled Python 3.9
+does not implement the evaluator's `unittest.TestCase.enterContext` fixtures.
+
 ### Read-only journey inventory
 
 `bun tests/test.ts inventory` exports the canonical `flows` and `suites` registries
