@@ -53,7 +53,8 @@ Pass `template` or `image` ([declarative builder](../declarative-builder.md)), n
 const sbx = await client.sandboxes.create(
   {
     template: "pt-base",              // or image: <Template> for an inline build
-    type: "ephemeral",               // persistent (default) | ephemeral
+    auto_stop_minutes: 15,           // lifecycle timers; 0 disables one
+    auto_delete_days: 30,
     region: "fr-par",
     runtime: "microvm",              // see ../runtimes.md
     cpu: 2,

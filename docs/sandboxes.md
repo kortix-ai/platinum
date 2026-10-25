@@ -44,7 +44,7 @@ Common create fields:
 | Field | Default | What it does |
 |---|---|---|
 | `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
-| `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
+| `auto_stop_minutes` · `auto_archive_days` · `auto_delete_days` | `0` · `7` · `0` | Lifecycle timers. `0` disables one. See [Retention](#retention). |
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
 | `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables): new commands see the change at once, the boot environment on the next cold boot. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
@@ -84,14 +84,15 @@ Only `running` bills compute. `stopped` bills local storage. `archived` bills no
 
 ### Retention
 
-`type` sets when a sandbox auto-stops, auto-archives, and auto-deletes:
+Three timers decide when a sandbox auto-stops, auto-archives, and auto-deletes:
 
-| `type` | idle → stop | stopped → archive | stopped → delete |
-|---|---|---|---|
-| `persistent` | never | 7 days | never |
-| `ephemeral` | 15 min | 7 days | 30 days |
+| Field | Default | Timer |
+|---|---|---|
+| `auto_stop_minutes` | `0` (never) | idle → stop |
+| `auto_archive_days` | `7` | stopped → archive |
+| `auto_delete_days` | `0` (never) | stopped → delete |
 
-These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
+Pass any of them at create to override the default. `0` disables that timer. The server ignores a `type` field (`persistent` / `ephemeral`), so for a short-lived sandbox set the timers yourself, for example `auto_stop_minutes: 15, auto_delete_days: 30`.
 
 These lifecycle timers are separate from final disposal of an already-deleted
 sandbox. A user-deleted record is eligible for hard deletion after **30 days**.
