@@ -103,8 +103,8 @@ def _wait_path(base: str, mount_id: Optional[str]) -> str:
 def _volume_segment(name_or_id: str) -> str:
     v = str(name_or_id or "")
     if not _VOLUME_ID.match(v) and not _VOLUME_NAME.match(v):
-        raise _bad(f"invalid volume name or id {v!r}: names are 1-63 of [A-Za-z0-9._-], "
-                   "starting with a letter or digit", "volume")
+        raise _bad(f"invalid volume name or id {v!r}: volume names are 1-63 letters, numbers, "
+                   "dots, dashes or underscores, starting with a letter or number", "volume")
     return quote(v, safe="")
 
 
