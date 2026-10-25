@@ -417,6 +417,28 @@ class PublicationTests(unittest.TestCase):
         self.assertIn(RUN_URL, serialized)
 
 
+class TimingChartContractTests(unittest.TestCase):
+    def test_chart_api_rejects_unsafe_titles_and_category_labels(self):
+        for unsafe in ('W1"\nbar [999]', "```mermaid", "<img src=x>", "API\nCandidate"):
+            with self.subTest(unsafe=unsafe):
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart(unsafe, ["API"], [("candidate", [1])])
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart("W1", [unsafe], [("candidate", [1])])
+
+    def test_chart_api_rejects_nonfinite_coordinates(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart("W1", ["API"], [("candidate", [value])])
+
+    def test_chart_api_rejects_mismatched_coordinate_counts(self):
+        for values in ([], [1, 2]):
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart("W1", ["API"], [("candidate", values)])
+
+
 class TransportTests(unittest.TestCase):
     def test_private_transport_key_stays_off_argv_and_is_removed(self):
         with tempfile.TemporaryDirectory() as root:

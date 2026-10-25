@@ -11,11 +11,15 @@ import types
 import unittest
 from unittest.mock import patch
 
+import benchmark_catalog
+import benchmark_plan
 import loadlab_decision
 import loadlab_identity
+import loadlab_metrics
 import pr_benchmark_github as github
 import pr_benchmark_worker as worker
 from test_loadlab_identity import product_fixture
+from test_loadlab_decision import runtime_snapshot
 
 
 CANDIDATE = "b" * 40
@@ -408,6 +412,278 @@ class WorkerTests(unittest.TestCase):
         for private in (self.config["token_file"], self.config["source_root"], "artifacts", "runtime_before"):
             self.assertNotIn(private, exported)
 
+
+    def native_timing_fixture(self):
+        backend = worker.NativeBackend(self.config)
+        lid = benchmark_catalog.describe()["decision"]["required_load_ids"][0]
+        window = [1000, 1600]
+        proof = {"before": runtime_snapshot("candidate", 998, 999),
+                 "after": runtime_snapshot("candidate", 1601, 1602)}
+        runtime = loadlab_identity.signature(proof["before"])
+        spec = {"target": "lane", "scenario_id": lid, "duration_s": 600,
+                "checks": ["fixture.failure"], "workflows": ["W1"], "load": [],
+                "expected_runtime_identity": runtime, "benchmark_profile": {"baseline_id": "baseline"}}
+        entry = {"id": "ll-timing-fixture", "preset": lid, "spec": spec,
+                 "requested_checks": spec["checks"], "state": "submitted"}
+        journey = benchmark_plan.journey_definition(instrument="d" * 64)
+        reps = [{**journey, "sample_id": "sample-" + str(index), "status": "pass",
+                 "executed": True, "oracle_verified": True, "timing_verified": True,
+                 "includes_retries_and_waits": True, "scope": loadlab_decision.JOURNEY_SCOPE,
+                 "wall_ms": wall, "t": [1010 + index, 1010 + index + wall / 1000],
+                 "actual_completed_at": 1010 + index + wall / 1000}
+                for index, wall in enumerate((10, 20, 30, 40))]
+        workflow = loadlab_metrics.workflow_evidence(spec, {"W1": reps}, {"W1": ["✓"] * 4},
+                                                     {"W1": "journey"}, *window)
+        scopes = {source: loadlab_metrics.request_evidence(
+            [(1011, "exec", 200, 10 * multiplier, 1),
+             (1012, "exec", 503, 30 * multiplier, 2),
+             (1013, "exec", 200, None, None),
+             (1014, "exec", 200, True, True),
+             (1700, "exec", 200, 99999, 1)], *window, source=source)
+                  for source, multiplier in (("load", 1), ("victim", 10), ("case", 100))}
+        summary = {"partial": True, "running_window": window,
+                   "checks": {"fixture.failure": {"pass": 0, "fail": 1, "skip": 0, "error": 0}},
+                   "evidence": {"source": {"source_sha256": SOURCE, "catalog_sha256": "e" * 64,
+                                             "instrument_sha256": "d" * 64,
+                                             "product_identity": "git:" + CANDIDATE,
+                                             "product_observation": proof},
+                                "workflows": workflow, "request_scopes": scopes}}
+        folder = Path(self.config["loadlab_root"]) / entry["id"]
+        folder.mkdir(parents=True)
+        worker.save_json(folder / "spec.json", spec)
+        worker.save_json(folder / "status.json", {"state": "failed", "after_exit": {"done": True},
+                                                  "dynamic_progress": {"failed": 1}})
+        worker.save_json(folder / "summary.json", summary)
+        manifest = {"jobs": [entry], "selection": {"selected": spec["checks"]},
+                    "runtime_before": {"runtime": proof["before"],
+                                       "source": copy.deepcopy(summary["evidence"]["source"])},
+                    "runtime_after": {"runtime": proof["after"]}, "window_start": 1000, "window_end": 1600}
+        return backend, entry, runtime, manifest, {"id": entry["id"], "summary": summary}
+
+    def timing_capture_report(self, backend, entry, runtime, manifest, response):
+        with patch.object(backend, "call", return_value={"run": response}):
+            captured = backend.capture(Path(self.temporary.name) / "captures", entry)
+        entry["outcome"] = backend.outcome(entry, captured, runtime, CANDIDATE)
+        _, _, report = backend.report(self.request, manifest)
+        return captured, report
+
+    def test_native_capture_retains_verified_diagnostics_under_failed_bank_without_score(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        captured, result = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        self.assertIsNone(captured["artifacts"]["dynamic-cases.json"])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["correctness"]["status"], "FAIL")
+        self.assertIsNone(result["performance"]["metric"])
+        self.assertFalse(result["performance"]["eligible"])
+        timings = result["timings"]
+        self.assertEqual([row["load_id"] for row in timings["loads"]],
+                         benchmark_catalog.describe()["decision"]["required_load_ids"])
+        self.assertFalse(timings["comparison_eligible"])
+        self.assertEqual(timings["loads"][0]["candidate"],
+                         {"n": 4, "p50_ms": 20, "p95_ms": 40, "qualified": False})
+        self.assertTrue(all(row["reference"] is None for row in timings["loads"]))
+        self.assertTrue(all(row["candidate"] is None for row in timings["loads"][1:]))
+        operations = {row["source"]: row for row in timings["operations"]}
+        self.assertEqual(set(operations), {"load", "victim", "case"})
+        # The failed HTTP response is still a recorded response wall sample,
+        # not correctness goodput. The completion outside the window is absent.
+        for source, multiplier in (("load", 1), ("victim", 10), ("case", 100)):
+            self.assertEqual(operations[source]["n"], 2)
+            self.assertEqual(operations[source]["p50_ms"], 20 * multiplier)
+            self.assertEqual(operations[source]["p95_ms"], 29 * multiplier)
+
+    def test_native_capture_uses_observed_valid_sample_count_without_retry_replacement(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        rows = response["summary"]["evidence"]["workflows"]["W1"]["repetitions"]
+        original = copy.deepcopy(rows)
+        rows[0]["status"] = "fail"
+        rows.append(original[0])  # A later PASS cannot replace the failed sample ID.
+        rows.append(copy.deepcopy(rows[1]))  # No duplicate inflation.
+        reused_interval = copy.deepcopy(rows[1])
+        reused_interval["sample_id"] = "same-interval"
+        rows.append(reused_interval)
+        for name, changes in (
+                ("outside", {"t": [1700, 1700.01], "wall_ms": 10}),
+                ("oracle", {"oracle_id": "different"}),
+                ("definition", {"definition_sha256": "f" * 64}),
+                ("unverified", {"oracle_verified": False}),
+                ("ungraded", {"grade": None}),
+                ("bool", {"wall_ms": True}),
+                ("duration", {"wall_ms": 999}),
+                ("missing", {"wall_ms": None}),
+                ("sparse", {"t": None})):
+            row = copy.deepcopy(original[0])
+            row.update(sample_id=name, **changes)
+            rows.append(row)
+        rows.extend((None, "malformed", {}))
+        _, result = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        self.assertEqual(result["timings"]["loads"][0]["candidate"],
+                         {"n": 3, "p50_ms": 30, "p95_ms": 40, "qualified": False})
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIsNone(result["performance"]["metric"])
+
+    def test_native_capture_wrong_source_spec_or_window_never_exports_timings(self):
+        for mutation in ("source", "runtime", "version", "spec", "run", "window", "instrument"):
+            with self.subTest(mutation=mutation):
+                # A separate private capture bank per subcase.
+                self.config["loadlab_root"] = str(Path(self.temporary.name) / mutation)
+                backend, entry, runtime, manifest, response = self.native_timing_fixture()
+                source = response["summary"]["evidence"]["source"]
+                if mutation == "source":
+                    source["source_sha256"] = "f" * 64
+                elif mutation == "runtime":
+                    runtime = "sha256:" + "f" * 64
+                elif mutation == "version":
+                    source["product_observation"]["after"]["control_plane_version"] = "git:" + "f" * 40
+                elif mutation == "spec":
+                    path = Path(self.config["loadlab_root"]) / entry["id"] / "spec.json"
+                    worker.save_json(path, {**entry["spec"], "duration_s": 1})
+                elif mutation == "run":
+                    response["id"] = "ll-unowned"
+                elif mutation == "instrument":
+                    source["instrument_sha256"] = "invalid"
+                else:
+                    response["summary"]["running_window"] = [1000]
+                _, result = self.timing_capture_report(backend, entry, runtime, manifest, response)
+                self.assertTrue(all(row["candidate"] is None for row in result["timings"]["loads"]))
+                self.assertEqual(result["timings"]["operations"], [])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIsNone(result["performance"]["metric"])
+
+    def test_native_response_distributions_keep_missingness_and_reject_unbounded_labels(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        scopes = response["summary"]["evidence"]["request_scopes"]
+        wall = scopes["load"]["by_operation"]["exec"]["latency"]["all"]["wall_ms"]
+        wall["p50_ms"] = None
+        scopes["victim"]["window"]["end"] += 1
+        scopes["case"]["by_operation"]["exec"]["latency"]["all"]["wall_ms"]["n"] = True
+        scopes["secret=DO-NOT-EXPORT"] = copy.deepcopy(scopes["load"])
+        scopes["load"]["by_operation"]["secret=DO-NOT-EXPORT"] = copy.deepcopy(scopes["load"]["by_operation"]["exec"])
+        _, result = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        self.assertEqual(result["timings"]["operations"],
+                         [{"load_id": entry["preset"], "operation": "exec", "source": "load",
+                           "n": 2, "p50_ms": None, "p95_ms": 29}])
+        self.assertNotIn("DO-NOT-EXPORT", json.dumps(result))
+
+    def test_historical_missing_and_duplicate_load_banks_stay_unavailable(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        _, result = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        self.assertIsNotNone(result["timings"]["loads"][0]["candidate"])
+        manifest["jobs"].append(copy.deepcopy(entry))
+        # Duplicate recorded banks are not pooled or resolved by last-write wins.
+        _, _, duplicated = backend.report(self.request, manifest)
+        self.assertTrue(all(row["candidate"] is None for row in duplicated["timings"]["loads"]))
+        self.assertEqual(duplicated["timings"]["operations"], [])
+        manifest["jobs"].pop()
+        entry["outcome"].pop("timings")
+        _, _, historical = backend.report(self.request, manifest)
+        self.assertTrue(all(row["candidate"] is None for row in historical["timings"]["loads"]))
+        self.assertFalse(historical["performance"]["eligible"])
+
+    def test_active_cohort_without_final_snapshot_keeps_bound_native_diagnostics_only(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        manifest.pop("runtime_after")
+        manifest.pop("window_end")
+        _, result = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        self.assertFalse(result["source"]["live"]["exact"])
+        self.assertNotEqual(result["status"], "PASS")
+        self.assertEqual(result["correctness"]["status"], "FAIL")
+        self.assertFalse(result["performance"]["eligible"])
+        self.assertIsNone(result["performance"]["metric"])
+        self.assertFalse(result["timings"]["comparison_eligible"])
+        self.assertEqual(result["timings"]["loads"][0]["candidate"],
+                         {"n": 4, "p50_ms": 20, "p95_ms": 40, "qualified": False})
+        self.assertEqual(len(result["timings"]["operations"]), 3)
+        self.assertTrue(all(row["reference"] is None for row in result["timings"]["loads"]))
+        live, evidence, rebuilt = backend.report(self.request, manifest)
+        replay = backend.adapter.build_report(
+            repository=self.request["repository"], pr_number=self.request["pr_number"],
+            expected_candidate_sha=CANDIDATE, live_report=live, runtime_evidence=evidence)
+        self.assertEqual(replay["timings"], rebuilt["timings"])
+
+    def test_diagnostic_publication_rechecks_capture_provenance_not_generic_flags(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        _, initial = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        self.assertIsNotNone(initial["timings"]["loads"][0]["candidate"])
+        for mutation in ("missing", "flag", "source", "catalog", "instrument", "window",
+                         "run", "runtime", "capture", "spec", "measurement", "authority"):
+            with self.subTest(mutation=mutation):
+                changed = copy.deepcopy(manifest)
+                row = changed["jobs"][0]
+                outcome = row["outcome"]
+                proof = outcome["timing_provenance"]
+                if mutation in ("missing", "flag"):
+                    outcome.pop("timing_provenance")
+                    if mutation == "flag":
+                        outcome.update(timing_source_bound=True, timing_qualified=True)
+                elif mutation in ("source", "catalog", "instrument"):
+                    key = {"source": "source_sha256", "catalog": "catalog_sha256",
+                           "instrument": "instrument_sha256"}[mutation]
+                    proof["source"][key] = "f" * 64
+                elif mutation == "window":
+                    proof["running_window"] = [0, 1]
+                elif mutation == "run":
+                    proof["run_ids"] = ["ll-unowned"]
+                elif mutation == "runtime":
+                    proof["runtime_identity"] = "sha256:" + "f" * 64
+                elif mutation == "capture":
+                    row["capture_sha256"] = "f" * 64
+                elif mutation == "spec":
+                    row["spec"]["duration_s"] = 1
+                elif mutation == "measurement":
+                    outcome["timings"]["loads"][0]["candidate"]["p95_ms"] = 100
+                else:
+                    changed["runtime_before"].pop("source")
+                _, _, result = backend.report(self.request, changed)
+                self.assertTrue(all(item["candidate"] is None for item in result["timings"]["loads"]))
+                self.assertEqual(result["timings"]["operations"], [])
+                self.assertFalse(result["performance"]["eligible"])
+                self.assertEqual(result["status"], "FAIL")
+
+    def test_native_outcome_requires_actual_owned_capture_digest_for_publication(self):
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        with patch.object(backend, "call", return_value={"run": response}):
+            captured = backend.capture(Path(self.temporary.name) / "captures", entry)
+        for digest in (None, "f" * 64):
+            with self.subTest(digest=digest):
+                entry["capture_sha256"] = digest
+                entry["outcome"] = backend.outcome(entry, captured, runtime, CANDIDATE)
+                self.assertNotIn("timing_provenance", entry["outcome"])
+                _, _, result = backend.report(self.request, manifest)
+                self.assertTrue(all(row["candidate"] is None for row in result["timings"]["loads"]))
+                self.assertEqual(result["timings"]["operations"], [])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIsNone(result["performance"]["metric"])
+
+    def test_status_export_sanitizes_saved_timings_and_clears_worker_blocked_qualification(self):
+        self.submit()
+        backend, entry, runtime, manifest, response = self.native_timing_fixture()
+        _, report = self.timing_capture_report(backend, entry, runtime, manifest, response)
+        timings = report["timings"]
+        timings["loads"][0]["candidate"].update(p50_ms="secret=PRIVATE", p95_ms=float("inf"),
+                                                qualified=True)
+        timings["operations"][0].update(p50_ms=True, p95_ms=float("nan"), body="secret=PRIVATE")
+        timings["operations"].append({"load_id": entry["preset"], "operation": "secret=PRIVATE",
+                                       "source": "secret=PRIVATE", "n": 2, "p50_ms": 1, "p95_ms": 2})
+        timings["private"] = "secret=PRIVATE"
+        path = worker.job_path(self.config, worker.job_id(self.request))
+        # Historical/corrupt JSON may have nonfinite values; exports must not.
+        (path / "report.json").write_text(json.dumps(report))
+        worker.save_json(path / "status.json", {"state": "finished"})
+        worker.save_json(path / "manifest.json", manifest)
+        exported = worker.safe_summary(self.config, worker.job_id(self.request), active=lambda _: False)
+        safe = exported["report"]["timings"]
+        self.assertIsNone(safe["loads"][0]["candidate"])
+        self.assertEqual(len(safe["operations"]), 2)
+        self.assertNotIn("PRIVATE", json.dumps(exported))
+        json.dumps(safe, allow_nan=False)
+        qualified = copy.deepcopy(report)
+        qualified["timings"] = entry["outcome"]["timings"]
+        qualified["timings"]["loads"][0]["candidate"]["qualified"] = True
+        qualified["timings"]["comparison_eligible"] = True
+        blocked = worker.block_report(qualified, ["fixture_worker_blocker"])
+        self.assertFalse(blocked["timings"]["comparison_eligible"])
+        self.assertFalse(blocked["timings"]["loads"][0]["candidate"]["qualified"])
 
     def test_native_outcome_missing_disk_status_is_unfinished_and_failure_survives(self):
         backend = worker.NativeBackend(self.config)

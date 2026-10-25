@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+import benchmark_catalog
+import benchmark_plan
 import benchmark_receipts
 import loadlab_decision
 import loadlab_identity
@@ -33,6 +35,218 @@ def _count(value):
 
 def _number(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+TIMING_SOURCES = ("load", "victim", "case")
+TIMING_OPERATIONS = ("create", "list", "get", "delete", "update", "start", "stop",
+                     "exec", "expose", "fork", "process", "files", "read", "template", "other")
+
+
+def _milliseconds(value):
+    return value if loadlab_decision._number(value) and value >= 0 else None
+
+
+def _timing_point(value, *, qualified=False):
+    value = _object(value)
+    n = _count(value.get("n"))
+    if not n or not loadlab_decision._number(n):
+        return None
+    p50, p95 = (_milliseconds(value.get(key)) for key in ("p50_ms", "p95_ms"))
+    if p50 is not None and p95 is not None and p50 > p95:
+        return None
+    if p50 is None and p95 is None:
+        return None
+    return {"n": n, "p50_ms": p50, "p95_ms": p95, "qualified": qualified is True}
+
+
+def safe_timings(value, *, comparison_eligible=False):
+    """Allowlist public measurements; historical/malformed input stays unavailable."""
+    value = _object(value)
+    valid = value.get("unit") == "ms" and value.get("journey_id") == "W1"
+    rows = value.get("loads") if valid and isinstance(value.get("loads"), list) else []
+    loads = []
+    for lid in benchmark_catalog.describe()["decision"]["required_load_ids"]:
+        matches = [row for row in rows if isinstance(row, dict) and row.get("load_id") == lid]
+        row = matches[0] if len(matches) == 1 else {}
+        loads.append({"load_id": lid, **{
+            arm: _timing_point(row.get(arm), qualified=comparison_eligible
+                               and _object(row.get(arm)).get("qualified") is True)
+            for arm in ("candidate", "reference")}})
+    operations, seen = [], set()
+    rows = value.get("operations") if valid and isinstance(value.get("operations"), list) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = (row.get("load_id"), row.get("operation"), row.get("source"))
+        if (key[0] not in benchmark_catalog.describe()["decision"]["required_load_ids"]
+                or key[1] not in TIMING_OPERATIONS or key[2] not in TIMING_SOURCES):
+            continue
+        if key in seen:
+            # A duplicate bank is ambiguous, not extra observations to pool.
+            operations = [item for item in operations if
+                          (item["load_id"], item["operation"], item["source"]) != key]
+            continue
+        seen.add(key)
+        point = _timing_point(row)
+        if point is not None:
+            operations.append({"load_id": key[0], "operation": key[1], "source": key[2],
+                               **{field: point[field] for field in ("n", "p50_ms", "p95_ms")}})
+    order = {row["load_id"]: index for index, row in enumerate(loads)}
+    operations.sort(key=lambda row: (order[row["load_id"]], row["source"], row["operation"]))
+    return {"unit": "ms", "journey_id": "W1", "comparison_eligible": comparison_eligible is True,
+            "loads": loads, "operations": operations}
+
+
+def captured_timings(summary, load_id):
+    """Diagnostic projection of one already source-bound native capture.
+
+    Journey selection mirrors the immutable decision's verified sample rules,
+    independently of bank/load correctness. Its p95 is nearest-rank, not the
+    request producer's linear-interpolated response-wall distribution.
+    """
+    empty = {"unit": "ms", "journey_id": "W1", "loads": [], "operations": []}
+    if load_id not in benchmark_catalog.describe()["decision"]["required_load_ids"]:
+        return safe_timings(empty)
+    summary = _object(summary)
+    window, evidence = summary.get("running_window"), _object(summary.get("evidence"))
+    if not loadlab_decision._interval(window):
+        return safe_timings(empty)
+    source = _object(evidence.get("source"))
+    try:
+        journey = benchmark_plan.journey_definition(instrument=source.get("instrument_sha256"))
+    except ValueError:
+        return safe_timings(empty)
+    rows = _object(_object(evidence.get("workflows")).get("W1")).get("repetitions")
+    rows = rows if isinstance(rows, list) else []
+    ids, intervals, values = set(), set(), []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sid, wall, interval = row.get("sample_id"), row.get("wall_ms"), row.get("t")
+        valid = (loadlab_decision._text(sid) and sid not in ids and row.get("status") == "pass"
+                 and row.get("executed") is True and row.get("oracle_verified") is True
+                 and row.get("grade") in ("✓", "~")
+                 and all(row.get(key) == journey[key] for key in ("journey_id", "oracle_id"))
+                 and loadlab_decision._same_hash(row.get("definition_sha256"), journey["definition_sha256"])
+                 and row.get("scope") == loadlab_decision.JOURNEY_SCOPE
+                 and row.get("includes_retries_and_waits") is True
+                 and loadlab_decision._number(wall) and wall > 0
+                 and loadlab_decision._interval(interval, window)
+                 and tuple(interval) not in intervals
+                 and math.isclose((interval[1] - interval[0]) * 1000, wall, rel_tol=1e-6, abs_tol=.001))
+        if loadlab_decision._text(sid):
+            ids.add(sid)
+        if valid:
+            try:
+                # Same finite recorded-row authority as benchmark_receipts.export_runs.
+                loadlab_decision.content_sha256(row)
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                continue
+            values.append(wall)
+            intervals.add(tuple(interval))
+    point = None
+    if values:
+        values.sort()
+        point = {"n": len(values), "p50_ms": values[math.ceil(.5 * len(values)) - 1],
+                 "p95_ms": loadlab_decision._p95(values), "qualified": False}
+    scopes = evidence.get("request_scopes")
+    if scopes is None:
+        requests = _object(evidence.get("requests"))
+        scopes = {"load": requests} if requests.get("source") == "load" else {}
+    operations = []
+    for label in TIMING_SOURCES:
+        scope = _object(_object(scopes).get(label))
+        recorded_window = _object(scope.get("window"))
+        if (scope.get("source") != label
+                or not all(loadlab_decision._number(recorded_window.get(key)) for key in ("start", "end"))
+                or recorded_window.get("start") != window[0]
+                or recorded_window.get("end") != window[1] or _count(scope.get("n")) is None):
+            continue
+        for operation, row in _object(scope.get("by_operation")).items():
+            if operation not in TIMING_OPERATIONS:
+                continue
+            row = _object(row)
+            distribution = _object(_object(_object(row.get("latency")).get("all")).get("wall_ms"))
+            n, total = _count(distribution.get("n")), _count(row.get("n"))
+            if n is None or total is None or not 0 < n <= total <= scope["n"]:
+                continue
+            operations.append({"load_id": load_id, "operation": operation, "source": label,
+                               **{key: distribution.get(key) for key in ("n", "p50_ms", "p95_ms")}})
+    return safe_timings({**empty, "loads": [{"load_id": load_id, "candidate": point}],
+                         "operations": operations})
+
+
+def _capture_timing_bound(run, authority, expected_sha):
+    """Revalidate native source proof and executor-owned capture commitments.
+
+    ``authority`` is trusted executor evidence, like the existing live/benchmark
+    sections: producer archive, catalog, requested instrument, runtime before
+    submission, and the owned manifest's exact run/spec/capture commitments.
+    Neither a boolean timing flag nor whole-cohort binding can replace it.
+    """
+    provenance, authority = _object(run.get("timing_provenance")), _object(authority)
+    rid, lid = run.get("id"), run.get("preset")
+    if (not isinstance(rid, str) or not re.fullmatch(r"ll-[A-Za-z0-9_-]{1,96}", rid)
+            or lid != run.get("scenario_id") or provenance.get("load_id") != lid):
+        return False
+    commitments = authority.get("runs")
+    matches = ([row for row in commitments if isinstance(row, dict) and row.get("run_id") == rid]
+               if isinstance(commitments, list) else [])
+    if len(matches) != 1 or matches[0].get("load_id") != lid:
+        return False
+    for key in ("capture_sha256", "spec_sha256"):
+        if not loadlab_decision._same_hash(provenance.get(key), matches[0].get(key)):
+            return False
+    source = _object(provenance.get("source"))
+    if any(not loadlab_decision._same_hash(source.get(key), authority.get(key))
+           for key in ("source_sha256", "catalog_sha256", "instrument_sha256")):
+        return False
+    try:
+        binding = _source_binding(provenance, expected_sha, run_ids=[rid])
+        digest = loadlab_decision.content_sha256(run.get("timings"))
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
+        return False
+    return (binding["exact"]
+            and loadlab_decision._same_hash(binding["runtime_identity"], authority.get("runtime_identity"))
+            and loadlab_decision._same_hash(binding["runtime_identity"], provenance.get("runtime_identity"))
+            and loadlab_decision._same_hash(digest, provenance.get("timings_sha256")))
+
+
+def _report_timings(live_report, record, bindings, eligible, evidence, expected_sha):
+    """Keep diagnostic observations distinct from qualified decision credit."""
+    merged = {"unit": "ms", "journey_id": "W1", "loads": [], "operations": []}
+    runs = _object(live_report).get("runs")
+    runs = runs if isinstance(runs, list) else []
+    for lid in benchmark_catalog.describe()["decision"]["required_load_ids"]:
+        matches = [run for run in runs if isinstance(run, dict) and run.get("preset") == lid]
+        row = {"load_id": lid, "candidate": None, "reference": None}
+        if (len(matches) == 1
+                and _capture_timing_bound(matches[0], _object(evidence).get("timings"), expected_sha)):
+            observed = safe_timings(matches[0].get("timings"))
+            row["candidate"] = next(item["candidate"] for item in observed["loads"] if item["load_id"] == lid)
+            merged["operations"].extend(item for item in observed["operations"] if item["load_id"] == lid)
+        merged["loads"].append(row)
+    result = _object(record.get("result"))
+    digest = record.get("manifest_sha256")
+    decision_bound = (bindings["benchmark"]["exact"]
+                      and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                      and result.get("manifest_sha256") == digest and record.get("pin_id") == digest[7:]
+                      and result.get("decision_id") == loadlab_decision.DECISION_ID
+                      and type(result.get("schema_version")) is int and result["schema_version"] == 1)
+    if decision_bound:
+        for row in merged["loads"]:
+            lid = row["load_id"]
+            for arm in ("candidate", "reference"):
+                counts = _object(_object(_object(result.get("coverage")).get("arms")).get(arm))
+                banks = _object(counts.get("loads")).get(lid)
+                n = _object(banks[0]).get("verified_journey_samples") if isinstance(banks, list) and len(banks) == 1 else None
+                p95 = _object(_object(result.get("p95_ms_by_arm")).get(arm)).get(lid)
+                point = _timing_point({"n": n, "p95_ms": p95}, qualified=eligible)
+                if point is not None and (arm == "reference" or row[arm] is None):
+                    row[arm] = point
+                elif point is not None and eligible and row[arm]["n"] == point["n"] and row[arm]["p95_ms"] == p95:
+                    row[arm]["qualified"] = True
+    return safe_timings(merged, comparison_eligible=eligible)
 
 
 def _text(value):
@@ -312,6 +526,8 @@ def build_report(*, repository, pr_number, expected_candidate_sha, runtime_evide
                                          "candidate_ms": candidate[lid], "ratio": ratios[lid]}
                                         for lid in sorted(reference) if measurement_eligible]},
               "blockers": list(dict.fromkeys(blockers))}
+    report["timings"] = _report_timings(
+        live_report, record, bindings, measurement_eligible, evidence, expected_candidate_sha)
     lines = ["<!-- platinum-pr-benchmark-report -->", f"## Benchmaxxer · {status}",
              f"PR {_text(repository)}#{_text(pr_number)} · requested source `{expected_candidate_sha}`", "",
              "| Check | Result |", "| --- | --- |"]

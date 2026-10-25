@@ -64,10 +64,13 @@ backend or an older completed report cannot qualify current defaults.
   Periodic label reconciliation also admits a labeled request whose original
   GitHub event was replaced in the concurrency queue; an existing attempt is
   never replayed.
-  The compact comment uses a GitHub-native gate diagram with high-contrast
-  connectors and a numeric comparison table; full source, scope and blockers
-  stay collapsed. No external
-  image host or additional image-publishing credential is needed.
+  The comment plots recorded W1 end-to-end journey p95 in milliseconds with
+  actual sample counts. Source-bound failed/partial runs remain diagnostic;
+  missing loads or references are absent, never zero. Per-operation client-wall
+  charts stay collapsed and separate by load/source; HTTP outcomes are not
+  correctness goodput. Full source, scope and blockers stay collapsed.
+  GitHub renders the charts natively; no external image host or publishing
+  credential is needed.
 
 Label reconciliation reads GitHub's repository Issues API, which includes
 pull requests. Keep `issues: read` in the controller workflow: `pull-requests:

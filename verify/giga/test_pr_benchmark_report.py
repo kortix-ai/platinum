@@ -274,6 +274,67 @@ class PRBenchmarkReportTests(unittest.TestCase):
         self.assert_unscored(result, "FAIL")
         self.assertEqual(result["correctness"]["native_status"], "FAIL")
 
+    def test_decision_timings_preserve_real_sample_counts_without_invented_medians(self):
+        kwargs = inputs()
+        manifest, reference, candidate = experiment()
+        extra = copy.deepcopy(candidate["loads"][0]["samples"][0])
+        extra.update(sample_id="actual-extra-sample", t=[1100, 1100.1])
+        candidate["loads"][0]["samples"].append(extra)
+        kwargs["benchmark_decision"]["result"] = loadlab_decision.evaluate(
+            manifest, reference, candidate, manifest_sha256=digest(manifest))
+        result = adapter.build_report(**kwargs)
+        self.assertEqual(result["status"], "PASS")
+        timings = result["timings"]
+        self.assertTrue(timings["comparison_eligible"])
+        first = timings["loads"][0]
+        self.assertEqual(first["candidate"], {"n": 21, "p50_ms": None, "p95_ms": 100, "qualified": True})
+        self.assertEqual(first["reference"], {"n": 20, "p50_ms": None, "p95_ms": 100, "qualified": True})
+        self.assertEqual(timings["operations"], [])
+        self.assertEqual(result["performance"]["metric"], kwargs["benchmark_decision"]["result"]["metric"])
+
+    def test_decision_timing_diagnostics_never_restore_failed_or_sparse_metric_credit(self):
+        kwargs = inputs()
+        manifest, reference, candidate = experiment()
+        candidate["loads"][0]["cases"][0]["status"] = "fail"
+        candidate["loads"][1]["samples"] = candidate["loads"][1]["samples"][:3]
+        kwargs["benchmark_decision"]["result"] = loadlab_decision.evaluate(
+            manifest, reference, candidate, manifest_sha256=digest(manifest))
+        result = adapter.build_report(**kwargs)
+        self.assert_unscored(result, "FAIL")
+        self.assertFalse(result["timings"]["comparison_eligible"])
+        # These are actual surviving immutable-decision tails, never a baseline
+        # inferred from candidate/C0 or a fake sample count for absent tails.
+        self.assertIsNotNone(result["timings"]["loads"][0]["candidate"])
+        self.assertFalse(result["timings"]["loads"][0]["candidate"]["qualified"])
+        self.assertIsNone(result["timings"]["loads"][1]["candidate"])
+        self.assertTrue(all(row["reference"] is not None for row in result["timings"]["loads"]))
+        kwargs["benchmark_decision"] = None
+        unavailable = adapter.build_report(**kwargs)["timings"]
+        self.assertTrue(all(row["candidate"] is None and row["reference"] is None for row in unavailable["loads"]))
+
+    def test_unbound_or_duplicate_decision_coverage_cannot_supply_timing_counts(self):
+        for mutation in ("pin", "binding", "duplicate", "missing", "bool", "nonfinite"):
+            with self.subTest(mutation=mutation):
+                kwargs = inputs()
+                record = kwargs["benchmark_decision"]
+                lid = next(iter(record["result"]["p95_ms_by_arm"]["candidate"]))
+                banks = record["result"]["coverage"]["arms"]["candidate"]["loads"][lid]
+                if mutation == "pin":
+                    record["pin_id"] = "0" * 64
+                elif mutation == "binding":
+                    kwargs["runtime_evidence"]["benchmark"]["decision_id"] = "wrong"
+                elif mutation == "duplicate":
+                    banks.append(copy.deepcopy(banks[0]))
+                elif mutation == "missing":
+                    banks[0].pop("verified_journey_samples")
+                elif mutation == "bool":
+                    banks[0]["verified_journey_samples"] = True
+                else:
+                    record["result"]["p95_ms_by_arm"]["candidate"][lid] = float("inf")
+                result = adapter.build_report(**kwargs)
+                row = next(row for row in result["timings"]["loads"] if row["load_id"] == lid)
+                self.assertIsNone(row["candidate"])
+
 
 if __name__ == "__main__":
     unittest.main()
