@@ -1566,7 +1566,22 @@ const takeLiftoff = () => {
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
+  // Return leg of a password-reset link: /dashboard?reset=1&token=<t>, or
+  // &error=INVALID_TOKEN when the link is stale. Read once, then cleared.
+  const [resetLink] = useState(() => {
+    if (typeof window === 'undefined') return null;
+    const q = new URLSearchParams(window.location.search);
+    if (q.get('reset') !== '1') return null;
+    return { token: q.get('token') || '', error: !q.get('token') || !!q.get('error') };
+  });
+  useEffect(() => {
+    if (!resetLink) return;
+    const u = new URL(window.location.href);
+    ['reset', 'token', 'error'].forEach(k => u.searchParams.delete(k));
+    window.history.replaceState({}, '', u.toString());
+  }, [resetLink]);
   const initialMode = (() => {
+    if (resetLink) return 'forgot';
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
     return 'login';
@@ -1822,7 +1837,10 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         ),
       ),
 
-      mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
+      mode === 'forgot' && h(ForgotPassword, {
+        email, token: resetLink?.error ? '' : (resetLink?.token || ''), linkError: !!resetLink?.error,
+        onBack: () => setMode('login'),
+      }),
 
       mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
         'New here? ',
@@ -1852,51 +1870,44 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   );
 }
 
-// Forgot-password — two-step. (1) request reset code via email, (2) submit
-// code + new password. Server returns the code in dev (no email infra yet).
-function ForgotPassword({ email: initialEmail, onBack }) {
-  const [step, setStep] = useState('request');     // 'request' | 'reset'
+// Forgot password. Step one asks Better Auth to email a reset link
+// (POST /api/auth/request-password-reset). The link lands back on
+// /dashboard?reset=1&token=<t> (or &error=INVALID_TOKEN), where step two
+// submits the token with the new password (POST /api/auth/reset-password).
+// redirectTo must be absolute: Better Auth resolves a relative path against
+// the API origin, not this app's.
+function ForgotPassword({ email: initialEmail, token = '', linkError = false, onBack }) {
+  const [step, setStep] = useState(token ? 'reset' : 'request');   // 'request' | 'sent' | 'reset' | 'done'
   const [email, setEmail] = useState(initialEmail || '');
-  const [code, setCode] = useState('');
   const [newPw, setNewPw] = useState('');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState(linkError ? 'That reset link is invalid or has expired. Request a new one.' : '');
   const [busy, setBusy] = useState(false);
 
-  const requestCode = async () => {
+  const requestLink = async () => {
     if (!email) return;
     setBusy(true); setMsg('');
     try {
-      // Wired to Better Auth's forgot-password route. Body shape matches
-      // Better Auth's expected { email, redirectTo }.
-      const r = await fetch(API + '/api/auth/forget-password', {
+      const r = await fetch(API + '/api/auth/request-password-reset', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email, redirectTo: window.location.origin + '/dashboard?reset=1' }),
       });
-      const j = await r.json();
-      if (!r.ok) { setMsg(j.error || 'failed'); return; }
-      // Dev-expose mode (PT_SIGNUP_MODE_DEV_EXPOSE_PW_CODE=1) returns the
-      // code in the response so a fresh self-hoster can test the flow before
-      // wiring an email provider. In prod the user just sees the boring line.
-      if (j.code) {
-        setCode(j.code);
-        setMsg('Dev-expose mode is on for this cluster: the code below is pre-filled. In production this arrives via the configured email provider only.');
-      } else {
-        setMsg('If an account exists for that email, a reset code is on its way.');
-      }
-      setStep('reset');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setMsg(j.message || j.error || 'failed'); return; }
+      setMsg('If an account exists for that email, a reset link is on its way.');
+      setStep('sent');
     } catch (e) { setMsg(String(e?.message || e)); }
     finally { setBusy(false); }
   };
   const submitReset = async () => {
-    if (!code || newPw.length < 8) return;
+    if (!token || newPw.length < 8) return;
     setBusy(true); setMsg('');
     try {
       const r = await fetch(API + '/api/auth/reset-password', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code, newPassword: newPw }),
+        body: JSON.stringify({ token, newPassword: newPw }),
       });
-      const j = await r.json();
-      if (!r.ok) { setMsg(j.error || 'failed'); return; }
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setMsg(j.message || j.error || 'failed'); return; }
       setMsg('Password reset. Sign in with the new password.');
       setStep('done');
     } catch (e) { setMsg(String(e?.message || e)); }
@@ -1905,35 +1916,34 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 
   return h('div', { className: 'mt-2' },
     step === 'request' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email — we\'ll send a reset code.'),
+      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-2' }, msg),
+      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email and we\'ll send a reset link.'),
       h('input', {
         type: 'email', value: email, onChange: e => setEmail(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter') requestCode(); },
+        onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
         placeholder: 'you@example.com', autoFocus: true,
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
-      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-2' }, msg),
       h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !email || busy, onClick: requestCode, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send code'),
+        h('button', { disabled: !email || busy, onClick: requestLink, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send link'),
         h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
       ),
     ),
+    step === 'sent' && h('div', null,
+      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, msg),
+      h('button', { onClick: onBack, className: 'w-full btn-primary' }, 'back to sign in'),
+    ),
     step === 'reset' && h('div', null,
       msg && h('div', { className: 'text-[12px] text-zinc-400 mb-3' }, msg),
-      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'Reset code'),
-      h('input', {
-        type: 'text', value: code, onChange: e => setCode(e.target.value),
-        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3 font-mono',
-      }),
       h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'New password'),
       h('input', {
         type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
-        placeholder: '≥ 8 characters',
+        placeholder: '≥ 8 characters', autoFocus: true, autoComplete: 'new-password',
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
       h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !code || newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
+        h('button', { disabled: newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
         h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
       ),
     ),
