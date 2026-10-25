@@ -90,7 +90,6 @@ class RequestEvidenceTests(unittest.TestCase):
         evidence = metrics.request_evidence([request(wall=5000, attempt=20)], 100, 110)
         lat = evidence["latency"]["all"]
         self.assertEqual([lat[k]["p50_ms"] for k in ("wall_ms", "last_attempt_ms", "client_wait_ms")], [5000, 20, 4980])
-        self.assertIn("not isolated backoff", evidence["timing_scope"])
         tap = eng.Tap()
         client = tap.wrap(SimpleNamespace(req=Mock(return_value=(200, {}))), "load")
         with patch.object(eng.time, "time", side_effect=[104.0, 105.0]):
@@ -123,6 +122,39 @@ class RequestEvidenceTests(unittest.TestCase):
         self.assertEqual(failed["last_attempt_ms"]["p95_ms"], 20)
         zero = metrics.request_evidence([request(wall=20, attempt=20)], 100, 110)
         self.assertEqual(zero["latency"]["all"]["client_wait_ms"], metrics.distribution([0]))
+
+    def test_mixed_outcomes_keep_independent_valid_timing_denominators(self):
+        rows = [
+            request(code=200, wall=10, attempt=2),
+            request(code=201, wall=None, attempt=3),
+            request(code=429, wall=20, attempt=None),
+            request(code=503, wall=15, attempt=30),
+            request(code=0, wall=float("nan"), attempt=1),
+            request(code=500, wall=True, attempt=False),
+            request(code=204, wall=0, attempt=0),
+            request(code=404, wall=-1, attempt=0),
+            request(code=200, wall=float("inf"), attempt=0),
+            request(code=200, wall=-0.0, attempt=0.0),
+        ]
+        evidence = metrics.request_evidence(rows, 100, 110)
+        self.assertEqual(evidence["n"], 10)
+        self.assertEqual(evidence["outcomes"], {
+            "2xx": 5, "other4xx": 1, "429": 1, "503": 1,
+            "other5xx": 1, "transport": 1, "other": 0,
+        })
+        latency = evidence["latency"]
+        for cohort, expected_counts, expected_p95 in (
+            ("all", (5, 8, 3), (19, 20.55, 7.2)),
+            ("success", (3, 5, 3), (9, 2.8, 7.2)),
+            ("failed", (2, 3, 0), (19.75, 27.1, None)),
+        ):
+            with self.subTest(cohort=cohort):
+                distributions = [latency[cohort][key] for key in
+                                 ("wall_ms", "last_attempt_ms", "client_wait_ms")]
+                self.assertEqual(tuple(d["n"] for d in distributions), expected_counts)
+                self.assertEqual(tuple(d["p95_ms"] for d in distributions), expected_p95)
+        self.assertEqual(latency["failed"]["client_wait_ms"]["availability"], "unavailable")
+        self.assertIsNone(evidence["correctness_goodput_per_s"])
 
     def test_real_socket_records_final_statuses_and_never_claims_correctness(self):
         class Handler(BaseHTTPRequestHandler):

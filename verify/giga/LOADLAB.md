@@ -246,6 +246,11 @@ not pooled into a fleet-wide percentile.
 | Workflows | All observed pass/fail/skip/error/unknown repetitions and step distributions remain recorded. `timing_cohorts` separates before, enclosed, crossing, after, bracketed-dormancy and unavailable observations; continuous slices are not completed transactions. |
 | File verification | Fully successful checkpoint counts, logical bytes/read/path/absence comparisons, and distinct verification/read/mismatch failures emitted by the independent oracle. Earlier successful checkpoints remain measured if a later checkpoint fails. |
 
+Timing denominators are independent per metric and response cohort. Missing wall
+time does not discard a valid last attempt. An attempt exceeding wall time remains
+a last-attempt sample but contributes no residual wait. Invalid timing never
+removes a completed response from its outcome counts.
+
 Qualified W1 journeys require the emitted `actual_completed_at`, enclosed by
 the actual load window and consistent with mapped timing. A late completion
 cannot qualify just because its mapped endpoint appears inside. Native bank

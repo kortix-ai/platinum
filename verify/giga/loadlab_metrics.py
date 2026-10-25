@@ -81,7 +81,11 @@ def qualified_journeys(spec, evidence, window, definition, scope):
 
 def distribution(values):
     """Linear-interpolated sample quantiles; tail labels describe rank resolution, not confidence."""
-    values = sorted(v for v in values if number(v))
+    return _sorted_distribution(sorted(v for v in values if number(v)))
+
+
+def _sorted_distribution(values):
+    """Quantiles over an owned, sorted list of already validated observations."""
     n = len(values)
 
     def percentile(p):
@@ -123,13 +127,18 @@ def client_wait_ms(wall, attempt):
 
 
 def request_latency(rows):
-    result = {}
-    for cohort, samples in (("all", rows), ("success", [r for r in rows if 200 <= r[2] < 300]),
-                            ("failed", [r for r in rows if not 200 <= r[2] < 300])):
-        attempts = [r for r in samples if number(r[4])]
-        result[cohort] = {"wall_ms": distribution(r[3] for r in samples),
-                          "last_attempt_ms": distribution(r[4] for r in attempts),
-                          "client_wait_ms": distribution(client_wait_ms(r[3], r[4]) for r in samples)}
+    result = {cohort: {} for cohort in ("all", "success", "failed")}
+    for metric, index in (("wall_ms", 3), ("last_attempt_ms", 4), ("client_wait_ms", None)):
+        samples = {cohort: [] for cohort in result}
+        for row in rows:
+            cohort = "success" if 200 <= row[2] < 300 else "failed"
+            value = row[index] if index is not None else client_wait_ms(row[3], row[4])
+            if number(value):
+                samples["all"].append(value)
+                samples[cohort].append(value)
+        for cohort in samples:
+            samples[cohort].sort()
+            result[cohort][metric] = _sorted_distribution(samples[cohort])
     return result
 
 
