@@ -13,6 +13,7 @@ import secrets
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 
 from checks_deep_account import multipart, mutating
 from core import Fail, StateProbeIncomplete, check
@@ -101,8 +102,9 @@ class WorkerLifecycle:
         remaining = deadline - time.time()
         if remaining <= 0:
             raise StateProbeIncomplete("Worker cleanup deadline" if cleanup else "Worker lifecycle deadline")
-        return self.ctx.req(method, path, timeout=min(self.REQUEST_S, remaining),
-                            retry_429=False, retry_503=False, **kw)
+        with self.ctx.cleanup_phase(timeout=remaining) if cleanup else nullcontext():
+            return self.ctx.req(method, path, timeout=min(self.REQUEST_S, remaining),
+                                retry_429=False, retry_503=False, **kw)
 
     def api(self, method, path, expected, *, cleanup=False, **kw):
         code, data, ms = self.request(method, path, cleanup=cleanup, **kw)

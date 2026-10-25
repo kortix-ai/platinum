@@ -28,6 +28,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 REGISTRY: dict[str, "Check"] = {}
@@ -206,6 +207,52 @@ class Target:
                       budget_sandboxes=cfg.get("budget_sandboxes", 40), meta=cfg.get("meta", {}))
 
 
+def request_guard(ctx):
+    """A cleanup override belongs only to the caller, never to sibling workers."""
+    local = getattr(ctx, "_case_local", None)
+    return getattr(local, "guard", None) or getattr(ctx, "_case_guard", None)
+
+
+def request_timeout(ctx, method, timeout, *, guard=None):
+    """Bound one physical attempt; only explicitly prepared case clients admit writes.
+
+    Native fixtures own their admission/guard themselves and leave these hooks unset.
+    A narrower per-request guard must also cover the enclosing case's stop/deadline.
+    """
+    guard = guard if guard is not None else request_guard(ctx)
+    if guard is None:
+        return timeout
+    guard.check()
+    from dynamic_cases import Guard
+    # Admission is part of the caller's attempt window, not a fresh socket budget.
+    parent = guard
+    window = min(timeout, parent.request_timeout)
+    guard = Guard(min(parent.deadline, time.monotonic() + window),
+                  cancel=parent.check, request_timeout=window)
+    admission = getattr(ctx, "_case_mutation_admission", None)
+    if admission is not None and method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        started = time.monotonic()
+        try:
+            admission.admit(guard)
+        finally:
+            waited = (time.monotonic() - started) * 1000
+            ctx.metrics["mutation_admission_wait_ms"] = ctx.metrics.get("mutation_admission_wait_ms", 0) + waited
+    # Recompute after admission: queued time cannot enlarge the response budget.
+    return guard.timeout(timeout)
+
+
+def request_pause(ctx, seconds, *, guard=None):
+    """Preserve existing retry waits, bounded only for explicitly guarded cases."""
+    guard = guard if guard is not None else request_guard(ctx)
+    if guard is None:
+        time.sleep(seconds)
+        return
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        time.sleep(min(0.1, guard.timeout(end - time.monotonic())))
+    guard.check()
+
+
 class Ctx:
     def __init__(self, target: Target, run_id: str):
         self.t, self.run_id = target, run_id
@@ -257,10 +304,11 @@ class Ctx:
         h.update(headers or {})
         for attempt in range(6):
             r = urllib.request.Request((base_url or self.t.api) + path, data=data, method=method, headers=h)
+            attempt_timeout = request_timeout(self, method, timeout)
             started = time.time() if _observe is not None else None
             t0 = time.perf_counter()
             try:
-                with urllib.request.urlopen(r, timeout=timeout) as resp:
+                with urllib.request.urlopen(r, timeout=attempt_timeout) as resp:
                     payload, code = resp.read(), resp.status
             except urllib.error.HTTPError as e:
                 with e:
@@ -279,12 +327,12 @@ class Ctx:
                     self.rate_limited[0] += 1
                     self.rate_limited[1] += pause * 1000.0 + ms
                 if _observe is None:
-                    time.sleep(pause)
+                    request_pause(self, pause)
                 else:
                     wait_started = time.time()
                     wait_clock = time.perf_counter()
                     try:
-                        time.sleep(pause)
+                        request_pause(self, pause)
                     finally:
                         wait_ms = (time.perf_counter() - wait_clock) * 1000.0
                         _observe({"kind": "wait", "attempt": attempt + 1, "code": code,
@@ -363,6 +411,24 @@ class Ctx:
         """DELETE the box; returns the status code (200/202/204/404: gone or going)."""
         return self.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60, retry_503=True)[0]
 
+    @contextmanager
+    def cleanup_phase(self, *, timeout=None):
+        """Temporarily permit bounded teardown in this thread; never delete resources here."""
+        make_guard = getattr(self, "_case_cleanup_guard", None)
+        local = getattr(self, "_case_local", None)
+        prior = getattr(local, "guard", None)
+        if make_guard is not None:
+            cleanup_guard = make_guard(timeout)
+            if prior is not None:
+                cleanup_guard.deadline = min(cleanup_guard.deadline, prior.deadline)
+                cleanup_guard.cancel = prior.check
+            local.guard = cleanup_guard
+        try:
+            yield
+        finally:
+            if make_guard is not None:
+                local.guard = prior
+
     # ---- measurement ----
     def time(self, name, ms):
         self.timings.setdefault(name, []).append(round(ms, 1))
@@ -376,6 +442,7 @@ class Ctx:
 
 def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=None, prepare=None) -> dict:
     ctx = Ctx(target, run_id)
+    ctx.check = chk
     ctx.deadline, ctx.stop = deadline, stop
     if prepare is not None:
         prepare(ctx)
@@ -394,11 +461,12 @@ def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=No
     except Exception as e:  # noqa: BLE001
         status, detail = "error", f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-400:]}"
     finally:
-        for sid in ctx.sandboxes:
-            try:
-                ctx.delete(sid)
-            except Exception:  # noqa: BLE001
-                ctx.note(f"cleanup failed for {sid}")
+        with ctx.cleanup_phase():
+            for sid in ctx.sandboxes:
+                try:
+                    ctx.delete(sid)
+                except Exception:  # noqa: BLE001
+                    ctx.note(f"cleanup failed for {sid}")
         if ctx.created > ctx.reserved:  # forks/clones a check counted by hand (ctx.created += 1)
             with target._lock:
                 target.run_created += ctx.created - ctx.reserved

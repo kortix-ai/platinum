@@ -15,12 +15,20 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from collections import Counter
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
+import checks_deep_files as deep_files
+import checks_deep_volumes as volume_checks
+import checks_wf_files as wf_files
+import checks_workers as worker_checks
+import core
 import dynamic_cases as dynamic
+import gutil as g
 import loadlab_engine as eng
 import loadlab_metrics as metrics
 from core import Ctx, Skip, Target
@@ -385,6 +393,527 @@ class MutationAdmissionTests(unittest.TestCase):
             self.assertAlmostEqual(admission.admit(dynamic.Guard(110, cancel)), 0.125)
 
 
+class RegisteredCaseAdmissionTests(unittest.TestCase):
+    """Real HTTP boundaries: offline transport evidence, never fleet certification."""
+
+    def setUp(self):
+        self.platform = LocalPlatform()
+        self.addCleanup(self.platform.close)
+        self.platform.root = "/root/registered-case"
+        self.sid = self.platform.new_box(name="transport-fixture")
+        self.api = f"http://127.0.0.1:{self.platform.server.server_port}"
+        self.target = Target("offline", self.api, "not-a-credential")
+        self.path = self.platform.root + "/payload.bin"
+        self.url = f"/v1/sandboxes/{self.sid}/files?path={g.q(self.path)}&mode=0640"
+        self.payload = b"\x00registered\xff\r\n"
+        self.platform.path(self.sid, self.path).write_bytes(self.payload)
+        self.platform.path(self.sid, self.path).chmod(0o640)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = patch.object(eng, "ROOT", self.tmp.name)
+        root.start()
+        self.addCleanup(root.stop)
+        self.run = eng.Run({"load": [], "checks": []}, "registered-transports")
+        self.addCleanup(self.run.rd.close)
+
+    def client(self, *, deadline=5, cancel=None, admission=None):
+        ctx = Ctx(self.target, self.run.id)
+        ctx.check = core.REGISTRY["wf.files.atomic_visibility"]
+        ctx.deadline, ctx.stop = time.time() + deadline, cancel or threading.Event()
+        self.run._prepare_case(ctx)
+        if admission is not None:
+            ctx._case_mutation_admission = admission
+        return ctx
+
+    def mutate(self, kind, ctx, timeout=10):
+        if kind == "json":
+            return ctx.req("POST", f"/v1/sandboxes/{self.sid}/exec", {"cmd": "true"},
+                           timeout=timeout, retry_429=False, retry_503=False)
+        if kind == "raw":
+            return g.raw(ctx, "PUT", self.url, data=self.payload, timeout=timeout, retry_429=False)
+        return deep_files._http(ctx, "PUT", self.url, data=self.payload, timeout=timeout,
+                                attempts=1, raise_transport=True)
+
+    def test_queued_transports_cancel_or_expire_without_dispatch_or_fake_attempts(self):
+        for kind in ("json", "raw", "files"):
+            for category in ("cancelled", "deadline"):
+                with self.subTest(transport=kind, category=category):
+                    cancel = threading.Event()
+                    admission = dynamic.MutationAdmission(8)
+                    admission.admit(dynamic.Guard(time.monotonic() + 5))
+                    ctx = self.client(deadline=0.04 if category == "deadline" else 5,
+                                      cancel=cancel, admission=admission)
+                    timer = threading.Timer(0.02, cancel.set) if category == "cancelled" else None
+                    before = len(self.platform.traces)
+                    if timer is not None:
+                        timer.start()
+                    try:
+                        with self.assertRaises(dynamic.Incomplete) as error:
+                            self.mutate(kind, ctx)
+                    finally:
+                        if timer is not None:
+                            timer.cancel()
+                            timer.join()
+                    self.assertEqual(error.exception.category, category)
+                    self.assertEqual(len(self.platform.traces), before)
+                    self.assertEqual(ctx.calls, [])
+                    self.assertGreater(ctx.metrics["mutation_admission_wait_ms"], 0)
+        self.assertFalse(self.run.tap.scopes["case"]["attempts"])
+        self.assertFalse(self.run.tap.scopes["case"]["logical"])
+
+    def test_response_timeout_uses_budget_remaining_after_admission_for_every_transport(self):
+        original = self.platform.dispatch
+        release = threading.Event()
+
+        def delayed_ack(method, path, data):
+            result = original(method, path, data)
+            release.wait(2)
+            return result
+
+        for kind in ("json", "raw", "files"):
+            with self.subTest(transport=kind):
+                release.clear()
+                admission = dynamic.MutationAdmission(2)
+                admission.admit(dynamic.Guard(time.monotonic() + 5))
+                ctx = self.client(deadline=0.8, admission=admission)
+                before = len(self.platform.traces)
+                with patch.object(self.platform, "dispatch", side_effect=delayed_ack):
+                    started = time.monotonic()
+                    try:
+                        if kind == "files":
+                            with self.assertRaises(deep_files.FileRequestFailure) as error:
+                                self.mutate(kind, ctx)
+                            self.assertEqual(error.exception.request_error_kind, "timeout")
+                            self.assertEqual(error.exception.http_status, 0)
+                        else:
+                            self.assertEqual(self.mutate(kind, ctx)[0], 0)
+                    finally:
+                        elapsed = time.monotonic() - started
+                        release.set()
+                self.assertGreater(ctx.metrics["mutation_admission_wait_ms"], 350)
+                self.assertLess(elapsed, 1.05, "admission must not leave a fresh response timeout")
+                self.assertEqual(len(self.platform.traces) - before, 1)
+                self.assertEqual(self.platform.path(self.sid, self.path).read_bytes(), self.payload)
+
+    def test_caller_timeout_covers_queue_and_io_when_the_case_deadline_is_later(self):
+        original = self.platform.dispatch
+        release = threading.Event()
+
+        def delayed_ack(method, path, data):
+            result = original(method, path, data)
+            release.wait(2)
+            return result
+
+        for kind in ("json", "raw", "files"):
+            for phase in ("admission", "response"):
+                with self.subTest(transport=kind, phase=phase):
+                    release.clear()
+                    admission = dynamic.MutationAdmission(2)
+                    admission.admit(dynamic.Guard(time.monotonic() + 5))
+                    ctx = self.client(deadline=5, admission=admission)
+                    before = len(self.platform.traces)
+                    with patch.object(self.platform, "dispatch", side_effect=delayed_ack):
+                        started = time.monotonic()
+                        try:
+                            if phase == "admission":
+                                with self.assertRaises(dynamic.Incomplete) as error:
+                                    self.mutate(kind, ctx, timeout=0.05)
+                                self.assertEqual(error.exception.category, "deadline")
+                            elif kind == "files":
+                                with self.assertRaises(deep_files.FileRequestFailure) as error:
+                                    self.mutate(kind, ctx, timeout=0.8)
+                                self.assertEqual(error.exception.request_error_kind, "timeout")
+                                self.assertEqual(error.exception.http_status, 0)
+                            else:
+                                self.assertEqual(self.mutate(kind, ctx, timeout=0.8)[0], 0)
+                        finally:
+                            elapsed = time.monotonic() - started
+                            release.set()
+                    self.assertEqual(len(self.platform.traces) - before, int(phase == "response"))
+                    self.assertLess(elapsed, 0.3 if phase == "admission" else 1.05)
+                    if phase == "admission":
+                        self.assertEqual(ctx.calls, [])
+                    else:
+                        self.assertGreater(ctx.metrics["mutation_admission_wait_ms"], 350)
+
+    def test_existing_retry_attempts_each_admit_once_and_keep_real_http_outcomes(self):
+        original = self.platform.dispatch
+        for kind in ("json", "raw", "files"):
+            with self.subTest(transport=kind):
+                attempts = []
+                ctx = self.client()
+
+                def first_refusal(method, path, data):
+                    result = original(method, path, data)
+                    attempts.append(method)
+                    return (429, {"code": "rate_limited"}, {}) if len(attempts) == 1 else result
+
+                with patch.object(self.platform, "dispatch", side_effect=first_refusal), \
+                     patch.object(self.run.case_mutation_admission, "admit",
+                                  wraps=self.run.case_mutation_admission.admit) as grants:
+                    if kind == "json":
+                        result = ctx.req("POST", f"/v1/sandboxes/{self.sid}/exec", {"cmd": "true"},
+                                         retry_503=False)
+                    elif kind == "raw":
+                        result = g.raw(ctx, "PUT", self.url, data=self.payload)
+                    else:
+                        result = deep_files._http(ctx, "PUT", self.url, data=self.payload, attempts=2)
+                self.assertEqual(result[0], 200)
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(grants.call_count, 2)
+
+    def test_real_raw_refusal_releases_response_ownership(self):
+        original = urllib.request.urlopen
+        responses = []
+
+        def observe_error(*args, **kwargs):
+            try:
+                return original(*args, **kwargs)
+            except urllib.error.HTTPError as error:
+                responses.append(error)
+                self.addCleanup(error.close)
+                raise
+
+        with patch.object(self.platform, "dispatch", return_value=(429, {"code": "rate_limited"}, {})), \
+             patch.object(urllib.request, "urlopen", side_effect=observe_error):
+            code, body = g.raw(self.client(), "GET", self.url, retry_429=False)
+        self.assertEqual((code, g.jbody(body)), (429, {"code": "rate_limited"}))
+        self.assertEqual(len(responses), 1)
+        self.assertTrue(responses[0].closed)
+
+    def test_case_deadline_bounds_existing_retry_sleep_without_a_second_dispatch(self):
+        original = self.platform.dispatch
+        for kind in ("json", "raw", "files"):
+            with self.subTest(transport=kind):
+                # Each subcase is a separate Run so a previous case's grant is
+                # not mistaken for this test's intended retry-wait deadline.
+                run = eng.Run({"load": [], "checks": []}, "retry-deadline-" + kind)
+                ctx = Ctx(self.target, run.id)
+                ctx.check = core.REGISTRY["wf.files.atomic_visibility"]
+                ctx.deadline, ctx.stop = time.time() + 0.05, run.stop
+                run._prepare_case(ctx)
+                attempts = []
+
+                def refused(method, path, data):
+                    original(method, path, data)
+                    attempts.append(method)
+                    return 429, {"code": "rate_limited"}, {}
+
+                try:
+                    started = time.monotonic()
+                    with patch.object(self.platform, "dispatch", side_effect=refused), \
+                         self.assertRaises(dynamic.Incomplete) as error:
+                        if kind == "json":
+                            ctx.req("POST", f"/v1/sandboxes/{self.sid}/exec", {"cmd": "true"})
+                        elif kind == "raw":
+                            g.raw(ctx, "PUT", self.url, data=self.payload)
+                        else:
+                            deep_files._http(ctx, "PUT", self.url, data=self.payload, attempts=2)
+                    self.assertEqual(error.exception.category, "deadline")
+                    self.assertEqual(len(attempts), 1)
+                    self.assertLess(time.monotonic() - started, 0.4)
+                finally:
+                    run.rd.close()
+
+    def test_reads_and_tapped_load_or_victim_clients_do_not_spend_case_admission(self):
+        case = self.client()
+        admission = self.run.case_mutation_admission
+        admission.admit(dynamic.Guard(time.monotonic() + 5))
+        with patch.object(admission, "admit", wraps=admission.admit) as grants:
+            self.assertEqual(case.req("GET", f"/v1/sandboxes/{self.sid}")[0], 200)
+            self.assertEqual(g.raw(case, "GET", self.url), (200, self.payload))
+            code, body, headers, _ = deep_files._http(case, "GET", self.url, attempts=1)
+            self.assertEqual((code, body, headers["x-pt-mode"]), (200, self.payload, "640"))
+            for source in ("load", "victim"):
+                ctx = self.run.tap.wrap(Ctx(self.target, self.run.id), source)
+                for kind in ("json", "raw", "files"):
+                    self.assertEqual(self.mutate(kind, ctx)[0], 200)
+                self.assertNotIn("mutation_admission_wait_ms", ctx.metrics)
+            self.assertEqual(grants.call_count, 0)
+        self.assertNotIn("mutation_admission_wait_ms", case.metrics)
+        self.assertEqual(len(self.platform.traces), 9)
+        self.assertEqual(len(self.run.tap.scopes["case"]["attempts"]), 1)
+
+    def test_cancelled_or_expired_checks_still_delete_owned_fixtures_with_bounded_admission(self):
+        for category in ("cancelled", "deadline"):
+            with self.subTest(category=category):
+                run = eng.Run({"load": [], "checks": []}, "cleanup-" + category)
+                clients, owned = [], []
+
+                def check(ctx):
+                    clients.append(ctx)
+                    sid, _ = ctx.create(wait=False)
+                    owned.append(sid)
+                    if category == "cancelled":
+                        run.stop.set()
+                    ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true"},
+                            retry_429=False, retry_503=False)
+                    self.fail("stopped workload must never dispatch")
+
+                before = len(self.platform.traces)
+                try:
+                    result = core.run_check(core.Check("case.cleanup", check, "files", "correctness", "light"),
+                                            self.target, run.id, stop=run.stop,
+                                            deadline=time.time() + (0.05 if category == "deadline" else 5),
+                                            prepare=run._prepare_case)
+                    self.assertEqual(result["status"], "error", result)
+                    self.assertEqual(len(owned), 1)
+                    self.assertNotIn(owned[0], self.platform.disks)
+                    self.assertIn(owned[0], self.platform.deleted)
+                    self.assertEqual([row[0] for row in self.platform.traces[before:]], ["POST", "DELETE"])
+                    self.assertFalse(any("cleanup failed" in note for note in result["notes"]))
+                    self.assertGreater(result["metrics"]["mutation_admission_wait_ms"], 0)
+                    with self.assertRaises(dynamic.Incomplete) as error:
+                        clients[0].req("POST", f"/v1/sandboxes/{self.sid}/exec", {"cmd": "true"})
+                    self.assertEqual(error.exception.category, category)
+                    self.assertEqual(len(self.platform.traces) - before, 2)
+                finally:
+                    run.rd.close()
+
+    def test_file_workflow_cleanup_removes_owned_snapshot_and_sandbox_after_stop(self):
+        self.target.meta["file_workflow_isolated"] = True
+        clients, owned, snapshots = [], [], []
+
+        def check(ctx):
+            clients.append(ctx)
+            with wf_files._resources(ctx, 1) as cleanup:
+                sid, _ = ctx.create(wait=False)
+                owned.append(sid)
+                code, body, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
+                self.assertEqual(code, 202)
+                snapshots.append(body["id"])
+                cleanup.append((sid, body["id"]))
+                self.run.stop.set()
+                ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true"})
+
+        result = core.run_check(core.Check("case.file-cleanup", check, "files", "correctness", "light"),
+                                self.target, self.run.id, deadline=time.time() + 5, stop=self.run.stop,
+                                prepare=self.run._prepare_case)
+        self.assertEqual(result["status"], "error", result)
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(clients[0].sandboxes, [])
+        self.assertNotIn(owned[0], self.platform.disks)
+        self.assertNotIn((owned[0], snapshots[0]), self.platform.snaps)
+        self.assertIn((owned[0], snapshots[0]), self.platform.deleted_snapshots)
+        self.assertEqual(result["metrics"]["cleanup_api_verified"], 1)
+        self.assertFalse(any(path.endswith("/exec") for _, path, _, _ in self.platform.traces))
+
+    def test_registered_load_continuity_and_performance_checks_remain_unpaced(self):
+        for category, kind in (("load", "correctness"), ("continuity", "correctness"), ("exec", "perf")):
+            with self.subTest(category=category, kind=kind):
+                clients = []
+
+                def check(ctx):
+                    clients.append(ctx)
+                    for transport in ("json", "raw", "files"):
+                        self.assertEqual(self.mutate(transport, ctx)[0], 200)
+
+                selected = core.Check("case.unpaced", check, category, kind, "light")
+                before = len(self.platform.traces)
+                with patch.object(self.run.case_mutation_admission, "admit",
+                                  wraps=self.run.case_mutation_admission.admit) as grants:
+                    result = core.run_check(selected, self.target, self.run.id, deadline=time.time() + 5,
+                                            stop=self.run.stop, prepare=self.run._prepare_case)
+                self.assertEqual(result["status"], "pass", result)
+                self.assertEqual(grants.call_count, 0)
+                self.assertEqual(len(self.platform.traces) - before, 3)
+                self.assertNotIn("_case_guard", clients[0].__dict__)
+                self.assertNotIn("mutation_admission_wait_ms", result["metrics"])
+
+    def test_cleanup_phase_is_thread_local_and_cannot_resume_cancelled_workload(self):
+        cancel = threading.Event()
+        ctx = self.client(cancel=cancel)
+        cancel.set()
+        entered, release = threading.Event(), threading.Event()
+        outcomes, failures = [], []
+
+        def cleanup():
+            try:
+                with ctx.cleanup_phase(timeout=2):
+                    entered.set()
+                    if not release.wait(2):
+                        raise AssertionError("cleanup test was not released")
+                    outcomes.append(ctx.delete(self.sid))
+                try:
+                    self.mutate("json", ctx)
+                except dynamic.Incomplete as error:
+                    outcomes.append(error.category)
+                else:
+                    failures.append("cleanup thread retained permission for cancelled workload")
+            except Exception as error:
+                failures.append(f"{type(error).__name__}: {error}")
+
+        thread = threading.Thread(target=cleanup)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            with self.assertRaises(dynamic.Incomplete) as error:
+                self.mutate("json", ctx)
+            self.assertEqual(error.exception.category, "cancelled")
+        finally:
+            release.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(failures)
+        self.assertEqual(outcomes, [204, "cancelled"])
+        self.assertEqual([row[0] for row in self.platform.traces], ["DELETE"])
+
+    def test_cleanup_has_its_own_finite_deadline_without_poisoning_later_cleanup(self):
+        cancel = threading.Event()
+        ctx = self.client(cancel=cancel)
+        ctx._case_mutation_admission.admit(dynamic.Guard(time.monotonic() + 5))
+        cancel.set()
+        with self.assertRaises(dynamic.Incomplete) as error:
+            with ctx.cleanup_phase(timeout=0.04):
+                ctx.delete(self.sid)
+        self.assertEqual(error.exception.category, "deadline")
+        self.assertFalse(self.platform.traces)
+        with ctx.cleanup_phase(timeout=2):
+            self.assertEqual(ctx.delete(self.sid), 204)
+        with self.assertRaises(dynamic.Incomplete) as stopped:
+            self.mutate("json", ctx)
+        self.assertEqual(stopped.exception.category, "cancelled")
+        self.assertEqual([row[0] for row in self.platform.traces], ["DELETE"])
+
+    def test_nested_cleanup_cannot_extend_the_outer_deadline_or_resume_workload(self):
+        cancel = threading.Event()
+        ctx = self.client(cancel=cancel)
+        ctx._case_mutation_admission.admit(dynamic.Guard(time.monotonic() + 5))
+        cancel.set()
+        with ctx.cleanup_phase(timeout=0.04):
+            with self.assertRaises(dynamic.Incomplete) as error:
+                with ctx.cleanup_phase(timeout=2):
+                    ctx.delete(self.sid)
+            self.assertEqual(error.exception.category, "deadline")
+            with self.assertRaises(dynamic.Incomplete):
+                ctx.delete(self.sid)
+            self.assertFalse(self.platform.traces)
+            self.assertIn(self.sid, self.platform.disks)
+        with ctx.cleanup_phase(timeout=2):
+            self.assertEqual(ctx.delete(self.sid), 204)
+        with self.assertRaises(dynamic.Incomplete) as stopped:
+            self.mutate("json", ctx)
+        self.assertEqual(stopped.exception.category, "cancelled")
+        self.assertEqual([row[0] for row in self.platform.traces], ["DELETE"])
+
+    def test_cancelled_volume_owner_still_removes_its_non_sandbox_resource(self):
+        original = self.platform.dispatch
+        volumes, mutations = {}, []
+
+        def dispatch(method, path, data):
+            parsed = urlsplit(path)
+            if not parsed.path.startswith("/v1/volumes"):
+                return original(method, path, data)
+            if method == "GET":
+                return 200, {"volumes": [{"name": name} for name in volumes]}, {}
+            mutations.append(method)
+            if method == "POST":
+                name = json.loads(data)["name"]
+                directory = Path(self.platform.tmp.name, name)
+                directory.mkdir()
+                (directory / "payload").write_bytes(self.payload)
+                volumes[name] = directory
+                return 201, {"id": name, "name": name}, {}
+            name = parsed.path.rsplit("/", 1)[-1]
+            shutil.rmtree(volumes.pop(name))
+            return 204, b"", {}
+
+        cancel = threading.Event()
+        ctx = self.client(cancel=cancel)
+        with patch.object(self.platform, "dispatch", side_effect=dispatch):
+            owner = volume_checks.Vols(ctx)
+            name, _ = owner.make("cleanup")
+            directory = volumes[name]
+            self.assertEqual((directory / "payload").read_bytes(), self.payload)
+            cancel.set()
+            owner.cleanup()
+            self.assertFalse(directory.exists())
+            self.assertFalse(volumes)
+            self.assertEqual(mutations, ["POST", "DELETE"])
+            with self.assertRaises(dynamic.Incomplete):
+                owner.make("must-not-resume")
+            self.assertEqual(mutations, ["POST", "DELETE"])
+
+    def test_worker_cleanup_after_stop_proves_real_storage_absence_without_completing_lifecycle(self):
+        cancel = threading.Event()
+        ctx = self.client(cancel=cancel)
+        probe = worker_checks.WorkerLifecycle(ctx)
+        directory = Path(self.platform.tmp.name, "owned-worker-storage")
+        directory.mkdir()
+        (directory / "bundle").write_bytes(self.payload)
+        probe.owned = True
+        probe.credential = {"endpoint": self.api + "/v1/worker-storage", "region": "platinum",
+                            "access_key_id": "fixture-scoped", "secret_access_key": "fixture-only"}
+        original, requests = self.platform.dispatch, []
+
+        def dispatch(method, path, data):
+            parsed = urlsplit(path)
+            if not parsed.path.startswith(("/v1/workers", "/v1/worker-storage")):
+                return original(method, path, data)
+            requests.append((method, parsed.path))
+            if method == "DELETE":
+                shutil.rmtree(directory)
+                return 200, {"name": probe.name, "deleted_objects": 1}, {}
+            if parsed.path.startswith("/v1/worker-storage"):
+                self.assertFalse(directory.exists())
+                return 200, b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", {}
+            if parsed.path == "/v1/workers":
+                return 200, {"workers": []}, {}
+            return 404, {"code": "not_found"}, {}
+
+        cancel.set()
+        with patch.object(self.platform, "dispatch", side_effect=dispatch):
+            probe.cleanup()
+            self.assertFalse(directory.exists())
+            self.assertTrue(ctx.metrics["worker_cleanup_verified"])
+            self.assertNotIn("worker_lifecycle_verified", ctx.metrics)
+            self.assertEqual(sum(method == "DELETE" for method, _ in requests), 1)
+            before = len(requests)
+            with self.assertRaises(core.StateProbeIncomplete):
+                probe.request("POST", probe.path)
+            self.assertEqual(len(requests), before)
+
+    def test_worker_cleanup_admission_honors_its_existing_independent_deadline(self):
+        cancel = threading.Event()
+        ctx = self.client(cancel=cancel)
+        probe = worker_checks.WorkerLifecycle(ctx)
+        ctx._case_mutation_admission.admit(dynamic.Guard(time.monotonic() + 5))
+        cancel.set()
+        probe.cleanup_deadline = time.time() + 0.04
+        with self.assertRaises(dynamic.Incomplete) as error:
+            probe.request("DELETE", probe.path, cleanup=True)
+        self.assertEqual(error.exception.category, "deadline")
+        self.assertFalse(self.platform.traces)
+        with self.assertRaises(dynamic.Incomplete) as stopped:
+            self.mutate("json", ctx)
+        self.assertEqual(stopped.exception.category, "cancelled")
+
+    def test_recovery_checks_share_the_run_budget_at_json_and_both_raw_boundaries(self):
+        cid = "case.loopback.recovery"
+        clients = []
+
+        def check(ctx):
+            clients.append(ctx)
+            for kind in ("json", "raw", "files"):
+                self.assertEqual(self.mutate(kind, ctx)[0], 200)
+
+        self.run.spec["checks"] = [cid]
+        self.run.recovery = {"checks": {}}
+        self.run.case_mutation_admission.admit(dynamic.Guard(time.monotonic() + 5))
+        with patch.dict(core.REGISTRY, {cid: core.Check(cid, check, "files", "correctness", "light")}), \
+             patch.object(self.run.case_mutation_admission, "admit",
+                          wraps=self.run.case_mutation_admission.admit) as grants:
+            self.run._recovery_checks(Ctx(self.target, self.run.id), time.time() + 5)
+        result = self.run.recovery["checks"][cid]
+        self.assertEqual(result["pass"], 1, result)
+        self.assertEqual(result["fail"] + result["error"], 0)
+        self.assertEqual(grants.call_count, 3)
+        self.assertEqual(len(self.platform.traces), 3)
+        self.assertGreater(clients[0].metrics["mutation_admission_wait_ms"], 200)
+        self.assertGreaterEqual(result["observations"][0]["wall_ms"] + 1,
+                                clients[0].metrics["mutation_admission_wait_ms"])
+
+
 class DynamicCasesTests(unittest.TestCase):
     def setUp(self):
         self.window_patch = patch.dict(dynamic.RESPONSE_WINDOWS, {key: 0.5 for key in dynamic.RESPONSE_WINDOWS})
@@ -623,6 +1152,101 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertIn(sid, self.ctx.sandboxes)
         self.assertNotIn(sid, self.platform.disks)  # Deleted, but absence was not proved.
         self.assertEqual(self.fixture.close()["status"], "pass")
+
+    def test_native_families_and_registered_json_and_raw_share_one_real_http_budget(self):
+        cid = "case.loopback.shared"
+        protected = self.platform.new_box(name="registered-fixture")
+        payload = b"\x00registered-independent-bytes\xff\n"
+        registered_ready, release_registered = threading.Event(), threading.Event()
+        clients, failures, sent = [], [], []
+        original_fixture, original_dispatch = dynamic.OwnedFixture, self.platform.dispatch
+        ids = [self.case(family)["case_id"] for family in ("ranges", "execution")]
+
+        def fixture(*args, **kwargs):
+            owned = original_fixture(*args, **kwargs)
+            owned.root = self.platform.root
+            return owned
+
+        def dispatch(method, path, data):
+            with self.platform.lock:
+                sent.append((time.monotonic(), method, urlsplit(path).path))
+            return original_dispatch(method, path, data)
+
+        def check(ctx):
+            clients.append(ctx)
+            self.assertEqual(ctx.req("POST", f"/v1/sandboxes/{protected}/exec", {"cmd": "true"},
+                                     retry_429=False, retry_503=False)[0], 200)
+            for name, send in (("gutil", g.raw), ("files", deep_files._http)):
+                path = self.platform.root + "/" + name + ".bin"
+                url = f"/v1/sandboxes/{protected}/files?path={g.q(path)}&mode=0640"
+                options = {"retry_429": False} if name == "gutil" else {"attempts": 1, "raise_transport": True}
+                self.assertEqual(send(ctx, "PUT", url, data=payload, **options)[0], 200)
+                response = send(ctx, "GET", url, **options)
+                self.assertEqual(response[:2], (200, payload))
+                if name == "files":
+                    self.assertEqual(response[2]["x-pt-mode"], "640")
+            registered_ready.set()
+            if not release_registered.wait(20):
+                raise AssertionError("native bank did not complete while the registered check was open")
+
+        def worker(fn, *args):
+            try:
+                fn(*args)
+            except Exception as error:
+                failures.append(f"{type(error).__name__}: {error}")
+
+        with tempfile.TemporaryDirectory() as root, patch.object(eng, "ROOT", root), \
+             patch.object(dynamic, "OwnedFixture", side_effect=fixture), \
+             patch.object(self.platform, "dispatch", side_effect=dispatch), \
+             patch.dict(core.REGISTRY, {cid: core.Check(cid, check, "files", "correctness", "light")}):
+            request = {"target": "lane", "duration_s": 25, "warmup_s": 0, "reps": 3,
+                       "load": [], "workflows": [], "checks": [cid], "case_sandbox_budget": 2,
+                       "dynamic_cases": {"selection": "explicit", "case_ids": ids,
+                           "case_set_id": dynamic.CASE_SET_ID, "case_set_sha256": dynamic.bank_sha256(),
+                           "family_concurrency": 2, "per_case_s": 20, "cleanup_s": 3, "request_timeout_s": 30}}
+            run = eng.Run(request, "native-registered-shared")
+            run.t_run0 = time.time()
+            end = run.t_run0 + 25
+            checks = threading.Thread(target=worker, args=(run._checks_loop, self.ctx, end))
+            native = threading.Thread(target=worker, args=(run._dynamic_loop, self.ctx, end))
+            try:
+                with patch.object(run.case_mutation_admission, "admit",
+                                  wraps=run.case_mutation_admission.admit) as grants:
+                    checks.start()
+                    native.start()
+                    self.assertTrue(registered_ready.wait(15), "registered transport oracle did not finish")
+                    native.join(20)
+                    self.assertFalse(native.is_alive(), "native worker did not finish its real requests")
+                    run.stop.set()
+                    release_registered.set()
+                    checks.join(5)
+                    self.assertFalse(checks.is_alive())
+                self.assertFalse(failures)
+                self.assertFalse(run.worker_errors)
+                self.assertTrue(all(row["status"] == "pass" and row["oracle_verified"]
+                                    for row in run.dynamic_cases["results"]), run.dynamic_cases)
+                self.assertEqual(len(run.dynamic_cases["results"]), 2)
+                self.assertEqual(run.dynamic_cases["cleanup"]["status"], "pass")
+                self.assertEqual(run.checks[cid]["pass"], 1, run.checks)
+                mutations = [row for row in sent if row[1] in ("POST", "PUT", "PATCH", "DELETE")]
+                self.assertEqual(grants.call_count, len(mutations), "one admission per physical case mutation")
+                self.assertTrue(all(right[0] - left[0] >= 0.09 for left, right in zip(mutations, mutations[1:])),
+                                mutations)
+                self.assertTrue(any(method == "PUT" and f"/{protected}/" in path for _, method, path in mutations))
+                json_requests = sum("/files" not in path for _, _, path in sent)
+                self.assertEqual(len(run.tap.scopes["case"]["attempts"]), json_requests)
+                self.assertEqual(len(run.tap.scopes["case"]["logical"]), json_requests)
+                self.assertGreater(clients[0].metrics["mutation_admission_wait_ms"], 0)
+                self.assertGreaterEqual(run.checks[cid]["observations"][0]["wall_ms"] + 1,
+                                        clients[0].metrics["mutation_admission_wait_ms"])
+                self.assertEqual(set(self.platform.disks), {protected})
+            finally:
+                run.stop.set()
+                release_registered.set()
+                for thread in (native, checks):
+                    if thread.ident is not None:
+                        thread.join(30)
+                run.rd.close()
 
     def test_shared_admission_paces_json_files_and_owned_cleanup_with_visible_wait(self):
         clock = AdmissionClock()

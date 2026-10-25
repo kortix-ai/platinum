@@ -37,7 +37,7 @@ def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absol
         if hasattr(ctx, "rate_limited"):
             ctx.rate_limited[0] += 1
             ctx.rate_limited[1] += pause * 1000.0 + ms
-        time.sleep(pause)
+        core.request_pause(ctx, pause)
     return code, body
 
 
@@ -47,11 +47,13 @@ def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute):
     if auth:
         h["Authorization"] = f"Bearer {ctx.t.key}"
     req = urllib.request.Request(url, data=data, method=method, headers=h)
+    timeout = core.request_timeout(ctx, method, timeout)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        with e:
+            return e.code, e.read()
     except Exception as e:  # noqa: BLE001
         return 0, str(e).encode()[:300]
 
