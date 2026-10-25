@@ -132,7 +132,38 @@ var (
 	// Authorization bearer — the bootstrap token is single-use and would
 	// 401 on the first /commands/poll if we kept using it.
 	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
+	// Written once this process has registered. platinum-edge-env-sync waits for it, so it
+	// renders the edge's bearer from the key this boot settled on rather than a key from
+	// another control plane that the register is about to replace. Lives on tmpfs: a
+	// reboot clears it.
+	hostRegisteredFile = envOr("PT_HOST_REGISTERED_FILE", "/run/platinum/host-registered")
 )
+
+// hostKeyAdoptedThisProcess is set when /register returned a new per-host key.
+var hostKeyAdoptedThisProcess bool
+
+func clearHostRegistered() { _ = os.Remove(hostRegisteredFile) }
+
+func markHostRegistered() {
+	if err := os.MkdirAll(filepath.Dir(hostRegisteredFile), 0755); err == nil {
+		err = os.WriteFile(hostRegisteredFile, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0644)
+		if err == nil {
+			return
+		}
+	}
+	log.Printf("[host-agent] could not write %s; platinum-edge-env-sync falls back to its timeout", hostRegisteredFile)
+}
+
+// kickEdgeEnvSync re-renders the edge's control-plane bearer after this process adopted a
+// new host key. At boot the sync unit is usually still waiting for hostRegisteredFile, and
+// starting an active oneshot is a no-op; after an agent restart it runs the sync again.
+// Hosts without the unit (no edge proxy) ignore the error.
+func kickEdgeEnvSync() {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return
+	}
+	_ = exec.Command("systemctl", "--no-block", "start", "platinum-edge-env-sync.service").Run()
+}
 
 // A host key is minted BY one control plane and is meaningless to any other:
 // it is a row in that control plane's database, bound to a host id in the same
@@ -945,6 +976,7 @@ func main() {
 	// token — the env one is the bootstrap token, which gets consumed on
 	// first register and is no longer valid.
 	hostID = loadHostID()
+	clearHostRegistered()
 	if k := loadHostKey(); k != "" && hostKey == "" {
 		adminToken = k
 		persistedHostKeyAtBoot = true
@@ -968,6 +1000,10 @@ func main() {
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
+	markHostRegistered()
+	if hostKeyAdoptedThisProcess {
+		kickEdgeEnvSync()
+	}
 	reportCHCapabilities()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
@@ -1626,6 +1662,7 @@ func register() (string, error) {
 	if resp.ApiKey != "" {
 		adminToken = resp.ApiKey
 		saveHostKey(resp.ApiKey)
+		hostKeyAdoptedThisProcess = true
 		log.Printf("[host-agent] received + stored long-lived host api key (replacing one-shot bootstrap token)")
 	}
 	return resp.ID, nil
