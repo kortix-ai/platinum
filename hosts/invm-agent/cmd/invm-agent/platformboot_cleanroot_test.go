@@ -202,7 +202,7 @@ func TestCleanRootDebianWithoutSystemd(t *testing.T) {
 		t.Errorf("/var/lock -> %q", l)
 	}
 	// The image's /run directories are back, with their modes.
-	for rel, mode := range map[string]uint32{"run/lock": 0o1777, "run/sshd": 0o755, "run/postgresql": 0o2775, "run/docker/containerd": 0o711} {
+	for rel, mode := range map[string]uint32{"run/lock": 0o1777, "run/sshd": 0o755, "run/postgresql": 0o2775} {
 		var st unix.Stat_t
 		if err := unix.Lstat(f.p(rel), &st); err != nil {
 			t.Errorf("%s: %v", rel, err)
@@ -211,6 +211,10 @@ func TestCleanRootDebianWithoutSystemd(t *testing.T) {
 		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o7777 != mode {
 			t.Errorf("%s mode %o, want dir %o", rel, st.Mode, mode)
 		}
+	}
+	// dockerd's per-container state of the last boot is not.
+	if f.exists("run/docker") {
+		t.Error("/run/docker recreated")
 	}
 	if l, _ := os.Readlink(f.p("run/initctl-compat")); l != "/dev/null" {
 		t.Errorf("/run symlink not recreated: %q", l)
@@ -268,6 +272,11 @@ func TestCleanRootS6Overlay(t *testing.T) {
 	}
 	if f.exists("run/s6/container_environment/OLD_SECRET") {
 		t.Error("the last boot's s6 env is visible")
+	}
+	// ... and gone from the disk under the tmpfs, where scrub_env (which skips
+	// a tmpfs envdir) could no longer reach it before a snapshot.
+	if f.exists("run.disk/s6/container_environment/OLD_SECRET") {
+		t.Error("the last boot's s6 env secret is still on the disk")
 	}
 	if rec := readBootJSON(t, f); rec.Contract != platformBootContract || rec.BootID != testBootID || rec.Reason != bootReasonFirst {
 		t.Errorf("boot.json %+v", rec)
@@ -384,6 +393,46 @@ func TestResolveInRootNeverLeavesRoot(t *testing.T) {
 	}
 	if _, err := resolveInRoot(f.root, "/loop/x"); err == nil || !strings.Contains(err.Error(), "symlinks") {
 		t.Errorf("loop: %v", err)
+	}
+}
+
+// A missing element followed by ".." must not let the rest skip resolution:
+// /run -> "nx/../out" with /out -> "/" is the root's own /, never this
+// machine's.
+func TestResolveInRootMissingThenDotDot(t *testing.T) {
+	f := newFakeRoot(t)
+	f.link("out", "/")
+	f.link("run", "nx/../out")
+	got, err := resolveInRoot(f.root, "/run")
+	if err != nil || got != f.root {
+		t.Fatalf("resolveInRoot(/run) = %s, %v; want %s", got, err, f.root)
+	}
+	if got, err := resolveInRoot(f.root, "/nx/../out/etc"); err != nil || got != f.p("etc") {
+		t.Fatalf("resolveInRoot(/nx/../out/etc) = %s, %v; want %s", got, err, f.p("etc"))
+	}
+}
+
+// A last boot's deep runtime tree under /run cannot crowd an image's
+// top-level dir out of the recreated skeleton.
+func TestRunSkeletonKeepsTopLevelPastTheCap(t *testing.T) {
+	f := newFakeRoot(t)
+	f.dir("run", 0o755)
+	for i := 0; i < runSkeletonMaxEntries; i++ {
+		f.dir(filepath.Join("run/aaa-runtime", strings.Repeat("x", 1+i/200), string(rune('a'+i%26))+strings.Repeat("y", i/26%8)), 0o755)
+	}
+	f.dir("run/sshd", 0o755)
+	skel := readRunSkeleton(f.p("run"))
+	if len(skel) > runSkeletonMaxEntries {
+		t.Fatalf("%d entries, cap %d", len(skel), runSkeletonMaxEntries)
+	}
+	found := false
+	for _, e := range skel {
+		if e.rel == "sshd" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("/run/sshd dropped by the entry cap")
 	}
 }
 

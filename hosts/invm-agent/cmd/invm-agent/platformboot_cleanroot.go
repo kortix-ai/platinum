@@ -73,14 +73,24 @@ var platformBootStaleFiles = []string{
 	"/var/run/containerd/containerd.pid",
 	"/var/lock/*",
 	"/tmp/.X*-lock",
+	// s6-overlay's envdir holds the env secrets pt-apply-env wrote. The tmpfs
+	// would hide the disk's copy where snapscrub's scrub_env (which skips a
+	// tmpfs envdir) can no longer reach it, and a scrubbed snapshot would then
+	// carry the secrets to every clone's disk. s6-overlay rebuilds the envdir
+	// at every start and pt-apply-env rewrites it, so nothing needs the old one.
+	"/run/s6/container_environment/*",
 }
 
 // runSkeletonSkip names the top-level /run entries never recreated in the new
 // tmpfs: s6-overlay builds its own tree there at boot (and refuses or misbehaves
-// on a stale one), and the agent makes its own state under pt, pt-vol and
-// platinum.
+// on a stale one), the agent makes its own state under pt, pt-vol and
+// platinum, and dockerd and containerd keep per-container state under docker
+// and containerd (an empty task dir from the last boot only makes containerd
+// run a shim delete for it at start).
 func runSkeletonSkip(name string) bool {
 	switch {
+	case name == "docker" || name == "containerd":
+		return true
 	case name == "s6" || strings.HasPrefix(name, "s6-") || strings.HasPrefix(name, "s6:"):
 		return true
 	case strings.HasPrefix(name, "s6-rc"):
@@ -292,44 +302,46 @@ type runSkelEntry struct {
 	uid, gid uint32
 }
 
-// readRunSkeleton lists the directories and symlinks under dir, parents first,
-// leaving out what runSkeletonSkip names at the top. Files, sockets and fifos
-// are runtime state and stay behind on the disk.
+// readRunSkeleton lists the directories and symlinks under dir, breadth first
+// (parents before children, and a deep runtime tree from the last boot cannot
+// push a top-level image dir past runSkeletonMaxEntries), leaving out what
+// runSkeletonSkip names at the top. Files, sockets and fifos are runtime state
+// and stay behind on the disk.
 func readRunSkeleton(dir string) []runSkelEntry {
 	var out []runSkelEntry
-	var walk func(rel string, depth int)
-	walk = func(rel string, depth int) {
-		if depth > runSkeletonMaxDepth {
-			return
-		}
-		entries, err := os.ReadDir(filepath.Join(dir, rel))
-		if err != nil {
-			return
-		}
-		for _, ent := range entries {
-			if len(out) >= runSkeletonMaxEntries {
-				return
-			}
-			if depth == 1 && runSkeletonSkip(ent.Name()) {
+	level := []string{""}
+	for depth := 1; depth <= runSkeletonMaxDepth && len(level) > 0; depth++ {
+		var next []string
+		for _, rel := range level {
+			entries, err := os.ReadDir(filepath.Join(dir, rel))
+			if err != nil {
 				continue
 			}
-			r := filepath.Join(rel, ent.Name())
-			var st unix.Stat_t
-			if unix.Lstat(filepath.Join(dir, r), &st) != nil {
-				continue
-			}
-			switch st.Mode & unix.S_IFMT {
-			case unix.S_IFDIR:
-				out = append(out, runSkelEntry{rel: r, mode: os.FileMode(st.Mode & 0o7777), uid: st.Uid, gid: st.Gid})
-				walk(r, depth+1)
-			case unix.S_IFLNK:
-				if t, err := os.Readlink(filepath.Join(dir, r)); err == nil {
-					out = append(out, runSkelEntry{rel: r, link: t, uid: st.Uid, gid: st.Gid})
+			for _, ent := range entries {
+				if len(out) >= runSkeletonMaxEntries {
+					return out
+				}
+				if depth == 1 && runSkeletonSkip(ent.Name()) {
+					continue
+				}
+				r := filepath.Join(rel, ent.Name())
+				var st unix.Stat_t
+				if unix.Lstat(filepath.Join(dir, r), &st) != nil {
+					continue
+				}
+				switch st.Mode & unix.S_IFMT {
+				case unix.S_IFDIR:
+					out = append(out, runSkelEntry{rel: r, mode: os.FileMode(st.Mode & 0o7777), uid: st.Uid, gid: st.Gid})
+					next = append(next, r)
+				case unix.S_IFLNK:
+					if t, err := os.Readlink(filepath.Join(dir, r)); err == nil {
+						out = append(out, runSkelEntry{rel: r, link: t, uid: st.Uid, gid: st.Gid})
+					}
 				}
 			}
 		}
+		level = next
 	}
-	walk("", 1)
 	return out
 }
 
@@ -417,8 +429,11 @@ func resolveInRoot(root, p string) (string, error) {
 		fi, err := os.Lstat(host)
 		if err != nil {
 			if os.IsNotExist(err) {
-				// Missing: the remaining elements are taken literally.
-				return filepath.Join(root, path.Join(append([]string{next}, rest...)...)), nil
+				// Missing: kept as a plain name, and the walk goes on. Taking the
+				// rest literally would let a guest symlink "x/../y" reach a "y"
+				// that is itself a symlink without resolving it.
+				resolved = next
+				continue
 			}
 			return "", err
 		}
