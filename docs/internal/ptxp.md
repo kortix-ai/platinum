@@ -725,6 +725,7 @@ moved but verify left items (`user_actions` in its JSON).
 | A template build that fails stays `building` for 20+ minutes and DELETE answers 409 `build_in_progress` | platform backlog; `POST /v1/templates/<id>/cancel` gets out, `ptxp image --rebuild` cannot by itself |
 | `/v1/billing/usage` over a whole month, `?series=day` and `/v1/billing/limits` take ~30 s for the author's org and often answer 503 "database unavailable" | platform backlog; `ptxp usage` reads everything at once, falls back to the limits' month spend and lists what did not answer |
 | A volume can get stuck for API writes: every `files` write to the author's `home` took 90 s then failed (504), with the box running or stopped, while a metadata fork of the same volume accepted writes in 0.8 s; detach of its mount stayed `unmounting` (2026-10-25, `vol_01M5PD59C5K87HMEHPDSXFVKKT`, kept as `home-stuck-20261025`). Likely a stale per-volume upload intent or merge lock after a 504'd upload | platform bug (to diagnose with production access); recovered by `ptxp save` (main restarts on its machine volume) and swapping the home to a fork. PTXP should detect a stuck home (a probe write > 30 s) and offer this swap itself |
+| **Data loss: a stale private mount's merge deleted ~12,000 files it never saw.** `home` (`vol_01M5SP257AV89MHDMJKKW2RR34`) had 21,513 files after onboarding's API upload (commit `vc_01M5TG1CMEFCEEF3RHS8YF3C6Z`, 2026-10-25 21:39 UTC); the box's mount, attached before that upload and never pulled, committed at 21:49:27 (`vc_01M5TGMEK1PPDFK05Q5SH2QH79`) and the merge produced 9,376 files. The same mount stayed on its old commit across a stop/start (docs say a start pulls the latest) | **platform bug, highest priority**: the merge must diff against the mount's base, never treat unseen files as deleted; a start must remount at head. Recovered with `pt vol restore` to the 21:39 commit (tagged `before-restore-20261026` first) and a detach (`commit=false`) + fresh attach. PTXP must, until fixed: never upload to the home through the API while a box mounts it without remounting after; `ptxp verify` compares each mount's `mounted_commit_id` to the volume head and remounts a stale one |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 | Kortix parity round 1 (`devflow-kortix.sh`, 10 of 113 failed): private repos cloned before the uploaded gh login was dev's; platinum's dev key (Armor only) and dev-lane `.env.local` held under `--secrets dev`; no suna schema before the first `supabase start`; no keys for a new suna worktree; no Linux kortix CLI; env.sh dropped a caller's PATH in every zsh; bun 1.4.3 breaks platinum's refused-connection tests (CI pins 1.4.2) | fixed (round 1 fixes above); company's `validate`, both negative suites and 7 `bun-scripts-lib` tests fail on the Mac at the same company SHA (`15d43413`): repo state, not PTXP |
 | Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), Shift+Enter into Claude Code in a real window (R20), live proof of credential kinds other than gh and git (R2), the one-Enter recording on the converging binary (R1) | open; each needs a deploy, a real-credential lane, a template rebuild or a test the platform can force |
@@ -914,18 +915,90 @@ link agent on port 47000. No new platform endpoint.
 
 ```text
 Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private preview) ══▶ box: ptxp agent (dev, :47000)
-       │ binds localhost:<port>       /tcp?port=N  raw TCP to 127.0.0.1:N (bytes untouched: Host stays localhost:N)
-       │ answers box requests         /ports       listening ports, from /proc/net/tcp{,6}
+       │ binds localhost:<port>       /mux         every forwarded connection as a stream on one WebSocket (2 kept open)
+       │                              /tcp?port=N  raw TCP to 127.0.0.1:N, one WebSocket each (fallback; bytes untouched)
+       │ answers box requests         /ports?v=2   listening ports, who holds them, the ephemeral range; ← the table
        │                              /link        the box → Mac request channel
        ▼                                                     ▲ unix socket /tmp/pt-link-1000.sock
      files, open URL, clipboard, notify, (exec)        ptxp local … · BROWSER=/usr/local/bin/pt-open (ptxp local open)
 ```
 
-- **Ports** (as VS Code Remote): every port a box process listens on is bound
-  on this computer at the same port (the next free one when taken), on
-  127.0.0.1 and ::1, with a notification. `http://localhost:3000` printed in
-  the box is clickable and opens the real app, cookies, OAuth callbacks and
-  HMR included. Ports below 1024, 22 and 47000 are not forwarded.
+- **Ports** (as VS Code Remote): a port a box process listens on is bound on
+  this computer at the same number, on 127.0.0.1 and ::1. `http://localhost:3000`
+  printed in the box opens the real app, cookies, OAuth callbacks and HMR
+  included. Ports below 1024, 22 and 47000 are not forwarded, and neither is
+  ptxp's own listener on the box.
+  - **1:1 first, and stable.** When this computer already uses the number
+    (its own Postgres on 5432, its own Supabase on 54321–54324), the box's
+    port gets the next free one (5432 → localhost:5433), and that choice is
+    remembered per box and box port (`remembered` in the table file), so a
+    reconnect or a restart lands on the same port, never a random other one.
+    Every 5 s the daemon checks whether the number came free here; once it
+    has, the port moves to 1:1 by itself (the 1:1 listeners are bound before
+    the shifted ones go). `[ports] 5432 = 15432` in `~/.config/platinum/ptxp.toml`
+    pins a port; `ignore = [9229]` never forwards one.
+  - **No noise.** A port in the box's ephemeral range (its
+    `ip_local_port_range`, which the agent sends) forwards only after it has
+    listened for 3 s (test runners and language servers open and close those
+    every second: the author's log had dozens forwarded and dropped within
+    seconds); other ports after 1 s; dev ports 3000–9999 and pinned ports at
+    once. A forwarded port that stops listening keeps its local port for 2 s,
+    so a dev server restarting makes no new forward and no new notification.
+  - **Visible.** The daemon keeps its table in `~/.config/platinum/link-<box>.json`
+    (0600): per box port, the local address and (once a `HEAD /` through the
+    tunnel answered `HTTP/`) its URL, the process on the box (from /proc,
+    by socket inode), protocol, 1:1 / shifted / pinned, who holds the number
+    here when shifted (`lsof` on macOS, /proc on Linux; another user's process
+    is named as such, with the `sudo lsof` that names it), and since when.
+    `ptxp ports [box] [--watch] [-o json]` prints it (no API call; `--watch`
+    redraws in place), `ptxp status` adds a `ports main 3000 · 5432→5433`
+    line per box, and the daemon pushes the table to the box over `/ports`:
+    `ptxp local ports` there shows it, `ptxp local url <port>` prints the URL
+    on this computer for a box port, and `/run/pt/context.md` lists the
+    mapping for agents. `ptxp ports --take <port>` names what holds the port
+    here, offers (y/N, never on its own) to stop a well-known dev service
+    (`supabase stop --project-id …` for a Supabase CLI stack, `docker stop`
+    for a container publishing it, `brew services stop <formula>`), then
+    waits until the box's port is at its number.
+  - **Apps that call ports by number.** For each HTTP port, the daemon reads
+    the first page and up to four of its same-origin scripts once (2 MiB each
+    at most) and collects every `localhost:N` / `127.0.0.1:N` in them. When
+    one of those box ports is shifted here, the browser would reach this
+    computer's own server on that number (the author's suna on :13000 calls
+    `http://127.0.0.1:54321`, which the Mac's own Supabase answered):
+    `ptxp ports` and a notification say so, with the holder and how to stop it.
+  - **Notifications:** one per HTTP port that newly appears, several within
+    2 s as one (`localhost:3000, :8008 ready`); none for non-HTTP or
+    ephemeral ports (`notify = "all"|"http"|"none"` under `[ports]`). A shift
+    says why (`box :5432 → localhost:5433 (this computer's postgres (pid 812)
+    has 5432)`), and the return says `box :54321 now at localhost:54321`.
+    With `terminal-notifier` installed, clicking one opens the URL (an
+    osascript notification cannot carry a click).
+  - Onboarding's plan lists the moved repos' dev ports (their Supabase
+    config, compose `ports:`, `PORT=` in env examples) that a process here
+    already holds: "will shift unless it is stopped".
+- **The mux.** Every forwarded connection rides one of two pre-warmed
+  `/mux` WebSockets per box as a stream (frames `OPEN port`, `DATA`, `FIN`,
+  `RST`, `WIN credit`, `BEAT`; 8 MiB in flight per stream and direction,
+  credit returned as the receiver writes; OPEN, WIN and RST go ahead of
+  queued data; a new connection goes to the connection with the least data
+  queued). OPEN and the first bytes leave together, so a new connection's
+  first answer takes about one round trip instead of the 4–5 a fresh
+  WebSocket through the preview edge takes (TCP, TLS, upgrade, the box-side
+  dial). The daemon pings every 5 s and redials a `/mux` with nothing for
+  15 s, or whose agent stopped beating. An agent without `/mux` (404) or a
+  mux that is down: one `/tcp` WebSocket per connection, as before
+  (`PT_LINK_MUX=0` forces it).
+- **Share links.** `ptxp share <port> [box]` exposes a box port through
+  Platinum's preview URLs: private by default (the link carries its token
+  as `?t=`, 1 day; `--ttl 1h|7d`), `--public` only when asked (a warning:
+  anyone with the URL reaches the dev server), `--copy` puts it on the
+  clipboard, `--stop` unexposes the port (every token for it dies),
+  `--list` shows the links this computer made (`~/.config/platinum/shares.json`,
+  0600; `ptxp ports` shows a share column). On a box, `ptxp local share
+  <port>` asks this computer over the link to mint a private one with its
+  login (the box key never mints links; a box cannot ask for a public one;
+  each is announced here).
 - **The box reaches this computer** through `ptxp local`: `ls`, `cat`, `cp`
   (`mac:` paths both ways; over 4 MiB in chunks, so `/link` keeps answering
   during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
@@ -993,8 +1066,10 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   beat the public route (from Belgrade: `/terminal` 38 ms, the link 55 ms,
   region RTT 53 ms).
 - **Ports** are the box's TCP listeners from NETLINK_SOCK_DIAG (listeners
-  only; /proc/net/tcp is the fallback), every 100 ms, off the runtime; a
-  forwarded connection tries loopback first.
+  only, with each socket's inode; /proc/net/tcp is the fallback), every
+  100 ms, off the runtime; the process behind a new socket is found once by
+  its inode in `/proc/<pid>/fd` (dev's processes); a forwarded connection
+  tries loopback first.
 - **Liveness.** Terminals and tunnels over the link ping upstream every 20 s.
   The agent sends `{"hb":"<boot id>"}` every 15 s on `/ports`
   and `/link`; no heartbeat for 45 s (pings alone are not enough: the edge
@@ -1005,6 +1080,12 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   and a daemon whose sandbox is gone follows the box's name to its new one.
 - **Events:** `link.prepare` (phases `agent`, `preview`) per prepare,
   `port.forward` (attrs `port`, `remapped`) per port bound here.
+- **The web app** (`/ptxp/app`, Ports panel): the exec that lists the box's
+  listeners also asks the box's agent for the table the computer pushed
+  (`ptxp local ports -o json`), so each port shows `your computer:
+  localhost:5433 (shifted)` with the reason. No server-side store: the
+  table lives on the computer and the box only; a box with no computer
+  linked shows the listeners alone.
 
 ## Web
 
