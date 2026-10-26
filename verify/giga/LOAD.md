@@ -145,6 +145,10 @@ publication window: a later SID-only completion cannot authorize eviction.
 This journal proof is window-scoped, not generation attestation. Missing
 publication is invalid generator evidence, not proof of RAM/process loss;
 independently observed state loss still fails.
+Arming a RAM/process proof clears the previous probe's PID publication before
+launching its replacement. A stale PID file cannot satisfy readiness for a new
+process; a failed reset or unpublished replacement remains failed preparation.
+This does not forgive a previously observed RAM or process loss.
 C6 rotates create/delete churn independently of its every-40th-arrival selector;
 otherwise 2/8-box rounds concentrate every churn request in one tenant.
 

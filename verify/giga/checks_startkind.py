@@ -148,7 +148,8 @@ def arm_state(ctx, sid, mb=128):
     """Give the guest state a cold boot cannot fake: random bytes in RAM (tmpfs) and a
     running process. Returns (sha, pid)."""
     ctx.exec(sid, f"head -c {mb}M /dev/urandom > /dev/shm/giga && sync")
-    ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
+    # A previous probe's PID file is not readiness for its replacement process.
+    ctx.exec(sid, "set -e; rm -f /run/giga.pid; setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
     pid = ctx.exec(sid, "cat /run/giga.pid")[0].strip()
     sha = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
     if not pid.isdigit() or len(sha) != 64:
