@@ -1595,7 +1595,7 @@ mod tests {
         g(&wt, &["add", "c.txt"]);
         g(&wt, &["commit", "-qm", "agent"]);
         let sha = g(&wt, &["rev-parse", "HEAD"]);
-        assert_eq!(detached_heads(&repo), [sha.clone()]);
+        assert_eq!(detached_heads(&repo), std::slice::from_ref(&sha));
         let remote = home.join("remote.git");
         for clone in [Some(remote.to_str().unwrap()), None] {
             let dest = round_trip(&repo, home, clone);
