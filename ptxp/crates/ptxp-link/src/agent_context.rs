@@ -366,6 +366,7 @@ const WHERE_WORK_RUNS: &str = "\n## Where work runs
 - Light work (edits, one test, git): this box.
 - A build, a full test suite, a big install or another agent while this box is busy: a fork (`ptxp fork`, a copy of this disk with /work), then `ptxp exec <box> -- 'cd /work/<repo> && <cmd>'`.
 - Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per box.
+- Room for N more agents of yours: `ptxp scale --for-agent N --reason '<task>'` (the user's computer grants idle, sleeping or new boxes within its autopilot budget, asks above its threshold, and says why when it refuses).
 - Tools every box should have: installed here, then `ptxp save`.
 - Results between boxes: one git branch per box (pushed there, fetched here); files through `~` only for small artefacts.
 - A box with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
@@ -789,6 +790,7 @@ Computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; box ports 
 - Light work (edits, one test, git): this box.
 - A build, a full test suite, a big install or another agent while this box is busy: a fork (`ptxp fork`, a copy of this disk with /work), then `ptxp exec <box> -- 'cd /work/<repo> && <cmd>'`.
 - Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per box.
+- Room for N more agents of yours: `ptxp scale --for-agent N --reason '<task>'` (the user's computer grants idle, sleeping or new boxes within its autopilot budget, asks above its threshold, and says why when it refuses).
 - Tools every box should have: installed here, then `ptxp save`.
 - Results between boxes: one git branch per box (pushed there, fetched here); files through `~` only for small artefacts.
 - A box with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.

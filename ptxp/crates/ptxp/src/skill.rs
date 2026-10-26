@@ -256,6 +256,12 @@ pub fn uninstall_project(project: &Project) -> Vec<PathBuf> {
     for d in SKILL_HOMES {
         let dir = project.root.join(d).join(SKILL_DIR);
         if is_ours(&dir) && std::fs::remove_dir_all(&dir).is_ok() {
+            // `skills/` and `.claude/` (or `.agents/`) the install created: gone when empty.
+            for up in dir.ancestors().skip(1).take(2) {
+                if std::fs::remove_dir(up).is_err() {
+                    break;
+                }
+            }
             gone.push(dir);
         }
     }
@@ -555,10 +561,13 @@ mod tests {
         install_project(&pw, &[Agent::Pi]).unwrap();
         assert!(wt.join(".agents/skills/ptxp/SKILL.md").exists() && !wt.join(".claude/skills/ptxp").exists());
         assert_eq!(git(&wt, &["status", "--porcelain"]), "");
-        // Uninstall takes the folders and the lines, nothing else.
+        // Uninstall takes the folders and the lines, nothing else: the empty
+        // `.agents/` it made goes, a `.claude/` holding the user's file stays.
+        std::fs::write(repo.join(".claude/settings.json"), "{}").unwrap();
         assert_eq!(uninstall_project(&p).len(), 2);
         let after = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert!(!after.contains("ptxp") && !repo.join(".claude/skills/ptxp").exists(), "{after}");
+        assert!(!repo.join(".agents").exists() && !repo.join(".claude/skills").exists() && repo.join(".claude/settings.json").exists());
         // Not a repository: the folder itself, no exclude.
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();

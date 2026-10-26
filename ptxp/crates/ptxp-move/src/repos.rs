@@ -1108,7 +1108,15 @@ pub fn transfer_script(plan: &RepoPlan, mount_stage: &str, id: &str) -> String {
         format!("M={}; T={}", q(mount_stage), q(&local)),
         "for i in $(seq 1 20); do if [ -f \"$M/plan.json\" ]; then break; fi; sleep 0.5; done".into(),
         format!("if [ ! -f \"$M/plan.json\" ]; then echo 'ptxp: the staged state is not in the transfer mount' >&2; exit {STAGE_MISSING}; fi"),
-        "mkdir -p \"$(dirname \"$T\")\" && rm -rf \"$T\" && cp -R -p \"$M\" \"$T\" && chown -R dev:dev \"$T\" || exit 6".into(),
+        // The host replicates the stage into a fresh mount through temp files
+        // (`.pt-repl.*.tmp` beside each path, renamed into place): a copy that
+        // starts while they exist hits one that is renamed away under it
+        // (e2e 2026-10-26: `cp: cannot stat …/.pt-repl.view….tmp`). Wait for
+        // them to settle, copy again if one still vanishes, and keep none.
+        "for i in $(seq 1 60); do [ -z \"$(find \"$M\" -name '.pt-repl.*.tmp' -print 2>/dev/null | head -n 1)\" ] && break; sleep 0.5; done".into(),
+        "mkdir -p \"$(dirname \"$T\")\" || exit 6".into(),
+        "ok=; for i in 1 2 3; do rm -rf \"$T\"; if cp -R -p \"$M\" \"$T\" 2>/tmp/pt-transfer-cp.err; then ok=1; break; fi; sleep 1; done; [ -n \"$ok\" ] || { cat /tmp/pt-transfer-cp.err >&2; exit 6; }".into(),
+        "find \"$T\" -name '.pt-repl.*.tmp' -exec rm -f {} + 2>/dev/null; chown -R dev:dev \"$T\" || exit 6".into(),
         format!("P=\"$(dirname {})\"; if [ ! -d \"$P\" ]; then mkdir -p \"$P\" && chown dev:dev \"$P\"; fi", q(&plan.dest)),
         // Secrets go to the home as dev: files the volume API wrote are root's.
         format!("Z={HOME_MOUNT}/.pt/secrets; mkdir -p \"$Z\" && chown dev:dev {HOME_MOUNT}/.pt && chown -R dev:dev \"$Z\" && chmod 700 \"$Z\" || true"),
