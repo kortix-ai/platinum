@@ -373,6 +373,7 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         t0,
         times: Timings::default(),
         held: Vec::new(),
+        modes: crate::modes::Modes::default(),
         stdin_ended: false,
         slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
         slow_shown: false,
@@ -405,6 +406,8 @@ struct Session<'a, R: Remote> {
     times: Timings,
     /// Keystrokes waiting for a ready connection.
     held: Vec<u8>,
+    /// Mouse and focus reports the box asked for (crate::modes).
+    modes: crate::modes::Modes,
     /// Piped stdin ended (Ctrl-D sent or held).
     stdin_ended: bool,
     /// When to say "connecting to <box>…", until the first connection is ready.
@@ -756,7 +759,7 @@ impl<R: Remote> Session<'_, R> {
                     }
                 }
                 if !$self.held.is_empty() {
-                    let keys = Bytes::from(std::mem::take(&mut $self.held));
+                    let keys = Bytes::from($self.modes.filter(&std::mem::take(&mut $self.held)));
                     if !send(&mut ws, Message::Binary(keys), $self.tune.dead).await {
                         return End::Dropped;
                     }
@@ -819,6 +822,7 @@ impl<R: Remote> Session<'_, R> {
                                     self.term.out.write(b"\r\x1b[K");
                                 }
                             }
+                            self.modes.observe(&o);
                             self.term.out.write(&o);
                             tail.extend_from_slice(&o);
                             if tail.len() > 512 {
@@ -829,6 +833,12 @@ impl<R: Remote> Session<'_, R> {
                 }
                 i = self.term.input.recv(), if !self.stdin_ended => match i {
                     Some(Input::Data(d)) => {
+                        // Mouse/focus reports the box never asked for (a local terminal left in
+                        // tracking mode) would be typed into whatever reads the box's terminal.
+                        let d: Bytes = if d.contains(&0x1b) { Bytes::from(self.modes.filter(&d)) } else { d };
+                        if d.is_empty() {
+                            continue;
+                        }
                         if reveal.is_open() {
                             let key = d.len() <= ECHO_KEY_MAX;
                             self.typed = true;
