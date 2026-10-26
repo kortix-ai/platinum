@@ -42,7 +42,7 @@ test('a reload that read before a write never lands after the reload that read i
   store.orgOverrides = { org_a: { maxCpu: 1, regions: ['us-east'] } }; // a writer commits
   const second = loadConfig();                      // that writer's own reload
   await drainNewestFirst(first, second);
-  expect(cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES)).toEqual(store.orgOverrides);
+  expect(cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES)).toEqual(store.orgOverrides);
 });
 
 test('concurrent callers share one queued reload, and each sees a read issued after its call', async () => {
