@@ -319,6 +319,7 @@ tags outlive any box (a box's own `root-…` volume dies with the box):
 | First save | `POST /v1/volumes/<main root>/fork {at:"head", name:"ptxp-machine"}`; main is recreated on `root_volume: {volume: "ptxp-machine"}` (no delete flag) |
 | `ptxp save` | `POST /v1/volumes/ptxp-machine/commit` → `PUT …/tags/ref-v<N>` and `PUT …/tags/ref`; the manifest records `{volume, tag}` |
 | New box, `scale`, replacement | `POST /v1/volumes/ptxp-machine/fork {at:"ref", name:"root-box-<n>"}` → `POST /v1/sandboxes {root_volume:{volume, delete_with_sandbox:true}, volumes:{home}, metadata}` |
+| `ptxp rm` | the box's root volume read, `DELETE /v1/sandboxes/:id`, then `DELETE /v1/volumes/<root>?missing_ok=true` retried for 60 s while its mount ends — only for a root the box owns (`root-box-…`, or the API's `root-` + 20 `[a-z0-9]`), never `ptxp-machine` or a home. The API alone reaps an owned root about a minute later (live, 2026-10-26: 24–63 s, so a fork's volume showed in `pt vol ls` after `rm`), and never one whose create failed (no owner yet), which `boot_from` now also deletes with the same retry |
 | `ptxp restore <vK>` | move `ref` to `ref-vK`; for main itself: stop → `POST /v1/volumes/ptxp-machine/restore {to:"ref-vK"}` → start |
 
 The box key needs `volumes:write` (fork, tag, boot an existing volume). A

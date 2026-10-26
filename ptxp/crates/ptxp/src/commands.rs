@@ -510,11 +510,16 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             }
             let _ = ptxp_link::daemon::stop(&b.name);
             let t0 = Instant::now();
-            boxes::delete(&c, &b).await?;
+            let (root, fate) = machine::remove_box(&c, &b).await?;
             if g.output == Output::Json {
-                json(&json!({ "name": b.name, "deleted": true }))?;
+                json(&json!({ "name": b.name, "deleted": true, "root_volume": root, "root_volume_fate": fate }))?;
             }
-            step_ok(g, &b.name, "deleted (your home volume is untouched)", Some(t0.elapsed()));
+            let disk = match fate {
+                machine::RootFate::Deleted => " with its disk",
+                machine::RootFate::Pending => "; its disk goes once its mount ends",
+                machine::RootFate::Kept => "",
+            };
+            step_ok(g, &b.name, format!("deleted{disk} (your home volume is untouched)"), Some(t0.elapsed()));
             Ok(0)
         }
         Command::Move { path, box_name, no_worktrees, no_env_files, secrets, skip_prod, .. } => {

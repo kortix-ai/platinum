@@ -436,7 +436,9 @@ pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec
     match boot_on(ctx, name, size, &json!({ "volume": id, "delete_with_sandbox": true }), home, from).await {
         Ok(b) => Ok(b),
         Err(e) => {
-            let _ = ctx.client.delete(format!("/v1/volumes/{}", volume_segment(&id).unwrap_or(&id))).send_unit().await;
+            // Unowned until a create hands it to a box, so no reaper takes
+            // it: retried while a half-made mount of it ends.
+            let _ = delete_volume_patiently(ctx, &id, ROOT_DELETE_WAIT).await;
             Err(e)
         }
     }
@@ -474,6 +476,83 @@ pub async fn fork_box(ctx: &Ctx, src: &DevBox, name: &str) -> anyhow::Result<Dev
     span.result(r)
 }
 
+/// A root volume the box owns, by its name: one the API made
+/// (`root_volume: true`, a sandbox fork: `root-` + 20 of `[a-z0-9]`) or one
+/// [`boot_from`] forked (`root-box-…`, booted with `delete_with_sandbox`).
+/// Never the machine volume or a home, whatever its name: those outlive boxes.
+pub fn owned_root(name: &str, machine: &str, home: &str) -> bool {
+    if name == machine || name == home {
+        return false;
+    }
+    if name.starts_with("root-box-") {
+        return true;
+    }
+    name.strip_prefix("root-").is_some_and(|r| r.len() == 20 && r.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+}
+
+/// How long `ptxp rm` (and a failed boot) keeps deleting a root volume whose
+/// mount is still ending, before leaving it to the platform's reaper.
+pub const ROOT_DELETE_WAIT: Duration = Duration::from_secs(60);
+
+/// `del` until the volume is gone (or was): retried every `step` for `wait`
+/// while it is refused for a mount still ending (409), refused for load, or
+/// cut. Ok(true) gone; Ok(false) still busy at the end; Err on any other answer.
+pub async fn delete_patiently<F, Fut>(mut del: F, wait: Duration, step: Duration) -> Result<bool, ptxp_api::ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ptxp_api::ApiError>>,
+{
+    let t0 = std::time::Instant::now();
+    loop {
+        match del().await {
+            Ok(()) => return Ok(true),
+            Err(e) if e.is_not_found() => return Ok(true),
+            Err(e) if e.status() == Some(409) || e.is_refused() || e.status().is_some_and(|s| s >= 500) || matches!(e, ptxp_api::ApiError::Timeout(_) | ptxp_api::ApiError::Connection(..)) => {
+                if t0.elapsed() + step > wait {
+                    return Ok(false);
+                }
+                tokio::time::sleep(step).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Delete a volume by name or id, [`delete_patiently`].
+pub async fn delete_volume_patiently(ctx: &Ctx, vol: &str, wait: Duration) -> Result<bool, ptxp_api::ApiError> {
+    let seg = volume_segment(vol)?.to_string();
+    delete_patiently(|| ctx.client.delete(format!("/v1/volumes/{seg}")).query("missing_ok", "true").timeout(Duration::from_secs(30)).send_unit(), wait, Duration::from_secs(2)).await
+}
+
+/// What `ptxp rm` did with the box's root volume.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootFate {
+    /// Deleted with the box.
+    Deleted,
+    /// Its mount had not ended in [`ROOT_DELETE_WAIT`]: the platform deletes it once it has.
+    Pending,
+    /// Not the box's own (the machine volume, or none): kept.
+    Kept,
+}
+
+/// `ptxp rm`: the box, then its own root volume. The API deletes an owned
+/// root volume only when its reaper runs (a minute later, live, and never
+/// when the delete of a failed boot was the only one), so a fork's volume
+/// stayed in `pt vol ls`; this deletes it here, retrying while its mount ends.
+pub async fn remove_box(ctx: &Ctx, b: &DevBox) -> anyhow::Result<(Option<String>, RootFate)> {
+    let root = root_volume(ctx, b).await.ok().flatten();
+    boxes::delete(ctx, b).await?;
+    let Some(root) = root.filter(|r| owned_root(r, &machine_volume(), &b.home_volume())) else {
+        return Ok((None, RootFate::Kept));
+    };
+    let fate = match delete_volume_patiently(ctx, &root, ROOT_DELETE_WAIT).await {
+        Ok(true) => RootFate::Deleted,
+        Ok(false) | Err(_) => RootFate::Pending,
+    };
+    Ok((Some(root), fate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +565,40 @@ mod tests {
         assert_eq!(version_tag("latest"), None);
         assert_eq!(tag_number("ref-v7"), Some(7));
         assert_eq!(tag_number("ref"), None);
+    }
+
+    #[test]
+    fn only_a_boxs_own_root_volume_is_deleted_with_it() {
+        let (m, h) = ("ptxp-machine", "home");
+        assert!(owned_root("root-box-main-2-a1b2c3", m, h));
+        assert!(owned_root("root-mej0z6d4atsn8vd0sgst", m, h), "the API's root (create, sandbox fork)");
+        for kept in ["ptxp-machine", "home", "root-mine", "root-MEJ0Z6D4ATSN8VD0SGST", "work", "root-mej0z6d4atsn8vd0sgs"] {
+            assert!(!owned_root(kept, m, h), "{kept}");
+        }
+        assert!(!owned_root("root-box-x", "root-box-x", h), "never the machine volume, whatever its name");
+    }
+
+    fn http(status: u16, code: &str) -> ptxp_api::ApiError {
+        ptxp_api::ApiError::Http { method: "DELETE".into(), path: "/v1/volumes/v".into(), status, code: Some(code.into()), message: code.into(), body: json!({}), retry_after: None }
+    }
+
+    #[tokio::test]
+    async fn a_root_volume_is_deleted_once_its_mount_ends() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let step = Duration::from_millis(1);
+        // Busy twice (the mount still ending), then gone.
+        let n = AtomicU32::new(0);
+        let r = delete_patiently(|| async { if n.fetch_add(1, Ordering::SeqCst) < 2 { Err(http(409, "volume_busy")) } else { Ok(()) } }, Duration::from_secs(5), step).await;
+        assert_eq!((r.unwrap(), n.load(Ordering::SeqCst)), (true, 3));
+        // Already gone (the reaper won): done.
+        assert!(delete_patiently(|| async { Err(http(404, "volume_not_found")) }, Duration::from_secs(5), step).await.unwrap());
+        // Busy for longer than the wait: left to the platform, not an error.
+        let r = delete_patiently(|| async { Err(http(409, "root_volume_in_use")) }, Duration::from_millis(20), step).await;
+        assert!(!r.unwrap());
+        // A refusal that will not change is not retried.
+        let n = AtomicU32::new(0);
+        let r = delete_patiently(|| async { n.fetch_add(1, Ordering::SeqCst); Err(http(403, "insufficient_scope")) }, Duration::from_secs(5), step).await;
+        assert!(r.is_err() && n.load(Ordering::SeqCst) == 1);
     }
 
     #[test]
