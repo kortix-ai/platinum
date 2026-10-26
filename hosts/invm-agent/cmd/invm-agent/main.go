@@ -110,6 +110,11 @@ type req struct {
 	Ops  []volApplyOp `json:"ops,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []stagedCopy `json:"files,omitempty"`
+	// run_env (runenv.go): Env is the whole run env when RunEnvSet; the CA
+	// is installed from CACert or withdrawn by ClearCA.
+	RunEnvSet bool   `json:"run_env_set,omitempty"`
+	CACert    string `json:"ca_cert,omitempty"`
+	ClearCA   bool   `json:"clear_ca,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -209,6 +214,8 @@ type resp struct {
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
 	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
+	// run_env: the keys refused because they are not POSIX names.
+	Rejected []string `json:"rejected,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -527,6 +534,9 @@ func handle(c net.Conn) {
 			out = doAgentInfo()
 		case "clock_set":
 			out = doClockSet(r)
+		// A volume root's env and egress CA, kept in a tmpfs. See runenv.go.
+		case "run_env":
+			out = doRunEnv(r)
 		// Volume disks, addressed by serial. See vol.go.
 		case "vol_mount":
 			out = doVolMount(r)

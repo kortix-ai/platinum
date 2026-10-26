@@ -1421,6 +1421,11 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	if len(env) == 0 {
 		return nil
 	}
+	if bootsFromVolume(sandboxID) {
+		kv, rejected := validBootEnv(env)
+		reportRejectedEnvKeys(sandboxID, "the host", rejected)
+		return runEnv(sandboxID, runEnvRequest{Env: kv, RunEnvSet: true}) // bootenv.go
+	}
 	// Multiline values (e.g. the Slack initial prompt) are base64-encoded into a
 	// single /etc/pt-env line via buildPtEnvFile so they survive intact instead of
 	// being silently dropped — pt-init / pt-apply-env decode the !b64! marker.

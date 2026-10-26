@@ -238,7 +238,13 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 				rerr := readJSON(conn, &r, 3*time.Second)
 				conn.Close()
 				if rerr == nil && r.OK {
-					return true
+					// A volume root gets its env and CA now, before anyone
+					// is told it is ready (bootenv.go). A failure keeps polling.
+					if derr := deliverStagedRunEnv(sandboxID); derr != nil {
+						rerr = derr
+					} else {
+						return true
+					}
 				}
 				lastErr = rerr
 			} else {

@@ -5577,40 +5577,12 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// rather than being grown from the file it is about to replace.
 		schedulePregrow(rootfsPath, diskGb) // template_pregrow.go: the next create at this size skips the grow
 	}
-	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
-	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
-	// load-bearing: Node reads NODE_EXTRA_CA_CERTS only at process startup, and
-	// a pre-boot vsock call cannot succeed because CH does not exist yet.
-	// Everything here is offline debugfs work (normally a few milliseconds);
-	// the CA private key and real credentials never enter the image.
-	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
-	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
+	// User env and, for a transform policy, the per-sandbox CA trust: written
+	// into a template clone offline, staged for vsock delivery on a volume
+	// root, which must never hold them (bootenv.go).
 	tEnv := time.Now()
-	bootEnv := map[string]string{}
-	for k, v := range peekPendingEnv(sandboxID) {
-		bootEnv[k] = v
-	}
-	if egress != nil {
-		if pol, parseErr := egresspolicy.Parse(*egress); parseErr != nil {
-			return "", fmt.Errorf("invalid create-time egress policy: %w", parseErr)
-		} else if pol.NeedsCA() {
-			ca, caErr := loadOrCreateSandboxCA(sandboxID, jailDir)
-			if caErr != nil {
-				return "", fmt.Errorf("prepare create-time egress CA: %w", caErr)
-			}
-			caEnv, prepErr := prepareCAInOverlay(overlayPath, jailDir, ca)
-			if prepErr != nil {
-				return "", fmt.Errorf("prepare create-time guest trust: %w", prepErr)
-			}
-			for k, v := range caEnv {
-				bootEnv[k] = v // platform trust settings override caller values
-			}
-		}
-	}
-	if len(bootEnv) > 0 {
-		if err := writeEnvIntoOverlay(overlayPath, bootEnv, jailDir); err != nil {
-			return "", fmt.Errorf("inject boot environment: %w", err)
-		}
+	if err := prepareBootEnv(sandboxID, overlayPath, jailDir, rootVol, egress); err != nil {
+		return "", err
 	}
 	// ONE NUMBER FOR NINE OPERATIONS is why this stage resisted diagnosis for two
 	// days. tSV spans MkdirAll, two socket unlinks, the cp, truncate, e2fsck,
@@ -5691,8 +5663,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))
 
 	// User env is injected via overlay file (above, just after rootfs clone),
-	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline
-	// token needed here anymore.
+	// or over vsock for a volume root (bootenv.go), NOT via kernel cmdline —
+	// see writeEnvIntoOverlay. No env-related cmdline token needed here.
 
 	args := []string{
 		"--api-socket", apiSock,
@@ -7080,6 +7052,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
 	forgetPlatformAgentState(sandboxID)
+	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
@@ -7152,6 +7125,7 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 	if sandboxID == "" || strings.ContainsAny(sandboxID, "/\\") {
 		return nil
 	}
+	forgetVolRootBoot(sandboxID) // bootenv.go
 	// snap-upload: the reflink clone a stop-snapshot upload reads from. It lives
 	// outside the jaildir on purpose (see snapUploadStagingDir), so reaping vms/
 	// cannot reach it. Unlinking it under an upload that is still running is safe
