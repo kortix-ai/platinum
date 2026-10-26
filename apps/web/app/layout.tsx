@@ -31,7 +31,7 @@ export const metadata: Metadata = {
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds. $10 free credit.",
+    "The AI agent cloud: sandboxes, volumes and inference for AI agents. Stop and resume any time, snapshot and fork, billed by the second.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
@@ -46,7 +46,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Platinum: the sandbox cloud for AI agents",
     description:
-      "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+      "Sandboxes on demand: stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
     url: `${SITE_ORIGIN}/`,
     images: ["/aec-cover.png"],
@@ -54,7 +54,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Platinum: the sandbox cloud for AI agents",
-    description: "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+    description: "Sandboxes on demand: stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     images: ["/aec-cover.png"],
   },
 };
@@ -81,6 +81,14 @@ export default function RootLayout({
           dangerouslySetInnerHTML={{
             __html:
               "(function(){try{var s=localStorage.getItem('pt-theme');if(s==='light')document.documentElement.setAttribute('data-pt-theme','light');var p=location.pathname;if(p.indexOf('/dashboard')!==0&&p.indexOf('/admin')!==0&&p.indexOf('/_admin')!==0)return;var admin=p.indexOf('/admin')===0||p.indexOf('/_admin')===0;var light=s==='light'?true:s==='dark'?false:(admin&&window.matchMedia&&!window.matchMedia('(prefers-color-scheme: dark)').matches);if(light)document.documentElement.classList.add('pt-boot-light');}catch(e){}})();",
+          }}
+        />
+        {/* Logo/type Tweaks (app/brand/_kit/tweaks.tsx), applied before paint on
+            every route so the logo matches everywhere, docs and dashboard included. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "(function(){try{var t=JSON.parse(localStorage.getItem('pt-tweaks')||'{}'),d={logo:'unbounded',font:'geist'},e=document.documentElement;for(var k in d){if(t[k]&&t[k]!==d[k])e.setAttribute('data-tw-'+k,t[k]);}}catch(e){}})();",
           }}
         />
         <WebMcpTools />

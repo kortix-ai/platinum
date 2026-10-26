@@ -44,6 +44,16 @@ const nextConfig: NextConfig = {
     }];
   },
 
+  // The site moved from /brand/site to the root (2026-10-22): keep old links.
+  async redirects() {
+    return [
+      { source: "/brand/site", destination: "/", permanent: true },
+      { source: "/brand/site/split", destination: "/split", permanent: true },
+      { source: "/brand/site/blog", destination: "/blog", permanent: true },
+      { source: "/brand/site/blog/:slug", destination: "/blog/:slug", permanent: true },
+    ];
+  },
+
   async rewrites() {
     return [
       // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed

@@ -9912,8 +9912,10 @@ function App() {
     onLaunchDone: () => { setLaunching(false); setLaunchCold(false); },
   }) : null;
 
+  // The session probe is one fast request: hold an empty page of the right
+  // background for it instead of flashing a "loading…" label before sign-in.
   if (sessionAuthed === null) {
-    return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
+    return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen', 'aria-busy': 'true' });
   }
   if (!sessionAuthed) return h(React.Fragment, null, null, loginEl);
 

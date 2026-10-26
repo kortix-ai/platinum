@@ -1,0 +1,53 @@
+/* Cold Chrome exploration board. Slides alternate between brushed silver
+ * (.cc-light) and ink (.cc-dark); one accent per artifact. */
+
+.cc {
+  --ink: #0e0f11;
+  --gun: #2a2c30;
+  --graphite: #6c6f74;
+  --steel: #a9abae;
+  --silver: #d9dadb;
+  --pw: #eeeeec;
+  --cobalt: #2f5bff;
+  --infrared: #ff4a1c;
+  --lumen: #d7ff3a;
+  --sans: var(--font-geist), ui-sans-serif, system-ui, sans-serif;
+  --mono: var(--font-geist-mono), ui-monospace, monospace;
+  background: var(--ink);
+  color: var(--pw);
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+.cc *, .cc *::before, .cc *::after { box-sizing: border-box; }
+.cc a { color: inherit; text-decoration: none; }
+
+.cc-board .slide { position: relative; padding: 0 16px; }
+@media (min-width: 760px) { .cc-board .slide { padding: 0 48px; } }
+.cc-board .slide-in { max-width: 1360px; margin: 0 auto; padding: 72px 0 96px; }
+.cc-light { background: #e7e8e8; color: var(--ink); }
+.cc-dark { background: var(--ink); color: var(--pw); }
+
+.cc-board .meta {
+  display: flex; justify-content: space-between; gap: 16px; padding: 14px 0; margin-bottom: 56px;
+  font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+  border-bottom: 1px solid currentColor; opacity: 0.75;
+}
+.cc-board .mono { font-family: var(--mono); }
+.cc-board .lab { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.65; }
+.cc-board .disp { font-weight: 250; letter-spacing: -0.045em; line-height: 0.98; margin: 0; }
+.cc-board .h2 { font-weight: 300; letter-spacing: -0.035em; line-height: 1.05; font-size: clamp(30px, 4vw, 56px); margin: 0; }
+.cc-board .body { font-size: 16px; line-height: 1.6; max-width: 34em; opacity: 0.78; }
+
+.cc-board .grid { display: grid; gap: 16px; }
+.cc-board .tile { position: relative; overflow: hidden; border-radius: 3px; }
+.cc-board .tile canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.cc-board .cap { display: flex; justify-content: space-between; gap: 12px; padding: 10px 2px 0; font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em; opacity: 0.75; }
+
+.cc-board .pill { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 999px; font-family: var(--mono); font-size: 12px; }
+.cc-board .btn-cobalt { background: var(--cobalt); color: #fff; }
+.cc-board .btn-ink { background: var(--ink); color: var(--pw); }
+.cc-board .btn-ghost-l { border: 1px solid rgba(14,15,17,.25); }
+
+.cc-board .rule { height: 1px; background: currentColor; opacity: 0.18; }
+.cc-board .browser { border-radius: 10px; overflow: hidden; box-shadow: 0 40px 80px -30px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08); }

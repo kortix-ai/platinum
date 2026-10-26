@@ -177,9 +177,39 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorizati
 
 Detach commits first. Pass `commit: false` to discard uncommitted changes. It fails with `volume_busy` while files are open on the mount.
 
+## Choose how mounts stay in sync
+
+A volume syncs its mounts in one of two modes. Pick one per volume; you can switch it later.
+
+| Mode | `sync_mode` | What every mount sees | Use it for |
+|---|---|---|---|
+| **Always in sync** (default) | `drive` | One shared state. A write on any mount reaches every other mount on its own, usually within seconds. No commit or pull to run. | Fleets of agents working on the same files at once, shared homes and drives. |
+| **Commit and pull** | `git` | A private working copy per mount. Changes reach the others when you commit and they pull, merged file by file. | Agents that must not see each other's half-finished work, and runs that need a fixed version until they choose to update. |
+
+New volumes are **always in sync**. Set the mode when you create a volume, or change it later, through the API:
+
+```bash
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_API_KEY" \
+  -H "Content-Type: application/json" -d '{"name": "data", "sync_mode": "git"}'
+curl -X PATCH "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_API_KEY" \
+  -H "Content-Type: application/json" -d '{"sync_mode": "drive"}'
+```
+
+`pt vol info <name>` shows a volume's mode. The CLI and SDKs do not set the mode yet; use the API.
+
+For a separate line of work, **branch** the volume: fork it from any commit or tag into a new volume (see [Browse history, tag, restore, and fork](#browse-history-tag-restore-and-fork)). A fork starts in its source's mode with its own history from there on, and the original is untouched.
+
+### Always in sync
+
+Every mount of an always-in-sync volume reads and writes one shared state. A file written on one mount appears on the others on its own, usually within a few seconds; nothing needs to be committed or pulled.
+
+When two mounts change the same file at the same time, the newer write keeps the path and the older one is saved next to it as `name (conflict <date> <time>).ext`, up to three conflict copies per path. Nothing is lost: every version also stays in history.
+
+Commits still happen on their own in this mode, so history, tags, restore, and fork work the same way.
+
 ## Commit and pull
 
-Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**, and other sandboxes' commits reach you when you **pull**.
+On a commit-and-pull volume (`sync_mode: "git"`), each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**, and other sandboxes' commits reach you when you **pull**.
 
 Commits happen on their own:
 

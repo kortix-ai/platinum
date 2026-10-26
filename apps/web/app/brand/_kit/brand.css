@@ -1,0 +1,221 @@
+/* ───────────────────────────────────────────────────────────────────────
+ * Platinum brand system v2: tokens and the UI kit the brand book, the
+ * Supply store and the homepage concept share. Scoped under .bb so nothing
+ * leaks into the live landing or dashboard before the switch-over.
+ *
+ * Grammar: ink canvas, 1px hairline frames, square corners, mono uppercase
+ * labels with numeric indices, FIG. plates, one accent per surface.
+ * ─────────────────────────────────────────────────────────────────────── */
+
+.bb {
+  --ink: #0b0b0d;
+  --ink-2: #111114;
+  --ink-3: #17171b;
+  --hair: #232328;
+  --hair-2: #34343b;
+  --mute: #6e6e76;
+  --dim: #a3a3ab;
+  --fg: #e8e8ec;
+  --paper: #f4f4f7;
+  --accent: #8b7bff;
+  --violet: #8b7bff;
+  --phosphor: #4dff9a;
+  --cobalt: #3d6bff;
+  --ember: #ff5b35;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+  --wide: var(--font-michroma), 'Michroma', sans-serif;
+  --serif: var(--font-instrument), 'Instrument Serif', Georgia, serif;
+  /* headline tokens; the brand book overrides them per type pairing */
+  --display: var(--mono); --display-wt: 400; --display-track: -0.02em; --display-ff: normal;
+
+  background: var(--ink);
+  color: var(--fg);
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+  overflow-x: clip;
+}
+.bb *, .bb *::before, .bb *::after { border-radius: 0 !important; box-sizing: border-box; }
+.bb a { color: inherit; text-decoration: none; }
+.bb ::selection { background: var(--accent); color: var(--ink); }
+
+/* ── type ─────────────────────────────────────────────────────────────── */
+.bb .mono { font-family: var(--mono); }
+.bb .wide { font-family: var(--wide); }
+.bb .serif { font-family: var(--serif); font-style: italic; }
+.bb .label {
+  font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--dim);
+}
+.bb .label-dim { color: var(--mute); }
+.bb .h-display { font-family: var(--sans); font-weight: 400; letter-spacing: -0.025em; line-height: 1.04; color: var(--paper); }
+.bb .h-display .soft { color: var(--mute); }
+.bb .lede { font-size: 17px; line-height: 1.55; color: var(--dim); max-width: 34em; }
+
+/* ── indexed nav tabs: SANDBOXES  01 ─────────────────────────────────── */
+.bb .tab {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 28px;
+  height: 30px; padding: 0 8px; min-width: 124px;
+  background: #2a2a30; color: var(--fg);
+  font-family: var(--mono); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase;
+  transition: background 0.15s;
+}
+.bb .tab .ix { color: var(--mute); }
+.bb .tab:hover, .bb .tab[data-on='1'] { background: #3a3a42; }
+.bb .tab[data-on='1'] .ix { color: var(--accent); }
+
+.bb .navlink { font-family: var(--mono); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--fg); }
+.bb .navlink:hover { color: var(--paper); }
+.bb .count { display: inline-block; margin-left: 6px; padding: 1px 4px; background: #2a2a30; color: var(--dim); font-size: 10px; }
+
+/* ── platinum.dev's own grammar (v3): underline tabs, the solid sign-in
+ * block, the quiet underline CTA, Doto readouts and the HUD label ──────── */
+.bb .doto { font-family: var(--font-unbounded), 'Unbounded', sans-serif; font-weight: 300; letter-spacing: -0.01em; text-transform: none; }
+.bb .ptabs { display: flex; align-items: stretch; height: 56px; }
+.bb .ptab {
+  display: inline-flex; align-items: center; justify-content: center; padding: 0 26px;
+  font-family: var(--mono); font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--mute); border-right: 1px solid var(--hair); border-bottom: 1px solid transparent;
+  transition: color .14s, border-color .14s; white-space: nowrap;
+}
+.bb .ptab:first-child { border-left: 1px solid var(--hair); }
+.bb .ptab:hover { color: var(--fg); }
+.bb .ptab[data-on='1'] { color: var(--paper); border-bottom-color: var(--paper); }
+.bb .cta-block {
+  display: inline-flex; align-items: center; gap: 14px; padding: 0 26px; height: 56px;
+  background: var(--paper); color: var(--ink); font-family: var(--mono); font-size: 11px;
+  letter-spacing: 0.22em; text-transform: uppercase; white-space: nowrap;
+}
+.bb .cta-quiet {
+  display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px;
+  color: var(--dim); border-bottom: 1px solid var(--hair-2); padding-bottom: 3px; transition: color .16s, border-color .16s;
+}
+.bb .cta-quiet:hover { color: var(--paper); border-color: var(--dim); }
+.bb .hud { font-family: var(--mono); font-size: 10px; letter-spacing: 0.22em; text-transform: uppercase; color: var(--dim); }
+.bb .h-mono { font-family: var(--display); font-weight: var(--display-wt); letter-spacing: var(--display-track); line-height: 1.06; color: var(--paper); font-feature-settings: var(--display-ff); }
+
+/* ── type pairings (the book's switcher sets data-type on .bb) ───────────
+ * geist  Geist display + Geist Mono UI — the recommended upgrade: a calm
+ *        grotesk for headlines, a mono that is quieter than JetBrains'.
+ * jbm    today's platinum.dev, tuned: JetBrains Mono Light, tighter
+ *        tracking and leading, contextual alternates off.
+ * plex   IBM Plex Sans Light + Plex Mono: engineering-manual warmth.
+ * tight  Inter Tight display + JetBrains Mono labels: the lab look.
+ * hybrid Geist display + IBM Plex Mono labels: Geist's calm, Plex's character. */
+.bb.book, .bb.book[data-type='geist'] {
+  --display: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+  --display-wt: 400; --display-track: -0.035em; --display-ff: 'ss01' 0;
+  --mono: var(--font-geist-mono), 'Geist Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book[data-type='jbm'] {
+  --display: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --display-wt: 300; --display-track: -0.045em; --display-ff: 'calt' 0;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book[data-type='hybrid'] {
+  --display: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+  --display-wt: 400; --display-track: -0.035em; --display-ff: normal;
+  --mono: var(--font-plex-mono), 'IBM Plex Mono', ui-monospace, monospace;
+  --sans: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book[data-type='plex'] {
+  --display: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+  --display-wt: 300; --display-track: -0.02em; --display-ff: normal;
+  --mono: var(--font-plex-mono), 'IBM Plex Mono', ui-monospace, monospace;
+  --sans: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+}
+.bb.book[data-type='tight'] {
+  --display: var(--font-inter-tight), 'Inter Tight', ui-sans-serif, sans-serif;
+  --display-wt: 400; --display-track: -0.035em; --display-ff: normal;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book .mono, .bb.book .hud, .bb.book .label, .bb.book .meta, .bb.book .tag, .bb.book .btn, .bb.book .ptab, .bb.book .cta-block, .bb.book .cta-quiet, .bb.book .code { font-feature-settings: 'calt' 0, 'zero' 1; }
+
+/* ── buttons ─────────────────────────────────────────────────────────── */
+.bb .btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 9px;
+  font-family: var(--mono); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase;
+  border: 1px solid transparent; cursor: pointer; white-space: nowrap; transition: background .15s, border-color .15s, color .15s;
+}
+.bb .btn-solid { background: var(--paper); color: var(--ink); }
+.bb .btn-solid:hover { background: #fff; }
+.bb .btn-ghost { background: #1d1d22; color: var(--fg); border-color: #2d2d33; }
+.bb .btn-ghost:hover { border-color: var(--hair-2); background: #24242a; }
+.bb .btn-line { background: transparent; color: var(--fg); border-color: var(--hair-2); }
+.bb .btn-line:hover { border-color: var(--dim); }
+.bb .btn-accent { background: var(--accent); color: var(--ink); }
+.bb .chev { font-size: 10px; transform: translateY(-0.5px); }
+
+/* ── tags, chips, meta ───────────────────────────────────────────────── */
+.bb .tag {
+  display: inline-block; padding: 3px 6px; background: #26262c; color: var(--dim);
+  font-family: var(--mono); font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.bb .tag-accent { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.bb .meta { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--dim); }
+
+/* ── hairline frames + plates ────────────────────────────────────────── */
+.bb .frame { border: 1px solid var(--hair); }
+.bb .frame-t { border-top: 1px solid var(--hair); }
+.bb .frame-b { border-bottom: 1px solid var(--hair); }
+.bb .frame-l { border-left: 1px solid var(--hair); }
+.bb .frame-r { border-right: 1px solid var(--hair); }
+/* hairline cell grid: borders live on the cells, so an unfilled last row
+ * stays ink instead of showing a grey gap colour */
+.bb .cells { display: grid; border-top: 1px solid var(--hair); border-left: 1px solid var(--hair); }
+.bb .cells > * { background: var(--ink); border-right: 1px solid var(--hair); border-bottom: 1px solid var(--hair); min-width: 0; }
+.bb .fig {
+  position: absolute; top: 10px; left: 12px; z-index: 2;
+  font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--mute);
+}
+.bb .plate { position: relative; overflow: hidden; background: var(--ink); }
+.bb .plate canvas { position: absolute; inset: 0; }
+.bb .corner-tick { position: absolute; width: 10px; height: 10px; border-color: var(--dim); border-style: solid; z-index: 2; }
+.bb .corner-tick.tl { top: 8px; left: 8px; border-width: 1px 0 0 1px; }
+.bb .corner-tick.tr { top: 8px; right: 8px; border-width: 1px 1px 0 0; }
+.bb .corner-tick.bl { bottom: 8px; left: 8px; border-width: 0 0 1px 1px; }
+.bb .corner-tick.br { bottom: 8px; right: 8px; border-width: 0 1px 1px 0; }
+
+.bb .card { background: var(--ink-2); border: 1px solid var(--hair); transition: border-color .15s; }
+.bb .card:hover { border-color: var(--hair-2); }
+
+.bb .code {
+  font-family: var(--mono); font-size: 13px; color: var(--dim);
+}
+.bb .code .p { color: var(--phosphor); }
+
+/* ── section rhythm ──────────────────────────────────────────────────── */
+.bb .wrap { max-width: 1400px; margin: 0 auto; padding: 0 16px; }
+@media (min-width: 720px) { .bb .wrap { padding: 0 40px; } }
+.bb .sect-head { display: flex; align-items: baseline; gap: 18px; padding: 14px 0; border-bottom: 1px solid var(--hair); }
+.bb .sect-head .n { font-family: var(--mono); font-size: 11px; color: var(--accent); }
+
+/* dotted-type footer slogan */
+.bb .dot-type {
+  font-family: var(--mono); font-weight: 600; line-height: 0.95; letter-spacing: -0.02em;
+  color: transparent;
+  background-image: radial-gradient(circle, #4a4a52 1.1px, transparent 1.3px);
+  background-size: 5px 5px;
+  -webkit-background-clip: text; background-clip: text;
+}
+
+/* swatches */
+.bb .swatch { height: 96px; border-bottom: 1px solid var(--hair); }
+
+/* scroll-snapped rails on small screens */
+.bb .rail { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(260px, 1fr); overflow-x: auto; gap: 1px; }
+
+/* light surfaces: Supply */
+.bb-paper {
+  --ink: #fbfbfa; --ink-2: #f3f3f1; --hair: #e3e3df; --hair-2: #cfcfca;
+  --mute: #8a8a85; --dim: #55554f; --fg: #141414; --paper: #0b0b0d;
+  background: #fbfbfa; color: #141414;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bb * { transition: none !important; animation: none !important; }
+}

@@ -1,0 +1,105 @@
+/* Ground Control — a light, Swiss-grid standards manual. Scoped to .gc. */
+
+.gc {
+  --paper: #f3f1ec;
+  --paper-2: #e9e6df;
+  --card: #fbfaf7;
+  --ink: #131313;
+  --ink-2: #3b3b39;
+  --mute: #8a8780;
+  --rule: rgba(19, 19, 19, 0.14);
+  --rule-2: rgba(19, 19, 19, 0.32);
+  --signal: #ff4d17;
+  --mission: #1d47ff;
+  --caution: #ffc400;
+  --grotesk: var(--gc-grotesk), 'Space Grotesk', system-ui, sans-serif;
+  --mono: var(--gc-mono), 'Space Mono', ui-monospace, monospace;
+  --wide: var(--gc-wide), 'Syncopate', sans-serif;
+
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--grotesk);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+  overflow-x: clip;
+}
+.gc *, .gc *::before, .gc *::after { box-sizing: border-box; border-radius: 0; }
+.gc a { color: inherit; text-decoration: none; }
+.gc ::selection { background: var(--signal); color: var(--paper); }
+
+.gc .wrap { max-width: 1360px; margin: 0 auto; padding: 0 16px; }
+@media (min-width: 760px) { .gc .wrap { padding: 0 40px; } }
+
+.gc .mono { font-family: var(--mono); }
+.gc .wide { font-family: var(--wide); }
+.gc .k { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
+.gc .k-mute { color: var(--mute); }
+.gc .h { font-weight: 500; letter-spacing: -0.035em; line-height: 0.98; margin: 0; }
+.gc .lede { font-size: 18px; line-height: 1.5; color: var(--ink-2); max-width: 36em; margin: 0; }
+
+/* the manual page: numbered section with a heavy rule */
+.gc .sheet { padding: 88px 0 0; }
+.gc .sheet-head {
+  display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; gap: 16px; align-items: baseline;
+  border-top: 3px solid var(--ink); padding-top: 12px; margin-bottom: 44px;
+}
+.gc .sheet-head .n { font-family: var(--mono); font-size: 13px; font-weight: 700; }
+.gc .sheet-head .t { font-family: var(--mono); font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; }
+@media (max-width: 640px) { .gc .sheet-head { grid-template-columns: 54px minmax(0, 1fr); } .gc .sheet-head .r { display: none; } }
+
+/* swiss grid of cells with hairline rules */
+.gc .grid { display: grid; border-top: 1px solid var(--rule-2); border-left: 1px solid var(--rule-2); }
+.gc .grid > * { border-right: 1px solid var(--rule-2); border-bottom: 1px solid var(--rule-2); min-width: 0; background: var(--card); }
+.gc .cap { display: flex; justify-content: space-between; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--rule-2); font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); }
+
+.gc .btn {
+  display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px;
+  font-family: var(--mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em;
+  border: 1.5px solid var(--ink); white-space: nowrap;
+}
+.gc .btn-ink { background: var(--ink); color: var(--paper); }
+.gc .btn-signal { background: var(--signal); border-color: var(--signal); color: var(--ink); }
+
+.gc .chip { display: inline-block; font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; padding: 3px 7px; border: 1px solid var(--ink); }
+
+.gc svg text { font-family: var(--mono); }
+.gc .svg-wide { font-family: var(--wide); }
+.gc .svg-grotesk { font-family: var(--grotesk); }
+
+@media (prefers-reduced-motion: reduce) { .gc * { animation: none !important; transition: none !important; } }
+
+/* ── shared skeleton, Ground Control skin: ink chrome around a paper document ── */
+.gc .gc-bar {
+  height: 34px; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 0 16px;
+  background: var(--ink); color: var(--paper); font-family: var(--mono); font-size: 12px; border-bottom: 1px solid #ffffff22;
+}
+.gc .gc-head { position: sticky; top: 0; z-index: 40; background: var(--ink); color: var(--paper); }
+.gc .gc-head-row { display: flex; align-items: center; gap: 24px; height: 60px; }
+.gc .gc-tab {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 26px; min-width: 122px; height: 30px; padding: 0 9px;
+  background: #2b2b29; color: var(--paper); font-family: var(--mono); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase;
+}
+.gc .gc-tab .ix { color: #8f8c84; }
+.gc .gc-tab:hover, .gc .gc-tab[data-on='1'] { background: #3a3a37; }
+.gc .gc-tab[data-on='1'] .ix, .gc .gc-tab:hover .ix { color: var(--signal); }
+.gc .gc-navlink { font-family: var(--mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #d8d5cd; }
+.gc .gc-navlink:hover { color: var(--paper); }
+.gc .gc-hbtn {
+  display: inline-flex; align-items: center; height: 30px; padding: 0 11px; border: 1px solid #ffffff3a; color: var(--paper);
+  font-family: var(--mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; background: transparent; cursor: pointer; white-space: nowrap;
+}
+.gc .gc-hbtn-signal { background: var(--signal); border-color: var(--signal); color: var(--ink); }
+.gc .gc-foot { background: var(--ink); color: var(--paper); margin-top: 120px; }
+.gc .gc-foot-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 48px; padding-top: 80px; padding-bottom: 48px; }
+.gc .gc-foot-cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; align-content: start; }
+.gc .gc-only-lg { display: none !important; }
+@media (min-width: 1180px) { .gc .gc-only-lg { display: flex !important; } .gc .gc-hide-lg { display: none !important; } }
+@media (max-width: 600px) { .gc .gc-hide-sm { display: none !important; } }
+@media (max-width: 420px) { .gc .gc-hide-xs { display: none !important; } }
+@media (max-width: 900px) { .gc .gc-foot-grid { grid-template-columns: 1fr; } .gc .gc-foot-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* full-bleed band: banner + visual per product, like the shared skeleton */
+.gc .band { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); border: 1.5px solid var(--ink); background: var(--card); }
+.gc .band > :first-child { padding: clamp(22px, 3.4vw, 44px); border-right: 1.5px solid var(--ink); display: flex; flex-direction: column; gap: 18px; }
+.gc .band > :last-child { background: var(--paper); display: grid; align-items: center; padding: clamp(12px, 2vw, 28px); min-width: 0; }
+@media (max-width: 900px) { .gc .band { grid-template-columns: 1fr; } .gc .band > :first-child { border-right: 0; border-bottom: 1.5px solid var(--ink); } }

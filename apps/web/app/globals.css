@@ -1173,3 +1173,45 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-light .billing-amount:hover { border-color: #71717a; }
 .pt-light .billing-amount[aria-pressed="true"] { border-color: #52525b; background: #f4f4f5; }
 .pt-light .billing-checkout:not(:disabled) { color: #18181b; border-color: #71717a; }
+
+/* ── Logo + type tweaks (evaluation, 2026-10-22) ─────────────────────────
+ * <Wordmark> without a pinned face renders every logo face; these rules show
+ * the one picked in the Tweaks panel (html[data-tw-logo], default Unbounded)
+ * The mark is always the plain square.
+ * html[data-tw-font] swaps the site's and the brand book's type pairing. */
+.wm-auto { display: inline-flex; align-items: center; }
+.wm-auto > .wm-v { display: none; }
+html[data-tw-logo='syncopate'] .wm-auto > .wm-v-syncopate,
+html[data-tw-logo='drawn'] .wm-auto > .wm-v-drawn,
+html[data-tw-logo='jbm'] .wm-auto > .wm-v-jbm,
+html:not([data-tw-logo]) .wm-auto > .wm-v-unbounded,
+html[data-tw-logo='unbounded'] .wm-auto > .wm-v-unbounded,
+html[data-tw-logo='michroma'] .wm-auto > .wm-v-michroma { display: inline-flex; }
+html[data-tw-font='jbm'] .landing-root.pt-site, html[data-tw-font='jbm'] .bb.book {
+  --geist: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --font-geist: var(--font-jetbrains);
+  --font-mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --display: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --sans: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --display-wt: 400; --display-track: -0.04em;
+}
+html[data-tw-font='inter'] .landing-root.pt-site, html[data-tw-font='inter'] .bb.book {
+  --geist: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+  --font-geist: var(--font-inter);
+  --font-mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --display: var(--font-inter), Inter, ui-sans-serif, sans-serif;
+  --sans: var(--font-inter), Inter, ui-sans-serif, sans-serif;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+}
+html[data-tw-font='plex'] .landing-root.pt-site, html[data-tw-font='plex'] .bb.book {
+  --geist: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+  --font-geist: var(--font-plex-sans);
+  --display: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+  --sans: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+  --display-wt: 300; --display-track: -0.02em;
+}
+html[data-tw-font='geist-mono'] .landing-root.pt-site, html[data-tw-font='geist-mono'] .bb.book {
+  --font-mono: var(--font-geist-mono), 'Geist Mono', ui-monospace, monospace;
+  --mono: var(--font-geist-mono), 'Geist Mono', ui-monospace, monospace;
+}

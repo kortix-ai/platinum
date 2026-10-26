@@ -1,6 +1,8 @@
 import { source } from '@/lib/source';
 import { notFound } from 'next/navigation';
 import { ImageResponse } from 'next/og';
+import { markPathAt } from '@/app/brand/_kit/wordmark-geometry.mjs';
+import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from '@/app/brand/_kit/syncopate-wordmark.mjs';
 
 // Branded per-page Open Graph image (1200x630). One handler serves every docs
 // page — guides and the OpenAPI-derived /docs/api/* virtual pages alike —
@@ -49,29 +51,14 @@ export async function GET(
           backgroundImage: `radial-gradient(900px 500px at 8% -10%, rgba(167,139,250,0.16), transparent 60%)`,
         }}
       >
-        {/* Wordmark row */}
+        {/* Wordmark row: the brand lockup (face-centred mark + outlined Syncopate) */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '18px' }}>
-          <div
-            style={{
-              display: 'flex',
-              width: '20px',
-              height: '20px',
-              borderRadius: '20px',
-              backgroundColor: ACCENT,
-              boxShadow: `0 0 24px ${ACCENT}`,
-            }}
-          />
-          <div
-            style={{
-              display: 'flex',
-              fontSize: '30px',
-              fontWeight: 700,
-              letterSpacing: '10px',
-              color: TITLE,
-            }}
-          >
-            PLATINUM
-          </div>
+          <svg width="44" height="44" viewBox="0 0 24 24">
+            <path d={markPathAt(0, 0, 24)} fill={TITLE} fillRule="evenodd" />
+          </svg>
+          <svg width={(30 * SYNC_WIDTH) / SYNC_CAP} height="30" viewBox={`0 0 ${SYNC_WIDTH} ${SYNC_CAP}`} style={{ marginLeft: '10px' }}>
+            <path d={SYNC_PATH} fill={TITLE} />
+          </svg>
           <div
             style={{
               display: 'flex',

@@ -1,0 +1,92 @@
+/* Phosphor — the board's own tokens. Tube black, glass, graticule, and one
+ * phosphor per artifact (set as --c on the artifact). Scoped under .ph. */
+
+.ph {
+  --tube: #050706;
+  --glass: #0a0e0c;
+  --grat: #15201a;
+  --grat-2: #22312a;
+  --dim: #6f8a7c;
+  --text: #cfe8da;
+  --hot: #f2fff7;
+  --green: #4dff88;
+  --amber: #ffb02e;
+  --ice: #9fe8ff;
+  --c: var(--green);
+  --display: var(--font-sixtyfour), ui-monospace, monospace;
+  --mono: var(--font-plex), ui-monospace, Menlo, monospace;
+  --pix: var(--font-silk), ui-monospace, monospace;
+
+  background: var(--tube);
+  color: var(--text);
+  font-family: var(--mono);
+  min-height: 100vh;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+.ph *, .ph *::before, .ph *::after { box-sizing: border-box; border-radius: 0; }
+.ph a { color: inherit; text-decoration: none; }
+.ph ::selection { background: var(--c); color: var(--tube); }
+
+.ph .wrap { max-width: 1360px; margin: 0 auto; padding: 0 16px; }
+@media (min-width: 760px) { .ph .wrap { padding: 0 40px; } }
+
+/* type roles */
+.ph .disp { font-family: var(--display); font-weight: 400; text-transform: uppercase; letter-spacing: 0; line-height: 1.05; }
+.ph .pix { font-family: var(--pix); text-transform: uppercase; font-size: 10px; letter-spacing: 0.06em; }
+.ph .lbl { font-family: var(--mono); font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }
+.ph .lede { font-size: 16px; line-height: 1.6; color: color-mix(in srgb, var(--text) 78%, transparent); max-width: 36em; }
+.ph .glow { color: var(--c); text-shadow: 0 0 6px color-mix(in srgb, var(--c) 70%, transparent), 0 0 22px color-mix(in srgb, var(--c) 35%, transparent); }
+.ph .hot { color: var(--hot); text-shadow: 0 0 8px color-mix(in srgb, var(--c) 80%, transparent); }
+
+/* slides */
+.ph .slide { padding: 88px 0 24px; scroll-margin-top: 48px; }
+.ph .slide-head { display: flex; align-items: baseline; gap: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--grat-2); margin-bottom: 36px; }
+.ph .slide-head .n { font-family: var(--pix); color: var(--c); font-size: 11px; }
+.ph .slide-head h2 { margin: 0; font-family: var(--mono); font-weight: 400; font-size: 12px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--text); }
+.ph .slide-head .r { margin-left: auto; }
+.ph .title { font-family: var(--mono); font-weight: 300; font-size: clamp(26px, 3.2vw, 40px); line-height: 1.15; letter-spacing: -0.02em; color: var(--hot); margin: 0 0 14px; max-width: 26em; }
+.ph .title .soft { color: var(--dim); }
+
+/* the CRT glass: scanlines + vignette over any canvas */
+.ph .crt { position: relative; overflow: hidden; background: var(--tube); }
+.ph .crt::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 3;
+  background:
+    repeating-linear-gradient(180deg, rgba(0,0,0,0) 0 2px, rgba(0,0,0,.26) 2px 3px),
+    radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,.55) 100%);
+}
+.ph .crt canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.ph .bloom { filter: drop-shadow(0 0 3px color-mix(in srgb, var(--c) 70%, transparent)) drop-shadow(0 0 12px color-mix(in srgb, var(--c) 28%, transparent)); }
+
+/* grids */
+.ph .grid { display: grid; gap: 1px; background: var(--grat-2); border: 1px solid var(--grat-2); }
+.ph .grid > * { background: var(--tube); min-width: 0; }
+.ph .cell-pad { padding: 20px; }
+
+/* split-flap */
+.ph .flap { display: inline-flex; gap: 3px; }
+.ph .flap span {
+  display: inline-grid; place-items: center; width: 1.05em; height: 1.45em;
+  background: linear-gradient(180deg, #0f1612 0 49%, #070a08 49% 51%, #0c120f 51%);
+  border: 1px solid #1b2620; color: var(--c); font-family: var(--display); font-size: inherit; line-height: 1;
+  text-shadow: 0 0 6px color-mix(in srgb, var(--c) 60%, transparent);
+}
+
+/* browser frame */
+.ph .browser { border: 1px solid var(--grat-2); background: var(--glass); }
+.ph .browser-bar { display: flex; align-items: center; gap: 12px; height: 34px; padding: 0 12px; border-bottom: 1px solid var(--grat-2); }
+.ph .browser-bar i { width: 9px; height: 9px; background: var(--grat-2); display: inline-block; }
+.ph .browser-bar .url { flex: 1; max-width: 420px; margin: 0 auto; height: 20px; display: grid; place-items: center; font-size: 11px; color: var(--dim); background: var(--tube); border: 1px solid var(--grat); }
+
+.ph .btn { display: inline-flex; align-items: center; gap: 10px; height: 34px; padding: 0 14px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; border: 1px solid var(--c); color: var(--c); background: transparent; }
+.ph .btn-fill { background: var(--c); color: var(--tube); }
+
+.ph .blink { animation: ph-blink 1.06s steps(1) infinite; }
+@keyframes ph-blink { 50% { opacity: 0; } }
+
+.ph .swatch { height: 110px; position: relative; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ph .blink { animation: none; }
+}
