@@ -29,8 +29,12 @@ import (
 //
 //   - node: every epoch overlay (and bitmap) holding a block dirtied since
 //     the last flush is fdatasynced, and state.json too when its epochs
-//     changed. Survives a vold or host-agent crash and a host reboot, not a
-//     host loss.
+//     changed. That makes the overlay survive a power loss or kernel crash,
+//     but nothing uses it yet: Recover still discards an open mount's state
+//     from an earlier boot (the volume is its last commit), and a vold or
+//     host-agent crash keeps the page cache without any fsync. Until Recover
+//     adopts a flushed overlay, node costs the fsyncs and buys nothing over
+//     commit.
 //   - peer: node, and every block dirtied since the last flush is put on the
 //     regional L2 the way a fast ack puts a commit's blocks (pinned for
 //     fastAckPinFor), then a flush manifest {generation, epoch, block->sha}
@@ -452,6 +456,26 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 	}
 	f.seq, f.prev = mf.Seq, head
 	return nil
+}
+
+// dropFlushHead removes the mount's flush head when it is retired: its
+// generation is settled (or can never land), so nothing will rebuild from
+// the chain, and the file would otherwise stay in flushmf/ for good. Only a
+// mount that wrote a head removes it: a kept view retired beside a new mount
+// of the same generation must not delete that mount's head.
+func (m *Mount) dropFlushHead() {
+	f := m.fdur.Load()
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prev == "" {
+		return
+	}
+	if err := os.Remove(m.d.flushHeadPath(m.st.MountID, m.st.Generation)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[vold] %s drop flush head: %v", m.key(), err)
+	}
 }
 
 func (m *Mount) putManifestObject(ctx context.Context, mf *FlushManifest) (string, error) {

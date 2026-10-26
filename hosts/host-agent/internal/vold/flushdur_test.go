@@ -535,3 +535,82 @@ func BenchmarkFlushLatency(b *testing.B) {
 		}
 	}
 }
+
+// A retired mount removes the flush head it wrote; one that never wrote a
+// head (a kept view, always commit) leaves the head of the same generation
+// alone.
+func TestFlushHeadDroppedOnRetire(t *testing.T) {
+	const size = 4 * BlockSize
+	m, _, _ := newDurMount(t, size, DurabilityPeer)
+	q := newFakeQueue(m)
+	q.write(0, bytes.Repeat([]byte{8}, UnitSize))
+	if rc := q.flush(); rc != 0 {
+		t.Fatal(rc)
+	}
+	p := m.d.flushHeadPath(m.st.MountID, m.st.Generation)
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("no head after a peer flush: %v", err)
+	}
+	view := &Mount{d: m.d, st: mountState{MountID: m.st.MountID, Generation: m.st.Generation, LocalWrites: true}}
+	view.dropFlushHead()
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("a mount that wrote no head removed the generation's: %v", err)
+	}
+	q.wait()
+	m.d.retire(m)
+	if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the head outlived its retired mount: %v", err)
+	}
+}
+
+// Epochs switch and commit while a flush runs and writes land: the flush
+// that follows, with nothing in flight, rebuilds (over the newest commit) to
+// the device byte for byte. A flush that read its blocks through a layer set
+// pinned before it took them would read a write of the new epoch from the
+// old one, consume its bit, and leave the next flush without it.
+func TestFlushPeerEpochSwitchDuringFlush(t *testing.T) {
+	const size = 16 * BlockSize
+	m, l2, _ := newDurMount(t, size, DurabilityPeer)
+	l2.delay = 200 * time.Microsecond
+	q := newFakeQueue(m)
+	base, baseEpoch := EmptyImage(size), 0
+	rng := rand.New(rand.NewSource(5))
+	for i := 0; i < 40; i++ {
+		// One untouched-after block per round, so a lost bit stays lost.
+		var writes []<-chan int32
+		for k := 0; k < 6; k++ {
+			p := make([]byte, UnitSize)
+			rng.Read(p)
+			writes = append(writes, q.submit(ublk.OpWrite, 0, int64(rng.Intn(16))*BlockSize+int64(rng.Intn(4))*UnitSize, p, len(p)))
+		}
+		rc := q.submit(ublk.OpFlush, 0, 0, nil, 0)
+		for k := 0; k < 6; k++ {
+			p := make([]byte, UnitSize)
+			rng.Read(p)
+			writes = append(writes, q.submit(ublk.OpWrite, 0, int64(rng.Intn(16))*BlockSize+int64(rng.Intn(4))*UnitSize, p, len(p)))
+		}
+		time.Sleep(time.Duration(rng.Intn(800)) * time.Microsecond)
+		if _, err := m.switchEpoch(false); err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range writes {
+			if v := <-w; v < 0 {
+				t.Fatalf("round %d: write %d", i, v)
+			}
+		}
+		if v := <-rc; v != 0 {
+			t.Fatalf("round %d: flush %d", i, v)
+		}
+		if rng.Intn(3) == 0 && m.oldestFrozen() != nil {
+			baseEpoch = committedEpoch(t, m)
+			base = m.ls.Load().base
+		}
+		if v := q.flush(); v != 0 {
+			t.Fatalf("round %d: flush %d", i, v)
+		}
+		if got := rebuilt(t, m, l2, base, baseEpoch, false); !bytes.Equal(got, deviceImage(t, m)) {
+			t.Fatalf("round %d: rebuilt over the commit of epoch %d differs from the device", i, baseEpoch)
+		}
+	}
+	q.wait()
+}

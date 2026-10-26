@@ -2332,6 +2332,7 @@ func (d *Daemon) retire(m *Mount) {
 
 func (d *Daemon) retireOnce(m *Mount) {
 	m.stashAdopt()
+	m.dropFlushHead()
 	d.mu.Lock()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())

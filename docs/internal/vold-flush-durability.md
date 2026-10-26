@@ -6,8 +6,8 @@ for. It is off by default: every mount is `commit`, exactly as before.
 | Level | A flush returns after | Survives |
 |---|---|---|
 | `commit` (default) | nothing: it schedules a commit | host loss only for committed data (RPO = commit cadence) |
-| `node` | the epoch overlays and bitmaps holding blocks dirtied since the last flush are fdatasynced, and `state.json` when its epochs changed | vold or host-agent crash, host reboot |
-| `peer` | `node`, plus those blocks and a flush manifest are on the regional L2 (S3 when there is no L2 or it fails) | host loss, for flushed data |
+| `node` | the epoch overlays and bitmaps holding blocks dirtied since the last flush are fdatasynced, and `state.json` when its epochs changed | nothing more than `commit` yet: `Recover` still discards an open mount's state from an earlier boot, and a vold crash keeps the page cache anyway |
+| `peer` | `node`, plus those blocks and a flush manifest are on the regional L2 (S3 when there is no L2 or it fails) | host loss, for flushed data, once something replays the manifests (S2, not built) |
 
 Code: `hosts/host-agent/internal/vold/flushdur.go`. Tests:
 `flushdur_test.go`, `flushgolden_test.go`.
@@ -72,5 +72,13 @@ from epoch E) plus the manifests with `epoch > E`, oldest first
   or replay them after a host loss (S2).
 - Flush blocks are pinned on the L2 for one hour and never unpinned early.
   If commits stall longer, the copies can be evicted.
+- A flush that cannot reach the L2 or S3 within `PT_VOL_FLUSH_TIMEOUT_MS`
+  fails with EIO. `commit` never fails a flush; under `node` and `peer` an
+  ext4 or xfs guest treats a failed flush as a journal error and may remount
+  read-only. A commit freeze (held for 10 s) also waits on its own durable
+  flush, so a slow L2 can make the freeze fail and the commit retry.
+- `<data>/flushmf/<mount>.g<gen>.json` is removed when the mount is retired.
+  A mount lost to a host reboot keeps its head file (the only local pointer
+  to its chain) until S2 consumes it.
 - The ublk device does not advertise FUA. The guest's FUA writes arrive as a
   write followed by a FLUSH, which works but costs a second request.
