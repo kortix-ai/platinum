@@ -17,6 +17,16 @@ a name here first, then in every consumer.
 
 ## Goal
 
+**A 100% volume-based computer.** All state lives in volumes (the home: who
+you are; the machine: what is installed; the workspace: your code); a box is
+only CPU and RAM attached to them. Compute is therefore stateless and
+disposable, and it scales with the agents' demand: 1 box or 30, started,
+forked, resized and stopped freely, all of them the same computer. Every agent
+knows it runs on such a distributed computer (the `ptxp` skill and the live
+box context), where things run, what is shared and what is local, and when to
+use more compute.
+
+
 A developer moves 100% of their development to the cloud in one step and keeps
 working without noticing the switch: same agents and logins, same files, same
 terminal feel, `localhost` links that work, and access to their own computer
@@ -493,13 +503,14 @@ files and keys with their class (`dev`, `staging`, `prod`), never values.
 
 ## Autopilot
 
-v1.1: none of this is built yet (`ptxp new`, `ptxp autopilot off` and
-`ptxp.toml`'s autopilot keys included; its `[box]` size default is v1). Defaults (all configurable in
+v1.1: the new-window choice and `ptxp new` are built (below); the rest of
+this table is not yet (`ptxp autopilot off` and `ptxp.toml`'s other
+autopilot keys included; its `[box]` size default is v1). Defaults (all configurable in
 `~/.config/platinum/ptxp.toml`, `ptxp autopilot off`):
 
 | Situation | What PTXP does |
 |---|---|
-| New terminal window | opens on `main` (a new tab session). When `main`'s CPU or memory pressure is sustained (PSI over a threshold for 60 s) or the user asks (`ptxp new`), the window opens on a fresh box `main-N` forked from the reference |
+| New terminal window | opens on `main` (a new tab session). When `main` is busy it first asks whether to open on another box or a fresh `main-N` from the reference (below); `ptxp new` does it on request |
 | Load rises on a box | grows it: live (hotplug) when the platform supports it; otherwise only when no interactive session is attached, else suggests `ptxp scale` / opens new windows on a fresh box |
 | Load falls | shrinks back to the box's floor size (live only; never restarts a box to shrink) |
 | Extra box idle (no session, no process using CPU) for 20 min | stops it (its disk and the home are saved); `main` follows the platform's auto-stop |
@@ -509,6 +520,57 @@ v1.1: none of this is built yet (`ptxp new`, `ptxp autopilot off` and
 Decisions are made by the link daemon on the computer (it already holds a
 channel to each box) from the box's `/proc/pressure` and load, never by
 polling the API in a loop; every decision is a metrics event.
+
+**A new window: the box or a new one (built).** The hook's `ptxp attach
+--from-hook` starts one exec on the box (`/proc/loadavg`, `/proc/pressure/{cpu,memory}`
+`some avg10`, `MemAvailable`, the live `tab-*` holders) in the same instant
+as its WebSocket connect, and holds the open connection, before the session
+starts, only until that reading is in (at most 0.7 s from the start; a late
+probe uses the box's last reading if it is under 60 s old, else the window
+opens on the box). Measured on a calm 2-vCPU box from Belgrade, 16
+interleaved windows each: p50 318 ms before, 316.5 ms after (the probe,
+~105 ms, finishes under the connect). `new-window` in `ptxp.toml`
+(`ptxp config set new-window ask|auto|main`, default `auto`):
+
+| Policy | Asks |
+|---|---|
+| `main` | never (no probe) |
+| `auto` | only when the box is busy: load average (1 min) per CPU > 0.85, CPU PSI `some avg10` > 25, memory PSI `some avg10` > 10, MemAvailable < 15 %, or ≥ 6 sessions open |
+| `ask` | every new window (the other boxes are listed while the probe runs) |
+
+Sustained, not a spike: the load average is a minute and avg10 ten seconds,
+so a `cargo check` flicker never moves a window; a build or a test suite
+that saturates the box does (live: two `yes` per CPU on 2 vCPU put CPU PSI
+avg10 at 88 within 20 s; one per CPU takes ~2 min to pass load 0.85 and
+leaves PSI near 0, which is why both count). The question is one line in
+the window, `? main is busy · cpu 92% · mem 81% · 5 sessions — open this
+window on a new box? [Y/n]`; other boxes on the same home come first by
+number, running ones probed (`1 main-2 (idle) · 2 main-3 (asleep) · Y new
+· n main`). One key answers; Enter or 10 s without an answer take the
+default (new when busy, the box when `ask` asked on a calm one); Ctrl-C
+leaves the window local. Keys typed before the question are the shell's,
+never an answer. The answer holds for that window only. Never asked without
+a terminal or with `--no-input` (the window opens on the box). "New" runs
+`ptxp new --from <box>` in the window and attaches there; a number attaches
+to that box (woken if asleep). Each window records `window.choice`: the
+reading (cpus, load1, load per CPU, PSI, MemAvailable %, sessions, its
+source), the policy, whether it asked, how it was answered and in how long,
+what the gate cost the window (`held_ms`), and the choice (`main`, `new`,
+`box`, `cancel`).
+
+**`ptxp new [--from <box>] [--name <n>] [--no-attach]`**: the next free
+`<box>-N` (from 1; `--from` defaults to the current box, else `main`) from
+the saved machine's `ref` when one is saved, else a fork of the box (its
+disk committed), on the same home, set up, then this terminal on it. The
+run rate (`1 × 2 cpu · 4 GB ≈ $0.11/h while running · spend limit …`) is
+read while it boots (at most 2.5 s; slower reads price at the list rates).
+Live, a fork of a 2c/4g box: 7.5 s to a running box (list 0.2 s, fork and
+boot 3.9 s, setup 0.9 s, the rest the run-rate read before it ran
+concurrently), 8.2 s to the prompt; from the hook's question with Enter,
+18 s while the run-rate read still blocked (12 s, the usage read timing out). `box.new` records
+the phases. `ptxp fork` with no names forks the current box into the next
+free `<box>-N`; `ptxp fork <to>` forks the current box (main on the
+computer) into `<to>`.
 
 ## The skill
 
@@ -589,7 +651,8 @@ per running hour, 8c/16g ≈ $0.43.
   `/v1/billing/volume-usage`; a member's tier and box cap from
   `/v1/auth/orgs/quota`. Every number comes from the API; with no usage yet to
   price from, the run rate says it uses the list rates above.
-- **Guard rails:** `ptxp scale N` shows `N × <size> ≈ $X/h while running ·
+- **Guard rails:** `ptxp new` (and a new window answered "new") prints
+  the same run-rate line for its one box while it boots. `ptxp scale N` shows `N × <size> ≈ $X/h while running ·
   spend limit $Y ($Z spent, <time> at this rate)` and asks before creating
   (`-y` skips the question); a spend limit set with `pt billing limits` is
   shown, a reached one (the org's or your own) creates nothing, a passed alert
@@ -856,7 +919,8 @@ are copied too: agent memory is part of the experience.
 | `ptxp` (a box exists) | status of your boxes, then "Open a terminal on main now?" |
 | `ptxp up [name]` | create or start a box |
 | `ptxp attach [name] [--tab id]` | terminal on the box, in the held session `tab-<id>`, starting in the box path of this directory |
-| `ptxp fork <from> <to>` / `scale <n>` | more boxes on the same home |
+| `ptxp fork [<from>] [<to>]` / `scale <n>` | more boxes on the same home (`fork` alone: the current box into the next free `<box>-N`) |
+| `ptxp new [--from <box>] [--name <n>]` | a new box for this terminal (the next free `<box>-N`, from the saved machine, else a fork), then attach |
 | `ptxp resize <name> --cpu --ram` | stop, resize, start (`--ram 16g`; a bare number up to 64 is GB) |
 | `ptxp usage` | what boxes cost: this period, per box and kind, the run rate, the month |
 | `ptxp move-secret` | one Keychain item or login-shell variable to the home volume |
@@ -880,7 +944,9 @@ under any marker a build used; with `ZDOTDIR` set it goes to
 `$ZDOTDIR/.zshrc` and a stale one in `~/.zshrc` is removed; for bash, an
 existing `~/.bash_profile` / `~/.bash_login` gets it too (never created). It skips: non-interactive shells, `PT_LOCAL=1`, SSH
 sessions, VS Code / Cursor / JetBrains terminals, tmux already inside, and
-Claude Code / Codex subshells.
+Claude Code / Codex subshells. A new window on a busy box asks first whether
+to open on another box or a new one (`new-window` policy, see Autopilot);
+on a calm box it opens exactly as fast as without the question.
 
 ## The terminal
 
