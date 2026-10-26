@@ -330,3 +330,20 @@ describe('attach', () => {
     expect(n).toBe(1);
   });
 });
+
+test('health() reads the verdict, and probe: false skips the gateway', async () => {
+  const seen: string[] = [];
+  const stuck = { volume_id: VOL.id, status: 'stuck', reason: 'mount_stuck_unmounting', reasons: [{ code: 'mount_stuck_unmounting', severity: 'stuck', message: 'm', since: null, age_seconds: 600 }] };
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+    const u = new URL(String(url));
+    seen.push(`${init?.method ?? 'GET'} ${u.pathname}${u.search}`);
+    return json(200, u.pathname.endsWith('/health') ? stuck : VOL);
+  }) as typeof fetch });
+  const vol = await dn.volumes.get('data');
+  const h = await vol.health();
+  expect(h.status).toBe('stuck');
+  expect(h.reasons[0]!.code).toBe('mount_stuck_unmounting');
+  expect(seen.at(-1)).toBe(`GET /v1/volumes/${VOL.id}/health`);
+  await vol.health({ probe: false });
+  expect(seen.at(-1)).toBe(`GET /v1/volumes/${VOL.id}/health?probe=false`);
+});

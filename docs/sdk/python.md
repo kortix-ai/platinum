@@ -240,6 +240,7 @@ print(r["commit_id"], r["overwritten"])
 | `restore(ref)` / `fork(name, at=None)` | make a version current again; start a new volume from one |
 | `subdir(path)` / `read_only()` | mount specs for `volumes=` and `attach` |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | live mounts, re-read, rename, delete |
+| `health(probe=True)` | why the volume is stuck: `status`, `reason`, `reasons` |
 
 | `sbx.volumes` | |
 |---|---|

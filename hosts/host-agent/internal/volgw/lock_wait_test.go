@@ -13,10 +13,10 @@ import (
 // again in front of the writers that are still there.
 func TestVolumeLockWaitIsBoundedAndCancellable(t *testing.T) {
 	g := &Gateway{}
-	release := g.lock("vol_a") // the merge
+	release := g.lock("vol_a", "merge") // the merge
 
 	t0 := time.Now()
-	_, err := g.lockCtx(context.Background(), "vol_a", 50*time.Millisecond)
+	_, err := g.lockCtx(context.Background(), "vol_a", "write", 50*time.Millisecond)
 	var ae *Error
 	if !errors.As(err, &ae) || ae.Status != 503 || ae.Extra["retryable"] != true || ae.Extra["reason"] != "volume_busy" {
 		t.Fatalf("bounded wait: %v, want a retryable 503 volume_busy", err)
@@ -27,7 +27,7 @@ func TestVolumeLockWaitIsBoundedAndCancellable(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { _, err := g.lockCtx(ctx, "vol_a", 0); done <- err }()
+	go func() { _, err := g.lockCtx(ctx, "vol_a", "write", 0); done <- err }()
 	time.Sleep(20 * time.Millisecond)
 	cancel()
 	select {
@@ -40,13 +40,13 @@ func TestVolumeLockWaitIsBoundedAndCancellable(t *testing.T) {
 	}
 
 	// Another volume is never in the way, and the lock is taken at once when free.
-	if unlock, err := g.lockCtx(context.Background(), "vol_b", time.Millisecond); err != nil {
+	if unlock, err := g.lockCtx(context.Background(), "vol_b", "write", time.Millisecond); err != nil {
 		t.Fatalf("other volume: %v", err)
 	} else {
 		unlock()
 	}
 	release()
-	unlock, err := g.lockCtx(context.Background(), "vol_a", time.Millisecond)
+	unlock, err := g.lockCtx(context.Background(), "vol_a", "write", time.Millisecond)
 	if err != nil {
 		t.Fatalf("free lock: %v", err)
 	}

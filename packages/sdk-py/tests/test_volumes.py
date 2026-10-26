@@ -351,3 +351,26 @@ def test_attach_takes_share():
     assert "share" not in bodies[-1]
     with pytest.raises(ValidationError):
         Sandbox(dn, "sbx_1").volumes.attach("/data", "data", share="cluster")
+
+
+def test_volume_health_reads_the_verdict():
+    seen = []
+    stuck = {"volume_id": VOL["id"], "status": "stuck", "reason": "gateway_lock_held",
+             "reasons": [{"code": "gateway_lock_held", "severity": "stuck", "message": "held", "since": None, "age_seconds": 300}]}
+
+    def h(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.url.path, dict(req.url.params)))
+        return httpx.Response(200, json=stuck if req.url.path.endswith("/health") else VOL)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    vol = dn.volumes.get("data")
+    assert vol.health()["reason"] == "gateway_lock_held"
+    assert seen[-1] == ("GET", f"/v1/volumes/{VOL['id']}/health", {})
+    vol.health(probe=False)
+    assert seen[-1][2] == {"probe": "false"}
+
+    async def run():
+        adn = AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+        avol = await adn.volumes.get("data")
+        return await avol.health(probe=False)
+    assert asyncio.run(run())["status"] == "stuck"
+    assert seen[-1][2] == {"probe": "false"}

@@ -368,6 +368,38 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
 
+## Find out why a volume is stuck
+
+`health()` says whether writes, commits, or detaches on a volume are waiting on something, and on what. It changes nothing.
+
+```ts
+const h = await vol.health();
+console.log(h.status, h.reason);        // "stuck" "gateway_lock_held"
+for (const r of h.reasons) console.log(r.code, r.message);
+```
+```python
+h = vol.health()
+print(h["status"], h["reason"])
+for r in h["reasons"]:
+    print(r["code"], r["message"])
+```
+```curl
+curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`status` is `ok`, `degraded` (something needs attention, writes still land), or `stuck` (something will not end by itself). `reasons` lists every finding, worst first. The answer also shows the volume's open uploads, its merge queue, and each mount's state, with `stale: true` on a mount that is behind commits it did not make.
+
+| `reason` | Severity | What it means |
+|---|---|---|
+| `gateway_lock_held` | stuck | One write, upload commit, or merge has held the volume for over 2 minutes; every other write waits behind it. |
+| `upload_intent_stale` | stuck | An upload never ended after it lapsed. |
+| `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
+| `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
+| `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
+| `mount_stale` | notice | A writable mount is behind the head. Pull it. |
+
+The key needs `volumes:read`.
+
 ## Use the dashboard
 
 The **Volumes** tab lists your volumes with their size, live mounts, and last commit. Open one to:

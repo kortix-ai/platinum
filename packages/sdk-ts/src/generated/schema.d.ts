@@ -612,6 +612,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/mounts": {
         parameters: {
             query?: never;
@@ -4196,6 +4212,86 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1VolumesVHealth: {
+        parameters: {
+            query?: {
+                probe?: boolean;
+            };
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        volume_id: string;
+                        /** @enum {string} */
+                        status: "ok" | "degraded" | "stuck";
+                        /** @description The code of the worst reason; null when ok. */
+                        reason: string | null;
+                        reasons: {
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            code: string;
+                            /** @enum {string} */
+                            severity: "stuck" | "degraded" | "notice";
+                            message: string;
+                            /** Format: date-time */
+                            since: string | null;
+                            age_seconds: number | null;
+                            ref?: {
+                                [key: string]: unknown;
+                            };
+                        }[];
+                        /** Format: date-time */
+                        checked_at: string;
+                        head: {
+                            [key: string]: unknown;
+                        };
+                        /** @description host_id, healthy, probe (ok|skipped|unsupported|unreachable), lock {source (gateway|inferred), held, holder, waiters}. */
+                        gateway: {
+                            [key: string]: unknown;
+                        };
+                        intents: {
+                            [key: string]: unknown;
+                        };
+                        merge_queue: {
+                            [key: string]: unknown;
+                        };
+                        mounts: {
+                            [key: string]: unknown;
+                        };
+                        pending_blocks: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

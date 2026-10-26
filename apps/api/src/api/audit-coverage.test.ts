@@ -123,6 +123,19 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
 };
 
+/** Reads that must stay reads: GET routes whose answer is a diagnosis, kept
+ *  free of audit rows (one per poll would bury the log, like the heartbeats
+ *  above) and of writes. Each names the modules that build its answer; the
+ *  test below fails if the handler starts auditing or any of them starts
+ *  writing (a drizzle insert/update/delete, or INSERT/UPDATE/DELETE SQL).
+ *  Keyed `file:GET:path`, like EXEMPT. */
+const READ_ONLY: Record<string, { reason: string; modules: string[] }> = {
+  'volumes.ts:GET:/:v/health': {
+    reason: 'why a volume is stuck (vol/health.ts): polled by clients that watch a volume; a diagnosis must not move what it diagnoses (no gateway reassignment, no intent or mount writes)',
+    modules: ['../vol/health.ts'],
+  },
+};
+
 /** The remaining gap. EMPTY as of 2026-07-30 — every mutating route in this
  *  directory now audits, or is listed above with the reason it does not need to.
  *
@@ -237,5 +250,46 @@ test('the private-repo token never reaches the audit log', () => {
   for (const h of handlers(src)) {
     const call = h.body.match(/await audit\(c,[\s\S]*?\}\);/g) ?? [];
     for (const c of call) expect(c).not.toContain('body.token');
+  }
+});
+
+/** One GET handler's call, paren-matched like handlers() above. */
+function getHandler(src: string, path: string): string | null {
+  const at = src.indexOf(`.get('${path}',`);
+  if (at < 0) return null;
+  const open = src.indexOf('(', at);
+  let depth = 0, i = open, str: string | null = null, esc = false;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (str) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === str) str = null;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); if (i < 0) break; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { str = ch; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) break;
+  }
+  return src.slice(open, i + 1);
+}
+
+/** Source with comments dropped: a comment saying "no INSERT" is not a write. */
+const code = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+
+test('read-only diagnoses stay read-only: no audit in the handler, no write in what builds the answer', () => {
+  for (const [key, { modules }] of Object.entries(READ_ONLY)) {
+    const [file, method, path] = key.split(':') as [string, string, string];
+    expect(method).toBe('GET');
+    const body = getHandler(readFileSync(join(DIR, file), 'utf8'), path);
+    expect(body, `${key} no longer exists: remove it from READ_ONLY`).not.toBeNull();
+    expect(/\b(audit|auditRaw|writeAudit)\s*\(/.test(body!), `${key} audits: a polled read must not`).toBe(false);
+    for (const m of modules) {
+      const src = code(readFileSync(join(DIR, m), 'utf8'));
+      expect(/\.(insert|update|delete)\s*\(/.test(src), `${m} calls a drizzle write`).toBe(false);
+      expect(/\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(src), `${m} runs write SQL`).toBe(false);
+      expect(/\bensureGateway\s*\(/.test(src), `${m} may reassign the gateway (ensureGateway writes)`).toBe(false);
+    }
   }
 });

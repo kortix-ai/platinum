@@ -48,6 +48,7 @@ import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
+import { volumeHealth } from '../vol/health';
 
 type Env = { Variables: { auth: AuthCtx } };
 
@@ -356,6 +357,15 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/mounts', wrap(async (c) => {
     const vol = await loadVolume(c);
     return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt))) });
+  }))
+
+  // Why a volume is stuck: its gateway lock, open intents, merge queue,
+  // mounts and fast-acked blocks, with a verdict (vol/health.ts). Read-only:
+  // it writes no row and audits nothing (a GET; audit-coverage.test.ts holds
+  // it to that). ?probe=false skips asking the gateway host.
+  .get('/:v/health', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json(await volumeHealth(vol, { probe: boolQ(c.req.query('probe'), true) }));
   }))
 
   // ── publish and wait: a handoff barrier between mounts ──

@@ -235,6 +235,7 @@ console.log(r.commit_id, r.overwritten);
 | `restore(ref)` / `fork(name, { at? })` | Make a version current again; start a new volume from one |
 | `subdir(path)` / `readOnly()` | Mount specs for `volumes` and `attach` |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
+| `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
 
 | `sbx.volumes` | |
 |---|---|

@@ -6268,6 +6268,169 @@
         }
       }
     },
+    "/v1/volumes/{v}/health": {
+      "get": {
+        "operationId": "getV1VolumesVHealth",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "probe",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Why a volume is stuck: its gateway lock, open intents, merge queue, mounts and fast-acked blocks, with a verdict. Read-only.",
+                  "properties": {
+                    "volume_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "degraded",
+                        "stuck"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The code of the worst reason; null when ok."
+                    },
+                    "reasons": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "description": "gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed"
+                          },
+                          "severity": {
+                            "type": "string",
+                            "enum": [
+                              "stuck",
+                              "degraded",
+                              "notice"
+                            ]
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "since": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "age_seconds": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "ref": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "severity",
+                          "message",
+                          "since",
+                          "age_seconds"
+                        ]
+                      }
+                    },
+                    "checked_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "head": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "gateway": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "description": "host_id, healthy, probe (ok|skipped|unsupported|unreachable), lock {source (gateway|inferred), held, holder, waiters}."
+                    },
+                    "intents": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "merge_queue": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "mounts": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "pending_blocks": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "volume_id",
+                    "status",
+                    "reason",
+                    "reasons",
+                    "checked_at",
+                    "head",
+                    "gateway",
+                    "intents",
+                    "merge_queue",
+                    "mounts",
+                    "pending_blocks"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/mounts": {
       "get": {
         "operationId": "getV1VolumesVMounts",

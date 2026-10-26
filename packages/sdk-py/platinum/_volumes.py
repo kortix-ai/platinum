@@ -728,6 +728,13 @@ class Volume(_VolumeBase):
         """Live mounts of this volume across every sandbox."""
         return list(self._c.request("GET", f"{self._base}/mounts").get("mounts") or [])
 
+    def health(self, *, probe: bool = True) -> Dict[str, Any]:
+        """Why the volume is stuck, if it is: ``status`` (ok, degraded, stuck),
+        ``reason`` and ``reasons``, with its gateway lock, open uploads, merge
+        queue, mounts and unflushed blocks. Read-only. ``probe=False`` skips
+        asking the volume's gateway host."""
+        return self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"})
+
     # ── publish and wait (handoffs between sandboxes) ──
     def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
         """Commit every read/write mount of this volume in a running sandbox (or
@@ -1354,6 +1361,9 @@ class AsyncVolume(_VolumeBase):
 
     async def mounts(self) -> List[Dict[str, Any]]:
         return list((await self._c.request("GET", f"{self._base}/mounts")).get("mounts") or [])
+
+    async def health(self, *, probe: bool = True) -> Dict[str, Any]:
+        return await self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"})
 
     async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}

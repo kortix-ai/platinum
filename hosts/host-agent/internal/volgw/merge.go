@@ -132,7 +132,7 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	if r.NewCommitID == "" {
 		return nil, badRequest("newCommitId is required")
 	}
-	unlock := g.lock(r.VolumeID)
+	unlock := g.lock(r.VolumeID, "merge")
 	defer unlock()
 	start := time.Now()
 	s, err := g.open(ctx, r.OrgID, r.VolumeID, r.Head, r.NewCommitID)

@@ -384,7 +384,7 @@ const UPLOAD_SPREAD = 2;
  */
 export const UPLOAD_LEASE_MS = 16 * 60_000;
 const UPLOAD_LEASE_RENEW_MS = 10 * 60_000;
-const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
+export const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
 const BLOCK_BYTES = 1_048_576;
 
 /**

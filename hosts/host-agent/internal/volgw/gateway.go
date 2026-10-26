@@ -53,7 +53,7 @@ type CPClient interface {
 // Gateway serves every volume whose gateway_host_id is this host.
 type Gateway struct {
 	cfg     Config
-	locks   sync.Map // volumeID -> volLock
+	locks   sync.Map // volumeID -> *volLock (health.go)
 	uploads *uploadTable
 	grants  atomic.Pointer[GrantVerifier]
 	// mergeReads: volumeID -> the head blocks the volume's last merge read
@@ -106,23 +106,6 @@ func (g *Gateway) SetGrantKeys(keys map[string][]byte, hostID string) error {
 	return nil
 }
 
-// volLock is one volume's lock: every change the gateway makes to a volume
-// (a merge, a write, a mutation, an upload's commit) holds it. A channel, so
-// a waiter can give up.
-type volLock chan struct{}
-
-func (g *Gateway) volLock(volumeID string) volLock {
-	l, _ := g.locks.LoadOrStore(volumeID, make(volLock, 1))
-	return l.(volLock)
-}
-
-// lock takes the volume's lock, waiting as long as it takes (a merge).
-func (g *Gateway) lock(volumeID string) func() {
-	l := g.volLock(volumeID)
-	l <- struct{}{}
-	return func() { <-l }
-}
-
 // MutateLockWait bounds how long an API write waits for the volume's lock.
 // A merge of a large batch holds it for minutes; a write that waited the
 // whole merge out (as a plain mutex made it) answered after the caller's
@@ -131,33 +114,6 @@ func (g *Gateway) lock(volumeID string) func() {
 // fork of it took writes in under a second. Refused now with a retryable
 // 503, it is retried once the merge is done.
 var MutateLockWait = 20 * time.Second
-
-// lockCtx takes the volume's lock unless ctx ends (the caller gave up: the
-// work would be done for no one) or, with wait > 0, the lock stays taken that
-// long: a retryable 503 that names the merge in the way.
-func (g *Gateway) lockCtx(ctx context.Context, volumeID string, wait time.Duration) (func(), error) {
-	l := g.volLock(volumeID)
-	select {
-	case l <- struct{}{}:
-		return func() { <-l }, nil
-	default:
-	}
-	var timeout <-chan time.Time
-	if wait > 0 {
-		t := time.NewTimer(wait)
-		defer t.Stop()
-		timeout = t.C
-	}
-	select {
-	case l <- struct{}{}:
-		return func() { <-l }, nil
-	case <-ctx.Done():
-		return nil, apiErr(503, "unavailable", "the request ended while it waited for the volume", map[string]any{"retryable": true, "reason": "volume_busy"})
-	case <-timeout:
-		return nil, apiErr(503, "unavailable", "the volume is busy merging other writers' commits; retry shortly",
-			map[string]any{"retryable": true, "reason": "volume_busy", "retryAfterSeconds": 5})
-	}
-}
 
 // ---- errors ----
 

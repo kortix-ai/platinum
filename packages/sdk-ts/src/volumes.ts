@@ -181,6 +181,41 @@ export type VolumeShareFallback = 'refuse' | 'private';
 
 export interface VolumeTag { name: string; commit_id: string; created_at: string; }
 
+/** One finding of `Volume.health()`, worst first. */
+export interface VolumeHealthReason {
+  /** e.g. `gateway_lock_held`, `upload_intent_stale`, `mount_stuck_unmounting`, `merge_queue_stalled`, `mount_stale`. */
+  code: string;
+  severity: 'stuck' | 'degraded' | 'notice';
+  message: string;
+  since: string | null;
+  age_seconds: number | null;
+  /** What it is about: an intent, a merge job, a mount, a host command. */
+  ref?: Record<string, string | number | null>;
+}
+
+/** Why a volume is stuck (`GET /v1/volumes/{v}/health`). */
+export interface VolumeHealth {
+  volume_id: string;
+  /** `stuck`: writes, commits or detaches wait on something that will not end by itself. */
+  status: 'ok' | 'degraded' | 'stuck';
+  /** The worst reason's code; null when ok. */
+  reason: string | null;
+  reasons: VolumeHealthReason[];
+  checked_at: string;
+  head: { commit_id: string | null; seq: number; durable_seq: number; last_commit_at: string | null; sync_mode: string };
+  gateway: {
+    host_id: string | null; healthy: boolean | null; probe: 'ok' | 'skipped' | 'unsupported' | 'unreachable';
+    lock: {
+      source: 'gateway' | 'inferred'; held: boolean; waiters: number | null;
+      holder: { kind: string; id: string | null; host_id: string | null; since: string | null; age_seconds: number | null } | null;
+    };
+  };
+  intents: { open: number; oldest_age_seconds: number | null; items: Array<Record<string, unknown>> };
+  merge_queue: { depth: number; pending: number; running: number; parked: number; oldest: Record<string, unknown> | null; running_command: Record<string, unknown> | null; oldest_parked: Record<string, unknown> | null };
+  mounts: { live: number; items: Array<Record<string, unknown> & { mount_id: string; state: string; stale: boolean | null; commits_behind: number | null }> };
+  pending_blocks: { count: number; commits: number; oldest_age_seconds: number | null; hosts: string[]; lost: number; last_lost_at: string | null };
+}
+
 export interface VolumeLimits {
   /** null = unlimited. */
   max_volumes: number | null;
@@ -883,6 +918,13 @@ export class Volume {
   /** Live mounts of this volume across every sandbox. */
   async mounts(): Promise<VolumeMount[]> {
     return (await this.client.request<{ mounts: VolumeMount[] }>('GET', `${this.base}/mounts`)).mounts ?? [];
+  }
+
+  /** Why the volume is stuck, if it is: its gateway lock, open uploads, merge
+   *  queue, mounts and unflushed blocks, with a verdict. Read-only.
+   *  `probe: false` skips asking the volume's gateway host. */
+  async health(opts?: { probe?: boolean }): Promise<VolumeHealth> {
+    return this.client.request<VolumeHealth>('GET', `${this.base}/health${opts?.probe === false ? '?probe=false' : ''}`);
   }
 
   // ── publish and wait (handoffs between sandboxes) ──
