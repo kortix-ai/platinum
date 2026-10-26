@@ -259,13 +259,15 @@ dbTest('stale: false after the mount\'s own fast commits and a merge of only its
   const vlist = await (await app.request(`/v1/volumes/${v.name}/mounts`)).json() as any;
   expect(vlist.mounts.find((x: any) => x.id === m.id).stale).toBe(true);
 
-  // Its own commit after that does not make it current: it still has not seen the API write.
+  // Its own commit after that does not make it current: it was never given the
+  // API write, so its commit is merged (never fast-forwarded over a head it did
+  // not see, #1993), and the mount still does not show the head.
   const own = newCommitId();
-  expect((await commit(own, api, { imageSha: sha('f'), indexSha: sha('0') })).outcome).toBe('fast');
+  expect((await commit(own, api, { imageSha: sha('f'), indexSha: sha('0') })).outcome).toBe('queued');
   expect((await readMount(s, '/home')).stale).toBe(true);
 
   // A pull (or any report) that brings it to the head: current again.
-  await pg`UPDATE volume_mounts SET mounted_commit_id = ${own} WHERE id = ${m.id}`;
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${api} WHERE id = ${m.id}`;
   expect((await readMount(s, '/home')).stale).toBe(false);
 }, 30_000);
 
