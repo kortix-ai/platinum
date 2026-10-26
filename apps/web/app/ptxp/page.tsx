@@ -202,10 +202,23 @@ export default function PtxpPage() {
                 Platinum box. Every new terminal opens on it, its ports are on <strong>your localhost</strong>, and one
                 box or thirty share <strong>one home</strong>.
               </p>
-              <div className="ptxp-meta" style={{ marginBottom: 8 }}>paste this into Claude Code, Codex, opencode or pi</div>
-              <CopyCommand command={AGENT} label="Agent" prompt="›" />
-              <div className="ptxp-meta" style={{ margin: '14px 0 8px' }}>or, without an agent</div>
-              <CopyCommand command={INSTALL} label="Install" />
+              <div className="ptxp-start">
+                <div className="ptxp-start-k">
+                  <span className="ptxp-start-n">01</span>
+                  <span>Tell your coding agent</span>
+                </div>
+                <CopyCommand command={AGENT} label="Agent" prompt="›" lead />
+                <p className="ptxp-start-note">
+                  Paste it into <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>opencode</strong> or{' '}
+                  <strong>pi</strong>. Your agent installs ptxp, signs you in with one click in the browser, agrees with
+                  you which projects move, then moves them and checks each one runs on your box.
+                </p>
+                <div className="ptxp-start-k">
+                  <span className="ptxp-start-n">02</span>
+                  <span>Or, without an agent</span>
+                </div>
+                <CopyCommand command={INSTALL} label="Install" />
+              </div>
               <div className="ptxp-actions">
                 <a href="/ptxp/app" className="pt-btn-primary">Open the app <span>→</span></a>
                 <a href="#demo" className="pt-btn-secondary">See it run</a>

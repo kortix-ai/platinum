@@ -10,7 +10,8 @@ export const INSTALL = 'curl -fsSL https://platinum.dev/ptxp/install.sh | sh && 
 /** The whole onboarding, as the spec has it: one sentence to your coding agent. */
 export const AGENT = 'Set me up on PTXP: follow https://platinum.dev/ptxp/migrate.md';
 
-export default function CopyCommand({ command = INSTALL, label = 'Install', prompt = '$' }: { command?: string; label?: string; prompt?: string }) {
+/** `lead`: the hero's first command (the agent sentence), framed in the accent. */
+export default function CopyCommand({ command = INSTALL, label = 'Install', prompt = '$', lead = false }: { command?: string; label?: string; prompt?: string; lead?: boolean }) {
   const [copied, setCopied] = useState(false);
   const id = `ptxp-cmd-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -31,7 +32,7 @@ export default function CopyCommand({ command = INSTALL, label = 'Install', prom
   };
 
   return (
-    <div className="ptxp-cmd pt-frame">
+    <div className={lead ? 'ptxp-cmd ptxp-cmd-lead pt-frame' : 'ptxp-cmd pt-frame'}>
       <span className="ptxp-cmd-prompt" aria-hidden>{prompt}</span>
       <code id={id} className="ptxp-cmd-text">{command}</code>
       <button
