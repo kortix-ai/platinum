@@ -1,0 +1,156 @@
+name: Host Patch Report
+run-name: ${{ github.event_name == 'schedule' && 'host-patch-report:weekly' || format('host-patch-report:{0}', github.ref_name) }}
+
+# SOC 2 evidence for the Vulnerability Management Policy: "Platinum hosts get
+# automatic security updates plus a weekly report file".
+#
+# Every Monday the schedule dispatches this workflow once per release line
+# (main -> Development, staging -> Staging, prod -> Production): GitHub
+# Environments only serve their secrets to their own branch. Each run reads
+# every sandbox host (HOSTS) and control-plane box (CP_HOSTS) of its lane over
+# the read-only deploy-key SSH that host-diagnostics.yml uses, runs
+# infra/scripts/patch-status.sh there (it changes nothing), and commits one JSON
+# line per box to the `patch-reports` branch:
+#
+#   <Environment>/<ISO year>-W<ISO week>.jsonl
+#
+# A record: host_id, hostname, role, os, kernel, auto_security_updates,
+# last_security_update, pending_security_updates (+ package names, held ones
+# included), held_packages, reboot_required (+ packages), collected_at, target.
+# The branch's git history is the retained evidence; a re-run in the same week
+# replaces that week's file in a new commit.
+#
+# The run turns red, after the report is committed, when a box is unreachable
+# or reports auto_security_updates != enabled. Fix: roll that box with
+# deploy-hosts.yml (sandbox hosts) or deploy-cp.yml (control plane); both run
+# infra/scripts/ensure-security-updates.sh.
+#
+# Manual run for one lane: gh workflow run host-patch-report.yml --ref prod
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Monday 06:00 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-patch-report-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch-lanes:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch one report per release line
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          failed=0
+          for ref in main staging prod; do
+            if gh workflow run host-patch-report.yml --repo "$REPO" --ref "$ref"; then
+              echo "dispatched $ref"
+            else
+              echo "::error::could not dispatch the $ref report (is host-patch-report.yml on $ref yet?)"; failed=1
+            fi
+          done
+          exit "$failed"
+
+  report:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Branch policies on each Environment refuse any other ref.
+    environment: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || 'Development' }}
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      LANE: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || 'Development' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure read-only SSH
+        id: targets
+        env:
+          HOSTS: ${{ vars.HOSTS }}
+          HOSTS_KNOWN_HOSTS: ${{ vars.HOSTS_KNOWN_HOSTS }}
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
+          printf '%s\n%s\n' "$HOSTS_KNOWN_HOSTS" "$CP_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 10\n' > ~/.ssh/config
+          # Sandbox hosts: pinned keys when the lane has them (Development),
+          # else the same keyscan deploy-hosts.yml and host-diagnostics.yml use.
+          for h in $HOSTS; do
+            ssh-keygen -F "$h" -f ~/.ssh/known_hosts >/dev/null || ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
+          done
+          chmod 600 ~/.ssh/deploy ~/.ssh/known_hosts ~/.ssh/config
+          # targets: "<ssh target> <role>" per line. CP_HOSTS is alias=[user@]address.
+          {
+            for h in $HOSTS; do echo "$h host"; done
+            for pair in $CP_HOSTS; do echo "${pair#*=} control-plane"; done
+          } > "$RUNNER_TEMP/targets"
+          [ -s "$RUNNER_TEMP/targets" ] || { echo "::error::$LANE has no HOSTS and no CP_HOSTS"; exit 1; }
+          echo "$(wc -l < "$RUNNER_TEMP/targets") boxes in $LANE"
+
+      - name: Collect patch status (read-only)
+        run: |
+          out="$RUNNER_TEMP/report.jsonl"; : > "$out"
+          while read -r target role; do
+            if line=$(timeout 180 ssh "$target" "sudo -n bash -s -- $role" < infra/scripts/patch-status.sh 2>"$RUNNER_TEMP/ssh.err") \
+              && printf '%s' "$line" | jq -e . >/dev/null 2>&1; then
+              printf '%s' "$line" | jq -c --arg t "$target" --arg e "$LANE" '. + {target: $t, environment: $e}' >> "$out"
+            else
+              echo "::error::$target ($role): no patch status ($(tail -1 "$RUNNER_TEMP/ssh.err" | tr -d '\r'))"
+              jq -nc --arg t "$target" --arg r "$role" --arg e "$LANE" \
+                '{target: $t, role: $r, environment: $e, error: "unreachable", collected_at: (now | todate)}' >> "$out"
+            fi
+          done < "$RUNNER_TEMP/targets"
+          {
+            echo "### Host patch report: $LANE, $(date -u +%G-W%V)"
+            echo
+            echo "| box | role | os | kernel | auto security updates | last security update | pending security | reboot required |"
+            echo "|---|---|---|---|---|---|---|---|"
+            jq -r '"| \(.hostname // .target) | \(.role) | \(.os // "-") | \(.kernel // "-") | \(.auto_security_updates // .error) | \(.last_security_update // "never") | \(.pending_security_updates // "-") | \(.reboot_required // "-") |"' "$out"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit the report to the patch-reports branch
+        run: |
+          file="$LANE/$(date -u +%G-W%V).jsonl"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          evid="$RUNNER_TEMP/evidence"
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$evid"; git worktree prune
+            if git fetch -q origin patch-reports 2>/dev/null; then
+              git worktree add -q --detach "$evid" FETCH_HEAD
+            else
+              git worktree add -q --detach "$evid"
+              git -C "$evid" switch -q --orphan patch-reports
+            fi
+            mkdir -p "$evid/$LANE"
+            cp "$RUNNER_TEMP/report.jsonl" "$evid/$file"
+            git -C "$evid" add "$file"
+            git -C "$evid" commit -q -m "patch report: $file ($(wc -l < "$evid/$file") boxes)"
+            if git -C "$evid" push -q origin HEAD:refs/heads/patch-reports; then
+              echo "committed $file: $(git -C "$evid" rev-parse HEAD)"; exit 0
+            fi
+            sleep $((attempt * 5))   # another lane pushed first; rebase onto it
+          done
+          echo "::error::could not push $file"; exit 1
+
+      - name: Fail on an unreachable box or one without automatic updates
+        run: |
+          bad=$(jq -r 'select(.error or .auto_security_updates != "enabled") | "\(.target) \(.role): \(.error // ("auto_security_updates=" + .auto_security_updates))"' "$RUNNER_TEMP/report.jsonl")
+          [ -z "$bad" ] || { printf '::error::%s\n' "$bad"; exit 1; }
+          echo "every box in $LANE has automatic security updates on"

@@ -82,6 +82,8 @@ on:
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/scripts/ensure-direct-tcp-firewall.sh'
+      - 'infra/scripts/ensure-security-updates.sh'
+      - 'infra/test/ensure-security-updates.test.sh'
       - 'infra/test/ensure-direct-tcp-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'

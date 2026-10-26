@@ -637,6 +637,34 @@ Watch for:
 - Deleted secrets are excluded, and rows the delete path erased (kid `ERASED`)
   are never rewrapped — there is no plaintext left to carry forward.
 
+## 6c. OS security updates and the weekly patch report
+
+SOC 2 Vulnerability Management Policy: every sandbox host and control-plane box
+installs Ubuntu security updates automatically, and a weekly record proves it.
+
+- **What runs.** `infra/scripts/ensure-security-updates.sh` configures
+  unattended-upgrades: the `-security` pockets only, daily
+  (`apt-daily-upgrade.timer`), no automatic reboot, no kernel autoremove.
+  It never restarts a `platinum-*` unit (needrestart override).
+- **What it does not update.** The kernel (`pin-host-kernel.sh` holds it) and
+  `nftables` (its upgrade restarts `nftables.service`, whose stop is
+  `nft flush ruleset`: the host-agent's egress and L2 rules would go). Both are
+  drained, manual updates. The report lists them under
+  `pending_security_packages` until someone applies them.
+- **Where it is applied.** `host-install.sh` (new hosts), every `deploy-hosts.sh`
+  roll, every `deploy-bundle.sh` control-plane deploy.
+- **The report.** `host-patch-report.yml` runs every Monday 06:00 UTC, once
+  per lane, and commits `<Environment>/<YYYY>-W<WW>.jsonl` to the
+  `patch-reports` branch: one line per box with `auto_security_updates`,
+  `last_security_update`, `pending_security_updates`, `held_packages` and
+  `reboot_required`. A red run means a box was unreachable or has automatic
+  updates off: roll it.
+- **Reboots.** `reboot_required: true` means a library or kernel update waits
+  for a reboot. Drain the host (`POST /v1/admin/hosts/:id/state
+  {state:draining}`), wait for it to empty, reboot.
+- **Read one box by hand.** `sudo bash /opt/platinum/infra/scripts/patch-status.sh host`
+  (read-only).
+
 ---
 
 ## 7. What to read when

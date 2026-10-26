@@ -128,6 +128,10 @@ image_copy_tmp_dir = "/var/platinum/data/podman-tmp"
 TMPEOF
 chmod 0644 /etc/containers/storage.conf /etc/containers/containers.conf.d/00-platinum-tmpdir.conf
 
+# Automatic OS security updates (SOC 2 Vulnerability Management Policy):
+# -security pockets daily, no automatic reboot, nftables and the kernel held.
+bash "$REPO_DIR/infra/scripts/ensure-security-updates.sh"
+
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
 # for snapshot-restore — without it ~35% of restored-VM connections hang) plus the

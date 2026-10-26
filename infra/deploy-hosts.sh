@@ -172,6 +172,10 @@ for H in "${HOSTS[@]}"; do
       --filter='protect node_modules' \
       --filter='protect dist' \
       /tmp/pt-staging/ /opt/platinum/
+    # Automatic OS security updates (SOC 2 Vulnerability Management Policy).
+    # Never fails the roll: a box it could not configure reads disabled in the
+    # weekly Host Patch Report (host-patch-report.yml), which turns red.
+    { sudo bash /opt/platinum/infra/scripts/ensure-security-updates.sh 2>&1 || echo 'WARN: ensure-security-updates.sh failed on this host'; } | sed 's/^/    /'
     # CAS chunk codec. Written explicitly on every roll so the value can never
     # be ambient: codec.go treats anything it does not recognise as raw, so an
     # absent or misspelled key is a silent no-op rather than a visible error.

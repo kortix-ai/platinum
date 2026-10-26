@@ -222,6 +222,11 @@ rsync -aq --delete \
   --filter 'protect node_modules' \
   --filter 'protect dist' \
   /tmp/platinum-deploy/ /opt/platinum/
+# Automatic OS security updates on the CP box too (SOC 2 Vulnerability
+# Management Policy). Never fails the deploy; the weekly Host Patch Report
+# (host-patch-report.yml) shows a box it could not configure.
+bash /opt/platinum/infra/scripts/ensure-security-updates.sh \
+  || echo "  WARN: ensure-security-updates.sh failed on this box"
 # Host-agent binaries are only present when built (PT_NO_BUILD unset, or a prior
 # local build). A CP-only deploy (e.g. CI checkout with no dist/) ships no
 # binaries — keep the CP's existing ones (rsync '--filter protect dist' above
