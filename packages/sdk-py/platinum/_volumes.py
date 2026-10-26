@@ -733,7 +733,7 @@ class Volume(_VolumeBase):
         ``reason`` and ``reasons``, with its gateway lock, open uploads, merge
         queue, mounts and unflushed blocks. Read-only. ``probe=False`` skips
         asking the volume's gateway host."""
-        return self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"})
+        return dict(self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
     # ── publish and wait (handoffs between sandboxes) ──
     def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1363,7 +1363,7 @@ class AsyncVolume(_VolumeBase):
         return list((await self._c.request("GET", f"{self._base}/mounts")).get("mounts") or [])
 
     async def health(self, *, probe: bool = True) -> Dict[str, Any]:
-        return await self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"})
+        return dict(await self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
     async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
