@@ -376,6 +376,18 @@ func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
 	return profile, nil
 }
 
+// contextKernelModuleProfile validates the profile a /from-build payload
+// requests. Empty means a control plane that predates the field: runtime.
+func contextKernelModuleProfile(requested string) (string, error) {
+	switch requested {
+	case "":
+		return "runtime", nil
+	case "runtime", "container":
+		return requested, nil
+	}
+	return "", fmt.Errorf("kernel_modules: unsupported profile %q", requested)
+}
+
 func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
@@ -592,7 +604,11 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 // This is the build-from-Dockerfile path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
-func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint, kernelModules string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	kernelModuleProfile, err := contextKernelModuleProfile(kernelModules)
+	if err != nil {
+		return "", err
+	}
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path. Deferred BEFORE the slot
@@ -696,6 +712,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
 	sargs := append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...)
+	sargs = append(sargs, "--kernel-modules", kernelModuleProfile)
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}

@@ -1190,6 +1190,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         timeoutSec: z.number().int().optional(),
       }).optional(),
       capture_env: z.record(z.string()).optional(),
+      // Guest kernel module profile baked into the rootfs — the Dockerfile
+      // counterpart of from-spec's { op: "kernel_modules", profile }. `container`
+      // ships the full module tree so dockerd/podman can load bridge, overlay
+      // and netfilter; `runtime` (default) ships only the transport modules.
+      kernel_modules: z.enum(['runtime', 'container']).default('runtime'),
     }).parse(await c.req.json());
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
@@ -1227,6 +1232,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: {
         templateId: tplId, templateName: tplDirName,
         contextS3Key: body.context_s3_key, dockerfile: body.dockerfile, entrypoint: body.entrypoint ?? null,
+        kernelModules: body.kernel_modules,
         // sizeMb 0 → host sizes from the built image. maxSizeMb is the per-org
         // cap (0 = unlimited for admins), enforced on the host against the
         // size actually needed — so auto-sized builds still can't blow it.
@@ -1236,9 +1242,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
-      metadata: { name: body.name, source: 'context', context_s3_key: body.context_s3_key, dockerfile: body.dockerfile } });
+      metadata: { name: body.name, source: 'context', context_s3_key: body.context_s3_key, dockerfile: body.dockerfile, kernel_modules: body.kernel_modules } });
     return c.json({
-      id: tplId, name: body.name, state: 'building',
+      // Echoed so a caller can tell this API honoured the profile: an older API
+      // strips the unknown field and omits it here.
+      id: tplId, name: body.name, state: 'building', kernel_modules: body.kernel_modules,
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
     }, 202);
   })

@@ -40,3 +40,17 @@ func TestKernelModuleProfileFromSteps(t *testing.T) {
 		})
 	}
 }
+
+// /from-build sends the profile as a payload field. An empty value comes from a
+// control plane older than the field and keeps the historical runtime profile.
+func TestContextKernelModuleProfile(t *testing.T) {
+	for requested, want := range map[string]string{"": "runtime", "runtime": "runtime", "container": "container"} {
+		got, err := contextKernelModuleProfile(requested)
+		if err != nil || got != want {
+			t.Fatalf("contextKernelModuleProfile(%q) = %q, %v; want %q", requested, got, err, want)
+		}
+	}
+	if got, err := contextKernelModuleProfile("all"); err == nil {
+		t.Fatalf("expected an error for profile %q, got %q", "all", got)
+	}
+}

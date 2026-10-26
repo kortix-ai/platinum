@@ -4835,9 +4835,11 @@ func handle(ctx context.Context, c hostCommand) {
 			ContextS3Key string `json:"contextS3Key"`
 			Dockerfile   string `json:"dockerfile"`
 			Entrypoint   string `json:"entrypoint"`
-			SizeMb       int    `json:"sizeMb"`
-			MaxSizeMb    int    `json:"maxSizeMb"`
-			RootfsPath   string `json:"rootfsPath"`
+			// "runtime" | "container"; empty from an older control plane.
+			KernelModules string `json:"kernelModules"`
+			SizeMb        int    `json:"sizeMb"`
+			MaxSizeMb     int    `json:"maxSizeMb"`
+			RootfsPath    string `json:"rootfsPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
@@ -4845,7 +4847,7 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, p.KernelModules, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
