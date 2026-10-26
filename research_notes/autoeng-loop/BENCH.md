@@ -1128,3 +1128,35 @@ served that source; public TLS/health/manifest/auth-gate and authenticated list
 smoke passed. Two append-only journal events retain the component observation
 and diagnostic repair separately. No old trial, canonical run or live score was
 rewritten, and no Staging/Production promotion or host rollout is claimed.
+
+## Readiness completion during a state read (2026-10-26)
+
+A waited `/start` could deliver an old `starting` snapshot after another
+connection committed and notified `running`, then subscribe after the wake and
+run out of time. The waiter now compares a process-local notification revision
+around the awaited read and rechecks the authoritative row before sleeping.
+Same-tick notifications remain distinct; deadlines and backstop intervals are
+unchanged, and existing bounded per-key records are reused.
+
+| Identical injected real HTTP/PostgreSQL scenario | HTTP / response | Independently read row | Diagnostic client wall, ms |
+|---|---|---|---:|
+| Before `fd82b03f740f` | 202 / starting | running | 322.211 |
+| After `901141462032` | 200 / running | running | 27.448 |
+
+One observation per source is a correctness reproduction, not a p95,
+statistical speedup, guest or independent-load result. The
+[release proof](improvement-evidence/2026-10-26-readiness-read-race.json) binds
+the exact exercised sources, first failures, identical HTTP scenario, 17
+non-skipped real-PG boundaries, 15 unit contracts, compiler, flow map and
+verified zero-residue/container/volume teardown to a 26-member raw archive.
+The initial mixed unit/integration invocation's 17 skips were rejected: the
+existing unit file deliberately mocks `db/client`; genuine integration passed
+in a separate process. No skip receives validation credit.
+
+PR #1982 merged as `f82870e71678`: 25 first-attempt native PR successes, 26 main
+successes and one informational non-credit skip. The exact Development node,
+public TLS/health/manifest/auth-gate/status and authenticated list smoke passed.
+This does not assign the recorded 4.8-second churn HTTP tail's cause, change the
+frozen cohort or qualify a global score. No Staging/Production promotion,
+host rollout or credential-less dashboard recording is claimed.
+
