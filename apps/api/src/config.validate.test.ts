@@ -333,7 +333,10 @@ describe('the validation hook itself', () => {
     expect(fn.indexOf('configValidationError')).toBeLessThan(firstWrite);
     // loadConfig applies the same function, so a bad row already in the table is
     // ignored in favour of the code default instead of being served live.
-    const load = src.slice(src.indexOf('export async function loadConfig'), src.indexOf('export function startConfigRefresh'));
+    // (loadConfig serializes reloads; loadConfigOnce is the reload itself.)
+    const start = src.indexOf('async function loadConfigOnce');
+    expect(start).toBeGreaterThan(-1);
+    const load = src.slice(start, src.indexOf('export function startConfigRefresh'));
     expect(load).toContain('configValidationError');
   });
 
