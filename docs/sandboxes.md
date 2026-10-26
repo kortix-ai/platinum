@@ -360,6 +360,7 @@ Starting a stopped sandbox while its host is busy. A `/start` of a box that alre
 - waiting requests do not consume active-start slots; the load view is refreshed when the waiter list changes;
 - the wait is bounded by `placement.start_admission_wait_ms` (default 30 s, or the call's `wait_timeout_ms` if shorter) and the queue by `placement.start_admission_max_queue` (default 64).
   The same request does not queue on its source host a second time when the relocation anti-flap guard keeps it there.
+  Queue budgets and cached load ages use a monotonic clock: wall-clock corrections neither prolong a wait nor expire it early.
 
 A start the queue cannot admit is relocated through its S3 stop-snapshot when that is safe (`placement.start_relocate_on_capacity`). Otherwise it answers `503` with `code: "capacity"`, `Retry-After: 5`, `reason: "start_queue_timeout"` or `"start_queue_full"`, and `queued_ms`. The box stays `stopped`, so call again after `Retry-After`. Creates are not queued.
 

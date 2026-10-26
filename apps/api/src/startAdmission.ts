@@ -74,6 +74,8 @@ const admits = new Map<string, { orgId: string; at: number }[]>();
 let seqNo = 0;
 const POLL_MS = 250;
 const LOAD_TTL_MS = 200;
+// Queue budgets, cache age and admission overlays share one monotonic clock.
+const monotonicNow = () => Math.floor(performance.now());
 const loadCache = new Map<string, { at: number; exclude: string[]; p: Promise<HostStartLoad> }>();
 
 function sameExclusions(a: string[], b: string[]): boolean {
@@ -89,7 +91,7 @@ const pgTextArray = (xs: string[]): string =>
   '{' + xs.map((x) => '"' + x.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"').join(',') + '}';
 
 async function dbLoad(hostId: string, exclude: string[]): Promise<HostStartLoad> {
-  const at = Date.now(); // BEFORE the read: an admission racing it is counted twice (safe), never zero times
+  const at = monotonicNow(); // BEFORE the read: an admission racing it is counted twice (safe), never zero times
   const rows = await db.execute(sql`
     SELECT s.org_id AS org, count(*)::int AS n
       FROM sandboxes s
@@ -114,7 +116,7 @@ export const defaultAdmissionDeps: AdmissionDeps = {
     // Share a read only while its waiter exclusions still match. A new waiter
     // must not be counted as an active start by an earlier snapshot.
     const hit = loadCache.get(hostId);
-    const t = Date.now();
+    const t = monotonicNow();
     if (hit && t - hit.at < LOAD_TTL_MS && sameExclusions(hit.exclude, exclude)) return hit.p;
     const excluded = exclude.slice();
     const p = dbLoad(hostId, excluded);
@@ -122,7 +124,7 @@ export const defaultAdmissionDeps: AdmissionDeps = {
     p.catch(() => loadCache.delete(hostId));
     return p;
   },
-  now: () => Date.now(),
+  now: monotonicNow,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   slots: () => cfgNumber(K.START_ADMISSION_SLOTS),
   slotsSaturated: () => cfgNumber(K.START_ADMISSION_SLOTS_SATURATED),
