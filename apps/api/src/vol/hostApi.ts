@@ -524,6 +524,14 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     } else {
       out.head = refOf(head);
     }
+    // Recorded before the host has it: a drive sync places copies of this
+    // head's files, even when it stops part way and mounted_commit_id stays
+    // put, so this is how far a removed copy of this mount may reach
+    // (commits.ts givenRemovedCopies).
+    if (head.seq != null) {
+      await db.update(volumeMounts).set({ syncedHeadSeq: Number(head.seq) })
+        .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.syncedHeadSeq} IS NULL OR ${volumeMounts.syncedHeadSeq} < ${Number(head.seq)})`));
+    }
     return ok(out);
   } catch (e) { return fail(e); }
 }

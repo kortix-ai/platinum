@@ -379,7 +379,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
     if (!m || m.unmountedAt || m.state !== 'parked') return;
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     if (!vol || vol.deletedAt) return;
-    const { waitForDepartingWriters, DEPARTING_WAIT_MS, ensureSubimage, volMountPayload } = await import('./mounts');
+    const { waitForDepartingWriters, DEPARTING_WAIT_MS, ensureSubimage, volMountPayload, keepGivenOnRepoint } = await import('./mounts');
     const { volumeFormat } = await import('./service');
     await waitForDepartingWriters({ id: vol.id, name: vol.name }, DEPARTING_WAIT_MS, m.subPath);
     const [fresh] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
@@ -400,7 +400,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
         return;
       }
       const [updated] = await tx.update(volumeMounts).set({
-        state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
+        ...keepGivenOnRepoint(), state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
         mountedCommitId: ref.commitId, deviceId: null, serial: null, error: null, updatedAt: new Date(),
       }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'parked'), isNull(volumeMounts.unmountedAt))).returning();
       if (!updated) return;

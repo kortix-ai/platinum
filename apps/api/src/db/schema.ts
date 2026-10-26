@@ -1660,6 +1660,21 @@ export const volumeMounts = pgTable('volume_mounts', {
   // markSubCurrent). Only valid next to the mounted commit it was set beside:
   // every write of a different mounted commit clears it (clearSubCurrent).
   subCurrentCommitId: text('sub_current_commit_id'),
+  // What the generation before the last re-point was given (vol/commits.ts
+  // givenBase): a start writes the head into mounted/base before any host
+  // has it, and a memory resume runs the older generation until its mounted
+  // report lands. Kept from a re-point of a generation that was not itself a
+  // pending re-point.
+  prevGeneration: integer('prev_generation'),
+  prevMountedCommitId: text('prev_mounted_commit_id'),
+  prevBaseCommitId: text('prev_base_commit_id'),
+  // The newest head (commit seq) a head read handed this mount's host: a
+  // drive sync places copies from it even when it stops part way and
+  // mounted_commit_id stays put (vol/commits.ts removed-copy filter).
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  // The newest drive change-log row (seq) a log read handed this mount's
+  // host: other mounts' versions it may hold before they reach head.
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
   // Node share (docs/internal/volume-node-share-plan.md). share_requested is
   // what the caller asked for ('node' | 'private'; NULL = never asked, which
   // reads as 'private'). share_effective is what the control plane decided

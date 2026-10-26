@@ -736,6 +736,13 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
     }
   }
   const last = page.length ? Number(page[page.length - 1].seq) : after;
+  // Recorded before the host has the page: a version the log hands this
+  // mount is one it may remove a copy of before head has it (commits.ts
+  // givenRemovedCopies).
+  if (page.length) {
+    await db.update(volumeMounts).set({ driveLogReadSeq: last })
+      .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.driveLogReadSeq} IS NULL OR ${volumeMounts.driveLogReadSeq} < ${last})`));
+  }
   const entries = page.filter(served).map((r: Row) => ({
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
     at: r.createdAt instanceof Date ? r.createdAt.getTime() : 0,

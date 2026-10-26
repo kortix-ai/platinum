@@ -1,20 +1,22 @@
 // Adversarial review of givenBase (staleMountMerge.int.test.ts): two ways a
-// mount that was never given a head commit can still delete that commit's
-// files. Both are the 2026-10-25 shape (files-API uploads move head from B to
-// H; a mount that holds only B commits) and both fail on 8d3dbf096.
+// mount that was never given a head commit could still delete that commit's
+// files, both the 2026-10-25 shape (files-API uploads move head from B to H;
+// a mount that holds only B commits). Both failed on 8d3dbf096.
 //
 //  1. The start marks H as given before the host has it. volMountsForCommand
 //     writes mounted_commit_id = base_commit_id = H for every row of a start,
 //     but a memory resume brings the guest back on the generation the
 //     snapshot was taken on (B). Until the resumed host's mounted report
-//     lands, givenBase trusts the row, so a commit of that generation naming
-//     H is taken at its word: a fast commit of a tree without H's files.
+//     lands, the row describes a generation that commit is not from: it is
+//     judged by what its own generation had when the start re-pointed the row
+//     (prev_*), and refused (retried) when nothing is known.
 //
-//  2. Removed copies bypass the base entirely. A drive-mode commit's
-//     stats.removed_copies go to the merge as they are, and the gateway
-//     deletes every head path whose vid matches. A mount the sync never gave
-//     H can name H's files (an adopt record restored into the wrong
-//     generation, a buggy host), and each is deleted.
+//  2. Removed copies bypassed the base entirely. A drive-mode commit's
+//     stats.removed_copies went to the merge as they were, and the gateway
+//     deletes every head path whose vid matches. A copy is kept only when the
+//     mount could have held that version: its own, landed at or before what
+//     it was given or a head read handed it (a partial sync), or handed out
+//     by a change-log read.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
@@ -140,4 +142,189 @@ dbTest('removed copies a mount names from a head commit it was never given never
   // every file H uploaded. A mount can only have removed a copy of a version
   // it was given (mounted, synced, pulled), never one of H.
   expect(job.removed ?? []).toEqual([]);
+});
+
+// ── edge cases of the two fixes ───────────────────────────────────────────
+
+async function start(sandboxId: string) {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  await db.transaction((tx: any) => volMountsForCommand(tx, sandboxId, hostId, 'sandbox.start', true));
+}
+
+async function row(mountId: string) {
+  const [r] = await pg`SELECT * FROM volume_mounts WHERE id = ${mountId}`;
+  return r!;
+}
+
+async function sideBase(commitId: string) {
+  const [c] = await pg`SELECT base_id, on_head, stats FROM volume_commits WHERE id = ${commitId}`;
+  return c!;
+}
+
+dbTest('a commit of the generation a start dispatched (a cold boot at head) is taken at its word, pending or not', async () => {
+  const v = await volume('git');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  const h = await apiCommit(v.id, v.b);
+  await start(v.sandboxId);
+  expect((await row(v.mount)).state).toBe('pending');
+  // The host booted generation 2 cold at H and commits before its report lands.
+  const { id, r } = await mountCommit(v.id, v.mount, h, { generation: 2 });
+  expect(r.outcome).toBe('fast');
+  expect((await sideBase(id)).base_id).toBe(h);
+});
+
+dbTest('the stash survives a start that never opened: two starts, then a memory resume of the first generation', async () => {
+  const v = await volume('git');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  const h = await apiCommit(v.id, v.b);
+  await start(v.sandboxId); // generation 2, never opened (the start failed)
+  const h2 = await apiCommit(v.id, h);
+  await start(v.sandboxId); // generation 3, still pending: generation 1's stash stays
+  const r0 = await row(v.mount);
+  expect([r0.generation, r0.mounted_commit_id, r0.prev_generation, r0.prev_mounted_commit_id]).toEqual([3, h2, 1, v.b]);
+  const { id, r } = await mountCommit(v.id, v.mount, h2, { generation: 1 });
+  expect(r.outcome).toBe('queued');
+  expect((await sideBase(id)).base_id).toBe(v.b);
+  expect((await sideBase(id)).stats.declared_base_id).toBe(h2);
+});
+
+dbTest('a generation the control plane knows nothing of is refused, not taken at its word, until its report lands', async () => {
+  const { reportMount } = await import('./mounts');
+  const v = await volume('git');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  const h = await apiCommit(v.id, v.b);
+  await start(v.sandboxId);
+  // A generation older than the stash's (and with no commit of its own on record).
+  await pg`UPDATE volume_mounts SET prev_generation = 7 WHERE id = ${v.mount}`;
+  const refused = await mountCommit(v.id, v.mount, h, { generation: 1 }).then(() => null, (e) => e);
+  expect(refused?.code).toBe('base_not_given');
+  expect(refused?.status).toBe(409);
+  const [head0] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(head0!.head_commit_id).toBe(h);
+  // The resumed host's report: the row describes generation 1 on B again,
+  // and vold's retry is merged against B.
+  expect(await reportMount(hostId, v.mount, { state: 'mounted', generation: 1, mountedCommitId: v.b, baseCommitId: v.b })).toBe(true);
+  const { id, r } = await mountCommit(v.id, v.mount, h, { generation: 1 });
+  expect(r.outcome).toBe('queued');
+  expect((await sideBase(id)).base_id).toBe(v.b);
+});
+
+dbTest('a commit without a generation is not judged by a row no host confirmed', async () => {
+  const v = await volume('git');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  const h = await apiCommit(v.id, v.b);
+  await start(v.sandboxId);
+  const refused = await mountCommit(v.id, v.mount, h).then(() => null, (e) => e);
+  expect(refused?.code).toBe('base_not_given');
+});
+
+dbTest('a stale generation\'s own commits count beside its stash; with no stash for it, it is refused', async () => {
+  const v = await volume('git');
+  // Generation 1 commits once on B (a side commit: head moved meanwhile).
+  const h = await apiCommit(v.id, v.b);
+  const own = await mountCommit(v.id, v.mount, v.b, { generation: 1 });
+  expect(own.r.outcome).toBe('queued');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  await start(v.sandboxId);
+  const r0 = await row(v.mount);
+  expect([r0.prev_generation, r0.prev_mounted_commit_id, r0.prev_base_commit_id]).toEqual([1, v.b, own.id]);
+  // Its own side commit as base: what it holds.
+  const again = await mountCommit(v.id, v.mount, own.id, { generation: 1, imageSha: sha('q') });
+  expect((await sideBase(again.id)).base_id).toBe(own.id);
+  // A head commit after the one its own chain started from: clamped to B.
+  const named = await mountCommit(v.id, v.mount, h, { generation: 1, imageSha: sha('r') });
+  expect(named.r.outcome).toBe('queued');
+  expect((await sideBase(named.id)).base_id).toBe(v.b);
+  // No stash for generation 1 (a row from before it, or a failed start that
+  // parked the never-opened generation and a second start that stashed it):
+  // last_commit_id alone names no generation, so the commit waits for the report.
+  await pg`UPDATE volume_mounts SET prev_generation = 2 WHERE id = ${v.mount}`;
+  const refused = await mountCommit(v.id, v.mount, h, { generation: 1, imageSha: sha('s') }).then(() => null, (e) => e);
+  expect(refused?.code).toBe('base_not_given');
+});
+
+dbTest('a commit of a newer generation than the row (a pull whose report is in flight) is clamped, never refused', async () => {
+  const v = await volume('git');
+  const h = await apiCommit(v.id, v.b);
+  const { id, r } = await mountCommit(v.id, v.mount, h, { generation: 2 });
+  expect(r.outcome).toBe('queued');
+  expect((await sideBase(id)).base_id).toBe(v.b);
+});
+
+dbTest('a base that is another mount\'s side commit is clamped to what this mount was given', async () => {
+  const v = await volume('git');
+  const other = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${other}, ${v.id}, ${orgId}, ${'sbx_' + other.slice(3)}, ${hostId}, '/home/dev', 1, ${v.b}, ${v.b}, 'mounted')`;
+  await apiCommit(v.id, v.b);
+  const theirs = await mountCommit(v.id, other, v.b, { generation: 1 });
+  expect(theirs.r.outcome).toBe('queued');
+  const mine = await mountCommit(v.id, v.mount, theirs.id, { generation: 1, imageSha: sha('q') });
+  expect((await sideBase(mine.id)).base_id).toBe(v.b);
+  expect((await sideBase(mine.id)).stats.declared_base_id).toBe(theirs.id);
+});
+
+dbTest('removed copies of a head a head read handed the mount (a partial sync) reach the merge', async () => {
+  const { hostMountHead } = await import('./hostApi');
+  const v = await volume('drive');
+  const h = await apiCommit(v.id, v.b);
+  // The sync reads head (H), places some copies, runs out of budget: mounted stays B.
+  const got = await hostMountHead(hostId, v.mount, { waitMs: '0' });
+  expect(got.status).toBe(200);
+  expect(Number((await row(v.mount)).synced_head_seq)).toBe(2);
+  expect((await row(v.mount)).mounted_commit_id).toBe(v.b);
+  const removed = [{ path: 'uploads/f0.bin', vid: h.slice(3) }];
+  const { id } = await mountCommit(v.id, v.mount, v.b, { stats: { removed_copies: removed } });
+  const job = await mergePayloadJob(v.id, id);
+  expect(job.removed).toEqual(removed);
+});
+
+dbTest('removed copies of a version the change log handed the mount reach the merge; others of the same commit do not', async () => {
+  const { hostReadDriveLog } = await import('./driveLog');
+  const v = await volume('drive');
+  const other = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${other}, ${v.id}, ${orgId}, ${'sbx_' + other.slice(3)}, ${hostId}, '/home/dev', 1, ${v.b}, ${v.b}, 'mounted')`;
+  // Another mount's side commit S, not on head yet, logged for one path.
+  await apiCommit(v.id, v.b);
+  const s2 = await mountCommit(v.id, other, v.b, { generation: 1 });
+  expect(s2.r.outcome).toBe('queued');
+  const vid = s2.id.slice(3);
+  await pg`INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, mount_id, vid)
+           VALUES (${v.id}, 5, ${'op5_' + v.id}, 'shared/a.txt', 'put', ${s2.id}, ${sha('3')}, ${sha('4')}, ${other}, ${vid})`;
+  const read = await hostReadDriveLog(hostId, v.mount, { after: '0' });
+  expect(read.status).toBe(200);
+  expect(Number((await row(v.mount)).drive_log_read_seq)).toBe(5);
+  const removed = [{ path: 'shared/a.txt', vid }, { path: 'shared/b.txt', vid }];
+  const { id } = await mountCommit(v.id, v.mount, v.b, { generation: 1, stats: { removed_copies: removed } });
+  const [c] = await pg`SELECT stats FROM volume_commits WHERE id = ${id}`;
+  expect(c!.stats.removed_copies).toEqual([removed[0]]);
+  expect(c!.stats.removed_copies_dropped).toBe(1);
+});
+
+dbTest('removed copies are judged by the committing generation: a resumed generation never synced past B drops H\'s', async () => {
+  const v = await volume('drive');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  const h = await apiCommit(v.id, v.b);
+  await start(v.sandboxId); // the row now names H for generation 2
+  const removed = [{ path: 'uploads/f0.bin', vid: h.slice(3) }, { path: 'old/kept.txt', vid: v.b.slice(3) }];
+  const { id, r } = await mountCommit(v.id, v.mount, v.b, { generation: 1, stats: { removed_copies: removed } });
+  expect(r.outcome).toBe('queued');
+  const job = await mergePayloadJob(v.id, id);
+  // B's version was given (the generation opened at B): its removal stands.
+  expect(job.removed).toEqual([removed[1]]);
+});
+
+dbTest('a commit whose only change was removed copies it was never given is a noop when its image is the base\'s', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume('drive');
+  const h = await apiCommit(v.id, v.b);
+  const [b] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${v.b}`;
+  const r = await submitCommit({ volumeId: v.id, commitId: newCommitId(), baseCommitId: v.b, mountId: v.mount, hostId, sandboxId: v.sandboxId,
+    imageSha: b!.image_sha, indexSha: b!.index_sha, sizeBytes: 1073741824, logicalBytes: 0, fileCount: 1, authorKind: 'sandbox', generation: 1,
+    stats: { removed_copies: [{ path: 'uploads/f0.bin', vid: h.slice(3) }] } });
+  expect(r.outcome).toBe('noop');
+  const [head] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(head!.head_commit_id).toBe(h);
 });

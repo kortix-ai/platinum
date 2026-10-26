@@ -202,9 +202,79 @@ export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: 
 /** How far givenBase follows a mount's chain of side commits down to the head commit under it. */
 const GIVEN_CHAIN_MAX = 64;
 
+/** The volume_mounts columns that say what a mount was given. */
+type GivenRow = {
+  mountPath: string; generation: number; state: string; mounted: string | null; base: string | null; last: string | null;
+  subCurrent: string | null; prevGeneration: number | null; prevMounted: string | null; prevBase: string | null;
+  syncedHeadSeq: number | null; driveLogReadSeq: number | null;
+};
+
+async function givenRowOf(tx: Tx, volumeId: string, mountId: string): Promise<GivenRow | null> {
+  const [row] = await tx.select({
+    mountPath: volumeMounts.mountPath, generation: volumeMounts.generation, state: volumeMounts.state,
+    mounted: volumeMounts.mountedCommitId, base: volumeMounts.baseCommitId, last: volumeMounts.lastCommitId,
+    subCurrent: volumeMounts.subCurrentCommitId, prevGeneration: volumeMounts.prevGeneration,
+    prevMounted: volumeMounts.prevMountedCommitId, prevBase: volumeMounts.prevBaseCommitId,
+    syncedHeadSeq: volumeMounts.syncedHeadSeq, driveLogReadSeq: volumeMounts.driveLogReadSeq,
+  }).from(volumeMounts).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+  return row ?? null;
+}
+
+/**
+ * The commits the control plane knows the committing generation of a mount
+ * was given.
+ *
+ * The row's mounted/base (and sub-current, which only ever sits beside
+ * mounted) describe the row's generation, and a start writes them at
+ * dispatch, before any host holds that generation. A memory resume brings
+ * the guest back on the generation and commit its snapshot holds, so until
+ * the resumed host's mounted report lands (best effort) a commit of the
+ * older generation must not be judged by them: it is judged by what that
+ * generation had when the start re-pointed the row (prev_*,
+ * mounts.ts keepGivenOnRepoint) and the mount's last commit, or, for any
+ * other generation, by nothing (givenBase refuses it until the report). A
+ * commit of the row's generation or a newer one (a pull's new device whose
+ * report is still in flight) holds at least what the row names. A commit
+ * that names no generation (a host before generations) is trusted only once
+ * a host confirmed the row (not pending).
+ */
+export function givenNames(row: GivenRow, generation: number | null | undefined): string[] {
+  const gen = generation == null ? null : Number(generation);
+  const trusted = gen == null ? row.state !== 'pending' : gen >= Number(row.generation);
+  // last_commit_id names no generation: it is the mount's newest commit (or,
+  // from a host report, the commit its device was last based on), which a
+  // newer generation may have written. So it counts only beside the row or
+  // the stash that describes the committing generation.
+  const out: Array<string | null> = [];
+  if (trusted) out.push(row.mounted, row.base, row.subCurrent, row.last);
+  else if (gen != null && row.prevGeneration != null && gen === Number(row.prevGeneration)) out.push(row.prevMounted, row.prevBase, row.last);
+  return [...new Set(out.filter((x): x is string => !!x))];
+}
+
+/**
+ * The newest head commit among `names` and, under each of the mount's own
+ * side commits among them, the head commit that chain started from:
+ * primary-key lookups only.
+ */
+async function newestGiven(tx: Tx, volumeId: string, mountId: string, names: string[]): Promise<{ id: string; seq: number } | null> {
+  if (!names.length) return null;
+  const rows = await tx.execute(sql`
+    WITH RECURSIVE chain(id, base_id, on_head, seq, mount_id, depth) AS (
+      SELECT id, base_id, on_head, seq, mount_id, 0 FROM volume_commits
+       WHERE volume_id = ${volumeId} AND id IN (${sql.join(names.map((x) => sql`${x}`), sql`, `)})
+      UNION ALL
+      SELECT c.id, c.base_id, c.on_head, c.seq, c.mount_id, chain.depth + 1
+        FROM volume_commits c JOIN chain ON c.id = chain.base_id
+       WHERE NOT chain.on_head AND chain.mount_id = ${mountId} AND chain.depth < ${GIVEN_CHAIN_MAX} AND c.volume_id = ${volumeId}
+    )
+    SELECT id, seq FROM chain WHERE on_head AND seq IS NOT NULL ORDER BY seq DESC LIMIT 1
+  `) as Array<{ id: string; seq: number | string }>;
+  return rows[0] ? { id: rows[0].id, seq: Number(rows[0].seq) } : null;
+}
+
 /**
  * The base a mount's commit is merged against: the one it names, unless that
- * is a head commit this mount was never given.
+ * is a commit this generation of the mount was never given.
  *
  * A merge applies Diff(base, side) to head, so the base decides what the
  * commit deletes: every path the base holds and the side lacks. A mount's
@@ -214,51 +284,112 @@ const GIVEN_CHAIN_MAX = 64;
  * head still holds unchanged. That is how the 2026-10-25 incident removed
  * ~12,000 uploaded files a stale mount had never pulled.
  *
- * What the control plane knows the mount was given: the commits its row
- * names (mounted, base, last, sub-current) and, under each of the mount's own
- * side commits among them, the head commit that chain started from. A named
- * head commit at or before the newest of those is fine (an older base can
- * only make the merge keep or resurrect, never delete what the mount did not
- * see). A newer one is replaced by that newest known commit, and the claim is
- * kept in the commit's stats (declared_base_id) and alerted on. Against the
- * older base nothing the mount never saw can be deleted, and nothing but the
+ * What the control plane knows the generation was given: givenNames, and
+ * under each of the mount's own side commits among them the head commit that
+ * chain started from. A named head commit at or before the newest of those
+ * is fine (an older base can only make the merge keep or resurrect, never
+ * delete what the mount did not see). A newer one, or another mount's side
+ * commit, is replaced by that newest known commit, and the claim is kept in
+ * the commit's stats (declared_base_id) and alerted on. Against the older
+ * base nothing the mount never saw can be deleted, and nothing but the
  * mount's own writes is applied (an entry carrying another commit's version
  * is a copy, and the merge never applies a copy), so a legitimate base the
  * row has not heard of yet (a pull's report still on its way) costs at most a
  * delete of a file that arrived after the known base, which stays.
  *
+ * When nothing is known for the generation (a memory resume of a generation
+ * neither the row nor its stash describes, before its report), the commit is
+ * refused (409 base_not_given, which vold retries:
+ * the resumed host's mounted report makes the row describe it again). It is
+ * never taken at its word.
+ *
  * Only whole-volume and sub_path mounts with a volume_mounts row: node
  * replicas, the gateway and the root disk (assertRootWriter) have their own
  * rules.
  */
-export async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null): Promise<{ base: CommitRecord | null; clampedFrom?: string }> {
-  if (!mountId || !base || !base.onHead || base.mountId === mountId || base.seq == null) return { base };
-  const [row] = await tx.select({
-    mountPath: volumeMounts.mountPath, mounted: volumeMounts.mountedCommitId, base: volumeMounts.baseCommitId,
-    last: volumeMounts.lastCommitId, subCurrent: volumeMounts.subCurrentCommitId,
-  }).from(volumeMounts).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+export async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null,
+  generation?: number | null): Promise<{ base: CommitRecord | null; clampedFrom?: string }> {
+  // The mount's own commit (an earlier side commit, a fast commit of its
+  // tree) is what it holds.
+  if (!mountId || !base || base.mountId === mountId) return { base };
+  const row = await givenRowOf(tx, volumeId, mountId);
   if (!row || row.mountPath === '/') return { base };
-  const named = [row.mounted, row.base, row.last, row.subCurrent].filter((x): x is string => !!x);
+  const names = givenNames(row, generation);
   // The usual case (the first commit after an open or a pull): named as given.
-  if (!named.length || named.includes(base.id)) return { base };
-  // Each named commit, and down each of this mount's own side commits to the
-  // head commit its chain started from: primary-key lookups only.
-  const rows = await tx.execute(sql`
-    WITH RECURSIVE chain(id, base_id, on_head, seq, mount_id, depth) AS (
-      SELECT id, base_id, on_head, seq, mount_id, 0 FROM volume_commits
-       WHERE volume_id = ${volumeId} AND id IN (${sql.join(named.map((x) => sql`${x}`), sql`, `)})
-      UNION ALL
-      SELECT c.id, c.base_id, c.on_head, c.seq, c.mount_id, chain.depth + 1
-        FROM volume_commits c JOIN chain ON c.id = chain.base_id
-       WHERE NOT chain.on_head AND chain.mount_id = ${mountId} AND chain.depth < ${GIVEN_CHAIN_MAX} AND c.volume_id = ${volumeId}
-    )
-    SELECT id, seq FROM chain WHERE on_head AND seq IS NOT NULL ORDER BY seq DESC LIMIT 1
-  `) as Array<{ id: string; seq: number | string }>;
-  const known = rows[0];
-  if (!known || Number(known.seq) >= Number(base.seq)) return { base };
+  if (base.onHead && names.includes(base.id)) return { base };
+  const known = await newestGiven(tx, volumeId, mountId, names);
+  if (!known) throw baseNotGiven(volumeId, mountId, base.id, generation, row);
+  if (base.onHead && base.seq != null && known.seq >= Number(base.seq)) return { base };
   const k = await commitById(known.id, tx);
-  if (!k || k.purgedAt) return { base };
+  if (!k || k.purgedAt) throw baseNotGiven(volumeId, mountId, base.id, generation, row);
   return { base: k, clampedFrom: base.id };
+}
+
+function baseNotGiven(volumeId: string, mountId: string, baseId: string, generation: number | null | undefined, row: GivenRow): VolConflict {
+  const msg = `mount ${mountId} generation ${generation ?? 'unknown'} named base ${baseId}, and the control plane knows of no commit `
+    + `that generation was given (the mount row describes generation ${row.generation}, ${row.state}); retry once its mount report lands`;
+  console.error(`[vol] ALERT ${msg} (volume ${volumeId})`);
+  captureMessage('volume commit refused: its mount generation was given nothing known', 'warning', {
+    alertKey: 'vol_commit_base_unknown', volumeId, mountId, baseId, generation: generation ?? null, rowGeneration: row.generation, rowState: row.state,
+  });
+  return new VolConflict(409, 'base_not_given', msg, { retryable: true });
+}
+
+/**
+ * The removed copies a mount's commit may hand the merge: each a copy of a
+ * version the mount could have held. The gateway deletes the path from head
+ * while head holds exactly that version, whatever the base, so a copy the
+ * mount was never given (an adopt record restored into the wrong
+ * generation, a buggy host) would delete a file it never saw.
+ *
+ * A version (vid = the ULID of the commit that wrote it) is the mount's to
+ * remove when that commit is the mount's own, when it reached head at or
+ * before the newest head the mount is known to hold (givenNames, generation-
+ * checked) or a head read handed it (synced_head_seq: a drive sync places
+ * copies from the head it reads even when it stops part way, without moving
+ * mounted_commit_id), or when a change-log read handed it out
+ * (drive_log_read_seq). Anything else is dropped: erring that way leaves a
+ * removed file in place, which the mount's next sync shows again; never a
+ * deletion of a file the mount did not see. A version of no commit of this
+ * volume (a fork's source, history GC dropped, a computed vid) is dropped
+ * too.
+ */
+export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: string, generation: number | null | undefined,
+  removed: Array<{ path: string; vid: string }>): Promise<{ kept: Array<{ path: string; vid: string }>; dropped: number }> {
+  if (!removed.length) return { kept: removed, dropped: 0 };
+  // As givenBase: only a mount with a volume_mounts row (a host's commit
+  // for a mount always has one) is held to what it was given.
+  const row = await givenRowOf(tx, volumeId, mountId);
+  if (!row || row.mountPath === '/') return { kept: removed, dropped: 0 };
+  const known = await newestGiven(tx, volumeId, mountId, givenNames(row, generation));
+  const bound = Math.max(known?.seq ?? -1, row.syncedHeadSeq == null ? -1 : Number(row.syncedHeadSeq));
+  const ids = [...new Set(removed.map((r) => `vc_${r.vid}`))];
+  const commits = await tx.execute(sql`
+    SELECT c.id, c.mount_id, CASE WHEN c.on_head THEN c.seq ELSE rc.seq END AS landed
+      FROM volume_commits c
+      LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done' AND NOT c.on_head
+      LEFT JOIN volume_commits rc ON rc.id = j.result_commit_id
+     WHERE c.volume_id = ${volumeId} AND c.id IN (${sql.join(ids.map((x) => sql`${x}`), sql`, `)})
+  `) as Array<{ id: string; mount_id: string | null; landed: number | string | null }>;
+  const ok = new Set<string>();
+  for (const c of commits) {
+    if (c.mount_id === mountId || (c.landed != null && Number(c.landed) <= bound)) ok.add(c.id.slice(3));
+  }
+  const key = (r: { path: string; vid: string }) => `${r.vid}:${r.path}`; // a vid is 26 characters, never a colon
+  const rest = removed.filter((r) => !ok.has(r.vid));
+  const viaLog = new Set<string>();
+  if (rest.length && row.driveLogReadSeq != null) {
+    // Versions the change log handed this mount: a row at the path with that
+    // version, at or before its read mark (volume_drive_log_path_idx).
+    const logged = await tx.execute(sql`
+      SELECT DISTINCT l.path, l.vid FROM volume_drive_log l
+        JOIN jsonb_to_recordset(${JSON.stringify(rest)}::jsonb) AS t(path text, vid text) ON l.path = t.path AND l.vid = t.vid
+       WHERE l.volume_id = ${volumeId} AND l.seq <= ${Number(row.driveLogReadSeq)} AND l.mount_id <> ${mountId} AND NOT l.contested
+    `) as Array<{ path: string; vid: string }>;
+    for (const l of logged) viaLog.add(key(l));
+  }
+  const kept = removed.filter((r) => ok.has(r.vid) || viaLog.has(key(r)));
+  return { kept, dropped: removed.length - kept.length };
 }
 
 /**
@@ -273,15 +404,12 @@ export async function givenBase(tx: Tx, volumeId: string, mountId: string | null
  */
 export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   const subPath = args.subPath ?? '';
-  // A commit naming copies its mount removed before any of its commits
-  // indexed them carries a change its image cannot show (removedCopiesOf):
-  // it is never foreign-only.
-  const carries = subPath === '' && removedCopiesOf(args.stats).length > 0;
-  const foreignOnly = args.foreignOnly === true && !carries;
   let written: CommitRecord | null = null;
   let clamped: { declared: string; used: string } | null = null;
+  let droppedCopies = 0;
+  let foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
-    clamped = null; // a retried transaction decides again
+    clamped = null; droppedCopies = 0; // a retried transaction decides again
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('update');
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
 
@@ -314,6 +442,18 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
     }
+    // Copies the mount removed before any of its commits indexed them, kept
+    // only where the mount could have held that version (givenRemovedCopies).
+    let removed = subPath === '' ? removedCopiesOf(args.stats) : [];
+    if (removed.length && args.mountId) {
+      const f = await givenRemovedCopies(tx, vol.id, args.mountId, args.generation, removed);
+      removed = f.kept;
+      droppedCopies = f.dropped;
+    }
+    // A commit naming copies its mount removed carries a change its image
+    // cannot show: it is never foreign-only.
+    const carries = removed.length > 0;
+    foreignOnly = args.foreignOnly === true && !carries;
     if (args.requireHead && (vol.headCommitId !== args.baseCommitId || busy || subPath !== '')) {
       throw new VolConflict(409, 'head_moved', 'the volume head moved past this commit\'s base', { head_commit_id: vol.headCommitId });
     }
@@ -329,7 +469,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     }
     // The base the merge diffs against: never a head commit this mount was
     // not given (givenBase), or the merge deletes what the mount never saw.
-    const given = await givenBase(tx, vol.id, args.mountId, base);
+    const given = await givenBase(tx, vol.id, args.mountId, base, args.generation);
     const baseId = given.clampedFrom ? given.base!.id : args.baseCommitId;
     if (given.clampedFrom) clamped = { declared: given.clampedFrom, used: baseId! };
 
@@ -341,7 +481,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
       subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
       logicalBytes: args.logicalBytes, fileCount: args.fileCount,
-      stats: clamped ? { ...(args.stats ?? {}), declared_base_id: clamped.declared } : (args.stats ?? {}), createdAt: now,
+      stats: statsOf(args.stats, clamped, droppedCopies ? { removed, dropped: droppedCopies } : null), createdAt: now,
       metaFlushed: meta.length === 0,
     };
     // The commit row first (the rows below reference it), then every other
@@ -400,6 +540,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   if (written) void writeCommitJson(written);
   const clampedBase = clamped as { declared: string; used: string } | null;
   if (clampedBase) alertClampedBase(args, clampedBase);
+  if (droppedCopies) alertDroppedCopies(args, droppedCopies);
   notifyVol(headKey(args.volumeId));
   // Only a commit on the head moves it; a queued one is synced to when its
   // merge lands (completeMerge schedules the syncs then).
@@ -627,6 +768,31 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   if (retryAt !== null) scheduleRedispatch(volumeId, retryAt);
   if (hostToWake) wakeHost(hostToWake);
   return commandId;
+}
+
+/** The stats a commit is stored with: the host's, plus what submitCommit decided against its word. */
+function statsOf(stats: Record<string, unknown> | null | undefined, clamped: { declared: string } | null,
+  copies: { removed: Array<{ path: string; vid: string }>; dropped: number } | null): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(stats ?? {}) };
+  if (clamped) out.declared_base_id = clamped.declared;
+  if (copies) {
+    out.removed_copies = copies.removed;
+    out.removed_copies_dropped = copies.dropped;
+  }
+  return out;
+}
+
+/**
+ * A mount's commit named removed copies of versions it was never given
+ * (givenRemovedCopies). They were dropped, so the files stay; the claim says
+ * some part of the system thinks the mount held files it did not.
+ */
+function alertDroppedCopies(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'commitId'>, dropped: number): void {
+  console.error(`[vol] ALERT commit ${args.commitId} of mount ${args.mountId} on ${args.volumeId} named ${dropped} removed copies `
+    + `of versions the mount was never given; dropped, so those files stay on the head`);
+  captureMessage('volume commit named removed copies its mount was never given', 'warning', {
+    alertKey: 'vol_commit_removed_copies_not_given', volumeId: args.volumeId, mountId: args.mountId ?? null, commitId: args.commitId, dropped,
+  });
 }
 
 /**
