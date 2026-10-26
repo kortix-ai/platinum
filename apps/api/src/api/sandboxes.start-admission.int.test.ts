@@ -17,7 +17,7 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { K, resetConfig, setConfig } from '../config';
-import { _resetStartAdmissionForTests } from '../startAdmission';
+import { _resetStartAdmissionForTests, defaultAdmissionDeps } from '../startAdmission';
 import { sandboxesRoute } from './sandboxes';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -140,6 +140,60 @@ describe('resident /start on a CPU-saturated host', () => {
     expect(await res.json()).toMatchObject({ code: 'capacity', state: 'stopped' });
     expect(await state(id)).toBe('stopped');
   });
+
+  dbTest('new waiters do not count as active starts in a cached load view', async () => {
+    await setFlags({ on: true, saturated: 1 });
+    const h = await host(98);
+    const ids = [await stopped(h), await stopped(h)];
+    const originalLoad = defaultAdmissionDeps.load;
+    let signalFirst!: () => void, signalSecond!: () => void, signalRead!: () => void;
+    const firstEntered = new Promise<void>(resolve => { signalFirst = resolve; });
+    const bothQueued = new Promise<void>(resolve => { signalSecond = resolve; });
+    const firstReadDone = new Promise<void>(resolve => { signalRead = resolve; });
+    const requests: ReturnType<typeof start>[] = [];
+    let initial = true;
+    try {
+      // Order real database reads: the first snapshot excludes only the first
+      // caller, while the second must exclude both callers now waiting.
+      defaultAdmissionDeps.load = async (hostId, exclude) => {
+        if (hostId !== h) return originalLoad(hostId, exclude);
+        if (initial && exclude.length === 1 && exclude[0] === ids[0]) {
+          initial = false;
+          signalFirst();
+          await bothQueued;
+          try { return await originalLoad(hostId, exclude); }
+          finally { signalRead(); }
+        }
+        if (exclude.includes(ids[0]) && exclude.includes(ids[1])) {
+          signalSecond();
+          await firstReadDone;
+        }
+        return originalLoad(hostId, exclude);
+      };
+      requests.push(start(ids[0], '?wait_timeout_ms=50'));
+      await Promise.race([
+        firstEntered,
+        Bun.sleep(3000).then(() => { throw new Error('first admission was not reached'); }),
+      ]);
+      requests.push(start(ids[1], '?wait_timeout_ms=50'));
+      const responses = await Promise.all(requests);
+      expect(responses.map(response => response.status).sort()).toEqual([200, 503]);
+      const winner = ids[responses.findIndex(response => response.status === 200)];
+      const loser = ids.find(id => id !== winner)!;
+      expect(await state(winner)).toBe('starting');
+      expect(await state(loser)).toBe('stopped');
+      const [allocation] = await pg!`SELECT cpu_allocated FROM hosts WHERE id=${h}`;
+      expect(Number(allocation.cpu_allocated)).toBe(2);
+      const commands = await pg!`SELECT sandbox_id,op FROM host_commands
+        WHERE sandbox_id IN (${ids[0]},${ids[1]}) AND status IN ('pending','in_progress')`;
+      expect([...commands]).toEqual([{ sandbox_id: winner, op: 'sandbox.start' }]);
+    } finally {
+      signalSecond();
+      signalRead();
+      defaultAdmissionDeps.load = originalLoad;
+      await Promise.allSettled(requests);
+    }
+  }, 10_000);
 
   dbTest('flag ON: a storm of 6 starts at 98% CPU is queued through 2 slots and every start is admitted — no 503', async () => {
     await setFlags({ on: true, saturated: 2 });

@@ -357,6 +357,7 @@ When a committed readiness notification arrives during a state read, the wait re
 Starting a stopped sandbox while its host is busy. A `/start` of a box that already lives on a host re-takes the RAM its `/stop` released, so only the host's allocation limits can refuse it outright. With `placement.start_admission_queue` on, a start that arrives while the host is busy (many starts in flight, or its measured CPU over `overcommit.host_cpu_refuse_pct` during a resume storm) waits for one of the host's start slots instead of being refused at once:
 - `placement.start_admission_slots` (default 8) concurrent starts per host, or `placement.start_admission_slots_saturated` (default 2) while its CPU is over the line, so a saturated host keeps starting boxes;
 - slots go to the org with the fewest starts in flight on that host first, then in arrival order;
+- waiting requests do not consume active-start slots; the load view is refreshed when the waiter list changes;
 - the wait is bounded by `placement.start_admission_wait_ms` (default 30 s, or the call's `wait_timeout_ms` if shorter) and the queue by `placement.start_admission_max_queue` (default 64).
   The same request does not queue on its source host a second time when the relocation anti-flap guard keeps it there.
 

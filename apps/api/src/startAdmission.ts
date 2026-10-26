@@ -74,7 +74,15 @@ const admits = new Map<string, { orgId: string; at: number }[]>();
 let seqNo = 0;
 const POLL_MS = 250;
 const LOAD_TTL_MS = 200;
-const loadCache = new Map<string, { at: number; p: Promise<HostStartLoad> }>();
+const loadCache = new Map<string, { at: number; exclude: string[]; p: Promise<HostStartLoad> }>();
+
+function sameExclusions(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 /** A Postgres text[] literal as ONE bound parameter (billingArchive.ts does the same). */
 const pgTextArray = (xs: string[]): string =>
@@ -103,12 +111,14 @@ async function dbLoad(hostId: string, exclude: string[]): Promise<HostStartLoad>
 
 export const defaultAdmissionDeps: AdmissionDeps = {
   load(hostId, exclude) {
-    // One read per host per poll, shared by every waiter on that host.
+    // Share a read only while its waiter exclusions still match. A new waiter
+    // must not be counted as an active start by an earlier snapshot.
     const hit = loadCache.get(hostId);
     const t = Date.now();
-    if (hit && t - hit.at < LOAD_TTL_MS) return hit.p;
-    const p = dbLoad(hostId, exclude);
-    loadCache.set(hostId, { at: t, p });
+    if (hit && t - hit.at < LOAD_TTL_MS && sameExclusions(hit.exclude, exclude)) return hit.p;
+    const excluded = exclude.slice();
+    const p = dbLoad(hostId, excluded);
+    loadCache.set(hostId, { at: t, exclude: excluded, p });
     p.catch(() => loadCache.delete(hostId));
     return p;
   },
