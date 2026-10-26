@@ -352,6 +352,8 @@ A start that must copy the snapshot to another host can take longer than one req
 
 A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
 
+When a committed readiness notification arrives during a state read, the wait rechecks the state before sleeping again, even when notifications share a wall-clock tick. Rechecks keep the original deadline; backstop polling still covers other writers and lost notifications.
+
 Starting a stopped sandbox while its host is busy. A `/start` of a box that already lives on a host re-takes the RAM its `/stop` released, so only the host's allocation limits can refuse it outright. With `placement.start_admission_queue` on, a start that arrives while the host is busy (many starts in flight, or its measured CPU over `overcommit.host_cpu_refuse_pct` during a resume storm) waits for one of the host's start slots instead of being refused at once:
 - `placement.start_admission_slots` (default 8) concurrent starts per host, or `placement.start_admission_slots_saturated` (default 2) while its CPU is over the line, so a saturated host keeps starting boxes;
 - slots go to the org with the fewest starts in flight on that host first, then in arrival order;

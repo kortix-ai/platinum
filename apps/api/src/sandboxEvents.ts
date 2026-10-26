@@ -64,11 +64,21 @@ function waitFor<T extends Payload>(key: string, timeoutMs: number): Promise<Wai
 // read once on wake (or on the backstop, which still covers writers that do
 // not notify — the reconciler, another CP). Bounded, insertion-ordered; an
 // entry is re-inserted on update so eviction drops the least recently woken.
-const lastNotifyAt = new Map<string, number>();
+// The revision also closes read-to-subscribe races when two notifications have
+// the same Date.now() value, or the wall clock moves backwards.
+const lastNotifyAt = new Map<string, { at: number; version: number }>();
+let nextNotificationVersion = 0;
 const NOTIFY_CLOCK_MAX = 50_000;
 function stamp(sandboxId: string): void {
-  if (lastNotifyAt.has(sandboxId)) lastNotifyAt.delete(sandboxId);
-  lastNotifyAt.set(sandboxId, Date.now());
+  let entry = lastNotifyAt.get(sandboxId);
+  if (entry) {
+    lastNotifyAt.delete(sandboxId);
+    entry.at = Date.now();
+    entry.version = ++nextNotificationVersion;
+  } else {
+    entry = { at: Date.now(), version: ++nextNotificationVersion };
+  }
+  lastNotifyAt.set(sandboxId, entry);
   if (lastNotifyAt.size > NOTIFY_CLOCK_MAX) {
     const oldest = lastNotifyAt.keys().next().value;
     if (oldest !== undefined) lastNotifyAt.delete(oldest);
@@ -77,7 +87,12 @@ function stamp(sandboxId: string): void {
 /** True when notifySandbox(sandboxId) ran at or after `sinceMs` (Date.now() units). */
 export function sandboxNotifiedSince(sandboxId: string, sinceMs: number): boolean {
   const t = lastNotifyAt.get(sandboxId);
-  return t !== undefined && t >= sinceMs;
+  return t !== undefined && t.at >= sinceMs;
+}
+
+/** Opaque process-local revision to compare around an awaited state read. */
+export function sandboxNotificationVersion(sandboxId: string): number {
+  return lastNotifyAt.get(sandboxId)?.version ?? 0;
 }
 
 /** What a committed sandbox transition can hand its waiters, so they need not re-read. */
@@ -105,7 +120,7 @@ export function notifyCommand(commandId: string): void {
 /** True when notifyCommand(commandId) ran at or after `sinceMs`. */
 export function commandNotifiedSince(commandId: string, sinceMs: number): boolean {
   const t = lastNotifyAt.get(`cmd:${commandId}`);
-  return t !== undefined && t >= sinceMs;
+  return t !== undefined && t.at >= sinceMs;
 }
 
 /** Block until the sandbox is notified or `timeoutMs` passes; then RE-READ the row. */

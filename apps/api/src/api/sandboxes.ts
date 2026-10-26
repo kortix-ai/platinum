@@ -8,7 +8,7 @@ import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
 import { Hono } from 'hono';
-import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
+import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince, sandboxNotificationVersion } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
@@ -1978,10 +1978,14 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
       }
       continue;
     }
+    const notificationVersion = sandboxNotificationVersion(sbxId);
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!s) return state;
     state = s.state;
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
+    // A completion can commit/notify after this SELECT took its snapshot but
+    // before it resolves. Re-read now rather than subscribing after the wake.
+    if (sandboxNotificationVersion(sbxId) !== notificationVersion) continue;
     // Sleep until the host's completion handler says this row changed, or the
     // backstop passes — then re-read. One create used to spend 18 of its ~35
     // database round trips in this loop (sandboxEvents.ts).

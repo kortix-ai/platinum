@@ -14,7 +14,7 @@
 //    still on its way is 202 + Retry-After, as the join path already answered.
 //    /stop and /pause with `?wait_for_state=stopped` follow the same rule.
 
-import { afterAll, beforeAll, beforeEach, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
@@ -22,6 +22,9 @@ import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTempla
 import { hostsRoute } from './hosts';
 import { sandboxesRoute } from './sandboxes';
 import { restoreFieldsFromRecord, startRestoreFromResult } from '../startRestore';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import { notifySandbox } from '../sandboxEvents';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -207,6 +210,53 @@ describe('the host-reported restore', () => {
     expect(body.state).toBe('running');
     expect(body.restore).toBeUndefined();
     expect(body.ram_restored).toBeUndefined();
+  });
+});
+
+describe('a completion during the state read', () => {
+  dbTest('/start observes the committed state even when both notifications share a clock tick', async () => {
+    const { sandboxId } = await startingBox();
+    const notificationTick = Date.now() + 60_000;
+    const notifyAtSameTick = (state: string) => {
+      const clock = spyOn(Date, 'now').mockReturnValueOnce(notificationTick);
+      try { notifySandbox(sandboxId, { state }); } finally { clock.mockRestore(); }
+    };
+    // Force the first state read, including after a wall-clock rollback.
+    notifyAtSameTick('starting');
+    let delivered = false;
+    const select = db.select.bind(db);
+    const selectSpy = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      const builder = select(fields);
+      if (Object.keys(fields ?? {}).length !== 1 || fields?.state !== sandboxes.state) return builder;
+      const from = builder.from.bind(builder);
+      builder.from = ((table: any) => {
+        const query = from(table);
+        const execute = query.execute.bind(query);
+        query.execute = async (...args: Parameters<typeof query.execute>) => {
+          const snapshot = await execute(...args);
+          if (!delivered && query.toSQL().params.includes(sandboxId)) {
+            delivered = true;
+            expect(snapshot[0]?.state).toBe('starting');
+            // Delay delivery of a real, now-stale PostgreSQL snapshot until a
+            // second connection has committed and notified the running state.
+            await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${sandboxId}`;
+            notifyAtSameTick('running');
+          }
+          return snapshot;
+        };
+        return query;
+      }) as typeof builder.from;
+      return builder;
+    }) as typeof db.select);
+    try {
+      const response = await post(`${sandboxId}/start?wait_for_state=running&wait_timeout_ms=300`);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ id: sandboxId, state: 'running' });
+      const [committed] = await pg!`SELECT state FROM sandboxes WHERE id = ${sandboxId}`;
+      expect(committed.state).toBe('running');
+    } finally {
+      selectSpy.mockRestore();
+    }
   });
 });
 
