@@ -234,6 +234,10 @@ type Mount struct {
 	ra readahead
 	wb mountWB
 
+	// fdur: the dirty-since-flush set, made by the first flush under the
+	// node or peer level (flushdur.go). nil under commit.
+	fdur atomic.Pointer[flushState]
+
 	reads, writes, flushes, coldReads atomic.Int64
 }
 
@@ -411,16 +415,28 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 			m.ioErr("write", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
 		}
+		if r.Flags&ublk.FlagFUA != 0 {
+			if level := m.durability(); level != DurabilityCommit {
+				if err := m.durableFlush(ctx, level); err != nil {
+					m.ioErr("fua", r.Off, r.Len, err)
+					return -int32(syscall.EIO)
+				}
+			}
+		}
 		return int32(r.Len)
 	case ublk.OpFlush:
 		m.flushes.Add(1)
-		// The volume's durability is the S3 commit: a host crash loses the
-		// VM anyway, and a server crash keeps the page cache. So a flush is
-		// acknowledged at once and schedules a commit, unless it is the
-		// write-back of a commit's own freeze: that one would only schedule
-		// the next commit, and a guest writing a little all the time then
-		// committed (and uploaded its journal blocks) at the minimum interval
-		// for good.
+		if level := m.durability(); level != DurabilityCommit {
+			return m.handleDurableFlush(ctx, level)
+		}
+		// Under the commit level (the default) the volume's durability is
+		// the S3 commit: a host crash loses the VM anyway, and a server
+		// crash keeps the page cache. So a flush is acknowledged at once and
+		// schedules a commit, unless it is the write-back of a commit's own
+		// freeze: that one would only schedule the next commit, and a guest
+		// writing a little all the time then committed (and uploaded its
+		// journal blocks) at the minimum interval for good. The node and peer
+		// levels wait for their copies first (flushdur.go).
 		if m.freezing.Load() {
 			return 0
 		}
@@ -516,6 +532,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	if fast {
 		_, err := a.ovl.WriteAt(p, off)
 		a.bm.bump(off/BlockSize, (end-1)/BlockSize)
+		m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 		return err
 	}
 	unlock := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
@@ -555,6 +572,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	}
 	a.bm.setWritten(u0, u1)
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
+	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 	return nil
 }
 
@@ -602,6 +620,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 	}
 	a.bm.setZero(u0, u1)
 	a.bm.bump(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
+	m.markFlushDirty(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	return nil
 }
 

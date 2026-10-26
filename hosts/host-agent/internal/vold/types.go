@@ -76,7 +76,21 @@ type Policy struct {
 	// commit's blocks into L1 in the background (prewarm.go), ahead of the
 	// guest's first walk and full read.
 	Prewarm bool `json:"prewarm,omitempty"`
+	// Durability is what a guest flush (fsync, FUA) waits for on a
+	// read/write mount (flushdur.go): "commit" (absent: the host default,
+	// PT_VOL_FLUSH_DURABILITY, else commit) acks at once and the data is
+	// durable with the next commit; "node" acks once the overlay is on this
+	// host's disk; "peer" also once the blocks and a flush manifest are on
+	// the regional L2 (S3 without one).
+	Durability string `json:"durability,omitempty"`
 }
+
+// Flush durability levels (Policy.Durability).
+const (
+	DurabilityCommit = "commit"
+	DurabilityNode   = "node"
+	DurabilityPeer   = "peer"
+)
 
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
 // inline commit metadata, the meta-flushed and blocks-flushed reports, GET

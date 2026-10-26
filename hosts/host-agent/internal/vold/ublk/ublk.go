@@ -65,6 +65,12 @@ const (
 	OpWriteSame   = 4
 	OpWriteZeroes = 5
 
+	// FlagFUA is UBLK_IO_F_FUA in Request.Flags (op_flags >> 8): the write
+	// must be durable before it completes. The kernel sends it only to a
+	// device that advertises FUA; without it, it follows the write with a
+	// FLUSH instead.
+	FlagFUA = 1 << 5
+
 	attrReadOnly      = 1 << 0
 	attrVolatileCache = 1 << 2
 
