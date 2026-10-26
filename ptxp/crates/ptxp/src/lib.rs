@@ -37,6 +37,7 @@ pub fn main() -> i32 {
     };
     // A window's held shell on a box: no threads, no metrics, nothing printed.
     if let Some(cli::Command::Hold(h)) = &cli.command {
+        image::ensure_box_services();
         return ptxp_term::hold::main(h.action());
     }
     let g = &cli.global;
