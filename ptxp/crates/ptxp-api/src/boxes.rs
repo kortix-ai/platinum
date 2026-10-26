@@ -386,7 +386,7 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> 
         "ram_mb": size.ram_mb,
         "disk_gb": size.disk_gb,
         "root_volume": true,
-        "volumes": { spec::HOME_MOUNT: { "volume": home, "share": "node" } },
+        "volumes": { spec::HOME_MOUNT: sandbox::node_mount_spec(home) },
         "metadata": { spec::META_KIND: spec::KIND_BOX, spec::META_BOX: name, spec::META_HOME: home },
         // No env vars: a root-volume box with env fails to boot on hosts before
         // fix/root-volume-boot-env ("inject boot environment … not a regular
@@ -611,7 +611,7 @@ pub async fn fork(ctx: &Ctx, from: &DevBox, name: &str) -> anyhow::Result<DevBox
         }
         let mounts = sandbox::mounts(ctx, &b).await.unwrap_or_default();
         if !mounts.iter().any(|m| m.mount_path == spec::HOME_MOUNT) {
-            sandbox::attach_mount(ctx, &b, &sandbox::MountReq { volume: home.clone(), mount_path: spec::HOME_MOUNT.into(), read_only: false, share: Some("node".into()) }).await?;
+            sandbox::attach_mount(ctx, &b, &sandbox::MountReq::node(home.clone(), spec::HOME_MOUNT)).await?;
             span.attr("home_reattached", true);
         }
         span.phase("fixup");
@@ -827,7 +827,7 @@ pub async fn work_for_create(ctx: &Ctx) -> Work {
 /// A create body with the workspace mount added when `/work` is shared.
 pub fn with_work(body: &mut Value, work: &Work) {
     if let (Some(v), Some(vols)) = (work.volume(), body.get_mut("volumes").and_then(|v| v.as_object_mut())) {
-        vols.insert(spec::WORK.into(), serde_json::json!({ "volume": v, "share": "node" }));
+        vols.insert(spec::WORK.into(), sandbox::node_mount_spec(v));
     }
 }
 
@@ -885,8 +885,8 @@ mod tests {
         with_work(&mut b, &Work::Local { reason: WorkLocal::NodeShareOff });
         assert!(b["volumes"].get("/work").is_none());
         with_work(&mut b, &Work::Shared { volume: "home-e2e-vc-1-work".into() });
-        assert_eq!(b["volumes"]["/work"], json!({"volume":"home-e2e-vc-1-work","share":"node"}));
-        assert_eq!(b["volumes"]["/home/dev"], json!({"volume":"home","share":"node"}), "the home stays");
+        assert_eq!(b["volumes"]["/work"], json!({"volume":"home-e2e-vc-1-work","share":"node","share_fallback":"private"}));
+        assert_eq!(b["volumes"]["/home/dev"], json!({"volume":"home","share":"node","share_fallback":"private"}), "the home stays");
     }
 
     #[test]
@@ -944,7 +944,7 @@ mod tests {
         let b = create_body("main", Size::default(), "home-e2e-1", Some("eu-west"));
         assert_eq!(b["name"], "box-main");
         assert_eq!(b["root_volume"], true);
-        assert_eq!(b["volumes"]["/home/dev"], json!({"volume":"home-e2e-1","share":"node"}));
+        assert_eq!(b["volumes"]["/home/dev"], json!({"volume":"home-e2e-1","share":"node","share_fallback":"private"}));
         assert_eq!(b["metadata"], json!({"pt.experience":"box","pt.box":"main","pt.home":"home-e2e-1"}));
         assert_eq!(b["region"], "eu-west");
         assert_eq!(b["auto_archive_days"], 0);

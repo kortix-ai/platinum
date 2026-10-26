@@ -242,12 +242,7 @@ impl Bench<'_> {
             b.name = name.to_string();
             let mounts = ptxp_api::sandbox::mounts(self.ctx, &b).await.unwrap_or_default();
             if !mounts.iter().any(|m| m.mount_path == spec::HOME_MOUNT) {
-                let req = ptxp_api::sandbox::MountReq {
-                    volume: from.home.clone().unwrap_or_else(|| self.opts.home.clone()),
-                    mount_path: spec::HOME_MOUNT.into(),
-                    read_only: false,
-                    share: Some("node".into()),
-                };
+                let req = ptxp_api::sandbox::MountReq::node(from.home.clone().unwrap_or_else(|| self.opts.home.clone()), spec::HOME_MOUNT);
                 ptxp_api::sandbox::attach_mount(self.ctx, &b, &req).await?;
                 row.phases.insert("home".into(), ms(mark));
                 mark = Instant::now();
@@ -963,7 +958,7 @@ pub(super) fn create_body(name: &str, home: &str, size: Size, region: Option<&st
         "ram_mb": size.ram_mb,
         "disk_gb": size.disk_gb,
         "root_volume": true,
-        "volumes": { spec::HOME_MOUNT: { "volume": home, "share": "node" } },
+        "volumes": { spec::HOME_MOUNT: ptxp_api::sandbox::node_mount_spec(home) },
         "metadata": { spec::META_KIND: spec::KIND_BOX, spec::META_BOX: name, spec::META_HOME: home },
         "auto_stop_minutes": 60,
         "auto_archive_days": 0,
@@ -1239,6 +1234,7 @@ mod tests {
         assert_eq!(b["root_volume"], true);
         assert_eq!(b["volumes"]["/home/dev"]["volume"], "home-bench");
         assert_eq!(b["volumes"]["/home/dev"]["share"], "node");
+        assert_eq!(b["volumes"]["/home/dev"]["share_fallback"], "private");
         assert_eq!(b["metadata"]["pt.experience"], "box");
         assert_eq!(b["metadata"]["pt.box"], "bench-ab12-1");
         assert_eq!(b["metadata"]["pt.home"], "home-bench");

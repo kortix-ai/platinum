@@ -175,7 +175,9 @@ export async function forkBox(b: Box, name: string, onStep: (s: string) => void)
   const mounts: any[] = m?.mounts || [];
   if (!mounts.some((x) => x.mount_path === HOME_MOUNT)) {
     onStep('Attaching your home');
-    await api.post(attachMountUrl(id), { volume: b.home, mount_path: HOME_MOUNT, read_only: false, share: 'node' });
+    // share_fallback "private": run private when node share is unavailable
+    // instead of a 409 (an API without the field ignores it).
+    await api.post(attachMountUrl(id), { volume: b.home, mount_path: HOME_MOUNT, read_only: false, share: 'node', share_fallback: 'private' });
   }
   return id;
 }

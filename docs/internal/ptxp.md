@@ -980,7 +980,7 @@ of the superseded prototype.
 
 | Object | Name | What it is |
 |---|---|---|
-| Home volume | `home` (per org, override with `PT_HOME_VOLUME`; on a box, box setup writes the one it mounts to `/etc/pt-experience/home`, so its context, `ptxp scale` and `/work`'s volume name follow that home, not the org's `home`) | `$HOME` of every box. Mounted with `share: "node"` |
+| Home volume | `home` (per org, override with `PT_HOME_VOLUME`; on a box, box setup writes the one it mounts to `/etc/pt-experience/home`, so its context, `ptxp scale` and `/work`'s volume name follow that home, not the org's `home`) | `$HOME` of every box. Mounted with `share: "node"` and `share_fallback: "private"` (every PTXP node mount — create, attach, `/work`, fork re-attach, fresh remount — sends it: a mount that cannot be node-shared runs private rather than answering 409 `share_unavailable`; an API without the field ignores it) |
 | Template | `pt-experience-<rev>` (`pt-experience-4`) | one per image rev ("The box image"): a template its boxes use cannot be rebuilt in place, so a new rev is a new name and older boxes keep theirs. The prototype's rev 1 is `pt-experience` |
 | Box | sandbox named `box-<name>` | `root_volume: true` (its whole disk is a volume: survives anything, forks by metadata, starts on any host) |
 

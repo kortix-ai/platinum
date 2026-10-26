@@ -78,6 +78,34 @@ pub struct MountReq {
     pub read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
+    /// What a `share: "node"` mount does when it cannot be node-shared:
+    /// [`SHARE_FALLBACK`] mounts a private copy. Without it an API that knows
+    /// the field refuses (409 `share_unavailable`) a volume node-shared on
+    /// another host; one that does not know it ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_fallback: Option<String>,
+}
+
+/// The `share_fallback` every PTXP `share: "node"` mount sends: run private
+/// when node share is unavailable (what a node mount always did before the
+/// API could refuse). An API without the field ignores the unknown key.
+pub const SHARE_FALLBACK: &str = "private";
+
+impl MountReq {
+    /// A read/write `share: "node"` mount that falls back to a private copy.
+    pub fn node(volume: impl Into<String>, mount_path: impl Into<String>) -> Self {
+        MountReq { volume: volume.into(), mount_path: mount_path.into(), read_only: false, share: Some("node".into()), share_fallback: Some(SHARE_FALLBACK.into()) }
+    }
+
+    /// A read/write private mount.
+    pub fn private(volume: impl Into<String>, mount_path: impl Into<String>) -> Self {
+        MountReq { volume: volume.into(), mount_path: mount_path.into(), read_only: false, share: Some("private".into()), share_fallback: None }
+    }
+}
+
+/// A sandbox-create `volumes` entry for a `share: "node"` mount, with the same fallback.
+pub fn node_mount_spec(volume: &str) -> Value {
+    serde_json::json!({ "volume": volume, "share": "node", "share_fallback": SHARE_FALLBACK })
 }
 
 pub async fn mounts(ctx: &Ctx, b: &DevBox) -> Result<Vec<Mount>> {
@@ -226,7 +254,12 @@ mod tests {
     fn mount_rows() {
         let m: Mount = serde_json::from_value(json!({"id":"vm_1","mount_path":"/home/dev","state":"mounted","share_effective":"private","generation":3})).unwrap();
         assert_eq!((m.mount_path.as_str(), m.read_only), ("/home/dev", false));
-        let r = serde_json::to_value(MountReq { volume: "home".into(), mount_path: "/x".into(), read_only: true, share: None }).unwrap();
+        let r = serde_json::to_value(MountReq { volume: "home".into(), mount_path: "/x".into(), read_only: true, share: None, share_fallback: None }).unwrap();
         assert_eq!(r, json!({"volume":"home","mount_path":"/x","read_only":true}));
+        let n = serde_json::to_value(MountReq::node("home", "/home/dev")).unwrap();
+        assert_eq!(n, json!({"volume":"home","mount_path":"/home/dev","read_only":false,"share":"node","share_fallback":"private"}));
+        let p = serde_json::to_value(MountReq::private("home", "/home/dev")).unwrap();
+        assert_eq!(p, json!({"volume":"home","mount_path":"/home/dev","read_only":false,"share":"private"}), "a private mount has nothing to fall back from");
+        assert_eq!(node_mount_spec("w"), json!({"volume":"w","share":"node","share_fallback":"private"}));
     }
 }

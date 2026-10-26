@@ -1240,7 +1240,7 @@ pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn 
     let mut err = None;
     for attempt in 0..2 {
         let mnt = format!("/mnt/pt-transfer-{}", id36());
-        let req = MountReq { volume: home_volume(), mount_path: mnt.clone(), read_only: true, share: None };
+        let req = MountReq { volume: home_volume(), mount_path: mnt.clone(), read_only: true, share: None, share_fallback: None };
         let mount = match sandbox::attach_mount(ctx, b, &req).await {
             Ok(m) => m,
             Err(e) => {
