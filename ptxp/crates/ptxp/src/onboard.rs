@@ -176,6 +176,12 @@ pub fn port_collisions(repos: &[RepoPick]) -> Vec<PortCollision> {
             by_port.entry(p).or_default().push(r.plan.name.clone());
         }
     }
+    collisions_by_port(by_port)
+}
+
+/// Of the ports repos serve (port → the repos), the ones a process on this
+/// computer holds, with that process (onboarding's plan, `ptxp verify`).
+pub fn collisions_by_port(mut by_port: std::collections::BTreeMap<u16, Vec<String>>) -> Vec<PortCollision> {
     let ports: Vec<u16> = by_port.keys().copied().collect();
     ptxp_link::holder::collisions(&ports)
         .into_iter()

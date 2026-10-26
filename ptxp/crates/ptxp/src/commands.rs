@@ -2003,6 +2003,10 @@ async fn verify_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Resu
                 let _ = ptxp_ui::eprintln_above(&format!("  {:<26}  {} {}", "", paint(Tone::Dim, arrow), r.action));
             }
         }
+        // Not failures: the link shifts these ports here (the plan listed them too).
+        for pc in &rep.port_collisions {
+            let _ = ptxp_ui::eprintln_above(&format!("  {} {}", paint(Tone::Warn, "!"), crate::verify::collision_line(pc)));
+        }
         let bad = rep.rows.iter().filter(|r| !r.ok).count();
         let _ = ptxp_ui::eprintln_above("");
         let _ = ptxp_ui::eprintln_above(&format!("  {} ok{} · {} round{}", rep.rows.len() - bad, if bad == 0 { String::new() } else { format!(" · {bad} left for you") }, rep.rounds, if rep.rounds == 1 { "" } else { "s" }));
