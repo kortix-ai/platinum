@@ -150,6 +150,18 @@ share --yes --force` attached the workspace, got `flag_off`, detached it and
 undid the swap (`/work` and its files as before, 3.2 s). The node-shared path
 itself is unit-tested only until node share is on.
 
+**Status of the volume computer (2026-10-26, `21fd8dda2`).** The home and the
+machine are volumes today, and a box is disposable compute on them: stop,
+start, fork, `scale`, `ptxp new` and `scale --for-agent` all rebuild a box
+from volumes (E2E 293/0). Two things keep it short of 100 % volume-based:
+`/work` is per box until node share is on for the org (built behind the flag,
+above), and a private mount that falls behind its volume can lose files at
+commit (Known issues, the data-loss row; the platform fix is on
+`fix/vol-stale-mount-merge` and not complete). Until both close, PTXP guards
+every API write to the home (`fresh.rs`: pull, refresh in place or remount,
+then check the written paths at head) and `ptxp verify` repairs a stale home
+mount (E2E R4: 24 uploads under an open shell, all 24 seen and kept).
+
 ## Requirements
 
 | # | Requirement | Acceptance |
@@ -622,7 +634,17 @@ past its idle window, without it the box was stopped and `main` was not;
 a scale for one agent was refused on a no and, on a yes, started the
 sleeping box (50.6 s: start 4–5 s, box setup the rest); once its boot load
 passed it was handed over as idle (nothing added, nothing asked) and a
-second agent was refused by `max_boxes = 2`.
+second agent was refused by `max_boxes = 2`. Full E2E (R24, 9 rows,
+`e2e-2026-10-26T19-31-59.md` on `21fd8dda2`): the policy file (off by
+default, documented limits, `set`, bad values refused, `on`/`off`);
+`autopilot status` reads a fake agent on one extra box and never stops
+`main` or that box; `ptxp scale --for-agent 2` run *on a box* goes over the
+link to the computer, grants the idle box and refuses the second agent at
+`max-boxes`; a scale that would start a sleeping box asks first (the E2E
+answers through `PTXP_AUTOPILOT_ASK_CMD`, a recorder; no real dialog) and a
+no grants nothing; every decision is an `autopilot.decision` event. Not
+built: grow/shrink in place (needs live resize), deleting week-old stopped
+boxes, the `ptxp save` suggestion.
 
 **A new window: the box or a new one (built).** The hook's `ptxp attach
 --from-hook` starts one exec on the box (`/proc/loadavg`, `/proc/pressure/{cpu,memory}`
@@ -700,6 +722,22 @@ current. `ptxp doctor` runs `ptxp skill check` on the box: "Agent context"
 starting — opencode's file, a fresh `~/.pt/context.md`, current skill copies)
 and "Agent configs" (plaintext tokens in migrated agent configs, e.g. MCP
 headers in `opencode.jsonc`, named by file and key, never shown).
+
+Live (E2E R25, 19 rows, `e2e-2026-10-26T19-31-59.md` on `21fd8dda2`): each
+box's context names its own agents and the other boxes' reports from the
+home, the state model and where work runs (including `ptxp scale
+--for-agent N`), stays under 6,000 chars (3.0–3.2 k) and holds no secret;
+box reports on the home hold numbers only; skill installs per agent, per
+project and per worktree keep `git status` clean, and `skill uninstall
+--project` takes them back. A box on a home other than the org's `home`
+now reads its home's name from `/etc/pt-experience/home` (it listed `home`'s
+boxes before), and scaled or forked boxes start `ptxp agent` (a copied pid
+file in the source's `/tmp` no longer counts). Rerun after the integration
+(R24 + R25 only, run `vc-ctx1`, 35/0, 2026-10-26 19:40 UTC):
+`PTXP_E2E_CONTEXT_OUT=<dir>` keeps both boxes' scrubbed contexts (only when
+the leak scan is clean); `-1`'s was 3,005 chars and named its `claude 1`,
+`main` and the stopped `-2`, node share off and `/work` per box, and `ptxp
+scale --for-agent N`.
 
 ## Starting where you are
 
@@ -890,8 +928,8 @@ moved but verify left items (`user_actions` in its JSON).
 | `platinum.dev/ptxp/releases` needs `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of the private repository) on the web deployment | needs the author's go-ahead (production config); until then `PTXP_DOWNLOAD_BASE` points elsewhere |
 | A template build that fails stays `building` for 20+ minutes and DELETE answers 409 `build_in_progress` | platform backlog; `POST /v1/templates/<id>/cancel` gets out, `ptxp image --rebuild` cannot by itself |
 | `/v1/billing/usage` over a whole month, `?series=day` and `/v1/billing/limits` take ~30 s for the author's org and often answer 503 "database unavailable" | platform backlog; `ptxp usage` reads everything at once, falls back to the limits' month spend and lists what did not answer |
-| A volume can get stuck for API writes: every `files` write to the author's `home` took 90 s then failed (504), with the box running or stopped, while a metadata fork of the same volume accepted writes in 0.8 s; detach of its mount stayed `unmounting` (2026-10-25, `vol_01M5PD59C5K87HMEHPDSXFVKKT`, kept as `home-stuck-20261025`). Likely a stale per-volume upload intent or merge lock after a 504'd upload | platform bug (to diagnose with production access); recovered by `ptxp save` (main restarts on its machine volume) and swapping the home to a fork. PTXP should detect a stuck home (a probe write > 30 s) and offer this swap itself |
-| **Data loss: a stale private mount's merge deleted ~12,000 files it never saw.** `home` (`vol_01M5SP257AV89MHDMJKKW2RR34`) had 21,513 files after onboarding's API upload (commit `vc_01M5TG1CMEFCEEF3RHS8YF3C6Z`, 2026-10-25 21:39 UTC); the box's mount, attached before that upload and never pulled, committed at 21:49:27 (`vc_01M5TGMEK1PPDFK05Q5SH2QH79`) and the merge produced 9,376 files. The same mount stayed on its old commit across a stop/start (docs say a start pulls the latest) | **platform bug, highest priority**: the merge must diff against the mount's base, never treat unseen files as deleted; a start must remount at head. Recovered with `pt vol restore` to the 21:39 commit (tagged `before-restore-20261026` first) and a detach (`commit=false`) + fresh attach. PTXP must, until fixed: never upload to the home through the API while a box mounts it without remounting after; `ptxp verify` compares each mount's `mounted_commit_id` to the volume head and remounts a stale one. **PTXP side built** (`crates/ptxp/src/fresh.rs`): onboarding's pull was a bare `…/pull`, which the host refuses with `volume_busy` while any file is open under the mount (a shell's cwd counts) and whose error was ignored, so the box's mount stayed on its attach commit; now every API write to the home (onboarding's upload, key and manifest; `move-secret`; the key renewal; `ptxp move`; `ptxp save`'s record) ends with the guard: a mount is stale when the head holds a commit after its `mounted_commit_id` it did not write (`mounted_commit_id` alone is not enough: it stays on the attach commit across the mount's own fast commits and names the merge's parent after a merge), and is repaired by a pull, or when busy by a marker plus a commit through the mount (the merge brings it to the head in place), or else by commit + detach `commit=false` + attach; the written paths are checked at head after. `ptxp verify` has the row "Home mounts current" (repair: the guard). Live (`fresh::live`, 2026-10-26, 120 files uploaded to a private mount's volume): pull 2.9 s, busy refresh 4.4 s, the box saw all 120 and its next commit kept them. The bug itself did not reproduce in `diagnostic_unguarded_stale_commit` (small volume: the stale mount's commit merged correctly, also across a stop/start): its trigger is still unknown. Integration (E2E 2026-10-26): onboarding's guard can end `still_stale` (other API writes — the box key, a repo's files — land between the pull and its re-read, unseen 3), and the old flow released the home hold anyway: `skill install` wrote the Codex pointer block into a `~/.codex/AGENTS.md` the box had not seen, and its merge replaced the user's file (the platform kept it as `AGENTS (conflict …).md`). Now the chown and the pointer blocks run only once the mount is provably current (`setup::pull_home_until_current`, up to 4 rounds, again after the manifest); still behind, the hold stays. `mount.fresh` records its repairs as `pull+refresh` (the scrubber drops arrays). Also found integrating (E2E 2026-10-26): a scaled or forked box boots with its source's `/tmp` (root disk), so box setup took the copied agent pid file for a live agent when that pid was any process there and never started `ptxp agent` (the box had no context agents, no reports, no link socket); `live` now counts only a running `ptxp`. Box setup's root shell created `/tmp/pt-link.log` root's, so a later start as dev from the computer's link failed (`cannot create /tmp/pt-link.log`, `ptxp scale --for-agent`: "no link agent on this box"); both starts hand the log to dev first. Repo transfer copies wait for the host's `.pt-repl.*.tmp` replication files to settle and retry a copy one vanished under (`cp: cannot stat …`); box setup makes `~/.local/bin` as root when the upload already wrote a root-owned `~/.local` |
+| A volume can get stuck for API writes: every `files` write to the author's `home` took 90 s then failed (504), with the box running or stopped, while a metadata fork of the same volume accepted writes in 0.8 s; detach of its mount stayed `unmounting` (2026-10-25, `vol_01M5PD59C5K87HMEHPDSXFVKKT`, kept as `home-stuck-20261025`). Likely a stale per-volume upload intent or merge lock after a 504'd upload | platform bug; cause found on `fix/vol-stale-mount-merge` (`8d3dbf096`, not deployed): every gateway change takes one per-volume mutex with no timeout, so a write queued behind a long merge answered after the proxy's 90 s (the 504s) and still ran; failing merges retry up to 16 times (~1 h) and the detach waits on its final commit's merge. Fixed there by a 20 s lock wait (retryable 503 `volume_busy`) and the merge-queue admin endpoints (inspect, kick); needs a host-agent and CP rollout. Recovered by `ptxp save` (main restarts on its machine volume) and swapping the home to a fork. PTXP should detect a stuck home (a probe write > 30 s) and offer this swap itself |
+| **Data loss: a stale private mount's merge deleted ~12,000 files it never saw.** `home` (`vol_01M5SP257AV89MHDMJKKW2RR34`) had 21,513 files after onboarding's API upload (commit `vc_01M5TG1CMEFCEEF3RHS8YF3C6Z`, 2026-10-25 21:39 UTC); the box's mount, attached before that upload and never pulled, committed at 21:49:27 (`vc_01M5TGMEK1PPDFK05Q5SH2QH79`) and the merge produced 9,376 files. The same mount stayed on its old commit across a stop/start (docs say a start pulls the latest) | **platform bug, highest priority. Fix in progress on `fix/vol-stale-mount-merge`** (`/Users/markokraemer/Projects/kortix/platinum-vol-merge-fix`, `8d3dbf096` + failing gap tests `6e74f5049`; local, not pushed or deployed). Proven: the merge itself is correct (it diffs against the base the commit names, at the CP model and the gateway; the incident's shape passes on unchanged code in git, drive and drive-given-head modes). The hole: `submitCommit` trusted the base the host named, so a mount naming a head it never held deletes everything that head has and it lacks, or is fast-forwarded to head as-is. `givenBase` now merges such a commit against the newest commit the CP gave the mount (never a fast-forward), keeps the claim in `stats.declared_base_id` and alerts `vol_commit_base_not_given`; a cold disk-only resume now pulls its git-mode mounts; API writes wait at most 20 s for the per-volume lock (then a retryable 503 `volume_busy`, not a late 504), and `GET`/`POST …/merge-queue[/kick]` admin endpoints show and unstick a volume's merge queue. **Review: not the whole fix.** Two gaps reproduce at the CP (failing tests in `staleMountMergeGaps.int.test.ts`): (1) a start records `mounted_commit_id = base = head` at dispatch, before a memory resume reopens the old generation, so until the host's best-effort report lands the stale mount's head claim counts as given — the incident's own stop → API upload → start sequence; (2) a drive-mode commit's `stats.removed_copies` go to the gateway unfiltered, so copies of files the mount never synced are deleted whatever the base. The actual 2026-10-25 trigger is unproven: it needs a read-only production look at the side commit merged into `vc_01M5TGMEK1PPDFK05Q5SH2QH79` (`base_id`, `mount_id`, `stats.removed_copies`) and its `volume.gateway.merge` payload. Ship only after both gaps are closed. Previously stated requirement: the merge must diff against the mount's base, never treat unseen files as deleted; a start must remount at head. Recovered with `pt vol restore` to the 21:39 commit (tagged `before-restore-20261026` first) and a detach (`commit=false`) + fresh attach. PTXP must, until fixed: never upload to the home through the API while a box mounts it without remounting after; `ptxp verify` compares each mount's `mounted_commit_id` to the volume head and remounts a stale one. **PTXP side built** (`crates/ptxp/src/fresh.rs`): onboarding's pull was a bare `…/pull`, which the host refuses with `volume_busy` while any file is open under the mount (a shell's cwd counts) and whose error was ignored, so the box's mount stayed on its attach commit; now every API write to the home (onboarding's upload, key and manifest; `move-secret`; the key renewal; `ptxp move`; `ptxp save`'s record) ends with the guard: a mount is stale when the head holds a commit after its `mounted_commit_id` it did not write (`mounted_commit_id` alone is not enough: it stays on the attach commit across the mount's own fast commits and names the merge's parent after a merge), and is repaired by a pull, or when busy by a marker plus a commit through the mount (the merge brings it to the head in place), or else by commit + detach `commit=false` + attach; the written paths are checked at head after. `ptxp verify` has the row "Home mounts current" (repair: the guard). Live (`fresh::live`, 2026-10-26, 120 files uploaded to a private mount's volume): pull 2.9 s, busy refresh 4.4 s, the box saw all 120 and its next commit kept them. The bug itself did not reproduce in `diagnostic_unguarded_stale_commit` (small volume: the stale mount's commit merged correctly, also across a stop/start): its trigger is still unknown. Integration (E2E 2026-10-26): onboarding's guard can end `still_stale` (other API writes — the box key, a repo's files — land between the pull and its re-read, unseen 3), and the old flow released the home hold anyway: `skill install` wrote the Codex pointer block into a `~/.codex/AGENTS.md` the box had not seen, and its merge replaced the user's file (the platform kept it as `AGENTS (conflict …).md`). Now the chown and the pointer blocks run only once the mount is provably current (`setup::pull_home_until_current`, up to 4 rounds, again after the manifest); still behind, the hold stays. `mount.fresh` records its repairs as `pull+refresh` (the scrubber drops arrays). Also found integrating (E2E 2026-10-26): a scaled or forked box boots with its source's `/tmp` (root disk), so box setup took the copied agent pid file for a live agent when that pid was any process there and never started `ptxp agent` (the box had no context agents, no reports, no link socket); `live` now counts only a running `ptxp`. Box setup's root shell created `/tmp/pt-link.log` root's, so a later start as dev from the computer's link failed (`cannot create /tmp/pt-link.log`, `ptxp scale --for-agent`: "no link agent on this box"); both starts hand the log to dev first. Repo transfer copies wait for the host's `.pt-repl.*.tmp` replication files to settle and retry a copy one vanished under (`cp: cannot stat …`); box setup makes `~/.local/bin` as root when the upload already wrote a root-owned `~/.local` |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 | Kortix parity round 1 (`devflow-kortix.sh`, 10 of 113 failed): private repos cloned before the uploaded gh login was dev's; platinum's dev key (Armor only) and dev-lane `.env.local` held under `--secrets dev`; no suna schema before the first `supabase start`; no keys for a new suna worktree; no Linux kortix CLI; env.sh dropped a caller's PATH in every zsh; bun 1.4.3 breaks platinum's refused-connection tests (CI pins 1.4.2) | fixed (round 1 fixes above); company's `validate`, both negative suites and 7 `bun-scripts-lib` tests fail on the Mac at the same company SHA (`15d43413`): repo state, not PTXP |
 | Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), Shift+Enter into Claude Code in a real window (R20), live proof of credential kinds other than gh and git (R2), the one-Enter recording on the converging binary (R1) | open; each needs a deploy, a real-credential lane, a template rebuild or a test the platform can force |
@@ -1284,10 +1322,24 @@ and the onboarding state from `/.pt/manifest.json`.
 
 ## Plan and status
 
-As of `7c97d00e7` (`fix(ptxp): kortix parity round 5`, 2026-10-25). Evidence
-paths are under `reports/experience/`. "E2E" is the live suite against
-production with a fixture home (`PTXP_BIN=ptxp/target/release/ptxp`). The
-last two full runs:
+As of `21fd8dda2` (`fix(ptxp): volume-computer integration`, 2026-10-26).
+Evidence paths are under `reports/experience/`. "E2E" is the live suite
+against production with a fixture home (`PTXP_BIN=ptxp/target/release/ptxp`).
+
+**Latest full run: `e2e-2026-10-26T19-31-59.md` on `21fd8dda2`: 293 passed,
+0 failed**, 1 skipped (warm-CDN install), 842 s, run `vc-int16`, with the new
+rows for the stale-mount guard (R4, 9), autopilot (R24, 9) and the
+distributed context and skill installs (R25, 19). `cargo test --workspace`
+570/0, clippy `-D warnings` clean, Linux musl x86_64 9,978 KiB and aarch64
+8,198 KiB. It found and fixed: onboarding releasing its home hold while the
+mount was still behind (the Codex pointer block then replaced a user's
+`~/.codex/AGENTS.md` at merge); a box on a non-`home` home listing the wrong
+boxes; scaled/forked boxes never starting `ptxp agent`; the box link agent
+unable to restart (root-owned `/tmp/pt-link.log`); repo transfer racing
+`.pt-repl.*.tmp` files. Platform: the data-loss and stuck-writes fixes are on
+`fix/vol-stale-mount-merge` (Known issues), not complete, not deployed.
+Shared `/work` is built behind node share (`90f953cde`, "State model"), off
+in production. Earlier runs, for history:
 
 - `e2e-2026-10-24T23-34-39.md` on `2dc101fda` (the lost-SYN redial fix):
   **237 passed, 0 failed**, 1 skipped (R15 warm-CDN install), 493 s, run
@@ -1302,7 +1354,8 @@ last two full runs:
 Kortix parity is round 6 on `7c97d00e7` (`ptxp-devflow-kortix.md`):
 **115 pass, 0 fail, 0 warn, 1 skip**.
 
-**v1 is not done: one intermittent defect left.** The done criterion has
+**v1 done criterion** (criterion 1 now met again on `21fd8dda2`, 293/0, R29
+Docker repair green in that run; it stays to watch, 2 of 12 earlier runs). The criterion has
 three parts:
 
 1. Live E2E green: **met on `2dc101fda` (237/0), not on the final tree**
@@ -1328,7 +1381,7 @@ three parts:
 | R1 | One-step migration | v1 | met | E2E R1 (6); `ui/onboarding.cast`: bare `ptxp` → Enter → working box in 15 s (recorded before convergence; re-record on the final binary); every choice has a flag |
 | R2 | Everything moves | v1 | partial | E2E R2 (32): 14 kinds arrive 0600, byte-for-byte, paths rewritten. Fixture credentials are fake; live only gh and git (parity, `--only gh,git`). Claude, Codex, opencode, pi, AWS, gcloud, npm, Vercel, Cloudflare and Supabase working on a box are not proven |
 | R3 | Repos with their state | v1 | met | `benchmark.md`: suna 83.8 s and platinum 14.7 s, same HEAD and `git status`; E2E R3 (5) incl. worktrees; parity round 4 moved all three repos first try; worktrees move by default (`--no-worktrees`) |
-| R4 | One identity across N boxes | v1 (private mounts) | met | E2E R4 (3): home write visible on another box in 1.7 s; a login on one box used on another |
+| R4 | One identity across N boxes | v1 (private mounts) | met | E2E R4 (3): home write visible on another box in 1.7 s; a login on one box used on another. Stale-mount guard (9, `21fd8dda2`): 24 API uploads under an open shell, `verify` sees the mount behind, `--fix` refreshes it, all 24 seen and kept, a `mount.fresh` event. Platform fix: Known issues |
 | R5 | Fork, scale, resize | v1 | partial | E2E R5 (9): fork carries `/work`, packages, home and metadata; scale 2; resize. Largest scale run is 5 (`perf.md`), not 30+. Fork took 27.1 s in the last run (5.3–9.1 s before) |
 | R6 | Crash-safe machine | v1 | partial | E2E R6 (4): a package survives stop/start and fork. Host loss and `ptxp image --rebuild` not exercised |
 | R7 | Preinstalled | v1 | met | E2E R7 (14), `ptxp doctor` |
@@ -1348,10 +1401,10 @@ three parts:
 | R21 | Swarm benchmarks | v1.1 | not started | – |
 | R22 | The author's dev flow, 100% | v1 | met | parity round 6 (`devflow-kortix.sh --deep`, fresh onboard with `--secrets dev`): base 22/0 (1 skip: optional stripe CLI), suna 49/0, platinum 35/0, company 9/0 (C04 as parity with the Mac); 115 pass, 0 fail, 0 warn |
 | R23 | Everything moves, knowingly | v1 | met | E2E R23 (9) incl. a held-back file denied over the link; parity B12, S06, P04: no prod key, prod profile or Armor token on the box under `--secrets dev` |
-| R24 | Autopilot | v1.1 | not started | needs `feat/live-resize` deployed |
-| R25 | One skill everywhere | v1 | met | E2E R25 (10) |
+| R24 | Autopilot | v1.1 (scaling built) | partial | demand-driven scaling and idle stop built and live (E2E R24 9/0 on `21fd8dda2`: policy, status, `scale --for-agent` from a box over the link, ask before adding spend); grow/shrink in place needs `feat/live-resize` deployed |
+| R25 | One skill everywhere | v1 | met | E2E R25 (19, `21fd8dda2`): distributed context on each box (own agents, other boxes, state model, where work runs, no secrets), skill installs per agent/project/worktree |
 | R26 | Start where you are | v1 | met | E2E R26 (7): the first window opens in the start repo's `/work` path |
-| R27 | One shared `/work` | v1.1 | off | needs node share for the org (turns on when `/v1/volumes/limits` says `node_share: true`) |
+| R27 | One shared `/work` | v1.1 | built, off | `90f953cde`: mount, local caches, leases, `ptxp work share` migration; live fallback proven (`flag_off` → detached, own `/work` kept, swap undone in 3.2 s); the node-shared path itself unit-tested only; needs node share for the org |
 | R28 | Fat machines, pay for use | v1 | met | E2E R28 (8): `ptxp usage` equals `/v1/billing/usage`, default 16c/32g, idle stop, `scale` cost and spend-limit refusal. "Idle costs storage only" shown by the auto-stop setting, not a bill |
 | R29 | Onboarding converges | v1 | partial | kortix round 6: onboarding's verify found all 127 checks green. E2E R29: converge result in onboarding's JSON, exit 4 with `user_actions`, `verify --fix` repairs a broken shim; the Docker repair cannot keep dockerd running (2 of 12 runs, Known issues) |
 
@@ -1366,6 +1419,7 @@ The full suite was not re-run on this commit.
 | `ptxp` (Rust) | built; `cargo test --workspace` and clippy green; darwin + static musl binaries under 16 MiB; no release tag yet |
 | TS prototype (`packages/cli/src/commands/box/`) | superseded; removed after the first `ptxp` release |
 | API `fix/root-fork-carries-mounts` · host `fix/root-volume-boot-env` · `feat/live-resize` | local branches, not pushed or deployed; ptxp works around the first two |
+| `fix/vol-stale-mount-merge` (stale-mount data loss, stuck writes) | local (`8d3dbf096` fix, `6e74f5049` two failing gap tests); review: closes the named-base hole, not the start-dispatch and removed-copies paths; needs those closed, the read-only production check, then CP + host-agent rollout |
 | `/ptxp/releases` on the web | built; needs `PTXP_RELEASES_GITHUB_TOKEN` on the web deployment (production config) |
 | Node share for the org in production | needs the author's go-ahead (production config) |
 | The author's real move (all credentials, suna + platinum + company) | the author's own, on box `main` (volume `home`); not touched or checked by the agents. Its link daemon now runs the installed 0.1.0 build (it re-executed itself when `~/.local/bin/ptxp` changed) |

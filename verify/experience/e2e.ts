@@ -2067,6 +2067,9 @@ async function r24Fleet(): Promise<void> {
   await check('R25', 'no secret reaches any box context', async () => {
     const all = (await Promise.all([b0, b1].map((b) => sh(b.id, 'cat /run/pt/context.md', 10_000)))).map((x) => x.stdout).join('\n');
     const leaks = [all.includes(fx.marker) && 'a fake credential', all.includes(fx.ghToken) && 'the gh token', BIN_TOKEN && all.includes(BIN_TOKEN) && 'the run key', OP && all.includes(OP.token) && 'the operator token', /pt_live_[a-z0-9]{8,}/.test(all) && 'a Platinum key'].filter(Boolean);
+    // PTXP_E2E_CONTEXT_OUT=<dir>: keep both boxes' contexts (scrubbed, and only when nothing leaked) for the spec.
+    const out = process.env.PTXP_E2E_CONTEXT_OUT;
+    if (out && !leaks.length) { mkdirSync(out, { recursive: true }); writeFileSync(join(out, 'context-main.md'), scrub((await sh(b0.id, 'cat /run/pt/context.md', 10_000)).stdout)); writeFileSync(join(out, 'context-1.md'), scrub((await sh(b1.id, 'cat /run/pt/context.md', 10_000)).stdout)); }
     return { ok: !leaks.length && all.length > 0, detail: leaks.join(', ') };
   });
   await sh(b1.id, `pkill -x claude; rm -f /tmp/claude`).catch(() => {});
