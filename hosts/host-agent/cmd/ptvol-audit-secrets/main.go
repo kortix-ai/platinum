@@ -37,6 +37,11 @@ var auditPaths = []struct{ path, kind string }{
 	{"etc/pt-env", "env"},
 	{"etc/pt-egress-ca.crt", "ca"},
 	{"etc/pt-egress-ca-bundle.crt", "ca"},
+	// The live install (host-agent egressca.go guestCAInstallScript) also
+	// copied the authority into the distro trust stores and a login profile.
+	{"usr/local/share/ca-certificates/pt-egress.crt", "ca"},
+	{"etc/pki/ca-trust/source/anchors/pt-egress.crt", "ca"},
+	{"etc/profile.d/pt-egress-ca.sh", "ca"},
 }
 
 // finding is one output line.

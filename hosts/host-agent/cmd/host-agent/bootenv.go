@@ -115,6 +115,12 @@ func forgetVolRootBoot(sandboxID string) {
 	runEnvMu.Unlock()
 }
 
+// volRootBootFile, in the jail, records that the current boot is from a
+// volume root. It outlives a host-agent restart, after which the in-memory
+// record is gone and the volume daemon may not answer: falling back to the
+// template path then would write the env or the CA onto the volume.
+const volRootBootFile = "boot-root-volume"
+
 // bootsFromVolume reports whether trust and env for sandboxID must go over
 // vsock rather than onto its root disk.
 func bootsFromVolume(sandboxID string) bool {
@@ -124,7 +130,30 @@ func bootsFromVolume(sandboxID string) bool {
 	if known {
 		return v
 	}
-	return volHasRootMount(sandboxID) // a boot before this agent restarted
+	// A boot from before this agent restarted.
+	if _, err := os.Stat(filepath.Join(dataRoot, "vms", sandboxID, volRootBootFile)); err == nil {
+		return true
+	}
+	return volHasRootMount(sandboxID)
+}
+
+// recordVolRootBoot keeps the boot's root kind in memory and in the jail.
+func recordVolRootBoot(sandboxID, jailDir string, rootVol bool) error {
+	runEnvMu.Lock()
+	volRootBoot[sandboxID] = rootVol
+	delete(runEnvStaged, sandboxID)
+	runEnvMu.Unlock()
+	marker := filepath.Join(jailDir, volRootBootFile)
+	if !rootVol {
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clear root-volume marker: %w", err)
+		}
+		return nil
+	}
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		return fmt.Errorf("record root-volume boot: %w", err)
+	}
+	return nil
 }
 
 // validBootEnv splits env into KEY=VALUE pairs with a POSIX key, sorted, and
@@ -188,10 +217,9 @@ func prepareBootEnv(sandboxID, overlayPath, jailDir string, rootVol bool, egress
 	kv, rejected := validBootEnv(bootEnv)
 	reportRejectedEnvKeys(sandboxID, "the host", rejected)
 
-	runEnvMu.Lock()
-	volRootBoot[sandboxID] = rootVol
-	delete(runEnvStaged, sandboxID)
-	runEnvMu.Unlock()
+	if err := recordVolRootBoot(sandboxID, jailDir, rootVol); err != nil {
+		return err
+	}
 
 	if rootVol {
 		// The tmpfs is empty on every boot, whatever an earlier boot proved.

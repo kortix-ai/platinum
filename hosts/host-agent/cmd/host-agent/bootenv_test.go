@@ -351,3 +351,42 @@ func TestReadyWaitDeliversRunEnvOverVsock(t *testing.T) {
 		t.Fatal("CA not recorded after delivery")
 	}
 }
+
+// A host-agent restart forgets the in-memory record, and the volume daemon
+// may not answer the fallback. The jail's marker still routes trust and env
+// over vsock: the template path would write them onto the volume.
+func TestVolumeRootSurvivesHostAgentRestart(t *testing.T) {
+	const id = "sbx_restart_volroot"
+	fake, sent, _, _ := withBootEnvFixture(t, id, nil)
+	jail := filepath.Join(dataRoot, "vms", id)
+	if err := prepareBootEnv(id, "/dev/x", jail, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	runEnvMu.Lock()
+	delete(volRootBoot, id) // the restart
+	runEnvMu.Unlock()
+	if !bootsFromVolume(id) {
+		t.Fatal("after a restart the volume root is taken for a template clone")
+	}
+	ca, err := loadOrCreateSandboxCA(id, jail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installCAInGuest(id, ca); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || (*sent)[0].CACert == "" || fake.n() != 0 {
+		t.Fatalf("CA install after restart: run_env=%d guestfs=%d", len(*sent), fake.n())
+	}
+
+	// The next boot of the same jail from a template clears the marker.
+	if err := prepareBootEnv(id, filepath.Join(jail, "rootfs.ext4"), jail, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	runEnvMu.Lock()
+	delete(volRootBoot, id)
+	runEnvMu.Unlock()
+	if bootsFromVolume(id) {
+		t.Fatal("a template boot kept the root-volume marker")
+	}
+}

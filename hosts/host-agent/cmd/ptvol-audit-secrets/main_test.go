@@ -205,3 +205,23 @@ func TestAuditOnARealExt4Commit(t *testing.T) {
 		t.Fatalf("found=%d errs=%d err=%v out=%s errOut=%s", found, errs, err, out.String(), errOut.String())
 	}
 }
+
+// The live CA install also left copies in the distro trust stores and a login
+// profile; those are findings too, and an image's own CA files are not.
+func TestAuditFindsTheLiveInstallCopies(t *testing.T) {
+	root := t.TempDir()
+	commitImage(t, root, "org_d", "vol_4", "cmt_1", map[string]uint64{
+		"usr/local/share/ca-certificates/pt-egress.crt": 600,
+		"etc/pki/ca-trust/source/anchors/pt-egress.crt": 600,
+		"etc/profile.d/pt-egress-ca.sh":                 200,
+		"usr/local/share/ca-certificates/corp.crt":      600,
+	})
+	var out, errOut bytes.Buffer
+	found, errs, err := audit(context.Background(), root, &out, &errOut)
+	if err != nil || errs != 0 || found != 3 {
+		t.Fatalf("found=%d errs=%d err=%v out=%s", found, errs, err, out.String())
+	}
+	if strings.Contains(out.String(), "corp.crt") {
+		t.Fatal("an image's own CA reported")
+	}
+}
