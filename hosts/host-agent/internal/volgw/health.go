@@ -124,18 +124,19 @@ type UploadInfo struct {
 	Ended     bool   `json:"ended"`
 }
 
-// forVolume lists the volume's live plans, oldest use first. A plan's own
-// lock is taken only after the table's is released (never both at once).
+// forVolume lists the volume's live plans, oldest use first. Read-only: an
+// expired plan is skipped, not swept (the next upload call sweeps it). A
+// plan's own lock is taken only after the table's is released (never both
+// at once).
 func (t *uploadTable) forVolume(org, vol string, now time.Time) []UploadInfo {
 	type seen struct {
 		st            *uploadState
 		used, expires time.Time
 	}
 	t.mu.Lock()
-	t.sweepLocked(now)
 	var mine []seen
 	for _, u := range t.m {
-		if u.org == org && u.vol == vol {
+		if u.org == org && u.vol == vol && !now.After(u.expires) {
 			mine = append(mine, seen{st: u, used: u.used, expires: u.expires})
 		}
 	}

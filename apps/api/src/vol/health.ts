@@ -28,6 +28,7 @@ import { db } from '../db/client';
 import type { VolumeRecord } from './commits';
 import { probeGatewayHealth, type GatewayHealth } from './gateway';
 import { UPLOAD_MAX_LIFETIME_MS } from './files';
+import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -316,6 +317,12 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
   // leave mounted_commit_id where it was). volume_commits_volume_seq_uq
   // walks them in seq order, at most MAX_BEHIND per mount. A mount pinned
   // to a commit is never behind.
+  //
+  // The command deciding a transition: the one the row names (an attach's
+  // volume.mount or volume.share.attach, a detach's volume.unmount or
+  // volume.share.detach; neither carries a top-level mountId), a pull (the
+  // row does not name it), or for a pending mount the sandbox's boot op,
+  // whose payload carries every mount of the sandbox.
   const rows = await db.execute(sql`
     SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.state, m.read_only, m.mounted_commit_id, m.pinned_commit_id,
            m.last_commit_at, m.updated_at, m.error, m.share_effective, count(*) OVER () AS total,
@@ -336,7 +343,10 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
       LEFT JOIN LATERAL (
         SELECT hc.id, hc.op, hc.status, hc.created_at, hc.picked_at FROM host_commands hc
          WHERE m.state IN ('pending', 'pulling', 'unmounting') AND hc.sandbox_id = m.sandbox_id
-           AND hc.status IN ('pending', 'in_progress') AND hc.payload->>'mountId' = m.id
+           AND hc.status IN ('pending', 'in_progress')
+           AND (hc.id = m.command_id
+                OR (hc.op IN ('volume.pull', 'volume.unmount') AND hc.payload->>'mountId' = m.id)
+                OR (m.state = 'pending' AND hc.op IN (${sql.join([...VOL_BOOT_OPS].map((o) => sql`${o}`), sql`, `)})))
          ORDER BY hc.created_at DESC LIMIT 1
       ) cmd ON true
      WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
@@ -355,12 +365,15 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
 }
 
 async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
-  // volume_pending_blocks_volume_idx (lost_at IS NULL); lost rows are few and kept a week.
+  // volume_pending_blocks_volume_idx (lost_at IS NULL); lost rows by
+  // volume_pending_blocks_lost_idx over the window they are reported for
+  // (they are few, and kept a week).
   const [[p], [l]] = await Promise.all([
     db.execute(sql`
       SELECT count(*)::int AS n, count(DISTINCT commit_id)::int AS commits, min(created_at) AS oldest, array_agg(DISTINCT host_id) AS hosts
         FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL`),
-    db.execute(sql`SELECT count(*)::int AS n, max(lost_at) AS last FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NOT NULL`),
+    db.execute(sql`SELECT count(*)::int AS n, max(lost_at) AS last FROM volume_pending_blocks
+       WHERE lost_at > now() - make_interval(secs => ${HEALTH_LIMITS.lostRecentS}) AND volume_id = ${volumeId}`),
   ]) as any[][];
   const hosts = Array.isArray(p?.hosts) ? p.hosts.filter(Boolean).map(String)
     : typeof p?.hosts === 'string' ? p.hosts.replace(/^\{|\}$/g, '').split(',').filter((h: string) => h && h !== 'NULL') : [];

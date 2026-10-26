@@ -252,6 +252,39 @@ dbTest('each shape alone gets its own reason', async () => {
   expect(dr.mounts.items[0].command).toMatchObject({ command_id: ucmd, op: 'volume.unmount', status: 'pending' });
 });
 
+dbTest('a stuck transition names the command deciding it: an attach by the row\'s command, a boot by the sandbox\'s start', async () => {
+  await beat();
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  // An attach: volume.mount carries the mount nested in its payload (no
+  // top-level mountId); the row names the command.
+  const sbxA = `sbx_${newMountId().slice(3)}`;
+  const attached = await addMount(v.id, { state: 'pending', mountedCommitId: v.head, updatedSecondsAgo: 400, sandboxId: sbxA });
+  const mcmd = `cmd_${newMountId().slice(3)}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, picked_at, visibility_timeout_s)
+           VALUES (${mcmd}, ${hostId}, ${sbxA}, 'volume.mount', ${pg.json({ sandboxId: sbxA, mount: { mountId: attached } })}, 'in_progress',
+                   now() - interval '400 seconds', now() - interval '399 seconds', 600)`;
+  await pg`UPDATE volume_mounts SET command_id = ${mcmd} WHERE id = ${attached}`;
+  // A mount pending on its sandbox's boot: sandbox.start carries every mount.
+  const sbxB = `sbx_${newMountId().slice(3)}`;
+  const booting = await addMount(v.id, { state: 'pending', mountedCommitId: v.head, updatedSecondsAgo: 400, sandboxId: sbxB });
+  const scmd = `cmd_${newMountId().slice(3)}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, visibility_timeout_s)
+           VALUES (${scmd}, ${hostId}, ${sbxB}, 'sandbox.start', ${pg.json({ sandboxId: sbxB, volMounts: [{ mountId: booting }] })}, 'pending',
+                   now() - interval '400 seconds', 600)`;
+  // An unrelated live command on a mount's sandbox is not what decides it.
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, visibility_timeout_s)
+           VALUES (${`cmd_${newMountId().slice(3)}`}, ${hostId}, ${sbxA}, 'volume.commit', ${pg.json({ sandboxId: sbxA, mountId: attached })}, 'pending', now(), 300)`;
+
+  const body = (await health(v.id)).body;
+  expect(body).toMatchObject({ status: 'stuck', reason: 'mount_stuck_pending' });
+  const byMount = Object.fromEntries(body.reasons.map((r: any) => [r.ref?.mount_id, r]));
+  expect(byMount[attached]).toMatchObject({ code: 'mount_stuck_pending', ref: { command_id: mcmd } });
+  expect(byMount[attached].message).toContain('its volume.mount command is in_progress');
+  expect(byMount[booting]).toMatchObject({ code: 'mount_stuck_pending', ref: { command_id: scmd } });
+  expect(byMount[booting].message).toContain('its sandbox.start command is pending');
+});
+
 dbTest('a mount behind the head on commits it did not write is stale; its own commits and merges of them are not', async () => {
   await beat();
   const v = await volume({ commits: 5 });

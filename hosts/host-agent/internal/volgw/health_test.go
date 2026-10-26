@@ -84,6 +84,7 @@ func TestHealthRouteAnswersUnderAHeldLock(t *testing.T) {
 	g.uploads.m["vu_a"] = &uploadState{id: "vu_a", org: "org", vol: "vol", commitID: "vc_a", expires: now.Add(time.Minute), used: now.Add(-time.Minute)}
 	g.uploads.m["vu_b"] = &uploadState{id: "vu_b", org: "org", vol: "vol", commitID: "vc_b", expires: now.Add(time.Minute), used: now, ended: true}
 	g.uploads.m["vu_c"] = &uploadState{id: "vu_c", org: "org", vol: "other", commitID: "vc_c", expires: now.Add(time.Minute), used: now}
+	g.uploads.m["vu_x"] = &uploadState{id: "vu_x", org: "org", vol: "vol", commitID: "vc_x", expires: now.Add(-time.Second), used: now.Add(-time.Hour)}
 	release := g.lock("vol", "upload_commit")
 	defer release()
 
@@ -114,6 +115,9 @@ func TestHealthRouteAnswersUnderAHeldLock(t *testing.T) {
 	}
 	if len(got.Uploads) != 2 || got.Uploads[0].UploadID != "vu_a" || got.Uploads[1].UploadID != "vu_b" || !got.Uploads[1].Ended || got.Uploads[0].CommitID != "vc_a" {
 		t.Fatalf("uploads of this volume, oldest use first: %+v", got.Uploads)
+	}
+	if _, ok := g.uploads.m["vu_x"]; !ok {
+		t.Fatal("health swept an expired plan: it must only read")
 	}
 	if rec := get("v1.k1.bad.sig"); rec.Code != 403 {
 		t.Fatalf("a bad grant is refused, got %d", rec.Code)
