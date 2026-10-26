@@ -1080,3 +1080,43 @@ that runtime source has remained unchanged since then.
 Input SHA256:
 `b9d5e41cfb720f75182b650b24e0ee8be1f5d4fe2b72760ed07715e9fe852463`.
 
+
+## Host-create metadata projection (2026-10-26)
+
+The create transaction needs `netPolicyV` and `snapshotTemplates`, not the
+host's unrelated heartbeat inventories. Its host lookup now projects those two
+JSON keys while retaining region, pool and the independent secret-capability
+column. Placement, locks, quotas, policy refusals and response deadlines are
+unchanged.
+
+The [governing experiment](improvement-evidence/2026-10-26-host-metadata-projection.json)
+retains preregistration, both exact source revisions, all 1,800 timed SELECTs,
+synthetic fixtures, failed setups, real HTTP/route checks and verified container/
+volume teardown in its SHA-bound archive. There are 300 alternating paired
+observations per scenario after 30 warmup pairs. These are direct, prepared,
+loopback PostgreSQL SELECT client-wall times, with empirical nearest-rank p50/p95:
+not public API latency, server-only time or an independently loaded fleet.
+
+| Unrelated fixture input bytes | Reference SELECT p95, ms | Projected SELECT p95, ms |
+|---:|---:|---:|
+| 1,024 | 0.239958 | 0.241708 |
+| 16,384 | 0.345500 | 0.284416 |
+| 65,536 | 0.529250 | 0.312083 |
+
+The smallest fixture got slightly slower within its preregistered guardrail;
+this is not an all-timings-lower claim. All paired consumer inputs and ten
+missing/null/scalar/array metadata boundaries agreed. The
+[independent replay](improvement-evidence/2026-10-26-host-metadata-replay.json)
+recomputes all six timing distributions from the archived raw samples, not a
+second experiment or an independent reconstruction of unsaved returned rows.
+The real create route preserves a requested domain policy, refuses an incapable
+host without leaked rows/commands/capacity, and still accepts ordinary creation
+on that legacy host.
+
+The same change set preserves numeric continuous-workflow gap/tail/channel
+diagnostics in saved evidence, but excludes preview URLs, bodies and raw errors.
+A deliberately stalled real HTTP sampler remains failed before and after;
+only the missing diagnostic export is repaired. Neither repair explains the
+recorded 4.936-second churn create tail, repairs the historical W6 gap, rescales
+the frozen live attempt, establishes all-load correctness or authorizes a global
+optimization score.
