@@ -65,6 +65,7 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
         _ => None,
     };
     let me = all.iter().find(|b| b.name == name);
+    let workspace = crate::work::box_tick(node_share).await;
     let home = me.map(|b| b.home_volume()).unwrap_or_else(ptxp_api::spec::home_volume);
     let mine: Vec<&boxes::DevBox> = all.iter().filter(|b| b.home_volume() == home).collect();
     let others = mine.iter().filter(|b| b.name != name).map(|b| Other::new(&b.name, &b.state.to_string(), &b.size_label(), b.is_running())).collect();
@@ -77,7 +78,7 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
         }),
         _ => None,
     };
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend }
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace }
 }
 
 /// The agent's [`FleetFn`]: signs in from the box's key when it can (the key

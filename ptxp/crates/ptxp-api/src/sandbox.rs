@@ -66,6 +66,9 @@ pub struct Mount {
     pub state: String,
     #[serde(default)]
     pub share_effective: Option<String>,
+    /// Why a `share: "node"` request runs private (`flag_off`, `replica_elsewhere`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_fallback_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

@@ -40,7 +40,7 @@ the platform has it.
 
 | v1 | v1.1 |
 |---|---|
-| R1 R2 R3 R12 R17 R19 R20 R22 R23 R25 R26 R28 in full; R4 home shared (private mounts ≈ 1 s); R5 fork/scale; R8 R9 R10 R11 (web without Metrics); R13 E2E + kortix parity; R15 budgets measured; R16 events + `ptxp bench --suite quick`; R18 resize = fast restart with sessions restored | R27 shared `/work` (needs node share for the org: on automatically when `/v1/volumes/limits` says `node_share: true`); R18 live resize and R24 autopilot (need `feat/live-resize` deployed); R21 swarm suite; the scheduled hill-climb loop; web Metrics; the 10k primitive (`shared-fs-10k.md`) |
+| R1 R2 R3 R12 R17 R19 R20 R22 R23 R25 R26 R28 in full; R4 home shared (private mounts ≈ 1 s); R5 fork/scale; R8 R9 R10 R11 (web without Metrics); R13 E2E + kortix parity; R15 budgets measured; R16 events + `ptxp bench --suite quick`; R18 resize = fast restart with sessions restored | R27 shared `/work` (built behind the flag, "State model": needs node share for the org; once `/v1/volumes/limits` says `node_share: true`, `ptxp work share` moves `main`'s `/work` in and every new box mounts it); R18 live resize and R24 autopilot (need `feat/live-resize` deployed); R21 swarm suite; the scheduled hill-climb loop; web Metrics; the 10k primitive (`shared-fs-10k.md`) |
 
 v1 is **done** (2026-10-25): E2E 237/0 (`reports/experience/e2e-2026-10-25T01-11-01.md`), kortix parity 115/0 (round 6), `ptxp` 0.1.0 installed on the author's computer. The criterion was: the live E2E suite is green, `devflow-kortix.sh` passes every
 check for suna, platinum and company on a box migrated with their dev-lane
@@ -81,6 +81,74 @@ author's suna and platinum, pnpm/bun install, `git status`, typecheck, dev
 server start and HMR on (a) the shared workspace, (b) the shared workspace with
 package stores and build caches local, (c) a local disk; the default layout is
 the fastest one within 1.5× of local, recorded here with its numbers.
+
+**Built (2026-10-26, behind the flag; `ptxp/crates/ptxp/src/work.rs`).**
+`/work` is shared exactly when `/v1/volumes/limits` says `node_share: true`
+*and* the workspace volume exists (`work`; `<home>-work` for any other home;
+`PT_WORK_VOLUME` overrides): the volume's existence marks the migration, so a
+box created before `main`'s code moved never mounts an empty workspace over
+it. Then every create (`up`, `new`, `fork`, `scale`, a box from the saved
+machine) adds `"/work": {"volume": "work", "share": "node"}`, and right after
+boot reads its mounts: a `/work` mount the platform ran private (the
+`share_fallback_reason`, e.g. `replica_elsewhere` in P1 when the volume's node
+replica is on another host) is detached without committing and the box keeps
+its own disk, because a private copy of a shared workspace merges at commit
+(the stale-mount data-loss row in Known issues). Onboarding with node share
+makes the volume for a first box. `PTXP_WORK_SHARE=0` keeps `/work` per box;
+`PTXP_WORK_SHARE=request` asks for the mount without the flag (to watch the
+fallback).
+
+| In the shared `/work` | Resolves on each box to |
+|---|---|
+| `.cache` (pnpm store, npm/bun/uv/pip/go/turbo/mise caches) | `/var/cache/pt` |
+| `.data` (pt-postgres data: one server per box) | `/var/lib/pt/data` |
+| `.kortix` (the kortix CLI's worktree registry: ports, services) | `/var/lib/pt/kortix` |
+| a repo's `.next`, `.turbo`, `target` (`ptxp work localize`) | `/var/cache/pt/build/<repo path>/…` |
+
+They are symlinks in the volume to absolute box paths, so every box follows
+them to its own disk; box setup writes them and `/etc/pt-experience/work`
+(`shared`/`local`), and the env (`env-extra.sh`) names the box paths too
+(`PNPM_STORE_DIR=/var/cache/pt/pnpm-store`, `XDG_CACHE_HOME=/var/cache/pt`,
+`KORTIX_HOME`, `PT_POSTGRES_DATA`, …). Measured: Node's `mkdir -p` through a
+dangling link fails with ENOENT (node 22), so each box creates every link
+target itself (box setup and the agent's 30 s tick read
+`/work/.pt/local-dirs`); `ptxp work localize` adds the links to the repo's
+`.git/info/exclude` (git's `.next/` pattern ignores a folder, not a link).
+With the store on the box's disk and `node_modules` on the volume, pnpm
+imports by copy, not hard link (its `auto` method falls back by itself);
+whether `node_modules` itself should stay per box is what
+`ptxp bench --suite workspace` has to decide once node share is on.
+
+Leases: `/work/.pt/leases/<path-slug>-<hash>.json` (`{path, box, session,
+acquired_at, heartbeat_at}`), written by the box agent every 30 s for each
+worktree (the nearest folder with `.git`) its terminal sessions are in, from
+the held sessions' working directories; released when no session is there; a
+lease without a heartbeat for 120 s is free. Another box's live lease is not
+taken: the box context names it ("held by main-2: do not commit, rebase or
+check out there"), and `ptxp work leases` lists them all. Across nodes the
+files sync in ~1 s, so two boxes can both write one in that window; the next
+tick reads the winner. Sync conflict copies are ignored.
+
+`ptxp work share [--box <b>] [--dry-run] [-y] [--force]` moves a box's `/work`
+in once: an inventory exec (top-level entries, sizes, free space, processes
+whose working directory is in `/work`), the plan (`move`, `keep` on the box
+for the three local folders, `skip` for a name the workspace already has:
+never merged or overwritten), then `/work` set aside at
+`/var/lib/pt/work-local-<time>`, the workspace attached at `/work`
+(`share: "node"`; a private answer is detached and the swap undone), each
+entry copied with `rsync -a`, box setup's links. Nothing is deleted; busy
+processes refuse it unless `--force`. Without node share it says so and
+changes nothing.
+
+Live (2026-10-26, platinum.dev, throwaway `e2e-vc-*` boxes on a fixture
+home): node share is off for the org, so `ptxp work status` reports it and
+new boxes keep their own `/work`; `PTXP_WORK_SHARE=request ptxp up` created a
+box with the `/work` mount requested, the platform ran it private
+(`flag_off`), `box.create` recorded `work: fell_back` and the box kept its own
+disk (`/etc/pt-experience/work` = `local`); `PTXP_WORK_SHARE=request ptxp work
+share --yes --force` attached the workspace, got `flag_off`, detached it and
+undid the swap (`/work` and its files as before, 3.2 s). The node-shared path
+itself is unit-tested only until node share is on.
 
 ## Requirements
 
@@ -773,7 +841,7 @@ moved but verify left items (`user_actions` in its JSON).
 | Ubuntu's `ubuntu` user held uid 1000 | fixed: image removes it; box setup creates `dev` if missing |
 | Files written through the volume API are root-owned | fixed: box setup chowns the home to dev |
 | Staging repo state through the home volume is invisible to a running private mount | fixed: a fresh read-only mount is attached for the copy |
-| Node share is off for the org in production | needs the author's go-ahead |
+| Node share is off for the org in production | needs the author's go-ahead; until then `/work` is per box (the shared `/work` is built behind the flag: a requested mount answers `share_effective: private`, `flag_off`, and is detached) |
 | `ptxp plan` run in `~/Projects/kortix` reports "0 repos in ~/Projects" (Rust build, 2026-10-24) | fixed: nested repos are found; the repo `ptxp` runs in moves first and new windows open in its `/work` path (R26) |
 | A repo's local branches whose commits are on a remote-tracking ref the remote no longer has (deleted on GitHub, never pruned here) were left out of the bundle and skipped on the box (suna: 25 of 2,056) | fixed: the bundle excludes what `git ls-remote` says the clone will have, not the local `--remotes` |
 | Onboarding kept a box key on the home that had been revoked ("already there"), so boxes were signed out | fixed: the key on the home is checked against `/v1/auth/api-keys` and minted again when revoked or expired |
@@ -870,7 +938,9 @@ Rules:
   `npm install`; the root volume is a local ext4 that a fork carries.
 - Caches stay on the root disk: `XDG_CACHE_HOME=/work/.cache`, `npm_config_cache`,
   `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `GOMODCACHE`, `CARGO_HOME` all under
-  `/work/.cache`.
+  `/work/.cache`. With the shared `/work` (R27, "State model") `/work` is the
+  workspace volume and `.cache`, `.data`, `.kortix` are links to
+  `/var/cache/pt` and `/var/lib/pt/{data,kortix}` on each box's root disk.
 - The user is `dev` (uid 1000, passwordless sudo). Claude Code refuses
   `--dangerously-skip-permissions` as root.
 
@@ -926,6 +996,9 @@ are copied too: agent memory is part of the experience.
 | `ptxp move-secret` | one Keychain item or login-shell variable to the home volume |
 | `ptxp skill install\|uninstall\|print` | the skill in `~/.claude/skills/ptxp` and `~/.agents/skills/ptxp` |
 | `ptxp move <path> [--no-env-files]` | move a local repo onto a box (`--no-env-files` leaves ignored env files here) |
+| `ptxp work [status]` | the org's node share, the workspace volume, each box's `/work`, worktree leases |
+| `ptxp work share [--box b] [--dry-run]` | move a box's `/work` into the shared workspace once (needs node share) |
+| `ptxp work leases` / `release [path]` / `localize [path]` | who holds which worktree; free one (on a box); a repo's build output on each box's disk |
 | `ptxp hook install\|uninstall` | the shell hook: new terminal windows open on the box |
 | `ptxp open` | the web surface |
 

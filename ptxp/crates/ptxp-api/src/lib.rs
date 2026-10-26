@@ -89,6 +89,21 @@ pub mod spec {
         std::env::var("PT_HOME_VOLUME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "home".into())
     }
 
+    /// The shared workspace volume at [`WORK`] (R27): `PT_WORK_VOLUME`, else
+    /// `work` for the org's home and `<home>-work` for any other home (a
+    /// fixture home never names the real workspace).
+    pub fn work_volume() -> String {
+        if let Some(v) = std::env::var("PT_WORK_VOLUME").ok().filter(|s| !s.is_empty()) {
+            return v;
+        }
+        let home = home_volume();
+        if home == "home" {
+            "work".into()
+        } else {
+            format!("{home}-work")
+        }
+    }
+
     /// `PT_BOX`, else `main`.
     pub fn default_box() -> String {
         std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "main".into())

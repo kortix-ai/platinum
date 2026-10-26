@@ -1029,6 +1029,11 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
     let tk = ui.task("Home volume");
     let home = boxes::ensure_home(ctx).await.inspect_err(|e| tk.fail(&short(e)))?;
     tk.ok(Some(&format!("{} at {}{}", home.name, spec::HOME_MOUNT, if home.node_share { " · node share" } else { "" })));
+    // Node share: a first box gets the shared /work (R27); the workspace
+    // volume's existence is what makes boxes mount it (boxes::decide_work).
+    if home.node_share && boxes::list(ctx).await.is_ok_and(|l| l.is_empty()) {
+        let _ = ptxp_api::volumes::Volume::open(&ctx.client, &spec::work_volume()).await;
+    }
     ph.add("home volume", tk.ms(), None);
 
     let (ti, th, tkey) = (ui.task("Box image"), ui.task("Moving your home"), ui.task("Box key"));

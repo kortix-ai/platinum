@@ -96,7 +96,8 @@ if ! id -u dev >/dev/null 2>&1; then
 fi
 echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev && chmod 440 /etc/sudoers.d/dev
 if getent group docker >/dev/null; then usermod -aG docker dev 2>/dev/null || true; fi
-install -d -m 755 /work /work/.cache /work/.cache/zsh /etc/pt-experience
+install -d -m 755 /etc/pt-experience
+{work}install -d -m 755 /work /work/.cache /work/.cache/zsh /etc/pt-experience
 chown dev:dev /work /work/.cache /work/.cache/zsh
 chown dev:dev $H 2>/dev/null || true
 # Files written through the volume files API arrive owned by root and
@@ -174,10 +175,11 @@ echo ok
 "#,
         bin = ptxp_api::spec::BOX_BIN,
         agents = crate::skill_box::setup_script(),
+        work = crate::work::work_script(),
         profile = b64(profile()),
         zshrc = b64(zshrc()),
         tmux = b64(tmux_conf()),
-        extra = b64(env_extra()),
+        extra = b64(&format!("{}{}", env_extra(), crate::work::env_block())),
         own = own_home_script().trim_end(),
         security = b64(security_shim()),
         path = b64(path_sh()),

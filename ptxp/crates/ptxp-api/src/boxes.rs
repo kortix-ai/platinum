@@ -411,7 +411,9 @@ pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox>
     span.attr("cpu", size.cpu).attr("ram_mb", size.ram_mb).attr("disk_gb", size.disk_gb);
     let r = async {
         let home = spec::home_volume();
-        let body = create_body(name, size, &home, ctx.region());
+        let mut body = create_body(name, size, &home, ctx.region());
+        let work = work_for_create(ctx).await;
+        with_work(&mut body, &work);
         let v: Value = ctx
             .client
             .post("/v1/sandboxes")
@@ -434,6 +436,10 @@ pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox>
         span.on_box(&b.name, &b.id, b.region.as_deref());
         let b = if b.is_running() { b } else { wait_running(ctx, &b.id, BOOT_TIMEOUT).await? };
         span.phase("running");
+        if work.volume().is_some() {
+            let w = settle_work(ctx, &b).await;
+            span.attr("work", if w == WorkMount::Node { "shared" } else { "fell_back" });
+        }
         super::cache::remember(&b);
         Ok(b)
     }
@@ -736,10 +742,160 @@ pub async fn ensure_home(ctx: &Ctx) -> anyhow::Result<Home> {
     Ok(Home { name, node_share: limits.ok().and_then(|l| l.node_share) == Some(true) })
 }
 
+// ── the shared /work (R27) ───────────────────────────────────────────────────
+
+/// What a new box's `/work` is.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Work {
+    /// The workspace volume, mounted `share: "node"` at [`spec::WORK`].
+    Shared { volume: String },
+    /// The box's own root disk (the model before R27), and why.
+    Local { reason: WorkLocal },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkLocal {
+    /// `/v1/volumes/limits` says `node_share: false` (or did not answer).
+    NodeShareOff,
+    /// Node share is on, but no workspace volume yet (`ptxp work share` makes it).
+    NotShared,
+    /// `PTXP_WORK_SHARE=0`.
+    Disabled,
+}
+
+impl WorkLocal {
+    /// One clause for status and the box context.
+    pub fn why(self) -> &'static str {
+        match self {
+            WorkLocal::NodeShareOff => "node share is off for your org",
+            WorkLocal::NotShared => "node share is on; `ptxp work share` moves it into the shared workspace",
+            WorkLocal::Disabled => "PTXP_WORK_SHARE=0",
+        }
+    }
+}
+
+impl Work {
+    pub fn volume(&self) -> Option<&str> {
+        match self {
+            Work::Shared { volume } => Some(volume),
+            Work::Local { .. } => None,
+        }
+    }
+}
+
+/// The rule, without I/O. `env` is `PTXP_WORK_SHARE`: `0`/`off` keeps
+/// `/work` per box; `request` asks for the shared mount even when the limits
+/// say node share is off (to see the platform's fallback; a mount that runs
+/// private is detached again by [`settle_work`]). Otherwise `/work` is shared
+/// exactly when node share is on and the workspace volume exists: the
+/// volume's existence is the migration's mark, so a box created before
+/// `ptxp work share` moved `main`'s code never mounts an empty workspace
+/// over it.
+pub fn decide_work(node_share: Option<bool>, volume_exists: bool, env: Option<&str>, volume: &str) -> Work {
+    match env.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => return Work::Local { reason: WorkLocal::Disabled },
+        Some("request") => return Work::Shared { volume: volume.into() },
+        _ => {}
+    }
+    if node_share != Some(true) {
+        Work::Local { reason: WorkLocal::NodeShareOff }
+    } else if !volume_exists {
+        Work::Local { reason: WorkLocal::NotShared }
+    } else {
+        Work::Shared { volume: volume.into() }
+    }
+}
+
+/// [`decide_work`] for this org now: the limits and the workspace volume,
+/// read at once (4 s each; an answer that does not come keeps `/work` local).
+pub async fn work_for_create(ctx: &Ctx) -> Work {
+    let volume = spec::work_volume();
+    let env = std::env::var("PTXP_WORK_SHARE").ok();
+    if matches!(env.as_deref().map(str::trim), Some("0" | "off" | "false" | "no" | "request")) {
+        return decide_work(None, false, env.as_deref(), &volume);
+    }
+    let t = Duration::from_secs(4);
+    let limits = tokio::time::timeout(t, volumes::limits(&ctx.client));
+    let vol = tokio::time::timeout(t, volumes::Volume::get(&ctx.client, &volume));
+    let (limits, vol) = tokio::join!(limits, vol);
+    let node_share = limits.ok().and_then(|r| r.ok()).and_then(|l| l.node_share);
+    decide_work(node_share, matches!(vol, Ok(Ok(_))), env.as_deref(), &volume)
+}
+
+/// A create body with the workspace mount added when `/work` is shared.
+pub fn with_work(body: &mut Value, work: &Work) {
+    if let (Some(v), Some(vols)) = (work.volume(), body.get_mut("volumes").and_then(|v| v.as_object_mut())) {
+        vols.insert(spec::WORK.into(), serde_json::json!({ "volume": v, "share": "node" }));
+    }
+}
+
+/// What a box's `/work` mount turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum WorkMount {
+    /// Mounted, served node-shared.
+    Node,
+    /// The platform ran the `node` request private (with its reason): a
+    /// private copy of a shared workspace merges at commit, the stale-mount
+    /// data-loss path (Known issues), so it is detached unflushed.
+    FellBack(Option<String>),
+    /// No mount at `/work`: the box's own disk.
+    None,
+}
+
+/// The kind of a `/work` mount, without I/O.
+pub fn work_mount_kind(mounts: &[sandbox::Mount]) -> WorkMount {
+    match mounts.iter().find(|m| m.mount_path == spec::WORK) {
+        Some(m) if m.share_effective.as_deref() == Some("node") => WorkMount::Node,
+        Some(m) => WorkMount::FellBack(m.share_fallback_reason.clone()),
+        None => WorkMount::None,
+    }
+}
+
+/// After a create that asked for the shared `/work`: a mount that runs
+/// private is detached without committing (nothing was written yet) and
+/// the box keeps its own disk. Never an error: the answer says what happened.
+pub async fn settle_work(ctx: &Ctx, b: &DevBox) -> WorkMount {
+    let Ok(mounts) = sandbox::mounts(ctx, b).await else { return WorkMount::None };
+    let kind = work_mount_kind(&mounts);
+    if let WorkMount::FellBack(_) = &kind {
+        if let Some(m) = mounts.iter().find(|m| m.mount_path == spec::WORK) {
+            let _ = sandbox::detach_mount(ctx, b, &m.id, false).await;
+        }
+    }
+    kind
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_work_rule() {
+        let v = "work";
+        assert_eq!(decide_work(Some(true), true, None, v), Work::Shared { volume: "work".into() });
+        assert_eq!(decide_work(Some(true), false, None, v), Work::Local { reason: WorkLocal::NotShared }, "no volume yet: main's code has not moved");
+        assert_eq!(decide_work(Some(false), true, None, v), Work::Local { reason: WorkLocal::NodeShareOff });
+        assert_eq!(decide_work(None, true, None, v), Work::Local { reason: WorkLocal::NodeShareOff }, "no answer: per box");
+        assert_eq!(decide_work(Some(true), true, Some("0"), v), Work::Local { reason: WorkLocal::Disabled });
+        assert_eq!(decide_work(Some(false), false, Some("request"), v), Work::Shared { volume: "work".into() });
+        let mut b = create_body("main", Size::default(), "home", None);
+        with_work(&mut b, &Work::Local { reason: WorkLocal::NodeShareOff });
+        assert!(b["volumes"].get("/work").is_none());
+        with_work(&mut b, &Work::Shared { volume: "home-e2e-vc-1-work".into() });
+        assert_eq!(b["volumes"]["/work"], json!({"volume":"home-e2e-vc-1-work","share":"node"}));
+        assert_eq!(b["volumes"]["/home/dev"], json!({"volume":"home","share":"node"}), "the home stays");
+    }
+
+    #[test]
+    fn a_private_work_mount_is_a_fallback() {
+        let m = |p: &str, eff: &str, why: Option<&str>| sandbox::Mount { id: "vm_1".into(), volume_name: None, mount_path: p.into(), read_only: false, state: "mounted".into(), share_effective: Some(eff.into()), share_fallback_reason: why.map(String::from) };
+        assert_eq!(work_mount_kind(&[m("/home/dev", "private", None), m("/work", "node", None)]), WorkMount::Node);
+        assert_eq!(work_mount_kind(&[m("/work", "private", Some("flag_off"))]), WorkMount::FellBack(Some("flag_off".into())));
+        assert_eq!(work_mount_kind(&[m("/home/dev", "node", None)]), WorkMount::None);
+    }
 
     #[test]
     fn rows_to_boxes() {
