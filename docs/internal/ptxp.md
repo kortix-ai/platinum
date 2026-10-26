@@ -797,7 +797,11 @@ per running hour, 8c/16g ≈ $0.43.
   spend limit $Y ($Z spent, <time> at this rate)` and asks before creating
   (`-y` skips the question); a spend limit set with `pt billing limits` is
   shown, a reached one (the org's or your own) creates nothing, a passed alert
-  and more boxes than the org's pool holds are warned about.
+  and more boxes than the org's pool holds are warned about. Its billing reads
+  start as soon as the size is known (while the source disk is saved); if they
+  have not answered 2.5 s after that, scale goes on at the list rates and shows
+  the measured line (and any limit warning) while the boxes boot — Platinum
+  refuses a box past a spend limit itself.
 
 ## Convergence
 

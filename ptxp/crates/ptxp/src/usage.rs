@@ -599,6 +599,20 @@ pub async fn guard_within(c: &Ctx, n: usize, size: spec::Size, t: Duration) -> G
     Guard::from(n, size, u.as_ref(), lim.as_ref(), q.as_ref())
 }
 
+/// How long `ptxp scale` waits for its guard before it goes on at the list
+/// rates (the read keeps going and is shown when it answers).
+pub const SCALE_RATE_WAIT: Duration = Duration::from_millis(2500);
+
+/// The guard `read` answers within `wait` (`true`), else the list-rate guard
+/// for `n` boxes of `size` now (`false`): a slow billing read never holds a
+/// create. `read` is left running for the caller to finish.
+pub async fn guard_or_list<F: std::future::Future<Output = Guard> + Unpin>(read: &mut F, n: usize, size: spec::Size, wait: Duration) -> (Guard, bool) {
+    match tokio::time::timeout(wait, read).await {
+        Ok(g) => (g, true),
+        Err(_) => (Guard::from(n, size, None, None, None), false),
+    }
+}
+
 /// A guard's refusal as the command's error.
 pub fn refused(why: String) -> anyhow::Error {
     CliError::new(why).hint("raise it with `pt billing limits`, or stop boxes you do not need (`ptxp stop`)").code(2).into()

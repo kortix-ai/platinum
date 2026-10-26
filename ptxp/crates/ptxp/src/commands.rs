@@ -1291,32 +1291,48 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
     // The source: the box named (its live disk, committed once for every
     // copy), else your saved machine, else main's live disk.
     let saved = if from.is_none() { machine::read(&c).await?.filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
-    let (vol, at, base, size, what, home) = match saved {
+    // The guard's billing reads start as soon as the size is known: they run
+    // while the source disk is saved, and a slow one never holds the create.
+    let fresh = |base: &str| (1..=n).filter(|i| !have.contains(&format!("{base}-{i}"))).count();
+    let start_guard = |count: usize, size: spec::Size| {
+        let c = c.clone();
+        let h = tokio::spawn(async move { crate::usage::guard(&c, count, size).await });
+        Box::pin(async move { h.await.unwrap_or_else(|_| crate::usage::Guard::from(count, size, None, None, None)) })
+    };
+    let (vol, at, base, size, what, home, mut guard_read) = match saved {
         Some(m) => {
             let size = match boxes::find(&c, None).await? {
                 Some(b) => spec::Size { cpu: b.cpu.max(1), ram_mb: b.ram_mb.max(1024), disk_gb: b.disk_gb.max(1) },
                 None => spec::DEFAULT_SIZE,
             };
-            (m.volume, machine::REF.to_string(), spec::default_box(), size, "your saved machine".to_string(), spec::home_volume())
+            let base = spec::default_box();
+            let read = start_guard(fresh(&base), size);
+            (m.volume, machine::REF.to_string(), base, size, "your saved machine".to_string(), spec::home_volume(), read)
         }
         None => {
             let src = boxes::wake(&c, boxes::must(&c, from.as_deref()).await?).await?;
+            let size = spec::Size { cpu: src.cpu.max(1), ram_mb: src.ram_mb.max(1024), disk_gb: src.disk_gb.max(1) };
+            let read = start_guard(fresh(&src.name), size);
             let tk = ui.task(format!("Saving {}'s disk", src.name));
             let root = machine::root_volume(&c, &src).await?.ok_or_else(|| CliError::new(format!("{} has no root volume", src.name)))?;
             let commit = commit_volume(&c, &root).await.inspect_err(|e| tk.fail(&short(e)))?;
             tk.ok(Some("one commit for every copy"));
-            let size = spec::Size { cpu: src.cpu.max(1), ram_mb: src.ram_mb.max(1024), disk_gb: src.disk_gb.max(1) };
-            (root, commit, src.name.clone(), size, format!("{}'s disk", src.name), src.home_volume())
+            (root, commit, src.name.clone(), size, format!("{}'s disk", src.name), src.home_volume(), read)
         }
     };
     let names: Vec<String> = (1..=n).map(|i| format!("{base}-{i}")).filter(|x| !have.contains(x)).collect();
     let skipped = n as usize - names.len();
     let mut cost = Value::Null;
+    // Set when the guard had not answered before the create: it is told while the boxes boot.
+    let mut late = false;
     if names.is_empty() {
         ui.note(&format!("{base}-1…{base}-{n} exist already"));
     } else {
-        // The guard rail: what these boxes cost while they run, before any exists (R28).
-        let guard = crate::usage::guard(&c, names.len(), size).await;
+        // The guard rail: what these boxes cost while they run, before any
+        // exists (R28) — at the list rates when billing is slow to answer
+        // (Platinum enforces the spend limits itself; the guard only tells).
+        let (guard, answered) = crate::usage::guard_or_list(&mut guard_read, names.len(), size, crate::usage::SCALE_RATE_WAIT).await;
+        late = !answered;
         ui.note(&guard.line());
         cost = json!({ "usd_per_hour": guard.usd_per_hour, "line": guard.line(), "rates": guard.rates });
         for w in guard.warnings() {
@@ -1334,7 +1350,18 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
             }
         }
     }
-    let results: Vec<Value> = futures_util::stream::iter(names.into_iter().map(|name| {
+    let tell_late = async {
+        if !late {
+            return None;
+        }
+        let g = guard_read.await;
+        ui.note(&g.line());
+        for w in g.warnings().into_iter().chain(g.refusal()) {
+            ui.warn(&w);
+        }
+        Some(json!({ "usd_per_hour": g.usd_per_hour, "line": g.line(), "rates": g.rates }))
+    };
+    let make = futures_util::stream::iter(names.into_iter().map(|name| {
         let (c, ui, vol, at, what, home) = (&c, &ui, &vol, &at, &what, &home);
         async move {
             let tk = ui.task(name.clone());
@@ -1360,8 +1387,11 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
         }
     }))
     .buffer_unordered(SCALE_CONCURRENCY)
-    .collect()
-    .await;
+    .collect::<Vec<Value>>();
+    let (results, told) = tokio::join!(make, tell_late);
+    if let Some(t) = told {
+        cost = t;
+    }
     let ok = results.iter().filter(|r| r["ok"] == true).count();
     ptxp_metrics::record(ptxp_metrics::Event::new("scale", t0.elapsed().as_millis() as u64, ok == results.len()).attr("boxes", results.len() as u64).attr("ok", ok as u64));
     ui.line("");
