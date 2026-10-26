@@ -1192,7 +1192,9 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
     osascript notification cannot carry a click).
   - Onboarding's plan lists the moved repos' dev ports (their Supabase
     config, compose `ports:`, `PORT=` in env examples) that a process here
-    already holds: "will shift unless it is stopped".
+    already holds: "will shift unless it is stopped". `ptxp verify` lists the
+    same for the repos already moved (their files read on the box in one exec;
+    `port_collisions` in `-o json`): a note, not a failure.
 - **The mux.** Every forwarded connection rides one of two pre-warmed
   `/mux` WebSockets per box as a stream (frames `OPEN port`, `DATA`, `FIN`,
   `RST`, `WIN credit`, `BEAT`; 8 MiB in flight per stream and direction,

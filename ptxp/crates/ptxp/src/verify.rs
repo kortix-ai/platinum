@@ -132,6 +132,11 @@ pub struct Report {
     pub rounds: u32,
     pub rows: Vec<Row>,
     pub ms: u64,
+    /// Ports the moved repos serve that a process on this computer holds:
+    /// the link shifts the box's to another local port unless that one stops.
+    /// A note, not a failure (the plan lists the same before a move).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub port_collisions: Vec<crate::onboard::PortCollision>,
 }
 
 impl Report {
@@ -371,6 +376,69 @@ async fn moved_repos(ctx: &Ctx, b: &DevBox) -> Vec<MovedRepo> {
     m.repos.into_iter().filter(|r| r.box_name == b.name && !r.dest.is_empty()).map(|r| MovedRepo { name: r.name, dest: r.dest, remote: r.remote, worktree: r.worktree_of.is_some() }).collect()
 }
 
+/// The marker [`port_script`] prints before each file: `@@ptxp-port <repo index> <file>`.
+const PORT_MARK: &str = "@@ptxp-port ";
+
+/// One exec that prints the files [`ptxp_link::holder::repo_ports`] reads,
+/// for every moved main repo (a worktree serves its main repo's ports).
+pub fn port_script(repos: &[MovedRepo]) -> String {
+    let files: Vec<String> = ptxp_link::holder::port_files().map(exec::sh_quote).collect();
+    let mut s = String::new();
+    for (i, r) in repos.iter().enumerate().filter(|(_, r)| !r.worktree) {
+        s.push_str(&format!("for f in {}; do [ -f {}/\"$f\" ] && {{ printf '\\n{PORT_MARK}{i} %s\\n' \"$f\"; head -c 262144 {}/\"$f\"; }}; done\n", files.join(" "), exec::sh_quote(&r.dest), exec::sh_quote(&r.dest)));
+    }
+    s.push_str("exit 0\n");
+    s
+}
+
+/// [`port_script`]'s answer as port → the repos (by name) that serve it.
+pub fn repo_ports_on_box(repos: &[MovedRepo], out: &str) -> std::collections::BTreeMap<u16, Vec<String>> {
+    let mut files: std::collections::HashMap<(usize, String), String> = Default::default();
+    let mut cur: Option<(usize, String)> = None;
+    for line in out.split('\n') {
+        if let Some((i, f)) = line.strip_prefix(PORT_MARK).and_then(|r| r.split_once(' ')) {
+            cur = i.parse().ok().map(|i| (i, f.to_string()));
+            if let Some(k) = &cur {
+                files.entry(k.clone()).or_default();
+            }
+            continue;
+        }
+        if let Some(k) = &cur {
+            let t = files.entry(k.clone()).or_default();
+            t.push_str(line);
+            t.push('\n');
+        }
+    }
+    let mut by_port: std::collections::BTreeMap<u16, Vec<String>> = Default::default();
+    for (i, r) in repos.iter().enumerate().filter(|(_, r)| !r.worktree) {
+        for p in ptxp_link::holder::repo_ports_from(|f| files.get(&(i, f.to_string())).cloned()) {
+            let v = by_port.entry(p).or_default();
+            if !v.contains(&r.name) {
+                v.push(r.name.clone());
+            }
+        }
+    }
+    by_port
+}
+
+/// `5432 (suna): postgres (pid 812) has it here; …`: one collision, as verify prints it.
+pub fn collision_line(c: &crate::onboard::PortCollision) -> String {
+    let who = c.holder.clone().unwrap_or_else(|| "another user's process".into());
+    let stop = c.stop.as_ref().map(|s| format!(" (`{s}`)")).unwrap_or_default();
+    format!("port {} ({}): {who} has it here; the box's is shifted to another local port unless it is stopped{stop}", c.port, c.repos.join(", "))
+}
+
+/// The moved repos' ports that something on this computer listens on (none
+/// on a box: its ports are not forwarded anywhere from there).
+async fn local_port_collisions(ctx: &Ctx, b: &DevBox, repos: &[MovedRepo]) -> Vec<crate::onboard::PortCollision> {
+    if crate::autopilot::on_box() || repos.iter().all(|r| r.worktree) {
+        return Vec::new();
+    }
+    let Ok(r) = exec::exec(ctx, b, &port_script(repos), Duration::from_secs(30)).await else { return Vec::new() };
+    let by_port = repo_ports_on_box(repos, &r.stdout);
+    tokio::task::spawn_blocking(move || crate::onboard::collisions_by_port(by_port)).await.unwrap_or_default()
+}
+
 /// Every repo's checks: scoped by name (by box path when two share one);
 /// full for main repos with a recipe and the first [`FULL_GENERIC`] others,
 /// the cheap pins for worktrees and the rest. `busy`: the background jobs
@@ -485,7 +553,10 @@ pub async fn run(ctx: &Ctx, b: &DevBox, fix: bool, max_rounds: u32, ui: &Ui) -> 
     let repos = moved_repos(ctx, b).await;
     // The repos' own setup first (onboarding's prepare and worktree jobs):
     // checking a repo while it is being set up breaks both.
-    let busy = if repos.is_empty() { Vec::new() } else { wait_background(ctx, b, ui).await };
+    let (busy, port_collisions) = tokio::join!(
+        async { if repos.is_empty() { Vec::new() } else { wait_background(ctx, b, ui).await } },
+        local_port_collisions(ctx, b, &repos),
+    );
     let (repo_checks, deferred) = plan_repo_checks(&repos, &busy);
     checks.extend(repo_checks);
     // (row, repair) per doctor check, then per own check, by index.
@@ -705,7 +776,7 @@ pub async fn run(ctx: &Ctx, b: &DevBox, fix: bool, max_rounds: u32, ui: &Ui) -> 
         rows.push(Row { scope: c.scope.clone(), check: c.name.clone(), ok, detail, repaired: repaired.remove(&format!("{}\0{}", c.scope, c.name)).unwrap_or_default(), action: if ok { String::new() } else { c.action.clone() } });
     }
     rows.extend(deferred);
-    Ok(Report { box_name: b.name.clone(), ok: rows.iter().all(|r| r.ok), rounds, rows, ms: t0.elapsed().as_millis() as u64 })
+    Ok(Report { box_name: b.name.clone(), ok: rows.iter().all(|r| r.ok), rounds, rows, ms: t0.elapsed().as_millis() as u64, port_collisions })
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -759,6 +830,35 @@ mod tests {
         assert!(recipe_for("platinum-p1d", Some("git@github.com:kortix-ai/platinum.git")).unwrap().check.iter().any(|c| c.name == "local Postgres"));
         assert!(recipe_for("company", None).unwrap().test.is_some());
         assert!(recipe_for("other", Some("https://github.com/me/other.git")).is_none());
+    }
+
+    #[test]
+    fn the_moved_repos_ports_are_read_from_the_box() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("it's a");
+        let wt = d.path().join("wt");
+        std::fs::create_dir_all(a.join("supabase")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(a.join("supabase/config.toml"), "[api]\nport = 64321\n[studio]\nenabled = false\n").unwrap();
+        // No trailing newline: the next marker still starts its own line.
+        std::fs::write(a.join("docker-compose.yml"), "services:\n  db:\n    ports:\n      - \"5432:5432\"").unwrap();
+        std::fs::write(a.join(".env.example"), "PORT=3000\n").unwrap();
+        std::fs::write(wt.join(".env.example"), "PORT=4000\n").unwrap();
+        let b = d.path().join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join(".env.sample"), "PORT=\"3000\"\n").unwrap();
+        let mr = |name: &str, p: &std::path::Path, worktree: bool| MovedRepo { name: name.into(), dest: p.display().to_string(), remote: None, worktree };
+        let repos = [mr("a", &a, false), mr("a-wt", &wt, true), mr("b", &b, false)];
+        let sc = port_script(&repos);
+        let o = std::process::Command::new("sh").arg("-c").arg(&sc).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let m = repo_ports_on_box(&repos, &String::from_utf8_lossy(&o.stdout));
+        let got: Vec<(u16, Vec<String>)> = m.into_iter().collect();
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(got, vec![(3000, v(&["a", "b"])), (5432, v(&["a"])), (54322, v(&["a"])), (54324, v(&["a"])), (64321, v(&["a"]))], "a worktree's ports are its main repo's");
+        assert!(repo_ports_on_box(&repos, "").is_empty());
+        let c = crate::onboard::PortCollision { port: 5432, repos: v(&["a"]), holder: Some("postgres (pid 812)".into()), stop: Some("brew services stop postgresql@16".into()) };
+        assert_eq!(collision_line(&c), "port 5432 (a): postgres (pid 812) has it here; the box's is shifted to another local port unless it is stopped (`brew services stop postgresql@16`)");
     }
 
     #[test]
@@ -892,7 +992,7 @@ mod tests {
     #[test]
     fn the_report_names_each_user_action_once() {
         let row = |scope: &str, check: &str, ok, action: &str| Row { scope: scope.into(), check: check.into(), ok, detail: String::new(), repaired: vec![], action: action.into() };
-        let r = Report { box_name: "main".into(), ok: false, rounds: 2, ms: 0, rows: vec![row("box", "Docker", false, "ptxp image --rebuild"), row("box", "Docker", false, "ptxp image --rebuild"), row("suna", "dev server", false, "pnpm dev"), row("box", "Image", true, "")] };
+        let r = Report { box_name: "main".into(), ok: false, rounds: 2, ms: 0, port_collisions: Vec::new(), rows: vec![row("box", "Docker", false, "ptxp image --rebuild"), row("box", "Docker", false, "ptxp image --rebuild"), row("suna", "dev server", false, "pnpm dev"), row("box", "Image", true, "")] };
         assert_eq!(r.user_actions(), ["Docker: ptxp image --rebuild", "suna dev server: pnpm dev"]);
     }
 }

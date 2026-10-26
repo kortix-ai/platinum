@@ -157,19 +157,37 @@ pub fn collisions(ports: &[u16]) -> Vec<(u16, Option<Holder>)> {
 /// (`supabase/config.toml`: api, db, studio, inbucket …), the host side of
 /// its compose files' `ports:`, and `PORT=` in its env examples.
 pub fn repo_ports(dir: &std::path::Path) -> Vec<u16> {
+    repo_ports_from(|f| std::fs::read_to_string(dir.join(f)).ok())
+}
+
+/// The supabase configs [`repo_ports`] reads, relative to the repo.
+pub const SUPABASE_FILES: &[&str] = &["supabase/config.toml", "backend/supabase/config.toml", "apps/api/supabase/config.toml"];
+/// The compose files it reads.
+pub const COMPOSE_FILES: &[&str] = &["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "docker-compose.dev.yml"];
+/// The env examples it reads `PORT=` from.
+pub const ENV_FILES: &[&str] = &[".env.example", ".env.local.example", ".env.sample"];
+
+/// Every file [`repo_ports`] reads.
+pub fn port_files() -> impl Iterator<Item = &'static str> {
+    SUPABASE_FILES.iter().chain(COMPOSE_FILES).chain(ENV_FILES).copied()
+}
+
+/// [`repo_ports`] over files `read` answers (a path relative to the repo →
+/// its text): a repo on this computer, or one read from a box.
+pub fn repo_ports_from(read: impl Fn(&str) -> Option<String>) -> Vec<u16> {
     let mut out = Vec::new();
-    for f in ["supabase/config.toml", "backend/supabase/config.toml", "apps/api/supabase/config.toml"] {
-        if let Ok(t) = std::fs::read_to_string(dir.join(f)) {
+    for f in SUPABASE_FILES {
+        if let Some(t) = read(f) {
             out.extend(supabase_ports(&t));
         }
     }
-    for f in ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "docker-compose.dev.yml"] {
-        if let Ok(t) = std::fs::read_to_string(dir.join(f)) {
+    for f in COMPOSE_FILES {
+        if let Some(t) = read(f) {
             out.extend(compose_ports(&t));
         }
     }
-    for f in [".env.example", ".env.local.example", ".env.sample"] {
-        if let Ok(t) = std::fs::read_to_string(dir.join(f)) {
+    for f in ENV_FILES {
+        if let Some(t) = read(f) {
             out.extend(t.lines().filter_map(|l| l.trim().strip_prefix("PORT=")).filter_map(|v| v.trim().trim_matches('"').parse::<u16>().ok()));
         }
     }
