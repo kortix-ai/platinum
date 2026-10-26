@@ -6,7 +6,7 @@
 //   bun test src/config.reloadOrder.test.ts
 import { test, expect, mock } from 'bun:test';
 
-const store: { orgOverrides: Record<string, Record<string, unknown>> } = { orgOverrides: {} };
+const store: { orgOverrides: Record<string, unknown> } = { orgOverrides: {} };
 const pending: Array<() => void> = [];
 
 mock.module('./db/client', () => ({

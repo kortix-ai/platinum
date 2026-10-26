@@ -108,6 +108,12 @@ need a migrated database, and host tests need Linux capabilities.
     have null percentiles. Stop on the first preregistered correctness, resource,
     dispatch or precision failure. A complete earlier window is an observation,
     not a replacement A/A pair or proof of writer nonregression.
+23. Configuration safety is a runtime boundary, not source spelling or error
+    wording. Reject invalid and immutable-key writes before either database is
+    accessed, without changing cached policy. A bad persisted row uses the
+    default only on a cold key; otherwise retain its last valid value, flag the
+    rejection, and recover when repaired. The focused config files run in
+    separate Bun processes so module mocks cannot leak across them.
 
 ## Running everything against a region
 
