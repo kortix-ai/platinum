@@ -78,14 +78,28 @@ pub enum Command {
     /// from your saved machine (else a fork of the box), then attach to it.
     New(NewArgs),
     /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
+    /// `--for-agent N` (on a box): boxes for N agents, decided by your computer's autopilot.
     Scale {
-        n: u32,
+        #[arg(required_unless_present = "for_agent")]
+        n: Option<u32>,
+        /// Room for N agents: idle boxes first, then sleeping ones, then new
+        /// ones, within the autopilot's budget; asks you above its threshold.
+        #[arg(long, value_name = "N", conflicts_with = "from")]
+        for_agent: Option<u32>,
+        /// Why, shown when you are asked (with --for-agent).
+        #[arg(long, requires = "for_agent")]
+        reason: Option<String>,
         /// Copy this box's live disk (default: your saved machine, else main).
         #[arg(long)]
         from: Option<String>,
         /// No confirmation of the run rate.
         #[arg(short, long)]
         yes: bool,
+    },
+    /// Demand-driven scaling: stop idle extra boxes, give agents boxes within a budget.
+    Autopilot {
+        #[command(subcommand)]
+        action: Option<AutopilotCmd>,
     },
     /// What your boxes cost: this period, per box and kind, the run rate, the month.
     Usage(UsageArgs),
@@ -616,6 +630,18 @@ pub enum SkillCheckPart {
     Tokens,
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum AutopilotCmd {
+    /// Turn it on (the link daemon on this computer runs it).
+    On,
+    /// Turn it off.
+    Off,
+    /// The policy, the boxes as it reads them now, its last decisions.
+    Status,
+    /// One setting: max-boxes, max-hourly-usd, idle-stop-minutes, ask-above-usd, agents-per-box.
+    Set { key: String, value: String },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
     /// One setting (api-url, web-url, region, profile, lane, new-window).
@@ -739,6 +765,7 @@ impl Command {
             Command::Fork { .. } => "cmd.fork",
             Command::New(_) => "cmd.new",
             Command::Scale { .. } => "cmd.scale",
+            Command::Autopilot { .. } => "cmd.autopilot",
             Command::Usage(_) => "cmd.usage",
             Command::Resize(_) => "cmd.resize",
             Command::Stop { .. } => "cmd.stop",

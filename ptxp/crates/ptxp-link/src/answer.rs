@@ -238,6 +238,8 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             notify(arg(a, "title").unwrap_or("Platinum"), arg(a, "body").unwrap_or(""));
             Ok(json!({}))
         }
+        // The daemon answers it before this (the autopilot holds the budget).
+        Op::Scale => Err("this computer cannot scale for a box here: update ptxp there".into()),
         Op::Exec => {
             if !policy.exec {
                 return Err("running commands on this computer is not allowed (ptxp link --allow-exec)".into());

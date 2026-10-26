@@ -571,10 +571,12 @@ files and keys with their class (`dev`, `staging`, `prod`), never values.
 
 ## Autopilot
 
-v1.1: the new-window choice and `ptxp new` are built (below); the rest of
-this table is not yet (`ptxp autopilot off` and `ptxp.toml`'s other
-autopilot keys included; its `[box]` size default is v1). Defaults (all configurable in
-`~/.config/platinum/ptxp.toml`, `ptxp autopilot off`):
+Built: the new-window choice and `ptxp new` (below), and demand-driven
+scaling (`ptxp autopilot on|off|status|set`, `ptxp scale --for-agent N`,
+below the table); growing and shrinking a box in place waits for live
+resize, deleting week-old stopped boxes and the `ptxp save` suggestion are
+not built. Defaults (all configurable in `~/.config/platinum/ptxp.toml`,
+`ptxp autopilot off`):
 
 | Situation | What PTXP does |
 |---|---|
@@ -588,6 +590,39 @@ autopilot keys included; its `[box]` size default is v1). Defaults (all configur
 Decisions are made by the link daemon on the computer (it already holds a
 channel to each box) from the box's `/proc/pressure` and load, never by
 polling the API in a loop; every decision is a metrics event.
+
+**Demand-driven scaling (built, `crates/ptxp/src/autopilot.rs`).** Off
+until `ptxp autopilot on`. `[autopilot]` in ptxp.toml: `max_boxes` (4,
+running at once, `main` included), `max_hourly_usd` (3.00, the run rate of
+every running box), `idle_stop_minutes` (20), `ask_above_usd` (0.50/h added),
+`agents_per_box` (3). The loop runs in one link daemon on the computer (a
+lock in the state folder; the others take over when it ends) and ticks every
+60 s while on: one listing of the home's boxes and one exec per running box
+that reads the new-window probe plus the coding agents running (top-level
+`claude`, `codex`, `opencode`, `pi`, or node/bun running one) and the
+terminals attached (a `ptxp hold` client or a tmux client on a pts). An
+extra box (never `main`) with no session, no terminal, no agent and no CPU
+for `idle_stop_minutes` is stopped; a box that could not be read or has a
+terminal attached is never touched; a box turning busy (the new-window
+thresholds, or `agents_per_box` agents) is recorded once per turn. `ptxp
+scale --for-agent N [--reason R]` on a box goes over the link (`Op::Scale`)
+to the computer, which gives one box per agent: an idle running extra box
+(nothing added to the run rate), then a sleeping extra box started, then a
+new `main-N` from the saved machine; it stops at `max_boxes` or
+`max_hourly_usd`, refuses everything at a reached spend limit (the scale
+guard's), and above `ask_above_usd` added asks the person on the computer
+in a dialog (60 s, no answer is a no; on the computer itself a terminal
+question). The answer lists the boxes (`ptxp attach <name>`) and, for what
+was refused, why. Every decision (stop, keep, busy, scale, grant, on, off)
+is an `autopilot.decision` event; the last tick is in
+`~/.local/state/ptxp/autopilot.json` and `ptxp autopilot status` adds a
+live reading of every box. Live smoke (2026-10-26, two throwaway 2c/4g
+boxes, `autopilot::live`): both read; an agent process kept the extra box
+past its idle window, without it the box was stopped and `main` was not;
+a scale for one agent was refused on a no and, on a yes, started the
+sleeping box (50.6 s: start 4–5 s, box setup the rest); once its boot load
+passed it was handed over as idle (nothing added, nothing asked) and a
+second agent was refused by `max_boxes = 2`.
 
 **A new window: the box or a new one (built).** The hook's `ptxp attach
 --from-hook` starts one exec on the box (`/proc/loadavg`, `/proc/pressure/{cpu,memory}`
@@ -856,7 +891,7 @@ moved but verify left items (`user_actions` in its JSON).
 | A template build that fails stays `building` for 20+ minutes and DELETE answers 409 `build_in_progress` | platform backlog; `POST /v1/templates/<id>/cancel` gets out, `ptxp image --rebuild` cannot by itself |
 | `/v1/billing/usage` over a whole month, `?series=day` and `/v1/billing/limits` take ~30 s for the author's org and often answer 503 "database unavailable" | platform backlog; `ptxp usage` reads everything at once, falls back to the limits' month spend and lists what did not answer |
 | A volume can get stuck for API writes: every `files` write to the author's `home` took 90 s then failed (504), with the box running or stopped, while a metadata fork of the same volume accepted writes in 0.8 s; detach of its mount stayed `unmounting` (2026-10-25, `vol_01M5PD59C5K87HMEHPDSXFVKKT`, kept as `home-stuck-20261025`). Likely a stale per-volume upload intent or merge lock after a 504'd upload | platform bug (to diagnose with production access); recovered by `ptxp save` (main restarts on its machine volume) and swapping the home to a fork. PTXP should detect a stuck home (a probe write > 30 s) and offer this swap itself |
-| **Data loss: a stale private mount's merge deleted ~12,000 files it never saw.** `home` (`vol_01M5SP257AV89MHDMJKKW2RR34`) had 21,513 files after onboarding's API upload (commit `vc_01M5TG1CMEFCEEF3RHS8YF3C6Z`, 2026-10-25 21:39 UTC); the box's mount, attached before that upload and never pulled, committed at 21:49:27 (`vc_01M5TGMEK1PPDFK05Q5SH2QH79`) and the merge produced 9,376 files. The same mount stayed on its old commit across a stop/start (docs say a start pulls the latest) | **platform bug, highest priority**: the merge must diff against the mount's base, never treat unseen files as deleted; a start must remount at head. Recovered with `pt vol restore` to the 21:39 commit (tagged `before-restore-20261026` first) and a detach (`commit=false`) + fresh attach. PTXP must, until fixed: never upload to the home through the API while a box mounts it without remounting after; `ptxp verify` compares each mount's `mounted_commit_id` to the volume head and remounts a stale one |
+| **Data loss: a stale private mount's merge deleted ~12,000 files it never saw.** `home` (`vol_01M5SP257AV89MHDMJKKW2RR34`) had 21,513 files after onboarding's API upload (commit `vc_01M5TG1CMEFCEEF3RHS8YF3C6Z`, 2026-10-25 21:39 UTC); the box's mount, attached before that upload and never pulled, committed at 21:49:27 (`vc_01M5TGMEK1PPDFK05Q5SH2QH79`) and the merge produced 9,376 files. The same mount stayed on its old commit across a stop/start (docs say a start pulls the latest) | **platform bug, highest priority**: the merge must diff against the mount's base, never treat unseen files as deleted; a start must remount at head. Recovered with `pt vol restore` to the 21:39 commit (tagged `before-restore-20261026` first) and a detach (`commit=false`) + fresh attach. PTXP must, until fixed: never upload to the home through the API while a box mounts it without remounting after; `ptxp verify` compares each mount's `mounted_commit_id` to the volume head and remounts a stale one. **PTXP side built** (`crates/ptxp/src/fresh.rs`): onboarding's pull was a bare `…/pull`, which the host refuses with `volume_busy` while any file is open under the mount (a shell's cwd counts) and whose error was ignored, so the box's mount stayed on its attach commit; now every API write to the home (onboarding's upload, key and manifest; `move-secret`; the key renewal; `ptxp move`; `ptxp save`'s record) ends with the guard: a mount is stale when the head holds a commit after its `mounted_commit_id` it did not write (`mounted_commit_id` alone is not enough: it stays on the attach commit across the mount's own fast commits and names the merge's parent after a merge), and is repaired by a pull, or when busy by a marker plus a commit through the mount (the merge brings it to the head in place), or else by commit + detach `commit=false` + attach; the written paths are checked at head after. `ptxp verify` has the row "Home mounts current" (repair: the guard). Live (`fresh::live`, 2026-10-26, 120 files uploaded to a private mount's volume): pull 2.9 s, busy refresh 4.4 s, the box saw all 120 and its next commit kept them. The bug itself did not reproduce in `diagnostic_unguarded_stale_commit` (small volume: the stale mount's commit merged correctly, also across a stop/start): its trigger is still unknown |
 | Resize restarts the box | live CPU/RAM resize built on `feat/live-resize` (`5dfa60eb5`, flag `PT_LIVE_RESIZE`, off by default; design + validation checklist in that branch's `docs/internal/live-resize.md`); not validated on a real host; client calls `/resize` on the running box and follows the 409 `hint` (`stop_then_resize`) until it ships |
 | Kortix parity round 1 (`devflow-kortix.sh`, 10 of 113 failed): private repos cloned before the uploaded gh login was dev's; platinum's dev key (Armor only) and dev-lane `.env.local` held under `--secrets dev`; no suna schema before the first `supabase start`; no keys for a new suna worktree; no Linux kortix CLI; env.sh dropped a caller's PATH in every zsh; bun 1.4.3 breaks platinum's refused-connection tests (CI pins 1.4.2) | fixed (round 1 fixes above); company's `validate`, both negative suites and 7 `bun-scripts-lib` tests fail on the Mac at the same company SHA (`15d43413`): repo state, not PTXP |
 | Gaps in the evidence: warm-CDN install (needs `/ptxp/releases` live), host loss (R6), scale beyond 5 (R5), Shift+Enter into Claude Code in a real window (R20), live proof of credential kinds other than gh and git (R2), the one-Enter recording on the converging binary (R1) | open; each needs a deploy, a real-credential lane, a template rebuild or a test the platform can force |

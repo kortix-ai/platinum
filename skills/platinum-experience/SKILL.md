@@ -88,12 +88,21 @@ context:
 | Light work (edits, a single test, git) | here |
 | A build, full test suite, big install or a second agent, and the context says "This box has headroom" | here |
 | The same, but it says "This box is busy" (load at or above its CPUs, CPU or memory pressure, RAM short) | another box: an idle one from the context's box list (`ptxp exec <box> -- '…'`), else `ptxp fork -o json` (a copy of this disk, `/work` included, named the next free `<box>-N`; `ptxp fork <name>` to choose) |
+| You (an agent) need room for N more agents and the user did not size it | `ptxp scale --for-agent N --reason '<task>'`: the user's computer decides within their autopilot budget (an idle box first, then a sleeping one, then a new one from the saved machine; it asks the user above a run-rate threshold) and answers with box names; a refusal says why, so do not retry it in a loop |
 | N parallel agents or a test matrix | `ptxp scale <n>` creates `<box>-1`…`<box>-<n>` from the saved machine in parallel (`--from $PT_BOX` copies this box's live disk, `/work` included, instead); one task per box |
 | The work itself needs a bigger machine | ask the user, then `ptxp resize <box> --cpu 8 --ram 16g --yes` |
 | Tools every box should have were installed here | suggest `ptxp save` (`ptxp save --list` shows versions) |
 
 A box made from the saved machine has the `/work` of that version, not this
 box's latest: push or bundle the base first (below), or use `--from $PT_BOX`.
+
+Compute is stateless: everything that matters is on volumes, so a box that
+sleeps or is deleted loses nothing but what only its own disk held. With
+`ptxp autopilot on` (on the user's computer) idle extra boxes are stopped
+after `idle_stop_minutes` (never `main`, never a box with a terminal
+attached or an agent running), and `ptxp autopilot status` shows each box's
+agents, load and the last decisions. Work you leave on an extra box: commit
+and push it (or bundle it into `~/.pt/xfer`) before you go idle.
 
 ## Work across boxes
 

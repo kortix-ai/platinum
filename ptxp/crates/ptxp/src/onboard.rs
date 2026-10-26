@@ -1159,6 +1159,17 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         }
     })
     .await?;
+    // The home upload, the box key and the manifest went through the API
+    // while the box mounted the home: every mount of it to the head before
+    // the box commits again (docs/internal/ptxp.md Known issues, fresh.rs).
+    let tf = ui.task("Home mounts");
+    match crate::fresh::ensure_fresh(ctx, &home.name, std::slice::from_ref(&b), &Default::default()).await {
+        Ok(r) if r.ok() => tf.ok(Some(&r.line())),
+        Ok(r) => tf.warn(&r.line()),
+        Err(e) => tf.warn(&short(&e)),
+    }
+    ph.add("home mounts", tf.ms(), None);
+
 
     // This computer's skill copies, when an older build left some.
     if let Ok(Some(r)) = skill::refresh(&ptxp_api::paths::home()) {
@@ -1390,7 +1401,12 @@ async fn box_cli(ctx: &Ctx, home: &str, tk: &Tk) -> anyhow::Result<bool> {
 /// new one is stored. The link daemon runs it twice a day. True when minted.
 pub async fn refresh_box_key(ctx: &Ctx, home: &str) -> anyhow::Result<bool> {
     let vol = Volume::open(&ctx.client, home).await?;
-    refresh_box_key_on(ctx, &vol, &Tk::none()).await
+    let made = refresh_box_key_on(ctx, &vol, &Tk::none()).await?;
+    if made {
+        // Written through the API while boxes mount the home (fresh.rs).
+        let _ = crate::fresh::after_home_write(ctx, home, &Default::default()).await;
+    }
+    Ok(made)
 }
 
 /// Box keys whose revoke failed (`pending-revokes.json` in the state

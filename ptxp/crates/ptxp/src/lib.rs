@@ -4,6 +4,7 @@
 
 pub use cli::Cli;
 
+pub mod autopilot;
 pub mod cli;
 pub mod commands;
 pub mod context;

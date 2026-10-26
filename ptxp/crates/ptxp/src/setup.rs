@@ -16,8 +16,7 @@
 use crate::image;
 use anyhow::Context as _;
 use ptxp_api::boxes::DevBox;
-use ptxp_api::{exec, sandbox, spec, Bytes, CliError, Ctx, Value};
-use serde_json::json;
+use ptxp_api::{exec, sandbox, spec, Bytes, CliError, Ctx};
 use ptxp_ui::Sink;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -227,17 +226,16 @@ fn gzipped(bytes: &[u8], sha: &str) -> Vec<u8> {
     gz
 }
 
-/// Pull a running box's home mount, so a write through the files API shows
-/// at once (a private mount does not see new commits by itself).
-pub async fn pull_home(c: &Ctx, b: &DevBox) {
+/// Bring every box's home mount to the head after a write through the files
+/// API (a private mount does not see new commits by itself, and a stale
+/// one's commit once lost files: [`crate::fresh`]). Was a bare pull, which
+/// the host refuses while a file is open under the home, silently.
+/// The report says what it found; every repair is a `mount.fresh` event.
+pub async fn pull_home(c: &Ctx, b: &DevBox) -> Option<crate::fresh::Report> {
     if !b.is_running() {
-        return;
+        return None;
     }
-    if let Ok(ms) = ptxp_api::sandbox::mounts(c, b).await {
-        if let Some(m) = ms.iter().find(|m| m.mount_path == spec::HOME_MOUNT) {
-            let _ = c.client.for_origin(b.api_url.as_deref()).post(format!("/v1/sandboxes/{}/volumes/{}/pull", b.id, m.id)).json(&json!({})).send::<Value>().await;
-        }
-    }
+    crate::fresh::ensure_fresh(c, &b.home_volume(), std::slice::from_ref(b), &Default::default()).await.ok()
 }
 
 /// The linux binary for `target`: `PTXP_LINUX_BIN` (one file), else

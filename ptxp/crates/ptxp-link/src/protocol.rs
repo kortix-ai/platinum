@@ -103,12 +103,16 @@ pub enum Op {
     Notify,
     #[serde(rename = "exec")]
     Exec,
+    /// Boxes for agents on this box, decided by the computer's autopilot
+    /// (budget, ask): `{agents, reason}` → `{granted: [{name, how}], refused, why}`.
+    #[serde(rename = "scale")]
+    Scale,
 }
 
 impl Op {
     /// How long the box waits for this computer's answer.
     pub fn timeout(self) -> std::time::Duration {
-        std::time::Duration::from_secs(if self == Op::Exec { EXEC_TIMEOUT_S } else { REQUEST_TIMEOUT_S })
+        std::time::Duration::from_secs(if matches!(self, Op::Exec | Op::Scale) { EXEC_TIMEOUT_S } else { REQUEST_TIMEOUT_S })
     }
 }
 
