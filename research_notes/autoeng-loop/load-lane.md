@@ -55,6 +55,13 @@ rating queue. Target `lane` is in `/opt/giga/targets.json` and in `verify/giga/d
     passed hostname/chain validation, returned 401 without a key and 200 for the
     resident lane key's sandbox listing. No sandbox was created by that probe;
     full SDK journeys remain a separate live correctness requirement.
+  - Verify the pinned Python SDK/HTTPX as well as Bun: system CA trust alone did
+    not cover the private SDK's `certifi` bundle. Its first TLS probe failed and
+    remains retained. Only the owned private SDK trust bundle was aligned with
+    the benchmark machine's already-trusted public CA bundle; package pins and
+    canonical SDK fixtures were unchanged. The subsequent pinned HTTPX probe
+    returned 401 with certificate verification enabled and created no sandbox.
+    Before/after bundle SHA256 values are retained with the fixture evidence.
 - **Lock:** `/usr/local/bin/lane-run <label> [--wait S] -- cmd` (`/run/giga-lane.lock`, owner in
   `/run/giga-lane.owner`).
 - **Plans using it:**
