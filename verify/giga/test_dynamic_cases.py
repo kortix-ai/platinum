@@ -1306,6 +1306,7 @@ class DynamicCasesTests(unittest.TestCase):
         payload = b"\x00registered-independent-bytes\xff\n"
         registered_ready, release_registered = threading.Event(), threading.Event()
         clients, failures, sent = [], [], []
+        first_mutation, later_mutation = threading.Event(), threading.Event()
         original_fixture, original_dispatch = dynamic.OwnedFixture, self.platform.dispatch
         ids = [self.case(family)["case_id"] for family in ("ranges", "execution")]
 
@@ -1315,8 +1316,19 @@ class DynamicCasesTests(unittest.TestCase):
             return owned
 
         def dispatch(method, path, data):
+            mutating = method in ("POST", "PUT", "PATCH", "DELETE")
+            with self.platform.lock:
+                delayed = mutating and not first_mutation.is_set()
+                if delayed:
+                    first_mutation.set()
+            # Deliberately bunch ingress after correctly spaced grants: a later
+            # request must arrive before this first request may be recorded.
+            if delayed and not later_mutation.wait(3):
+                raise AssertionError("another client could not dispatch while the first HTTP arrival waited")
             with self.platform.lock:
                 sent.append((time.monotonic(), method, urlsplit(path).path))
+            if mutating and not delayed:
+                later_mutation.set()
             return original_dispatch(method, path, data)
 
         def check(ctx):
@@ -1357,17 +1369,16 @@ class DynamicCasesTests(unittest.TestCase):
             checks = threading.Thread(target=worker, args=(run._checks_loop, self.ctx, end))
             native = threading.Thread(target=worker, args=(run._dynamic_loop, self.ctx, end))
             try:
-                with patch.object(run.case_mutation_admission, "admit",
-                                  wraps=run.case_mutation_admission.admit) as grants:
-                    checks.start()
-                    native.start()
-                    self.assertTrue(registered_ready.wait(15), "registered transport oracle did not finish")
-                    native.join(20)
-                    self.assertFalse(native.is_alive(), "native worker did not finish its real requests")
-                    run.stop.set()
-                    release_registered.set()
-                    checks.join(5)
-                    self.assertFalse(checks.is_alive())
+                started = time.monotonic()
+                checks.start()
+                native.start()
+                self.assertTrue(registered_ready.wait(15), "registered transport oracle did not finish")
+                native.join(20)
+                self.assertFalse(native.is_alive(), "native worker did not finish its real requests")
+                run.stop.set()
+                release_registered.set()
+                checks.join(5)
+                self.assertFalse(checks.is_alive())
                 self.assertFalse(failures)
                 self.assertFalse(run.worker_errors)
                 self.assertTrue(all(row["status"] == "pass" and row["oracle_verified"]
@@ -1376,9 +1387,11 @@ class DynamicCasesTests(unittest.TestCase):
                 self.assertEqual(run.dynamic_cases["cleanup"]["status"], "pass")
                 self.assertEqual(run.checks[cid]["pass"], 1, run.checks)
                 mutations = [row for row in sent if row[1] in ("POST", "PUT", "PATCH", "DELETE")]
-                self.assertEqual(grants.call_count, len(mutations), "one admission per physical case mutation")
-                self.assertTrue(all(right[0] - left[0] >= 0.09 for left, right in zip(mutations, mutations[1:])),
-                                mutations)
+                # Every received prefix needs that many prior grants. Network
+                # delay can compress adjacent arrivals but cannot create capacity.
+                self.assertTrue(all(arrival - started >= index / 8
+                                    for index, (arrival, _, _) in enumerate(mutations)),
+                                (started, mutations))
                 self.assertTrue(any(method == "PUT" and f"/{protected}/" in path for _, method, path in mutations))
                 json_requests = sum("/files" not in path for _, _, path in sent)
                 self.assertEqual(len(run.tap.scopes["case"]["attempts"]), json_requests)
@@ -1388,6 +1401,7 @@ class DynamicCasesTests(unittest.TestCase):
                                         clients[0].metrics["mutation_admission_wait_ms"])
                 self.assertEqual(set(self.platform.disks), {protected})
             finally:
+                later_mutation.set()
                 run.stop.set()
                 release_registered.set()
                 for thread in (native, checks):

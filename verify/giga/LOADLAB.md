@@ -41,6 +41,10 @@ backend or an older completed report cannot qualify current defaults.
   earlier waiter. Cancelled or expired waiters leave the queue without consuming
   a future slot; late wake-ups never create catch-up bursts. This fixes local
   admission starvation, not a retrospective pass for an already failed live run.
+  The transport regression checks the causal 8/s grant-capacity envelope from
+  before client launch, including deliberately delayed HTTP ingress. Network
+  delay may bunch received packets; an adjacent server-arrival gap is not a
+  valid admission-rate oracle. Disabling admission must fail the capacity bound.
   Before repeating a registered correctness probe, the scheduler reserves twice
   its longest observed elapsed span. If that headroom no longer fits, it records
   `insufficient_repeat_budget` and leaves generators running for their full
