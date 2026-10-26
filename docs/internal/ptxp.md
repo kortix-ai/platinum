@@ -564,11 +564,11 @@ the saved machine's `ref` when one is saved, else a fork of the box (its
 disk committed), on the same home, set up, then this terminal on it. The
 run rate (`1 × 2 cpu · 4 GB ≈ $0.11/h while running · spend limit …`) is
 read while it boots (at most 2.5 s; slower reads price at the list rates).
-Live, a fork of a 2c/4g box: 7.5 s to a running box (list 0.2 s, fork and
-boot 3.9 s, setup 0.9 s, the rest the run-rate read before it ran
-concurrently), 8.2 s to the prompt; from the hook's question with Enter,
-18 s while the run-rate read still blocked (12 s, the usage read timing out). `box.new` records
-the phases. `ptxp fork` with no names forks the current box into the next
+Live, a fork of a 2c/4g box (`box.new` records the phases): `ptxp new`
+5.3 s to a running box (list 0.2 s, commit and boot 4.1 s, setup 0.9 s),
+5.7 s to its prompt; a busy box's new window answered `y`, 6.5 s from the
+window opening to the new box's prompt. (Before the run rate was read
+concurrently, the usage read's 12 s timeout made that 18 s.) `ptxp fork` with no names forks the current box into the next
 free `<box>-N`; `ptxp fork <to>` forks the current box (main on the
 computer) into `<to>`.
 

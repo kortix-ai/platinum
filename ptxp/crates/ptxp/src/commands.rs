@@ -5,7 +5,7 @@ use crate::cli::*;
 use crate::onboard::{self, OnboardOpts};
 use crate::output::{json, out, Output};
 use crate::ui::{short, Ui};
-use crate::{doctor, image, machine, setup, skill};
+use crate::{doctor, image, machine, newwin, setup, skill};
 use anyhow::Context as _;
 use ptxp_api::boxes::{self, DevBox};
 use ptxp_api::config::{self, Lane, Overrides};
@@ -379,24 +379,39 @@ fn hook(g: &Global, a: HookCmd) -> anyhow::Result<i32> {
 
 fn config_cmd(g: &Global, a: Option<&ConfigCmd>) -> anyhow::Result<i32> {
     let s = config::resolve(&overrides(g)?);
+    let names = || format!("{} | {}", config::Key::NAMES, newwin::KEY);
     match a {
         None => {
             let keys = [config::Key::Profile, config::Key::ApiUrl, config::Key::WebUrl, config::Key::Region, config::Key::Lane];
             if g.output == Output::Json {
-                let m: serde_json::Map<String, Value> = keys.iter().map(|k| (k.as_str().to_string(), Value::from(config::get(&s, *k)))).collect();
+                let mut m: serde_json::Map<String, Value> = keys.iter().map(|k| (k.as_str().to_string(), Value::from(config::get(&s, *k)))).collect();
+                m.insert(newwin::KEY.into(), Value::from(newwin::policy().as_str()));
                 json(&m)?;
             } else {
                 for k in keys {
-                    out(&format!("{:<9} {}\n", k.as_str(), config::get(&s, k)))?;
+                    out(&format!("{:<10} {}\n", k.as_str(), config::get(&s, k)))?;
                 }
+                out(&format!("{:<10} {}\n", newwin::KEY, newwin::policy().as_str()))?;
             }
         }
+        // Not a profile setting: this computer's, in ptxp.toml.
+        Some(ConfigCmd::Get { key }) if key == newwin::KEY => out(&format!("{}\n", newwin::policy().as_str()))?,
+        Some(ConfigCmd::Set { key, value }) if key == newwin::KEY => {
+            let p = ptxp_term::newwin::Policy::parse(value).ok_or_else(|| CliError::new(format!("{value:?} is not a new-window policy")).hint(format!("ptxp config set new-window {}", ptxp_term::newwin::Policy::NAMES)).code(2))?;
+            newwin::set_policy(p)?;
+            let what = match p {
+                ptxp_term::newwin::Policy::Ask => "every new window asks: this box or a new one",
+                ptxp_term::newwin::Policy::Auto => "a new window asks only when the box is busy",
+                ptxp_term::newwin::Policy::Main => "new windows always open on the box",
+            };
+            step_ok(g, newwin::KEY, format!("{} · {what}", p.as_str()), None);
+        }
         Some(ConfigCmd::Get { key }) => {
-            let k = config::Key::parse(key).ok_or_else(|| CliError::new(format!("{key:?} is not a setting")).hint(config::Key::NAMES).code(2))?;
+            let k = config::Key::parse(key).ok_or_else(|| CliError::new(format!("{key:?} is not a setting")).hint(names()).code(2))?;
             out(&format!("{}\n", config::get(&s, k)))?;
         }
         Some(ConfigCmd::Set { key, value }) => {
-            let k = config::Key::parse(key).ok_or_else(|| CliError::new(format!("{key:?} is not a setting")).hint(config::Key::NAMES).code(2))?;
+            let k = config::Key::parse(key).ok_or_else(|| CliError::new(format!("{key:?} is not a setting")).hint(names()).code(2))?;
             config::set(&s.profile, k, value)?;
             let s2 = config::resolve(&overrides(g)?);
             step_ok(g, k.as_str(), config::get(&s2, k), None);
@@ -450,7 +465,11 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
-        Command::Fork { from, to } => fork(g, &from, &to).await,
+        Command::Fork { first, second } => {
+            let (from, to) = Command::fork_names(first, second);
+            fork(g, from, to).await
+        }
+        Command::New(a) => new_cmd(g, a).await,
         Command::Scale { n, from, yes } => scale(g, n, from, yes).await,
         Command::Usage(a) => crate::usage::run(g, a).await,
         Command::Resize(a) => resize(g, a).await,
@@ -986,7 +1005,12 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
                 let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
             }
-            attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab.clone(), keep: a.keep, quiet: true, from_hook: true, dir: start_dir(a.cwd.as_deref()) }).await
+            let opts = ptxp_term::AttachOpts { tab: a.tab.clone(), keep: a.keep, quiet: true, from_hook: true, dir: start_dir(a.cwd.as_deref()) };
+            // A new window (not a reattach) may open elsewhere when the box is busy.
+            if a.tab.is_none() {
+                return new_window(g, &c, b, opts).await;
+            }
+            attach_box(&c, b, opts).await
         }
         .await;
         return Ok(match r {
@@ -1012,6 +1036,48 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
+}
+
+/// A hook's new window: the load probe and the policy's question run while
+/// it connects ([`newwin::gate`]); "new" creates the next free box and
+/// attaches there, a number attaches to that box. Each decision is a
+/// `window.choice` event.
+async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts) -> anyhow::Result<i32> {
+    let policy = newwin::policy();
+    let Some(newwin::Gated { gate, found, outcome }) = newwin::gate(c, &b, policy) else {
+        newwin::record(&b, policy, &newwin::Found { source: "none", ..Default::default() }, None, "main");
+        return attach_box(c, b, opts).await;
+    };
+    let here = b.clone();
+    let code = attach_box_gated(c, b, opts.clone(), Some(gate)).await?;
+    let found = found.lock().map(|f| f.clone()).unwrap_or_default();
+    let out = outcome.lock().ok().and_then(|o| o.clone());
+    let target = out.as_ref().and_then(|o| o.choice).and_then(|i| found.targets.get(i).cloned());
+    let choice = match (&target, code) {
+        (_, 130) if out.as_ref().is_some_and(|o| o.asked && o.choice.is_none()) => "cancel",
+        (Some(newwin::Target::New), _) => "new",
+        (Some(newwin::Target::Box(_)), _) => "box",
+        _ => "main",
+    };
+    newwin::record(&here, policy, &found, out.as_ref(), choice);
+    if code != ptxp_term::EXIT_ELSEWHERE {
+        ptxp_metrics::flush(Duration::from_millis(300));
+        return Ok(code);
+    }
+    let to = match target {
+        Some(newwin::Target::New) => {
+            let ui = Ui::new(false, false, None);
+            let made = newwin::create(c, &ui, Some(&here.name), None).await;
+            ui.finish();
+            made?.b
+        }
+        Some(newwin::Target::Box(name)) => boxes::must(c, Some(&name)).await?,
+        _ => here,
+    };
+    if std::env::var("PT_LINK").as_deref() != Ok("0") {
+        let _ = ptxp_link::daemon::ensure_with(&to.name, g.profile.as_deref());
+    }
+    attach_box(c, to, opts).await
 }
 
 /// The box path of `cwd` (else this process's directory): a new window opens
@@ -1041,8 +1107,12 @@ fn link_after_onboard(g: &Global, box_name: &str) {
 
 /// Attach, and its timings as events (`attach.connect`, `attach.first_byte`, `attach.prompt`).
 pub async fn attach_box(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts) -> anyhow::Result<i32> {
+    attach_box_gated(c, b, o, None).await
+}
+
+async fn attach_box_gated(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts, gate: Option<ptxp_term::Gate>) -> anyhow::Result<i32> {
     let (name, id, region) = (b.name.clone(), b.id.clone(), b.region.clone());
-    let r = ptxp_term::attach(c, b, o).await;
+    let r = ptxp_term::attach_gated(c, b, o, gate).await;
     if let Some(t) = ptxp_term::last_timings() {
         for (op, ms) in [("attach.connect", t.connect_ms), ("attach.first_byte", t.first_byte_ms), ("attach.prompt", t.drawn_ms.or(t.ready_ms))] {
             if let Some(ms) = ms {
@@ -1097,13 +1167,22 @@ async fn tabs(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn fork(g: &Global, from: &str, to: &str) -> anyhow::Result<i32> {
+async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::Result<i32> {
     let c = ctx(g)?;
-    check_name(to)?;
-    let src = boxes::must(&c, Some(from)).await?;
-    if boxes::find(&c, Some(to)).await?.is_some_and(|b| b.name == to) {
-        return Err(CliError::new(format!("a box named {to} exists")).hint(format!("ptxp rm {to}   (or pick another name)")).into());
+    // No source named: the current box ($PT_BOX on a box), else main.
+    let from = from.unwrap_or_else(spec::default_box);
+    if let Some(t) = &to {
+        check_name(t)?;
     }
+    let all = boxes::list(&c).await?;
+    let names: Vec<String> = all.iter().map(|b| b.name.clone()).collect();
+    let src = all.iter().find(|b| b.name == from).cloned().ok_or_else(|| CliError::new(format!("no box named {from}")).hint("ptxp status   (lists your boxes)"))?;
+    let to = match to {
+        Some(t) if names.contains(&t) => return Err(CliError::new(format!("a box named {t} exists")).hint(format!("ptxp rm {t}   (or pick another name)")).into()),
+        Some(t) => t,
+        None => ptxp_term::newwin::next_free(&src.name, &names),
+    };
+    let to = to.as_str();
     let ui = Ui::new(silent(g), false, None);
     let tk = ui.task(format!("{} → {to}", src.name));
     let t0 = Instant::now();
@@ -1133,8 +1212,34 @@ async fn fork(g: &Global, from: &str, to: &str) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// `ptxp new`: a new box for this terminal, then this terminal on it.
+async fn new_cmd(g: &Global, a: NewArgs) -> anyhow::Result<i32> {
+    let c = ctx(g)?;
+    let ui = Ui::new(silent(g), false, None);
+    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref()).await;
+    ui.finish();
+    let made = r?;
+    let attach_now = !a.no_attach && g.output != Output::Json && ptxp_term::raw::is_tty(0) && ptxp_term::raw::is_tty(1);
+    if g.output == Output::Json {
+        let mut v = pub_box(&made.b);
+        v["ms"] = json!(made.ms);
+        v["from"] = json!(made.from);
+        json(&v)?;
+    }
+    if !attach_now {
+        if g.output != Output::Json {
+            ptxp_ui::note(&format!("ptxp attach {}", made.b.name));
+        }
+        return Ok(0);
+    }
+    if std::env::var("PT_LINK").as_deref() != Ok("0") {
+        let _ = ptxp_link::daemon::ensure_with(&made.b.name, g.profile.as_deref());
+    }
+    attach_box(&c, made.b, ptxp_term::AttachOpts { tab: None, keep: false, quiet: g.quiet, from_hook: false, dir: start_dir(None) }).await
+}
+
 /// Box names become sandbox names (`box-<name>`) and file names.
-fn check_name(n: &str) -> anyhow::Result<()> {
+pub(crate) fn check_name(n: &str) -> anyhow::Result<()> {
     let ok = !n.is_empty() && n.len() <= 48 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && n.as_bytes()[0].is_ascii_alphanumeric();
     if ok {
         Ok(())

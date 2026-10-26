@@ -24,11 +24,12 @@ mod session;
 
 pub mod hold;
 pub mod hook;
+pub mod newwin;
 pub mod paths;
 pub mod raw;
 
 pub use reveal::Reveal;
-pub use session::Timings;
+pub use session::{Answered, Gate, GateOutcome, Question, Timings};
 
 /// ptxp on the box (box setup puts it there).
 pub const BOX_PTXP: &str = "/usr/local/bin/ptxp";
@@ -46,6 +47,8 @@ pub const READY: &[u8] = b"\x1b_ptxp;";
 /// Exit code of an attach whose box shell ended at once, before the user
 /// typed anything (a broken box rc on the shared home): the hook stays local.
 pub const EXIT_SHELL_ENDED: i32 = 3;
+/// Exit code of an attach whose window was answered "not here" ([`Gate`]).
+pub const EXIT_ELSEWHERE: i32 = 4;
 /// A session that ends this soon after it opened, untouched, "ended at once".
 pub const ENDED_AT_ONCE: Duration = Duration::from_secs(3);
 /// Coalesce SIGWINCH bursts (a window drag) into one resize exec.
@@ -78,6 +81,13 @@ pub struct AttachOpts {
 /// before the box answered (the hook then stays local). A failure the user
 /// should read is a `CliError` (e.g. "lost main", hint `ptxp attach main --tab …`).
 pub async fn attach(ctx: &Ctx, b: DevBox, opts: AttachOpts) -> anyhow::Result<i32> {
+    attach_gated(ctx, b, opts, None).await
+}
+
+/// [`attach`], asking `gate`'s question (when it has one) once the first
+/// connection is open and before the session starts: [`EXIT_ELSEWHERE`]
+/// when the answer was not the question's `here` (`gate.outcome` says which).
+pub async fn attach_gated(ctx: &Ctx, b: DevBox, opts: AttachOpts, gate: Option<Gate>) -> anyhow::Result<i32> {
     raw::install_panic_restore();
     let session = session_name(opts.tab.as_deref());
     let mut b = b;
@@ -104,7 +114,7 @@ pub async fn attach(ctx: &Ctx, b: DevBox, opts: AttachOpts) -> anyhow::Result<i3
     };
     let term = session::Term::stdio()?;
     let name = b.name.clone();
-    let r = session::run(&remote, b, &session, &opts, term, session::Tuning::default()).await;
+    let r = session::run_gated(&remote, b, &session, &opts, term, session::Tuning::default(), gate).await;
     if let Some(t) = last_timings() {
         paths::record(&name, true, &t.echo_link_us);
         paths::record(&name, false, &t.echo_api_us);

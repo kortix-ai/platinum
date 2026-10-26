@@ -628,3 +628,99 @@ pub(crate) fn summary(choices: &[Choice], on: &[bool]) -> String {
         n => format!("{}, +{}", picked[..2].join(", "), n - 2),
     }
 }
+
+// ── one-key picks in a terminal someone else holds raw ───────────────────────
+
+/// A one-line choice answered by a single key, for a caller that already
+/// holds the terminal raw and reads its keys (a new window's attach): this
+/// renders the line and maps keys; the caller does the IO and the timeout.
+///
+/// `  ? main is busy · cpu 92% · mem 81% — open this window on a new box? [Y/n]`
+/// when no option has a label, else
+/// `  ? main is busy · … — open this window on  1 main-2 (running) · Y new · n main`.
+/// The default's key is upper case; Enter takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pick {
+    pub question: String,
+    pub options: Vec<PickOption>,
+    pub default: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickOption {
+    /// A digit or a letter (matched case-insensitively).
+    pub key: char,
+    /// Empty: the option is only its key (`[Y/n]`).
+    pub label: String,
+}
+
+impl PickOption {
+    pub fn new(key: char, label: impl Into<String>) -> PickOption {
+        PickOption { key, label: label.into() }
+    }
+}
+
+/// What one key did to a [`Pick`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickKey {
+    /// The option at this index.
+    Done(usize),
+    /// Ctrl-C.
+    Cancel,
+    /// Any other key: still asking.
+    Ignore,
+}
+
+impl Pick {
+    fn shown_key(&self, i: usize) -> char {
+        let k = self.options[i].key;
+        if i == self.default {
+            k.to_ascii_uppercase()
+        } else {
+            k.to_ascii_lowercase()
+        }
+    }
+
+    /// The answer part: `[Y/n]` or `1 main-2 · Y new · n main`.
+    pub fn keys_text(&self) -> String {
+        if self.options.iter().all(|o| o.label.is_empty()) {
+            let ks: Vec<String> = (0..self.options.len()).map(|i| self.shown_key(i).to_string()).collect();
+            return format!("[{}]", ks.join("/"));
+        }
+        let parts: Vec<String> = (0..self.options.len()).map(|i| format!("{} {}", self.shown_key(i), self.options[i].label)).collect();
+        parts.join(" · ")
+    }
+
+    /// One line, at most `caps.width` columns (it is redrawn with `\r`, so it
+    /// must never wrap): the question is cut first, the keys never, and of
+    /// the question its head before its ask (`… — open this window on`).
+    pub fn render(&self, caps: &Caps) -> String {
+        let keys = self.keys_text();
+        let room = usize::from(caps.width).saturating_sub(width(&keys) + 6).max(8);
+        let q = match self.question.rsplit_once(" — ") {
+            Some((head, ask)) if width(&self.question) > room && width(ask) + 4 < room => {
+                format!("{} — {ask}", truncate(head, room - width(ask) - 3))
+            }
+            _ => truncate(&self.question, room),
+        };
+        format!("{} {}", ask_front(caps, &q), tint(Tone::Dim, &keys, caps))
+    }
+
+    /// The bytes of one read from the terminal: the first key that answers.
+    pub fn key(&self, input: &[u8]) -> PickKey {
+        for &b in input {
+            match b {
+                b'\r' | b'\n' => return PickKey::Done(self.default.min(self.options.len().saturating_sub(1))),
+                0x03 => return PickKey::Cancel,
+                c if c.is_ascii_alphanumeric() => {
+                    let c = (c as char).to_ascii_lowercase();
+                    if let Some(i) = self.options.iter().position(|o| o.key.to_ascii_lowercase() == c) {
+                        return PickKey::Done(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        PickKey::Ignore
+    }
+}

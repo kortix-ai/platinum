@@ -65,7 +65,18 @@ pub enum Command {
     /// Terminal sessions running on a box.
     Tabs { name: Option<String> },
     /// A new box from an existing one: same home, a copy of its disk (/work).
-    Fork { from: String, to: String },
+    /// `fork` = the current box (main on your computer) into the next free
+    /// `<box>-N`; `fork <to>` = it into <to>; `fork <from> <to>`.
+    Fork {
+        /// <to> alone, or <from> when <to> follows.
+        #[arg(value_name = "FROM|TO")]
+        first: Option<String>,
+        #[arg(value_name = "TO")]
+        second: Option<String>,
+    },
+    /// A new box for this terminal: the next free <box>-N on the same home,
+    /// from your saved machine (else a fork of the box), then attach to it.
+    New(NewArgs),
     /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
     Scale {
         n: u32,
@@ -263,6 +274,31 @@ pub struct UpArgs {
     /// A new box from the image, not from your saved machine.
     #[arg(long)]
     pub fresh: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NewArgs {
+    /// The box whose home (and, with no saved machine, whose disk) it gets (default: the current box, else main).
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Its name (default: the next free <from>-N).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Create it, do not attach.
+    #[arg(long)]
+    pub no_attach: bool,
+}
+
+impl Command {
+    /// `fork`'s positionals as (from, to): `fork` → (None, None), `fork x`
+    /// → (None, x), `fork a b` → (a, b). None: the current box / the next free name.
+    pub fn fork_names(first: Option<String>, second: Option<String>) -> (Option<String>, Option<String>) {
+        match (first, second) {
+            (Some(a), Some(b)) => (Some(a), Some(b)),
+            (Some(a), None) => (None, Some(a)),
+            (None, b) => (None, b),
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -566,9 +602,9 @@ pub enum SkillCheckPart {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
-    /// One setting (api-url, web-url, region, profile, lane).
+    /// One setting (api-url, web-url, region, profile, lane, new-window).
     Get { key: String },
-    /// Store a setting in the profile.
+    /// Store a setting in the profile (new-window ask|auto|main: in ptxp.toml).
     Set { key: String, value: String },
 }
 
@@ -685,6 +721,7 @@ impl Command {
             Command::Attach(_) => "cmd.attach",
             Command::Tabs { .. } => "cmd.tabs",
             Command::Fork { .. } => "cmd.fork",
+            Command::New(_) => "cmd.new",
             Command::Scale { .. } => "cmd.scale",
             Command::Usage(_) => "cmd.usage",
             Command::Resize(_) => "cmd.resize",
@@ -762,6 +799,28 @@ mod tests {
         assert!(Cli::try_parse_from(["ptxp", "bench", "--suite", "quick", "--boxes", "2", "-o", "json"]).is_ok());
         assert!(Cli::try_parse_from(["ptxp", "metrics", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["ptxp", "login", "--token", "-"]).is_ok());
+    }
+
+    #[test]
+    fn fork_defaults() {
+        let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().command.unwrap() {
+            Command::Fork { first, second } => Command::fork_names(first, second),
+            _ => panic!(),
+        };
+        assert_eq!(f(&["ptxp", "fork"]), (None, None), "the current box into the next free name");
+        assert_eq!(f(&["ptxp", "fork", "api"]), (None, Some("api".into())), "one name is the new box");
+        assert_eq!(f(&["ptxp", "fork", "main", "api"]), (Some("main".into()), Some("api".into())));
+        assert!(Cli::try_parse_from(["ptxp", "fork", "a", "b", "c"]).is_err());
+    }
+
+    #[test]
+    fn new_parses() {
+        let c = Cli::try_parse_from(["ptxp", "new"]).unwrap();
+        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false }))));
+        let c = Cli::try_parse_from(["ptxp", "new", "--from", "main-2", "--name", "spike", "--no-attach"]).unwrap();
+        let Some(Command::New(a)) = c.command else { panic!() };
+        assert_eq!((a.from.as_deref(), a.name.as_deref(), a.no_attach), (Some("main-2"), Some("spike"), true));
+        assert!(Cli::try_parse_from(["ptxp", "new"]).unwrap().command.unwrap().needs_auth());
     }
 
     #[test]

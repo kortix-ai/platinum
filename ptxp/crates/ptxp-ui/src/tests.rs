@@ -689,3 +689,57 @@ fn the_installer_plays_the_same_band() {
         assert_eq!(a.trim_end(), b.trim_end());
     }
 }
+
+mod pick {
+    use crate::prompt::{Pick, PickKey, PickOption};
+    use crate::Caps;
+
+    fn yn(default_new: bool) -> Pick {
+        Pick { question: "main is busy · cpu 92% — open this window on a new box?".into(), options: vec![PickOption::new('y', ""), PickOption::new('n', "")], default: if default_new { 0 } else { 1 } }
+    }
+
+    #[test]
+    fn two_options_read_as_y_n_with_the_default_upper() {
+        let caps = Caps::plain().at_width(120);
+        assert_eq!(yn(true).keys_text(), "[Y/n]");
+        assert_eq!(yn(false).keys_text(), "[y/N]");
+        let l = yn(true).render(&caps);
+        assert!(l.ends_with("open this window on a new box? [Y/n]"), "{l}");
+        assert!(!l.contains('\n') && !l.contains('\r'));
+    }
+
+    #[test]
+    fn labelled_options_list_their_keys() {
+        let p = Pick { question: "main is busy — open this window on".into(), options: vec![PickOption::new('1', "main-2 (running)"), PickOption::new('2', "main-3 (asleep)"), PickOption::new('y', "new"), PickOption::new('n', "main")], default: 2 };
+        assert_eq!(p.keys_text(), "1 main-2 (running) · 2 main-3 (asleep) · Y new · n main");
+    }
+
+    #[test]
+    fn keys_pick_and_enter_takes_the_default() {
+        let p = yn(true);
+        assert_eq!(p.key(b"\r"), PickKey::Done(0));
+        assert_eq!(p.key(b"n"), PickKey::Done(1));
+        assert_eq!(p.key(b"N"), PickKey::Done(1));
+        assert_eq!(p.key(b"Y"), PickKey::Done(0));
+        assert_eq!(p.key(b"x"), PickKey::Ignore);
+        assert_eq!(p.key(b"\x1b[A"), PickKey::Ignore, "an arrow is no answer");
+        assert_eq!(p.key(b"\x03"), PickKey::Cancel);
+        assert_eq!(yn(false).key(b"\n"), PickKey::Done(1));
+    }
+
+    #[test]
+    fn a_long_question_keeps_its_ask() {
+        let p = Pick { question: "e2e-newwin-main is busy · cpu 100% · mem 8% · 0 sessions — open this window on".into(), options: vec![PickOption::new('1', "e2e-newwin-main-1 (idle)"), PickOption::new('y', "new"), PickOption::new('n', "e2e-newwin-main")], default: 1 };
+        let l = p.render(&Caps::plain().at_width(110));
+        assert!(crate::width(&l) <= 110, "{l}");
+        assert!(l.contains("… — open this window on 1 e2e-newwin-main-1 (idle) · Y new · n e2e-newwin-main"), "{l}");
+    }
+
+    #[test]
+    fn a_narrow_window_cuts_the_question_never_the_keys() {
+        let caps = Caps::plain().at_width(40);
+        let l = yn(true).render(&caps);
+        assert!(crate::width(&l) <= 40, "{l}");
+        assert!(l.ends_with("[Y/n]"), "{l}");
+    }
+}
