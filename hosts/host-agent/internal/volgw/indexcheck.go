@@ -12,10 +12,14 @@ import (
 // Index checks. A drive merge trusts each side commit's index for what the
 // mount changed, and the head's index for what the next sync sends: a path
 // missing from either is a file the merge drops or a sync deletes. One drive
-// merge in IndexCheckEvery (chosen by its new commit id, so a retry decides
-// the same way) compares each side index and the merged index with a full
-// walk of its image, and fails with index_diverged instead of publishing
-// from an index that lost a path.
+// merge in IndexCheckEvery (chosen by its new commit id) compares each side
+// index and the merged index with a full walk of its image, and fails with
+// index_diverged instead of publishing from an index that lost a path.
+//
+// The check samples; it is not a gate. The CP mints a new commit id for
+// every dispatch, so the retry of a failed merge is sampled afresh and most
+// likely publishes. What the check buys is the signal (the log line and the
+// attempt it charges the job), not a guarantee the job stays parked.
 //
 // An index whose own base already differed from its image inherited the
 // difference from a commit made before the delta was exact. Failing every

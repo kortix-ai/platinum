@@ -258,6 +258,33 @@ func TestBuildDeltaMatchesFullIndex(t *testing.T) {
 				mkfile(r, fs, "a/d/x")
 			}},
 		}},
+		{"nested directories reused on their own inodes", []step{
+			{"mkdir a/d/e, file", func(r *deltaRig, fs *Volfs) {
+				mkdir(r, fs, "a/d")
+				mkdir(r, fs, "a/d/e")
+				mkfile(r, fs, "a/d/e/y")
+			}},
+			{"rm -r a/d, recreate a/d/e/y", func(r *deltaRig, fs *Volfs) {
+				r.must(fs.Remove("a/d", true))
+				mkdir(r, fs, "a/d")
+				mkdir(r, fs, "a/d/e")
+				mkfile(r, fs, "a/d/e/y")
+			}},
+		}},
+		{"unchanged file moved back under recreated dirs", []step{
+			{"mkdir a/d/e, file", func(r *deltaRig, fs *Volfs) {
+				mkdir(r, fs, "a/d")
+				mkdir(r, fs, "a/d/e")
+				mkfile(r, fs, "a/d/e/y")
+			}},
+			{"park y, rm -r a/d, recreate, move y back", func(r *deltaRig, fs *Volfs) {
+				r.must(fs.Rename("a/d/e/y", "b/park"))
+				r.must(fs.Remove("a/d", true))
+				mkdir(r, fs, "a/d")
+				mkdir(r, fs, "a/d/e")
+				r.must(fs.Rename("b/park", "a/d/e/y"))
+			}},
+		}},
 		{"many files in a large dir", []step{
 			{"fill a", func(r *deltaRig, fs *Volfs) {
 				for i := 0; i < 300; i++ {
@@ -378,5 +405,20 @@ func TestBlockRanges(t *testing.T) {
 	}
 	if len(r) != 3 {
 		t.Errorf("ranges %v", r)
+	}
+}
+
+// A commit whose dirty blocks are too many to read for directory blocks
+// diffs a full walk: a rename keeps the moved inode at a path the base
+// already holds for it, so no placement check could see the miss.
+func TestBuildDeltaFullRescanPastTheDirentScanCap(t *testing.T) {
+	r := newDeltaRig(t)
+	r.commit("populate", func(fs *Volfs) { populate(r, fs) })
+	old := maxDirentScan
+	maxDirentScan = 0
+	t.Cleanup(func() { maxDirentScan = old })
+	r.commit("mv a/f1 b/moved", func(fs *Volfs) { r.must(fs.Rename("a/f1", "b/moved")) })
+	if st := r.stats[len(r.stats)-1]; !st.FullRescan {
+		t.Fatalf("no full rescan: %+v", st)
 	}
 }

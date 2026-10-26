@@ -25,8 +25,9 @@ type DeltaStats struct {
 
 // maxDirentScan bounds how many dirty blocks outside inode tables and the
 // changed files' extents one delta reads to look for directory blocks. Past
-// it, the placement check below still keeps the delta exact.
-const maxDirentScan = 16384
+// it the delta diffs a full walk instead: the placement check alone cannot
+// see a rename or a new link of an inode that stays at its old path too.
+var maxDirentScan = 16384 // a var for the test that lowers it
 
 // BuildDelta turns the fs blocks a commit dirtied into index ops against the
 // base index (contract 7.3 step 6). fs is a read-only helper over the new
@@ -91,11 +92,14 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 			}
 		}
 	}
-	scanned, err := d.direntOwners(geo, dirtyFSBlocks, cands, dirs)
+	scanned, complete, err := d.direntOwners(geo, dirtyFSBlocks, cands, dirs)
 	if err != nil {
 		return nil, st, err
 	}
 	st.DirentBlocks = scanned
+	if !complete {
+		return d.finishFull(st)
+	}
 
 	// Parents first: a rescan replaces whatever its children's rescans would
 	// have said about a path it deletes or walks anew.
@@ -165,11 +169,21 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		return nil, st, err
 	}
 	if !ok {
-		st.FullRescan = true
-		if err := d.fullDiff(); err != nil {
-			return nil, st, err
-		}
+		return d.finishFull(st)
 	}
+	return d.finish(st)
+}
+
+// finishFull replaces the ops with a full diff (see fullDiff).
+func (d *deltaRun) finishFull(st DeltaStats) ([]EntryOp, DeltaStats, error) {
+	st.FullRescan = true
+	if err := d.fullDiff(); err != nil {
+		return nil, st, err
+	}
+	return d.finish(st)
+}
+
+func (d *deltaRun) finish(st DeltaStats) ([]EntryOp, DeltaStats, error) {
 	for _, op := range d.ops {
 		if op.Del {
 			st.DeletedPaths++
@@ -231,6 +245,14 @@ func (d *deltaRun) entryOf(ino uint32) (*Entry, error) {
 // rescan compares dir's current dirents with its base children.
 func (d *deltaRun) rescan(dir string, ino uint32) error {
 	if d.rescannedAt[dir] {
+		return nil
+	}
+	if at, ok := d.walked[ino]; ok && at == dir {
+		// An ancestor's rescan listed this dir anew (addNew): its entries
+		// are already emitted from the image. Comparing them again with the
+		// base children would delete a replaced child's subtree after
+		// addNew put it, and addNew would not walk it a second time.
+		d.rescannedAt[dir] = true
 		return nil
 	}
 	d.rescannedAt[dir] = true
@@ -460,10 +482,11 @@ func (d *deltaRun) fullDiff() error {
 // directory's entries without its inode; this is how such a directory is
 // found. The owner is read off the block's own entries: "." in a first
 // block, else the base path of an entry still there, else of a removed one
-// whose bytes the block still holds. It returns how many blocks it read.
-func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs map[string]bool) (int, error) {
+// whose bytes the block still holds. It returns how many blocks it read, and
+// false when there were more than maxDirentScan to read and it read none.
+func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs map[string]bool) (int, bool, error) {
 	if g.BlockSize == 0 || len(dirty) == 0 {
-		return 0, nil
+		return 0, true, nil
 	}
 	bs := uint64(g.BlockSize)
 	var skip blockRanges
@@ -495,7 +518,7 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		}
 		es, err := d.fs.IGetN(inos)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		for _, e := range es {
 			data(e)
@@ -508,13 +531,13 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 			todo = append(todo, b)
 		}
 	}
-	if len(todo) == 0 || len(todo) > maxDirentScan {
-		return 0, nil
+	if len(todo) > maxDirentScan {
+		return 0, false, nil
 	}
 	buf := make([]byte, bs)
 	for _, b := range todo {
 		if _, err := d.fs.img.ReadAt(buf, int64(b*bs)); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		live, dot, old, ok := parseDirBlock(buf)
 		if !ok {
@@ -522,11 +545,11 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		}
 		if dot != 0 {
 			if e, err := d.entryOf(dot); err != nil {
-				return 0, err
+				return 0, false, err
 			} else if e != nil && e.Type == TypeDir {
 				rows, err := d.base.ByIno(d.ctx, uint64(dot))
 				if err != nil {
-					return 0, err
+					return 0, false, err
 				}
 				found := false
 				for _, r := range rows {
@@ -542,15 +565,15 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		}
 		found, err := d.ownerFrom(live, dirs)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if !found {
 			if _, err := d.ownerFrom(old, dirs); err != nil {
-				return 0, err
+				return 0, false, err
 			}
 		}
 	}
-	return len(todo), nil
+	return len(todo), true, nil
 }
 
 // hiddenInodes lists the inodes the superblock names for the fs's own use
