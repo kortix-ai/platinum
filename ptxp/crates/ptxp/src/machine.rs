@@ -296,6 +296,7 @@ async fn record(ctx: &Ctx, volume: &str, tag: &str, box_name: &str) {
         m.rest.insert("machine".into(), entry);
     })
     .await;
+    let _ = crate::fresh::after_home_write(ctx, &spec::home_volume(), &Default::default()).await;
 }
 
 /// The box that runs on the machine volume, if any.

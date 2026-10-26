@@ -481,7 +481,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             fork(g, from, to).await
         }
         Command::New(a) => new_cmd(g, a).await,
-        Command::Scale { n, from, yes } => scale(g, n, from, yes).await,
+        Command::Scale { for_agent: Some(a), reason, .. } => crate::autopilot::scale_cmd(g, a, reason).await,
+        Command::Scale { n, from, yes, .. } => scale(g, n.unwrap_or(1), from, yes).await,
+        Command::Autopilot { action } => crate::autopilot::command(g, action).await,
         Command::Usage(a) => crate::usage::run(g, a).await,
         Command::Resize(a) => resize(g, a).await,
         Command::Stop { name } => {
@@ -1561,6 +1563,7 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
                 }
             })
             .await;
+            let _ = crate::fresh::after_home_write(&c, &b.home_volume(), &Default::default()).await;
         }
     }
     ui.finish();
@@ -1681,6 +1684,8 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
                 tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
             }
         });
+        // Demand-driven scaling: the loop (one daemon holds it) and the box's scale requests.
+        crate::autopilot::install(&c, &b.name);
         ptxp_link::daemon::run(&c, b).await?;
         return Ok(0);
     }

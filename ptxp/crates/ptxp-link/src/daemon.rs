@@ -644,8 +644,14 @@ impl Session {
 
     fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>) {
         let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
+        let label = self.label.clone();
         tokio::spawn(async move {
             let res = match serde_json::from_str::<Request>(&text) {
+                // Boxes for a box's agents: the binary's autopilot decides (budget, ask).
+                Ok(q) if q.op == super::Op::Scale => match super::scale::answer(&label, &q.args).await {
+                    Ok(v) => Response::ok(q.id, v),
+                    Err(e) => Response::err(q.id, e),
+                },
                 Ok(q) => match answer::answer(&policy, &q, &ports, &home).await {
                     Ok(v) => Response::ok(q.id, v),
                     Err(e) => Response::err(q.id, e),

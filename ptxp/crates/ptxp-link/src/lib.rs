@@ -25,6 +25,7 @@ pub mod local;
 pub mod policy;
 pub mod ports;
 pub mod protocol;
+pub mod scale;
 mod pty;
 pub mod term;
 mod tunnel;

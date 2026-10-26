@@ -37,7 +37,7 @@ other. The binary is the only crate that knows about all of them.
 | `ptxp-term` | attach: raw mode, the terminal WebSocket, init line, reveal, resize, reconnect, tabs; the shell hook; a new window's gate (same box or another: load probe, policy, thresholds) | `attach`, `attach_gated`, `Gate`, `Question`, `newwin::{Load, Policy, Thresholds, PROBE, parse_probe, decide, next_free}`, `AttachOpts`, `session_name`, `new_tab_id`, `init_line`, `list_tabs`, `resize`, `kill`, `Reveal`, `raw::{RawGuard, install_panic_restore, size}`, `hook::{block, strip, rc_files, install(_in), uninstall(_in), state(_in), set_enabled, HookState, Shell, BEGIN, END}` | `box/attach.ts`, `box/hook.ts`, `sandbox.ts` `terminalWsUrl` |
 | `ptxp-link` | the link: protocol, policy, this computer's answers, port listing, the daemon, the box agent, `ptxp local` | `protocol::{Op, Request, Response, LinkPolicy, AGENT_PORT, SOCKET_PATH, SECRET_PATH, not_forwarded}`, `policy::{read, write, allowed_path}`, `answer::{answer, rewrite_local_url, notify, PortMap}`, `ports::{listening_ports, read_ports}`, `daemon::{running, ensure, stop, prepare, run, Transport}`, `agent::run`, `local::{call, ls, cat, cp, open, copy, paste, notify, exec, info, status, mac_path}` | `box/link/*.ts`, `test/link.test.ts` |
 | `ptxp-move` | the kind registry, scan, portable configs, value collection, local agents, home migration, the manifest, repo planning and moves, agent memory re-keying | `kinds::{KindId, Kind, registry, HistoryWindow, Found}`, `scan::{scan, keep_file, walk_kind}`, `portable::{gitconfig, aliases, gh_hosts, rewrite_home, is_text_config}`, `collect::read`, `agents::{AGENTS, local}`, `home::{migrate, HomeResult}`, `manifest::{Manifest, read, update}`, `repos::{RepoPlan, find_repos, find_worktrees, plan_folder, plan_repo, is_heavy, keeps_ignored, move_repo, restore_script, rekey, claude_project_key}` | `box/scan.ts`, `box/migrate.ts`, `test/box.test.ts` |
-| `ptxp` | the binary: the clap tree, dispatch, output, errors, onboarding, the box image and setup, doctor, login, the embedded skill, a new window's choice and `ptxp new` | `main`, `newwin::{policy, gate, create}`, `report_error`, `cli::{Cli, Command, …}`, `output::{Output, json}`, `image::{TEMPLATE_REV, template_spec, bootstrap_script, tmux_conf, zshrc, profile}`, `setup::{setup_box, linux_binary, target_for}`, `skill::{SKILL_MD, install_locally}`, `onboard::{run, interactive, print_result, launch_agent}`, `doctor::{checks, run}`, `login::login`, `commands::{run, run_local}` | `box/{index,onboard,spec,skill}.ts` |
+| `ptxp` | the binary: the clap tree, dispatch, output, errors, onboarding, the box image and setup, doctor, login, the embedded skill, a new window's choice and `ptxp new`, the stale-mount guard, the autopilot | `main`, `newwin::{policy, gate, create}`, `fresh::{ensure_fresh, inspect, after_home_write, freshness, unseen, Report}`, `autopilot::{Config, tick, plan_scale, run_loop, install, scale_for_agents}`, `report_error`, `cli::{Cli, Command, …}`, `output::{Output, json}`, `image::{TEMPLATE_REV, template_spec, bootstrap_script, tmux_conf, zshrc, profile}`, `setup::{setup_box, linux_binary, target_for}`, `skill::{SKILL_MD, install_locally}`, `onboard::{run, interactive, print_result, launch_agent}`, `doctor::{checks, run}`, `login::login`, `commands::{run, run_local}` | `box/{index,onboard,spec,skill}.ts` |
 
 Shared types live once, in the crate that owns them: `DevBox`, `Ctx`,
 `Client`, `Secret`, `CliError`, `ExecResult` in api; `LinkPolicy` in link;
@@ -265,6 +265,8 @@ ptxp attach [name]           --tab ID, --keep, (--from-hook)
 ptxp tabs [name]
 ptxp fork <from> <to>
 ptxp scale <n> [--from main] [-y]   the run rate first
+ptxp scale --for-agent N [--reason R]   (a box asks its computer) boxes for N agents within the autopilot's budget
+ptxp autopilot [on | off | status | set <key> <value>]   idle extra boxes stopped, scale requests answered (ptxp.toml [autopilot])
 ptxp usage [--since] [--box]  this period, per box and kind, run rate, the month
 ptxp resize [name] --cpu --ram [-y]
 ptxp stop [name]
@@ -294,7 +296,7 @@ ptxp hold <session>          (hidden, on a box) the held shell behind a window
 Environment: `PLATINUM_API_KEY`, `PLATINUM_PROFILE`, `PLATINUM_API_URL`,
 `PLATINUM_WEB_URL`, `PLATINUM_REGION`, `XDG_CONFIG_HOME`, `PT_HOME_VOLUME`,
 `PT_BOX`, `PT_LOCAL=1` (hook stays local), `PT_INSIDE` (set by the hook),
-`PT_LINK=0` (attach starts no link), `PTXP_LINUX_BIN`, `PTXP_LINUX_BIN_DIR`,
+`PT_LINK=0` (attach starts no link), `PTXP_AUTOPILOT_ASK_CMD` (tests: replaces the scale dialog), `PTXP_LINUX_BIN`, `PTXP_LINUX_BIN_DIR`,
 `PTXP_RELEASE_BASE`, `PTXP_NO_ANIM`, `NO_COLOR`.
 
 ## Lessons from the reference

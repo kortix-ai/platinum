@@ -93,6 +93,8 @@ pub enum Repair {
     /// The box key on the home (minted again when missing or dead), then
     /// the box's private mount of the home pulled so it sees it.
     BoxKey,
+    /// Every box's home mount brought to the head (`crate::fresh`).
+    Fresh,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +339,7 @@ fn doctor_repair(check: &str) -> Option<Repair> {
         "Your computer" | "Ports" | doctor::LINK_BUILD => Some(Repair::Link),
         doctor::HOOK_ROW | doctor::SKILL_ROW => Some(Repair::Local),
         "Box signed in" => Some(Repair::BoxKey),
+        crate::fresh::ROW => Some(Repair::Fresh),
         _ => None,
     }
 }
@@ -500,7 +503,12 @@ pub async fn run(ctx: &Ctx, b: &DevBox, fix: bool, max_rounds: u32, ui: &Ui) -> 
         tk.set(&format!("{} checks", pending.len() + if doc_again { 1 } else { 0 }));
         let doctor_f = async {
             if doc_again {
-                Some(doctor::run(ctx, b).await)
+                // The home mounts against the volume's head, from here (the API's view).
+                let (d, fresh) = tokio::join!(doctor::run(ctx, b), crate::fresh::check_row(ctx, b));
+                Some(d.map(|mut v| {
+                    v.push(fresh);
+                    v
+                }))
             } else {
                 None
             }
@@ -637,6 +645,13 @@ pub async fn run(ctx: &Ctx, b: &DevBox, fix: bool, max_rounds: u32, ui: &Ui) -> 
                         Ok(true) => vec!["minted a new box key and pulled the home on the box".into()],
                         Ok(false) => vec!["the key was on the home: pulled it onto the box".into()],
                         Err(e) => vec![format!("the box key was not refreshed: {e}")],
+                    }
+                }
+                Repair::Fresh => {
+                    tr.set("bringing the boxes' home mounts to the head");
+                    match crate::fresh::ensure_fresh(ctx, &b.home_volume(), std::slice::from_ref(b), &Default::default()).await {
+                        Ok(r) => vec![r.line()],
+                        Err(e) => vec![format!("the home mounts were not repaired: {e}")],
                     }
                 }
                 Repair::Local => {
