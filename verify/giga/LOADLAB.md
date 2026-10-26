@@ -79,6 +79,15 @@ backend or an older completed report cannot qualify current defaults.
   correctness goodput. Full source, scope and blockers stay collapsed.
   GitHub renders the charts natively; no external image host or publishing
   credential is needed.
+  Saved continuous-workflow repetitions also retain bounded numeric gap times,
+  latency/sample counts, WebSocket channel coverage and failed-probe HTTP statuses.
+  Preview URLs, bodies and raw error strings are not exported. These diagnostics
+  neither regrade failures nor establish correctness goodput; absent old fields
+  remain unavailable rather than reconstructed zeroes.
+  Case RPC wall is not whole native-operation wall: native fixture admission runs
+  before its tapped `Ctx.req`, while registered-case admission can run inside it.
+  Neither is server-only latency; use recorded attempt/wait evidence and keep
+  whole-workflow W1 timing separate when selecting an optimization.
 
 Label reconciliation reads GitHub's repository Issues API, which includes
 pull requests. Keep `issues: read` in the controller workflow: `pull-requests:

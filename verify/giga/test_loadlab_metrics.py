@@ -189,6 +189,28 @@ class RequestEvidenceTests(unittest.TestCase):
 
 
 class WorkflowAndFileEvidenceTests(unittest.TestCase):
+    def test_continuity_diagnostics_cannot_publish_raw_errors_or_untyped_payloads(self):
+        private = "private-preview-capability-do-not-publish"
+        cont = {"duration_s": 10, "max_gap_ms": 2200, "max_gap_at": private,
+                "n": 3, "http_errors": 1, "ws_max_gap_ms": False,
+                "lat": {"n": 3, "p50": 5, "p99": 2200, "max": private, "body": private},
+                "ws_samples": {"0": 3, "1": True, "2": 3.2, "3": 2, private: 1},
+                "codes": [0, True, -1, private, 429, 503, 600],
+                "errors": [private], "wrong": [private], "url": private}
+        result = metrics.workflow_evidence(
+            spec(workflows=["W6"]), {"W6": [{"status": "pass", "t": [100, 110], "cont": cont}]},
+            {"W6": ["✗"]}, {"W6": "continuous"}, 100, 110)["W6"]
+        public = result["repetitions"][0]["continuity"]
+        self.assertNotIn(private, json.dumps(result))
+        self.assertEqual(public["max_gap_ms"], 2200)
+        self.assertNotIn("max_gap_at", public)
+        self.assertNotIn("ws_max_gap_ms", public)
+        self.assertEqual(public["latency_ms"], {"n": 3, "p50": 5, "p99": 2200})
+        self.assertEqual(public["ws_samples"], {"0": 3, "3": 2})
+        self.assertEqual(public["failure_statuses"], [0, 429, 503])
+        self.assertEqual(result["grade_counts"], {"✗": 1})
+        self.assertIsNone(result["correctness_goodput_per_s"])
+
     def test_fail_skip_missing_and_unproven_reps_cannot_be_goodput(self):
         reps = [{"status": "pass", "steps": {"create": 10}, "t": [101, 102]},
                 {"status": "fail", "steps": {"create": 90}, "t": [102, 103]},

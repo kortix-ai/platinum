@@ -400,6 +400,34 @@ def _workflow_samples(reps, grades):
                       for step, samples in sorted(steps.items())}}
 
 
+def _continuity_evidence(cont):
+    """Bounded numeric witnesses, never preview URLs, bodies or transport error text."""
+    if not isinstance(cont, dict):
+        return {}
+    result = {key: cont[key] for key in ("duration_s", "max_gap_ms", "max_gap_at", "ws_max_gap_ms")
+              if number(cont.get(key))}
+    result.update({key: cont[key] for key in ("n", "n_echo", "http_errors", "ws_closes")
+                   if discrete_count(cont.get(key))})
+    for source, name in (("lat", "latency_ms"), ("ws_rtt", "websocket_rtt_ms")):
+        values = cont.get(source)
+        if isinstance(values, dict):
+            result[name] = {key: values[key] for key in ("p50", "p90", "p99", "max")
+                            if number(values.get(key))}
+            if discrete_count(values.get("n")):
+                result[name]["n"] = values["n"]
+    channels = cont.get("ws_samples")
+    if isinstance(channels, dict):
+        result["ws_samples"] = {}
+        for channel in range(4):
+            value = channels.get(channel, channels.get(str(channel)))
+            if discrete_count(value):
+                result["ws_samples"][str(channel)] = value
+    if isinstance(cont.get("codes"), list):
+        result["failure_statuses"] = [code for code in cont["codes"]
+                                     if discrete_count(code) and code <= 599][:5]
+    return result
+
+
 def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
     result = {}
     for row in spec.get("workflows", []):
@@ -416,6 +444,8 @@ def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
             **_workflow_samples(reps, grades), "window": [start, end],
             "repetitions": [{"status": rep.get("status", "unknown"),
                              "grade": grades[i] if i < len(grades) else None, "t": rep.get("t"),
+                             **({"continuity": _continuity_evidence(rep.get("cont"))}
+                                if kind == "continuous" else {}),
                              **{key: rep[key] for key in ("wall_ms", "scheduled_at", "dispatch_lag_ms", "sample_id",
                                                          "oracle_id", "definition_sha256", "oracle_verified",
                                                          "includes_retries_and_waits", "executed", "journey_id", "scope",
