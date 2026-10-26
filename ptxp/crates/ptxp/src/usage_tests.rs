@@ -234,3 +234,22 @@ fn a_period_too_big_to_add_up_is_the_limits_exact_spend() {
     assert_eq!(report(&answers(), Some(OCT), OCT, NOW, None).total_from, "billing/usage");
     assert!(Answers::period_from_limits(&json!({"usage_limit_usd": null}), OCT).is_none());
 }
+
+#[tokio::test]
+async fn a_slow_guard_read_never_holds_a_scale() {
+    let size = spec::Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
+    let slow = Guard::from(2, size, Some(&usage()), Some(&limits()), None);
+    let mut read = Box::pin(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        slow
+    });
+    let t0 = std::time::Instant::now();
+    let (g, answered) = guard_or_list(&mut read, 2, size, std::time::Duration::from_millis(50)).await;
+    assert!(!answered && t0.elapsed() < std::time::Duration::from_secs(2), "went on at the list rates");
+    assert_eq!(g, Guard::from(2, size, None, None, None));
+    assert!(g.line().contains("≈ (list rates)") && g.refusal().is_none());
+    let quick = Guard::from(2, size, Some(&usage()), Some(&limits()), None);
+    let (g, answered) = guard_or_list(&mut Box::pin(std::future::ready(quick.clone())), 2, size, std::time::Duration::from_millis(50)).await;
+    assert!(answered);
+    assert_eq!(g, quick);
+}
