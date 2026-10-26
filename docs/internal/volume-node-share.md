@@ -428,6 +428,15 @@ time. A node request on another host runs private
 (`share_fallback_reason: replica_elsewhere`), and so does one next to a
 replica that is closing (`replica_closing`).
 
+**No silent fallback at attach or create.** The request's `share_fallback`
+(`refuse` | `private`) decides whether a node request that would run private
+mounts at all. `refuse` answers 409 `share_unavailable` with `reason` and
+rolls the transaction back (no mount row, no command, no replica). Without
+the field, a volume with a live replica refuses and any other volume falls
+back (`nodeShare.ts` `enforceShareFallback`). The policy is not stored on
+the row: a later boot or move that converts the row (below) still falls back
+silently, and drain converts every attachment regardless.
+
 **Moves.** A boot on the replica's host lists the attachment as a share and
 never re-points it. A boot anywhere else places the attachment again: it
 opens a replica on the new host when the volume has no live replica

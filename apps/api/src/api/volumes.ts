@@ -32,7 +32,7 @@ import {
 import { claimCommitObjects } from '../vol/gc';
 import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
-import { parseShare, requestedShare, type ShareMode } from '../vol/nodeShare';
+import { parseShare, parseShareFallback, requestedShare, type ShareMode } from '../vol/nodeShare';
 import { nodeShareColumns, releaseReplica, shareAttachPayload, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/nodeReplicas';
 import { hostVolV } from '../vol/fastack';
 import {
@@ -892,6 +892,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const ref = mountRef(body.ref, readOnly, 'ref');
     const subdir = normalizeSubdir(body.subdir);
     const share = parseShare(body.share);
+    const shareFallback = parseShareFallback(body.share_fallback);
     // A retry of an attach that already landed (its response lost to a dropped
     // connection, a timeout or a 503) answers with that mount, before
     // prepareMounts pays the departing-writer and sub_path waits again.
@@ -921,10 +922,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
         return { row: clash, cmd: clash.commandId as string | null, replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
-      // The share is decided here (a node request can fall back to private),
-      // so the private cap is checked here too. A refusal rolls back the
-      // replica nodeShareColumns may have placed.
-      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath }, tx) : {};
+      // The share is decided here (a node request can fall back to private,
+      // or refuse to: share_fallback), so the private cap is checked here
+      // too. A refusal rolls back the replica nodeShareColumns may have placed.
+      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath, fallback: shareFallback }, tx) : {};
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) {
         throw privateMountRefusal(maxPrivate, 'shareFallbackReason' in shareCols && shareCols.shareFallbackReason ? `share "node" runs private here: ${shareCols.shareFallbackReason}` : undefined);
       }

@@ -61,21 +61,24 @@ function volumeArg(s: unknown): string {
 
 /** A volume flag on `pt sandbox create -v` / `pt shell -v`:
  *  `NAME[:/mount][:ro][:subdir=/x]`. Without a mount path it lands at `defaultRoot/NAME`. */
-export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private' } } {
+export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private'; share_fallback?: 'refuse' | 'private' } } {
   const parts = String(spec).split(':');
   const volume = volumeArg(parts.shift());
   let path = '';
   let readOnly = false;
   let subdir = '';
-  // `:share=node|private` (preview, deliberately not in the usage strings
-  // while node share is dark). Only sent when given.
+  // `:share=node|private` and `:fallback=refuse|private` (preview,
+  // deliberately not in the usage strings while node share is dark). Only
+  // sent when given.
   let share: 'node' | 'private' | undefined;
+  let fallback: 'refuse' | 'private' | undefined;
   for (const p of parts) {
     if (p.startsWith('/') && !path) path = p;
     else if (p === 'ro') readOnly = true;
     else if (p === 'rw') readOnly = false;
     else if (p.startsWith('subdir=')) subdir = p.slice('subdir='.length);
     else if (p === 'share=node' || p === 'share=private') share = p.slice('share='.length) as 'node' | 'private';
+    else if (p === 'fallback=refuse' || p === 'fallback=private') fallback = p.slice('fallback='.length) as 'refuse' | 'private';
     else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path]');
   }
   if (!path) {
@@ -83,7 +86,7 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
     path = `${defaultRoot}/${volume}`;
   }
   if (subdir && !subdir.startsWith('/')) throw new CliError(`subdir must be absolute, got ${JSON.stringify(subdir)}`);
-  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}) } };
+  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}), ...(fallback ? { share_fallback: fallback } : {}) } };
 }
 
 /** citty gives a string for one repeated flag and an array for several. */
@@ -853,8 +856,8 @@ const attach = defineCommand({
     let spec = new VolumeMountSpec(mount.volume);
     if (mount.subdir) spec = spec.subdir(mount.subdir);
     if (mount.read_only) spec = spec.readOnly();
-    if (mount.share) spec = spec.share(mount.share);
-    const m = await call(() => new Sandbox(sdk(ctx), id).volumes.attach(path, spec));
+    if (mount.share) spec = spec.share(mount.share, mount.share_fallback);
+    const m = await call(() => new Sandbox(sdk(ctx), id).volumes.attach(path, spec, mount.share_fallback && !mount.share ? { shareFallback: mount.share_fallback } : undefined));
     note(ctx, paint.green('✓') + ` ${mount.volume} → ${id}:${m.mount_path} (${m.state}${mount.read_only ? ', read-only' : ''})`);
     if (m.state === 'pending') note(ctx, paint.dim(`  still mounting; check with pt vol status ${id}:${m.mount_path}`));
     emit(ctx, m);

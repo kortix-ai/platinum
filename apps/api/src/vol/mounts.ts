@@ -19,7 +19,7 @@ import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './me
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
-import { parseShare, requestedShare, type ShareMode } from './nodeShare';
+import { parseShare, parseShareFallback, requestedShare, type ShareFallback, type ShareMode } from './nodeShare';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
 type Tx = any;
@@ -56,7 +56,7 @@ export function privateMountRefusal(max: number, why?: string): VolConflict {
 // ── the create-time `volumes` field ───────────────────────────────────────
 
 /** `ref` (a tag or commit id) pins a read-only mount to that commit instead of the head. */
-export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string; share?: ShareMode };
+export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string; share?: ShareMode; shareFallback?: ShareFallback };
 
 /** A pinned mount's ref: read-only only, since a writer always works on the head. */
 export function mountRef(raw: unknown, readOnly: boolean, field: string): string | undefined {
@@ -83,10 +83,14 @@ export function mountScopeAllowed(auth: { role?: string | null; scopes?: string[
 export const mayWriteVolumes = (auth: { role?: string | null; scopes?: string[] | null }): boolean =>
   mountScopeAllowed(auth, [{ readOnly: false }]);
 
-/** `{share}` when the entry names one, else nothing: a spec without it is the spec it always was. */
-function shareOpt(raw: unknown, field: string): { share?: ShareMode } {
-  const share = parseShare(raw, field);
-  return share ? { share } : {};
+/**
+ * `{share, shareFallback}` for what the entry names, else nothing: a spec
+ * without them is the spec it always was.
+ */
+function shareOpt(e: { share?: unknown; share_fallback?: unknown }, field: string): { share?: ShareMode; shareFallback?: ShareFallback } {
+  const share = parseShare(e.share, `${field}.share`);
+  const shareFallback = parseShareFallback(e.share_fallback, `${field}.share_fallback`);
+  return { ...(share ? { share } : {}), ...(shareFallback ? { shareFallback } : {}) };
 }
 
 /**
@@ -108,14 +112,14 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       const mode = e.mode ?? 'rw';
       if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
       const readOnly = mode === 'ro' || boolField(e.read_only, 'volumes[].read_only');
-      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e.share, 'volumes[].share') });
+      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e, 'volumes[]') });
     }
   } else if (typeof raw === 'object') {
     for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
       const readOnly = boolField(v.read_only, `volumes["${mountPath}"].read_only`);
-      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v.share, `volumes["${mountPath}"].share`) });
+      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v, `volumes["${mountPath}"]`) });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
@@ -149,6 +153,8 @@ export type PreparedMount = {
   pinnedCommitId?: string;
   /** The attach's share request (vol/nodeShare.ts); absent = never asked. */
   share?: ShareMode;
+  /** What a node request does when node share cannot serve it; absent = the volume's default. */
+  shareFallback?: ShareFallback;
 };
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
@@ -249,6 +255,10 @@ export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[]) {
   return null;
 }
 
+/** A spec's share request and fallback policy, only the keys it names. */
+const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback'> =>
+  ({ ...(s.share ? { share: s.share } : {}), ...(s.shareFallback ? { shareFallback: s.shareFallback } : {}) });
+
 export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {
   const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
@@ -260,7 +270,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     }
     if (s.ref) {
       const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
-      out.push(s.share ? { ...pinned, share: s.share } : pinned);
+      out.push({ ...pinned, ...shareFields(s) });
       continue;
     }
     // The head is read below: let a writer that is leaving land first, then
@@ -286,7 +296,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
       if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
       commit = derived;
     }
-    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...(s.share ? { share: s.share } : {}) });
+    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...shareFields(s) });
   }
   return out;
 }
@@ -531,7 +541,7 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
       id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
       readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
       pinnedCommitId: p.pinnedCommitId ?? null,
-      ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath }, tx) : {}),
+      ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath, fallback: p.shareFallback }, tx) : {}),
     });
   }
   // A node request this host cannot serve runs private: count it here, where
@@ -926,7 +936,54 @@ export async function mountsBlockingMemoryClone(sourceSandboxId: string): Promis
 
 const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
 
-export function serializeMount(m: MountRow, volumeName: string | null) {
+/**
+ * The level a write through a mount is acknowledged at. Every mount is
+ * `commit` today: a write survives the loss of its host once the commit that
+ * carries it is in object storage, not when the guest's fsync returns.
+ * `node` (fsync reaches host NVMe) and `peer` (also a second node) are the
+ * levels a volume may later ask for; reads name the level so a caller never
+ * assumes more than it has.
+ */
+export type MountDurability = 'commit' | 'node' | 'peer';
+export const mountDurability = (_m: Pick<MountRow, 'readOnly' | 'shareEffective'>): MountDurability => 'commit';
+
+/**
+ * Which of these mounts are stale: the volume's head holds a commit after the
+ * one the mount shows that the mount did not write. Its own fast commits and
+ * a merge of only its own side commits are not news to it (the platform
+ * leaves mounted_commit_id on the attach commit across fast commits, and a
+ * merge brings the mount to the merged head in place). What it shows is the
+ * later of mounted_commit_id and sub_current_commit_id (a sub_path mount
+ * whose subtree no later change reached). A mount pinned to a ref, a
+ * node-shared mount (it shows the host's live replica) and an ended mount are
+ * never stale. A mounted commit the head chain does not hold is not provably
+ * current, so it reads as stale. One query for the whole set.
+ */
+export async function staleMountIds(rows: MountRow[], ex: Tx = db): Promise<Set<string>> {
+  const ids = rows.filter((m) => !m.unmountedAt && !m.pinnedCommitId && m.shareEffective !== 'node' && m.mountedCommitId).map((m) => m.id);
+  if (!ids.length) return new Set();
+  const found = await ex.execute(sql`
+    SELECT m.id FROM volume_mounts m
+      JOIN volumes v ON v.id = m.volume_id
+      LEFT JOIN volume_commits mc ON mc.id = m.mounted_commit_id AND mc.volume_id = m.volume_id AND mc.on_head
+      LEFT JOIN volume_commits sc ON sc.id = m.sub_current_commit_id AND sc.volume_id = m.volume_id AND sc.on_head
+     WHERE m.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+       AND v.head_commit_id IS DISTINCT FROM m.mounted_commit_id
+       AND v.head_commit_id IS DISTINCT FROM m.sub_current_commit_id
+       AND (mc.seq IS NULL OR EXISTS (
+         SELECT 1 FROM volume_commits c
+          WHERE c.volume_id = m.volume_id AND c.on_head
+            AND c.seq > GREATEST(mc.seq, COALESCE(sc.seq, 0))
+            AND c.mount_id IS DISTINCT FROM m.id
+            AND NOT (c.kind = 'merge' AND jsonb_array_length(c.merged_from) > 0 AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(c.merged_from) AS f(id)
+                LEFT JOIN volume_commits s ON s.id = f.id
+               WHERE s.mount_id IS DISTINCT FROM m.id))))
+  `) as Array<{ id: string }>;
+  return new Set(found.map((r) => r.id));
+}
+
+export function serializeMount(m: MountRow, volumeName: string | null, stale = false) {
   return {
     id: m.id, sandbox_id: m.sandboxId, volume_id: m.volumeId, volume_name: volumeName, mount_path: m.mountPath,
     read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
@@ -935,6 +992,7 @@ export function serializeMount(m: MountRow, volumeName: string | null) {
     error: m.error ?? null,
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
+    stale, durability: mountDurability(m),
     created_at: iso(m.createdAt),
   };
 }
@@ -942,7 +1000,8 @@ export function serializeMount(m: MountRow, volumeName: string | null) {
 export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
   const rows = await db.select({ m: volumeMounts, name: volumes.name }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
-  return rows.map((r) => serializeMount(r.m, r.name));
+  const stale = await staleMountIds(rows.map((r: { m: MountRow }) => r.m));
+  return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id)));
 }
 
 /** Live mounts of a sandbox, for the sandbox response's `volume_mounts`. */

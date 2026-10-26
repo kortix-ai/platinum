@@ -1685,6 +1685,13 @@ export interface components {
             share_effective?: "node" | "private";
             /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise. */
             share_fallback_reason?: string | null;
+            /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
+            stale?: boolean;
+            /**
+             * @description When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+             * @enum {string}
+             */
+            durability?: "commit" | "node" | "peer";
             created_at?: string;
         };
         VolumeTag: {
@@ -1702,11 +1709,16 @@ export interface components {
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
             /**
-             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
              * @default private
              * @enum {string}
              */
             share: "node" | "private";
+            /**
+             * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private".
+             * @enum {string}
+             */
+            share_fallback?: "refuse" | "private";
         };
         ApiError: {
             error: string;
@@ -2209,11 +2221,16 @@ export interface operations {
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                     /**
-                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
                      * @default private
                      * @enum {string}
                      */
                     share?: "node" | "private";
+                    /**
+                     * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private".
+                     * @enum {string}
+                     */
+                    share_fallback?: "refuse" | "private";
                 };
             };
         };

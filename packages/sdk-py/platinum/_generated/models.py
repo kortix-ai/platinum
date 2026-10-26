@@ -541,6 +541,15 @@ class ShareEffective(Enum):
     private = 'private'
 
 
+class Durability(Enum):
+    """
+    When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+    """
+    commit = 'commit'
+    node = 'node'
+    peer = 'peer'
+
+
 class VolumeMount(BaseModel):
     id: str = Field(..., description='vm_<ulid>')
     sandbox_id: str
@@ -562,6 +571,8 @@ class VolumeMount(BaseModel):
     share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
     share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
     share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.')
+    stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
+    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.')
     created_at: str | None = None
 
 
@@ -573,9 +584,17 @@ class VolumeTag(BaseModel):
 
 class Share1(Enum):
     """
-    Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+    Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
     """
     node = 'node'
+    private = 'private'
+
+
+class ShareFallback(Enum):
+    """
+    What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private".
+    """
+    refuse = 'refuse'
     private = 'private'
 
 
@@ -584,7 +603,8 @@ class SandboxVolumeSpec(BaseModel):
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
-    share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today\'s behaviour) whenever node share cannot serve it — see share_effective.')
+    share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.')
+    share_fallback: ShareFallback | None = Field(None, description='What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private".')
 
 
 class ApiError(BaseModel):

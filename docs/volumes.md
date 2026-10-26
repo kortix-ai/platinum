@@ -241,6 +241,10 @@ Inside the sandbox, run `pt-vol pull /data`. A sandbox that stops and starts aga
 
 A mount of a volume in `drive` sync mode is never swapped at a start. A sandbox that resumes from memory comes back on the version it stopped at, and the latest version's changes are then written into the mount file by file. That catch-up waits while the volume still has other commits to merge, so the mount can stay behind for as long as the volume's merges are behind.
 
+Every mount read carries `stale`. It is `true` when the volume has a commit the mount did not write and does not show yet. Pull to bring it in. A mount's own commits never make it stale.
+
+Every mount read also carries `durability`. It is `commit` on every mount today: a write survives the loss of its host once a commit holds it, not when `fsync` returns.
+
 > **Warning:** A pull fails with `volume_busy` while any process has a file open on the mount or its working directory inside it. The error lists each one (`pid`, command, and path). Close those files, and `cd /` before you run `pt-vol pull /data` from a shell.
 
 ### When two sandboxes change the same files
@@ -407,7 +411,7 @@ They are not a live shared folder:
 | Stored data per volume, counting history and tags | 4 times its size |
 | Uploads in progress per organization | 4 |
 
-A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`. `node_share` in that answer says whether a mount with share `node` runs node-shared for your organization now; when it is false such a mount runs private and counts toward the private limit. A sandbox create never fails because a `node` mount fell back to private: one past the private limit is created parked (state `parked`, `error` says why) and mounts at a later start that has room.
+A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`. `node_share` in that answer says whether a mount with share `node` runs node-shared for your organization now; when it is false such a mount runs private and counts toward the private limit. `share_fallback` on the mount decides what a `node` mount does when it cannot be node-shared: `private` mounts a private copy and `share_fallback_reason` says why, `refuse` fails with `share_unavailable` and mounts nothing. Without it, a volume that is node-shared somewhere now refuses, and any other volume falls back to private. A sandbox create never fails because a `node` mount fell back to private: one past the private limit is created parked (state `parked`, `error` says why) and mounts at a later start that has room.
 
 ## Errors
 
@@ -429,6 +433,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
 | `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |
 | `sandbox_not_running` | 409 | Attach, commit, and pull need a running sandbox. | Start the sandbox. |
+| `share_unavailable` | 409 | A share `node` mount could not be node-shared and its `share_fallback` is `refuse` (the default on a volume that is node-shared elsewhere). `reason` says why. Nothing was mounted. | Pass `share_fallback: "private"` to accept a private copy, or mount without share `node`. |
 | `insufficient_scope` | 403 | The API key lacks `volumes:read` or `volumes:write`. | Use a key with that scope. |
 | `payload_too_large` | 413 | A single REST `write` was over 64 MiB. | Use the SDK or `pt vol cp`, which upload large files. |
 | `rate_limited` | 429 | Four uploads are already in progress for your organization. | Wait for one to finish, then retry. |

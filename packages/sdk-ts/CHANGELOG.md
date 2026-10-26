@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- `share_fallback` for a share `node` mount: `vol.share('node', 'refuse' | 'private')` and
+  `sbx.volumes.attach(path, vol, { share: 'node', shareFallback })`. `'refuse'` makes the API
+  answer 409 `share_unavailable` (a `ConflictError`) instead of mounting a private copy.
+- `VolumeMount.stale` (the volume has a commit the mount did not write and does not show) and
+  `VolumeMount.durability` (`'commit'` today).
+
 ### Fixed
 - Managed-process `stream()` accepts SSE CRLF and CR line endings as well as LF,
   including CRLF split across reads. Valid streams no longer lose stdout,
