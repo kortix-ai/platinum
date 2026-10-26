@@ -433,7 +433,9 @@ replica that is closing (`replica_closing`).
 mounts at all. `refuse` answers 409 `share_unavailable` with `reason` and
 rolls the transaction back (no mount row, no command, no replica). Without
 the field, a volume with a live replica refuses and any other volume falls
-back (`nodeShare.ts` `enforceShareFallback`). The policy is not stored on
+back (`nodeShare.ts` `enforceShareFallback`); `flag_off`, `draining` and
+`not_implemented` never refuse by default, so the kill switch and a drain
+never turn into failed attaches or creates. The policy is not stored on
 the row: a later boot or move that converts the row (below) still falls back
 silently, and drain converts every attachment regardless.
 

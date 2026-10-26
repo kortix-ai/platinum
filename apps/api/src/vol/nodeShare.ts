@@ -74,13 +74,25 @@ export function parseShareFallback(raw: unknown, field = 'share_fallback'): Shar
 }
 
 /**
+ * Reasons that switch node share off for every mount of the org at once: the
+ * kill switch (flag_off), a drain (which converts every node attachment back
+ * to private) and the unshipped runtime. Under them the shared copy is going
+ * away, or never existed, so a private copy is what every mount gets; refusing
+ * by default would turn an operator's kill switch into failed attaches and
+ * creates. An explicit `refuse` still refuses.
+ */
+const PLATFORM_OFF: ReadonlySet<ShareFallbackReason> = new Set(['flag_off', 'draining', 'not_implemented']);
+
+/**
  * The policy for a request that names none: refuse on a volume that is
  * node-shared somewhere now (it has a live replica), so a private copy never
  * silently diverges beside the shared one; private anywhere else, which is
- * what an attach has always done. A volume has no "shared" mark of its own
- * yet: its live replica is the mark.
+ * what an attach has always done, and whenever node share is off platform-wide
+ * (PLATFORM_OFF). A volume has no "shared" mark of its own yet: its live
+ * replica is the mark.
  */
-export function defaultShareFallback(volume: { nodeShared: boolean }): ShareFallback {
+export function defaultShareFallback(volume: { nodeShared: boolean }, reason?: ShareFallbackReason | null): ShareFallback {
+  if (reason && PLATFORM_OFF.has(reason)) return 'private';
   return volume.nodeShared ? 'refuse' : 'private';
 }
 
@@ -111,13 +123,15 @@ export function shareUnavailable(reason: ShareFallbackReason | null, volume: { i
  * what it asked for, or that never asked for node, passes as it is. A node
  * request that runs private passes under `private` and throws
  * share_unavailable under `refuse`; with no policy given, the volume's
- * current sharing picks it (defaultShareFallback), read only on this path.
+ * current sharing picks it (defaultShareFallback), read only on this path
+ * and never while node share is off platform-wide.
  */
 export async function enforceShareFallback<C extends Pick<ShareColumns, 'shareRequested' | 'shareEffective' | 'shareFallbackReason'>>(
   cols: C, fallback: ShareFallback | undefined, volume: { id: string; name?: string | null }, ex: Tx = db,
 ): Promise<C> {
   if (cols.shareRequested !== 'node' || cols.shareEffective === 'node') return cols;
-  const policy = fallback ?? defaultShareFallback({ nodeShared: await volumeNodeShared(volume.id, ex) });
+  const policy = fallback
+    ?? (cols.shareFallbackReason && PLATFORM_OFF.has(cols.shareFallbackReason) ? 'private' : defaultShareFallback({ nodeShared: await volumeNodeShared(volume.id, ex) }));
   if (policy === 'refuse') throw shareUnavailable(cols.shareFallbackReason, volume, fallback !== undefined);
   return cols;
 }

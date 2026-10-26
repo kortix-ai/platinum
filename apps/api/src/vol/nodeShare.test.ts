@@ -37,6 +37,10 @@ describe('share_fallback', () => {
   test('the default refuses on a volume node-shared now, else falls back private', () => {
     expect(defaultShareFallback({ nodeShared: true })).toBe('refuse');
     expect(defaultShareFallback({ nodeShared: false })).toBe('private');
+    expect(defaultShareFallback({ nodeShared: true }, 'replica_elsewhere')).toBe('refuse');
+  });
+  test('node share switched off platform-wide never refuses by default, even on a node-shared volume', () => {
+    for (const r of ['flag_off', 'draining', 'not_implemented'] as const) expect(defaultShareFallback({ nodeShared: true }, r)).toBe('private');
   });
   test('the refusal is a 409 share_unavailable that names the reason and the policy', () => {
     const e = shareUnavailable('replica_elsewhere', { id: 'vol_1', name: 'work' }, true);

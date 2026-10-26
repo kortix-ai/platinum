@@ -222,7 +222,8 @@ class VolumeMountSpec:
         serve it: ``"refuse"`` (the API answers 409 ``share_unavailable`` and
         mounts nothing) or ``"private"`` (a private copy, with
         ``share_fallback_reason``). ``None``: ``"refuse"`` when the volume is
-        node-shared anywhere now, else ``"private"``."""
+        node-shared anywhere now, else ``"private"`` (always ``"private"``
+        while node share is switched off or draining)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
         return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb)
 

@@ -174,7 +174,8 @@ export type VolumeShareMode = 'node' | 'private';
  * What a `'node'` request does when node share cannot serve it. `'refuse'`:
  * the API answers 409 `share_unavailable` and mounts nothing. `'private'`:
  * the mount runs on its own disk and `share_fallback_reason` says why. Unset:
- * `'refuse'` when the volume is node-shared anywhere now, else `'private'`.
+ * `'refuse'` when the volume is node-shared anywhere now, else `'private'`
+ * (always `'private'` while node share is switched off or draining).
  */
 export type VolumeShareFallback = 'refuse' | 'private';
 

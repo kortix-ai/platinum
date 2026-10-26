@@ -177,6 +177,31 @@ dbTest('private + flag_off: mounted private with the reason; refuse + flag_off: 
   });
 }, 30_000);
 
+dbTest('a kill switch or a drain never refuses by default, even on a node-shared volume; an explicit refuse still does', async () => {
+  const v = await makeVolume();
+  const sa = await sandbox(hostA);
+  expect((await (await attach(sa, { mount_path: '/w', volume: v.name, share: 'node' })).json() as any).share_effective).toBe('node');
+  expect(await liveReplicas(v.id)).toHaveLength(1);
+  const cases: Array<[string, () => Promise<unknown>, () => Promise<unknown>]> = [
+    ['draining', () => setConfig(K.VOL_NODE_SHARE_DRAIN, true, 'volumes.shareFallback.int'), () => setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.shareFallback.int')],
+    ['flag_off', () => setConfig(K.VOL_NODE_SHARE, false, 'volumes.shareFallback.int'), () => setConfig(K.VOL_NODE_SHARE, true, 'volumes.shareFallback.int')],
+  ];
+  for (const [reason, on, off] of cases) {
+    await on();
+    try {
+      const sb = await sandbox(hostB);
+      const refused = await attach(sb, { mount_path: '/w', volume: v.name, share: 'node', share_fallback: 'refuse' });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ code: 'share_unavailable', reason });
+      expect(await liveRows(sb)).toHaveLength(0);
+      const r = await attach(sb, { mount_path: '/w', volume: v.name, share: 'node' });
+      expect([201, 202]).toContain(r.status);
+      const b = await r.json() as any;
+      expect([b.share, b.share_effective, b.share_fallback_reason]).toEqual(['node', 'private', reason]);
+    } finally { await off(); }
+  }
+}, 30_000);
+
 dbTest('a bad share_fallback is a 400 that writes nothing', async () => {
   const v = await makeVolume();
   const s = await sandbox(hostA);
