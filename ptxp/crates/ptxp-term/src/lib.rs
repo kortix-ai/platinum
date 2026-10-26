@@ -19,6 +19,7 @@ use ptxp_api::boxes::{self, BoxState, DevBox};
 use ptxp_api::{cache, exec, sandbox, ws, ApiError, Ctx};
 use std::time::Duration;
 
+mod modes;
 mod reveal;
 mod session;
 
