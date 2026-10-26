@@ -131,6 +131,60 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(self.result(summary, spec(load=[{"gen": "mix"}]))["verdict"], "INVALID")
 
 
+class RegisteredRuntimePinTests(unittest.TestCase):
+    def bound(self):
+        before = product_fixture(at=90)
+        after = product_fixture(at=131)
+        request = spec(expected_runtime_identity=eng.product_observer.signature(before))
+        summary = evidence()
+        summary["evidence"]["source"] = {
+            "product_identity": before["control_plane_version"],
+            "product_observation": eng.product_observer.stability(before, after),
+        }
+        return request, summary
+
+    def test_registered_pass_requires_the_actual_pinned_runtime_through_measurement(self):
+        request, summary = self.bound()
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "PASS")
+        for mutation in ("wrong_pin", "missing_before", "changed_host", "late_before"):
+            with self.subTest(mutation=mutation):
+                request, summary = self.bound()
+                observation = summary["evidence"]["source"]["product_observation"]
+                if mutation == "wrong_pin":
+                    request["expected_runtime_identity"] = "sha256:" + "0" * 64
+                elif mutation == "missing_before":
+                    observation.pop("before")
+                elif mutation == "changed_host":
+                    observation["after"]["hosts"]["host-a"]["agent_main_pid"] += 1
+                else:
+                    observation["before"]["completed_at"] = 101
+                self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "INVALID")
+
+    def test_valid_pin_never_erases_recorded_confounders_or_real_failure(self):
+        request, summary = self.bound()
+        summary["suspect"] = ["host was unhealthy"]
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "INVALID")
+        summary["state_loss"] = 1
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "FAIL")
+
+    def test_real_failure_stays_failed_when_runtime_evidence_is_missing(self):
+        request, summary = self.bound()
+        summary["evidence"]["source"]["product_observation"].pop("after")
+        summary["checks"]["files.probe"]["fail"] = 1
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "FAIL")
+
+    def test_runtime_pin_cannot_authorize_native_fixture_permissions(self):
+        request = spec(checks=[], load=[], dynamic_cases={"selection": "all"},
+                       expected_runtime_identity="sha256:" + "a" * 64)
+        with self.assertRaises(eng.SpecError):
+            eng.validate(request, planning=True)
+
+    def test_malformed_registered_pin_is_rejected(self):
+        for pin in (True, None, "sha256:not-a-digest"):
+            with self.subTest(pin=pin), self.assertRaises(eng.SpecError):
+                eng.validate(spec(checks=[], load=[], expected_runtime_identity=pin), planning=True)
+
+
 class RunnerEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

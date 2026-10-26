@@ -1193,28 +1193,29 @@ def apply_verdict(summary, spec, state, error=None):
             add("FAIL", "cleanup_leak", "cleanup", sweep["leaked"])
     if cleanup.get("leaked") != 0 or cleanup.get("error") or cleanup.get("unverified"):
         add("INVALID", "cleanup_unverified", "cleanup", cleanup.get("error") or cleanup.get("unverified") or "no clean sweep proof")
-    if "benchmark_profile" in spec:
-        dynamic = summary.get("dynamic_cases") or {}
-        if dynamic.get("observed_failures", 0):
-            add("FAIL", "dynamic_case_failure", "benchmark", "an observed dynamic oracle/platform contract failed")
-        owned_cleanup = dynamic.get("cleanup") or {}
-        if owned_cleanup.get("remaining_sandboxes", 0) or owned_cleanup.get("remaining_snapshots", 0):
-            add("FAIL", "dynamic_cleanup_residue", "benchmark", "owned dynamic resources remain after final cleanup")
-        if dynamic.get("complete") is not True:
-            add("INVALID", "dynamic_bank_unproven", "benchmark", "every pinned case must pass once inside the actual load window with verified ownership and final cleanup")
-        load_proof = summary.get("load_evidence") or {}
-        if load_proof.get("verified") is not True:
-            add("INVALID", "independent_load_unproven", "benchmark", load_proof.get("reasons") or "no generator-specific in-window work proof")
+    if "benchmark_profile" in spec or spec.get("expected_runtime_identity") is not None:
         source = ((summary.get("evidence") or {}).get("source") or {})
         window = summary.get("running_window") or [None, None]
-        import benchmark_plan
-        import loadlab_decision
-        recorded_instrument = source.get("instrument_sha256")
-        instrument_proven = isinstance(recorded_instrument, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", recorded_instrument)
-        if not instrument_proven or not lm_metrics.qualified_journeys(
-                spec, summary.get("evidence") or {}, window,
-                benchmark_plan.journey_definition(instrument=recorded_instrument), loadlab_decision.JOURNEY_SCOPE):
-            add("INVALID", "journey_evidence_unproven", "benchmark", "every required homogeneous journey needs its recorded producer identity, unique passing retry-inclusive verified timing fully inside the load window")
+        if "benchmark_profile" in spec:
+            dynamic = summary.get("dynamic_cases") or {}
+            if dynamic.get("observed_failures", 0):
+                add("FAIL", "dynamic_case_failure", "benchmark", "an observed dynamic oracle/platform contract failed")
+            owned_cleanup = dynamic.get("cleanup") or {}
+            if owned_cleanup.get("remaining_sandboxes", 0) or owned_cleanup.get("remaining_snapshots", 0):
+                add("FAIL", "dynamic_cleanup_residue", "benchmark", "owned dynamic resources remain after final cleanup")
+            if dynamic.get("complete") is not True:
+                add("INVALID", "dynamic_bank_unproven", "benchmark", "every pinned case must pass once inside the actual load window with verified ownership and final cleanup")
+            load_proof = summary.get("load_evidence") or {}
+            if load_proof.get("verified") is not True:
+                add("INVALID", "independent_load_unproven", "benchmark", load_proof.get("reasons") or "no generator-specific in-window work proof")
+            import benchmark_plan
+            import loadlab_decision
+            recorded_instrument = source.get("instrument_sha256")
+            instrument_proven = isinstance(recorded_instrument, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", recorded_instrument)
+            if not instrument_proven or not lm_metrics.qualified_journeys(
+                    spec, summary.get("evidence") or {}, window,
+                    benchmark_plan.journey_definition(instrument=recorded_instrument), loadlab_decision.JOURNEY_SCOPE):
+                add("INVALID", "journey_evidence_unproven", "benchmark", "every required homogeneous journey needs its recorded producer identity, unique passing retry-inclusive verified timing fully inside the load window")
         measured_end = window[1]
         recovery_window = (summary.get("recovery") or {}).get("window")
         if isinstance(recovery_window, (list, tuple)) and len(recovery_window) == 2 and lm_metrics.number(recovery_window[1]):
@@ -1519,7 +1520,7 @@ class Run:
             import checks_continuity as cc
             base_t = core.Target.load(tname)
             ctx = cc.continuity_ctx(core.Ctx(base_t, self.id))
-            if spec.get("benchmark_profile"):
+            if spec.get("benchmark_profile") or spec.get("expected_runtime_identity") is not None:
                 self.product_start = product_observer.observe(ctx)
                 if product_observer.signature(self.product_start) != spec.get("expected_runtime_identity"):
                     self.suspect.append("configured runtime does not match the context pinned before submission")
@@ -1536,13 +1537,11 @@ class Run:
             self.host_access = has_host
             rd.set(host_access=has_host, hosts=hosts,
                    host_note=None if has_host else f"no host access: {target} has no host SSH from the bench CP")
-            drift = version_drift(ctx, target)
+            # A proven explicit context is its reference, not moving Production.
+            drift = None if spec.get("expected_runtime_identity") is not None else version_drift(ctx, target)
             if has_host:
                 self.host_health, self.suspect = host_health(ctx)
-            if drift and spec.get("benchmark_profile"):
-                rd.event("reference_parity", detail=drift, expected_runtime_identity=spec.get("expected_runtime_identity"),
-                         scope="explicit pinned benchmark context; current Production parity is informational, not its reference")
-            elif drift:
+            if drift:
                 self.suspect.append(drift)
             if has_host or drift:
                 rd.set(host_health=self.host_health, suspect=self.suspect)
@@ -2109,6 +2108,7 @@ class Run:
         if self.spec.get("benchmark_profile"):
             result["source"]["benchmark_profile"] = self.spec["benchmark_profile"]
             result["source"]["catalog_sha256"] = self.spec["benchmark_profile"]["catalog_sha256"]
+        if self.spec.get("benchmark_profile") or self.spec.get("expected_runtime_identity") is not None:
             result["source"]["source_sha256"] = os.environ.get("GIGA_SOURCE_SHA256")
             result["source"]["expected_runtime_identity"] = self.spec.get("expected_runtime_identity")
         if self.spec.get("recovery_s", 0):

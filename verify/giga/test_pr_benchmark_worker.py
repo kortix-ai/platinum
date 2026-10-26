@@ -255,7 +255,6 @@ class WorkerTests(unittest.TestCase):
         result = self.execute()
         self.assertEqual(len(self.backend.posts), 10)
         self.assertTrue(all(route == "/runs" for route, _ in self.backend.posts))
-        self.assertEqual(sum("expected_runtime_identity" in body for _, body in self.backend.posts), 8)
         self.assertTrue(all("benchmark_pin_id" not in body for _, body in self.backend.posts))
         self.assertEqual(result["report"]["correctness"]["status"], "PASS")
         self.assertEqual(result["report"]["status"], "INVALID")

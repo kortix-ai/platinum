@@ -689,8 +689,7 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
                                      "case_count": bank["required_cases"]})
         for entry in jobs:
             spec = entry["spec"]
-            if entry["native"]:
-                spec["expected_runtime_identity"] = runtime
+            spec["expected_runtime_identity"] = runtime
             entry.update(state="planned", requested_checks=list(spec.get("checks") or []))
         manifest["jobs"] = jobs
         persist()
