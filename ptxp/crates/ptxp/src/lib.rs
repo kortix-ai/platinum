@@ -23,6 +23,7 @@ pub mod usage;
 pub mod usage_size;
 pub mod verify;
 pub mod window;
+pub mod work;
 
 use clap::Parser;
 use std::time::Duration;

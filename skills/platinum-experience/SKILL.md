@@ -56,6 +56,28 @@ in `~`: the home is a network filesystem and slow for them. A dotfile edited in
 last write wins across hosts): each box writes its own files, named with
 `$PT_BOX`.
 
+### When `/work` is the shared workspace
+
+The context's state model says which `/work` this box has. When it names the
+workspace volume (node share on), every box on this home sees the same
+repositories and worktrees at once:
+
+- One worktree per box and task: `git worktree add ../<repo>-<task> -b <task>-$PT_BOX`.
+  A box holds the worktrees its terminal sessions are in (a lease, refreshed
+  every 30 s); `ptxp work leases` lists them and the context names the ones
+  another box holds. Never commit, rebase or check out in one of those.
+- Results are already on every box: no push, pull or bundle between boxes,
+  only a branch per task.
+- Installs and dev servers run per box: `.cache` (package stores), `.data`
+  (databases) and `.kortix` are each box's own, behind links in `/work`.
+  `ptxp work localize` (in a repo) keeps its `.next`, `.turbo` and `target` on
+  each box's disk too. Run a dev server on the box that holds the worktree.
+
+When `/work` is this box's own disk (node share off), "Work across boxes"
+below is how work moves. On the computer, `ptxp work status` shows the org's
+node share and every box's `/work`; `ptxp work share --box <name> --dry-run`
+shows moving a box's `/work` into the workspace.
+
 ## Decide where work runs
 
 The box the user is typing in must stay responsive. Before a heavy job, read the

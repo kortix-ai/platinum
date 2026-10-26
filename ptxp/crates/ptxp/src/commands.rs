@@ -568,6 +568,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Bench(a) => bench(g, a).await,
+        Command::Work { action } => crate::work::run(g, action).await,
         Command::Update => update(g),
         Command::Context { watch } => {
             let c = ctx(g).ok();
@@ -915,7 +916,8 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
             ptxp_term::hook::HookState::Off => "off",
             ptxp_term::hook::HookState::Absent => "absent",
         };
-        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(pub_box).collect::<Vec<_>>() }))?;
+        let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(pub_box).collect::<Vec<_>>(), "work": work }))?;
         return Ok(0);
     }
     if drawn > 0 {
@@ -940,6 +942,9 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
     out(&box_table_with(&list, &extra, wide))?;
     if !g.quiet {
         ptxp_ui::note(&status_footer(&list));
+        if let Some(w) = crate::work::status_line(&c).await {
+            ptxp_ui::note(&w);
+        }
     }
     Ok(0)
 }

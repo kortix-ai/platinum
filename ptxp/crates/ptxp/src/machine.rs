@@ -385,6 +385,8 @@ pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::S
         let mut body = boxes::create_body(name, size, &home, ctx.region());
         body["root_volume"] = root.clone();
         body["name"] = Value::from(sandbox_name);
+        let work = boxes::work_for_create(ctx).await;
+        boxes::with_work(&mut body, &work);
         let v: Value = ctx
             .client
             .post("/v1/sandboxes")
@@ -400,6 +402,10 @@ pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::S
         span.event().sandbox_id = Some(id.clone());
         let mut b = boxes::wait_running(ctx, &id, boxes::BOOT_TIMEOUT).await?;
         span.phase("running");
+        if work.volume().is_some() {
+            let w = boxes::settle_work(ctx, &b).await;
+            span.event().attrs.insert("work".into(), (if w == boxes::WorkMount::Node { "shared" } else { "fell_back" }).into());
+        }
         if b.cpu == 0 {
             (b.cpu, b.ram_mb, b.disk_gb) = (size.cpu, size.ram_mb, size.disk_gb);
         }

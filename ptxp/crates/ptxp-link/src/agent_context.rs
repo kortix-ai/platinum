@@ -84,6 +84,9 @@ pub struct Fleet {
     pub node_share: Option<bool>,
     /// `Running now: 3 boxes ≈ $1.29/h (list rates). Spend limit $50.00, $12.30 spent this period.`
     pub spend: Option<String>,
+    /// The shared /work's details from the `ptxp` binary (work.rs): why it
+    /// is local, or the worktree leases held here and elsewhere.
+    pub workspace: Option<String>,
 }
 
 /// Another box on the same home, from the API.
@@ -279,6 +282,9 @@ fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
         s.push_str("- `/work` (`~/code`): a shared volume mount: the same repositories on every box that mounts it; one worktree per box keeps git safe.\n");
     } else {
         s.push_str("- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.\n");
+    }
+    if let Some(w) = f.and_then(|f| f.workspace.as_deref()) {
+        let _ = writeln!(s, "- {w}");
     }
     s.push_str("- Caches (`/work/.cache`, package stores, build output): local to each box, rebuilt anywhere.\n");
     s.push_str("- Compute: disposable. A box is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved machine.\n");
@@ -513,6 +519,7 @@ mod tests {
             unavailable: false,
             sessions: Some(2),
             node_share: Some(false),
+            workspace: None,
             spend: Some("Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
     }

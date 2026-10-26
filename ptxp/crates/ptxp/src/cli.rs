@@ -234,6 +234,11 @@ pub enum Command {
     Version,
     /// Install the newest ptxp over this one.
     Update,
+    /// The shared /work: status, moving a box's /work in (`share`), worktree leases.
+    Work {
+        #[command(subcommand)]
+        action: Option<crate::work::WorkCmd>,
+    },
     /// (on a box) the box side of the link.
     #[command(hide = true)]
     Agent,
@@ -767,6 +772,7 @@ impl Command {
             Command::Update => "cmd.update",
             Command::Agent => "cmd.agent",
             Command::Hold(_) => "cmd.hold",
+            Command::Work { .. } => "cmd.work",
             Command::UiDemo => "cmd.ui_demo",
             Command::Context { .. } => "cmd.context",
         }
