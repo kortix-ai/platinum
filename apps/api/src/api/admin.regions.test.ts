@@ -8,6 +8,7 @@ process.env.PT_REGIONAL_API = '1';
 const dialect = new PgDialect();
 let queries = 0;
 let rejections: any[] = [];
+let templateSql = '';
 mock.module('../db/client', () => ({ db: {
   execute: async (q: any) => {
     queries++;
@@ -20,7 +21,7 @@ mock.module('../db/client', () => ({ db: {
     if (text.includes("date_trunc('hour'")) return [{ hour: '2026-09-28T09:00:00Z', n: 4 }];
     if (text.includes("WHERE org_id = 'org_pool_warm_internal'")) return [{ n: 2 }];
     if (text.includes('FROM sandboxes')) return [{ id: 'eu-sandbox', created_at: '2026-01-01' }];
-    if (text.includes('FROM templates')) return [{ id: 'global-template' }];
+    if (text.includes('FROM templates')) { templateSql = text; return [{ id: 'global-template' }]; }
     if (text.includes('FROM host_commands')) return [];
     throw new Error('unexpected query');
   },
@@ -55,6 +56,9 @@ test('GET /internal/admin/overview.json?regions=all asks US once with caller cre
   expect(body.hosts.map((h: any) => h.id)).toEqual(['eu1', 'us1']);
   expect(body.stats).toEqual({ running: 103, stopped: 2 });
   expect(body.templates).toHaveLength(1);
+  // build_spec is ~790 KB per image-built template; the list serves its size only.
+  expect(templateSql).toContain('build_spec_bytes');
+  expect(templateSql).not.toMatch(/build_spec\s*,/);
   expect(body.unavailableRegions).toEqual([]);
   expect(calls).toBe(1);
 });

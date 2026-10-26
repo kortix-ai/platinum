@@ -184,6 +184,25 @@ const HOST_COMMAND_COLS = Object.values(getTableColumns(hostCommands))
 const HOST_COMMAND_LIST_COLS   = HOST_COMMAND_COLS.join(', ');
 const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', ');
 
+// templates.build_spec is NOT served by the list endpoints; its stored size is.
+//
+// Measured on prod (2026-10-26): overview.json had grown to 4.88 MB, 3.51 MB of
+// it the 50-row templates list, and answered in 2.5-10 s while the panel polls
+// it every 5000 ms. Nearly all of it was build_spec: image-builder templates
+// that inline copied files into their steps carry ~790 KB of spec each.
+// `buildSpec` appears ZERO times in apps/web/app/admin/admin-app.tsx — the
+// panel never rendered a byte of it.
+//
+// pg_column_size() is the stored (possibly compressed, TOASTed) size and is
+// read from the TOAST pointer, so the summary costs no detoast; a step count
+// would have to decompress every spec on every poll, which is the work this
+// removes. An operator who needs the full spec reads
+// GET /internal/admin/templates/:id/build-spec.json, which is not polled.
+//
+// Kept a plain string and wrapped in sql.raw() at the call sites for the same
+// reason as SANDBOX_LIST_COLS.
+export const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
+
 /**
  * One page of rows, plus an EXACT `has_more`.
  *
@@ -389,17 +408,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    // Excludes build_logs (multi-KB blob, list view doesn't render it).
+    // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                  default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                 image, entrypoint, ready_cmd, build_spec, created_at
+                 image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
             FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
     const { total, exact } = await boundedCount(
       q ? null : sql`SELECT 1 FROM templates`,
       offset + rows.length + (hasMore ? 1 : 0),
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
+  })
+
+  // One template's full build_spec — the list endpoints serve only its size.
+  .get('/templates/:id/build-spec.json', async (c) => {
+    const id = c.req.param('id');
+    const [row] = await db.execute(sql`SELECT id, build_spec FROM templates WHERE id = ${id}`) as any[];
+    if (!row) return c.json({ error: 'template not found' }, 404);
+    return c.json({ id: row.id, buildSpec: row.build_spec ?? null });
   })
 
   .get('/audit.json', async (c) => {
@@ -1792,9 +1819,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          GROUP BY state`),
       // Exclude build_logs — multi-KB blob each, ~60 KiB total wasted on a
       // 50-row list view that doesn't render it. /v1/templates does the same.
+      // build_spec is replaced by its stored size; see TEMPLATE_SPEC_SUMMARY.
       db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                            image, entrypoint, ready_cmd, build_spec, created_at
+                            image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
                        FROM templates ORDER BY created_at DESC LIMIT 50`),
       // Excludes payload + result — tenant env and build logs, never rendered.
       // See HOST_COMMAND_COLS.
