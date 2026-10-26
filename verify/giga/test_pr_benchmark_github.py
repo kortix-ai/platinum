@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -41,6 +42,27 @@ def job(pr=None, *, state="finished", metric=0.9):
                                                    "failed_case_loads": 0, "unproven_case_loads": 0}},
                        "performance": {"status": "PASS", "eligible": True, "metric": metric},
                        "markdown": "Exact stored report; no statistical win.\n", "blockers": []}}
+
+
+def timed_job(*, metric=0.9):
+    value = job(metric=metric)
+    policy = client.benchmark_catalog.describe()["decision"]
+    value["report"]["timings"] = {
+        "journey_id": "W1", "unit": "ms", "comparison_eligible": True,
+        "loads": [{"load_id": lid,
+                   "reference": {"n": policy["minimum_samples_per_load"], "p50_ms": None,
+                                 "p95_ms": 100, "qualified": True},
+                   "candidate": {"n": policy["minimum_samples_per_load"] + index, "p50_ms": None,
+                                 "p95_ms": 100 * metric, "qualified": True}}
+                  for index, lid in enumerate(policy["required_load_ids"])],
+        "operations": [],
+    }
+    return value
+
+
+def chart_values(markdown):
+    return [[float(value.strip()) for value in values.split(",")]
+            for values in re.findall(r"^  (?:line|bar) \[([^\]]+)\]$", markdown, re.MULTILINE)]
 
 
 class FakeGitHub(client.GitHub):
@@ -437,6 +459,177 @@ class TimingChartContractTests(unittest.TestCase):
             with self.subTest(values=values):
                 with self.assertRaises(ValueError):
                     client.mermaid_xy_chart("W1", ["API"], [("candidate", values)])
+
+    def test_observed_zero_is_visible_but_numeric_booleans_are_not_timings(self):
+        chart = client.mermaid_xy_chart("W1", ["API"], [("candidate", [0])])
+        self.assertEqual(chart_values(chart), [[0]])
+        for value in (True, False, -1, "0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                client.mermaid_xy_chart("W1", ["API"], [("candidate", [value])])
+
+    def test_qualified_pair_is_chart_first_and_uses_actual_tails_samples_and_ratio(self):
+        for metric, verdict in ((0.9, "no observed regression"), (1.2, "REGRESSION")):
+            with self.subTest(metric=metric):
+                value = timed_job(metric=metric)
+                primary, diagnostics, observed_metric = client.timing_charts(value)
+                self.assertEqual(observed_metric, metric)
+                self.assertEqual(chart_values(primary), [[100] * 8, [100 * metric] * 8])
+                self.assertEqual(chart_values(diagnostics), [])
+                for row in value["report"]["timings"]["loads"]:
+                    self.assertIn("=" + str(row["candidate"]["n"]), primary)
+                body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+                self.assertLess(body.index("```mermaid"), body.index("All-tests/correctness:"))
+                self.assertLess(body.index("Regression:"), body.index("<details>"))
+                self.assertIn("Regression: **" + verdict + "**", body)
+                self.assertIn(str(metric) + "×", body)
+                self.assertIn('y-axis "p95 ms"', body)
+                self.assertIn(RUN_URL + "#artifacts", body)
+        value = timed_job()
+        value["report"]["timings"]["loads"][0]["candidate"]["p95_ms"] = 10
+        self.assertEqual(client.timing_charts(value)[2], 0.9)
+        value["report"]["performance"]["metric"] = 0.8
+        self.assertIsNone(client.timing_charts(value)[2])
+
+    def test_comparison_tolerance_cannot_cross_or_round_away_the_regression_boundary(self):
+        for slower_plot in (True, False):
+            value = timed_job(metric=1.0)
+            if slower_plot:
+                value["report"]["timings"]["loads"][0]["candidate"]["p95_ms"] = 100.00000001
+            else:
+                value["report"]["performance"]["metric"] = 1.0000000001
+            with self.subTest(slower_plot=slower_plot):
+                self.assertIsNone(client.timing_charts(value)[2])
+        value = timed_job(metric=1.0000000001)
+        self.assertGreater(client.timing_charts(value)[2], 1)
+        body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+        displayed = re.search(r"([0-9.e+-]+)×", body)
+        self.assertIsNotNone(displayed)
+        self.assertGreater(float(displayed[1]), 1)
+
+    def test_unqualified_or_inconsistent_pairs_never_claim_measured_nonregression(self):
+        def mutate(value, reason):
+            report, timing = value["report"], value["report"]["timings"]
+            if reason == "duplicate":
+                timing["loads"].append(copy.deepcopy(timing["loads"][0]))
+            elif reason == "missing":
+                timing["loads"][0]["reference"] = None
+            elif reason == "no-reference":
+                for row in timing["loads"]:
+                    row["reference"] = None
+            elif reason == "insufficient":
+                timing["loads"][0]["candidate"]["n"] = 1
+            elif reason == "unqualified":
+                timing["loads"][0]["candidate"]["qualified"] = False
+            elif reason == "zero-reference":
+                timing["loads"][0]["reference"]["p95_ms"] = 0
+            elif reason == "nonfinite":
+                timing["loads"][0]["candidate"]["p95_ms"] = float("nan")
+            elif reason == "boolean-samples":
+                timing["loads"][0]["candidate"]["n"] = True
+            elif reason == "reversed-percentiles":
+                timing["loads"][0]["candidate"]["p50_ms"] = 999
+            elif reason == "wrong-score":
+                report["performance"]["metric"] = 0.1
+            elif reason == "ineligible":
+                timing["comparison_eligible"] = False
+            elif reason == "source":
+                report["source"]["benchmark"]["exact"] = False
+            elif reason == "failed":
+                report["correctness"].update(status="FAIL", failed=1)
+            elif reason == "native-failed":
+                report["correctness"]["dynamic"]["failed_case_loads"] = 1
+            elif reason == "running":
+                value["state"] = "running"
+        for reason in ("duplicate", "missing", "no-reference", "insufficient", "unqualified", "zero-reference", "nonfinite",
+                       "boolean-samples", "reversed-percentiles", "wrong-score", "ineligible", "source",
+                       "failed", "native-failed", "running"):
+            with self.subTest(reason=reason):
+                value = timed_job()
+                mutate(value, reason)
+                primary, _, metric = client.timing_charts(value)
+                self.assertIsNone(metric)
+                self.assertEqual(len(chart_values(primary)), 1)
+                body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+                self.assertIn("Regression: **UNKNOWN**", body)
+                self.assertNotIn("no observed regression", body)
+                states = client.status_states(value, "benchmark")
+                expected = ("FAIL" if "failure" in states.values() else "INVALID" if "error" in states.values()
+                            else "RUNNING" if "pending" in states.values() else "PASS")
+                self.assertIn("**" + expected + "** · All-tests/correctness:", body)
+        value = timed_job()
+        self.assertIsNone(client.timing_charts(value, same_source=False)[2])
+        body = client.comment_body(value, client.admission(pull(sha=NEW_SHA), REPO), RUN_URL)
+        self.assertIn("STALE", body)
+        self.assertIn("Regression: **UNKNOWN**", body)
+
+    def test_sparse_duplicate_loads_omit_ambiguous_points_without_inventing_zeroes_or_pairs(self):
+        value = timed_job()
+        loads = value["report"]["timings"]["loads"]
+        value["report"]["timings"]["loads"] = [
+            loads[0], copy.deepcopy(loads[0]),
+            {"load_id": loads[1]["load_id"], "candidate": {"n": 3, "p95_ms": 0}},
+            {"load_id": loads[2]["load_id"], "reference": {"n": 4, "p95_ms": 7}},
+            {"load_id": loads[3]["load_id"], "candidate": {"n": 5, "p95_ms": float("inf")}},
+        ]
+        primary, diagnostics, metric = client.timing_charts(value)
+        self.assertIsNone(metric)
+        self.assertEqual(chart_values(primary), [[0]])
+        self.assertEqual(chart_values(diagnostics), [[7]])
+        self.assertIn('x-axis ["File"]', primary)
+        self.assertIn("File=3", primary)
+        self.assertIn("Stop=4", diagnostics)
+        self.assertNotIn('x-axis ["API"', primary)
+        value["report"]["timings"]["loads"] = []
+        self.assertEqual(chart_values(client.timing_charts(value)[0]), [])
+
+    def test_operation_walls_stay_collapsed_and_separate_by_load_source_and_operation(self):
+        value = timed_job()
+        timing = value["report"]["timings"]
+        lid = timing["loads"][0]["load_id"]
+        timing["operations"] = [
+            {"load_id": lid, "source": source, "operation": "create", "n": 3, "p95_ms": wall}
+            for source, wall in (("case", 11), ("victim", 22), ("load", 33))]
+        duplicate = {"load_id": lid, "source": "case", "operation": "get", "n": 4, "p95_ms": 44}
+        timing["operations"] += [duplicate, copy.deepcopy(duplicate),
+                                 {"load_id": lid, "source": "private/error", "operation": "create", "n": 2, "p95_ms": 55}]
+        primary, diagnostics, metric = client.timing_charts(value)
+        self.assertEqual(metric, 0.9)
+        self.assertEqual(chart_values(primary), [[100] * 8, [90] * 8])
+        self.assertEqual(chart_values(diagnostics), [[11], [33], [22]])
+        body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+        self.assertLess(body.index("<details>"), body.index("  bar [11]"))
+        self.assertNotIn("private/error", body)
+
+    def test_missing_reference_failing_cohort_preserves_failure_and_dynamic_counts(self):
+        value = timed_job()
+        checks = value["report"]["correctness"]
+        checks.update(status="FAIL", required=520, passed=0, failed=7, failed_runs=3, unproven_runs=1)
+        checks["dynamic"].update(required_case_loads=4160, passed_case_loads=320,
+                                 failed_case_loads=5, unproven_case_loads=3835, complete_loads=0)
+        checks["native_failure_observations"] = [
+            {"run_id": "ll-failed", "failed": 2, "source": "status.json.dynamic_progress.failed"}]
+        for row in value["report"]["timings"]["loads"]:
+            row["reference"] = None
+        safe = client.safe_job(value, client.admission(pull(), REPO))
+        self.assertEqual(safe["report"]["correctness"]["native_failure_observations"],
+                         checks["native_failure_observations"])
+        body = client.comment_body(safe, client.admission(pull(), REPO), RUN_URL)
+        self.assertIn("**FAIL**", body)
+        self.assertIn("Regression: **UNKNOWN**", body)
+        for count in ("0/520", "320/4160", "3835", "0/8"):
+            self.assertIn(count, body)
+        self.assertNotIn("no observed regression", body)
+        self.assertNotIn("**PASS**", body)
+
+    def test_comment_does_not_publish_private_source_or_remote_error_bodies(self):
+        value = timed_job()
+        value["report"]["source"]["live"]["after"] = "/private/worktree/error"
+        value["report"]["blockers"] = ["safe_code", "<script>remote-error</script>", "/private/token"]
+        value["report"]["markdown"] = "remote-error-body"
+        body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+        self.assertIn("safe_code", body)
+        for private in ("/private", "remote-error", "<script>"):
+            self.assertNotIn(private, body)
 
 
 class TransportTests(unittest.TestCase):

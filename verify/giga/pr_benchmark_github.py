@@ -190,6 +190,7 @@ REPORT_KEYS = {
     "tails", "load_id", "reference_ms", "candidate_ms", "ratio", "excluded_checks",
     "timings", "unit", "journey_id", "comparison_eligible", "operations", "operation",
     "n", "p50_ms", "p95_ms", "qualified",
+    "native_failure_observations", "run_id",
 }
 
 
@@ -310,7 +311,9 @@ def marker_for(job):
 
 
 def _number_cell(value):
-    return f"{value:g}" if type(value) in (int, float) and math.isfinite(value) and value >= 0 else "—"
+    if type(value) is int and value >= 0:
+        return str(value)
+    return f"{value:g}" if type(value) is float and math.isfinite(value) and value >= 0 else "—"
 
 
 def _timing_number(value):
@@ -371,20 +374,19 @@ def mermaid_xy_chart(title, labels, series, *, bars=False):
 
 
 def timing_charts(job, *, same_source=True):
-    """Render only recorded timing distributions, independently of score gates."""
+    """Return primary metric plot, collapsed diagnostics, and qualified ratio."""
     report = obj(job.get("report"))
     timings = obj(report.get("timings"))
     if timings.get("unit") != "ms" or timings.get("journey_id") != "W1":
-        return "**Timing unavailable:** no recorded W1 end-to-end p95 in milliseconds."
+        return "**Timing unavailable:** no recorded W1/client E2E p95 in ms.", "", None
     policy = benchmark_catalog.describe()["decision"]
     load_ids = policy["required_load_ids"]
     short_labels = ("API", "File", "Stop", "Create", "Resume", "CPU", "Tenant", "Mixed")
     labels = dict(zip(load_ids, short_labels))
     rows = timings.get("loads")
     rows = rows if isinstance(rows, list) else []
-    # Duplicate load records are ambiguous; never select whichever happens to win.
-    by_load = {}
-    duplicates = set()
+    # Duplicate observations are ambiguous, not an invitation to pick a winner.
+    by_load, duplicates = {}, set()
     for row in rows:
         if isinstance(row, dict) and isinstance(row.get("load_id"), str) and row["load_id"] in labels:
             lid = row["load_id"]
@@ -392,54 +394,60 @@ def timing_charts(job, *, same_source=True):
                 duplicates.add(lid)
             by_load[lid] = {arm: _timing_sample(row.get(arm)) for arm in ("reference", "candidate")}
     by_load = {lid: row for lid, row in by_load.items() if lid not in duplicates}
+    observed = [(lid, by_load[lid]) for lid in load_ids if lid in by_load
+                and any(by_load[lid].values())]
     states = status_states(job, job["mode"])
     performance = obj(report.get("performance"))
     metric = performance.get("metric")
-    eligible = (same_source and job["mode"] == "benchmark"
-                and timings.get("comparison_eligible") is True
-                and states.get("test-live") == "success"
-                and performance.get("eligible") is True
-                and _timing_number(metric) and metric > 0
-                and exact_binding(report, "benchmark", job["candidate_sha"]))
-    observed = [(lid, by_load[lid]) for lid in load_ids if lid in by_load
-                and any(by_load[lid].values())]
-    qualified = (eligible and len(observed) == len(load_ids)
+    qualified = (same_source and job["state"] == "finished" and job["mode"] == "benchmark"
+                 and timings.get("comparison_eligible") is True
+                 and states.get("test-live") == "success"
+                 and performance.get("status") in ("PASS", "FAIL")
+                 and performance.get("eligible") is True
+                 and _timing_number(metric) and metric > 0
+                 and exact_binding(report, "benchmark", job["candidate_sha"])
+                 and len(observed) == len(load_ids)
                  and all(row[arm] and row[arm].get("qualified") is True
                          and row[arm]["n"] >= policy["minimum_samples_per_load"]
+                         and row[arm]["p95_ms"] > 0
                          for _, row in observed for arm in ("reference", "candidate")))
-    lines = []
-    if observed:
-        lines.append(("**Measured comparison** · worst-load **" + str(metric) + "×** · "
-                      + ("REGRESSION." if metric > 1 else "no observed regression."))
-                     if qualified else "**Diagnostic timings** · not a qualified comparison.")
-        if (len(observed) > 1 and any(row["reference"] for _, row in observed)
-                and any(row["candidate"] for _, row in observed)):
-            lines.append("Purple: reference · orange: candidate.")
-        # Mermaid has no null/gap values. Partition by available arms, rather
-        # than fabricating zero points or silently discarding unpaired samples.
-        for arms in (("reference", "candidate"), ("candidate",), ("reference",)):
-            group = [(lid, row) for lid, row in observed
-                     if tuple(arm for arm in ("reference", "candidate") if row[arm]) == arms]
-            if not group:
-                continue
-            # XY bars overlap multiple series at one category. For a lone pair,
-            # put the arms on the categorical axis of one bar series instead.
-            title = "W1 E2E client journey p95 - " + ("observed comparison" if qualified else "diagnostic")
-            if len(group) == 1 and len(arms) == 2:
-                lid, row = group[0]
-                diagram = mermaid_xy_chart(
-                    labels[lid] + " - " + title, ["Reference", "Candidate"],
-                    [("candidate", [row[arm]["p95_ms"] for arm in arms])], bars=True)
+    if qualified:
+        measured = max(Decimal(str(row["candidate"]["p95_ms"])) / Decimal(str(row["reference"]["p95_ms"]))
+                       for _, row in observed)
+        # Never endorse a score that disagrees with the actual plotted tails.
+        recorded = Decimal(str(metric))
+        qualified = (abs(recorded - measured) <= measured * Decimal("1e-9")
+                     and (recorded > 1) == (measured > 1))
+
+    def plot(points, arms, title):
+        diagram = mermaid_xy_chart(
+            title, [labels[lid] for lid, _ in points],
+            [(arm, [row[arm]["p95_ms"] for _, row in points]) for arm in arms])
+        samples = []
+        for arm in arms:
+            counts = {row[arm]["n"] for _, row in points}
+            if len(points) > 1 and len(counts) == 1:
+                samples.append(arm.capitalize() + " n=" + str(next(iter(counts))) + "/load")
             else:
-                diagram = mermaid_xy_chart(
-                    title, [labels[lid] for lid, _ in group],
-                    [(arm, [row[arm]["p95_ms"] for _, row in group]) for arm in arms])
-            lines += ["", "```mermaid", diagram, "```",
-                      " · ".join(arm.capitalize() + " n: " + ", ".join(
-                          labels[lid] + "=" + str(row[arm]["n"]) for lid, row in group)
-                          for arm in arms) + "."]
+                samples.append(arm.capitalize() + " n: " + ", ".join(
+                    labels[lid] + "=" + str(row[arm]["n"]) for lid, row in points))
+        return ["```mermaid", diagram, "```", " · ".join(samples) + "."]
+
+    candidate = [(lid, row) for lid, row in observed if row["candidate"]]
+    primary = []
+    if qualified:
+        primary = plot(observed, ("reference", "candidate"), "W1 client E2E p95 by load - paired")
+        primary.append("Purple: reference · orange: candidate.")
+    elif candidate:
+        primary = plot(candidate, ("candidate",), "W1 client E2E p95 by load - candidate")
+        primary.append("Diagnostic only; not a qualified comparison.")
     else:
-        lines.append("**Timing unavailable:** no recorded W1 end-to-end p95; missing values are not zero.")
+        primary.append("**Timing unavailable:** no recorded candidate W1/client E2E p95 in ms.")
+    details = ["<details><summary>Timing diagnostics and load labels</summary>", ""]
+    reference = [(lid, row) for lid, row in observed if row["reference"]]
+    if reference and not qualified:
+        details += ["Reference observations below are not paired with the candidate.", ""]
+        details += plot(reference, ("reference",), "W1 client E2E p95 - reference diagnostic") + [""]
     operations = timings.get("operations")
     operations = operations if isinstance(operations, list) else []
     grouped, duplicate_operations = {}, set()
@@ -460,25 +468,22 @@ def timing_charts(job, *, same_source=True):
         grouped[key] = sample
     grouped = {key: sample for key, sample in grouped.items() if key not in duplicate_operations}
     if grouped:
-        lines += ["", "<details><summary>API response wall timing - diagnostic</summary>", "",
-                  "Recorded per-operation client wall p95 in ms / all outcomes / retries + waits included where recorded / "
-                  "not correctness goodput. Not W1 E2E or a qualified comparison; loads and sources stay separate."]
+        details += ["Per-operation client wall p95 (ms), all outcomes; includes recorded waits/retries. "
+                    "Not W1 E2E or a score. Sources stay separate: load, continuity victim, and native/registered/other cases."]
         for lid in load_ids:
             for source in sorted({key[1] for key in grouped if key[0] == lid}):
                 points = sorted((operation, sample) for (load, src, operation), sample in grouped.items()
                                 if load == lid and src == source)
                 diagram = mermaid_xy_chart(
-                    labels[lid] + " / " + source + " - API wall p95",
+                    labels[lid] + " / " + source + " - operation wall p95",
                     [operation for operation, _ in points],
                     [("response", [sample["p95_ms"] for _, sample in points])])
-                lines += ["", "```mermaid", diagram, "```",
-                          "n: " + ", ".join(operation + "=" + str(sample["n"]) for operation, sample in points) + "."]
-        lines += ["", "</details>"]
-    lines += ["", "<details><summary>Timing load labels</summary>", "",
-              "; ".join(short + ": `" + lid + "`" for lid, short in labels.items()) + ".",
-              "Counts are recorded samples, not an assumed minimum; sparse tails are diagnostic. "
-              "Absent loads, sources and percentiles remain unavailable.", "", "</details>"]
-    return "\n".join(lines)
+                details += ["", "```mermaid", diagram, "```",
+                            "n: " + ", ".join(operation + "=" + str(sample["n"]) for operation, sample in points) + "."]
+    details += ["", "; ".join(short + ": `" + lid + "`" for lid, short in labels.items()) + ".",
+                "Counts are actual samples; absent or duplicate observations are unavailable, never zero.",
+                "", "</details>"]
+    return "\n".join(primary), "\n".join(details), metric if qualified else None
 
 
 def comment_body(job, current, run_url):
@@ -494,21 +499,39 @@ def comment_body(job, current, run_url):
     unproven_checks = (required - passed - failed
                        if all(type(value) is int and value >= 0 for value in (required, passed, failed))
                        and passed + failed <= required else None)
-    lines = [marker_for(job), "## Benchmaxxer · " + status, "",
-             f"`{job['candidate_sha'][:12]}` · `{job['mode']}` · [evidence]({run_url}#artifacts)", ""]
+    primary, diagnostics, metric = timing_charts(job, same_source=same_source)
+    live = states.get("test-live")
+    correctness_status = {"failure": "FAIL", "error": "INVALID", "pending": "RUNNING", "success": "PASS"}[live]
+    if not same_source:
+        correctness_status = "STALE (" + correctness_status + " for recorded source)"
+    regression = ("**" + ("REGRESSION" if metric > 1 else "no observed regression") + "**"
+                  + " · worst-load " + str(metric) + "× candidate/reference"
+                  if metric is not None else "**UNKNOWN** · qualified paired comparison unavailable")
+    lines = [marker_for(job), f"## Benchmaxxer · `{job['candidate_sha'][:12]}` · {job['mode']}", ""]
     if not same_source:
         lines += ["**STALE:** this result does not qualify the current PR source.", ""]
-    lines += [timing_charts(job, same_source=same_source), "", "| Correctness | Observed |", "| --- | --- |",
-              "| Registered check IDs | " + _number_cell(passed) + "/" + _number_cell(required)
-              + " · failed " + _number_cell(failed) + " · unproven " + _number_cell(unproven_checks) + " |",
-              "| Dynamic case/load pairs | " + _number_cell(dynamic.get("passed_case_loads")) + "/"
-              + _number_cell(dynamic.get("required_case_loads")) + " · failed " + _number_cell(dynamic.get("failed_case_loads"))
-              + " · unproven " + _number_cell(dynamic.get("unproven_case_loads")) + " |",
-              "| Qualified native loads | " + _number_cell(dynamic.get("complete_loads")) + "/"
-              + _number_cell(dynamic.get("required_loads")) + " |"]
+    lines += [primary, "", "**" + status + "** · All-tests/correctness: **" + correctness_status + "**",
+              "Regression: " + regression + ".", "",
+              "Registered checks " + _number_cell(passed) + "/" + _number_cell(required)
+              + " passed · " + _number_cell(failed) + " failed · " + _number_cell(unproven_checks) + " unproven.  ",
+              "Native case/load observations " + _number_cell(dynamic.get("passed_case_loads")) + "/"
+              + _number_cell(dynamic.get("required_case_loads")) + " oracle passes · "
+              + _number_cell(dynamic.get("failed_case_loads")) + " failed · "
+              + _number_cell(dynamic.get("unproven_case_loads")) + " unproven; fully qualified loads "
+              + _number_cell(dynamic.get("complete_loads")) + "/" + _number_cell(dynamic.get("required_loads")) + "."]
     if checks.get("failed_runs") or checks.get("unproven_runs"):
-        lines.append("| Run-level gates | failed " + _number_cell(checks.get("failed_runs"))
-                     + " · unproven " + _number_cell(checks.get("unproven_runs")) + " |")
+        runs = obj(checks.get("loads"))
+        lines.append("Runs " + _number_cell(runs.get("completed")) + "/" + _number_cell(runs.get("required"))
+                     + " finished · " + _number_cell(checks.get("failed_runs")) + " failed · "
+                     + _number_cell(checks.get("unproven_runs")) + " unproven.")
+    failures = checks.get("native_failure_observations")
+    failures = failures if isinstance(failures, list) else []
+    failed_oracles = sum(row["failed"] for row in failures if isinstance(row, dict)
+                         and row.get("source") == "status.json.dynamic_progress.failed"
+                         and type(row.get("failed")) is int and row["failed"] > 0)
+    if failed_oracles and (type(dynamic.get("failed_case_loads")) is not int
+                           or dynamic["failed_case_loads"] < failed_oracles):
+        lines.append("Native oracle failure observations: " + str(failed_oracles) + " (status.json).")
     if current and current["mode"] == "benchmark" and job["mode"] != "benchmark":
         lines += ["", "Benchmark unavailable: the immutable live-only attempt cannot be upgraded, rerun or rescored."]
     binding = obj(obj(report.get("source")).get("live"))
@@ -516,15 +539,16 @@ def comment_body(job, current, run_url):
     observed = observed if isinstance(observed, str) and re.fullmatch(r"(?:git:[0-9a-f]{12,40}|sha256:[0-9a-f]{64})", observed) else "unavailable"
     blockers = [code for code in report.get("blockers") or []
                 if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_:-]{1,120}", code)]
-    lines += ["", "<details><summary>Source, scope and blockers</summary>", "",
+    lines += ["", diagnostics, "", "<details><summary>Source, blockers and raw evidence</summary>", "",
               f"Requested `{job['candidate_sha']}`; observed `{observed}`.",
               f"Original PR head `{job['pr_head_sha']}`.",
               "Check diagnostics: skipped " + _number_cell(checks.get("skipped")) + ", errors "
               + _number_cell(checks.get("errors")) + ", never observed " + _number_cell(checks.get("missing")) + ".",
-              "Scope: full native bank across eight loads plus fixture-safe registered checks; excluded checks "
+              "Scope: native bank across eight loads plus fixture-safe registered checks; excluded checks "
               + _number_cell(checks.get("excluded_checks")) + ". Operator/destructive/account-wide work is not certified.",
-              "Gate blockers: " + (", ".join("`" + code + "`" for code in blockers[:8]) if blockers else "none")
+              "Blockers: " + (", ".join("`" + code + "`" for code in blockers[:8]) if blockers else "none reported")
               + (f"; {len(blockers) - 8} more in the artifact" if len(blockers) > 8 else "") + ".",
+              f"[Raw report, provenance and run evidence]({run_url}#artifacts).",
               "Observed comparison only; no statistical/causal WIN or deployment approval.",
               "", "</details>"]
     return "\n".join(lines) + "\n"

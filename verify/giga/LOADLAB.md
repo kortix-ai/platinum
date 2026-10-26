@@ -26,6 +26,17 @@ The request also pins the trusted workflow's instrument SHA, covering runner
 and oracle modules, the catalog and the stable-check selection policy. A stale
 backend or an older completed report cannot qualify current defaults.
 
+Every admitted run, including registered-check batches without a native case
+profile, receives the observed `expected_runtime_identity`. A missing, changed
+or mismatched runtime aborts before fixture/generator setup; recorded before/
+after observations must also enclose measurement and recovery. A standalone
+runtime pin grants no native fixture, budget or benchmark-reference permissions.
+Once the explicit context is verified, the runner does not query moving
+Production as a second reference. Unpinned legacy runs keep their Production
+parity guard; host health, correctness, workload and cleanup gates remain active
+for both modes. Existing failed or invalid records are never rescored by adding
+a pin later. Runtime identity alone does not qualify an optimization score.
+
 
 - `test-live` selects all eight fixed native loads with the entire dynamic bank,
   plus every fixture-safe check selected by the existing correctness battery.
@@ -72,13 +83,18 @@ backend or an older completed report cannot qualify current defaults.
   Periodic label reconciliation also admits a labeled request whose original
   GitHub event was replaced in the concurrency queue; an existing attempt is
   never replayed.
-  The comment plots recorded W1 end-to-end journey p95 in milliseconds with
-  actual sample counts. Source-bound failed/partial runs remain diagnostic;
+  The compact comment puts the W1/client end-to-end p95 chart first, with
+  milliseconds, actual sample counts and source identity. Correctness and
+  regression are separate: a missing or unqualified reference means UNKNOWN,
+  never measured nonregression. A qualified chart uses both arms' counts and
+  p95 from the same immutable decision, not a reference paired with a different
+  live capture's candidate or median. Failed/partial captures stay diagnostic;
   missing loads or references are absent, never zero. Per-operation client-wall
-  charts stay collapsed and separate by load/source; HTTP outcomes are not
-  correctness goodput. Full source, scope and blockers stay collapsed.
-  GitHub renders the charts natively; no external image host or publishing
-  credential is needed.
+  charts, full counts, source proof and blockers stay collapsed and separate
+  by load/source; response timings are not correctness goodput or W1 timing.
+  GitHub renders the metric charts as inline images without an external image
+  host or publishing credential. Plot availability never changes native check
+  verdicts.
   Saved continuous-workflow repetitions also retain bounded numeric gap times,
   latency/sample counts, WebSocket channel coverage and failed-probe HTTP statuses.
   Preview URLs, bodies and raw error strings are not exported. These diagnostics

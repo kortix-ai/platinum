@@ -242,10 +242,10 @@ def _report_timings(live_report, record, bindings, eligible, evidence, expected_
                 n = _object(banks[0]).get("verified_journey_samples") if isinstance(banks, list) and len(banks) == 1 else None
                 p95 = _object(_object(result.get("p95_ms_by_arm")).get(arm)).get(lid)
                 point = _timing_point({"n": n, "p95_ms": p95}, qualified=eligible)
-                if point is not None and (arm == "reference" or row[arm] is None):
+                if eligible or (point is not None and (arm == "reference" or row[arm] is None)):
+                    # A qualified pair is one immutable decision, never a live
+                    # capture's count/median combined with a decision's tail.
                     row[arm] = point
-                elif point is not None and eligible and row[arm]["n"] == point["n"] and row[arm]["p95_ms"] == p95:
-                    row[arm]["qualified"] = True
     return safe_timings(merged, comparison_eligible=eligible)
 
 
@@ -529,6 +529,12 @@ def build_report(*, repository, pr_number, expected_candidate_sha, runtime_evide
     report["timings"] = _report_timings(
         live_report, record, bindings, measurement_eligible, evidence, expected_candidate_sha)
     lines = ["<!-- platinum-pr-benchmark-report -->", f"## Benchmaxxer · {status}",
+             f"**Correctness: {live['status']} · Performance regression: "
+             f"{'unavailable' if metric is None else 'FAIL' if metric > 1 else 'PASS'}**", "",
+             "W1 client end-to-end p95 is measured in ms per load; current/past samples are in the structured timing artifact. "
+             + ("Current and past are paired immutable-decision measurements." if measurement_eligible
+                else "A comparable past reference is unavailable; diagnostic timings do not establish nonregression."),
+             "", "<details><summary>Counts, blockers and source proof</summary>", "",
              f"PR {_text(repository)}#{_text(pr_number)} · requested source `{expected_candidate_sha}`", "",
              "| Check | Result |", "| --- | --- |"]
     counts = "; ".join(f"{name} {_display(live[name])}" for name in ("required", "passed", "failed", "skipped", "errors", "missing"))
@@ -550,10 +556,6 @@ def build_report(*, repository, pr_number, expected_candidate_sha, runtime_evide
             lines.append(f"| {arm} benchmark | {_display(coverage_counts['passed_cases'])}/{_display(coverage_counts['required_cases'])} verified case/load pairs; "
                          f"{_display(coverage_counts['completed'])}/{_display(coverage_counts['required'])} loads qualified |")
         lines.append(f"| Worst-load p95 ratio | {_display(metric)} · lower is better · nonregression gate ≤1 |")
-        if reference or candidate:
-            lines += ["", "| Load | Reference p95, ms | Candidate p95, ms |", "| --- | ---: | ---: |"]
-            for load_id in sorted(set(reference) | set(candidate)):
-                lines.append(f"| {_text(load_id)} | {_display(reference.get(load_id))} | {_display(candidate.get(load_id))} |")
     if live["regressions"]:
         lines += ["", "**Observed correctness regressions:** " + "; ".join(
             _text(item["check"]) for item in live["regressions"]) + "."]
@@ -561,7 +563,7 @@ def build_report(*, repository, pr_number, expected_candidate_sha, runtime_evide
     all_blockers = report["blockers"] + reason_codes
     if all_blockers:
         lines += ["", "**Gate blockers:** " + "; ".join(_text(code) for code in all_blockers) + "."]
-    lines += ["", "<details><summary>Source and runtime proof</summary>", ""]
+    lines += ["", "**Source and runtime proof**", ""]
     for arm, binding in bindings.items():
         if arm == "benchmark" and not require_benchmark:
             continue

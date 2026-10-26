@@ -34,6 +34,33 @@ def inputs():
             "runtime_evidence": evidence, "evidence_links": ["https://github.com/kortix-ai/platinum/actions/runs/123"]}
 
 
+def differing_capture_inputs():
+    """A separately committed, same-source capture is not the paired decision."""
+    kwargs = inputs()
+    lid = next(iter(kwargs["benchmark_decision"]["result"]["p95_ms_by_arm"]["candidate"]))
+    rid = "ll-separate-synthetic-capture"
+    observed = copy.deepcopy(kwargs["runtime_evidence"]["live"])
+    observed.pop("run_id")
+    source = observed["source"]
+    source.update(source_sha256="1" * 64, catalog_sha256="2" * 64, instrument_sha256="3" * 64)
+    runtime = adapter._source_binding(
+        {**observed, "run_ids": [rid]}, SHA, run_ids=[rid])["runtime_identity"]
+    timings = {"unit": "ms", "journey_id": "W1", "loads": [
+        {"load_id": lid, "candidate": {"n": 7, "p50_ms": 12, "p95_ms": 777, "qualified": False}}],
+        "operations": []}
+    provenance = {**observed, "run_ids": [rid], "load_id": lid, "runtime_identity": runtime,
+                  "capture_sha256": "4" * 64, "spec_sha256": "5" * 64,
+                  "timings_sha256": loadlab_decision.content_sha256(timings)}
+    kwargs["live_report"]["runs"] = [
+        {"id": rid, "preset": lid, "scenario_id": lid, "timings": timings,
+         "timing_provenance": provenance}]
+    kwargs["runtime_evidence"]["timings"] = {
+        **{key: source[key] for key in ("source_sha256", "catalog_sha256", "instrument_sha256")},
+        "runtime_identity": runtime, "runs": [
+            {"run_id": rid, "load_id": lid, "capture_sha256": "4" * 64, "spec_sha256": "5" * 64}]}
+    return kwargs
+
+
 class PRBenchmarkReportTests(unittest.TestCase):
     def assert_unscored(self, result, status="INVALID"):
         self.assertEqual(result["status"], status)
@@ -58,8 +85,6 @@ class PRBenchmarkReportTests(unittest.TestCase):
         self.assertIn(SHA, result["markdown"])
         self.assertIn(result["source"]["benchmark"]["runtime_identity"], result["markdown"])
         self.assertIn(kwargs["evidence_links"][0], result["markdown"])
-        for load_id in kwargs["benchmark_decision"]["result"]["p95_ms_by_arm"]["reference"]:
-            self.assertIn(adapter._text(load_id), result["markdown"])
         self.assertEqual(adapter.render_report(**kwargs), result["markdown"])
         self.assertEqual(adapter.build_report(**kwargs), result)
 
@@ -273,6 +298,34 @@ class PRBenchmarkReportTests(unittest.TestCase):
         result = adapter.build_report(**kwargs)
         self.assert_unscored(result, "FAIL")
         self.assertEqual(result["correctness"]["native_status"], "FAIL")
+
+    def test_qualified_pair_uses_both_decision_arms_not_separate_live_capture(self):
+        kwargs = differing_capture_inputs()
+        result = adapter.build_report(**kwargs)
+        self.assertTrue(result["performance"]["eligible"])
+        self.assertTrue(result["timings"]["comparison_eligible"])
+        decision = kwargs["benchmark_decision"]["result"]
+        for row in result["timings"]["loads"]:
+            for arm in ("candidate", "reference"):
+                bank = decision["coverage"]["arms"][arm]["loads"][row["load_id"]][0]
+                self.assertEqual(row[arm], {
+                    "n": bank["verified_journey_samples"], "p50_ms": None,
+                    "p95_ms": decision["p95_ms_by_arm"][arm][row["load_id"]], "qualified": True})
+
+    def test_ineligible_pair_retains_bound_capture_only_as_diagnostic(self):
+        kwargs = differing_capture_inputs()
+        kwargs["live_report"]["scorecard"]["counts"].update({"pass": 1, "fail": 1})
+        result = adapter.build_report(**kwargs)
+        self.assert_unscored(result, "FAIL")
+        self.assertFalse(result["timings"]["comparison_eligible"])
+        self.assertEqual(result["timings"]["loads"][0]["candidate"],
+                         {"n": 7, "p50_ms": 12, "p95_ms": 777, "qualified": False})
+        self.assertFalse(result["timings"]["loads"][0]["reference"]["qualified"])
+        kwargs["runtime_evidence"]["timings"]["runs"][0]["capture_sha256"] = "0" * 64
+        kwargs["benchmark_decision"] = None
+        unbound = adapter.build_report(**kwargs)["timings"]
+        self.assertTrue(all(row["candidate"] is None and row["reference"] is None
+                            for row in unbound["loads"]))
 
     def test_decision_timings_preserve_real_sample_counts_without_invented_medians(self):
         kwargs = inputs()
