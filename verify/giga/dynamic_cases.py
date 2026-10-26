@@ -26,7 +26,7 @@ import shlex
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from functools import lru_cache
 
 import gutil as g
@@ -280,28 +280,41 @@ class Guard:
 
 
 class MutationAdmission:
-    """Share monotonic mutation spacing without reserving slots for stopped work."""
+    """FIFO mutation spacing without reserving future slots for stopped work."""
     def __init__(self, rate_per_s):
         if not math.isfinite(rate_per_s) or rate_per_s <= 0:
             raise ValueError("mutation admission rate must be finite and positive")
         self.interval = 1 / rate_per_s
         self.lock = threading.Lock()
         self.next_at = 0
+        self._waiters = deque()
 
     def admit(self, guard):
         started = time.monotonic()
-        while True:
-            guard.check()
-            with self.lock:
+        guard.check()
+        ticket = object()
+        with self.lock:
+            self._waiters.append(ticket)
+        try:
+            while True:
                 guard.check()
-                now = time.monotonic()
-                remaining = self.next_at - now
-                if remaining <= 0:
-                    self.next_at = now + self.interval
-                    return now - started
-            # Recheck after every bounded sleep. Never hold the shared lock
-            # while waiting or accumulate overdue reservations into a burst.
-            time.sleep(min(0.1, remaining, guard.timeout(remaining)))
+                with self.lock:
+                    guard.check()
+                    now = time.monotonic()
+                    remaining = self.next_at - now
+                    if self._waiters[0] is ticket and remaining <= 0:
+                        self._waiters.popleft()
+                        ticket = None
+                        self.next_at = now + self.interval
+                        return now - started
+                    delay = remaining if remaining > 0 else self.interval
+                # Waiting never holds the shared lock or extends a caller's
+                # deadline. Only the head can consume the next real grant.
+                time.sleep(min(0.1, delay, guard.timeout(delay)))
+        finally:
+            if ticket is not None:
+                with self.lock:
+                    self._waiters.remove(ticket)
 
 
 class _BoundCtx:

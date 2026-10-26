@@ -303,6 +303,51 @@ class MutationAdmissionTests(unittest.TestCase):
             with self.subTest(rate=rate), self.assertRaises(ValueError):
                 dynamic.MutationAdmission(rate)
 
+    def test_waiting_request_cannot_be_overtaken_by_later_caller(self):
+        clock = AdmissionClock()
+        clock.now = 100.0
+        admission = dynamic.MutationAdmission(8)
+        waiting, release, completed = threading.Event(), threading.Event(), threading.Event()
+        order, errors = [], []
+
+        def sleep(seconds):
+            if threading.current_thread().name == "earlier-admission":
+                waiting.set()
+                if not release.wait(3):
+                    raise TimeoutError("earlier admission was not released")
+            else:
+                release.set()
+                if not completed.wait(3):
+                    raise TimeoutError("earlier admission did not complete")
+                clock.sleep(seconds)
+
+        def earlier():
+            try:
+                admission.admit(dynamic.Guard(110))
+                order.append("earlier")
+            except Exception as error:
+                errors.append(error)
+            finally:
+                completed.set()
+
+        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(dynamic.time, "sleep", side_effect=sleep):
+            admission.admit(dynamic.Guard(110))
+            thread = threading.Thread(target=earlier, name="earlier-admission", daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+                clock.now = 100.125
+                admission.admit(dynamic.Guard(110))
+                order.append("later")
+            finally:
+                clock.now = 110
+                release.set()
+                thread.join(3)
+        self.assertEqual(order, ["earlier", "later"])
+        self.assertFalse(errors)
+        self.assertFalse(thread.is_alive())
+
     def test_concurrent_waiters_are_spaced_and_do_not_hold_the_lock_asleep(self):
         condition = threading.Condition()
         state = {"now": 100.0, "sleeping": 0, "completed": 0}
@@ -391,6 +436,29 @@ class MutationAdmissionTests(unittest.TestCase):
             self.assertEqual(error.exception.category, "cancelled")
             cancel.clear()
             self.assertAlmostEqual(admission.admit(dynamic.Guard(110, cancel)), 0.125)
+
+    def test_interrupted_waiting_head_releases_the_next_unused_slot(self):
+        for reason in ("cancelled", "deadline"):
+            with self.subTest(reason=reason):
+                clock = AdmissionClock()
+                cancel = threading.Event()
+                admission = dynamic.MutationAdmission(8)
+
+                def interrupt(seconds):
+                    clock.sleep(seconds)
+                    if reason == "cancelled":
+                        cancel.set()
+
+                with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
+                     patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+                    admission.admit(dynamic.Guard(110))
+                    guard = dynamic.Guard(100.05 if reason == "deadline" else 110, cancel)
+                    with patch.object(dynamic.time, "sleep", side_effect=interrupt), \
+                         self.assertRaises(dynamic.Incomplete) as error:
+                        admission.admit(guard)
+                    self.assertEqual(error.exception.category, reason)
+                    remaining = 100.125 - clock.monotonic()
+                    self.assertAlmostEqual(admission.admit(dynamic.Guard(110)), remaining)
 
 
 class RegisteredCaseAdmissionTests(unittest.TestCase):
