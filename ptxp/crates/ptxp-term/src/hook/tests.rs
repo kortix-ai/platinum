@@ -242,7 +242,7 @@ fn a_failing_attach_falls_through_to_the_local_shell() {
 }
 
 #[test]
-fn a_successful_attach_exits_the_local_shell() {
+fn leaving_the_box_gives_back_the_local_shell() {
     for (sh, shell_var) in [("zsh", "/bin/zsh"), ("bash", "/bin/bash")] {
         if !have(sh) {
             continue;
@@ -253,7 +253,9 @@ fn a_successful_attach_exits_the_local_shell() {
         let home = h.path().to_str().unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let out = in_pty(&[sh, "-i", "-c", "echo still-local"], &shell_env(home, &path));
-        assert!(!out.contains("still-local"), "{sh}: {out}");
+        // The window stays: the box session ended, this computer's shell carries on.
+        assert!(out.contains("back on this computer") && out.contains("still-local"), "{sh}: {out}");
+        assert!(out.find("back on this computer") < out.find("still-local"), "{sh}: {out}");
         assert_eq!(runs(h.path()).len(), 1, "{sh}");
     }
 }
@@ -336,11 +338,11 @@ fn no_ptxp_is_silent_and_local_bin_is_found() {
     assert_eq!(runs(h.path()).len(), 1);
 }
 
-/// The block is at the top: a window that goes to the box never runs the
-/// user's own init below it (oh-my-zsh, nvm, compinit: here a 5 s stand-in,
-/// long enough that a loaded test machine never mistakes the two).
+/// The block is at the top: a window goes to the box before the user's own
+/// init below it runs (oh-my-zsh, nvm, compinit: here a 5 s stand-in), and
+/// that init runs only once the box session is over and the shell is local.
 #[test]
-fn a_window_going_to_the_box_skips_the_local_init() {
+fn a_window_goes_to_the_box_before_the_local_init() {
     if !have("zsh") {
         return;
     }
@@ -350,10 +352,9 @@ fn a_window_going_to_the_box_skips_the_local_init() {
     let bin = fake_ptxp(h.path(), 0);
     let home = h.path().to_str().unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
-    let t = Instant::now();
-    let out = in_pty(&["zsh", "-i"], &shell_env(home, &path));
-    assert!(!out.contains("LOCAL-INIT-RAN"), "{out}");
-    assert!(t.elapsed() < Duration::from_secs(4), "the local init ran first: {:?}", t.elapsed());
+    let out = in_pty(&["zsh", "-i", "-c", "true"], &shell_env(home, &path));
+    let (back, init) = (out.find("back on this computer"), out.find("LOCAL-INIT-RAN"));
+    assert!(back.is_some() && init.is_some() && back < init, "the local init ran before the box session: {out}");
     assert_eq!(runs(h.path()).len(), 1);
 }
 

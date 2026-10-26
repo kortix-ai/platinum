@@ -67,7 +67,8 @@ pub enum HookState {
 /// SSH, tmux/screen, Claude Code / Codex subshells, Emacs, JetBrains, VS
 /// Code/Cursor, Neovim/Vim/Zed, `TERM=dumb`, `SHLVL > 1`, `hook-off`, an
 /// earlier run in this shell, no `ptxp`. Runs `ptxp attach --from-hook` and
-/// `exit`s only when it succeeded. `exe`: the absolute ptxp to try first.
+/// returns to this computer's shell when the box session ends (never closes
+/// the window). `exe`: the absolute ptxp to try first.
 pub fn block(shell: Shell, exe: Option<&Path>) -> String {
     let interactive = match shell {
         Shell::Zsh => "-o interactive",
@@ -88,8 +89,11 @@ pub fn block(shell: Shell, exe: Option<&Path>) -> String {
         "  __PTXP_HOOK=1",
         &find,
         "  if [[ \"$__ptxp\" == ptxp || -x \"$__ptxp\" ]]; then",
-        "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then exit; fi",
-        "    printf '\\033[2mptxp: staying local\\033[0m\\n'",
+        "    if PT_INSIDE=1 \"$__ptxp\" attach --from-hook --cwd \"$PWD\"; then",
+        "      printf '\\033[2mback on this computer · ptxp attach returns to your box\\033[0m\\n'",
+        "    else",
+        "      printf '\\033[2mptxp: staying local\\033[0m\\n'",
+        "    fi",
         "  fi",
         "  unset __ptxp",
         "fi",

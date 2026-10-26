@@ -284,6 +284,10 @@ pub fn local_binary(target: &str) -> anyhow::Result<Option<(Vec<u8>, PathBuf)>> 
         // dist/ptxp-<target> beside an installed build, or ptxp/dist in a
         // checkout (…/ptxp/target/{release,debug}/ptxp).
         let mut cands = vec![dir.join(&file)];
+        // Where install.sh puts the box builds of a local or offline install.
+        if let Some(h) = std::env::var_os("HOME") {
+            cands.push(Path::new(&h).join(".local/share/ptxp").join(&file));
+        }
         if let Some(root) = dir.ancestors().find(|a| a.file_name().is_some_and(|n| n == "target")).and_then(Path::parent) {
             cands.push(root.join("dist").join(&file));
         }
