@@ -84,9 +84,18 @@ pub mod spec {
         }
     }
 
-    /// `PT_HOME_VOLUME`, else `home`.
+    /// On a box: the home volume it mounts, written by box setup.
+    pub const HOME_FILE: &str = "/etc/pt-experience/home";
+
+    /// `PT_HOME_VOLUME`, else (on a box) [`HOME_FILE`], else `home`. Without
+    /// the file a box on another home (a second home, a test home) took the
+    /// org's `home`: its context listed that home's boxes, not its own.
     pub fn home_volume() -> String {
-        std::env::var("PT_HOME_VOLUME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "home".into())
+        std::env::var("PT_HOME_VOLUME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| if cfg!(target_os = "linux") { std::fs::read_to_string(HOME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) } else { None })
+            .unwrap_or_else(|| "home".into())
     }
 
     /// The shared workspace volume at [`WORK`] (R27): `PT_WORK_VOLUME`, else

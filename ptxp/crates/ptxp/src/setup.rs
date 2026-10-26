@@ -75,6 +75,11 @@ pub fn probe_script(box_name: &str, expected: Option<&str>, hold_home: bool) -> 
     s
 }
 
+/// The home volume this box mounts, for `spec::home_volume()` on the box.
+pub fn home_file_script(home: &str) -> String {
+    format!("printf %s {h} > {f} && chmod 644 {f}\n", h = exec::sh_quote(home), f = spec::HOME_FILE)
+}
+
 fn field<'a>(out: &'a str, k: &str) -> &'a str {
     out.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("").trim()
 }
@@ -94,7 +99,7 @@ pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: bo
         sandbox::put_file(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600, true).await?;
         anyhow::Ok(())
     };
-    let script = probe_script(&b.name, Some(&sha), hold_home);
+    let script = format!("{}{}", probe_script(&b.name, Some(&sha), hold_home), home_file_script(&b.home_volume()));
     let probe = exec::exec(ctx, b, &script, Duration::from_secs(80));
     let (up, probe) = tokio::join!(up, probe);
     let probe = probe?;
@@ -135,7 +140,7 @@ pub async fn setup_box_with(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: b
         // bootstrap a box that already has it in the same round trip.
         let likely = tokio::task::spawn_blocking(|| local_binary(LIKELY_TARGET).ok().flatten().map(|(bytes, _)| (sha_hex(&bytes), bytes)));
         let likely = likely.await.ok().flatten();
-        let probe = exec::exec(ctx, b, &probe_script(&b.name, likely.as_ref().map(|(s, _)| s.as_str()), hold_home), Duration::from_secs(80)).await?;
+        let probe = exec::exec(ctx, b, &format!("{}{}", probe_script(&b.name, likely.as_ref().map(|(s, _)| s.as_str()), hold_home), home_file_script(&b.home_volume())), Duration::from_secs(80)).await?;
         span.phase("probe");
         let arch = field(&probe.stdout, "arch").to_string();
         let have = field(&probe.stdout, "sha").to_string();
@@ -236,6 +241,25 @@ pub async fn pull_home(c: &Ctx, b: &DevBox) -> Option<crate::fresh::Report> {
         return None;
     }
     crate::fresh::ensure_fresh(c, &b.home_volume(), std::slice::from_ref(b), &Default::default()).await.ok()
+}
+
+/// [`pull_home`] until the box's home mount is provably at the head, at most
+/// `tries` rounds a moment apart: other API writes to the home (the box key,
+/// the manifest, a repo's files) can land between a pull and its re-read,
+/// which leaves the mount `still_stale` (live, e2e 2026-10-26: unseen 3).
+/// True when it is current. Anything the box then writes into a file it has
+/// not seen yet would win the merge over the uploaded one, so callers write
+/// nothing into the home on false.
+pub async fn pull_home_until_current(c: &Ctx, b: &DevBox, tries: u32) -> bool {
+    for i in 0..tries.max(1) {
+        if pull_home(c, b).await.is_some_and(|r| r.ok()) {
+            return true;
+        }
+        if i + 1 < tries {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+    false
 }
 
 /// The linux binary for `target`: `PTXP_LINUX_BIN` (one file), else
@@ -370,6 +394,7 @@ mod tests {
 
     #[test]
     fn the_probe_is_shell_and_quotes_the_name() {
+        assert_eq!(home_file_script("home-e2e-x"), "printf %s 'home-e2e-x' > /etc/pt-experience/home && chmod 644 /etc/pt-experience/home\n");
         let s = probe_script("it's", Some("abc"), true);
         assert!(s.starts_with(&crate::skill_box::hold_script(true)), "the hold is set before anything starts the agent");
         assert!(probe_script("m", None, false).starts_with(&crate::skill_box::hold_script(false)));

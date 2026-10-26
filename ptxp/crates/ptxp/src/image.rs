@@ -104,7 +104,9 @@ chown dev:dev $H 2>/dev/null || true
 # without their local modes (lesson 4): the credentials now, the rest of the
 # home in the background (a walk of a big home over FUSE takes seconds).
 {own}
-for d in Desktop .pt .local/bin .config; do [ -e "$H/$d" ] || as_dev "mkdir -p '$H/$d'"; done
+# A parent the upload already wrote (~/.local) is root's until the chown
+# above reaches it: then root makes the folder and hands it to dev.
+for d in Desktop .pt .local/bin .config; do [ -e "$H/$d" ] || as_dev "mkdir -p '$H/$d'" 2>/dev/null || {{ mkdir -p "$H/$d" && chown dev:dev "$H/$d"; }}; done
 [ -e $H/code ] || [ -L $H/code ] || as_dev "ln -s /work $H/code"
 # ~/.pt/context.md is this box's own (the home is shared): a link to /run;
 # Claude Code's managed hook and opencode's system config put it in front
@@ -397,15 +399,23 @@ if command -v dockerd >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null 2>&1; the
   setsid dockerd >/var/log/dockerd.log 2>&1 </dev/null &
 fi
 # Running on a binary that setup replaced: stopped, so the new one takes over.
+# Only a ptxp counts: /tmp is on the root disk, so a fork or a scaled box
+# boots with the pid file of the box it was copied from, and that pid can
+# be any process here (the agent then never started on the copy).
 live() {{
   p=$(cat "$1" 2>/dev/null || true)
   [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
   case "$(readlink /proc/$p/exe 2>/dev/null)" in
     *" (deleted)") kill "$p" 2>/dev/null; sleep 0.2; return 1 ;;
+    */ptxp) return 0 ;;
+    *) return 1 ;;
   esac
 }}
 if [ -x $B ] && ! live {agent_pid}; then
   install -d -m 750 -o root -g dev /run/pt-link
+  # dev's log: this root shell opens it, and a later start as dev (the
+  # computer's link) must still append to it.
+  touch {agent_log} && chown dev:dev {agent_log} 2>/dev/null || true
   setsid runuser -u dev -- $B agent >>{agent_log} 2>&1 </dev/null &
 fi
 # The agent writes the box context now: an older build's separate writer stops.

@@ -251,6 +251,10 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                     Some(p) => skill::uninstall_project(&skill::Project::find(p)?),
                     None => skill::uninstall_locally(&ptxp_api::paths::home()),
                 };
+                if g.output == Output::Json {
+                    json(&serde_json::json!({ "removed": gone }))?;
+                    return Ok(0);
+                }
                 if gone.is_empty() {
                     step_ok(g, "Skill", "not installed here", None);
                 }

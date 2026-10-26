@@ -314,6 +314,8 @@ if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
 fi
 if [ -n "$alive" ]; then exit 0; fi
 rm -f "$pidf"
+# A log box setup's root shell opened is root's: dev could not append, and the agent never started.
+touch {AGENT_LOG} && chown dev:dev {AGENT_LOG} 2>/dev/null || true
 su - dev -s /bin/sh -c {start}
 for i in $(seq 1 50); do
   p=$(cat "$pidf" 2>/dev/null || true)

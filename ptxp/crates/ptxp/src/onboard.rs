@@ -1143,6 +1143,7 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
     // then the Codex/pi pointer blocks, written into the user's files now
     // that they are there (box setup held them back: skill_box::HOME_PENDING).
     // Then the repos' box side may start.
+    let released = std::sync::atomic::AtomicBool::new(false);
     let own = async {
         let ready_tx = ready_tx;
         // Not after the box key: a pull this late finds the mount already
@@ -1155,10 +1156,19 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         let Some(b) = b else { return };
         let _ = up_rx.wait_for(|d| *d).await;
         let to = ui.task("Your home on the box");
-        setup::pull_home(ctx, &b).await;
-        let script = format!("{}\n{}", crate::image::own_uploaded_script(), crate::skill_box::release_script());
-        let _ = ptxp_api::exec::exec(ctx, &b, &script, Duration::from_secs(80)).await;
-        to.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
+        // Only once the box sees the upload: the chown and the pointer blocks
+        // are box writes, and a box write to a file its mount has not seen
+        // yet wins the merge (the user's ~/.codex/AGENTS.md became the
+        // pointer block alone, e2e 2026-10-26). Not current yet: the hold
+        // stays and the "Home mounts" step below releases it.
+        if setup::pull_home_until_current(ctx, &b, 4).await {
+            let script = format!("{}\n{}", crate::image::own_uploaded_script(), crate::skill_box::release_script());
+            let _ = ptxp_api::exec::exec(ctx, &b, &script, Duration::from_secs(80)).await;
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            to.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
+        } else {
+            to.warn(&format!("{} on {}: not current yet, finished after the manifest", spec::HOME_MOUNT, b.name));
+        }
         ph.add("own home", to.ms(), None);
         ready_tx.send_replace(true);
     };
@@ -1208,6 +1218,20 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         Err(e) => tf.warn(&short(&e)),
     }
     ph.add("home mounts", tf.ms(), None);
+    // The upload's chown and the pointer blocks, if the box did not see the
+    // home in time above; still behind, the hold stays (`ptxp verify --fix`
+    // brings the mount current and box setup releases it).
+    if !released.load(std::sync::atomic::Ordering::SeqCst) {
+        let th = ui.task("Your home on the box");
+        if setup::pull_home_until_current(ctx, &b, 6).await {
+            let script = format!("{}\n{}", crate::image::own_uploaded_script(), crate::skill_box::release_script());
+            let _ = ptxp_api::exec::exec(ctx, &b, &script, Duration::from_secs(80)).await;
+            th.ok(Some(&format!("{} on {}", spec::HOME_MOUNT, b.name)));
+        } else {
+            th.warn("the box's home mount is still behind: agent pointer blocks wait (ptxp verify --fix)");
+        }
+        ph.add("own home (late)", th.ms(), None);
+    }
 
 
     // This computer's skill copies, when an older build left some.

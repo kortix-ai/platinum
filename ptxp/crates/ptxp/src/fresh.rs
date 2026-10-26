@@ -419,11 +419,12 @@ pub async fn missing_at_head(vol: &Volume, want: &[String]) -> Vec<String> {
 }
 
 fn record(f: &Fixed, volume: &str) {
-    let repairs: Vec<Value> = f.repairs.iter().filter_map(|r| serde_json::to_value(r).ok()).collect();
+    // `pull+refresh`: the metrics scrubber keeps words, never arrays.
+    let repairs: Vec<String> = f.repairs.iter().filter_map(|r| serde_json::to_value(r).ok()).filter_map(|v| v.as_str().map(String::from)).collect();
     let mut e = ptxp_metrics::Event::new("mount.fresh", f.ms, f.ok)
         .on_box(&f.box_name, &f.sandbox_id, None)
         .attr("volume", volume)
-        .attr("repairs", Value::Array(repairs))
+        .attr("repairs", repairs.join("+"))
         .attr("unseen", f.unseen.min(1_000_000) as u64)
         .attr("after", serde_json::to_value(f.after).unwrap_or(Value::Null));
     if !f.ok {

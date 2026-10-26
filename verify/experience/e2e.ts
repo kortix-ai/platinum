@@ -37,7 +37,7 @@ const { values: a } = parseArgs({
     profile: { type: 'string' },
   },
 });
-const ID = (a.id ?? `${Date.now().toString(36).slice(-4)}${randomBytes(2).toString('hex')}`).toLowerCase().replace(/[^a-z0-9]/g, '');
+const ID = (a.id ?? `${Date.now().toString(36).slice(-4)}${randomBytes(2).toString('hex')}`).toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/^-+|-+$/g, '');
 const HOMEVOL = `home-e2e-${ID}`;
 const MACHINEVOL = `home-e2e-${ID}-machine`;
 const METRICSVOL = `home-e2e-${ID}-metrics`;
@@ -55,6 +55,8 @@ const mac = process.platform === 'darwin';
 interface Row { req: string; check: string; ok: boolean; detail: string; ms: number; skipped?: boolean }
 const rows: Row[] = [];
 const SECRETS: string[] = [];
+/** Share-link tokens: scrubbed from reports, but printing them is `ptxp share`'s job (the link is its answer), so the leak scan skips them. */
+const PRINTED: string[] = [];
 let FIX: HomeFixture | null = null;
 const realHome = homedir();
 
@@ -247,7 +249,7 @@ function childEnv(home: string, o: { token?: string | null; extra?: Record<strin
   if (LINUX_DIR) env.PTXP_LINUX_BIN_DIR = LINUX_DIR;
   if (process.env.PTXP_LINUX_BIN) env.PTXP_LINUX_BIN = process.env.PTXP_LINUX_BIN;
   if (process.env.PTXP_RELEASE_BASE) env.PTXP_RELEASE_BASE = process.env.PTXP_RELEASE_BASE;
-  if (FIX) Object.assign(env, { PT_LINK_OPEN_CMD: join(FIX.bin, 'record-open'), PT_LINK_CLIPBOARD_CMD: join(FIX.bin, 'record-clipboard'), PT_LINK_NOTIFY_CMD: join(FIX.bin, 'record-notify') });
+  if (FIX) Object.assign(env, { PT_LINK_OPEN_CMD: join(FIX.bin, 'record-open'), PT_LINK_CLIPBOARD_CMD: join(FIX.bin, 'record-clipboard'), PT_LINK_NOTIFY_CMD: join(FIX.bin, 'record-notify'), PTXP_AUTOPILOT_ASK_CMD: join(FIX.bin, 'record-ask') });
   const token = o.token === undefined ? BIN_TOKEN : o.token;
   if (token) { env.PLATINUM_API_KEY = token; env.PLATINUM_API_URL = API; }
   return { ...env, ...(o.extra ?? {}) };
@@ -477,6 +479,8 @@ async function r1Onboard(): Promise<void> {
   const r = await ptxp(args, { timeoutMs: 30 * 60_000, cwd: fx.repo!.path });
   // 0: moved and verified; 4: moved, verify left items for the user (R29 below says which).
   onboarded = r.code === 0 || r.code === 4;
+  // A failed onboarding's whole output (scrubbed) next to the report: the row keeps only its tail.
+  if (!onboarded) { try { mkdirSync(resolve(REPO, a.out!), { recursive: true }); writeFileSync(resolve(REPO, a.out!, `onboard-${ID}.log`), scrub(`${r.stdout}\n--- stderr ---\n${r.stderr}`)); } catch { /* best effort */ } }
   emit('R1', 'ptxp onboard --yes (non-interactive, end to end)', onboarded, onboarded ? { exit: r.code, phases: r.json?.phases?.map((p: any) => `${p.name} ${fmtMs(p.ms)}`), node_share: r.json?.node_share } : `exit ${r.code}: ${tail(r)}`, r.ms);
   budget('onboarding total (no questions)', r.ms, 'reported', onboarded, `first output ${fmtMs(r.firstMs ?? NaN)}`);
   if (!onboarded) return;
@@ -956,7 +960,7 @@ s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1]
   await sh(b.id, dev(`cd /tmp/e2e-big && (nohup python3 -m http.server ${P5} --bind 0.0.0.0 >/dev/null 2>&1 &) ; for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/${P5}) 2>/dev/null && exit 0; sleep 0.05; done`));
   const edge = await ptxp(['share', String(P5), BOX, '-o', 'json']);
   const edgeUrl: string = edge.json?.url ?? '';
-  if (edgeUrl) SECRETS.push(new URL(edgeUrl).searchParams.get('t') ?? '');
+  if (edgeUrl) { const t = new URL(edgeUrl).searchParams.get('t') ?? ''; SECRETS.push(t); PRINTED.push(t); }
   let edgeBig = { code: '000', ttfb: NaN, total: NaN, size: 0 };
   if (edgeUrl) {
     await until(async () => curlT(edgeUrl).code === '200', 30_000, 1000);
@@ -988,7 +992,7 @@ s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1]
   await check('R9', 'ptxp share: a private link answers with its token, not without', async () => {
     const r = await ptxp(['share', String(P1), BOX, '-o', 'json']);
     priv = r.json?.url ?? '';
-    if (priv) SECRETS.push(tokenOf(priv));
+    if (priv) { SECRETS.push(tokenOf(priv)); PRINTED.push(tokenOf(priv)); }
     const bare = priv.split('?')[0];
     const ok = await until(async () => curlT(priv).code === '200', 30_000, 1000);
     const without = curlT(bare).code;
@@ -1002,7 +1006,7 @@ s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1]
   await check('R9', 'ptxp local share on the box: a private link minted by this computer', async () => {
     const r = await sh(b.id, dev(`ptxp local share ${P1}`));
     const u = r.stdout.trim();
-    if (u) SECRETS.push(tokenOf(u));
+    if (u) { SECRETS.push(tokenOf(u)); PRINTED.push(tokenOf(u)); }
     const ok = u.startsWith('https://') && (await until(async () => curlT(u).code === '200', 30_000, 1000)) !== null;
     return { ok, detail: ok ? '' : u ? `the link answered ${curlT(u).code}` : r.stderr.trim().slice(0, 160) };
   });
@@ -1164,6 +1168,7 @@ async function r19Scale(): Promise<void> {
       });
     }
   }
+  await r24Fleet().catch((e) => emit('R24', 'fleet phase aborted', false, e?.message ?? String(e)));
   // Fewer boxes running for the rest of the run, and `ptxp rm` covered.
   for (const n of [`${BOX}-1`, `${BOX}-2`]) {
     const rm = await ptxp(['rm', n, '--yes'], { timeoutMs: 5 * 60_000 });
@@ -1418,7 +1423,7 @@ function leakScan(): void {
   let dlog = '';
   try { dlog = FIX ? readFileSync(join(FIX.logs, 'link-daemon.log'), 'utf8') : ''; } catch { /* no daemon */ }
   const all = transcript.join('\n') + dlog;
-  const leaks: string[] = [...new Set(SECRETS)].filter((t) => t && all.includes(t)).map((t) => (t === OP?.token ? 'operator token' : t === BIN_TOKEN ? 'run key' : 'a test key'));
+  const leaks: string[] = [...new Set(SECRETS)].filter((t) => t && !PRINTED.includes(t) && all.includes(t)).map((t) => (t === OP?.token ? 'operator token' : t === BIN_TOKEN ? 'run key' : 'a test key'));
   if (FIX && all.includes(FIX.marker)) leaks.push('a fake credential value');
   emit('R16', 'no secret in anything ptxp printed', !leaks.length, leaks.length ? `${leaks.join(', ')} (in ${transcript.length} streams)` : `${transcript.length} streams`);
 }
@@ -1799,6 +1804,274 @@ async function r28DefaultSize(): Promise<void> {
   if (rm.code !== 0) log(`rm ${D}: ${tail(rm)} (cleanup deletes it)`);
 }
 
+
+// ── v2: the volume computer (stale-mount guard, autopilot, distributed context, skill per agent) ──
+
+// R25: per-agent and per-project installs on a fixture computer (no live box).
+async function r25SkillAgents(): Promise<void> {
+  const root = FIX!.root;
+  const src = sha(SKILL_SRC());
+  const h = join(root, 'skill-home-agents');
+  mkdirSync(h, { recursive: true });
+  await check('R25', 'skill install --agent codex: only ~/.agents/skills/ptxp, no instruction file touched on the computer', async () => {
+    const r = await ptxp(['skill', 'install', '--agent', 'codex', '-o', 'json'], { home: h, token: null });
+    const a = join(h, '.agents/skills/ptxp/SKILL.md');
+    const bad = [!existsSync(a) && 'no ~/.agents copy', existsSync(a) && sha(readFileSync(a)) !== src && '~/.agents copy differs', existsSync(join(h, '.claude/skills/ptxp')) && 'a Claude copy was made', existsSync(join(h, '.codex/AGENTS.md')) && '~/.codex/AGENTS.md written on the computer'].filter(Boolean);
+    return { ok: r.code === 0 && !bad.length, detail: r.code ? tail(r) : bad.join(', ') };
+  });
+  await check('R25', 'skill install --agent claude adds the Claude copy', async () => {
+    const r = await ptxp(['skill', 'install', '--agent', 'claude', '-o', 'json'], { home: h, token: null });
+    const f = join(h, '.claude/skills/ptxp/SKILL.md');
+    return { ok: r.code === 0 && existsSync(f) && sha(readFileSync(f)) === src, detail: r.code ? tail(r) : '' };
+  });
+  // A repository with a linked worktree: the skill in the project, never committed.
+  const repo = join(root, 'skill-repo'), wt = join(root, 'skill-repo-wt');
+  const g = (cwd: string, args: string[]) => spawnSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@e2e.invalid', ...args], { cwd, encoding: 'utf8' });
+  mkdirSync(repo, { recursive: true });
+  g(repo, ['init', '-q']); writeFileSync(join(repo, 'README.md'), 'x\n'); g(repo, ['add', '.']); g(repo, ['commit', '-qm', 'init']);
+  g(repo, ['worktree', 'add', '-q', wt]);
+  await check('R25', 'skill install --project: .claude and .agents copies, listed in info/exclude, git status clean', async () => {
+    const r = await ptxp(['skill', 'install', '--project', repo, '-o', 'json'], { home: h, token: null });
+    const ex = readFileSync(join(repo, '.git/info/exclude'), 'utf8');
+    const st = g(repo, ['status', '--porcelain']).stdout.trim();
+    const bad = [!existsSync(join(repo, '.claude/skills/ptxp/SKILL.md')) && 'no .claude copy', !existsSync(join(repo, '.agents/skills/ptxp/SKILL.md')) && 'no .agents copy',
+      !(ex.includes('/.claude/skills/ptxp/') && ex.includes('/.agents/skills/ptxp/')) && 'exclude lines missing', existsSync(join(repo, '.gitignore')) && '.gitignore written', st && `git status: ${st}`].filter(Boolean);
+    return { ok: r.code === 0 && !bad.length, detail: r.code ? tail(r) : bad.join(', ') };
+  });
+  await check('R25', 'skill install --project <worktree> --agent pi: excluded through the clone\'s common exclude', async () => {
+    const r = await ptxp(['skill', 'install', '--project', wt, '--agent', 'pi', '-o', 'json'], { home: h, token: null });
+    const st = g(wt, ['status', '--porcelain']).stdout.trim();
+    return { ok: r.code === 0 && existsSync(join(wt, '.agents/skills/ptxp/SKILL.md')) && !existsSync(join(wt, '.claude/skills/ptxp')) && !st, detail: r.code ? tail(r) : st };
+  });
+  await check('R25', 'skill uninstall --project: folders and exclude lines gone, nothing else', async () => {
+    const r = await ptxp(['skill', 'uninstall', '--project', repo, '-o', 'json'], { home: h, token: null });
+    const ex = readFileSync(join(repo, '.git/info/exclude'), 'utf8');
+    const bad = [existsSync(join(repo, '.claude/skills/ptxp')) && '.claude copy left', existsSync(join(repo, '.agents/skills/ptxp')) && '.agents copy left', ex.includes('ptxp') && 'exclude lines left',
+      (existsSync(join(repo, '.claude')) || existsSync(join(repo, '.agents'))) && 'empty .claude/.agents folders left', !existsSync(join(repo, 'README.md')) && 'README gone'].filter(Boolean);
+    return { ok: r.code === 0 && (r.json?.removed ?? []).length === 2 && !bad.length, detail: r.code ? tail(r) : bad.length ? bad.join(', ') : { removed: r.json?.removed?.length ?? null } };
+  });
+}
+
+// R24: the autopilot's policy file and commands (no live box: PT_LINK=0, no token).
+async function r24AutopilotLocal(): Promise<void> {
+  const h = join(FIX!.root, 'autopilot-home');
+  mkdirSync(h, { recursive: true });
+  const o = { home: h, token: null, extra: { PT_LINK: '0' } } as const;
+  const toml = () => { try { return readFileSync(join(h, '.config/platinum/ptxp.toml'), 'utf8'); } catch { return ''; } };
+  await check('R24', 'autopilot is off by default, with the documented limits', async () => {
+    const r = await ptxp(['autopilot', 'status', '-o', 'json'], o);
+    const c = r.json?.config ?? {};
+    const want = { enabled: false, max_boxes: 4, max_hourly_usd: 3, idle_stop_minutes: 20, ask_above_usd: 0.5, agents_per_box: 3 };
+    const diff = Object.entries(want).filter(([k, v]) => c[k] !== v).map(([k, v]) => `${k}=${c[k]} (want ${v})`);
+    return { ok: r.code === 0 && !diff.length, detail: r.code ? tail(r) : diff.join(', ') };
+  });
+  await check('R24', 'autopilot set writes [autopilot] in ptxp.toml and status reads it back', async () => {
+    const sets: Array<[string, string]> = [['max-boxes', '2'], ['max-hourly-usd', '1.25'], ['idle-stop-minutes', '45'], ['ask-above-usd', '0'], ['agents-per-box', '1']];
+    for (const [k, v] of sets) { const r = await ptxp(['autopilot', 'set', k, v], o); if (r.code) return { ok: false, detail: `${k}: ${tail(r)}` }; }
+    const c = (await ptxp(['autopilot', 'status', '-o', 'json'], o)).json?.config ?? {};
+    const t = toml();
+    const ok = c.max_boxes === 2 && c.max_hourly_usd === 1.25 && c.idle_stop_minutes === 45 && c.ask_above_usd === 0 && c.agents_per_box === 1 && /^\[autopilot\]/m.test(t);
+    return { ok, detail: ok ? '' : { config: c, toml: t.slice(0, 200) } };
+  });
+  await check('R24', 'autopilot set refuses an unknown key and a bad value (exit 2), the file unchanged', async () => {
+    const before = toml();
+    const a1 = await ptxp(['autopilot', 'set', 'max-cows', '3'], o);
+    const a2 = await ptxp(['autopilot', 'set', 'max-boxes', 'many'], o);
+    const a3 = await ptxp(['autopilot', 'set', 'max-hourly-usd', '-1'], o);
+    return { ok: a1.code === 2 && a2.code === 2 && a3.code === 2 && toml() === before, detail: { codes: [a1.code, a2.code, a3.code] } };
+  });
+  await check('R24', 'autopilot on / off toggle enabled (and record autopilot.decision)', async () => {
+    const on = await ptxp(['autopilot', 'on', '-o', 'json'], o);
+    const off = await ptxp(['autopilot', 'off', '-o', 'json'], o);
+    let ev = '';
+    try { ev = readFileSync(join(h, '.local/state/ptxp/metrics.jsonl'), 'utf8'); } catch { /* none */ }
+    const acts = ev.split('\n').filter((l) => l.includes('"autopilot.decision"')).length;
+    return { ok: on.json?.config?.enabled === true && off.json?.config?.enabled === false && acts >= 2, detail: { on: on.json?.config?.enabled, off: off.json?.config?.enabled, events: acts } };
+  });
+}
+
+// R4: the stale-mount guard. Files uploaded through the API while the box
+// mounts the home (a shell holding the home open, so a plain pull is refused
+// busy); verify sees the mount behind, verify --fix brings it to the head,
+// the box sees every file and its next commit keeps them.
+async function r4FreshGuard(): Promise<void> {
+  const b = await mustBox(BOX);
+  const N = 24;
+  const nonce = randomBytes(3).toString('hex');
+  const dir = `/.pt/e2e-fresh-${nonce}`;
+  const row = (r: Run) => (r.json?.rows ?? []).find((x: any) => x.check === 'Home mounts current');
+  await check('R4', 'verify: "Home mounts current" passes after onboarding', async () => {
+    const r = await ptxp(['verify', BOX, '-o', 'json'], { timeoutMs: 20 * 60_000 });
+    const x = row(r);
+    return { ok: !!x?.ok, detail: x ?? `no row (${tail(r)})` };
+  });
+  // A process with its cwd in the home: the host refuses a pull with volume_busy.
+  await api('POST', `/v1/sandboxes/${b.id}/processes`, { body: { cmd: ['sh', '-c', `cd /home/dev && exec sleep 600`], timeout_ms: 700_000 }, tries: 2 });
+  const t0 = performance.now();
+  for (let i = 0; i < N; i++) {
+    const u = new URL(`${API}/v1/volumes/${HOMEVOL}/files/content`);
+    u.searchParams.set('path', `${dir}/f${i}.txt`); u.searchParams.set('overwrite', 'true');
+    // An overwrite of the same bytes is safe to send again (a 429/5xx is the platform's, not the guard's).
+    for (let t = 0; ; t++) {
+      const res = await fetch(u, { method: 'PUT', headers: { authorization: `Bearer ${OP!.token}`, 'content-type': 'application/octet-stream', 'user-agent': 'ptxp-e2e' }, body: `uploaded ${i} ${nonce}\n` });
+      if (res.ok) break;
+      if ((res.status === 429 || res.status >= 500) && t < 4) { await sleep(1500 * (t + 1)); continue; }
+      throw new Error(`upload ${i}: ${res.status} ${(await res.text()).slice(0, 160)}`);
+    }
+  }
+  const upMs = performance.now() - t0;
+  await check('R4', `verify sees the box's home mount behind the head after ${N} API uploads`, async () => {
+    const r = await ptxp(['verify', BOX, '-o', 'json'], { timeoutMs: 20 * 60_000 });
+    const x = row(r);
+    return { ok: !!x && x.ok === false && /behind the head/.test(String(x.detail)), detail: x ?? `no row (${tail(r)})`, ms: r.ms };
+  });
+  const fixT = performance.now();
+  const fx = await ptxp(['verify', BOX, '--fix', '-o', 'json'], { timeoutMs: 20 * 60_000 });
+  const fixedMs = performance.now() - fixT;
+  await check('R4', 'verify --fix brings the mount to the head (refreshed in place under an open file)', async () => {
+    const x = row(fx);
+    return { ok: !!x?.ok, detail: { row: x, uploads_ms: Math.round(upMs) }, ms: fixedMs };
+  });
+  await check('R4', 'the box sees every uploaded file', async () => {
+    const seen = await until(async () => Number((await sh(b.id, `ls /home/dev${dir} 2>/dev/null | wc -l`, 10_000)).stdout.trim()) === N, 30_000, 1000);
+    const n = (await sh(b.id, `ls /home/dev${dir} 2>/dev/null | wc -l`)).stdout.trim();
+    return { ok: seen !== null, detail: `${n} of ${N}` };
+  });
+  await check('R4', 'the box\'s next commit keeps the uploads (nothing deleted at the head)', async () => {
+    // As root: files uploaded through the API arrive root's until a chown (onboarding's own-home step).
+    const w = await sh(b.id, `echo box ${nonce} > /home/dev${dir}/from-box.txt && sync`);
+    if (w.code) return { ok: false, detail: `the box could not write: ${w.stderr.slice(-160)}` };
+    // The box's write is committed through its mount; then the head is read.
+    const at = await until(async () => {
+      const r: Response = await api('GET', `/v1/volumes/${HOMEVOL}/files/content`, { query: { path: `${dir}/from-box.txt` }, raw: true });
+      return r.ok && (await r.text()).includes(nonce);
+    }, 120_000, 2000);
+    const ls = await api('GET', `/v1/volumes/${HOMEVOL}/files`, { query: { path: dir, limit: 1000 } }).catch(() => null);
+    const names = (ls?.entries ?? []).map((e: any) => String(e.path ?? '').split('/').pop());
+    const up = names.filter((n: string) => /^f\d+\.txt$/.test(n)).length;
+    return { ok: at !== null && up === N, detail: { box_write_at_head: at !== null, uploads_at_head: up } };
+  });
+  await check('R4', 'each repair is a mount.fresh event (busy: pull, then refresh)', async () => {
+    let t = '';
+    try { t = readFileSync(join(FIX!.home, '.local/state/ptxp/metrics.jsonl'), 'utf8'); } catch { /* none */ }
+    const ev = t.split('\n').filter((l) => l.includes('"mount.fresh"')).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const last = ev[ev.length - 1];
+    const repairs = JSON.stringify(last ?? {});
+    return { ok: !!last && last.ok === true && /pull/.test(String(last.attrs?.repairs ?? '')), detail: last ? { repairs: last.attrs?.repairs, after: last.attrs?.after, unseen: last.attrs?.unseen } : 'no mount.fresh event' };
+  });
+  await sh(b.id, `pkill -f 'sleep 600' ; rm -rf /home/dev${dir}`).catch(() => {});
+}
+
+/** Starts a long-lived process on a box (a managed process, so it outlives the exec). */
+async function keepOn(id: string, script: string, ms = 900_000): Promise<void> {
+  await api('POST', `/v1/sandboxes/${id}/processes`, { body: { cmd: ['sh', '-c', script], timeout_ms: ms }, tries: 2 });
+}
+
+// R24 + R25 while `<box>-1` and `<box>-2` run on the home: the autopilot's
+// reading of every box, a scale for agents asked from a box over the link,
+// the question to the person, and the distributed context on each box.
+async function r24Fleet(): Promise<void> {
+  const fx = FIX!;
+  const B1 = `${BOX}-1`, B2 = `${BOX}-2`;
+  const [b0, b1, b2] = await Promise.all([mustBox(BOX), mustBox(B1), mustBox(B2)]);
+  // A coding agent on -1 (a process named claude), nothing on -2.
+  await sh(b1.id, 'cp /bin/sleep /tmp/claude');
+  await keepOn(b1.id, 'exec /tmp/claude 900');
+  await check('R24', 'autopilot status reads every box: the agent on -1, nothing on -2', async () => {
+    let last: any = null;
+    const got = await until(async () => {
+      const r = await ptxp(['autopilot', 'status', '-o', 'json'], { timeoutMs: 90_000 });
+      last = r.json;
+      const v = (n: string) => (r.json?.boxes ?? []).find((x: any) => x.name === n);
+      return v(B1)?.reading?.agents?.claude === 1 && v(B2)?.reading && !Object.keys(v(B2).reading.agents ?? {}).length;
+    }, 120_000, 5000);
+    const brief = (last?.boxes ?? []).map((x: any) => ({ name: x.name, running: x.running, agents: x.reading?.agents, attached: x.reading?.attached }));
+    return { ok: got !== null, detail: brief };
+  });
+  await check('R24', 'a look never stops a box: status "now" never stops main or the box with an agent', async () => {
+    const r = await ptxp(['autopilot', 'status', '-o', 'json'], { timeoutMs: 90_000 });
+    const stops = (r.json?.now ?? []).filter((d: any) => /stop/.test(String(d.action ?? '')) && [BOX, B1].includes(d.box ?? d.name));
+    return { ok: r.code === 0 && !stops.length, detail: { now: r.json?.now } };
+  });
+  // Budget: as many boxes as run now, so only an idle running box can be granted.
+  const set = async (k: string, v: string) => { const r = await ptxp(['autopilot', 'set', k, v], { token: null }); if (r.code) throw new Error(`autopilot set ${k}: ${tail(r)}`); };
+  await set('max-boxes', '3'); await set('ask-above-usd', '0'); await set('max-hourly-usd', '50');
+  const scaleFrom = async (n: number) => {
+    const x = await sh(b0.id, dev(`ptxp scale --for-agent ${n} --reason e2e-${ID} -o json`), 240_000);
+    let j: any = null; try { j = JSON.parse(x.stdout); } catch { /* text */ }
+    return { x, j };
+  };
+  await check('R24', 'ptxp scale --for-agent 2 from the box: over the link, the idle box granted, the second refused by max-boxes', async () => {
+    let r: { x: Exec; j: any } | null = null;
+    // -2 is idle once its boot load has passed (load per CPU < 0.15).
+    const got = await until(async () => { r = await scaleFrom(2); return (r.j?.boxes ?? []).some((x: any) => x.name === B2 && x.how === 'idle' && x.ok); }, 300_000, 15_000);
+    const j = r!?.j;
+    if (got === null && !j) {
+      const d = await sh(b0.id, 'ls -l /tmp/pt-link-1000.sock 2>&1; pgrep -af "ptxp (agent|link)" | head -4; tail -n 6 /tmp/pt-link.log 2>&1');
+      return { ok: false, detail: { err: (r!?.x.stderr ?? '').slice(-200), box: d.stdout.slice(-700), daemon: daemonLog(6) } };
+    }
+    const ok = got !== null && j?.plan?.refused === 1 && /max 3 boxes/.test(String(j?.plan?.why)) && j?.declined === false && !(j?.boxes ?? []).some((x: any) => x.name === B1 || x.name === BOX);
+    return { ok, detail: j ? { boxes: j.boxes?.map((x: any) => `${x.name}:${x.how}:${x.ok}`), refused: j.plan?.refused, why: j.plan?.why, asked: j.plan?.ask } : (r!?.x.stderr ?? '').slice(-200) };
+  });
+  // The question: -2 asleep, a scale would start it; the person says no.
+  await check('R24', 'a scale that adds spend asks the person on the computer; a no grants nothing', async () => {
+    const st = await ptxp(['stop', B2], { timeoutMs: 5 * 60_000 });
+    if (st.code) return { ok: false, detail: `stop ${B2}: ${tail(st)}` };
+    await waitState(b2.id, 'stopped', 180_000).catch(() => null);
+    await set('max-boxes', '4');
+    writeFileSync(join(fx.logs, 'ask-answer'), '1');
+    const { x, j } = await scaleFrom(1);
+    let asks = ''; try { asks = readFileSync(join(fx.logs, 'asks.log'), 'utf8'); } catch { /* none */ }
+    const still = await box(B2);
+    const ok = j?.declined === true && (j?.boxes ?? []).length === 0 && asks.includes(B2) && asks.includes(`e2e-${ID}`) && still?.state !== 'running' && x.code !== 0;
+    return { ok, detail: { declined: j?.declined, asked: asks.trim().split('\n').pop()?.slice(0, 160), b2: still?.state, exit: x.code } };
+  });
+  await check('R24', 'every scale decision is an autopilot.decision event', async () => {
+    let t = ''; try { t = readFileSync(join(fx.home, '.local/state/ptxp/metrics.jsonl'), 'utf8'); } catch { /* none */ }
+    const ev = t.split('\n').filter((l) => l.includes('"autopilot.decision"'));
+    const scale = ev.filter((l) => l.includes('"scale"')).length, grant = ev.filter((l) => l.includes('"grant"')).length;
+    return { ok: scale >= 2 && grant >= 1, detail: { scale, grant } };
+  });
+  await set('max-boxes', '4'); await set('ask-above-usd', '0.5'); await set('max-hourly-usd', '3');
+  // The agent process still runs on -1 (a managed process can be reaped): the context checks need it.
+  const alive = (await sh(b1.id, 'pgrep -x claude >/dev/null && echo up || echo gone')).stdout.trim();
+  if (alive !== 'up') { log(`R25: the agent on ${B1} was ${alive}; started again`); await keepOn(b1.id, 'exec /tmp/claude 900'); }
+  // The distributed context, on the box with the agent and on main.
+  await check('R25', 'context on -1: this box\'s agent, the other boxes on the home, the state model and where work runs', async () => {
+    let t = '';
+    const got = await until(async () => {
+      t = (await sh(b1.id, 'cat /run/pt/context.md', 10_000)).stdout;
+      return /Agents running here: claude 1/.test(t) && t.includes(`\`${BOX}\``);
+    }, 120_000, 5000);
+    const need = ['one distributed computer', '## State: one computer made of volumes', 'the home volume, shared live by every box', '## Every box on this home', '## Where work runs', 'ptxp scale --for-agent N'];
+    const miss = need.filter((n) => !t.includes(n));
+    const why = got === null ? (await sh(b1.id, `pgrep -ax claude; ls -l /proc/$(pgrep -x claude | head -1)/exe 2>&1; pgrep -af 'ptxp agent' | head -2`)).stdout.slice(0, 300) : '';
+    return { ok: got !== null && !miss.length && t.length <= 6000, detail: miss.length ? { missing: miss } : got === null ? { boxes: t.split('## Every box on this home')[1]?.split('\n## ')[0]?.slice(0, 400), procs: why, alive } : { chars: t.length } };
+  });
+  await check('R25', 'context on main lists -1 with its agent (from its report on the home)', async () => {
+    let line = '';
+    const got = await until(async () => {
+      const t = (await sh(b0.id, 'cat /run/pt/context.md', 10_000)).stdout;
+      line = t.split('\n').find((l) => l.includes(`\`${B1}\``)) ?? '';
+      return /claude 1/.test(line);
+    }, 240_000, 5000);
+    return { ok: got !== null, detail: line.slice(0, 200) || 'no line for -1' };
+  });
+  await check('R25', 'box reports on the home hold numbers only (no command line, no secret)', async () => {
+    const x = await sh(b0.id, `cat /home/dev/.pt/boxes/${B1}.json 2>/dev/null`);
+    let j: any = null; try { j = JSON.parse(x.stdout); } catch { /* none */ }
+    const flat = x.stdout;
+    const leaks = [flat.includes('/tmp/claude') && 'a command line', flat.includes(fx.marker) && 'a fake credential', flat.includes(fx.ghToken) && 'the gh token', BIN_TOKEN && flat.includes(BIN_TOKEN) && 'the run key'].filter(Boolean);
+    return { ok: !!j && j.name === B1 && j.agents?.claude === 1 && !leaks.length, detail: leaks.length ? leaks.join(', ') : j ? Object.keys(j).join(',') : 'no report' };
+  });
+  await check('R25', 'no secret reaches any box context', async () => {
+    const all = (await Promise.all([b0, b1].map((b) => sh(b.id, 'cat /run/pt/context.md', 10_000)))).map((x) => x.stdout).join('\n');
+    const leaks = [all.includes(fx.marker) && 'a fake credential', all.includes(fx.ghToken) && 'the gh token', BIN_TOKEN && all.includes(BIN_TOKEN) && 'the run key', OP && all.includes(OP.token) && 'the operator token', /pt_live_[a-z0-9]{8,}/.test(all) && 'a Platinum key'].filter(Boolean);
+    return { ok: !leaks.length && all.length > 0, detail: leaks.join(', ') };
+  });
+  await sh(b1.id, `pkill -x claude; rm -f /tmp/claude`).catch(() => {});
+}
+
 // ── cleanup ──────────────────────────────────────────────────────────────────
 
 async function cleanup(): Promise<void> {
@@ -1901,6 +2174,8 @@ async function main(): Promise<void> {
   const t = performance.now();
   FIX = buildHome(root, ID, { repoUrl: a['repo-url'] ?? undefined });
   const fx = FIX;
+  // The autopilot's question to the person (R24): recorded, answered from a file (default no).
+  writeFileSync(join(fx.bin, 'record-ask'), `#!/bin/sh\nprintf '%s | %s\\n' "$1" "$2" >> ${q(join(fx.logs, 'asks.log'))}\nexit "$(cat ${q(join(fx.logs, 'ask-answer'))} 2>/dev/null || echo 1)"\n`, { mode: 0o755 });
   emit('R0', 'fixture computer generated', true, { kinds: fx.kinds.length, secrets: fx.secretFiles.length, repo: fx.repo?.remote ? 'clone + local state' : 'no remote (offline)', worktree: !!fx.repo?.wt }, performance.now() - t);
   // The fixture must itself be what the checks assume.
   const st = lines(localGit(fx.repo!.path, ['status', '--porcelain', '--untracked-files=all']));
@@ -1922,12 +2197,14 @@ async function main(): Promise<void> {
   if (want('R26') && ready) await r26Plan();
   if (want('R23') && ready) await r23Plan();
   if (want('R25') && ready) await r25SkillLocal();
+  if (want('R25') && ready) await r25SkillAgents();
+  if (want('R24') && ready) await r24AutopilotLocal();
   if (want('R8') && ready) await r8HookReplace();
   if (DRY) { log(`dry run: fixture at ${fx.root}${a.keep ? ' (kept)' : ''}`); return; }
   if (!ready || !(await setupLive())) return;
   if (want('R28')) await r28Usage();
 
-  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16', 'R23', 'R25', 'R26', 'R28', 'R29'];
+  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16', 'R23', 'R24', 'R25', 'R26', 'R28', 'R29'];
   if (!boxReqs.some(want)) return;
   await r1Onboard();
   if (!onboarded) { for (const r of boxReqs.slice(1)) emit(r, 'blocked', false, 'onboarding failed'); return; }
@@ -1949,9 +2226,10 @@ async function main(): Promise<void> {
   await phase(['R9'], r9Visible);
   await phase(['R10', 'R23'], r10Local);
   await phase(['R29'], r29Verify);
+  await phase(['R4'], r4FreshGuard);
   await phase(['R25'], r25SkillBox);
   await phase(['R18', 'R5'], r18Resize);
-  await phase(['R5', 'R19'], r19Scale);
+  await phase(['R5', 'R19', 'R24', 'R25'], r19Scale);
   await phase(['R28'], r28DefaultSize);
   await phase(['R5', 'R4'], r5Fork);
   await phase(['R19'], r19Restore);
