@@ -11,11 +11,14 @@ use super::protocol::{
     parse_heartbeat, ws_config, Request, Response, AGENT_LOG, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_LIMIT_MS, PREVIEW_TOKEN_HEADER, SECRET_HEADER,
     SECRETS_DIR, SECRET_PATH, SECRET_PROTOCOL,
 };
-use super::{clock, policy, tunnel, LinkPolicy};
+use super::gate::{self, Gate, Timing, DEFAULT_EPHEMERAL};
+use super::protocol::{Listener, PortsMsg, MUX_PATH, PORTS_V2};
+use super::table::{self, Holder, Mapping, PortRow, PortsConfig, Proto, Waiting, Warning};
+use super::{clock, holder, mux, policy, probe, tunnel, LinkPolicy};
 use futures_util::{SinkExt, StreamExt};
 use ptxp_api::boxes::{self, BoxState, DevBox};
 use ptxp_api::{CliError, Ctx, Secret};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -364,9 +367,51 @@ pub(crate) enum DialError {
 struct Forward {
     local: u16,
     tasks: Vec<JoinHandle<()>>,
+    since: u64,
+    mapping: Mapping,
+    holder: Option<Holder>,
+    why: Option<String>,
+    protocol: Proto,
+    probes: u8,
+    /// Box ports this HTTP app's pages call.
+    refs: BTreeSet<u16>,
+    /// Which bind this is (a rebind to 1:1 makes a new one).
+    gen: u64,
 }
 
 type PolicyFn = Arc<dyn Fn() -> LinkPolicy + Send + Sync>;
+pub type ConfigFn = Arc<dyn Fn() -> PortsConfig + Send + Sync>;
+/// Mints a private share link for a box port: (port, ttl) → `{url, expires}`.
+pub type ShareFn = Arc<dyn Fn(u16, Duration) -> futures_util::future::BoxFuture<'static, Result<serde_json::Value, String>> + Send + Sync>;
+
+/// A probe that never got an answer is asked again this many times (a dev
+/// server compiling its first page stays silent for a while).
+const PROBES: u8 = 6;
+/// A port announced is not announced again within this long.
+const RENOTIFY: Duration = Duration::from_secs(600);
+
+/// The box's ports as the daemon sees them, beside the forwards.
+#[derive(Default)]
+struct PortsState {
+    latest: BTreeMap<u16, Listener>,
+    eph: Option<(u16, u16)>,
+    gate: Gate,
+    waiting: Vec<Waiting>,
+    ignored: Vec<u16>,
+    remembered: BTreeMap<u16, u16>,
+    notified: HashMap<u16, Instant>,
+    warned: BTreeSet<(u16, u16)>,
+    batch: Vec<u16>,
+    /// Shift notices waiting to go out as one.
+    shifts: Vec<String>,
+    /// The shared ports last sent to the box for relaying (None: not on this connection yet).
+    relayed: Option<Vec<u16>>,
+    wake_at: Option<Instant>,
+}
+
+fn proc_label(l: &Listener) -> Option<String> {
+    l.cmd.clone().or_else(|| l.name.clone())
+}
 
 /// One link to one box, without the API: tests run it against a local agent.
 pub(crate) struct Session {
@@ -389,6 +434,23 @@ pub(crate) struct Session {
     metrics: OnceLock<Metrics>,
     /// Where the forwarded ports are written for `ptxp status` (the daemon's only).
     pub ports_file: OnceLock<PathBuf>,
+    /// The table (`link-<box>.json`): what `ptxp ports` reads (the daemon's only).
+    pub state_file: OnceLock<PathBuf>,
+    ports: Mutex<PortsState>,
+    /// One evaluation of the port list at a time.
+    eval: tokio::sync::Mutex<()>,
+    timing: Mutex<Timing>,
+    config: Mutex<ConfigFn>,
+    gens: std::sync::atomic::AtomicU64,
+    /// The current `/ports` connection's queue: the table goes to the box on it.
+    ports_out: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    /// Pre-warmed `/mux` connections (mux.rs); none open: `/tcp` per connection.
+    mux: [Mutex<Option<Arc<mux::Conn>>>; mux::POOL],
+    pub mux_on: std::sync::atomic::AtomicBool,
+    /// Check shifted ports now (`ptxp ports --take`).
+    pub recheck: Arc<tokio::sync::Notify>,
+    /// `ptxp local share` from the box (the daemon's: it holds the login).
+    pub sharer: OnceLock<ShareFn>,
 }
 
 /// The API client's recorder and the box an event is about.
@@ -441,7 +503,43 @@ impl Session {
             ports_live: Default::default(),
             metrics: OnceLock::new(),
             ports_file: OnceLock::new(),
+            state_file: OnceLock::new(),
+            ports: Mutex::default(),
+            eval: tokio::sync::Mutex::new(()),
+            timing: Mutex::new(Timing::default()),
+            config: Mutex::new(Arc::new(PortsConfig::default)),
+            gens: Default::default(),
+            ports_out: Mutex::default(),
+            mux: std::array::from_fn(|_| Mutex::new(None)),
+            mux_on: std::sync::atomic::AtomicBool::new(std::env::var("PT_LINK_MUX").map_or(true, |v| v != "0")),
+            recheck: Arc::new(tokio::sync::Notify::new()),
+            sharer: OnceLock::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_timing(&self, t: Timing) {
+        *self.timing.lock().unwrap() = t;
+    }
+
+    pub fn set_config(&self, f: ConfigFn) {
+        *self.config.lock().unwrap() = f;
+    }
+
+    fn cfg(&self) -> PortsConfig {
+        let f = self.config.lock().unwrap().clone();
+        f()
+    }
+
+    /// Shifted ports remembered from an earlier run (the table file's).
+    pub fn remember(&self, m: BTreeMap<u16, u16>) {
+        self.ports.lock().unwrap().remembered = m;
+    }
+
+    /// A `/mux` connection is open.
+    #[cfg(test)]
+    pub fn mux_up(&self) -> bool {
+        mux::pick(&self.mux).is_some()
     }
 
     fn record(&self, mut span: ptxp_api::metrics::Span, ok: bool, error: Option<&str>) {
@@ -506,9 +604,51 @@ impl Session {
         }
     }
 
-    /// `/ports` and `/link`, each reconnecting on its own.
+    /// `/ports` and `/link`, each reconnecting on its own, the `/mux`
+    /// pool, and the check that moves shifted ports to 1:1 once they can.
     pub fn spawn_channels(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
-        ["/ports", "/link"].into_iter().map(|p| tokio::spawn(self.clone().channel(p))).collect()
+        let mut v: Vec<JoinHandle<()>> = ["/ports", "/link"].into_iter().map(|p| tokio::spawn(self.clone().channel(p))).collect();
+        for i in 0..mux::POOL {
+            v.push(tokio::spawn(self.clone().mux_slot(i)));
+        }
+        v.push(tokio::spawn(self.clone().rechecker()));
+        v
+    }
+
+    /// Keep `/mux` connection `i` open: dialled as soon as there is a
+    /// transport, redialled when it drops or stalls.
+    async fn mux_slot(self: Arc<Self>, i: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut fails = 0u32;
+        loop {
+            if !self.mux_on.load(Relaxed) {
+                return;
+            }
+            let t = self.current().await;
+            match self.dial(&t, MUX_PATH).await {
+                Ok(ws) => {
+                    let t0 = Instant::now();
+                    if i == 0 {
+                        log("/mux connected");
+                    }
+                    let live = self.live;
+                    let why = mux::drive(ws, &self.mux[i], live.ping.min(Duration::from_secs(5)), live.idle.min(Duration::from_secs(15)), live.heartbeat).await;
+                    log(&format!("/mux {i} disconnected: {why}"));
+                    fails = if t0.elapsed() > Duration::from_secs(10) { 0 } else { fails + 1 };
+                    tokio::time::sleep(backoff(fails, 200, Duration::from_secs(5))).await;
+                }
+                Err(DialError::Refused(404)) => {
+                    if i == 0 {
+                        log("the box's agent has no /mux (an older ptxp there): one tunnel per connection");
+                    }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                Err(DialError::Refused(_)) | Err(DialError::Other(_)) => {
+                    fails += 1;
+                    tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -520,12 +660,15 @@ impl Session {
         let mut fails = 0u32;
         loop {
             let t = self.current().await;
-            match self.dial(&t, path).await {
+            let at = if path == "/ports" { PORTS_V2 } else { path };
+            match self.dial(&t, at).await {
                 Ok(ws) => {
                     log(&format!("{path} connected"));
                     let (why, answered) = self.drive(path, ws).await;
                     if path == "/ports" {
                         self.ports_live.store(false, std::sync::atomic::Ordering::Relaxed);
+                        *self.ports_out.lock().unwrap() = None;
+                        self.publish();
                     }
                     log(&format!("{path} disconnected: {why}"));
                     if answered {
@@ -580,6 +723,11 @@ impl Session {
         use std::sync::atomic::Ordering::Relaxed;
         let mut last = Instant::now();
         let mut beat = self.beating.load(Relaxed).then_some(last);
+        if path == "/ports" {
+            *self.ports_out.lock().unwrap() = Some(out.clone());
+            self.ports.lock().unwrap().relayed = None;
+            self.send_relays();
+        }
         loop {
             tokio::select! {
                 m = rx.next() => {
@@ -601,8 +749,8 @@ impl Session {
                         self.beating.store(true, Relaxed);
                         self.saw_boot(boot);
                     } else if path == "/ports" {
-                        if let Ok(ports) = serde_json::from_str::<Vec<u16>>(&text) {
-                            self.on_ports(ports).await;
+                        if let Some(m) = PortsMsg::parse(&text) {
+                            self.on_msg(m).await;
                             self.ports_live.store(true, Relaxed);
                         }
                     } else {
@@ -644,9 +792,32 @@ impl Session {
 
     fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>) {
         let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
-        let label = self.label.clone();
+        let (sharer, label, notify, recheck) = (self.sharer.get().cloned(), self.label.clone(), self.notify, self.recheck.clone());
         tokio::spawn(async move {
             let res = match serde_json::from_str::<Request>(&text) {
+                // A share link is minted here, with this computer's login; a
+                // box asks for a private one only, and the user is told.
+                Ok(q) if q.op == super::Op::Share => {
+                    let port = q.args.get("port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+                    let ttl = q.args.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(86_400).clamp(60, 7 * 86_400);
+                    match sharer {
+                        None => Response::err(q.id, "this computer's link cannot make share links: update ptxp here"),
+                        Some(_) if q.args.get("public").and_then(|v| v.as_bool()) == Some(true) => {
+                            Response::err(q.id, "a box cannot make a public link: run `ptxp share <port> --public` on your computer")
+                        }
+                        Some(f) => match f(port, Duration::from_secs(ttl)).await {
+                            Ok(v) => {
+                                // The box relays the port if its server is on loopback only.
+                                recheck.notify_one();
+                                if notify {
+                                    answer::notify(&format!("Platinum · {label}"), &format!("the box made a private share link for its port {port}"));
+                                }
+                                Response::ok(q.id, v)
+                            }
+                            Err(e) => Response::err(q.id, e),
+                        },
+                    }
+                }
                 // Boxes for a box's agents: the binary's autopilot decides (budget, ask).
                 Ok(q) if q.op == super::Op::Scale => match super::scale::answer(&label, &q.args).await {
                     Ok(v) => Response::ok(q.id, v),
@@ -668,42 +839,447 @@ impl Session {
         });
     }
 
-    /// Bind what is new, unbind what closed, one notification for the batch.
-    pub async fn on_ports(self: &Arc<Self>, want: Vec<u16>) {
-        let want: std::collections::BTreeSet<u16> = want.into_iter().filter(|p| !super::protocol::not_forwarded(*p)).collect();
-        let (new, gone): (Vec<u16>, Vec<u16>) = {
-            let f = self.forwards.lock().unwrap();
-            (want.iter().filter(|p| !f.contains_key(p)).copied().collect(), f.keys().filter(|p| !want.contains(p)).copied().collect())
+    /// A new list from the box: forward and drop through the gate.
+    pub async fn on_msg(self: &Arc<Self>, m: PortsMsg) {
+        {
+            let mut st = self.ports.lock().unwrap();
+            st.latest = m.ports.into_iter().map(|l| (l.port, l)).collect();
+            if m.eph.is_some() {
+                st.eph = m.eph;
+            }
+        }
+        self.evaluate().await;
+    }
+
+    /// Bind what the gate lets through, unbind what closed, then say so.
+    pub(crate) async fn evaluate(self: &Arc<Self>) {
+        let _g = self.eval.lock().await;
+        let cfg = self.cfg();
+        let t = *self.timing.lock().unwrap();
+        let now = Instant::now();
+        let step = {
+            let fwd: BTreeSet<u16> = self.forwards.lock().unwrap().keys().copied().collect();
+            let mut st = self.ports.lock().unwrap();
+            let listening: BTreeSet<u16> = st.latest.values().filter(|l| !super::protocol::not_forwarded(l.port) && !l.platform).map(|l| l.port).collect();
+            let eph = st.eph.unwrap_or(DEFAULT_EPHEMERAL);
+            let step = st.gate.step(now, &listening, &fwd, eph, &cfg, &t);
+            st.waiting = step
+                .waiting
+                .iter()
+                .map(|(p, left, h)| Waiting { box_port: *p, why: gate::waiting_why(*left, *h), process: st.latest.get(p).and_then(proc_label) })
+                .collect();
+            st.ignored = step.ignored.clone();
+            step
         };
-        for p in gone {
-            if let Some(f) = self.forwards.lock().unwrap().remove(&p) {
+        for p in &step.drop {
+            if let Some(f) = self.forwards.lock().unwrap().remove(p) {
                 f.tasks.iter().for_each(JoinHandle::abort);
                 log(&format!("stopped forwarding box port {p}"));
             }
         }
-        let mut ready = Vec::new();
-        for p in new {
-            // From the box's port list arriving to bound here (the box polls
-            // its listeners every PORTS_POLL_MS on top of this).
-            let mut span = ptxp_api::metrics::Span::start("port.forward");
-            span.attr("port", p);
-            let Some((local, listeners)) = bind_local(p).await else {
-                log(&format!("box port {p}: no free port here from {p} to {}", p.saturating_add(PORT_TRIES - 1)));
-                self.record(span, false, Some("no_free_port"));
+        for p in &step.forward {
+            self.forward(*p, &cfg).await;
+        }
+        if let Some(at) = step.next {
+            self.wake(at);
+        }
+        self.publish();
+    }
+
+    /// Evaluate again at `at` (a hold or a grace ends), once.
+    fn wake(self: &Arc<Self>, at: Instant) {
+        {
+            let mut st = self.ports.lock().unwrap();
+            if st.wake_at.is_some_and(|w| w <= at && w > Instant::now()) {
+                return;
+            }
+            st.wake_at = Some(at);
+        }
+        let s = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at.into()).await;
+            {
+                let mut st = s.ports.lock().unwrap();
+                if st.wake_at == Some(at) {
+                    st.wake_at = None;
+                }
+            }
+            s.evaluate().await;
+        });
+    }
+
+    /// Where box port `p` goes here: its pin, else the same number, else the
+    /// port it got last time, else the next free one (remembered).
+    async fn choose_local(&self, p: u16, cfg: &PortsConfig) -> Option<(u16, Vec<TcpListener>, Mapping)> {
+        if let Some(&pin) = cfg.pins.get(&p) {
+            if let Some(ls) = bind_at(pin).await {
+                return Some((pin, ls, Mapping::Pinned));
+            }
+            log(&format!("box port {p}: its pinned port {pin} is busy here"));
+        }
+        if let Some(ls) = bind_at(p).await {
+            return Some((p, ls, Mapping::Same));
+        }
+        let (mine, others) = {
+            let st = self.ports.lock().unwrap();
+            let mut others: BTreeSet<u16> = self.forwards.lock().unwrap().values().map(|f| f.local).collect();
+            others.extend(st.remembered.iter().filter(|(b, _)| **b != p).map(|(_, l)| *l));
+            others.extend(cfg.pins.iter().filter(|(b, _)| **b != p).map(|(_, l)| *l));
+            (st.remembered.get(&p).copied(), others)
+        };
+        if let Some(r) = mine.filter(|r| !others.contains(r)) {
+            if let Some(ls) = bind_at(r).await {
+                return Some((r, ls, Mapping::Shifted));
+            }
+        }
+        for i in 1..PORT_TRIES {
+            let Some(q) = p.checked_add(i) else { break };
+            if others.contains(&q) {
                 continue;
+            }
+            if let Some(ls) = bind_at(q).await {
+                self.ports.lock().unwrap().remembered.insert(p, q);
+                return Some((q, ls, Mapping::Shifted));
+            }
+        }
+        None
+    }
+
+    async fn forward(self: &Arc<Self>, p: u16, cfg: &PortsConfig) {
+        // From the box's port list arriving to bound here (the box polls
+        // its listeners every PORTS_POLL_MS on top of this).
+        let mut span = ptxp_api::metrics::Span::start("port.forward");
+        span.attr("port", p);
+        let Some((local, listeners, mapping)) = self.choose_local(p, cfg).await else {
+            log(&format!("box port {p}: no free port here from {p} to {}", p.saturating_add(PORT_TRIES - 1)));
+            self.record(span, false, Some("no_free_port"));
+            return;
+        };
+        span.attr("remapped", local != p);
+        self.record(span, true, None);
+        let tasks = listeners.into_iter().map(|l| tokio::spawn(self.clone().accept(l, p))).collect();
+        let gen = self.gens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let process = self.ports.lock().unwrap().latest.get(&p).and_then(proc_label).unwrap_or_default();
+        let protocol = if probe::known_tcp(&process) { Proto::Tcp } else { Proto::Unknown };
+        let why = (mapping == Mapping::Pinned).then(|| "pinned in ptxp.toml".to_string());
+        self.forwards.lock().unwrap().insert(p, Forward { local, tasks, since: table::now_secs(), mapping, holder: None, why, protocol, probes: 0, refs: BTreeSet::new(), gen });
+        log(&match mapping {
+            Mapping::Same => format!("forwarding localhost:{local}"),
+            Mapping::Shifted => format!("forwarding localhost:{local} (box port {p}; {p} is busy here)"),
+            Mapping::Pinned => format!("forwarding localhost:{local} (box port {p}, pinned)"),
+        });
+        tokio::spawn(self.clone().after_bind(p, gen));
+    }
+
+    /// (local, mapping, protocol) of box port `p`'s forward, while it is bind `gen`.
+    fn fwd(&self, p: u16, gen: u64) -> Option<(u16, Mapping, Proto)> {
+        self.forwards.lock().unwrap().get(&p).filter(|f| f.gen == gen).map(|f| (f.local, f.mapping, f.protocol))
+    }
+
+    fn update(&self, p: u16, gen: u64, f: impl FnOnce(&mut Forward)) -> bool {
+        match self.forwards.lock().unwrap().get_mut(&p).filter(|x| x.gen == gen) {
+            Some(x) => {
+                f(x);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Who holds the number here (shifted), then what the port speaks.
+    async fn after_bind(self: Arc<Self>, p: u16, gen: u64) {
+        let Some((_, mapping, proto)) = self.fwd(p, gen) else { return };
+        if mapping == Mapping::Shifted {
+            let h = tokio::task::spawn_blocking(move || holder::holder(p)).await.ok().flatten();
+            let why = holder::why_busy(p, h.as_ref());
+            let local = self.fwd(p, gen).map(|x| x.0).unwrap_or(0);
+            let who = h.as_ref().map(|h| format!("this computer's {} has {p}", h.describe())).unwrap_or_else(|| format!("{p} is taken here"));
+            self.shift_notice(format!("box :{p} → localhost:{local} ({who})"));
+            if self.update(p, gen, |f| {
+                f.holder = h;
+                f.why = Some(why);
+            }) {
+                self.check_warnings();
+                self.publish();
+            }
+        }
+        if proto == Proto::Unknown {
+            self.probe(p, gen).await;
+        } else if proto == Proto::Tcp && self.cfg().notify == table::NotifyMode::All {
+            self.announce(p);
+        }
+    }
+
+    /// Ask the port whether it speaks HTTP; an HTTP app is announced and its
+    /// pages scanned for the other box ports they call.
+    async fn probe(self: &Arc<Self>, p: u16, gen: u64) {
+        let Some((local, _, _)) = self.fwd(p, gen) else { return };
+        let proto = probe::http(local, Duration::from_secs(4)).await;
+        if !self.update(p, gen, |f| {
+            f.protocol = proto;
+            f.probes += 1;
+        }) {
+            return;
+        }
+        self.publish();
+        match proto {
+            Proto::Http => {
+                self.announce(p);
+                let refs = probe::app_refs(local).await;
+                if !refs.is_empty() && self.update(p, gen, |f| f.refs = refs) {
+                    self.check_warnings();
+                    self.publish();
+                }
+            }
+            Proto::Tcp if self.cfg().notify == table::NotifyMode::All => self.announce(p),
+            _ => {}
+        }
+    }
+
+    /// A port that is not 1:1 is said clearly, several at once as one notification.
+    fn shift_notice(self: &Arc<Self>, text: String) {
+        if !self.notify || self.cfg().notify == table::NotifyMode::None {
+            return;
+        }
+        let first = {
+            let mut st = self.ports.lock().unwrap();
+            st.shifts.push(text);
+            st.shifts.len() == 1
+        };
+        if first {
+            let s = self.clone();
+            let wait = self.timing.lock().unwrap().notify_batch;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let all = std::mem::take(&mut s.ports.lock().unwrap().shifts);
+                if !all.is_empty() {
+                    answer::notify_open(&format!("Platinum · {}: ports shifted", s.label), &all.join("; "), None);
+                }
+            });
+        }
+    }
+
+    /// One notification per newly reachable port, several within the batch
+    /// window as one (`localhost:3000, :8008 ready`); never an ephemeral
+    /// port, never the same one twice within ten minutes.
+    fn announce(self: &Arc<Self>, p: u16) {
+        if !self.notify || self.cfg().notify == table::NotifyMode::None {
+            return;
+        }
+        let first = {
+            let mut st = self.ports.lock().unwrap();
+            let eph = st.eph.unwrap_or(DEFAULT_EPHEMERAL);
+            if gate::in_range(p, eph) && !gate::DEV_PORTS.contains(&p) && !self.cfg().pins.contains_key(&p) {
+                return;
+            }
+            if st.notified.get(&p).is_some_and(|t| t.elapsed() < RENOTIFY) {
+                return;
+            }
+            st.notified.insert(p, Instant::now());
+            st.batch.push(p);
+            st.batch.len() == 1
+        };
+        if first {
+            let s = self.clone();
+            let wait = self.timing.lock().unwrap().notify_batch;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                s.flush_notes();
+            });
+        }
+    }
+
+    fn flush_notes(&self) {
+        let ports = std::mem::take(&mut self.ports.lock().unwrap().batch);
+        let rows: Vec<(u16, u16, bool)> = {
+            let f = self.forwards.lock().unwrap();
+            ports.iter().filter_map(|p| f.get(p).map(|x| (*p, x.local, x.protocol == Proto::Http))).collect()
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let parts: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (b, l, _))| {
+                let at = if i == 0 { format!("localhost:{l}") } else { format!(":{l}") };
+                if b == l { at } else { format!("{at} (box {b})") }
+            })
+            .collect();
+        let url = rows.iter().find(|r| r.2).map(|(_, l, _)| format!("http://localhost:{l}"));
+        answer::notify_open(&format!("Platinum · {}", self.label), &format!("{} ready", parts.join(", ")), url.as_deref());
+    }
+
+    /// The warnings now: an HTTP app whose pages call a box port that is
+    /// not 1:1 here (the browser reaches this computer's own server there).
+    fn warnings(&self) -> Vec<Warning> {
+        let f = self.forwards.lock().unwrap();
+        let mut out = Vec::new();
+        for (app, a) in f.iter().filter(|(_, a)| a.protocol == Proto::Http) {
+            for r in &a.refs {
+                let Some(x) = f.get(r).filter(|x| x.local != *r) else { continue };
+                let who = x.holder.as_ref().map(|h| format!("this computer's own {}", h.describe())).unwrap_or_else(|| "another process here".into());
+                let stop = x.holder.as_ref().and_then(|h| h.stop.clone()).map(|c| format!(" (`{c}`)")).unwrap_or_default();
+                out.push(Warning {
+                    app: *app,
+                    port: *r,
+                    text: format!(
+                        "your browser's app on :{} uses :{r}, but {who} has it (the box's {r} is on :{}): stop it{stop} and ptxp maps it 1:1",
+                        a.local, x.local
+                    ),
+                });
+            }
+        }
+        out
+    }
+
+    /// A warning not seen before is a notification too.
+    fn check_warnings(&self) {
+        let ws = self.warnings();
+        let new: Vec<Warning> = {
+            let mut st = self.ports.lock().unwrap();
+            ws.into_iter().filter(|w| st.warned.insert((w.app, w.port))).collect()
+        };
+        for w in new {
+            log(&w.text);
+            if self.notify && self.cfg().notify != table::NotifyMode::None {
+                answer::notify_open(&format!("Platinum · {}: port {} is not the box's", self.label, w.port), &w.text, None);
+            }
+        }
+    }
+
+    /// Every `recheck` (or at once when asked): a shifted port whose own
+    /// number came free here moves to it (the new listeners up before the
+    /// old ones go), and a probe that got no answer is tried again.
+    async fn rechecker(self: Arc<Self>) {
+        loop {
+            let every = self.timing.lock().unwrap().recheck;
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = self.recheck.notified() => {}
+            }
+            let cfg = self.cfg();
+            type Shifted = Vec<(u16, u64, u16)>;
+            let (shifted, unknown): (Shifted, Vec<(u16, u64)>) = {
+                let f = self.forwards.lock().unwrap();
+                (
+                    f.iter().filter(|(_, x)| x.mapping == Mapping::Shifted).map(|(p, x)| (*p, x.gen, x.local)).collect(),
+                    f.iter().filter(|(_, x)| x.protocol == Proto::Unknown && x.probes > 0 && x.probes < PROBES).map(|(p, x)| (*p, x.gen)).collect(),
+                )
             };
-            span.attr("remapped", local != p);
-            self.record(span, true, None);
-            let tasks = listeners.into_iter().map(|l| tokio::spawn(self.clone().accept(l, p))).collect();
-            self.forwards.lock().unwrap().insert(p, Forward { local, tasks });
-            let s = if local == p { format!("localhost:{local}") } else { format!("localhost:{local} (box port {p}; {p} is busy here)") };
-            log(&format!("forwarding {s}"));
-            ready.push(s);
+            let mut changed = false;
+            for (p, gen, was) in shifted {
+                let (target, mapping) = match cfg.pins.get(&p) {
+                    Some(pin) => (*pin, Mapping::Pinned),
+                    None => (p, Mapping::Same),
+                };
+                if target == was {
+                    continue;
+                }
+                let Some(ls) = bind_at(target).await else { continue };
+                let mut tasks: Vec<JoinHandle<()>> = ls.into_iter().map(|l| tokio::spawn(self.clone().accept(l, p))).collect();
+                let mut old = Vec::new();
+                let swapped = self.update(p, gen, |f| {
+                    old = std::mem::replace(&mut f.tasks, std::mem::take(&mut tasks));
+                    f.local = target;
+                    f.mapping = mapping;
+                    f.holder = None;
+                    f.why = None;
+                });
+                if swapped {
+                    old.iter().for_each(JoinHandle::abort);
+                    log(&format!("box port {p} is on localhost:{target} now ({target} came free here; it was on localhost:{was})"));
+                    if self.notify && cfg.notify != table::NotifyMode::None {
+                        answer::notify_open(&format!("Platinum · {}", self.label), &format!("box :{p} now at localhost:{target}"), None);
+                    }
+                    self.ports.lock().unwrap().warned.retain(|(_, r)| *r != p);
+                    changed = true;
+                } else {
+                    tasks.iter().for_each(JoinHandle::abort);
+                }
+            }
+            for (p, gen) in unknown {
+                let s = self.clone();
+                tokio::spawn(async move { s.probe(p, gen).await });
+            }
+            self.send_relays();
+            if changed {
+                self.publish();
+            }
+        }
+    }
+
+    /// The table as it is now.
+    pub fn table(&self) -> table::Table {
+        let warnings = self.warnings();
+        let st = self.ports.lock().unwrap();
+        let ports = self
+            .forwards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(b, f)| {
+                let l = st.latest.get(b);
+                PortRow {
+                    box_port: *b,
+                    local_port: f.local,
+                    mapping: f.mapping,
+                    address: format!("localhost:{}", f.local),
+                    url: (f.protocol == Proto::Http).then(|| format!("http://localhost:{}", f.local)),
+                    protocol: f.protocol,
+                    process: l.and_then(proc_label),
+                    pid: l.and_then(|l| l.pid),
+                    holder: f.holder.clone(),
+                    why: f.why.clone(),
+                    since: f.since,
+                }
+            })
+            .collect();
+        table::Table {
+            box_name: self.label.clone(),
+            running: true,
+            connected: self.ports_out.lock().unwrap().is_some(),
+            computer: Some(ptxp_api::util::hostname()),
+            updated: table::now_secs(),
+            ports,
+            waiting: st.waiting.clone(),
+            ignored: st.ignored.clone(),
+            warnings,
+            remembered: st.remembered.clone(),
+            shares: if self.state_file.get().is_some() { super::share::for_box(&self.label).into_iter().map(|(p, s)| (p, s.url)).collect() } else { BTreeMap::new() },
+        }
+    }
+
+    /// The ports shared from this computer, to the box when they changed.
+    fn send_relays(&self) {
+        if self.state_file.get().is_none() {
+            return;
+        }
+        let want: Vec<u16> = super::share::for_box(&self.label).into_keys().collect();
+        let mut st = self.ports.lock().unwrap();
+        if st.relayed.as_ref() == Some(&want) {
+            return;
+        }
+        if let Some(out) = self.ports_out.lock().unwrap().as_ref() {
+            if let Ok(s) = serde_json::to_string(&super::protocol::Relay { relay: want.clone() }) {
+                if out.send(Message::Text(s.into())).is_ok() {
+                    st.relayed = Some(want);
+                }
+            }
+        }
+    }
+
+    /// The table to its file, the legacy ports file, and the box.
+    pub(crate) fn publish(&self) {
+        let t = self.table();
+        if let Some(p) = self.state_file.get() {
+            let _ = table::write(p, &t);
         }
         self.write_ports();
-        if self.notify && !ready.is_empty() {
-            let body = if ready.len() == 1 { format!("{} is ready", ready[0]) } else { format!("{} are ready", ready.join(", ")) };
-            answer::notify(&format!("Platinum · {}", self.label), &body);
+        if let Some(out) = self.ports_out.lock().unwrap().as_ref() {
+            if let Ok(s) = serde_json::to_string(&super::protocol::Forwarded { forwarded: t }) {
+                let _ = out.send(Message::Text(s.into()));
+            }
         }
     }
 
@@ -726,6 +1302,11 @@ impl Session {
     /// Bytes read before the WebSocket opens wait in the socket: nothing is lost.
     /// A connection that could not reach the box says why in the log.
     async fn tunnel(self: Arc<Self>, sock: TcpStream, box_port: u16, peer: SocketAddr) {
+        if self.mux_on.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(c) = mux::pick(&self.mux) {
+                return c.carry(box_port, sock).await;
+            }
+        }
         let t0 = Instant::now();
         let Ok(t) = tokio::time::timeout(Duration::from_secs(30), self.current()).await else {
             log(&format!("box port {box_port}: a connection from {peer} dropped: no link for 30 s"));
@@ -750,7 +1331,7 @@ impl Session {
         for (_, f) in std::mem::take(&mut *self.forwards.lock().unwrap()) {
             f.tasks.iter().for_each(JoinHandle::abort);
         }
-        self.write_ports();
+        self.publish();
     }
 
     /// `{"<box port>": <local port>}`, replaced whole.
@@ -784,19 +1365,27 @@ async fn busy(port: u16) -> bool {
     false
 }
 
+/// `p` here on 127.0.0.1 and ::1 when free on both. No IPv6 loopback: 127.0.0.1 alone.
+pub(crate) async fn bind_at(p: u16) -> Option<Vec<TcpListener>> {
+    if p == 0 || busy(p).await {
+        return None;
+    }
+    let v4 = listen(SocketAddr::from((Ipv4Addr::LOCALHOST, p))).ok()?;
+    match listen(SocketAddr::from((Ipv6Addr::LOCALHOST, p))) {
+        Ok(v6) => Some(vec![v4, v6]),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
+        Err(_) => Some(vec![v4]),
+    }
+}
+
 /// The box's port here on 127.0.0.1 and ::1, the same port when free, else
-/// the next one free on both (20 tries). No IPv6 loopback: 127.0.0.1 alone.
+/// the next one free on both (20 tries).
+#[cfg(test)]
 pub(crate) async fn bind_local(box_port: u16) -> Option<(u16, Vec<TcpListener>)> {
     for i in 0..PORT_TRIES {
         let Some(p) = box_port.checked_add(i) else { break };
-        if busy(p).await {
-            continue;
-        }
-        let Ok(v4) = listen(SocketAddr::from((Ipv4Addr::LOCALHOST, p))) else { continue };
-        match listen(SocketAddr::from((Ipv6Addr::LOCALHOST, p))) {
-            Ok(v6) => return Some((p, vec![v4, v6])),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
-            Err(_) => return Some((p, vec![v4])),
+        if let Some(ls) = bind_at(p).await {
+            return Some((p, ls));
         }
     }
     None
@@ -827,6 +1416,26 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
     let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
     let _ = s.ports_file.set(ptxp_api::paths::link_ports(&b.name));
+    let tpath = table::path(&b.name);
+    // The shifted ports of the last run: the same box port lands on the same one.
+    if let Some(old) = std::fs::read(&tpath).ok().and_then(|x| serde_json::from_slice::<table::Table>(&x).ok()) {
+        s.remember(old.remembered);
+    }
+    let _ = s.state_file.set(tpath);
+    s.set_config(Arc::new(table::read_config));
+    {
+        let (c, name) = (ctx.clone(), b.name.clone());
+        let f: ShareFn = Arc::new(move |port, ttl| {
+            let (c, name) = (c.clone(), name.clone());
+            Box::pin(async move {
+                let b = boxes::must(&c, Some(&name)).await.map_err(|e| e.to_string())?;
+                let sh = super::share::share(&c, &b, port, false, ttl).await.map_err(|e| format!("{e:#}"))?;
+                Ok(serde_json::json!({ "url": sh.url, "expires": sh.expires, "public": false }))
+            })
+        });
+        let _ = s.sharer.set(f);
+    }
+    s.publish();
     log(&format!("link to {} ({})", b.name, b.id));
     let mut channels = s.spawn_channels();
     // Terminals over the link (term.rs); attach uses the platform's without it.

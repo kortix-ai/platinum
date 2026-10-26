@@ -184,9 +184,28 @@ export async function forkBox(b: Box, name: string, onStep: (s: string) => void)
 // What listens on a box, read over exec from /proc/net/tcp{,6} — the same source
 // the link agent reads, so this list is what `ptxp link` forwards. Ports below 1024
 // and the link agent's own 47000 are not the user's app.
-export const PORTS_CMD = 'cat /proc/net/tcp /proc/net/tcp6 2>/dev/null';
-export type Port = { port: number; proc?: string; loopback: boolean };
-export function parsePorts(out: string): Port[] {
+// After the marker: the linked computer's table as the box's link agent holds it
+// (`ptxp local ports -o json`), so the panel says where each port is on that computer.
+export const PORTS_MARK = '@@ptxp-local-ports';
+export const PORTS_CMD = `cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; echo ${PORTS_MARK}; timeout 3 /usr/local/bin/ptxp local ports -o json 2>/dev/null`;
+/** Where the linked computer reaches a box port: `localhost:5433`, shifted when the number was taken there. */
+export type Here = { local: number; url?: string; shifted: boolean; why?: string; computer?: string };
+export type Port = { port: number; proc?: string; loopback: boolean; here?: Here };
+/** Box port → where the linked computer has it, from `ptxp local ports -o json`. */
+export function parseHere(json: string): Map<number, Here & { process?: string }> {
+  const out = new Map<number, Here & { process?: string }>();
+  let v: any;
+  try { v = JSON.parse(json); } catch { return out; }
+  const t = v?.computers?.[0];
+  for (const r of t?.ports ?? []) {
+    if (typeof r?.box_port !== 'number' || typeof r?.local_port !== 'number') continue;
+    out.set(r.box_port, { local: r.local_port, url: r.url || undefined, shifted: r.local_port !== r.box_port, why: r.why || undefined, computer: t.computer || undefined, process: r.process || undefined });
+  }
+  return out;
+}
+export function parsePorts(all: string): Port[] {
+  const [out, rest] = all.split(PORTS_MARK);
+  const here = parseHere((rest ?? '').trim());
   const by = new Map<number, Port>();
   const add = (port: number, addr: string, proc?: string) => {
     if (!(port >= 1024 && port < 65536) || port === LINK_PORT) return;
@@ -209,6 +228,10 @@ export function parsePorts(out: string): Port[] {
       const proc = /users:\(\("([^"]+)"/.exec(line)?.[1];
       add(parseInt(local.slice(i + 1), 10), local.slice(0, i), proc);
     }
+  }
+  for (const p of by.values()) {
+    const h = here.get(p.port);
+    if (h) { p.here = { local: h.local, url: h.url, shifted: h.shifted, why: h.why, computer: h.computer }; p.proc = p.proc || h.process; }
   }
   return [...by.values()].sort((a, b) => a.port - b.port);
 }

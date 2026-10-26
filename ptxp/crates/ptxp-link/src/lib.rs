@@ -7,6 +7,7 @@
 //!   /ports        the box's listening ports, pushed when they change
 //!   /link         the box → computer request channel (the newest wins)
 //!   /pty          a terminal on a second route beside the platform's (term.rs)
+//!   /mux          every forwarded connection over one WebSocket (mux.rs)
 //! and a unix socket on the box for `ptxp local …`, whose requests go out over
 //! /link and come back with this computer's answer, within [`LinkPolicy`].
 //!
@@ -21,12 +22,18 @@ pub mod agent;
 pub mod agent_context;
 pub mod answer;
 pub mod daemon;
+pub mod gate;
+pub mod holder;
 pub mod local;
+pub mod mux;
 pub mod policy;
 pub mod ports;
-pub mod protocol;
+pub mod probe;
 pub mod scale;
+pub mod protocol;
 mod pty;
+pub mod share;
+pub mod table;
 pub mod term;
 mod tunnel;
 

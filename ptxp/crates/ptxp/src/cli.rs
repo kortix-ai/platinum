@@ -176,6 +176,10 @@ pub enum Command {
     },
     /// Link this computer to a box: its ports here, and the box reaching this computer.
     Link(LinkArgs),
+    /// The box's ports on this computer: local URL, what listens, 1:1 or shifted and why.
+    Ports(PortsArgs),
+    /// A link to a box port for someone else (private with a token by default).
+    Share(ShareArgs),
     /// On a box: reach the computer you are working from.
     Local {
         #[command(subcommand)]
@@ -564,6 +568,41 @@ pub struct LinkArgs {
     pub daemon: bool,
 }
 
+#[derive(Args, Debug, Default)]
+pub struct PortsArgs {
+    /// The box (default: every box linked here).
+    pub name: Option<String>,
+    /// Keep the table on screen, updated as ports come and go.
+    #[arg(long)]
+    pub watch: bool,
+    /// Name what holds this port here and move the box's port to it once it is free.
+    #[arg(long, value_name = "PORT")]
+    pub take: Option<u16>,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ShareArgs {
+    /// The box port to share.
+    pub port: Option<u16>,
+    /// The box (default: your box).
+    pub name: Option<String>,
+    /// No token: anyone with the URL reaches the port.
+    #[arg(long)]
+    pub public: bool,
+    /// How long a private link works: 1h, 1d (default), 7d.
+    #[arg(long)]
+    pub ttl: Option<String>,
+    /// Stop sharing the port (every link to it stops working).
+    #[arg(long)]
+    pub stop: bool,
+    /// Put the link on the clipboard.
+    #[arg(long)]
+    pub copy: bool,
+    /// The links this computer made.
+    #[arg(long)]
+    pub list: bool,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum LocalCmd {
     /// The computer this box is linked to, and what it allows.
@@ -594,6 +633,17 @@ pub enum LocalCmd {
         cwd: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
+    },
+    /// Where this box's ports are on your computer (localhost:N there, shifted or 1:1).
+    Ports,
+    /// The URL on your computer for this box's port.
+    Url { port: u16 },
+    /// A private link to this box's port for someone else, made by your computer.
+    Share {
+        port: u16,
+        /// 1h, 1d (default), 7d.
+        #[arg(long)]
+        ttl: Option<String>,
     },
 }
 
@@ -748,6 +798,7 @@ impl Command {
                 | Command::Migrate { print: true, .. }
                 | Command::Config { .. }
                 | Command::Plan(_)
+                | Command::Ports(_)
         ) || matches!(self, Command::Metrics(m) if !m.push)
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
@@ -780,6 +831,8 @@ impl Command {
             Command::Migrate { .. } => "cmd.migrate",
             Command::Hook { .. } => "cmd.hook",
             Command::Link(_) => "cmd.link",
+            Command::Ports(_) => "cmd.ports",
+            Command::Share(_) => "cmd.share",
             Command::Local { .. } => "cmd.local",
             Command::Open => "cmd.open",
             Command::Image { .. } => "cmd.image",

@@ -68,6 +68,8 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             "forwarded": ports,
         })),
         Op::Status => Ok(json!({ "connected": true, "forwarded": ports })),
+        // The daemon answers it before this (it holds the login).
+        Op::Share => Err("this computer cannot make share links here: run `ptxp share <port>` on it".into()),
         Op::FsList => {
             let p = path();
             let real = allowed_path(policy, &p, false, home).map_err(denied)?;
@@ -457,9 +459,27 @@ async fn clipboard_paste() -> Result<String, String> {
 /// A macOS notification (osascript, detached; the text passed as argv
 /// items, never interpolated into the script).
 pub fn notify(title: &str, body: &str) {
+    notify_open(title, body, None)
+}
+
+/// [`notify`]; with `url`, clicking it opens the URL where that can be done:
+/// `terminal-notifier` when it is installed (an osascript notification
+/// cannot carry a click action). The hook gets the URL as a third argument.
+pub fn notify_open(title: &str, body: &str, url: Option<&str>) {
+    let tn = if cfg!(target_os = "macos") { super::holder::which("terminal-notifier") } else { None };
     let mut cmd = if let Some(h) = hook("PT_LINK_NOTIFY_CMD") {
         let mut c = std::process::Command::new("/bin/sh");
         c.arg("-c").arg(format!("{h} \"$@\"")).arg("sh").arg(title).arg(body);
+        if let Some(u) = url {
+            c.arg(u);
+        }
+        c
+    } else if let Some(tn) = tn {
+        let mut c = std::process::Command::new(tn);
+        c.args(["-title", title, "-message", body, "-group", "ptxp-link"]);
+        if let Some(u) = url {
+            c.args(["-open", u]);
+        }
         c
     } else if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("osascript");

@@ -15,6 +15,7 @@ pub mod machine;
 pub mod newwin;
 pub mod onboard;
 pub mod output;
+pub mod ports_cmd;
 pub mod secrets;
 pub mod setup;
 pub mod skill;

@@ -81,6 +81,11 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
     }
     // `GET /ready`: 200 once the box's ports forward here (the link is
     // prepared and `/ports` delivered its list), else 503.
+    // `GET /recheck`: look at the shifted ports now (`ptxp ports --take`).
+    if head.path == "/recheck" {
+        s.recheck.notify_one();
+        return reply(sock, "200 OK", "").await;
+    }
     if head.path == "/ready" {
         let live = s.ports_live.load(std::sync::atomic::Ordering::Relaxed);
         return reply(sock, if live { "200 OK" } else { "503 Service Unavailable" }, "").await;

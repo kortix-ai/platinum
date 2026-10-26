@@ -110,6 +110,24 @@ impl Other {
 pub struct Link {
     pub connected: bool,
     pub ports: Vec<u16>,
+    /// Where those ports are on the computer (its link's table), when it said.
+    pub forwarded: Vec<super::table::PortRow>,
+}
+
+/// `3000 → http://localhost:3000, 54321 → http://localhost:54325 (54321 is taken there)`, at most 12.
+fn forwarded_list(rows: &[super::table::PortRow]) -> String {
+    let mut v: Vec<String> = rows
+        .iter()
+        .take(12)
+        .map(|r| {
+            let reach = r.url.clone().unwrap_or_else(|| r.address.clone());
+            if r.local_port == r.box_port { format!("{} → {reach}", r.box_port) } else { format!("{} → {reach} ({} is taken there)", r.box_port, r.box_port) }
+        })
+        .collect();
+    if rows.len() > 12 {
+        v.push(format!("and {} more", rows.len() - 12));
+    }
+    v.join(", ")
 }
 
 pub type FleetFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Fleet> + Send>> + Send + Sync>;
@@ -388,7 +406,13 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     box_lines(&mut s, l, f, peers, keep_others);
     s.push_str("\n## The user's computer\n");
     let ports = if link.ports.is_empty() { String::new() } else { format!(", forwarding {}", link.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")) };
-    if link.connected {
+    if link.connected && !link.forwarded.is_empty() {
+        let _ = writeln!(
+            s,
+            "Computer: linked (`ptxp local …` reaches it). Box ports on its localhost: {}. `ptxp local url <port>` prints the computer's URL for a box port.",
+            forwarded_list(&link.forwarded)
+        );
+    } else if link.connected {
         let _ = writeln!(s, "Computer: linked{ports} (`ptxp local …` reaches it; box ports are on its localhost).");
     } else {
         let _ = writeln!(s, "Computer: not linked right now{ports} (it links when the user attaches a window).");
@@ -560,7 +584,7 @@ mod tests {
     fn the_file_states_the_box_the_others_the_machine_the_link_and_the_rule() {
         let p = fake_proc("3.40 2.90 2.10", 2_202_009, "18.25", "0.00");
         let l = read_local(p.path(), p.path(), "main".into());
-        let s = render("2026-10-24T14:03:11Z", &l, Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173] });
+        let s = render("2026-10-24T14:03:11Z", &l, Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173], ..Link::default() });
         assert!(s.starts_with("# PTXP box context (updated 2026-10-24T14:03:11Z)\n"), "{s}");
         for want in [
             "PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one of the user's boxes",
@@ -582,11 +606,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_file_lists_where_box_ports_are_on_the_computer() {
+        use super::super::table::{Mapping, PortRow};
+        let p = fake_proc("0.10 0.10 0.10", 6_000_000, "0.00", "0.00");
+        let l = read_local(p.path(), p.path(), "main".into());
+        let row = |b: u16, lp: u16, http: bool| PortRow {
+            box_port: b,
+            local_port: lp,
+            mapping: if b == lp { Mapping::Same } else { Mapping::Shifted },
+            address: format!("localhost:{lp}"),
+            url: http.then(|| format!("http://localhost:{lp}")),
+            ..PortRow::default()
+        };
+        let link = Link { connected: true, ports: vec![3000, 5432, 54321], forwarded: vec![row(3000, 3000, true), row(5432, 5433, false), row(54321, 54325, true)] };
+        let s = render("t", &l, None, &link);
+        assert!(s.contains("Box ports on its localhost: 3000 → http://localhost:3000, 5432 → localhost:5433 (5432 is taken there), 54321 → http://localhost:54325 (54321 is taken there)."), "{s}");
+        assert!(s.contains("`ptxp local url <port>`") && s.chars().count() <= MAX_CHARS, "{s}");
+        let many = Link { connected: true, ports: vec![], forwarded: (3000..3040).map(|p| row(p, p + 1, true)).collect() };
+        let s = render("t", &l, None, &many);
+        assert!(s.contains("and 28 more") && s.chars().count() <= MAX_CHARS, "{s}");
+    }
+
     /// The whole file for a fixed box, byte for byte: what every agent on a
     /// box reads first. Change it on purpose, here and in the skill.
     #[test]
     fn golden_context() {
-        let s = render_full("2026-10-24T14:03:11Z", &golden_local(), Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173] }, &golden_peers());
+        let s = render_full("2026-10-24T14:03:11Z", &golden_local(), Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173], ..Link::default() }, &golden_peers());
         assert_eq!(s, GOLDEN, "\n--- got ---\n{s}");
         assert!(s.chars().count() <= MAX_CHARS && s.lines().count() <= 60);
     }
@@ -650,7 +696,7 @@ mod tests {
         let l = read_local(p.path(), p.path(), "main".into());
         let mut f = fleet();
         f.others = (1..=40).map(|i| Other::new(&format!("main-{i}"), "running", "16 cpu · 32 GB", true)).collect();
-        let s = render("2026-10-24T14:03:11Z", &l, Some(&f), &Link { connected: true, ports: (3000..3010).collect() });
+        let s = render("2026-10-24T14:03:11Z", &l, Some(&f), &Link { connected: true, ports: (3000..3010).collect(), ..Link::default() });
         assert!(s.chars().count() <= MAX_CHARS, "{}", s.len());
         assert!(s.lines().count() <= 64, "about 60 lines: {}", s.lines().count());
         assert!(s.contains("`main-1`: running") && s.contains("- and 16 more (`ptxp status -o json`).") && s.ends_with(&format!("{RULE}\n")), "{s}");
@@ -689,7 +735,7 @@ mod tests {
         let o = ContextOpts { path: path.clone(), proc_root: p.path().into(), work: d.path().into(), every: Duration::from_secs(3600), fleet_every: Duration::from_secs(3600), fleet: Some(fleet), name: Some("main".into()), peers_dir: Some(d.path().join("boxes")), hold: Some(d.path().join("hold")) };
         let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let on2 = on.clone();
-        let link: Arc<dyn Fn() -> Link + Send + Sync> = Arc::new(move || Link { connected: on2.load(std::sync::atomic::Ordering::SeqCst), ports: vec![3000] });
+        let link: Arc<dyn Fn() -> Link + Send + Sync> = Arc::new(move || Link { connected: on2.load(std::sync::atomic::Ordering::SeqCst), ports: vec![3000], ..Link::default() });
         let kick = Arc::new(tokio::sync::Notify::new());
         let task = tokio::spawn(run(o, link, kick.clone()));
         let wait_for = |want: &'static str| {

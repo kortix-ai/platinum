@@ -344,11 +344,14 @@ class Term {
 // ── local helpers ────────────────────────────────────────────────────────────
 
 function portFree(port: number): Promise<boolean> {
-  return new Promise((r) => { const s = createServer(); s.once('error', () => r(false)); s.listen(port, '127.0.0.1', () => s.close(() => r(true))); });
+  // A bind on 127.0.0.1 succeeds beside a wildcard listener on macOS (AirPlay on *:5000): connect too.
+  const answers = (host: string) => new Promise<boolean>((r) => { const c = connect(port, host, () => { c.destroy(); r(true); }); c.on('error', () => r(false)); c.setTimeout(300, () => { c.destroy(); r(false); }); });
+  return new Promise((r) => { const s = createServer(); s.once('error', () => r(false)); s.listen(port, '127.0.0.1', () => s.close(async () => r(!(await answers('127.0.0.1')) && !(await answers('::1'))))); });
 }
 async function freePorts(n: number): Promise<number[]> {
   const out: number[] = [];
-  while (out.length < n) { const p = 20000 + Math.floor(Math.random() * 9000); if (!out.includes(p) && await portFree(p)) out.push(p); }
+  // Well-known dev ports (3000–9999) forward at once; others wait out a 1 s debounce.
+  while (out.length < n) { const p = 4000 + Math.floor(Math.random() * 5900); if (!out.includes(p) && await portFree(p)) out.push(p); }
   return out;
 }
 async function httpGet(url: string, ms = 2000): Promise<string | null> {
@@ -816,6 +819,204 @@ async function r9Ports(): Promise<void> {
   await check('R9', 'a notification for each forwarded port', async () => {
     const t = await until(async () => { try { return readFileSync(join(FIX!.logs, 'notify.log'), 'utf8').includes(String(P1)); } catch { return false; } }, 3000);
     return { ok: t !== null, detail: t === null ? 'PT_LINK_NOTIFY_CMD got nothing' : '' };
+  });
+}
+
+// ── R9: ports you can see, 1:1 first, no noise, the mux, share links ────────
+
+/** `ptxp ports <box> -o json`. */
+async function portsTable(): Promise<any> { return (await ptxp(['ports', BOX, '-o', 'json'], { token: null })).json ?? {}; }
+const rowOf = (t: any, p: number) => (t?.ports ?? []).find((r: any) => r.box_port === p);
+/** curl's time to first byte (s → ms) and status for one new connection. */
+function curlT(url: string, extra: string[] = []): { code: string; ttfb: number; total: number; size: number } {
+  const r = spawnSync('curl', ['-s', '-o', '/dev/null', '-m', '180', '-H', 'Connection: close', '-w', '%{http_code} %{time_starttransfer} %{time_total} %{size_download}', ...extra, url], { encoding: 'utf8' });
+  const [code, t, total, size] = r.stdout.trim().split(' ');
+  return { code: code ?? '000', ttfb: Number(t) * 1000, total: Number(total) * 1000, size: Number(size) };
+}
+/** 100 connections at once (a page load): each opens, asks, reads to the end. */
+function burst(port: number, n: number): Promise<{ ok: number; maxMs: number; p50: number }> {
+  return new Promise((done) => {
+    const times: number[] = []; let ok = 0, left = n;
+    for (let i = 0; i < n; i++) {
+      const t = performance.now(); let got = '';
+      const s = connect(port, '127.0.0.1', () => s.write(`GET /c${i} HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`));
+      s.setTimeout(30_000, () => s.destroy());
+      s.on('data', (d) => { got += d; });
+      s.on('close', () => { times.push(performance.now() - t); if (got.startsWith('HTTP/1.') && got.includes('host=')) ok++; if (--left === 0) done({ ok, maxMs: Math.max(...times), p50: pct(times, 0.5) }); });
+      s.on('error', () => {});
+    }
+  });
+}
+async function restartLink(extra: Record<string, string> = {}): Promise<void> {
+  await ptxp(['link', BOX, '--stop'], { token: null });
+  if (daemon && daemon.exitCode === null) { daemon.kill('SIGTERM'); await sleep(300); }
+  const fx = FIX!;
+  const logf = openSync(join(fx.logs, 'link-daemon.log'), 'a');
+  daemon = spawn(BIN, ['link', BOX, '--daemon'], { cwd: fx.root, env: { ...childEnv(fx.home), ...extra }, stdio: ['ignore', logf, logf] });
+  closeSync(logf);
+}
+const notes = () => { try { return readFileSync(join(FIX!.logs, 'notify.log'), 'utf8'); } catch { return ''; } };
+
+async function r9Visible(): Promise<void> {
+  const b = await mustBox(BOX);
+  const [P1] = ports;
+  // RTT to the box's own host (as R8 measures it).
+  const host = boxHost(b) ?? new URL(b.api_url || API).hostname;
+  const rtts: number[] = [];
+  for (let i = 0; i < 7; i++) { const x = await tcpRtt(host); if (!Number.isNaN(x)) rtts.push(x); }
+  const rtt = pct(rtts, 0.5);
+
+  await check('R9', 'ptxp ports -o json: a 1:1 HTTP port with its URL, process and protocol', async () => {
+    const r = await until(async () => { const x = rowOf(await portsTable(), P1); return x?.protocol === 'http'; }, 15_000, 200);
+    const x = rowOf(await portsTable(), P1);
+    return { ok: r !== null && x?.mapping === 'same' && x?.local_port === P1 && x?.url === `http://localhost:${P1}` && /python/.test(x?.process ?? ''), detail: x ?? 'no row' };
+  });
+
+  // A conflict: this computer holds C, the box serves C.
+  const [C] = (await freePorts(6)).filter((p) => !ports.includes(p));
+  const holder = createServer(() => {}).listen(C, '127.0.0.1');
+  await sleep(100);
+  await serve(b.id, 'http', C);
+  let L = 0;
+  await check('R9', 'a port taken here is shifted, the holder named, remembered', async () => {
+    await until(async () => !!rowOf(await portsTable(), C)?.why, 15_000, 200);
+    const t = await portsTable();
+    const x = rowOf(t, C);
+    L = x?.local_port ?? 0;
+    return { ok: x?.mapping === 'shifted' && L > C && /is used here by/.test(x?.why ?? '') && t.remembered?.[String(C)] === L, detail: { why: x?.why, local: L, remembered: t.remembered } };
+  });
+  await check('R9', 'curl reaches both: the 1:1 port and the shifted one', async () => {
+    const a = spawnSync('curl', ['-s', '-m', '5', `http://localhost:${P1}/`], { encoding: 'utf8' }).stdout;
+    const c = spawnSync('curl', ['-s', '-m', '5', `http://localhost:${L}/`], { encoding: 'utf8' }).stdout;
+    return { ok: a === `host=localhost:${P1}` && c === `host=localhost:${L}`, detail: { a, c } };
+  });
+  await check('R9', 'the shift is a notification naming the holder', async () => {
+    const t = await until(async () => notes().includes(`box :${C} → localhost:${L}`), 6000, 200);
+    return { ok: t !== null, detail: t === null ? notes().split('\n').slice(-3).join(' | ') : '' };
+  });
+  await check('R9', 'on the box: ptxp local url and local ports name the shifted port', async () => {
+    const u = await sh(b.id, dev(`ptxp local url ${C}`));
+    const p = await sh(b.id, dev('ptxp local ports -o json'));
+    let j: any = {}; try { j = JSON.parse(p.stdout); } catch {}
+    const row = (j.computers?.[0]?.ports ?? []).find((r: any) => r.box_port === C);
+    return { ok: u.stdout.trim() === `http://localhost:${L}` && row?.local_port === L, detail: { url: u.stdout.trim() || u.stderr.trim().slice(0, 120), row: row?.local_port } };
+  });
+  await check('R9', 'the box context file lists where its ports are', async () => {
+    const t = await until(async () => (await sh(b.id, 'cat /run/pt/context.md')).stdout.includes(`${C} → http://localhost:${L}`), 30_000, 1000);
+    return { ok: t !== null, detail: t === null ? (await sh(b.id, 'grep -i computer /run/pt/context.md')).stdout.slice(0, 200) : '' };
+  });
+
+  // Noise: a short-lived listener in the box's ephemeral range is never forwarded.
+  await check('R9', 'a short-lived ephemeral listener is not forwarded', async () => {
+    const r = await sh(b.id, dev(`python3 -c "
+import socket,time
+s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1], flush=True); time.sleep(1.5)"`));
+    const E = Number(r.stdout.trim());
+    let seen = false;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 5000) { if (rowOf(await portsTable(), E)) seen = true; await sleep(150); }
+    const logs = [join(FIX!.home, `.config/platinum/link-${BOX}.log`), join(FIX!.logs, 'link-daemon.log')].map((f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }).join('\n');
+    const logged = logs.includes(`forwarding localhost:${E}`);
+    return { ok: E > 0 && !seen && !logged, detail: { port: E, seen, logged } };
+  });
+
+  // The link restarts: the shifted port is the same one.
+  await restartLink();
+  await check('R9', 'a link restart keeps the shifted port', async () => {
+    const t = await until(async () => rowOf(await portsTable(), C)?.local_port === L, 60_000, 250);
+    return { ok: t !== null, detail: rowOf(await portsTable(), C) ?? daemonLog(5) };
+  });
+
+  // Freed here: back to 1:1 by itself.
+  await new Promise<void>((r) => holder.close(() => r()));
+  await check('R9', 'the holder gone, the box port moves to 1:1 by itself', async () => {
+    const t = await until(async () => rowOf(await portsTable(), C)?.local_port === C, 15_000, 250);
+    const body = spawnSync('curl', ['-s', '-m', '5', `http://localhost:${C}/`], { encoding: 'utf8' }).stdout;
+    return { ok: t !== null && body === `host=localhost:${C}`, detail: { took: t, body, note: notes().includes(`box :${C} now at localhost:${C}`) } };
+  });
+
+  // The mux: a new connection's first byte, a big download, a burst.
+  const P4 = (await freePorts(8)).find((p) => !ports.includes(p) && p !== C)!;
+  await sh(b.id, dev(`mkdir -p /tmp/e2e-big && head -c 52428800 /dev/urandom > /tmp/e2e-big/big.bin && cd /tmp/e2e-big && (nohup python3 -m http.server ${P4} --bind 127.0.0.1 >/dev/null 2>&1 &) ; for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/${P4}) 2>/dev/null && exit 0; sleep 0.05; done`));
+  const measure = async (label: string) => {
+    await until(async () => (await httpGet(`http://127.0.0.1:${P1}/`, 1000)) !== null, 30_000, 100);
+    await until(async () => rowOf(await portsTable(), P4) !== undefined, 30_000, 100);
+    await sleep(500);
+    const t: number[] = [];
+    for (let i = 0; i < 15; i++) t.push(curlT(`http://127.0.0.1:${P1}/`).ttfb);
+    const big = curlT(`http://127.0.0.1:${P4}/big.bin`);
+    // A server that is not itself the bottleneck (Bun, backlog 512): the burst measures the tunnel.
+    await until(async () => (await httpGet(`http://127.0.0.1:${ports[1]}/`, 1000)) !== null, 30_000, 100);
+    const bu = await burst(ports[1], 100);
+    log(`${label}: new-connection ttfb p50 ${fmtMs(pct(t, 0.5))} p90 ${fmtMs(pct(t, 0.9))}; 50 MB ${fmtMs(big.total)} (${(big.size / big.total / 1000).toFixed(1)} MB/s); 100 at once ${bu.ok}/100, p50 ${fmtMs(bu.p50)}, max ${fmtMs(bu.maxMs)}`);
+    return { p50: pct(t, 0.5), p90: pct(t, 0.9), bigMs: big.total, bigOk: big.code === '200' && big.size === 52428800, burst: bu };
+  };
+  // The platform's own ceiling: the same file straight through the preview edge (a server on 0.0.0.0, a share link).
+  const P5 = (await freePorts(10)).find((p) => !ports.includes(p) && p !== C && p !== P4)!;
+  await sh(b.id, dev(`cd /tmp/e2e-big && (nohup python3 -m http.server ${P5} --bind 0.0.0.0 >/dev/null 2>&1 &) ; for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/${P5}) 2>/dev/null && exit 0; sleep 0.05; done`));
+  const edge = await ptxp(['share', String(P5), BOX, '-o', 'json']);
+  const edgeUrl: string = edge.json?.url ?? '';
+  if (edgeUrl) SECRETS.push(new URL(edgeUrl).searchParams.get('t') ?? '');
+  let edgeBig = { code: '000', ttfb: NaN, total: NaN, size: 0 };
+  if (edgeUrl) {
+    await until(async () => curlT(edgeUrl).code === '200', 30_000, 1000);
+    const u = new URL(edgeUrl); u.pathname = '/big.bin';
+    edgeBig = curlT(u.toString());
+    const tt: number[] = []; for (let i = 0; i < 10; i++) tt.push(curlT(edgeUrl).ttfb);
+    log(`preview edge directly: new connection ttfb p50 ${fmtMs(pct(tt, 0.5))} (TLS included); 50 MB ${fmtMs(edgeBig.total)} (${(edgeBig.size / edgeBig.total / 1000).toFixed(1)} MB/s)`);
+    await ptxp(['share', String(P5), BOX, '--stop']);
+  }
+  const mux = await measure('mux');
+  await restartLink({ PT_LINK_MUX: '0' });
+  const old = await measure('per-connection /tcp');
+  await restartLink();
+  await until(async () => rowOf(await portsTable(), P1) !== undefined, 60_000, 250);
+  emit('R9', `mux: a new connection's first byte ≤ 1.3 × RTT (${fmtMs(rtt)})`, mux.p50 <= 1.3 * rtt + 5, { mux_p50: Math.round(mux.p50), mux_p90: Math.round(mux.p90), old_p50: Math.round(old.p50), rtt: Math.round(rtt) }, mux.p50);
+  emit('R9', 'mux: a 50 MB download at least as fast as per-connection tunnels', mux.bigOk && mux.bigMs <= old.bigMs * 1.1, { mux_ms: Math.round(mux.bigMs), old_ms: Math.round(old.bigMs), mux_MBps: +(52.4288 / (mux.bigMs / 1000)).toFixed(1), old_MBps: +(52.4288 / (old.bigMs / 1000)).toFixed(1), edge_MBps: +(edgeBig.size / edgeBig.total / 1000).toFixed(1) }, mux.bigMs);
+  emit('R9', 'mux: 100 connections at once, none stalled', mux.burst.ok === 100 && mux.burst.maxMs < 10_000, { mux: mux.burst, old: old.burst });
+  budget('a new forwarded connection → first byte (mux)', mux.p50, '≤ 1.3 × RTT', mux.p50 <= 1.3 * rtt + 5, `RTT ${fmtMs(rtt)}; per-connection tunnels ${fmtMs(old.p50)}`);
+  await check('R9', 'WebSocket (HMR) through the mux', async () => {
+    const P2 = ports[1];
+    await until(async () => (await httpGet(`http://127.0.0.1:${P2}/`, 1000)) !== null, 30_000, 100);
+    const r = await wsEcho(`ws://localhost:${P2}/hmr`, `mux-${ID}`);
+    return { ok: r?.echo === `mux-${ID}`, detail: r ?? 'no echo' };
+  });
+
+  // Share links.
+  const tokenOf = (u: string) => new URL(u).searchParams.get('t') ?? '';
+  let priv = '';
+  await check('R9', 'ptxp share: a private link answers with its token, not without', async () => {
+    const r = await ptxp(['share', String(P1), BOX, '-o', 'json']);
+    priv = r.json?.url ?? '';
+    if (priv) SECRETS.push(tokenOf(priv));
+    const bare = priv.split('?')[0];
+    const ok = await until(async () => curlT(priv).code === '200', 30_000, 1000);
+    const without = curlT(bare).code;
+    return { ok: !!priv && ok !== null && r.json?.public === false && without !== '200', detail: { with: ok !== null ? 200 : curlT(priv).code, without, code: r.code, err: r.code ? tail(r) : '' } };
+  });
+  await check('R9', 'ptxp share --list and ptxp ports show the link', async () => {
+    const l = await ptxp(['share', '--list', '-o', 'json'], { token: null });
+    const t = await portsTable();
+    return { ok: (l.json ?? []).some((s: any) => s.port === P1 && s.box === BOX) && t.shares?.[String(P1)] === priv, detail: { listed: (l.json ?? []).length } };
+  });
+  await check('R9', 'ptxp local share on the box: a private link minted by this computer', async () => {
+    const r = await sh(b.id, dev(`ptxp local share ${P1}`));
+    const u = r.stdout.trim();
+    if (u) SECRETS.push(tokenOf(u));
+    const ok = u.startsWith('https://') && (await until(async () => curlT(u).code === '200', 30_000, 1000)) !== null;
+    return { ok, detail: ok ? '' : u ? `the link answered ${curlT(u).code}` : r.stderr.trim().slice(0, 160) };
+  });
+  await check('R9', 'ptxp share --public: no token needed', async () => {
+    const r = await ptxp(['share', String(P1), BOX, '--public', '-o', 'json']);
+    const u = r.json?.url ?? '';
+    const ok = await until(async () => curlT(u).code === '200', 30_000, 1000);
+    return { ok: r.json?.public === true && !u.includes('?t=') && ok !== null, detail: { code: r.code, warned: /anyone with this URL/.test(r.stderr) } };
+  });
+  await check('R9', 'ptxp share --stop: the link no longer reaches the port', async () => {
+    const pub = (await ptxp(['share', '--list', '-o', 'json'], { token: null })).json?.find((s: any) => s.port === P1)?.url ?? priv.split('?')[0];
+    const r = await ptxp(['share', String(P1), BOX, '--stop']);
+    const gone = await until(async () => curlT(pub).code !== '200' && curlT(priv).code !== '200', 30_000, 1000);
+    return { ok: r.code === 0 && gone !== null, detail: { code: r.code, after: curlT(pub).code } };
   });
 }
 
@@ -1745,6 +1946,7 @@ async function main(): Promise<void> {
   await phase(['R19'], r19SecondSave);
   await phase(['R8'], r8Attach);
   await phase(['R9', 'R10', 'R18'], r9Ports);
+  await phase(['R9'], r9Visible);
   await phase(['R10', 'R23'], r10Local);
   await phase(['R29'], r29Verify);
   await phase(['R25'], r25SkillBox);

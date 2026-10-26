@@ -150,6 +150,37 @@ pub struct Plan {
     /// paths only, never read. This computer's Platinum login is never listed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auth_files: Vec<String>,
+    /// Ports the moved repos serve that a process here already holds: the
+    /// box's will be shifted here (localhost:N+1) unless that one stops.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub port_collisions: Vec<PortCollision>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PortCollision {
+    pub port: u16,
+    /// The repos that serve it.
+    pub repos: Vec<String>,
+    /// `postgres (pid 812)`, or None when another user's process holds it.
+    pub holder: Option<String>,
+    /// What would stop it (`brew services stop postgresql@16`).
+    pub stop: Option<String>,
+}
+
+/// The selected repos' dev ports (supabase config, compose files, `PORT=`)
+/// that something on this computer already listens on.
+pub fn port_collisions(repos: &[RepoPick]) -> Vec<PortCollision> {
+    let mut by_port: std::collections::BTreeMap<u16, Vec<String>> = Default::default();
+    for r in repos.iter().filter(|r| r.selected && r.plan.worktree_of.is_none()) {
+        for p in ptxp_link::holder::repo_ports(&r.plan.path) {
+            by_port.entry(p).or_default().push(r.plan.name.clone());
+        }
+    }
+    let ports: Vec<u16> = by_port.keys().copied().collect();
+    ptxp_link::holder::collisions(&ports)
+        .into_iter()
+        .map(|(port, h)| PortCollision { port, repos: by_port.remove(&port).unwrap_or_default(), holder: h.as_ref().map(|h| h.describe()), stop: h.and_then(|h| h.stop) })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -391,6 +422,7 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
             link.files.push(d);
         }
     }
+    let port_collisions = port_collisions(&repos);
     Plan {
         kinds,
         history_days: window.days(),
@@ -413,6 +445,7 @@ pub fn plan(opts: &OnboardOpts, region: Option<&str>) -> Plan {
         placed: false,
         shell_vars: shell_vars(&h),
         auth_files: auth_files(&h),
+        port_collisions,
     }
 }
 
@@ -651,6 +684,12 @@ pub fn plan_lines(p: &Plan, caps: &ptxp_ui::Caps, agent: Option<&Agent>, share: 
                 l.push(sub(t(Tone::Dim, &format!("… {} more with production secrets (ptxp plan -o json lists each)", plural((prod.len() - PROD_ROWS) as u64, "repo")))));
             }
         }
+    }
+    // Ports the repos serve that this computer already uses: the box's shift here.
+    for c in p.port_collisions.iter().take(6) {
+        let who = c.holder.clone().unwrap_or_else(|| "another user's process".into());
+        let stop = c.stop.as_ref().map(|s| format!(" (`{s}`)")).unwrap_or_default();
+        l.push(row("Ports", t(Tone::Warn, &format!("{} ({}): {who} has it here; the box's will shift unless it is stopped{stop}", c.port, c.repos.join(", ")))));
     }
     if !p.tools.is_empty() {
         let names: Vec<String> = p.tools.iter().map(|t| format!("{}{}", t.name, t.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default())).collect();
@@ -1867,6 +1906,7 @@ mod tests {
             placed: true,
             shell_vars: Vec::new(),
             auth_files: Vec::new(),
+            port_collisions: Vec::new(),
         };
         let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
         let text = lines.join("\n");

@@ -313,3 +313,39 @@ pub async fn info() -> anyhow::Result<Value> {
 pub async fn status() -> anyhow::Result<Value> {
     call(Op::Status, Value::Null).await
 }
+
+/// The tables computers pushed (newest first) and the box's own ports.
+pub async fn ports() -> anyhow::Result<(bool, Vec<super::table::Table>, Vec<u16>)> {
+    let v = status().await?;
+    let connected = v.get("connected").and_then(Value::as_bool).unwrap_or(false);
+    let tables: Vec<super::table::Table> = v.get("tables").cloned().and_then(|t| serde_json::from_value(t).ok()).unwrap_or_default();
+    let ports: Vec<u16> = v.get("ports").cloned().and_then(|t| serde_json::from_value(t).ok()).unwrap_or_default();
+    Ok((connected, tables, ports))
+}
+
+/// The URL on the user's computer for this box's `port`
+/// (`http://localhost:54325` when 54321 is shifted there).
+pub async fn url(port: u16) -> anyhow::Result<String> {
+    let (connected, tables, ports) = ports().await?;
+    if !connected {
+        return Err(cli(super::agent::NOT_CONNECTED));
+    }
+    let Some(t) = tables.first() else {
+        // A computer whose ptxp predates the table: forwarded 1:1 as far as anyone knows.
+        if ports.contains(&port) {
+            return Ok(format!("http://localhost:{port}"));
+        }
+        return Err(cli(format!("nothing listens on box port {port}")));
+    };
+    match t.row(port) {
+        Some(r) => Ok(r.url.clone().unwrap_or_else(|| format!("http://{}", r.address))),
+        None if t.waiting.iter().any(|w| w.box_port == port) => Err(cli(format!("box port {port} is not on your computer yet (it forwards once it has listened a moment)"))),
+        None if t.ignored.contains(&port) => Err(cli(format!("box port {port} is ignored on your computer (ptxp.toml [ports] ignore)"))),
+        None => Err(cli(format!("box port {port} is not forwarded: nothing listens on it"))),
+    }
+}
+
+/// A private share link for `port`, minted by the computer.
+pub async fn share(port: u16, ttl_seconds: u64) -> anyhow::Result<Value> {
+    call(Op::Share, json!({ "port": port, "ttl_seconds": ttl_seconds })).await
+}
