@@ -70,6 +70,11 @@ need a migrated database, and host tests need Linux capabilities.
     Keep the 16/32 MiB producer bounds, full victim bytes, exact disconnect
     release and same-transport greedy negative controls. Kernel calibration
     does not repair or qualify unrelated native HTTP framing failures.
+    Start the stalled observation only after the client's first response bytes,
+    not when its request is sent. The edge greedy negative control deliberately
+    delays response startup beyond the two-second observation interval; the
+    existing subprocess watchdog still bounds readiness. Preserve all byte,
+    receive-buffer, cancellation and post-readiness observation limits.
 18. Python SDK CI creates a temporary virtual environment using the selected
     interpreter, then invokes that environment's `python -m pip` and
     `python -m pytest`. Never bypass externally managed Python protections.

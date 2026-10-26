@@ -291,12 +291,12 @@ export const flows: Flow[] = [
     recorder: dashboard("Sandboxes"),
   },
   {
-    id: "previews",
-    journey: "Expose a port publicly or privately, browse it, revoke it, and auto-resume",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "proxy-streams", "preview-revocation", "sdk-ts", "sdk-py", "cli", "mcp", "rest-live", "client-surface-live"],
-    edgeCases: ["expired token", "revoked generation", "individual token revoked with database-isolated edge", "revocation catalogue unavailable", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region", "late body failures close write-blocked downstream connections, not only release transport admission", "healthy slow buffered downloads retain the long drain timeout", "failure and cancellation release resources and restore timeouts exactly once"],
-    recorder: dashboard("Sandboxes"), gap: "Private preview subresources and WebSockets are a known unimplemented cookie flow.",
-  },
+      id: "previews",
+      journey: "Expose a port publicly or privately, browse it, revoke it, and auto-resume",
+      surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "proxy-streams", "preview-revocation", "sdk-ts", "sdk-py", "cli", "mcp", "rest-live", "client-surface-live"],
+      edgeCases: ["expired token", "revoked generation", "individual token revoked with database-isolated edge", "revocation catalogue unavailable", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region", "late body failures close write-blocked downstream connections, not only release transport admission", "healthy slow buffered downloads retain the long drain timeout", "failure and cancellation release resources and restore timeouts exactly once", "a stalled-reader observation starts after first response bytes rather than request dispatch; deliberately delayed greedy buffering still violates the unchanged producer bound"],
+      recorder: dashboard("Sandboxes"), gap: "Private preview subresources and WebSockets are a known unimplemented cookie flow.",
+    },
   {
     id: "secrets",
     journey: "Create, rotate, bind, project, unbind, and delete organization secrets",
