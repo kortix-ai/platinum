@@ -1728,6 +1728,23 @@ func volPullAfterRestore(sandboxID string, metas []volMeta) {
 	}
 }
 
+// volBootPullTargets are the mounts of a cold boot that a pull brings to head
+// afterwards: git-mode mounts. A drive-mode mount (read/write, or a read-only
+// view) is caught up in place by the control plane's volume.sync (a pull
+// would unmount a read/write one in the guest until its commit merged, and
+// the guest's writes meanwhile would land in the bare directory on its root
+// disk), and a root disk is never pulled.
+func volBootPullTargets(mounts []vold.VolMount) []vold.VolMount {
+	var out []vold.VolMount
+	for _, m := range mounts {
+		if m.Root || m.Drive || m.View {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // volPullToHead pulls each mount of a boot to the volume's head, for a boot
 // whose devices opened at a head read before the old guest's final commit.
 // A pull of a mount already at head is a lookup and nothing else.

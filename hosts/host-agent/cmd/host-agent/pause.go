@@ -2044,7 +2044,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			}
 		}
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		verr := volPrepareBoot(vctx, sandboxID, volTakeStart(sandboxID))
+		bootMounts := volTakeStart(sandboxID)
+		verr := volPrepareBoot(vctx, sandboxID, bootMounts)
 		vcancel()
 		if verr != nil {
 			_ = os.Rename(src, live)
@@ -2073,6 +2074,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			return "", fmt.Errorf("disk-only resume: %w", refused.CodedError)
 		}
 		_ = os.Remove(src)
+		// A start pulls each mount to the volume's latest version. These
+		// devices opened at the head the control plane read when it sent the
+		// start, or (an unflushed generation reopened with its overlays) at
+		// the mount's own last state: neither is head once other writers
+		// committed. Drive mounts catch up through the CP's volume.sync.
+		go volPullToHead(sandboxID, volBootPullTargets(bootMounts))
 		// (Cold boot = fully-resident memory. startVM already reset the ondemand
 		// provenance for us — it owns that invariant for every cold-boot path.)
 		timing.begin("post_ready")

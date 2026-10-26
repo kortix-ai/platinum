@@ -675,7 +675,10 @@ func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, 
 	if r.CommitID == "" {
 		r.CommitID = st.commitID
 	}
-	unlock := g.lock(r.Volume)
+	unlock, err := g.lockCtx(ctx, r.Volume, 0)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	s, err := g.open(ctx, r.Org, r.Volume, base, r.CommitID)
 	if err != nil {

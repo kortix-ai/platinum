@@ -156,3 +156,26 @@ func TestVolPullAfterRestoreLeavesDriveMountsInPlace(t *testing.T) {
 		t.Fatalf("pulled %v, want only the git-mode mount", pulled)
 	}
 }
+
+// A cold boot (a disk-only resume) pulls its git-mode mounts to head after
+// the guest is up, as a start promises: an unflushed generation reopened with
+// its overlays, or a device opened at the head the start read, is not head
+// once others committed. Drive mounts and the root disk are left to their own
+// catch-up.
+func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
+	got := volBootPullTargets([]vold.VolMount{
+		{MountID: "vm_git"},
+		{MountID: "vm_git_reopened", Reopen: true},
+		{MountID: "vm_drive", Drive: true},
+		{MountID: "vm_drive_view", Drive: true, ReadOnly: true, View: true},
+		{MountID: "vm_root", Root: true},
+		{MountID: "vm_git_ro", ReadOnly: true},
+	})
+	var ids []string
+	for _, m := range got {
+		ids = append(ids, m.MountID)
+	}
+	if want := []string{"vm_git", "vm_git_reopened", "vm_git_ro"}; len(ids) != len(want) || ids[0] != want[0] || ids[1] != want[1] || ids[2] != want[2] {
+		t.Fatalf("pull targets %v, want %v", ids, want)
+	}
+}

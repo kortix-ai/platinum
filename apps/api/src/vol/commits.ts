@@ -199,6 +199,68 @@ export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: stri
 
 export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string };
 
+/** How far givenBase follows a mount's chain of side commits down to the head commit under it. */
+const GIVEN_CHAIN_MAX = 64;
+
+/**
+ * The base a mount's commit is merged against: the one it names, unless that
+ * is a head commit this mount was never given.
+ *
+ * A merge applies Diff(base, side) to head, so the base decides what the
+ * commit deletes: every path the base holds and the side lacks. A mount's
+ * side only ever reflects what the mount was given (the commit a generation
+ * opened at, a pull, its own commits), so a base newer than all of that
+ * claims files the mount never saw, and the merge deletes each of them that
+ * head still holds unchanged. That is how the 2026-10-25 incident removed
+ * ~12,000 uploaded files a stale mount had never pulled.
+ *
+ * What the control plane knows the mount was given: the commits its row
+ * names (mounted, base, last, sub-current) and, under each of the mount's own
+ * side commits among them, the head commit that chain started from. A named
+ * head commit at or before the newest of those is fine (an older base can
+ * only make the merge keep or resurrect, never delete what the mount did not
+ * see). A newer one is replaced by that newest known commit, and the claim is
+ * kept in the commit's stats (declared_base_id) and alerted on. Against the
+ * older base nothing the mount never saw can be deleted, and nothing but the
+ * mount's own writes is applied (an entry carrying another commit's version
+ * is a copy, and the merge never applies a copy), so a legitimate base the
+ * row has not heard of yet (a pull's report still on its way) costs at most a
+ * delete of a file that arrived after the known base, which stays.
+ *
+ * Only whole-volume and sub_path mounts with a volume_mounts row: node
+ * replicas, the gateway and the root disk (assertRootWriter) have their own
+ * rules.
+ */
+export async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null): Promise<{ base: CommitRecord | null; clampedFrom?: string }> {
+  if (!mountId || !base || !base.onHead || base.mountId === mountId || base.seq == null) return { base };
+  const [row] = await tx.select({
+    mountPath: volumeMounts.mountPath, mounted: volumeMounts.mountedCommitId, base: volumeMounts.baseCommitId,
+    last: volumeMounts.lastCommitId, subCurrent: volumeMounts.subCurrentCommitId,
+  }).from(volumeMounts).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+  if (!row || row.mountPath === '/') return { base };
+  const named = [row.mounted, row.base, row.last, row.subCurrent].filter((x): x is string => !!x);
+  // The usual case (the first commit after an open or a pull): named as given.
+  if (!named.length || named.includes(base.id)) return { base };
+  // Each named commit, and down each of this mount's own side commits to the
+  // head commit its chain started from: primary-key lookups only.
+  const rows = await tx.execute(sql`
+    WITH RECURSIVE chain(id, base_id, on_head, seq, mount_id, depth) AS (
+      SELECT id, base_id, on_head, seq, mount_id, 0 FROM volume_commits
+       WHERE volume_id = ${volumeId} AND id IN (${sql.join(named.map((x) => sql`${x}`), sql`, `)})
+      UNION ALL
+      SELECT c.id, c.base_id, c.on_head, c.seq, c.mount_id, chain.depth + 1
+        FROM volume_commits c JOIN chain ON c.id = chain.base_id
+       WHERE NOT chain.on_head AND chain.mount_id = ${mountId} AND chain.depth < ${GIVEN_CHAIN_MAX} AND c.volume_id = ${volumeId}
+    )
+    SELECT id, seq FROM chain WHERE on_head AND seq IS NOT NULL ORDER BY seq DESC LIMIT 1
+  `) as Array<{ id: string; seq: number | string }>;
+  const known = rows[0];
+  if (!known || Number(known.seq) >= Number(base.seq)) return { base };
+  const k = await commitById(known.id, tx);
+  if (!k || k.purgedAt) return { base };
+  return { base: k, clampedFrom: base.id };
+}
+
 /**
  * Contract section 6, in one transaction:
  *   1. lock the volume;
@@ -217,7 +279,9 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   const carries = subPath === '' && removedCopiesOf(args.stats).length > 0;
   const foreignOnly = args.foreignOnly === true && !carries;
   let written: CommitRecord | null = null;
+  let clamped: { declared: string; used: string } | null = null;
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
+    clamped = null; // a retried transaction decides again
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('update');
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
 
@@ -263,22 +327,28 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
       return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
     }
+    // The base the merge diffs against: never a head commit this mount was
+    // not given (givenBase), or the merge deletes what the mount never saw.
+    const given = await givenBase(tx, vol.id, args.mountId, base);
+    const baseId = given.clampedFrom ? given.base!.id : args.baseCommitId;
+    if (given.clampedFrom) clamped = { declared: given.clampedFrom, used: baseId! };
 
     const now = new Date();
     const meta = args.meta ?? [];
     const pending = args.hostId ? (args.pendingBlocks ?? []) : [];
     const common = {
-      id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId: args.baseCommitId,
+      id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId,
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
       subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
-      logicalBytes: args.logicalBytes, fileCount: args.fileCount, stats: args.stats ?? {}, createdAt: now,
+      logicalBytes: args.logicalBytes, fileCount: args.fileCount,
+      stats: clamped ? { ...(args.stats ?? {}), declared_base_id: clamped.declared } : (args.stats ?? {}), createdAt: now,
       metaFlushed: meta.length === 0,
     };
     // The commit row first (the rows below reference it), then every other
     // write in one round trip: none of them reads what another writes.
     const writes: Array<PromiseLike<unknown>> = [];
     let out: SubmitResult;
-    if (vol.headCommitId === args.baseCommitId && !busy && subPath === '' && !foreignOnly) {
+    if (vol.headCommitId === baseId && !busy && subPath === '' && !foreignOnly) {
       const seq = Number(vol.commitSeq) + 1;
       [written] = await tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
@@ -312,12 +382,12 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     // commit exists the parked job is superseded: its data is on its way to
     // the head again, the alert stops counting it, and an admin retry (which
     // would re-apply stale changes over newer ones) refuses it.
-    if (args.mountId && args.baseCommitId) {
+    if (args.mountId && baseId) {
       writes.push(tx.execute(sql`
         UPDATE volume_merge_jobs j SET superseded_at = now()
           FROM volume_commits s
          WHERE j.volume_id = ${vol.id} AND j.state = 'failed' AND j.superseded_at IS NULL
-           AND s.id = j.side_commit_id AND s.mount_id = ${args.mountId} AND s.base_id = ${args.baseCommitId}
+           AND s.id = j.side_commit_id AND s.mount_id = ${args.mountId} AND s.base_id = ${baseId}
            AND s.id <> ${args.commitId}`));
     }
     if (args.mountId) {
@@ -328,6 +398,8 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     return out;
   });
   if (written) void writeCommitJson(written);
+  const clampedBase = clamped as { declared: string; used: string } | null;
+  if (clampedBase) alertClampedBase(args, clampedBase);
   notifyVol(headKey(args.volumeId));
   // Only a commit on the head moves it; a queued one is synced to when its
   // merge lands (completeMerge schedules the syncs then).
@@ -557,6 +629,20 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   return commandId;
 }
 
+/**
+ * A mount named a base it was never given (givenBase). Its data is safe (the
+ * merge diffs against what it was given), but the claim says some part of
+ * the system thinks the mount holds files it does not: alert, so it is found.
+ */
+function alertClampedBase(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'commitId'>, c: { declared: string; used: string }): void {
+  console.error(`[vol] ALERT commit ${args.commitId} of mount ${args.mountId} on ${args.volumeId} named base ${c.declared}, `
+    + `newer than anything the mount was given; merged against ${c.used} instead so nothing the mount never saw is deleted`);
+  captureMessage('volume commit named a base its mount was never given', 'warning', {
+    alertKey: 'vol_commit_base_not_given', volumeId: args.volumeId, mountId: args.mountId ?? null, commitId: args.commitId,
+    declaredBaseId: c.declared, usedBaseId: c.used,
+  });
+}
+
 /** A parked job is committed data that is not on the head: page on it, never just log. */
 function alertParkedJob(volumeId: string, jobId: string, error: string): void {
   console.error(`[vol] ALERT merge job ${jobId} of ${volumeId} parked as failed: ${error}. Its side commit stays pinned; `
@@ -749,6 +835,75 @@ export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_fo
   }
   void dispatchMerge(rows[0]!.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${rows[0]!.volumeId}: ${e?.message ?? e}`));
   return 'ok';
+}
+
+/**
+ * Where a volume's writes are stuck (admin). Every API write and every mount
+ * commit queues behind the volume's merge FIFO while it holds a job, and a
+ * detach waits for its final commit's merge, so a wedged head job shows up as
+ * writes that time out and detaches left `unmounting`. This answers which job
+ * is at the head, how often it failed, how long it still backs off, and what
+ * command (and host) holds it; plus the open intents and the mounts in a
+ * transition.
+ */
+export async function mergeQueueReport(volumeId: string) {
+  const [vol] = await db.select({ id: volumes.id, head: volumes.headCommitId, seq: volumes.commitSeq, gateway: volumes.gatewayHostId, syncMode: volumes.syncMode })
+    .from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  if (!vol) return null;
+  const jobs = await db.execute(sql`
+    SELECT j.id, j.seq, j.state, j.side_commit_id, j.sub_path, j.attempts, j.failures, j.not_before, j.error, j.created_at,
+           j.command_id, c.status AS command_status, c.host_id AS command_host, c.created_at AS command_created_at,
+           c.picked_at AS command_picked_at, s.mount_id, s.base_id, s.author_kind, s.kind AS side_kind
+      FROM volume_merge_jobs j
+      JOIN volume_commits s ON s.id = j.side_commit_id
+      LEFT JOIN host_commands c ON c.id = j.command_id
+     WHERE j.volume_id = ${volumeId} AND (j.state IN ('pending', 'running') OR (j.state = 'failed' AND j.superseded_at IS NULL))
+     ORDER BY j.seq LIMIT 200
+  `) as any[];
+  const intents = await db.execute(sql`
+    SELECT id, host_id, mount_id, commit_id, upload_id, created_at, lease_expires_at FROM volume_commit_intents
+     WHERE volume_id = ${volumeId} AND state = 'active' ORDER BY created_at LIMIT 50
+  `) as any[];
+  const mounts = await db.execute(sql`
+    SELECT m.id, m.sandbox_id, m.host_id, m.state, m.generation, m.mounted_commit_id, m.base_commit_id, m.last_commit_id,
+           m.error, m.updated_at, m.command_id, c.op AS command_op, c.status AS command_status, c.created_at AS command_created_at
+      FROM volume_mounts m LEFT JOIN host_commands c ON c.id = m.command_id
+     WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL ORDER BY m.updated_at DESC LIMIT 100
+  `) as any[];
+  const now = Date.now();
+  const head = jobs.find((j: any) => j.state === 'pending' || j.state === 'running') ?? null;
+  return {
+    volume_id: vol.id, head_commit_id: vol.head, commit_seq: Number(vol.seq), gateway_host_id: vol.gateway, sync_mode: vol.syncMode,
+    queue: {
+      pending: jobs.filter((j: any) => j.state === 'pending').length,
+      running: jobs.filter((j: any) => j.state === 'running').length,
+      parked: jobs.filter((j: any) => j.state === 'failed').length,
+      head_job_id: head?.id ?? null,
+      head_backoff_ms: head?.not_before ? Math.max(0, new Date(head.not_before).getTime() - now) : 0,
+    },
+    jobs: jobs.map((j: any) => ({
+      id: j.id, seq: Number(j.seq), state: j.state, side_commit_id: j.side_commit_id, base_commit_id: j.base_id, mount_id: j.mount_id,
+      author_kind: j.author_kind, sub_path: j.sub_path, attempts: Number(j.attempts), failures: Number(j.failures),
+      not_before: j.not_before, error: j.error, created_at: j.created_at,
+      command: j.command_id ? { id: j.command_id, status: j.command_status, host_id: j.command_host, created_at: j.command_created_at, picked_at: j.command_picked_at } : null,
+    })),
+    intents, mounts,
+  };
+}
+
+/**
+ * Run the volume's merge FIFO now (admin): every pending job's backoff is
+ * lifted (its attempts and failures stay, so a job at fault still parks) and
+ * the next batch is dispatched. A running batch is left alone: its command
+ * ends (or the reaper times it out) and requeues on its own. Returns the
+ * number of jobs whose backoff was lifted and the command dispatched, if any.
+ */
+export async function kickMergeQueue(volumeId: string): Promise<{ lifted: number; commandId: string | null }> {
+  const lifted = await db.update(volumeMergeJobs).set({ notBefore: null })
+    .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending'), sql`${volumeMergeJobs.notBefore} IS NOT NULL`))
+    .returning({ id: volumeMergeJobs.id });
+  const commandId = await dispatchMerge(volumeId);
+  return { lifted: lifted.length, commandId: commandId ?? null };
 }
 
 /** Job state for a waiter: `done` with the side commit's outcome, `pending`, or `failed`. */
