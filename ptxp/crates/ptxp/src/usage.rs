@@ -585,8 +585,13 @@ impl Guard {
 /// quick read; the list rates when it is slow), the limits, the pool. At
 /// most 12 s: Platinum enforces the limits itself, the guard only tells.
 pub async fn guard(c: &Ctx, n: usize, size: spec::Size) -> Guard {
+    guard_within(c, n, size, Duration::from_secs(12)).await
+}
+
+/// [`guard`] in at most `t` (`ptxp new`: one box the user asked for in a
+/// window that is waiting; a slow usage read prices at the list rates).
+pub async fn guard_within(c: &Ctx, n: usize, size: spec::Size, t: Duration) -> Guard {
     let day = ptxp_metrics::time::now_ms().saturating_sub(86_400_000);
-    let t = Duration::from_secs(12);
     let (u, lim, q) = tokio::join!(tokio::time::timeout(t, billing::usage(c, Some(day))), tokio::time::timeout(t, billing::limits(c)), tokio::time::timeout(t, billing::quota(c)));
     let u = u.ok().and_then(|u| u.ok());
     let lim = lim.ok().and_then(|l| l.ok());

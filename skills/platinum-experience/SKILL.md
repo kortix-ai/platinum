@@ -43,7 +43,7 @@ The box the user is typing in must stay responsive. Before a heavy job, check
 |---|---|
 | Light work (edits, a single test, git) | run it here |
 | A build, full test suite, big install, or a second agent, and the context says "This box has headroom" | run it here |
-| The same, but it says "This box is busy" (load at or above its CPU count, CPU or memory pressure, RAM short) | run it on another box: `ptxp fork main exp-1` (a copy of this disk, `/work` included), then `ptxp exec exp-1 -- 'cd /work/<repo> && <cmd>'` |
+| The same, but it says "This box is busy" (load at or above its CPU count, CPU or memory pressure, RAM short) | run it on another box: `ptxp fork -o json` (a copy of this disk, `/work` included, named the next free `<box>-N`; `ptxp fork <name>` to choose), then `ptxp exec <name> -- 'cd /work/<repo> && <cmd>'` |
 | N parallel agents or a test matrix | `ptxp scale <n>` creates `main-1`…`main-<n>` from the saved machine, in parallel; give each one task with `ptxp exec main-<i> -- '<cmd>'` |
 | The work itself needs a bigger machine | ask the user, then `ptxp resize <box> --cpu 8 --ram 16g --yes` |
 
@@ -136,5 +136,8 @@ boxes and creates none once a spend limit is reached.
   `ptxp stop` or `ptxp restore` on a box someone is using (including the one you
   run on: it stops you too), `ptxp rm`, `ptxp local exec`, writing to the user's
   computer.
-- Prefer a new box over overloading the one the user is typing in.
+- Prefer a new box over overloading the one the user is typing in. A new
+  terminal window on a busy box already asks the user whether to open on a
+  new one (`ptxp config set new-window ask|auto|main` changes when);
+  `ptxp new` opens this terminal on a fresh box.
 - `ptxp doctor -o json` is the first step when something on a box does not work.

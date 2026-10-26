@@ -707,3 +707,127 @@ async fn a_reconnect_resumes_at_the_byte_and_says_when_the_box_restarted() {
     r.ctl(2, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
 }
+
+// ── the new-window gate ──────────────────────────────────────────────────────
+
+mod gate {
+    use super::*;
+    use ptxp_ui::prompt::{Pick, PickOption};
+
+    fn pick(new_by_default: bool) -> Pick {
+        Pick { question: "main is busy · cpu 92% — open this window on a new box?".into(), options: vec![PickOption::new('y', ""), PickOption::new('n', "")], default: if new_by_default { 0 } else { 1 } }
+    }
+
+    /// A gate whose question is ready after `delay`; option 1 (`n`) opens here.
+    fn gate(q: Option<Pick>, delay: Duration, wait: Duration, timeout: Duration) -> (Gate, Arc<Mutex<Option<GateOutcome>>>) {
+        let outcome = Arc::new(Mutex::new(None));
+        let ask = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            q.map(|pick| Question { pick, here: 1 })
+        });
+        (Gate { ask, wait, timeout, outcome: outcome.clone() }, outcome)
+    }
+
+    impl Rig {
+        fn start_gated(&mut self, g: Gate) -> tokio::task::JoinHandle<anyhow::Result<i32>> {
+            let (fake, term) = (self.fake.clone(), self.term.take().unwrap());
+            tokio::spawn(async move { run_gated(&*fake, dev_box(), "tab-t", &AttachOpts { from_hook: true, ..Default::default() }, term, tune(), Some(g)).await })
+        }
+    }
+
+    fn got(o: &Arc<Mutex<Option<GateOutcome>>>) -> GateOutcome {
+        o.lock().unwrap().clone().expect("the gate reported")
+    }
+
+    #[tokio::test]
+    async fn no_question_opens_the_session_at_once() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(None, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        assert!(matches!(r.next().await, Ev::Init(0, _)));
+        r.until_out("drawn0").await;
+        assert_eq!(r.out.text(), "drawn0", "nothing was shown");
+        let out = got(&o);
+        assert!(!out.asked && !out.late && out.choice.is_none());
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_box_asks_and_y_goes_elsewhere_without_a_session() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::from_millis(30), Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        assert!(r.out.text().contains("main is busy · cpu 92%"), "{}", r.out.text());
+        r.key(b"y").await;
+        assert_eq!(done(h).await.unwrap(), crate::EXIT_ELSEWHERE);
+        assert!(r.log.try_recv().is_err(), "no init line: no session was started on the busy box");
+        let out = got(&o);
+        assert_eq!((out.asked, out.choice, out.how), (true, Some(0), Some(Answered::Key)));
+    }
+
+    #[tokio::test]
+    async fn n_opens_here_and_keys_typed_before_the_question_reach_the_box() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::from_millis(80), Duration::from_secs(2), Duration::from_secs(10));
+        r.key(b"ls").await;
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        r.key(b"n").await;
+        assert!(matches!(r.next().await, Ev::Init(0, _)));
+        assert_eq!(r.next().await, Ev::Key(0, b"ls".to_vec()), "typed before the question: the shell's, not an answer");
+        r.until_out("drawn0").await;
+        assert_eq!((got(&o).choice, got(&o).how), (Some(1), Some(Answered::Key)));
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enter_and_the_timeout_take_the_default() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(false)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[y/N]").await;
+        r.key(b"\r").await;
+        assert!(matches!(r.next().await, Ev::Init(0, _)), "n by default: here");
+        assert_eq!((got(&o).choice, got(&o).how), (Some(1), Some(Answered::Enter)));
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_millis(150));
+        let h = r.start_gated(g);
+        assert_eq!(done(h).await.unwrap(), crate::EXIT_ELSEWHERE, "Y by default, unanswered");
+        assert_eq!((got(&o).choice, got(&o).how), (Some(0), Some(Answered::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn a_late_question_is_dropped_and_ctrl_c_stays_local() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::from_secs(5), Duration::from_millis(100), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        assert!(matches!(r.next().await, Ev::Init(0, _)), "the window opened here");
+        assert!(got(&o).late && !got(&o).asked);
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+
+        let mut r = rig(true).await;
+        let (g, _o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        r.key(b"\x03").await;
+        assert_eq!(done(h).await.unwrap(), 130, "Ctrl-C: the hook stays local");
+    }
+
+    #[tokio::test]
+    async fn no_terminal_never_asks() {
+        let mut r = rig(false).await;
+        let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        assert!(matches!(r.next().await, Ev::Init(0, _)));
+        assert!(!got(&o).asked);
+        r.ctl(0, Ctl::Close(1000)).await;
+        let _ = done(h).await;
+    }
+}
