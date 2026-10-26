@@ -140,6 +140,13 @@ def summary_of(rid, status=None):
     summary = _read(os.path.join(d, "summary.json")) or {
         **(st.get("summary") or {}), "partial": True,
         "id": rid, "target": spec.get("target"), "label": spec.get("label")}
+    # A runner can die before finalizing its bank. Retain observed failures,
+    # but never use progress as proof of bank completion or successful cleanup.
+    progress = st.get("dynamic_progress") or {}
+    if progress.get("failed", 0):
+        dynamic = summary.get("dynamic_cases") or {}
+        summary["dynamic_cases"] = {
+            **dynamic, "observed_failures": max(dynamic.get("observed_failures", 0), progress["failed"])}
     for key in ("cleanup", "after_exit"):
         if st.get(key):
             summary[key] = st[key]

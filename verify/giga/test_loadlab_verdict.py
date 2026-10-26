@@ -354,6 +354,47 @@ class CacheAndConsumerTests(unittest.TestCase):
             self.assertEqual(result["verdict"], "INVALID")
             self.assertEqual(listed[0]["summary"]["verdict"], "INVALID")
 
+    def test_recorded_dynamic_failure_survives_missing_or_stale_summary(self):
+        summaries = (None, {"partial": True},
+                     {"dynamic_cases": {"observed_failures": 0}})
+        with tempfile.TemporaryDirectory() as root, patch.object(loadlab, "ROOT", root):
+            for index, saved in enumerate(summaries):
+                with self.subTest(saved=saved):
+                    rid = f"ll-interrupted-{index}"
+                    directory = os.path.join(root, rid)
+                    os.mkdir(directory)
+                    loadlab._write(os.path.join(directory, "spec.json"),
+                                   spec(benchmark_profile="fixture", workflows=[], checks=[], load=[]))
+                    loadlab._write(os.path.join(directory, "status.json"),
+                                   {"state": "failed", "dynamic_progress": {"failed": 1}})
+                    if saved is not None:
+                        loadlab._write(os.path.join(directory, "summary.json"), saved)
+                    direct = loadlab.summary_of(rid)
+                    listed = next(row for row in loadlab.list_runs() if row["id"] == rid)["summary"]
+                    for result in (direct, listed):
+                        self.assertEqual(result["verdict"], "FAIL")
+                        self.assertTrue(any(reason["code"] == "dynamic_case_failure"
+                                            and reason["outcome"] == "FAIL"
+                                            for reason in result["verdict_reasons"]))
+
+    def test_dynamic_progress_cannot_qualify_a_missing_final_summary(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(loadlab, "ROOT", root):
+            for state in ("failed", "done"):
+                with self.subTest(state=state):
+                    rid = f"ll-unfinished-{state}"
+                    directory = os.path.join(root, rid)
+                    os.mkdir(directory)
+                    loadlab._write(os.path.join(directory, "spec.json"),
+                                   spec(benchmark_profile="fixture", workflows=[], checks=[], load=[]))
+                    loadlab._write(os.path.join(directory, "status.json"), {
+                        "state": state,
+                        "dynamic_progress": {"failed": 0, "oracle_pass": 549, "complete": True},
+                    })
+                    result = loadlab.summary_of(rid)
+                    self.assertEqual(result["verdict"], "INVALID")
+                    self.assertTrue(any(reason["code"] == "partial_summary"
+                                        for reason in result["verdict_reasons"]))
+
     def test_retrospective_environment_confounder_invalidates_a_green_report(self):
         run = {"state": "done", "spec": spec(), "summary": evidence()}
         job = {"id": "ll-fixture", "preset": "fixture", "target": "lane"}
