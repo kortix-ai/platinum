@@ -58,6 +58,10 @@ pub struct MountRow {
     pub state: String,
     #[serde(default)]
     pub share_effective: Option<String>,
+    /// The share the mount asked for (`share`): a `node` request that runs
+    /// private is remounted as a `node` request again.
+    #[serde(default)]
+    pub share: Option<String>,
     #[serde(default)]
     pub mounted_commit_id: Option<String>,
     #[serde(default)]
@@ -321,8 +325,18 @@ pub async fn remount(ctx: &Ctx, b: &DevBox, m: &MountRow, volume: &str) -> anyho
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    sandbox::attach_mount(ctx, b, &MountReq { volume: volume.to_string(), mount_path: m.mount_path.clone(), read_only: false, share: Some("private".into()) }).await?;
+    sandbox::attach_mount(ctx, b, &remount_req(m, volume)).await?;
     Ok(())
+}
+
+/// The attach a remount sends: the share the mount asked for, so a `node`
+/// request that ran private asks `node` again (falling back to private).
+pub fn remount_req(m: &MountRow, volume: &str) -> MountReq {
+    if m.share.as_deref() == Some("node") {
+        MountReq::node(volume, m.mount_path.clone())
+    } else {
+        MountReq::private(volume, m.mount_path.clone())
+    }
 }
 
 /// Every private read/write mount of `volume` on a running box, brought to
@@ -479,6 +493,16 @@ mod tests {
 
     fn row(state: &str, share: &str, commit: Option<&str>) -> MountRow {
         MountRow { id: "vm_1".into(), sandbox_id: "sbx_1".into(), mount_path: "/home/dev".into(), state: state.into(), share_effective: Some(share.into()), mounted_commit_id: commit.map(String::from), ..Default::default() }
+    }
+
+    #[test]
+    fn remount_asks_the_share_the_mount_asked() {
+        let mut m = row("mounted", "private", Some("vc_1"));
+        let r = serde_json::to_value(remount_req(&m, "vol_1")).unwrap();
+        assert_eq!(r, json!({"volume":"vol_1","mount_path":"/home/dev","read_only":false,"share":"private"}));
+        m.share = Some("node".into());
+        let r = serde_json::to_value(remount_req(&m, "vol_1")).unwrap();
+        assert_eq!(r, json!({"volume":"vol_1","mount_path":"/home/dev","read_only":false,"share":"node","share_fallback":"private"}));
     }
 
     fn c(id: &str, seq: Option<u64>, kind: &str, mount: Option<&str>, merged: &[&str]) -> CommitInfo {

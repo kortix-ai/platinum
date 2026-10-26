@@ -897,7 +897,7 @@ async fn share(g: &Global, box_name: Option<String>, dry_run: bool, yes: bool, f
             CliError::new(why).hint(if back { "nothing moved: /work is as it was".to_string() } else { format!("the old /work is at {old} on {}: sudo mv it back to /work", b.name) })
         }
     };
-    let req = sandbox::MountReq { volume: volume.clone(), mount_path: spec::WORK.into(), read_only: false, share: Some("node".into()) };
+    let req = sandbox::MountReq::node(volume.clone(), spec::WORK);
     let m = match sandbox::attach_mount(&c, &b, &req).await {
         Ok(m) => m,
         Err(e) => return Err(undo(format!("the workspace did not mount: {e}")).await.into()),
