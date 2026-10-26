@@ -97,12 +97,15 @@ What we promise, to be proven cell by cell.
 - **No cell may ever lose state.** A W8 or W16 cell that loses RAM, the process or files is a **SEVERITY-1 ✗** regardless of column.
   State-loss severity requires a completed proof, carried as `failure_category:
   state_loss` (or an explicit `metrics.state_loss` proof count), never inferred
-  from diagnostic text. Wrong/missing RAM bytes and a confirmed absent pre-stop
+  from diagnostic text. Wrong/missing RAM bytes and a confirmed absent or dead pre-stop
   process qualify. A clock sample qualifies only when finite and more than 2.5 s
   outside its full request interval, with no observer wall-clock step. Slow execs
   with an in-interval timestamp remain latency FAILs without state-loss severity.
   Failed/throttled HTTP probes, failed commands and malformed samples remain
   FAILs with incomplete state evidence; they never re-arm the original oracle.
+  Linux process presence includes a live `/proc/<pid>/stat` state: a zombie or
+  dead process cannot qualify just because `kill -0` succeeds. This presence
+  probe does not attest PID generation/reuse or continuous process progress.
   W8 counter nonprogress is not loss proof; a valid observed rollback is.
 - **Continuous workflows W5, W6 and W7 under C16 (CP deploy) must be ✓.** A deploy that drops users' terminals, previews or streams is a release blocker.
 

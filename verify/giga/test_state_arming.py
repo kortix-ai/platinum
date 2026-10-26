@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -81,6 +82,49 @@ class StateArmingTests(unittest.TestCase):
                         os.killpg(pid, signal.SIGTERM)
                 except (FileNotFoundError, ProcessLookupError, ValueError):
                     pass
+
+    def test_dead_unreaped_process_is_not_accepted_as_live_state(self):
+        with tempfile.TemporaryDirectory(prefix="giga-state-liveness-") as directory:
+            root = Path(directory)
+            ram = root / "ram"
+            ram.write_bytes(os.urandom(4096))
+            sha = hashlib.sha256(ram.read_bytes()).hexdigest()
+            process = subprocess.Popen(["sleep", "120"], cwd=root, start_new_session=True,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+
+            def execute(_sid, command, check_rc=True):
+                result = subprocess.run(
+                    ["sh", "-c", command.replace("/dev/shm/giga", str(ram))],
+                    cwd=root, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=5)
+                if check_rc and result.returncode:
+                    raise core.Fail("isolated guest command failed: " + result.stderr)
+                return result.stdout.replace(str(ram), "/dev/shm/giga"), result.returncode, 0
+
+            guest = SimpleNamespace(exec=execute)
+            try:
+                sk.verify_same_machine(guest, "isolated-state-fixture", sha, str(process.pid), "healthy")
+                os.kill(process.pid, signal.SIGTERM)
+                stat = Path("/proc", str(process.pid), "stat")
+                deadline = time.monotonic() + 3
+                state = None
+                while time.monotonic() < deadline:
+                    state = stat.read_text().rsplit(") ", 1)[1].split()[0]
+                    if state == "Z":
+                        break
+                    time.sleep(.01)
+                self.assertEqual(state, "Z")
+                self.assertEqual(hashlib.sha256(ram.read_bytes()).hexdigest(), sha)
+                with self.assertRaises(core.StateLoss):
+                    sk.verify_same_machine(guest, "isolated-state-fixture", sha,
+                                           str(process.pid), "dead-unreaped")
+                process.wait(timeout=3)
+                with self.assertRaises(core.StateLoss):
+                    sk.verify_same_machine(guest, "isolated-state-fixture", sha,
+                                           str(process.pid), "absent")
+            finally:
+                process.terminate()
+                process.wait(timeout=3)
 
 
 if __name__ == "__main__":

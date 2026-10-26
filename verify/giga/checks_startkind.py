@@ -186,9 +186,12 @@ def verify_same_machine(ctx, sid, sha, pid, what):
     if match[1] != sha:
         raise StateLoss(f"{what}: RAM changed (a cold boot or corruption): /dev/shm/giga differs")
     process = _state_exec(ctx, sid, f"if [ ! -d /proc/{pid} ]; then echo gone; "
-                          f"elif kill -0 {pid}; then echo alive; else exit 2; fi", what)
-    if process == "gone":
-        raise StateLoss(f"{what}: the process started before the stop (pid {pid}) is gone")
+                          f"elif kill -0 {pid}; then record=$(cat /proc/{pid}/stat) || exit 2; "
+                          "state=${record##*) }; state=${state%% *}; "
+                          "case \"$state\" in Z|X|x) echo dead;; "
+                          "R|S|D|T|t|W|K|P|I) echo alive;; *) exit 2;; esac; else exit 2; fi", what)
+    if process in ("gone", "dead"):
+        raise StateLoss(f"{what}: the process started before the stop (pid {pid}) is {process}")
     if process != "alive":
         raise StateProbeIncomplete(f"{what}: invalid process response {process[:120]!r}")
     t1, m1 = time.time(), time.monotonic()

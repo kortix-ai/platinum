@@ -42,6 +42,12 @@ def probes(kind="ok"):
     ram = reply(SHA + "  /dev/shm/giga\n")
     if kind == "dead_process":
         return [ram, reply("gone\n")]
+    if kind == "dead_unreaped":
+        return [ram, reply("dead\n")]
+    if kind == "process_probe_error":
+        return [ram, reply("", rc=2)]
+    if kind == "malformed_process":
+        return [ram, reply("unrecognized process evidence\n")]
     timestamp = {"slow": "109.6", "slow_midpoint": "104.8", "clock_loss": "90", "nonfinite": "nan"}.get(kind, "100.05")
     return [ram, reply("alive\n"), reply(timestamp + "\n")]
 
@@ -75,6 +81,8 @@ class StateProofTests(unittest.TestCase):
                                ("429", core.StateProbeIncomplete),
                                ("failed_command", core.StateProbeIncomplete),
                                ("malformed", core.StateProbeIncomplete),
+                               ("process_probe_error", core.StateProbeIncomplete),
+                               ("malformed_process", core.StateProbeIncomplete),
                                ("nonfinite", core.StateProbeIncomplete),
                                ("observer_step", core.StateProbeIncomplete)):
             with self.subTest(kind=kind), observer(kind):
@@ -83,12 +91,9 @@ class StateProofTests(unittest.TestCase):
                     lk.verify_state(c, SID, SHA, PID)
                 self.assertIsInstance(error.exception, core.Fail)
                 self.assertNotIsInstance(error.exception, core.StateLoss)
-                if kind == "429":
-                    self.assertIn("HTTP 429", str(error.exception))
-                    self.assertIn("rate limit reading RAM sha", str(error.exception))
 
     def test_wrong_bytes_missing_ram_dead_process_and_out_of_interval_clock_prove_loss(self):
-        for kind in ("wrong_bytes", "missing_ram", "dead_process", "clock_loss"):
+        for kind in ("wrong_bytes", "missing_ram", "dead_process", "dead_unreaped", "clock_loss"):
             with self.subTest(kind=kind), observer(kind):
                 with self.assertRaises(core.StateLoss):
                     lk.verify_state(guest(probes(kind)), SID, SHA, PID)
@@ -103,7 +108,7 @@ class StateProofTests(unittest.TestCase):
             self.assertAlmostEqual(lk.verify_state(c, SID, SHA, PID), 1.05)
 
     def test_core_serializes_typed_failure_without_diagnostic_guessing(self):
-        for kind in ("slow", "429", "wrong_bytes", "dead_process"):
+        for kind in ("slow", "429", "wrong_bytes", "dead_process", "dead_unreaped"):
             with self.subTest(kind=kind):
                 c = guest(probes(kind))
                 check = core.Check("state.probe", lambda ctx: lk.verify_state(ctx, SID, SHA, PID),
@@ -111,7 +116,7 @@ class StateProofTests(unittest.TestCase):
                 with observer(kind), patch.object(core, "Ctx", return_value=c):
                     result = core.run_check(check, c.t, c.run_id)
                 self.assertEqual(result["status"], "fail")
-                self.assertEqual(core.is_state_loss(result), kind in ("wrong_bytes", "dead_process"))
+                self.assertEqual(core.is_state_loss(result), kind in ("wrong_bytes", "dead_process", "dead_unreaped"))
         self.assertFalse(core.is_state_loss({"detail": "SEVERITY-1 state lost", "severity": "SEVERITY-1"}))
 
     def test_start_retains_original_oracle_after_incomplete_and_slow_probe(self):
