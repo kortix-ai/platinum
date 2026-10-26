@@ -165,6 +165,11 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	// the job, so they load for the whole batch at once; only the apply,
 	// which reads the head as earlier jobs left it, runs in FIFO order.
 	ins := g.loadJobs(ctx, s, r.Jobs, subs)
+	if s.checkIndex = g.sampleIndexCheck(r, s.baseIdx); s.checkIndex {
+		if err := g.checkSides(ctx, s, r.Jobs, subs, ins); err != nil {
+			return nil, err
+		}
+	}
 	// A drive mount's consecutive jobs apply once, folded (fold.go).
 	units := g.foldJobs(ctx, r.Jobs, subs, ins)
 	s.steps.mark("load")
@@ -223,6 +228,12 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	out.Stats = co.Stats
 	out.Stats["jobs"] = len(r.Jobs)
 	out.Stats["applies"], out.Stats["folded"] = len(units), folded
+	if s.checkIndex {
+		out.Stats["index_checked"] = true
+		if s.diverged > 0 {
+			out.Stats["index_diverged"] = s.diverged
+		}
+	}
 	out.Stats["duration_ms"] = time.Since(start).Milliseconds()
 	if g.cfg.CP != nil {
 		if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {

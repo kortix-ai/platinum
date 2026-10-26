@@ -31,6 +31,14 @@ type Config struct {
 	ScratchLimit   int64  // copied-up bytes per mutation; default 2 GiB
 	SubdirMaxBytes int64  // default 10 GiB
 	CP             CPClient
+	// IndexCheckEvery: one drive merge in this many checks its indexes
+	// against full walks of their images (indexcheck.go); 0 is 32, below 0
+	// never. IndexCheckMaxEntries skips heads with more entries (0: 200k).
+	// The check reports (log line, merge stats) and never fails a merge
+	// unless IndexCheckEnforce is set.
+	IndexCheckEvery      int
+	IndexCheckMaxEntries int64
+	IndexCheckEnforce    bool
 	// Grants verifies X-Pt-Vol-Grant. Nil refuses every HTTP request until
 	// SetGrantKeys installs the keys.
 	Grants *GrantVerifier
@@ -257,6 +265,10 @@ type session struct {
 	walks    map[string][16]byte // fs subtrees to re-list (moved or copied dirs)
 	parents  map[string]bool     // dirs whose mtime moves to now
 	keepVids map[string]bool     // dirs re-read for size only (merge)
+	// checkIndex compares the published index with a full walk of the
+	// image (a sampled drive merge, indexcheck.go).
+	checkIndex bool
+	diverged   int // indexes the check found diverged (not inherited)
 	// Paths an overwrite removed (a write, copy, move or upload), reported
 	// with the commit; the list is capped, the count is not.
 	overwritten      []volimg.Report
@@ -464,6 +476,19 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 			return out, fmt.Errorf("volgw: fsck of the result failed: %w", err)
 		}
 	}
+	var full []volimg.EntryOp
+	if s.checkIndex {
+		var err error
+		if full, err = volimg.FullIndex(s.fs, vid); err != nil {
+			if s.g.cfg.IndexCheckEnforce {
+				return out, fmt.Errorf("volgw: index check: %w", err)
+			}
+			s.g.cfg.Logf("[volgw] %s index check of merge %s skipped: full walk: %v", s.vol, s.commitID, err)
+			s.checkIndex = false
+		} else {
+			s.steps.mark("fullIndex")
+		}
+	}
 	sf, err := s.fs.StatFS()
 	if err != nil {
 		return out, err
@@ -486,6 +511,12 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 		return out, err
 	}
 	s.steps.mark("buildIndex")
+	if s.checkIndex {
+		if err := s.checkResult(idx, full); err != nil {
+			return out, err
+		}
+		s.steps.mark("indexCheck")
+	}
 	ups = append(ups, iups...)
 	ups = append(ups, volimg.Upload{File: dir + "/index.bin", Raw: idx.Raw})
 	res, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, ups, s.g.cfg.Parallelism)

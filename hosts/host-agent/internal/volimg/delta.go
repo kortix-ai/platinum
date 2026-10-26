@@ -2,7 +2,9 @@ package volimg
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 	"syscall"
 )
@@ -13,15 +15,34 @@ type DeltaStats struct {
 	ChangedPaths    int
 	DeletedPaths    int
 	RescannedDirs   int
+	// DirentBlocks counts the dirty blocks read as directory blocks to find
+	// the directories whose entries changed.
+	DirentBlocks int
+	// FullRescan is set when the delta could not place every changed inode
+	// and diffed a full walk of the image against the base instead.
+	FullRescan bool
 }
+
+// maxDirentScan bounds how many dirty blocks outside inode tables and the
+// changed files' extents one delta reads to look for directory blocks. Past
+// it the delta diffs a full walk instead: the placement check alone cannot
+// see a rename or a new link of an inode that stays at its old path too.
+var maxDirentScan = 16384 // a var for the test that lowers it
 
 // BuildDelta turns the fs blocks a commit dirtied into index ops against the
 // base index (contract 7.3 step 6). fs is a read-only helper over the new
 // image; dirtyFSBlocks are 4 KiB fs block numbers written since the base.
 //
-// Changed inodes come from dirty inode-table blocks. A changed directory is
-// rescanned against its base children, which finds creates, deletes, renames
-// and hardlinks, since every dirent change rewrites its directory's inode.
+// An object is an inode number and its generation: a freed inode number the
+// fs hands out again is a new object, so the base's paths of the old one are
+// a delete and wherever the new one sits is a create. Changed inodes come
+// from dirty inode-table blocks. The directories rescanned against their
+// base children are the changed ones, the parents of every object that went
+// away, and the owners of the dirty directory blocks, which is how a create
+// is found in a directory whose own inode did not change (pt-volfs, unlike
+// the kernel, leaves a parent's times alone). Every changed inode still in
+// use must end up at a path; if one does not, the delta is replaced by a
+// diff of a full walk against the base, so the index never misses a path.
 // Every emitted entry carries vid = commitID. The ops go to WriteIndex.
 func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uint64, commitID string) ([]EntryOp, DeltaStats, error) {
 	var st DeltaStats
@@ -32,30 +53,94 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	cands := inodesInBlocks(geo, dirtyFSBlocks)
 	st.CandidateInodes = len(cands)
-	if len(cands) == 0 {
-		return nil, st, nil
-	}
-	ents, err := fs.IGetN(cands)
+	hidden, err := hiddenInodes(fs.img)
 	if err != nil {
 		return nil, st, err
 	}
-	now := make(map[uint32]*Entry, len(cands)) // nil: not allocated now
-	for i, ino := range cands {
-		now[ino] = ents[i]
+	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
+		paths: NewPathBudget(), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden}
+	if len(cands) > 0 {
+		ents, err := fs.IGetN(cands)
+		if err != nil {
+			return nil, st, err
+		}
+		for i, ino := range cands {
+			d.now[ino] = ents[i]
+		}
 	}
 
-	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: now, emitted: map[string]bool{}, paths: NewPathBudget()}
-
-	// Directories that changed and still sit where the base had them.
-	type dirAt struct {
-		path string
-		ino  uint32
-	}
-	var rescans []dirAt
-	rescanned := map[uint32]bool{}
+	// Which objects stayed, which went away and which are new.
+	dirs := map[string]bool{}
+	var gone []string
 	for _, ino := range cands {
-		e := now[ino]
+		cur := d.now[ino]
+		rows, err := base.ByIno(ctx, uint64(ino))
+		if err != nil {
+			return nil, st, err
+		}
+		for _, r := range rows {
+			if cur != nil && r.Igen == cur.Igen {
+				if cur.Type == TypeDir {
+					dirs[r.Path] = true
+				}
+				continue
+			}
+			// The object at r.Path is gone: its parent's entries changed.
+			gone = append(gone, r.Path)
+			if r.Path != "" {
+				dirs[ParentOf(r.Path)] = true
+			}
+		}
+	}
+	scanned, complete, err := d.direntOwners(geo, dirtyFSBlocks, cands, dirs)
+	if err != nil {
+		return nil, st, err
+	}
+	st.DirentBlocks = scanned
+	if !complete {
+		return d.finishFull(st)
+	}
+
+	// Parents first: a rescan replaces whatever its children's rescans would
+	// have said about a path it deletes or walks anew.
+	order := make([]string, 0, len(dirs))
+	for p := range dirs {
+		order = append(order, p)
+	}
+	sort.Strings(order)
+	for _, p := range order {
+		ino, err := fs.Lookup(p)
+		if err != nil {
+			if isNotFound(err) {
+				continue // gone too: an ancestor's rescan decides it
+			}
+			return nil, st, err
+		}
+		e, err := d.entryOf(ino)
+		if err != nil {
+			return nil, st, err
+		}
 		if e == nil || e.Type != TypeDir {
+			continue
+		}
+		if err := d.rescan(p, ino); err != nil {
+			return nil, st, err
+		}
+		st.RescannedDirs++
+	}
+	for _, p := range gone {
+		if !d.emitted[p] {
+			if err := d.delTree(p); err != nil {
+				return nil, st, err
+			}
+		}
+	}
+
+	// Changed objects that stayed where no rescan looked: the dirent is the
+	// same, only the inode moved on.
+	for _, ino := range cands {
+		cur := d.now[ino]
+		if cur == nil {
 			continue
 		}
 		rows, err := base.ByIno(ctx, uint64(ino))
@@ -63,72 +148,42 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 			return nil, st, err
 		}
 		for _, r := range rows {
-			if r.Igen != e.Igen {
+			if r.Igen != cur.Igen || d.emitted[r.Path] || d.rescannedAt[r.Path] {
 				continue
 			}
-			got, err := fs.Lookup(r.Path)
-			if err != nil && !isNotFound(err) {
-				return nil, st, err
-			}
-			if err == nil && got == ino {
-				rescans = append(rescans, dirAt{r.Path, ino})
-				rescanned[ino] = true
-			}
-		}
-	}
-	d.rescanned = rescanned
-	sort.Slice(rescans, func(i, j int) bool { return rescans[i].path < rescans[j].path })
-	for _, r := range rescans {
-		if err := d.rescan(r.path, r.ino); err != nil {
-			return nil, st, err
-		}
-		st.RescannedDirs++
-	}
-
-	// Changed non-dirs (and dirs) whose parent did not change: the dirent is
-	// the same, only the inode moved on.
-	for _, ino := range cands {
-		rows, err := base.ByIno(ctx, uint64(ino))
-		if err != nil {
-			return nil, st, err
-		}
-		for _, r := range rows {
-			if d.emitted[r.Path] || r.Path == "" && rescanned[ino] {
-				continue
-			}
-			parent, ok, err := base.Lookup(ctx, ParentOf(r.Path))
-			if err != nil {
-				return nil, st, err
-			}
-			if r.Path != "" && ok && rescanned[uint32(parent.Ino)] {
+			if r.Path != "" && d.rescannedAt[ParentOf(r.Path)] {
 				continue // the rescan decided this path
 			}
 			old, ok, err := base.Lookup(ctx, r.Path)
 			if err != nil {
 				return nil, st, err
 			}
-			if !ok {
-				continue
-			}
-			cur := now[ino]
-			if cur == nil || cur.Igen != r.Igen || cur.Type != old.Type {
-				// The inode went away without its parent changing, which a
-				// consistent fs never does; trust a lookup over the index.
-				got, lerr := fs.Lookup(r.Path)
-				if lerr == nil && got == ino && cur != nil {
-					d.put(r.Path, cur)
-					continue
-				}
-				if err := d.delTree(r.Path); err != nil {
-					return nil, st, err
-				}
-				continue
-			}
-			if !cur.SameContent(old) {
+			if ok && !cur.SameContent(old) {
 				d.put(r.Path, cur)
 			}
 		}
 	}
+
+	ok, err := d.placed(cands)
+	if err != nil {
+		return nil, st, err
+	}
+	if !ok {
+		return d.finishFull(st)
+	}
+	return d.finish(st)
+}
+
+// finishFull replaces the ops with a full diff (see fullDiff).
+func (d *deltaRun) finishFull(st DeltaStats) ([]EntryOp, DeltaStats, error) {
+	st.FullRescan = true
+	if err := d.fullDiff(); err != nil {
+		return nil, st, err
+	}
+	return d.finish(st)
+}
+
+func (d *deltaRun) finish(st DeltaStats) ([]EntryOp, DeltaStats, error) {
 	for _, op := range d.ops {
 		if op.Del {
 			st.DeletedPaths++
@@ -140,15 +195,17 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 }
 
 type deltaRun struct {
-	ctx       context.Context
-	fs        *Volfs
-	base      *Index
-	vid       [16]byte
-	now       map[uint32]*Entry
-	rescanned map[uint32]bool
-	emitted   map[string]bool
-	ops       []EntryOp
-	paths     *PathBudget
+	ctx         context.Context
+	fs          *Volfs
+	base        *Index
+	vid         [16]byte
+	now         map[uint32]*Entry
+	emitted     map[string]bool
+	rescannedAt map[string]bool   // dir paths compared with their base children
+	walked      map[uint32]string // dir inode -> the path it was listed at
+	ops         []EntryOp
+	paths       *PathBudget
+	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
 }
 
 func isNotFound(err error) bool {
@@ -187,6 +244,19 @@ func (d *deltaRun) entryOf(ino uint32) (*Entry, error) {
 
 // rescan compares dir's current dirents with its base children.
 func (d *deltaRun) rescan(dir string, ino uint32) error {
+	if d.rescannedAt[dir] {
+		return nil
+	}
+	if at, ok := d.walked[ino]; ok && at == dir {
+		// An ancestor's rescan listed this dir anew (addNew): its entries
+		// are already emitted from the image. Comparing them again with the
+		// base children would delete a replaced child's subtree after
+		// addNew put it, and addNew would not walk it a second time.
+		d.rescannedAt[dir] = true
+		return nil
+	}
+	d.rescannedAt[dir] = true
+	d.walked[ino] = dir
 	cur, err := d.fs.ReadDir(ino)
 	if err != nil {
 		return err
@@ -225,7 +295,7 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 		old := byName[de.Name]
 		e, known := d.now[de.Ino]
 		if old != nil && uint64(de.Ino) == old.Ino && (!known || (e != nil && e.Igen == old.Igen)) {
-			// Same dirent. The inode itself may still have changed.
+			// The same object. The inode itself may still have changed.
 			if known && e != nil && !e.SameContent(old) {
 				d.put(p, e)
 			}
@@ -282,18 +352,317 @@ func (d *deltaRun) addNew(dir string, des []DirEnt) error {
 			continue // too long for the index: neither it nor its subtree is built
 		}
 		d.put(p, e)
-		if e.Type == TypeDir && !d.rescanned[de.Ino] {
-			d.rescanned[de.Ino] = true // guards against dir cycles in a damaged image
-			kids, err := d.fs.ReadDir(de.Ino)
-			if err != nil {
-				return err
-			}
-			if err := d.addNew(p, kids); err != nil {
-				return err
-			}
+		if e.Type != TypeDir {
+			continue
+		}
+		if at, ok := d.walked[de.Ino]; ok && (at == p || IsUnder(p, at)) {
+			continue // listed here already, or a dir cycle in a damaged image
+		}
+		d.walked[de.Ino] = p
+		kids, err := d.fs.ReadDir(de.Ino)
+		if err != nil {
+			return err
+		}
+		if err := d.addNew(p, kids); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// placed reports whether every changed inode still in use is at some path in
+// the base with the ops applied. A miss means a directory changed that no
+// rescan found.
+func (d *deltaRun) placed(cands []uint32) (bool, error) {
+	final := make(map[string]*EntryOp, len(d.ops))
+	for i := range d.ops {
+		final[d.ops[i].key()] = &d.ops[i]
+	}
+	at := map[uint32]bool{}
+	for _, op := range final {
+		if !op.Del && op.Entry.Ino <= uint64(^uint32(0)) {
+			if cur := d.now[uint32(op.Entry.Ino)]; cur != nil && cur.Igen == op.Entry.Igen {
+				at[uint32(op.Entry.Ino)] = true
+			}
+		}
+	}
+	sfs, err := d.fs.StatFS()
+	if err != nil {
+		return false, err
+	}
+	for _, ino := range cands {
+		cur := d.now[ino]
+		if cur == nil || at[ino] || (ino != rootIno && ino < sfs.FirstIno) || d.hidden[ino] {
+			continue // free, placed by the ops, or an inode no path names
+		}
+		rows, err := d.base.ByIno(d.ctx, uint64(ino))
+		if err != nil {
+			return false, err
+		}
+		kept := false
+		for _, r := range rows {
+			if r.Igen == cur.Igen && final[r.Path] == nil {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+const rootIno = 2
+
+// blockRanges is a set of [start, end) block ranges.
+type blockRanges [][2]uint64
+
+// sort orders the ranges and merges the ones that touch, for has.
+func (r *blockRanges) sort() {
+	x := *r
+	sort.Slice(x, func(i, j int) bool { return x[i][0] < x[j][0] })
+	out := x[:0]
+	for _, v := range x {
+		if n := len(out); n > 0 && v[0] <= out[n-1][1] {
+			out[n-1][1] = max(out[n-1][1], v[1])
+			continue
+		}
+		out = append(out, v)
+	}
+	*r = out
+}
+
+func (r blockRanges) has(b uint64) bool {
+	i := sort.Search(len(r), func(i int) bool { return r[i][1] > b })
+	return i < len(r) && r[i][0] <= b
+}
+
+// fullDiff replaces the ops with a diff of a full walk of the image against
+// the base: exact whatever changed, at the cost of reading every directory.
+func (d *deltaRun) fullDiff() error {
+	full, err := FullIndex(d.fs, d.vid)
+	if err != nil {
+		return err
+	}
+	want := make([]*Entry, 0, len(full))
+	for _, op := range full {
+		want = append(want, op.Entry)
+	}
+	sortEntries(want)
+	d.ops = d.ops[:0]
+	i := 0
+	err = d.base.Walk(d.ctx, "", func(e *Entry) bool {
+		for i < len(want) && want[i].Path < e.Path {
+			d.ops = append(d.ops, EntryOp{Entry: want[i]})
+			i++
+		}
+		if i < len(want) && want[i].Path == e.Path {
+			if !want[i].SameContent(e) {
+				d.ops = append(d.ops, EntryOp{Entry: want[i]})
+			}
+			i++
+			return true
+		}
+		d.ops = append(d.ops, EntryOp{Del: true, Path: e.Path})
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	for ; i < len(want); i++ {
+		d.ops = append(d.ops, EntryOp{Entry: want[i]})
+	}
+	return nil
+}
+
+// direntOwners reads the dirty blocks that are neither inode tables nor the
+// changed files' data, and adds to dirs the base path of each directory one
+// of them is a directory block of. pt-volfs and some guests change a
+// directory's entries without its inode; this is how such a directory is
+// found. The owner is read off the block's own entries: "." in a first
+// block, else the base path of an entry still there, else of a removed one
+// whose bytes the block still holds. It returns how many blocks it read, and
+// false when there were more than maxDirentScan to read and it read none.
+func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs map[string]bool) (int, bool, error) {
+	if g.BlockSize == 0 || len(dirty) == 0 {
+		return 0, true, nil
+	}
+	bs := uint64(g.BlockSize)
+	var skip blockRanges
+	for _, loc := range g.ItableLoc {
+		if loc != 0 {
+			skip = append(skip, [2]uint64{loc, loc + uint64(g.ItableBlocks)})
+		}
+	}
+	data := func(e *Entry) {
+		if e == nil || e.Type != TypeFile {
+			return
+		}
+		for _, x := range e.Extents {
+			if x.Len > 0 {
+				skip = append(skip, [2]uint64{x.ImageOff / bs, (x.ImageOff + x.Len + bs - 1) / bs})
+			}
+		}
+	}
+	for _, ino := range cands {
+		data(d.now[ino])
+	}
+	// The journal's blocks hold copies of other blocks, directories' among
+	// them: they name no owner of their own. Nor do the orphan file's and
+	// the quota files'.
+	if len(d.hidden) > 0 {
+		inos := make([]uint32, 0, len(d.hidden))
+		for ino := range d.hidden {
+			inos = append(inos, ino)
+		}
+		es, err := d.fs.IGetN(inos)
+		if err != nil {
+			return 0, false, err
+		}
+		for _, e := range es {
+			data(e)
+		}
+	}
+	skip.sort()
+	var todo []uint64
+	for _, b := range dirty {
+		if !skip.has(b) {
+			todo = append(todo, b)
+		}
+	}
+	if len(todo) > maxDirentScan {
+		return 0, false, nil
+	}
+	buf := make([]byte, bs)
+	for _, b := range todo {
+		if _, err := d.fs.img.ReadAt(buf, int64(b*bs)); err != nil {
+			return 0, false, err
+		}
+		live, dot, old, ok := parseDirBlock(buf)
+		if !ok {
+			continue
+		}
+		if dot != 0 {
+			if e, err := d.entryOf(dot); err != nil {
+				return 0, false, err
+			} else if e != nil && e.Type == TypeDir {
+				rows, err := d.base.ByIno(d.ctx, uint64(dot))
+				if err != nil {
+					return 0, false, err
+				}
+				found := false
+				for _, r := range rows {
+					if r.Igen == e.Igen {
+						dirs[r.Path] = true
+						found = true
+					}
+				}
+				if found {
+					continue
+				}
+			}
+		}
+		found, err := d.ownerFrom(live, dirs)
+		if err != nil {
+			return 0, false, err
+		}
+		if !found {
+			if _, err := d.ownerFrom(old, dirs); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	return len(todo), true, nil
+}
+
+// hiddenInodes lists the inodes the superblock names for the fs's own use
+// (journal, quota files, the orphan file mke2fs 1.47 makes by default): in
+// use, never at a path.
+func hiddenInodes(img ImageIO) (map[uint32]bool, error) {
+	sb := make([]byte, 1024)
+	if _, err := img.ReadAt(sb, 1024); err != nil {
+		return nil, err
+	}
+	le := binary.LittleEndian
+	out := map[uint32]bool{}
+	if le.Uint16(sb[56:]) != 0xEF53 {
+		return out, nil
+	}
+	// s_journal_inum, s_snapshot_inum, s_{usr,grp,prj}_quota_inum,
+	// s_orphan_file_inum.
+	for _, off := range []int{224, 384, 576, 580, 620, 640} {
+		if ino := le.Uint32(sb[off:]); ino != 0 {
+			out[ino] = true
+		}
+	}
+	return out, nil
+}
+
+// ownerFrom adds the base parent of the first of des the base holds under
+// that name.
+func (d *deltaRun) ownerFrom(des []DirEnt, dirs map[string]bool) (bool, error) {
+	for _, de := range des {
+		rows, err := d.base.ByIno(d.ctx, uint64(de.Ino))
+		if err != nil {
+			return false, err
+		}
+		for _, r := range rows {
+			if r.Path != "" && BaseOf(r.Path) == de.Name {
+				dirs[ParentOf(r.Path)] = true
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// parseDirBlock reads b as an ext4 linear directory block: its live entries
+// (not "." or ".."), the inode "." names when it is a directory's first
+// block, and the removed entries whose bytes still sit in the slack of the
+// one before them. ok is false when the record lengths do not tile the block
+// exactly, which is what a data block nearly always does.
+func parseDirBlock(b []byte) (live []DirEnt, dot uint32, old []DirEnt, ok bool) {
+	le := binary.LittleEndian
+	n := len(b)
+	for off := 0; off < n; {
+		if off+8 > n {
+			return nil, 0, nil, false
+		}
+		ino := le.Uint32(b[off:])
+		rec := int(le.Uint16(b[off+4:]))
+		nl := int(b[off+6])
+		if rec < 8 || rec%4 != 0 || off+rec > n || 8+nl > rec {
+			return nil, 0, nil, false
+		}
+		name := string(b[off+8 : off+8+nl])
+		switch {
+		case ino == 0:
+		case name == ".":
+			if off == 0 {
+				dot = ino
+			}
+		case name == "..":
+		case ValidName(name):
+			live = append(live, DirEnt{Name: name, Ino: ino, FT: b[off+7]})
+		}
+		// Removed entries: a delete adds a record's length to the one before
+		// it and leaves its bytes in place.
+		for s := off + (8+nl+3)&^3; s+8 <= off+rec; {
+			sino := le.Uint32(b[s:])
+			srec := int(le.Uint16(b[s+4:]))
+			snl := int(b[s+6])
+			if sino == 0 || snl == 0 || srec < 8+snl || srec%4 != 0 || s+8+snl > off+rec {
+				break
+			}
+			if sname := string(b[s+8 : s+8+snl]); ValidName(sname) {
+				old = append(old, DirEnt{Name: sname, Ino: sino, FT: b[s+7]})
+			}
+			s += srec
+		}
+		off += rec
+	}
+	return live, dot, old, true
 }
 
 // inodesInBlocks maps dirty fs blocks that fall inside inode tables to the
@@ -393,4 +762,62 @@ func FullIndex(fs *Volfs, vid [16]byte) ([]EntryOp, error) {
 		}
 	}
 	return ops, nil
+}
+
+// ErrIndexDiverged marks an index that does not describe its image.
+var ErrIndexDiverged = errors.New("index_diverged")
+
+// DiffFullIndex checks x against a full index of the same image (FullIndex
+// ops). Vids are not compared: they record which commit wrote an entry,
+// which a full walk cannot know. Paths keep is false for are left out of
+// both sides. It returns an error wrapping ErrIndexDiverged that names the
+// first differing path and how many differ.
+func DiffFullIndex(ctx context.Context, x *Index, full []EntryOp, keep func(path string) bool) error {
+	want := make([]*Entry, 0, len(full))
+	for _, op := range full {
+		if op.Entry != nil && (keep == nil || keep(op.Entry.Path)) {
+			want = append(want, op.Entry)
+		}
+	}
+	sortEntries(want)
+	var first string
+	n, i := 0, 0
+	miss := func(p, why string) {
+		if n == 0 {
+			first = p + ": " + why
+		}
+		n++
+	}
+	err := x.Walk(ctx, "", func(e *Entry) bool {
+		if keep != nil && !keep(e.Path) {
+			return true
+		}
+		for i < len(want) && want[i].Path < e.Path {
+			miss(want[i].Path, "missing from the index")
+			i++
+		}
+		if i < len(want) && want[i].Path == e.Path {
+			if !e.SameContent(want[i]) {
+				miss(e.Path, "differs from the image")
+			}
+			i++
+			return true
+		}
+		miss(e.Path, "not in the image")
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	for ; i < len(want); i++ {
+		miss(want[i].Path, "missing from the index")
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: %d paths, first %s", ErrIndexDiverged, n, first)
+	}
+	return nil
+}
+
+func sortEntries(es []*Entry) {
+	sort.Slice(es, func(i, j int) bool { return es[i].Path < es[j].Path })
 }
