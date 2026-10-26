@@ -1507,10 +1507,10 @@ async function r25SkillBox(): Promise<void> {
     const bad = [l[0] !== src && '~/.claude/skills/ptxp', l[1] !== src && '~/.agents/skills/ptxp', l.includes('OLD') && '~/.codex/skills/ptxp left'].filter(Boolean);
     return { ok: !bad.length, detail: bad.join(', ') };
   });
-  await check('R25', 'context: ~/.pt/context.md → /run/pt/context.md, fresh, this box\'s facts, ≤ 2,000 chars', async () => {
+  await check('R25', 'context: ~/.pt/context.md → /run/pt/context.md, fresh, this box\'s facts, ≤ 6,000 chars', async () => {
     const x = await sh(b.id, `readlink /home/dev/.pt/context.md; echo $(( $(date +%s) - $(stat -c %Y /run/pt/context.md) )); python3 -c ${q(`t=open('/run/pt/context.md').read(); print(len(t)); print(int(${JSON.stringify(BOX)} in t)); print(t.splitlines()[1][:160] if len(t.splitlines()) > 1 else '')`)}`);
     const [link, age, len, named, line2] = x.stdout.trim().split('\n');
-    const ok = link === '/run/pt/context.md' && Number(age) <= 45 && Number(len) > 0 && Number(len) <= 2000 && named === '1';
+    const ok = link === '/run/pt/context.md' && Number(age) <= 45 && Number(len) > 0 && Number(len) <= 6000 && named === '1';
     return { ok, detail: { link, age_s: Number(age), chars: Number(len), names_box: named === '1', ...(named === '1' ? {} : { line2 }) } };
   });
   await check('R25', 'Claude Code managed SessionStart hook and opencode instructions print the context', async () => {

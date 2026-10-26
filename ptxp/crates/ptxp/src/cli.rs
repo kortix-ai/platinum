@@ -578,12 +578,23 @@ pub enum LocalCmd {
     },
 }
 
-#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum SkillCmd {
     /// Into ~/.claude/skills/ptxp and ~/.agents/skills/ptxp (Codex, opencode, pi); older copies elsewhere removed.
-    Install,
+    Install {
+        /// Only for these agents (claude, codex, opencode, pi; default all). On a box, Codex and pi also get their AGENTS.md pointer block.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        agent: Vec<crate::skill::Agent>,
+        /// Into this project instead (.claude/skills/ptxp, .agents/skills/ptxp), listed in the clone's .git/info/exclude.
+        #[arg(long, value_name = "PATH")]
+        project: Option<std::path::PathBuf>,
+    },
     /// Remove the copies install made (and, on a box, the pointer blocks).
-    Uninstall,
+    Uninstall {
+        /// From this project (and its .git/info/exclude lines) instead.
+        #[arg(long, value_name = "PATH")]
+        project: Option<std::path::PathBuf>,
+    },
     /// The SKILL.md on stdout.
     Print,
     /// The skill copies, the box context wiring (on a box) and plaintext tokens in agent configs (names only).

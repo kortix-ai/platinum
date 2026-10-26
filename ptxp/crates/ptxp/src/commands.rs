@@ -214,12 +214,20 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Hook { action } => return hook(g, *action),
         Command::Skill { action } => match action {
             SkillCmd::Print => out(skill::SKILL_MD)?,
-            SkillCmd::Install => {
+            SkillCmd::Install { agent, project } => {
                 let home = ptxp_api::paths::home();
-                let r = skill::install_report(&home)?;
-                // On a box: the Codex/pi pointer blocks too (onboarding runs
-                // this once the home has arrived; skill_box::release_script).
-                let pointers = if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() { crate::skill_box::write_pointers(&home)? } else { Vec::new() };
+                let (r, pointers) = match project {
+                    // A project: the skill folders, excluded from git; no instruction file touched.
+                    Some(p) => (skill::install_project(&skill::Project::find(p)?, agent)?, Vec::new()),
+                    None => {
+                        let r = skill::install_for(&home, agent)?;
+                        // On a box: the Codex/pi pointer blocks too (onboarding runs
+                        // this once the home has arrived; skill_box::release_script);
+                        // an agent named here gets its block before its first run.
+                        let on_box = std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists();
+                        (r, if on_box { crate::skill_box::write_pointers_for(&home, agent, !agent.is_empty())? } else { Vec::new() })
+                    }
+                };
                 if g.output == Output::Json {
                     json(&r)?;
                 } else {
@@ -238,8 +246,11 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
                 }
             }
             SkillCmd::Check { only } => return skill_check(g, *only),
-            SkillCmd::Uninstall => {
-                let gone = skill::uninstall_locally(&ptxp_api::paths::home());
+            SkillCmd::Uninstall { project } => {
+                let gone = match project {
+                    Some(p) => skill::uninstall_project(&skill::Project::find(p)?),
+                    None => skill::uninstall_locally(&ptxp_api::paths::home()),
+                };
                 if gone.is_empty() {
                     step_ok(g, "Skill", "not installed here", None);
                 }
@@ -583,8 +594,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
                     if r.linked { ", ~/.pt/context.md linked" } else { "" }
                 );
                 if pending {
-                    tokio::spawn(crate::skill_box::pointers_when_home_arrives(home));
+                    tokio::spawn(crate::skill_box::pointers_when_home_arrives(home.clone()));
                 }
+                tokio::spawn(crate::skill_box::keep_home_current(home));
             }
             ptxp_link::agent::run_with(Some(crate::context::opts())).await?;
             Ok(0)

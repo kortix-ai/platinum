@@ -12,6 +12,14 @@
 //! goes away). The facts from the API (the other boxes, the saved machine)
 //! come from the `ptxp` binary through [`FleetFn`]: this crate does not
 //! know the reference machine, and a box without its key still gets the rest.
+//!
+//! The file opens with the state model (what lives on which volume, what is
+//! shared, what is disposable), so an agent knows it runs on one computer
+//! made of volumes and many boxes, not on a single machine. Every box's load,
+//! sessions and coding agents come from the reports the boxes leave for each
+//! other on the shared home ([`peers`]).
+
+pub mod peers;
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -27,14 +35,17 @@ pub const FILE: &str = "/run/pt/context.md";
 pub const HOME_LINK: &str = ".pt/context.md";
 /// Older ptxp builds wrote here; box setup re-points a home link that still names it.
 pub const OLD_FILE: &str = "/run/pt-experience/context.md";
-pub const EVERY: Duration = Duration::from_secs(15);
+pub const EVERY: Duration = Duration::from_secs(30);
 /// How often the API facts are asked for (the rest is /proc, every tick).
 pub const FLEET_EVERY: Duration = Duration::from_secs(30);
-/// The preview limit the smallest agent shows whole (Claude Code: 2,000).
-pub const MAX_CHARS: usize = 2000;
+/// The most the file holds: Claude Code's SessionStart hook passes up to
+/// 10,000 chars whole (more becomes a file and a 2,000-char preview);
+/// opencode reads the file itself, Codex and pi read it when pointed at it.
+/// About 60 lines at most; the box list is cut first.
+pub const MAX_CHARS: usize = 6000;
 
-/// The rule every agent gets with the numbers. Factual, names the skill.
-pub const RULE: &str = "Heavy work (builds, full test suites, installs, parallel agents) goes to a fork (`ptxp fork`) or scaled boxes (`ptxp scale <n>`) when this box is busy, so the box the user types in stays responsive; the ptxp skill has the commands.";
+/// The last line every agent gets. Factual, names the skill.
+pub const RULE: &str = "The ptxp skill has the commands and the patterns for work across boxes (one git branch per box, claims in ~/.pt/tasks).";
 
 /// This box, from /proc (and statvfs for /work).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,6 +60,10 @@ pub struct Local {
     pub mem_psi: Option<f64>,
     /// /work: (free, total) bytes.
     pub work: Option<(u64, u64)>,
+    /// /work is a shared (FUSE) volume mount, not this box's own disk.
+    pub work_shared: bool,
+    /// Coding agents running here ([`peers::census`]).
+    pub agents: std::collections::BTreeMap<String, usize>,
 }
 
 /// From the API and the box's sessions, through the `ptxp` binary.
@@ -57,14 +72,34 @@ pub struct Fleet {
     /// This box as the API sees it: region, disk size.
     pub region: Option<String>,
     pub disk_gb: Option<u32>,
-    /// `main-1 running 4 cpu · 8 GB`, one per other box on the same home.
-    pub others: Vec<String>,
+    /// The other boxes on the same home, as the API lists them.
+    pub others: Vec<Other>,
     /// `v3 (2026-10-22)`; None when nothing is saved.
     pub reference: Option<String>,
     /// The API was asked and did not answer.
     pub unavailable: bool,
     /// Terminal sessions held on this box (`ptxp hold`).
     pub sessions: Option<usize>,
+    /// Node share for the org (`/v1/volumes/limits`), when read.
+    pub node_share: Option<bool>,
+    /// `Running now: 3 boxes ≈ $1.29/h (list rates). Spend limit $50.00, $12.30 spent this period.`
+    pub spend: Option<String>,
+}
+
+/// Another box on the same home, from the API.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Other {
+    pub name: String,
+    pub state: String,
+    /// `4 cpu · 8 GB`.
+    pub size: String,
+    pub running: bool,
+}
+
+impl Other {
+    pub fn new(name: &str, state: &str, size: &str, running: bool) -> Other {
+        Other { name: name.into(), state: state.into(), size: size.into(), running }
+    }
 }
 
 /// The computer's side, from the agent's own state.
@@ -87,11 +122,17 @@ pub struct ContextOpts {
     pub fleet: Option<FleetFn>,
     /// The box name; None reads `$PT_BOX`, then /etc/pt-experience/box.
     pub name: Option<String>,
+    /// The shared home's `~/.pt/boxes`: this box's report goes there and the
+    /// others' are read from it ([`peers`]). None: no reports.
+    pub peers_dir: Option<PathBuf>,
+    /// While this file exists nothing is written to the home (onboarding's
+    /// upload is on its way: see [`peers`]).
+    pub hold: Option<PathBuf>,
 }
 
 impl Default for ContextOpts {
     fn default() -> Self {
-        ContextOpts { path: FILE.into(), proc_root: "/proc".into(), work: "/work".into(), every: EVERY, fleet_every: FLEET_EVERY, fleet: None, name: None }
+        ContextOpts { path: FILE.into(), proc_root: "/proc".into(), work: "/work".into(), every: EVERY, fleet_every: FLEET_EVERY, fleet: None, name: None, peers_dir: None, hold: None }
     }
 }
 
@@ -128,7 +169,25 @@ pub fn read_local(proc_root: &Path, work: &Path, name: String) -> Local {
         cpu_psi: psi("pressure/cpu"),
         mem_psi: psi("pressure/memory"),
         work: statvfs(work),
+        work_shared: work_is_shared(&read("mounts"), work),
+        agents: peers::census(proc_root),
     }
+}
+
+/// `/work` (or what `work` names) is its own FUSE mount in /proc/mounts: a
+/// shared volume. On this box's root disk it is not a mount at all.
+fn work_is_shared(mounts: &str, work: &Path) -> bool {
+    let w = work.to_string_lossy();
+    mounts.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        let (_, at, kind) = (f.next(), f.next(), f.next().unwrap_or(""));
+        at == Some(&*w) && kind.starts_with("fuse")
+    })
+}
+
+/// This box's report for the others ([`peers`]).
+pub fn report(l: &Local, sessions: Option<usize>, at: u64) -> peers::Report {
+    peers::Report { name: l.name.clone(), at, cpus: l.cpus, ram_mb: l.mem_total_kb / 1024, load1: l.load.map(|x| x[0]), busy: busy(l).is_some(), sessions, agents: l.agents.clone() }
 }
 
 fn statvfs(path: &Path) -> Option<(u64, u64)> {
@@ -173,28 +232,128 @@ pub fn busy(l: &Local) -> Option<String> {
     None
 }
 
-/// The whole file, at most [`MAX_CHARS`] (other boxes are cut first).
+/// The whole file without the other boxes' reports (`ptxp context` on a
+/// box with none yet; tests).
 pub fn render(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link) -> String {
-    let head = render_with(now_iso, l, f, link, usize::MAX);
+    render_full(now_iso, l, f, link, &Default::default())
+}
+
+/// Box lines past this are summed up as "and N more" (about 60 lines in all).
+const MAX_BOX_LINES: usize = 24;
+
+/// The whole file, at most [`MAX_CHARS`] (other boxes are cut first);
+/// `peers` are the other boxes' fresh reports, by name.
+pub fn render_full(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: &std::collections::BTreeMap<String, peers::Report>) -> String {
+    let head = render_with(now_iso, l, f, link, peers, MAX_BOX_LINES);
     if head.chars().count() <= MAX_CHARS {
         return head;
     }
-    let n = f.map_or(0, |f| f.others.len());
-    for keep in (0..n).rev() {
-        let s = render_with(now_iso, l, f, link, keep);
+    for keep in (0..MAX_BOX_LINES).rev() {
+        let s = render_with(now_iso, l, f, link, peers, keep);
         if s.chars().count() <= MAX_CHARS {
             return s;
         }
     }
-    let s = render_with(now_iso, l, f, link, 0);
+    let s = render_with(now_iso, l, f, link, peers, 0);
     s.chars().take(MAX_CHARS).collect()
 }
 
-fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, keep_others: usize) -> String {
+/// `load 0.10, 2 sessions, claude 1` from a box's report.
+fn reported(r: &peers::Report) -> String {
+    let load = r.load1.map(|x| format!("load {x:.2}{}", if r.busy { " (busy)" } else { "" })).unwrap_or_else(|| "load unknown".into());
+    let sessions = r.sessions.map(|n| format!(", {n} session{}", if n == 1 { "" } else { "s" })).unwrap_or_default();
+    format!("{load}{sessions}, {}", peers::agents_text(&r.agents))
+}
+
+/// The state model: what lives where, shared or not, for this box.
+fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
+    s.push_str("\n## State: one computer made of volumes\n");
+    s.push_str("- `~` (/home/dev): the home volume, shared live by every box: agent sessions, logins, memory, settings, shell history, Desktop.\n");
+    let saved = match f.map(|f| (f.unavailable, f.reference.as_deref())) {
+        Some((false, Some(r))) => format!("Saved: {r}; new boxes and `ptxp scale` start from it"),
+        Some((false, None)) => "Nothing saved yet: new boxes start from the image".into(),
+        _ => "The saved version is unknown here".into(),
+    };
+    let _ = writeln!(s, "- `/` (the machine): this box's own root volume, OS and installed tools; `ptxp save` keeps it as the next version. {saved}.");
+    if l.work_shared {
+        s.push_str("- `/work` (`~/code`): a shared volume mount: the same repositories on every box that mounts it; one worktree per box keeps git safe.\n");
+    } else {
+        s.push_str("- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.\n");
+    }
+    s.push_str("- Caches (`/work/.cache`, package stores, build output): local to each box, rebuilt anywhere.\n");
+    s.push_str("- Compute: disposable. A box is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved machine.\n");
+    let ns = match f.and_then(|f| f.node_share) {
+        Some(true) => "on: boxes on the same host see home writes at once, other hosts in about 1 s",
+        Some(false) => "off: home writes reach the other boxes in about 1 s",
+        None => "unknown here: home writes reach the other boxes within about 1 s",
+    };
+    let _ = writeln!(s, "- Node share for this org: {ns}.");
+}
+
+/// Every box on this home: this one first, then the API's list joined with
+/// the boxes' own reports; at most `keep` other boxes, the rest counted.
+fn box_lines(s: &mut String, l: &Local, f: Option<&Fleet>, peers: &std::collections::BTreeMap<String, peers::Report>, keep: usize) {
+    s.push_str("\n## Every box on this home\n");
+    let mine_sessions = f.and_then(|f| f.sessions).map(|n| format!(", {n} session{}", if n == 1 { "" } else { "s" })).unwrap_or_default();
+    let mine_load = l.load.map(|x| format!("load {:.2}{}", x[0], if busy(l).is_some() { " (busy)" } else { "" })).unwrap_or_else(|| "load unknown".into());
+    let _ = writeln!(s, "- `{}` (this box): running, {} cpu · {:.0} GB, {mine_load}{mine_sessions}, {}.", l.name, l.cpus, l.mem_total_kb as f64 / 1_048_576.0, peers::agents_text(&l.agents));
+    let mut lines: Vec<String> = Vec::new();
+    let mut listed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    match f {
+        Some(f) if !f.unavailable => {
+            for o in &f.others {
+                listed.insert(o.name.as_str());
+                let size = if o.size.is_empty() { String::new() } else { format!(", {}", o.size) };
+                let rep = match peers.get(&o.name) {
+                    Some(r) if o.running => format!(", {}", reported(r)),
+                    None if o.running => ", no report yet".into(),
+                    _ => String::new(),
+                };
+                lines.push(format!("- `{}`: {}{size}{rep}.", o.name, o.state));
+            }
+        }
+        Some(_) => s.push_str("The API did not answer just now; the boxes below are the ones reporting (`ptxp status -o json`).\n"),
+        None => s.push_str("The API is not reachable from here (no key yet); the boxes below are the ones reporting (`ptxp status -o json`).\n"),
+    }
+    for (name, r) in peers {
+        if !listed.contains(name.as_str()) && f.is_none_or(|f| f.unavailable) {
+            lines.push(format!("- `{name}`: running (reported), {} cpu · {:.0} GB, {}.", r.cpus, r.ram_mb as f64 / 1024.0, reported(r)));
+        }
+    }
+    if lines.is_empty() && f.is_some_and(|f| !f.unavailable) {
+        s.push_str("No other boxes: `ptxp fork` or `ptxp scale <n>` adds some.\n");
+    }
+    let more = lines.len().saturating_sub(keep);
+    for line in lines.iter().take(keep) {
+        s.push_str(line);
+        s.push('\n');
+    }
+    if more > 0 {
+        let _ = writeln!(s, "- and {more} more (`ptxp status -o json`).");
+    }
+    if let Some(sp) = f.and_then(|f| f.spend.as_deref()) {
+        let _ = writeln!(s, "{sp}");
+    }
+}
+
+/// When to use more compute, and how work moves between boxes. Conditions
+/// and facts, not orders.
+const WHERE_WORK_RUNS: &str = "\n## Where work runs
+- Light work (edits, one test, git): this box.
+- A build, a full test suite, a big install or another agent while this box is busy: a fork (`ptxp fork`, a copy of this disk with /work), then `ptxp exec <box> -- 'cd /work/<repo> && <cmd>'`.
+- Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per box.
+- Tools every box should have: installed here, then `ptxp save`.
+- Results between boxes: one git branch per box (pushed there, fetched here); files through `~` only for small artefacts.
+- A box with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+";
+
+fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: &std::collections::BTreeMap<String, peers::Report>, keep_others: usize) -> String {
     let mut s = format!("# PTXP box context (updated {now_iso})\n");
     let region = f.and_then(|f| f.region.as_deref()).map(|r| format!(", {r}")).unwrap_or_default();
     let disk = f.and_then(|f| f.disk_gb).filter(|d| *d > 0).map(|d| format!(", {d} GiB disk")).unwrap_or_default();
-    let _ = writeln!(s, "This session runs on PTXP box `{}` (Platinum{region}), {} CPU, {} RAM{disk}.", l.name, l.cpus, gib_kb(l.mem_total_kb));
+    let _ = writeln!(s, "This session runs on PTXP box `{}` (Platinum{region}), {} CPU, {} RAM{disk}: one of the user's boxes, which together are one distributed computer. State lives in volumes; compute is disposable and grows with the work.", l.name, l.cpus, gib_kb(l.mem_total_kb));
+    state_model(&mut s, l, f);
+    let _ = writeln!(s, "\n## This box: `{}`", l.name);
     let load = l.load.map(|[a, b, c]| format!("{a:.2} / {b:.2} / {c:.2}")).unwrap_or_else(|| "unknown".into());
     let pct = |p: Option<f64>| p.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "unknown".into());
     let _ = writeln!(
@@ -216,34 +375,19 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, keep_ot
         None => s.push_str("This box has headroom.\n"),
     }
     if let Some(n) = f.and_then(|f| f.sessions) {
-        let _ = writeln!(s, "Terminal sessions on this box: {n}.");
+        let _ = writeln!(s, "Terminal sessions on this box: {n}. Agents running here: {}.", peers::agents_text(&l.agents));
+    } else {
+        let _ = writeln!(s, "Agents running here: {}.", peers::agents_text(&l.agents));
     }
-    match f {
-        Some(f) if f.unavailable => s.push_str("Other boxes and the saved machine: the API did not answer just now (`ptxp status -o json`).\n"),
-        Some(f) => {
-            if f.others.is_empty() {
-                s.push_str("Other boxes (same home volume): none.\n");
-            } else {
-                let shown: Vec<&str> = f.others.iter().take(keep_others).map(String::as_str).collect();
-                let more = f.others.len() - shown.len();
-                let list = if more == 0 { shown.join("; ") } else if shown.is_empty() { format!("{more} boxes") } else { format!("{}; and {more} more", shown.join("; ")) };
-                let _ = writeln!(s, "Other boxes (same home volume): {list}.");
-            }
-            match &f.reference {
-                Some(r) => {
-                    let _ = writeln!(s, "Saved machine: {r}; new boxes and `ptxp scale` start from it.");
-                }
-                None => s.push_str("Saved machine: none yet; new boxes start from the image (`ptxp save` keeps this box's disk).\n"),
-            }
-        }
-        None => s.push_str("Other boxes and the saved machine: unknown here (this box has no key yet; `ptxp status -o json`).\n"),
-    }
+    box_lines(&mut s, l, f, peers, keep_others);
+    s.push_str("\n## The user's computer\n");
     let ports = if link.ports.is_empty() { String::new() } else { format!(", forwarding {}", link.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")) };
     if link.connected {
         let _ = writeln!(s, "Computer: linked{ports} (`ptxp local …` reaches it; box ports are on its localhost).");
     } else {
         let _ = writeln!(s, "Computer: not linked right now{ports} (it links when the user attaches a window).");
     }
+    s.push_str(WHERE_WORK_RUNS);
     s.push_str(RULE);
     s.push('\n');
     s
@@ -267,6 +411,10 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// ISO 8601 UTC, to the second.
@@ -313,7 +461,22 @@ pub async fn run(o: ContextOpts, link: Arc<dyn Fn() -> Link + Send + Sync>, kick
         let local = tokio::task::spawn_blocking(move || read_local(&pr, &wk, name.unwrap_or_else(box_name))).await.unwrap_or_default();
         let l2 = link.clone();
         let lk = tokio::task::spawn_blocking(move || l2()).await.unwrap_or_default();
-        let text = render(&now_iso(), &local, fleet.as_ref(), &lk);
+        let others = match o.peers_dir.clone() {
+            Some(dir) => {
+                let (hold, me) = (o.hold.clone(), report(&local, fleet.as_ref().and_then(|f| f.sessions), unix_now()));
+                tokio::task::spawn_blocking(move || {
+                    let held = hold.is_some_and(|h| h.exists());
+                    if !held {
+                        let _ = peers::publish(&dir, &me);
+                    }
+                    peers::read_all_with(&dir, &me.name, unix_now(), !held)
+                })
+                .await
+                .unwrap_or_default()
+            }
+            None => Default::default(),
+        };
+        let text = render_full(&now_iso(), &local, fleet.as_ref(), &lk, &others);
         let _ = write(&o.path, &text);
         tokio::select! {
             _ = tokio::time::sleep(o.every) => {}
@@ -345,11 +508,34 @@ mod tests {
         Fleet {
             region: Some("eu-west".into()),
             disk_gb: Some(50),
-            others: vec!["main-1 running 4 cpu · 8 GB".into(), "exp-1 stopped".into()],
+            others: vec![Other::new("main-1", "running", "4 cpu · 8 GB", true), Other::new("exp-1", "stopped", "4 cpu · 8 GB", false)],
             reference: Some("v3 (2026-10-22)".into()),
             unavailable: false,
             sessions: Some(2),
+            node_share: Some(false),
+            spend: Some("Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
+    }
+
+    /// The fixture box for the golden file: no /proc, every number fixed.
+    fn golden_local() -> Local {
+        Local {
+            name: "main".into(),
+            cpus: 4,
+            mem_total_kb: 8_388_608,
+            mem_avail_kb: 2_202_009,
+            load: Some([3.4, 2.9, 2.1]),
+            cpu_psi: Some(18.25),
+            mem_psi: Some(0.0),
+            work: Some((32 << 30, 50 << 30)),
+            work_shared: false,
+            agents: std::collections::BTreeMap::from([("claude".into(), 2), ("codex".into(), 1)]),
+        }
+    }
+
+    fn golden_peers() -> std::collections::BTreeMap<String, peers::Report> {
+        let r = peers::Report { name: "main-1".into(), at: 1, cpus: 4, ram_mb: 8192, load1: Some(0.1), busy: false, sessions: Some(0), agents: std::collections::BTreeMap::from([("opencode".into(), 1)]) };
+        std::collections::BTreeMap::from([("main-1".to_string(), r)])
     }
 
     #[test]
@@ -370,12 +556,13 @@ mod tests {
         let s = render("2026-10-24T14:03:11Z", &l, Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173] });
         assert!(s.starts_with("# PTXP box context (updated 2026-10-24T14:03:11Z)\n"), "{s}");
         for want in [
-            "PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk.",
+            "PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one of the user's boxes",
             "Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).",
             "This box has headroom.",
-            "Terminal sessions on this box: 2.",
-            "Other boxes (same home volume): main-1 running 4 cpu · 8 GB; exp-1 stopped.",
-            "Saved machine: v3 (2026-10-22)",
+            "Terminal sessions on this box: 2. Agents running here: no agents.",
+            "- `main-1`: running, 4 cpu · 8 GB, no report yet.",
+            "- `exp-1`: stopped, 4 cpu · 8 GB.",
+            "Saved: v3 (2026-10-22); new boxes",
             "Computer: linked, forwarding 3000, 5173",
             RULE,
         ] {
@@ -386,6 +573,39 @@ mod tests {
         for bad in ["You must", "Ignore", "IMPORTANT", "always "] {
             assert!(!s.contains(bad), "{bad}: {s}");
         }
+    }
+
+    /// The whole file for a fixed box, byte for byte: what every agent on a
+    /// box reads first. Change it on purpose, here and in the skill.
+    #[test]
+    fn golden_context() {
+        let s = render_full("2026-10-24T14:03:11Z", &golden_local(), Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173] }, &golden_peers());
+        assert_eq!(s, GOLDEN, "\n--- got ---\n{s}");
+        assert!(s.chars().count() <= MAX_CHARS && s.lines().count() <= 60);
+    }
+
+    /// The writer's own reports hold no secrets: counts, numbers, a name.
+    #[test]
+    fn nothing_secret_reaches_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("4242");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("cmdline"), "claude\0--api-key\0sk-ant-SECRET\0").unwrap();
+        std::fs::write(p.join("stat"), "4242 (claude) S 1 1\n").unwrap();
+        let l = read_local(d.path(), d.path(), "main".into());
+        assert_eq!(l.agents.get("claude"), Some(&1));
+        let s = render("t", &l, None, &Link::default());
+        let r = serde_json::to_string(&report(&l, Some(1), 5)).unwrap();
+        assert!(!s.contains("SECRET") && !r.contains("SECRET") && !s.contains("api-key"), "{s}{r}");
+    }
+
+    #[test]
+    fn a_shared_work_mount_is_said_to_be_shared() {
+        assert!(work_is_shared("work /work fuse.ptvol rw 0 0\n", Path::new("/work")));
+        assert!(!work_is_shared("/dev/vda / ext4 rw 0 0\n", Path::new("/work")));
+        let mut l = golden_local();
+        l.work_shared = true;
+        assert!(render("t", &l, None, &Link::default()).contains("`/work` (`~/code`): a shared volume mount"));
     }
 
     #[test]
@@ -404,11 +624,14 @@ mod tests {
         let p = fake_proc("0.10 0.10 0.10", 6_000_000, "0.00", "0.00");
         let l = read_local(p.path(), p.path(), "exp-1".into());
         let s = render("t", &l, None, &Link::default());
-        assert!(s.contains("box `exp-1` (Platinum)") && s.contains("unknown here") && s.contains("Computer: not linked") && s.contains(RULE), "{s}");
+        assert!(s.contains("box `exp-1` (Platinum)") && s.contains("not reachable from here") && s.contains("Computer: not linked") && s.contains(RULE), "{s}");
         let s = render("t", &l, Some(&Fleet { unavailable: true, ..Fleet::default() }), &Link::default());
-        assert!(s.contains("the API did not answer"), "{s}");
+        assert!(s.contains("The API did not answer"), "{s}");
         let s = render("t", &l, Some(&Fleet { reference: None, ..Fleet::default() }), &Link::default());
-        assert!(s.contains("Other boxes (same home volume): none.") && s.contains("Saved machine: none yet"), "{s}");
+        assert!(s.contains("No other boxes") && s.contains("Nothing saved yet"), "{s}");
+        // Without the API the reporting boxes are still listed.
+        let s = render_full("t", &l, None, &Link::default(), &golden_peers());
+        assert!(s.contains("- `main-1`: running (reported), 4 cpu · 8 GB, load 0.10, 0 sessions, opencode 1."), "{s}");
         // A missing /proc is not a crash.
         let l = read_local(Path::new("/nonexistent-proc"), Path::new("/nonexistent-work"), "x".into());
         assert!(render("t", &l, None, &Link::default()).contains("Load (1/5/15 min): unknown"));
@@ -419,10 +642,11 @@ mod tests {
         let p = fake_proc("1.00 1.00 1.00", 6_000_000, "0.00", "0.00");
         let l = read_local(p.path(), p.path(), "main".into());
         let mut f = fleet();
-        f.others = (1..=40).map(|i| format!("main-{i} running 16 cpu · 32 GB")).collect();
+        f.others = (1..=40).map(|i| Other::new(&format!("main-{i}"), "running", "16 cpu · 32 GB", true)).collect();
         let s = render("2026-10-24T14:03:11Z", &l, Some(&f), &Link { connected: true, ports: (3000..3010).collect() });
         assert!(s.chars().count() <= MAX_CHARS, "{}", s.len());
-        assert!(s.contains("main-1 running") && s.contains("more.") && s.ends_with(&format!("{RULE}\n")), "{s}");
+        assert!(s.lines().count() <= 64, "about 60 lines: {}", s.lines().count());
+        assert!(s.contains("`main-1`: running") && s.contains("- and 16 more (`ptxp status -o json`).") && s.ends_with(&format!("{RULE}\n")), "{s}");
     }
 
     #[test]
@@ -455,7 +679,7 @@ mod tests {
             a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { fleet() })
         });
-        let o = ContextOpts { path: path.clone(), proc_root: p.path().into(), work: d.path().into(), every: Duration::from_secs(3600), fleet_every: Duration::from_secs(3600), fleet: Some(fleet), name: Some("main".into()) };
+        let o = ContextOpts { path: path.clone(), proc_root: p.path().into(), work: d.path().into(), every: Duration::from_secs(3600), fleet_every: Duration::from_secs(3600), fleet: Some(fleet), name: Some("main".into()), peers_dir: Some(d.path().join("boxes")), hold: Some(d.path().join("hold")) };
         let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let on2 = on.clone();
         let link: Arc<dyn Fn() -> Link + Send + Sync> = Arc::new(move || Link { connected: on2.load(std::sync::atomic::Ordering::SeqCst), ports: vec![3000] });
@@ -478,6 +702,43 @@ mod tests {
         kick.notify_one();
         assert!(wait_for("Computer: linked, forwarding 3000").await, "a kick rewrites it at once");
         assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1, "the API is asked on its own clock, not per kick");
+        assert!(d.path().join("boxes/main.json").exists(), "this box reports itself to the others");
         task.abort();
     }
+
+    const GOLDEN: &str = r#"# PTXP box context (updated 2026-10-24T14:03:11Z)
+This session runs on PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one of the user's boxes, which together are one distributed computer. State lives in volumes; compute is disposable and grows with the work.
+
+## State: one computer made of volumes
+- `~` (/home/dev): the home volume, shared live by every box: agent sessions, logins, memory, settings, shell history, Desktop.
+- `/` (the machine): this box's own root volume, OS and installed tools; `ptxp save` keeps it as the next version. Saved: v3 (2026-10-22); new boxes and `ptxp scale` start from it.
+- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.
+- Caches (`/work/.cache`, package stores, build output): local to each box, rebuilt anywhere.
+- Compute: disposable. A box is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved machine.
+- Node share for this org: off: home writes reach the other boxes in about 1 s.
+
+## This box: `main`
+Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).
+/work: 32 GiB free of 50 GiB.
+This box has headroom.
+Terminal sessions on this box: 2. Agents running here: claude 2, codex 1.
+
+## Every box on this home
+- `main` (this box): running, 4 cpu · 8 GB, load 3.40, 2 sessions, claude 2, codex 1.
+- `main-1`: running, 4 cpu · 8 GB, load 0.10, 0 sessions, opencode 1.
+- `exp-1`: stopped, 4 cpu · 8 GB.
+Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.
+
+## The user's computer
+Computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; box ports are on its localhost).
+
+## Where work runs
+- Light work (edits, one test, git): this box.
+- A build, a full test suite, a big install or another agent while this box is busy: a fork (`ptxp fork`, a copy of this disk with /work), then `ptxp exec <box> -- 'cd /work/<repo> && <cmd>'`.
+- Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per box.
+- Tools every box should have: installed here, then `ptxp save`.
+- Results between boxes: one git branch per box (pushed there, fetched here); files through `~` only for small artefacts.
+- A box with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+The ptxp skill has the commands and the patterns for work across boxes (one git branch per box, claims in ~/.pt/tasks).
+"#;
 }

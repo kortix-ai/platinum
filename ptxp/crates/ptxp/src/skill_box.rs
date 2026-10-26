@@ -28,7 +28,7 @@ pub const OPENCODE_SYSTEM: &str = r#"{"$schema":"https://opencode.ai/config.json
 
 pub const POINTER_BEGIN: &str = "<!-- >>> ptxp >>> -->";
 pub const POINTER_END: &str = "<!-- <<< ptxp <<< -->";
-pub const POINTER: &str = "When `$PT_BOX` is set, this session runs on a PTXP box (Platinum). `~/.pt/context.md` holds this box's size and load and the other boxes; read it before builds, test suites, installs or parallel agents. The `ptxp` skill has the commands to fork, scale, resize or save instead of overloading this box.";
+pub const POINTER: &str = "When `$PT_BOX` is set, this session runs on a PTXP box (Platinum): one box of a distributed computer made of volumes. `~` is the home volume every box shares live (sessions, logins, memory); `/` is this box's own machine volume; `/work` is this box's disk; compute is disposable. `~/.pt/context.md` holds what is shared and what is local, this box's size and load, every box with its load, sessions and agents, the forwarded ports and the spend rate; read it before builds, test suites, installs or parallel agents. The `ptxp` skill has the commands (fork, scale, save, exec) and the patterns for work across boxes.";
 
 /// The marked block, as it is written.
 pub fn pointer_block() -> String {
@@ -75,10 +75,23 @@ pub fn with_pointer(text: &str) -> String {
 /// when it exists; pi the first of `AGENTS.override.md`, `AGENTS.md`,
 /// `CLAUDE.md`.
 pub fn pointer_files(home: &Path) -> Vec<PathBuf> {
+    pointer_files_for(home, &[], false)
+}
+
+/// The agents that read a pointer block (Claude Code and opencode get the
+/// context injected by the box's `/etc` files instead).
+const POINTER_AGENTS: [(crate::skill::Agent, &str, &[&str]); 2] = [(crate::skill::Agent::Codex, ".codex", &["AGENTS.override.md", "AGENTS.md"]), (crate::skill::Agent::Pi, ".pi/agent", &["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"])];
+
+/// [`pointer_files`] for `agents` (empty: all); `create`: also for an agent
+/// not set up yet (an explicit `ptxp skill install --agent codex`).
+pub fn pointer_files_for(home: &Path, agents: &[crate::skill::Agent], create: bool) -> Vec<PathBuf> {
     let mut v = Vec::new();
-    for (dir, names) in [(".codex", &["AGENTS.override.md", "AGENTS.md"][..]), (".pi/agent", &["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"][..])] {
+    for (agent, dir, names) in POINTER_AGENTS {
+        if !agents.is_empty() && !agents.contains(&agent) {
+            continue;
+        }
         let d = home.join(dir);
-        if !d.is_dir() {
+        if !d.is_dir() && !create {
             continue;
         }
         let pick = names.iter().map(|n| d.join(n)).find(|p| p.exists()).unwrap_or_else(|| d.join("AGENTS.md"));
@@ -90,8 +103,13 @@ pub fn pointer_files(home: &Path) -> Vec<PathBuf> {
 /// The pointer block in each agent's instruction file (idempotent: a file
 /// already current is not rewritten). The files written.
 pub fn write_pointers(home: &Path) -> std::io::Result<Vec<PathBuf>> {
+    write_pointers_for(home, &[], false)
+}
+
+/// [`write_pointers`] for some agents ([`pointer_files_for`]).
+pub fn write_pointers_for(home: &Path, agents: &[crate::skill::Agent], create: bool) -> std::io::Result<Vec<PathBuf>> {
     let mut done = Vec::new();
-    for p in pointer_files(home) {
+    for p in pointer_files_for(home, agents, create) {
         let cur = read_opt(&p)?.unwrap_or_default();
         let next = with_pointer(&cur);
         if next != cur {
@@ -211,6 +229,29 @@ pub fn refresh_home(home: &Path, pending: bool) -> Refreshed {
         skill: crate::skill::install_report(home).unwrap_or_default(),
         pointers: if pending { Vec::new() } else { write_pointers(home).unwrap_or_default() },
         linked: link_context(home, Path::new(agent_context::FILE)).unwrap_or(false),
+    }
+}
+
+/// How often `ptxp agent` re-checks the home's skill copies and pointer
+/// blocks: an agent first started after the box (`~/.codex` made by its
+/// first run) gets its block within a minute.
+pub const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `ptxp agent`'s keeper: [`refresh_home`] every [`REFRESH_EVERY`], never
+/// while the home upload is pending. Cheap: files compared, rewritten only
+/// when they differ.
+pub async fn keep_home_current(home: PathBuf) {
+    loop {
+        tokio::time::sleep(REFRESH_EVERY).await;
+        if home_pending() {
+            continue;
+        }
+        let h = home.clone();
+        if let Ok(r) = tokio::task::spawn_blocking(move || refresh_home(&h, false)).await {
+            if !r.pointers.is_empty() || !r.skill.removed.is_empty() {
+                eprintln!("agents: {} pointer block(s) written, {} old skill copies removed", r.pointers.len(), r.skill.removed.len());
+            }
+        }
     }
 }
 
@@ -614,6 +655,19 @@ mod tests {
             let t = std::fs::read_to_string(h.join(f)).unwrap();
             assert!(t.starts_with(mine) && t.matches(POINTER_BEGIN).count() == 1, "{f}: {t}");
         }
+    }
+
+    #[test]
+    fn an_explicit_agent_gets_its_block_even_before_its_first_run() {
+        use crate::skill::Agent;
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        assert!(write_pointers_for(h, &[Agent::Codex], false).unwrap().is_empty());
+        assert_eq!(write_pointers_for(h, &[Agent::Codex], true).unwrap(), [h.join(".codex/AGENTS.md")]);
+        assert!(!h.join(".pi").exists(), "only the agent asked for");
+        assert!(write_pointers_for(h, &[Agent::Claude, Agent::Opencode], true).unwrap().is_empty(), "their context comes from /etc on the box");
+        let t = std::fs::read_to_string(h.join(".codex/AGENTS.md")).unwrap();
+        assert!(t.contains("distributed computer") && t.contains("~/.pt/context.md") && t.contains("`ptxp` skill"));
     }
 
     #[test]

@@ -78,12 +78,53 @@ fn old_dirs(home: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// The coding agents the skill is installed for, and the one skill folder
+/// each reads (docs/internal/ptxp-skills.md "Per-agent table"): Claude Code
+/// its own, Codex, opencode and pi the cross-agent `.agents/skills`, at user
+/// level and in a project alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    Claude,
+    Codex,
+    Opencode,
+    Pi,
+}
+
+impl Agent {
+    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Opencode, Agent::Pi];
+
+    /// The skill home this agent reads, under a home or a project root.
+    pub fn skill_home(self) -> &'static str {
+        match self {
+            Agent::Claude => ".claude/skills",
+            Agent::Codex | Agent::Opencode | Agent::Pi => ".agents/skills",
+        }
+    }
+}
+
+/// The skill homes `agents` need, in [`SKILL_HOMES`] order, each once
+/// (empty `agents`: every agent).
+pub fn homes_for(agents: &[Agent]) -> Vec<&'static str> {
+    let all = if agents.is_empty() { &Agent::ALL[..] } else { agents };
+    SKILL_HOMES.iter().copied().filter(|h| all.iter().any(|a| a.skill_home() == *h)).collect()
+}
+
 /// `<home>/<skill home>/ptxp/SKILL.md`, real copies, rewritten only when
 /// they differ; older copies of ours elsewhere removed (only folders whose
 /// SKILL.md names the skill: a user's own folder is never touched).
 pub fn install_report(home: &Path) -> std::io::Result<Installed> {
+    install_into(home, &SKILL_HOMES)
+}
+
+/// [`install_report`] for some agents only ([`homes_for`]).
+pub fn install_for(home: &Path, agents: &[Agent]) -> std::io::Result<Installed> {
+    install_into(home, &homes_for(agents))
+}
+
+fn install_into(home: &Path, homes: &[&str]) -> std::io::Result<Installed> {
     let mut r = Installed::default();
-    for d in SKILL_HOMES {
+    for d in homes {
         let dir = home.join(d).join(SKILL_DIR);
         let p = dir.join("SKILL.md");
         match std::fs::read_to_string(&p) {
@@ -125,6 +166,109 @@ pub fn refresh(home: &Path) -> std::io::Result<Option<Installed>> {
         return Ok(None);
     }
     install_report(home).map(Some)
+}
+
+/// A project the skill goes into: its root (the git top level, else the
+/// folder itself) and the clone's `info/exclude` (every worktree's).
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub root: PathBuf,
+    pub exclude: Option<PathBuf>,
+}
+
+impl Project {
+    pub fn find(path: &Path) -> std::io::Result<Project> {
+        let path = std::fs::canonicalize(path)?;
+        if !path.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, format!("{} is not a folder", path.display())));
+        }
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+        };
+        let root = git(&["rev-parse", "--show-toplevel"]).unwrap_or_else(|| path.clone());
+        let exclude = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).map(|d| d.join("info/exclude"));
+        Ok(Project { root, exclude })
+    }
+}
+
+/// The lines a project install puts in `info/exclude` (never `.gitignore`).
+pub fn exclude_lines(homes: &[&str]) -> Vec<String> {
+    homes.iter().map(|h| format!("/{h}/{SKILL_DIR}/")).collect()
+}
+
+/// The skill in a project for `agents` (empty: all): `<root>/.claude/skills/ptxp`
+/// and/or `<root>/.agents/skills/ptxp`, each folder listed in the clone's
+/// `info/exclude` so it never reaches a commit. A folder of somebody else's
+/// is left alone. No instruction file is touched.
+pub fn install_project(project: &Project, agents: &[Agent]) -> std::io::Result<Installed> {
+    let homes = homes_for(agents);
+    let mut r = Installed::default();
+    for d in &homes {
+        let dir = project.root.join(d).join(SKILL_DIR);
+        let p = dir.join("SKILL.md");
+        match std::fs::read_to_string(&p) {
+            Ok(t) if t == SKILL_MD => {}
+            Ok(t) if !is_ours_text(&t) => {
+                r.kept.push(dir);
+                continue;
+            }
+            _ => {
+                std::fs::create_dir_all(&dir)?;
+                ptxp_api::config::write_atomic(&p, SKILL_MD.as_bytes(), 0o644)?;
+            }
+        }
+        r.installed.push(p);
+    }
+    if let Some(ex) = &project.exclude {
+        let cur = std::fs::read_to_string(ex).unwrap_or_default();
+        let missing: Vec<String> = exclude_lines(&homes).into_iter().filter(|l| !cur.lines().any(|c| c.trim() == l)).collect();
+        if !missing.is_empty() {
+            let mut next = cur.clone();
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str("# ptxp skill (ptxp skill install --project)\n");
+            for l in missing {
+                next.push_str(&l);
+                next.push('\n');
+            }
+            if let Some(d) = ex.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            ptxp_api::config::write_atomic(ex, next.as_bytes(), 0o644)?;
+        }
+    }
+    Ok(r)
+}
+
+/// The project's copies of ours and their exclude lines; the folders removed.
+pub fn uninstall_project(project: &Project) -> Vec<PathBuf> {
+    let mut gone = Vec::new();
+    for d in SKILL_HOMES {
+        let dir = project.root.join(d).join(SKILL_DIR);
+        if is_ours(&dir) && std::fs::remove_dir_all(&dir).is_ok() {
+            gone.push(dir);
+        }
+    }
+    if let Some(ex) = &project.exclude {
+        if let Ok(cur) = std::fs::read_to_string(ex) {
+            let ours = exclude_lines(&SKILL_HOMES);
+            let next: String = cur.lines().filter(|l| !ours.iter().any(|o| l.trim() == o) && l.trim() != "# ptxp skill (ptxp skill install --project)").map(|l| format!("{l}\n")).collect();
+            if next != cur {
+                let _ = ptxp_api::config::write_atomic(ex, next.as_bytes(), 0o644);
+            }
+        }
+    }
+    gone
 }
 
 /// [`install_report`]'s installed paths.
@@ -294,6 +438,133 @@ mod tests {
         let r = install_report(tmp.path()).unwrap();
         assert_eq!(r.removed.len(), 1);
         assert!(real.join("SKILL.md").exists(), "the link's target is not ours to delete");
+    }
+
+    /// The frontmatter as its top-level keys (plain `key: value` lines) and
+    /// `metadata`'s string map; None when it is not plain YAML of that shape.
+    type Pairs = Vec<(String, String)>;
+
+    fn frontmatter(text: &str) -> Option<(Pairs, Pairs)> {
+        let body = text.strip_prefix("---\n")?;
+        let end = body.find("\n---\n")?;
+        let (mut top, mut meta, mut in_meta) = (Vec::new(), Vec::new(), false);
+        for l in body[..end].lines() {
+            if let Some(m) = l.strip_prefix("  ") {
+                let (k, v) = m.split_once(": ")?;
+                if !in_meta || k.contains(' ') {
+                    return None;
+                }
+                meta.push((k.to_string(), v.to_string()));
+                continue;
+            }
+            let (k, v) = l.split_once(':')?;
+            in_meta = k == "metadata" && v.trim().is_empty();
+            top.push((k.to_string(), v.trim().to_string()));
+        }
+        Some((top, meta))
+    }
+
+    /// One SKILL.md that every agent accepts as written (docs/internal/ptxp-skills.md
+    /// "Per-agent table"): the Agent Skills spec's keys only (Codex needs
+    /// name and description; pi and Codex cap the description at 1,024, Claude
+    /// Code its listing at 1,536; opencode and pi take the ID from the folder,
+    /// which must equal the name), plain YAML scalars every parser reads the
+    /// same, and a body under the 500-line / ~5,000-token guidance.
+    #[test]
+    fn the_frontmatter_is_valid_for_claude_codex_opencode_and_pi() {
+        let (top, meta) = frontmatter(SKILL_MD).expect("plain YAML frontmatter");
+        let get = |k: &str| top.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+        const SPEC_KEYS: [&str; 6] = ["name", "description", "license", "compatibility", "metadata", "allowed-tools"];
+        for (k, _) in &top {
+            assert!(SPEC_KEYS.contains(&k.as_str()), "`{k}` is not an Agent Skills key: some agent rejects or ignores it");
+        }
+        let name = get("name").expect("name (Codex requires it)");
+        assert_eq!(name, SKILL_DIR, "name = folder (opencode and pi take the ID from the folder)");
+        assert!(name.len() <= 64 && name.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())), "{name}");
+        let d = get("description").expect("description (no description: pi does not load it, opencode does not advertise it)");
+        assert!(!d.is_empty() && d.chars().count() <= 1024, "description: {} chars (Codex and pi: at most 1,024)", d.chars().count());
+        // A plain scalar: no `: ` or ` #` (YAML would read a map or a comment), no leading indicator.
+        assert!(!d.contains(": ") && !d.contains(" #") && !d.starts_with(['"', '\'', '[', '{', '>', '|', '*', '&', '!', '%', '@', '`']), "{d}");
+        for w in ["ptxp", "PTXP", "$PT_BOX", "box", "fork", "scale", "save", "distributed"] {
+            assert!(d.contains(w), "the description triggers on `{w}`");
+        }
+        let c = get("compatibility").unwrap_or("");
+        assert!(c.chars().count() <= 500 && !c.contains(": "), "compatibility");
+        assert!(!meta.is_empty() && meta.iter().all(|(k, v)| !k.is_empty() && !v.is_empty() && !v.contains(": ")), "metadata is a string map: {meta:?}");
+        let body = &SKILL_MD[SKILL_MD[4..].find("\n---\n").unwrap() + 9..];
+        assert!(body.lines().count() < 500 && body.chars().count() / 4 < 5000, "{} lines", body.lines().count());
+        assert!(!SKILL_MD.contains('\t') && !SKILL_MD.contains("\r"));
+        // The model it teaches: the context first, the state model, the patterns, the limits.
+        for w in ["cat ~/.pt/context.md", "home volume", "root volume", "`/work`", "disposable", "~/.pt/tasks/", "git switch -c", "Never exhaust", "Never scale beyond the budget", "Never kill other boxes' work"] {
+            assert!(SKILL_MD.contains(w), "the skill teaches `{w}`");
+        }
+    }
+
+    /// `ptxp skill install --agent <a>`: each agent's folder, and only that.
+    #[test]
+    fn installs_per_agent_into_a_fixture_home() {
+        assert_eq!(Agent::Claude.skill_home(), ".claude/skills");
+        for a in [Agent::Codex, Agent::Opencode, Agent::Pi] {
+            assert_eq!(a.skill_home(), ".agents/skills", "{a:?} reads the cross-agent folder");
+        }
+        assert_eq!(homes_for(&[]), SKILL_HOMES);
+        assert_eq!(homes_for(&[Agent::Pi, Agent::Codex]), [".agents/skills"]);
+        for (agents, want) in [(&[Agent::Claude][..], &[".claude/skills/ptxp/SKILL.md"][..]), (&[Agent::Codex], &[".agents/skills/ptxp/SKILL.md"]), (&[Agent::Opencode, Agent::Claude], &[".claude/skills/ptxp/SKILL.md", ".agents/skills/ptxp/SKILL.md"])] {
+            let tmp = tempfile::tempdir().unwrap();
+            let r = install_for(tmp.path(), agents).unwrap();
+            let got: Vec<PathBuf> = r.installed.iter().map(|p| p.strip_prefix(tmp.path()).unwrap().to_path_buf()).collect();
+            assert_eq!(got, want.iter().map(PathBuf::from).collect::<Vec<_>>(), "{agents:?}");
+            for d in NOT_HERE {
+                assert!(!tmp.path().join(d).exists(), "{d}: never");
+            }
+        }
+    }
+
+    /// `ptxp skill install --project <path>`: the folders in the repo's root
+    /// (from any subfolder, and from a linked worktree), listed in the clone's
+    /// common `info/exclude`, never `.gitignore`; git sees nothing new.
+    #[test]
+    fn a_project_install_is_excluded_from_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"]);
+        let p = Project::find(&repo.join("src")).unwrap();
+        assert_eq!(p.root, std::fs::canonicalize(&repo).unwrap());
+        let r = install_project(&p, &[]).unwrap();
+        assert_eq!(r.installed, [p.root.join(".claude/skills/ptxp/SKILL.md"), p.root.join(".agents/skills/ptxp/SKILL.md")]);
+        let ex = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(ex.contains("/.claude/skills/ptxp/\n") && ex.contains("/.agents/skills/ptxp/\n"), "{ex}");
+        assert!(!repo.join(".gitignore").exists());
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "", "nothing for git to commit");
+        install_project(&p, &[Agent::Codex]).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap(), ex, "idempotent");
+        // A linked worktree shares the clone's exclude.
+        let wt = tmp.path().join("wt");
+        git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        let pw = Project::find(&wt).unwrap();
+        assert_eq!(pw.exclude.as_deref().map(std::fs::canonicalize).map(Result::unwrap), Some(std::fs::canonicalize(repo.join(".git/info/exclude")).unwrap()));
+        install_project(&pw, &[Agent::Pi]).unwrap();
+        assert!(wt.join(".agents/skills/ptxp/SKILL.md").exists() && !wt.join(".claude/skills/ptxp").exists());
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+        // Uninstall takes the folders and the lines, nothing else.
+        assert_eq!(uninstall_project(&p).len(), 2);
+        let after = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(!after.contains("ptxp") && !repo.join(".claude/skills/ptxp").exists(), "{after}");
+        // Not a repository: the folder itself, no exclude.
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let pp = Project::find(&plain).unwrap();
+        assert!(pp.exclude.is_none());
+        assert_eq!(install_project(&pp, &[Agent::Claude]).unwrap().installed, [pp.root.join(".claude/skills/ptxp/SKILL.md")]);
     }
 
     #[test]
