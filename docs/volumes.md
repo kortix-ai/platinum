@@ -432,7 +432,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `rate_limited` | 429 | Four uploads are already in progress for your organization. | Wait for one to finish, then retry. |
 | `conflict` | 409 | The running sandbox is placed where it cannot mount this volume. | Stop and start the sandbox, then attach again. |
 
-> **Check out [KDRIVE](https://kdrive.platinum.dev)**, a versioned drive built on volumes.
+> **Check out [KDRIVE](https://kdrive.platinum.dev)**, a versioned drive built on volumes. Each drive is one volume, and every upload, rename or delete is a commit, so history, restore and share links pinned to a version come straight from volume versions. Source: [kortix-ai/kdrive](https://github.com/kortix-ai/kdrive).
 
 ## See also
 
