@@ -59,6 +59,65 @@ pub const MAX_MESSAGE: usize = 256 << 20;
 pub const REQUEST_TIMEOUT_S: u64 = 120;
 pub const EXEC_TIMEOUT_S: u64 = 15 * 60;
 
+/// `/ports?v=2`: the agent sends [`PortsMsg`] (who listens, the box's
+/// ephemeral range) instead of a bare list. An older agent ignores the
+/// query and sends the list, which the daemon still reads.
+pub const PORTS_V2: &str = "/ports?v=2";
+/// Many forwarded connections over one WebSocket (mux.rs). An older agent
+/// answers 404 and the daemon dials `/tcp` per connection.
+pub const MUX_PATH: &str = "/mux";
+
+/// One listening port on the box and what holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Listener {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The process name (`/proc/<pid>/comm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Its command line (program by name, arguments), short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    /// ptxp's own or the sandbox's: never forwarded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub platform: bool,
+}
+
+/// The agent's `/ports?v=2` message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PortsMsg {
+    pub ports: Vec<Listener>,
+    /// `ip_local_port_range` on the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eph: Option<(u16, u16)>,
+}
+
+impl PortsMsg {
+    /// A v2 message, or an older agent's bare list.
+    pub fn parse(text: &str) -> Option<PortsMsg> {
+        if let Ok(v) = serde_json::from_str::<Vec<u16>>(text) {
+            return Some(PortsMsg { ports: v.into_iter().map(|port| Listener { port, ..Listener::default() }).collect(), eph: None });
+        }
+        serde_json::from_str::<PortsMsg>(text).ok().filter(|_| text.starts_with("{\"ports\""))
+    }
+}
+
+/// The daemon → agent message on `/ports`: this computer's table, so the
+/// box can say where its ports are (`ptxp local ports`, the context file).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Forwarded {
+    pub forwarded: super::table::Table,
+}
+
+/// The daemon → agent message on `/ports`: the box ports this computer
+/// shared (`ptxp share`); the agent relays those whose server listens on
+/// loopback only, so the preview proxy reaches them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Relay {
+    pub relay: Vec<u16>,
+}
+
 /// Never forwarded: privileged ports (22 among them) and the agent itself.
 pub fn not_forwarded(port: u16) -> bool {
     port < 1024 || port == AGENT_PORT
@@ -103,6 +162,10 @@ pub enum Op {
     Notify,
     #[serde(rename = "exec")]
     Exec,
+    /// A private share link for a box port, minted by the computer with its
+    /// own login: `{port, ttl_seconds}` → `{url, expires}`.
+    #[serde(rename = "share")]
+    Share,
     /// Boxes for agents on this box, decided by the computer's autopilot
     /// (budget, ask): `{agents, reason}` → `{granted: [{name, how}], refused, why}`.
     #[serde(rename = "scale")]

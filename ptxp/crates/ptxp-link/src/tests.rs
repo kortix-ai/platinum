@@ -462,7 +462,9 @@ fn transport(addr: std::net::SocketAddr, secret: &str) -> Transport {
 }
 
 fn session(home: &Path, p: LinkPolicy) -> Arc<Session> {
-    Session::new("test", Arc::new(move || p.clone()), home.to_path_buf(), false)
+    let s = Session::new("test", Arc::new(move || p.clone()), home.to_path_buf(), false);
+    s.set_timing(super::gate::Timing::immediate());
+    s
 }
 
 async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
@@ -1257,4 +1259,309 @@ async fn secrets_held_back_and_agent_configs_stay_out_of_reach() {
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(h.path.join("Desktop/tool")).unwrap().permissions().mode() & 0o777, 0o644);
     assert_eq!(answer::write_mode(0o755, &LinkPolicy { exec: true, ..all.clone() }), 0o755);
+}
+
+// ── ports you can see: mux, the table, shifts ───────────────────────────────
+
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The echo server's answer for `msg`, through `local`.
+async fn echo_through(local: u16, msg: &[u8]) -> Vec<u8> {
+    let mut c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    c.write_all(msg).await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), c.read_to_end(&mut got)).await.unwrap().unwrap();
+    got
+}
+
+#[tokio::test]
+async fn connections_ride_the_mux_and_stay_separate_under_load() {
+    let rig = agent_rig().await;
+    let box_port = echo_server().await;
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    wait_until("the mux is up", || s.mux_up()).await;
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+    // 16 MiB one way while 100 small connections (a page load) go beside it.
+    let big: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    let b2 = big.clone();
+    let bulk = tokio::spawn(async move { echo_through(local, &b2).await });
+    let t0 = std::time::Instant::now();
+    let mut js = tokio::task::JoinSet::new();
+    for i in 0..100u32 {
+        js.spawn(async move {
+            let msg = format!("page-{i}-").repeat(50);
+            let got = echo_through(local, msg.as_bytes()).await;
+            assert_eq!(got, format!("{msg}#{}", msg.len()).into_bytes());
+        });
+    }
+    while let Some(r) = js.join_next().await {
+        r.unwrap();
+    }
+    let small = t0.elapsed();
+    let got = bulk.await.unwrap();
+    assert!(got[..big.len()] == big[..], "bulk bytes changed");
+    // No head-of-line stall: the small ones never waited for the bulk transfer.
+    assert!(small < Duration::from_secs(10), "100 connections took {small:?}");
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn without_the_mux_each_connection_gets_its_own_tunnel() {
+    let rig = agent_rig().await;
+    let box_port = echo_server().await;
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.mux_on.store(false, std::sync::atomic::Ordering::Relaxed);
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+    assert_eq!(echo_through(local, b"over /tcp").await, b"over /tcp#9");
+    assert!(!s.mux_up());
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn a_refused_box_port_closes_the_local_connection_over_the_mux() {
+    let rig = agent_rig().await;
+    let s = session(Path::new("/"), LinkPolicy::default());
+    // No move back to 1:1 here: the "box" is this machine, and its port must stay refused.
+    s.set_timing(super::gate::Timing { recheck: Duration::from_secs(3600), ..super::gate::Timing::immediate() });
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    wait_until("the mux is up", || s.mux_up()).await;
+    // A port the box lists, shifted here, then nothing answers on it any more.
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = blocker.local_addr().unwrap().port();
+    *rig.ports.lock().unwrap() = vec![dead];
+    let local = wait_forwarded(&s, dead).await;
+    assert_ne!(local, dead);
+    drop(blocker);
+    let mut c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    let _ = c.write_all(b"hello").await;
+    let mut got = Vec::new();
+    let r = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got)).await.expect("closed, not hung");
+    assert!(r.is_err() || got.is_empty());
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn the_table_names_the_shift_remembers_it_and_reaches_the_box() {
+    let rig = agent_rig().await;
+    let box_port = echo_server().await; // also bound here: the box is this machine
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("link-test.json");
+    let _ = s.state_file.set(file.clone());
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+    assert_ne!(local, box_port);
+    // Who holds it here: this test process.
+    wait_until("the holder is named", || s.table().row(box_port).is_some_and(|r| r.why.is_some())).await;
+    let t = s.table();
+    let r = t.row(box_port).unwrap();
+    assert_eq!((r.mapping, r.local_port, r.address.clone()), (super::table::Mapping::Shifted, local, format!("localhost:{local}")));
+    assert!(r.why.as_deref().unwrap().starts_with(&format!("{box_port} is used here by")), "{:?}", r.why);
+    assert_eq!(t.remembered.get(&box_port), Some(&local));
+    // The file, 0600, as `ptxp ports` reads it.
+    wait_until("the file has it", || std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<super::table::Table>(&b).ok()).is_some_and(|t| t.row(box_port).is_some())).await;
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    // The box knows where its port is on this computer.
+    let mut seen = Value::Null;
+    for _ in 0..300 {
+        seen = local::call_at(&rig.socket, Op::Status, json!({})).await.unwrap();
+        if seen["forwarded"][box_port.to_string()] == json!(local) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(seen["forwarded"][box_port.to_string()], json!(local), "{seen}");
+    assert_eq!(seen["tables"][0]["ports"][0]["mapping"], json!("shifted"));
+    channels.iter().for_each(|c| c.abort());
+    s.stop_all();
+
+    // A restart: the same box port lands on the same shifted port, though
+    // the next one up is free too.
+    let s2 = session(Path::new("/"), LinkPolicy::default());
+    let old: super::table::Table = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    s2.remember(old.remembered);
+    s2.set_transport(Some(transport(rig.addr, SECRET)));
+    let ch2 = s2.spawn_channels();
+    assert_eq!(wait_forwarded(&s2, box_port).await, local);
+    ch2.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn a_shifted_port_moves_to_one_to_one_once_its_number_is_free() {
+    let rig = agent_rig().await;
+    let box_port = echo_server().await;
+    // Stand-in: the box's port is "taken here" by a listener we can close.
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let want = blocker.local_addr().unwrap().port();
+    let s = session(Path::new("/"), LinkPolicy::default());
+    // The box lists `want`; the agent reaches the echo server through it? No:
+    // list the real echo port and pin nothing; check the mechanics on `want`
+    // through a stand-in table entry instead.
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    *rig.ports.lock().unwrap() = vec![want];
+    let local = wait_forwarded(&s, want).await;
+    assert_ne!(local, want);
+    drop(blocker);
+    wait_until("1:1 after the holder left", || s.port_map().get(&want) == Some(&want)).await;
+    assert_eq!(s.table().row(want).unwrap().mapping, super::table::Mapping::Same);
+    // The old shifted listener is gone; the remembered shift stays for next time.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
+    assert_eq!(s.table().remembered.get(&want), Some(&local));
+    let _ = box_port;
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[test]
+fn the_table_renders_for_people() {
+    use super::table::*;
+    let t = Table {
+        box_name: "main".into(),
+        running: true,
+        connected: true,
+        ports: vec![
+            PortRow { box_port: 3000, local_port: 3000, address: "localhost:3000".into(), url: Some("http://localhost:3000".into()), protocol: Proto::Http, process: Some("python3 -m http.server 3000".into()), since: 100, ..PortRow::default() },
+            PortRow {
+                box_port: 5432,
+                local_port: 5433,
+                mapping: Mapping::Shifted,
+                address: "localhost:5433".into(),
+                protocol: Proto::Tcp,
+                process: Some("postgres".into()),
+                why: Some("5432 is used here by postgres (pid 812)".into()),
+                since: 40,
+                ..PortRow::default()
+            },
+        ],
+        waiting: vec![Waiting { box_port: 43225, why: "in the box's ephemeral range: forwards once it has listened 3 s (2.0 s left)".into(), process: None }],
+        ignored: vec![9229],
+        warnings: vec![Warning { app: 3000, port: 5432, text: "your browser's app on :3000 uses :5432, but …".into() }],
+        ..Table::default()
+    };
+    let out = render(&t, 220, View::Here, &ptxp_ui::Caps::plain());
+    for want in [
+        "http://localhost:3000",
+        "python3 -m http.server 3000",
+        "1:1",
+        "localhost:5433",
+        "shifted from 5432",
+        "3m",
+        "5432 → 5433: 5432 is used here by postgres (pid 812); `ptxp ports --take 5432`",
+        "! your browser's app on :3000 uses :5432",
+        "waiting  43225 in the box's ephemeral range",
+        "ignored  9229 (ptxp.toml)",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+    assert_eq!(compact(&t), "3000 5432→5433");
+    let boxv = render(&t, 220, View::OnBox, &ptxp_ui::Caps::plain());
+    assert!(boxv.contains("on your computer") && boxv.contains("moves to 1:1 by itself"), "{boxv}");
+    let off = render(&Table { box_name: "main".into(), ..Table::default() }, 0, View::Here, &ptxp_ui::Caps::plain());
+    assert!(off.contains("no link to main is running"), "{off}");
+    // The JSON keeps its names.
+    let v = serde_json::to_value(&t).unwrap();
+    assert_eq!((v["box"].as_str(), v["ports"][1]["mapping"].as_str(), v["ports"][0]["protocol"].as_str()), (Some("main"), Some("shifted"), Some("http")));
+}
+
+#[test]
+fn ptxp_toml_pins_ignores_and_quiets() {
+    use super::table::*;
+    let c = parse_config("[ports]\n5432 = 15432\nignore = [9229]\nnotify = \"none\"\n").unwrap();
+    assert_eq!(c.pins.get(&5432), Some(&15432));
+    assert!(c.ignore.contains(&9229));
+    assert_eq!(c.notify, NotifyMode::None);
+    assert_eq!(parse_config("").unwrap(), PortsConfig::default());
+    assert_eq!(parse_config("[other]\nx = 1\n").unwrap().notify, NotifyMode::Http);
+    assert!(parse_config("[ports]\n5432 = 70000\n").is_err());
+    assert!(parse_config("[ports]\nnotify = \"loud\"\n").is_err());
+    assert!(parse_config("[ports]\nfoo = 1\n").is_err());
+}
+
+#[test]
+fn v2_port_lists_and_old_ones_both_read() {
+    let m = PortsMsg::parse("[3000,5432]").unwrap();
+    assert_eq!(m.ports.iter().map(|l| l.port).collect::<Vec<_>>(), vec![3000, 5432]);
+    let m = PortsMsg::parse(r#"{"ports":[{"port":3000,"pid":7,"name":"node","cmd":"node server.js"},{"port":20241,"platform":true}],"eph":[32768,60999]}"#).unwrap();
+    assert_eq!((m.ports[0].cmd.as_deref(), m.ports[1].platform, m.eph), (Some("node server.js"), true, Some((32768, 60999))));
+    assert!(PortsMsg::parse(r#"{"hb":"x"}"#).is_none());
+    assert_eq!(super::ports::parse_range("32768\t60999\n"), Some((32768, 60999)));
+}
+
+#[tokio::test]
+async fn platform_listeners_are_never_forwarded() {
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = l.local_addr().unwrap().port();
+    drop(l);
+    s.on_msg(PortsMsg { ports: vec![Listener { port: p, platform: true, ..Listener::default() }], eph: None }).await;
+    assert!(s.port_map().is_empty());
+}
+
+/// A box server with a tiny listen backlog (Python's http.server has 5)
+/// and 100 connections at once through the mux: each one gets its answer.
+#[tokio::test]
+async fn a_burst_against_a_small_backlog_server_completes() {
+    let rig = agent_rig().await;
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let box_port = sock.local_addr().unwrap().port();
+    let l = sock.listen(5).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut b = vec![0u8; 4096];
+                let _ = s.read(&mut b).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\ncontent-length: 7\r\n\r\nhost=ok").await;
+            });
+        }
+    });
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    wait_until("the mux is up", || s.mux_up()).await;
+    // The "box" is this machine: the box port is taken here, so it shifts.
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // the probe is done
+    let t0 = std::time::Instant::now();
+    let mut js = tokio::task::JoinSet::new();
+    for i in 0..100u32 {
+        js.spawn(async move {
+            let mut c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+            c.write_all(format!("GET /c{i} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut got = Vec::new();
+            let r = tokio::time::timeout(Duration::from_secs(15), c.read_to_end(&mut got)).await;
+            (r.is_ok(), String::from_utf8_lossy(&got).ends_with("host=ok"))
+        });
+    }
+    let (mut ok, mut hung) = (0, 0);
+    while let Some(r) = js.join_next().await {
+        let (done, good) = r.unwrap();
+        ok += good as u32;
+        hung += !done as u32;
+    }
+    eprintln!("burst: {ok}/100 in {:?}, {hung} hung", t0.elapsed());
+    assert_eq!((ok, hung), (100, 0));
+    channels.iter().for_each(|c| c.abort());
 }

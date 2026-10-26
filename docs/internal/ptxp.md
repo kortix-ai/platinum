@@ -1162,7 +1162,18 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   dial). The daemon pings every 5 s and redials a `/mux` with nothing for
   15 s, or whose agent stopped beating. An agent without `/mux` (404) or a
   mux that is down: one `/tcp` WebSocket per connection, as before
-  (`PT_LINK_MUX=0` forces it).
+  (`PT_LINK_MUX=0` forces it). A burst of new connections reaches the box
+  in microseconds, which floods a small listen backlog (Python's
+  `http.server` has 5; a dropped SYN is retried by the kernel after 1 s, then
+  3 s): the agent paces its connects by the listener's accept queue (room =
+  backlog + 1 − queued, from inet_diag), at most 8 in flight per port, and
+  waits up to 10 s for a connect that is not refused.
+  Measured from the author's Mac to a box in eu-west (RTT 57 ms, live E2E
+  `e2e-2026-10-26T14-12-42.md`): a new connection's first byte 59 ms (was
+  231 ms per-connection; the preview edge itself, TLS included, 210 ms); 100
+  connections at once p50 113 ms, max 124 ms (was 332 / 748 ms); a 50 MB
+  download 1.6 MB/s, which is what the preview edge gives straight through a
+  share link (1.6 MB/s); the per-connection path did not finish it in 180 s.
 - **Share links.** `ptxp share <port> [box]` exposes a box port through
   Platinum's preview URLs: private by default (the link carries its token
   as `?t=`, 1 day; `--ttl 1h|7d`), `--public` only when asked (a warning:
@@ -1172,7 +1183,11 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   0600; `ptxp ports` shows a share column). On a box, `ptxp local share
   <port>` asks this computer over the link to mint a private one with its
   login (the box key never mints links; a box cannot ask for a public one;
-  each is announced here).
+  each is announced here). The preview proxy connects to the box's own
+  address, so a dev server listening on 127.0.0.1 only would answer 502: the
+  daemon sends the box its shared ports, and the agent relays each one whose
+  server is on loopback only from the box's addresses to it (while the link
+  runs; `ptxp share` says so when it does not).
 - **The box reaches this computer** through `ptxp local`: `ls`, `cat`, `cp`
   (`mac:` paths both ways; over 4 MiB in chunks, so `/link` keeps answering
   during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
@@ -1318,7 +1333,7 @@ three parts:
 | R6 | Crash-safe machine | v1 | partial | E2E R6 (4): a package survives stop/start and fork. Host loss and `ptxp image --rebuild` not exercised |
 | R7 | Preinstalled | v1 | met | E2E R7 (14), `ptxp doctor` |
 | R8 | Terminals on the box, feel local | v1 | met | E2E R8 (13): scrollback, resize, reconnect, hook for zsh/bash/ZDOTDIR + uninstall; echo p50 64 ms / p90 66 ms (RTT 105 ms) |
-| R9 | Ports like VS Code Remote | v1 | met | E2E R9 6/6 in both full runs after the lost-SYN redial fix (`[::1]` 260 ms) and in 10 of 10 R9-only runs: `Host: localhost:P`, `[::1]`, WebSocket/HMR, new port, notification. Port on `localhost` in 0.26–0.39 s |
+| R9 | Ports like VS Code Remote | v1 | met | E2E R9 6/6 in both full runs after the lost-SYN redial fix (`[::1]` 260 ms) and in 10 of 10 R9-only runs: `Host: localhost:P`, `[::1]`, WebSocket/HMR, new port, notification. Port on `localhost` in 0.26–0.39 s. Ports you can see (table, 1:1 first, stable shifts, no ephemeral noise, the mux, share links): R9-only run `e2e-2026-10-26T14-12-42.md` 31/0 |
 | R10 | The box reaches the computer | v1 | met | E2E R10 (14): `local cp` both ways, `open`, `BROWSER`, clipboard (paste off by default), symlink-escape and denylist refusals |
 | R11 | Web (without Metrics) | v1; Metrics v1.1 | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); Metrics behind `NEXT_PUBLIC_PTXP_METRICS`; typecheck, lint (0 errors, 33 warnings) and `next build` pass on `c66e080bc`. Not deployed; signed-in app screenshots predate the review fixes |
 | R12 | One skill | v1 | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` |

@@ -159,7 +159,18 @@ opens this terminal on a fresh box.
 ## Reach the user's computer (from a box)
 
 - Ports: anything listening here (a dev server on :3000) is on the user's
-  `localhost:3000` within a second. Print `http://localhost:3000`; they click it.
+  `localhost:3000` within a second, at the same number when it is free there.
+  When their computer already uses the number (its own Postgres on 5432), the
+  box's port is shifted (5432 → localhost:5433), and moves back to 1:1 by
+  itself once the number is free. So never assume the number: `ptxp local url
+  3000` prints the URL that works on their computer (`http://localhost:3000`);
+  give the user that. `ptxp local ports` shows every box port with its URL
+  there, what listens, and why one is shifted. A web app that calls another
+  box port by number (`http://127.0.0.1:54321` in its page) reaches the
+  computer's own server when that port is shifted: tell the user what `ptxp
+  local ports` says holds it there.
+- `ptxp local share <port>`: a private link (with its token, one day) to this
+  box's port for someone else, made by the user's computer.
 - `ptxp local status`: is the computer connected, which ports it forwards.
 - `ptxp local open <url>` opens their browser (`$BROWSER` already does this, so
   `gh auth login` and OAuth flows work).
@@ -199,8 +210,10 @@ The full procedure is the migration prompt: `ptxp migrate --print`. In short:
    `ptxp exec main -- '<install commands>'`, then `ptxp save`.
 6. `ptxp doctor -o json`; fix what it flags (it prints each fix).
 7. Tell the user: new terminal windows open on the box (`PT_LOCAL=1` or
-   `ptxp hook off` for a local one), box ports are on their `localhost`, links
-   open in their browser, `ptxp open` shows boxes and files on the web.
+   `ptxp hook off` for a local one), box ports are on their `localhost`
+   (`ptxp ports` lists them; `ptxp ports --take 5432` frees a shifted one),
+   links open in their browser, `ptxp share 3000` makes a link for someone
+   else, `ptxp open` shows boxes and files on the web.
 
 What boxes may do on the computer is the user's choice:
 `ptxp link --allow-files ~ --allow-write` (write anywhere in `~`, not only

@@ -262,6 +262,7 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Migrate { print: true, .. } => out(skill::MIGRATE_MD)?,
         Command::Config { action } => return config_cmd(g, action.as_ref()),
         Command::Metrics(m) => return metrics(g, m),
+        Command::Ports(a) => return crate::ports_cmd::ports(g, a),
         _ => unreachable!("not a local command"),
     }
     Ok(0)
@@ -526,6 +527,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             Ok(onboard::launch_agent(&a))
         }
         Command::Link(a) => link(g, a).await,
+        Command::Share(a) => crate::ports_cmd::share(g, a).await,
         Command::Local { action } => local(g, action).await,
         Command::Open => {
             let s = config::resolve(&overrides(g)?);
@@ -943,6 +945,9 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
     }
     out(&box_table_with(&list, &extra, wide))?;
     if !g.quiet {
+        for l in crate::ports_cmd::status_lines(&list.iter().map(|b| b.name.clone()).collect::<Vec<_>>()) {
+            ptxp_ui::note(&l);
+        }
         ptxp_ui::note(&status_footer(&list));
         if let Some(w) = crate::work::status_line(&c).await {
             ptxp_ui::note(&w);
@@ -1783,6 +1788,9 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
         }
         LocalCmd::Paste => out(&l::paste().await?)?,
         LocalCmd::Notify { message, title } => l::notify(&message, title.as_deref()).await?,
+        LocalCmd::Ports => return crate::ports_cmd::local_ports(g).await,
+        LocalCmd::Url { port } => return crate::ports_cmd::local_url(port).await,
+        LocalCmd::Share { port, ttl } => return crate::ports_cmd::local_share(g, port, ttl.as_deref()).await,
         LocalCmd::Exec { cwd, command } => {
             let r = l::exec(&command.join(" "), cwd.as_deref()).await?;
             out(&r.stdout)?;

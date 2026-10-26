@@ -71,6 +71,12 @@ export function PortsPanel({ box }: { box: Box }) {
               <span className="h-1.5 w-1.5 shrink-0 bg-[var(--x-accent)]" />
               <span className="w-14 shrink-0 text-[13px] tabular-nums text-[var(--x-fg)]">{p.port}</span>
               <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--x-mut)]">{p.proc || `localhost:${p.port}`}</span>
+              {p.here && (
+                <span className={cx('hidden shrink-0 text-[11px] tabular-nums sm:inline', p.here.shifted ? 'text-[var(--x-warn)]' : 'text-[var(--x-dim)]')}
+                  title={p.here.shifted ? `${p.here.why ?? `${p.port} is taken there`}; it moves to ${p.port} once that is free` : `On ${p.here.computer ?? 'your computer'} at the same port`}>
+                  {p.here.shifted ? `your computer: localhost:${p.here.local} (shifted)` : `your computer: localhost:${p.here.local}`}
+                </span>
+              )}
               {p.loopback && <span className="hidden shrink-0 text-[10px] uppercase tracking-[0.16em] text-[var(--x-faint)] sm:inline" title="Bound to 127.0.0.1 / ::1 only">loopback</span>}
               <button className={cx('btn-secondary h-7 shrink-0 px-2.5 text-[11px]')} disabled={opening != null} onClick={() => open(p.port)}
                 title={`Open a private preview of port ${p.port}`}>

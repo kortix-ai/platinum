@@ -7,6 +7,7 @@
 //!   /ports               the listening ports, pushed when they change
 //!   /link                the computer's request channel; the newest wins
 //!   /pty?cols=C&rows=R   a terminal: a new shell on a PTY (pty.rs)
+//!   /mux                 many forwarded connections on one WebSocket (mux.rs)
 //! Every route but /health needs the link secret, re-read per request so a
 //! re-prepare rotates it without a restart, compared in constant time.
 //! It also keeps this box's `/run/pt/context.md` current (agent_context.rs).
@@ -118,6 +119,24 @@ struct State {
     hb: String,
     /// A link event: the context file is rewritten at once.
     kick: Arc<tokio::sync::Notify>,
+    /// What each connected computer forwards (its daemon pushes its table
+    /// on `/ports`), by connection.
+    tables: Mutex<HashMap<u64, super::table::Table>>,
+    /// Shared ports (`ptxp share`) each computer asked to relay, by connection.
+    relay_want: Mutex<HashMap<u64, Vec<u16>>>,
+    /// The relays up: port → their accept tasks.
+    relays: Mutex<HashMap<u16, Vec<tokio::task::JoinHandle<()>>>>,
+    relay_kick: tokio::sync::Notify,
+}
+
+impl State {
+    /// The tables computers pushed, newest connection first.
+    fn tables(&self) -> Vec<super::table::Table> {
+        let t = self.tables.lock().unwrap();
+        let mut v: Vec<(u64, super::table::Table)> = t.iter().map(|(k, v)| (*k, v.clone())).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        v.into_iter().map(|(_, t)| t).collect()
+    }
 }
 
 pub type PortsFn = Arc<dyn Fn() -> Vec<u16> + Send + Sync>;
@@ -205,12 +224,18 @@ impl Agent {
             read,
             hb: heartbeat(&boot_id()),
             kick: Arc::new(tokio::sync::Notify::new()),
+            tables: Mutex::default(),
+            relay_want: Mutex::default(),
+            relays: Mutex::default(),
+            relay_kick: tokio::sync::Notify::new(),
         });
+        tokio::spawn(relayer(st.clone()));
         if let Some(o) = context {
             let s3 = st.clone();
             let link: Arc<dyn Fn() -> super::agent_context::Link + Send + Sync> = Arc::new(move || super::agent_context::Link {
                 connected: s3.hub.lock().unwrap().link.is_some(),
                 ports: (s3.read)().into_iter().filter(|p| !not_forwarded(*p)).collect(),
+                forwarded: s3.tables().into_iter().next().map(|t| t.ports).unwrap_or_default(),
             });
             tokio::spawn(super::agent_context::run(o, link, st.kick.clone()));
         }
@@ -333,7 +358,7 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
     }
     let is_ws = head.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     let Some(key) = head.header("sec-websocket-key").filter(|_| is_ws) else {
-        let known = matches!(head.path.as_str(), "/tcp" | "/ports" | "/link" | "/pty");
+        let known = matches!(head.path.as_str(), "/tcp" | "/ports" | "/link" | "/pty" | "/mux");
         return reply(sock, if known { "426 Upgrade Required" } else { "404 Not Found" }, "").await;
     };
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -349,8 +374,15 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
             tunnel::pump(ws, up).await;
         }
         "/ports" => {
+            let v2 = head.param("v") == Some("2");
             let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
-            serve_ports(st, ws).await;
+            serve_ports(st, ws, v2).await;
+        }
+        "/mux" => {
+            let _ = sock.set_nodelay(true);
+            let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
+            let dial: super::mux::Dial = Arc::new(|p| Box::pin(async move { if p == 0 || p == AGENT_PORT { None } else { dial(p).await } }));
+            super::mux::serve(ws, dial, st.hb.clone(), st.opts.heartbeat).await;
         }
         "/link" => {
             let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
@@ -367,10 +399,36 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
     }
 }
 
+/// Connects in progress per box port at most: a burst of new connections
+/// (a page load through the mux arrives all at once) never floods a
+/// server's listen backlog (Python's http.server has 5), whose dropped SYNs
+/// the kernel retries only after 1 s, then 3 s.
+const DIALS_PER_PORT: usize = 8;
+
+fn dial_permits(port: u16) -> Arc<tokio::sync::Semaphore> {
+    static M: std::sync::OnceLock<Mutex<HashMap<u16, Arc<tokio::sync::Semaphore>>>> = std::sync::OnceLock::new();
+    let mut m = M.get_or_init(Mutex::default).lock().unwrap();
+    m.retain(|_, s| Arc::strong_count(s) > 1 || s.available_permits() < DIALS_PER_PORT);
+    m.entry(port).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(DIALS_PER_PORT))).clone()
+}
+
 /// Loopback first (almost every server answers there): the listener table
-/// is read only when both refuse.
+/// is read only when both refuse. A refused port fails at once; a full
+/// backlog gets the kernel's SYN retries (10 s).
 async fn dial(port: u16) -> Option<TcpStream> {
-    let try_at = |ip: std::net::IpAddr| async move { tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(SocketAddr::new(ip, port))).await.ok()?.ok() };
+    let permits = dial_permits(port);
+    let _p = permits.acquire().await.ok()?;
+    // Paced by the server's accept queue: a full one drops the SYN, and the
+    // kernel retries it only after a second (2 s of waiting at most).
+    for _ in 0..400 {
+        // The other connects to this port now in flight take room too.
+        let others = (DIALS_PER_PORT - permits.available_permits()).saturating_sub(1) as u32;
+        if ports::accept_room(port).is_none_or(|room| room > others) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let try_at = |ip: std::net::IpAddr| async move { tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(SocketAddr::new(ip, port))).await.ok()?.ok() };
     for ip in ports::LOOPBACK {
         if let Some(s) = try_at(ip).await {
             return Some(s);
@@ -394,7 +452,22 @@ pub(crate) async fn upgrade(mut sock: TcpStream, accept: &str, proto: Option<&st
     Some(WebSocketStream::from_partially_read(sock, rest, Role::Server, Some(ws_config())).await)
 }
 
-async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
+/// The `/ports?v=2` message for `ports`: who listens (asked of /proc only
+/// for sockets not seen before) and the box's ephemeral range.
+async fn ports_msg(ports: &[u16], known: &mut HashMap<u16, (u64, super::protocol::Listener)>) -> String {
+    let (p2, k2) = (ports.to_vec(), known.clone());
+    let described = tokio::task::spawn_blocking(move || ports::describe(&p2, &k2)).await.unwrap_or_default();
+    known.clear();
+    for (ino, l) in &described {
+        known.insert(l.port, (*ino, l.clone()));
+    }
+    let msg = super::protocol::PortsMsg { ports: described.into_iter().map(|(_, l)| l).collect(), eph: ports::ephemeral_range() };
+    serde_json::to_string(&msg).unwrap_or_else(|_| "[]".into())
+}
+
+async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>, v2: bool) {
+    let conn = st.gens.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut known = HashMap::new();
     let mut rx = st.ports.clone();
     // The poller skips ticks while nobody listens, so the channel's value can
     // be from long ago: start from a fresh read, and take the channel's
@@ -411,24 +484,90 @@ async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if last.as_ref() != Some(&now) {
-            let text = serde_json::to_string(&now).unwrap_or_else(|_| "[]".into());
+            let text = if v2 { ports_msg(&now, &mut known).await } else { serde_json::to_string(&now).unwrap_or_else(|_| "[]".into()) };
             if tx.send(Message::Text(text.into())).await.is_err() {
-                return;
+                break;
             }
             last = Some(now.clone());
         }
         tokio::select! {
             r = rx.changed() => {
                 if r.is_err() {
-                    return;
+                    break;
                 }
                 now = rx.borrow_and_update().clone();
             }
-            _ = beat.tick() => if tx.send(Message::Text(st.hb.clone().into())).await.is_err() { return },
+            _ = beat.tick() => if tx.send(Message::Text(st.hb.clone().into())).await.is_err() { break },
             m = inbound.next() => match m {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                // The computer's table: where this box's ports are on it.
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(f) = serde_json::from_str::<super::protocol::Forwarded>(&t) {
+                        st.tables.lock().unwrap().insert(conn, f.forwarded);
+                        st.kick.notify_one();
+                    } else if let Ok(r) = serde_json::from_str::<super::protocol::Relay>(&t) {
+                        st.relay_want.lock().unwrap().insert(conn, r.relay);
+                        st.relay_kick.notify_one();
+                    }
+                }
                 Some(Ok(_)) => {} // pings are answered by tungstenite
             },
+        }
+    }
+    if st.tables.lock().unwrap().remove(&conn).is_some() {
+        st.kick.notify_one();
+    }
+    if st.relay_want.lock().unwrap().remove(&conn).is_some() {
+        st.relay_kick.notify_one();
+    }
+}
+
+/// Keep a relay on the box's own addresses for every shared port whose
+/// server listens on loopback only (the preview proxy connects to the box's
+/// address, so `ptxp share` of a dev server on 127.0.0.1 would answer 502).
+/// Checked every 2 s and whenever a computer changes its list.
+async fn relayer(st: Arc<State>) {
+    loop {
+        let want: std::collections::BTreeSet<u16> = st.relay_want.lock().unwrap().values().flatten().copied().filter(|p| *p != AGENT_PORT && *p != 0).collect();
+        let need: Vec<(u16, bool)> = {
+            let w = want.clone();
+            tokio::task::spawn_blocking(move || w.into_iter().map(|p| (p, ports::loopback_only(p))).collect()).await.unwrap_or_default()
+        };
+        {
+            let mut r = st.relays.lock().unwrap();
+            r.retain(|p, tasks| {
+                let keep = need.iter().any(|(q, lo)| q == p && *lo);
+                if !keep {
+                    tasks.iter().for_each(|t| t.abort());
+                }
+                keep
+            });
+        }
+        for (p, lo) in need {
+            if !lo || st.relays.lock().unwrap().contains_key(&p) {
+                continue;
+            }
+            let mut tasks = Vec::new();
+            for ip in ports::local_v4() {
+                let Ok(l) = TcpListener::bind((ip, p)).await else { continue };
+                tasks.push(tokio::spawn(async move {
+                    while let Ok((mut c, _)) = l.accept().await {
+                        tokio::spawn(async move {
+                            if let Some(mut up) = dial(p).await {
+                                let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                            }
+                        });
+                    }
+                }));
+            }
+            if !tasks.is_empty() {
+                eprintln!("{} relaying shared port {p} from the box's address to its loopback server", super::clock());
+                st.relays.lock().unwrap().insert(p, tasks);
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = st.relay_kick.notified() => {}
         }
     }
 }
@@ -531,7 +670,14 @@ async fn handle_local(st: &State, line: &str) -> Response {
     if q.op == Op::Status {
         let connected = st.hub.lock().unwrap().link.is_some();
         let ports: Vec<u16> = (st.read)().into_iter().filter(|p| !not_forwarded(*p)).collect();
-        return Response::ok(0, json!({ "connected": connected, "ports": ports }));
+        let tables = st.tables();
+        // Box port → this computer's port, from the newest computer's table.
+        let forwarded: serde_json::Map<String, serde_json::Value> = tables.first().map(|t| t.ports.iter().map(|r| (r.box_port.to_string(), json!(r.local_port))).collect()).unwrap_or_default();
+        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables });
+        if !tables.is_empty() {
+            v["forwarded"] = serde_json::Value::Object(forwarded);
+        }
+        return Response::ok(0, v);
     }
     let id = st.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let (tx, rx) = oneshot::channel();
