@@ -63,6 +63,10 @@ func volGatewayInit() {
 		Parallelism: par,
 		CP:          volGWCP{},
 		Logf:        log.Printf,
+		// One drive merge in this many checks its indexes against full
+		// walks (0: 32, below 0: never), on heads up to the entry cap.
+		IndexCheckEvery:      parseEnvInt("PT_VOL_INDEX_CHECK_EVERY", 0),
+		IndexCheckMaxEntries: int64(parseEnvInt("PT_VOL_INDEX_CHECK_MAX_ENTRIES", 0)),
 	})
 	if err != nil {
 		log.Printf("[host-agent] volume gateway: %v", err)
