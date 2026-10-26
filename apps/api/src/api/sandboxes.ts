@@ -3856,7 +3856,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // they go out together on the transaction's connection (pipelined): one
       // round-trip latency instead of two, inside the per-org spawn lock.
       const [[hostRow], [dupe]] = await Promise.all([
-        tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV, pool: hosts.pool })
+        tx.select({
+          region: hosts.region,
+          // Create consumes only policy support and warm-snapshot presence.
+          // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
+          metadata: sqlExpr`jsonb_build_object(
+            'netPolicyV', ${hosts.metadata}->'netPolicyV',
+            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates'
+          )`,
+          secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
+        })
           .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1),
         body.name
           ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(

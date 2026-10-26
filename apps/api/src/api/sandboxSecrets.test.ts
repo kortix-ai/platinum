@@ -24,7 +24,7 @@
 
 import { test, expect, mock, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
-import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
+import { SQL, Param, getTableColumns, getTableName, type Table } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
 import { sandboxes, templates, hosts, volumes, sandboxIdempotencyKeys } from '../db/schema';
 import { ALL_TRAFFIC } from './network';
@@ -94,6 +94,24 @@ function render(node: any): { text: string; params: any[] } {
   return { text: parts.join(''), params };
 }
 
+function project(column: any, row: Row, table: Table): any {
+  if (isColumn(column)) return row[COLKEY.get(column)!];
+  const body = /^jsonb_build_object\(([\s\S]*)\)$/.exec(render(column).text.trim())?.[1];
+  if (body === undefined) throw new Error('fake db: unsupported scalar projection');
+  const field = /'([^']+)'\s*,\s*"([^"]+)"\."([^"]+)"\s*->\s*'([^']+)'/g;
+  const matches = [...body.matchAll(field)];
+  if (!matches.length || body.replace(field, '').replace(/[\s,]/g, '')) {
+    throw new Error('fake db: unsupported jsonb_build_object arguments');
+  }
+  return Object.fromEntries(matches.map(([, key, tableName, databaseColumn, jsonKey]) => {
+    const source = Object.values(getTableColumns(table)).find((col) => col.name === databaseColumn);
+    if (tableName !== getTableName(table) || !source) {
+      throw new Error('fake db: unsupported cross-table JSON projection');
+    }
+    return [key, row[COLKEY.get(source)!]?.[jsonKey] ?? null];
+  }));
+}
+
 const DEFAULTS: Record<string, Row> = {
   org_secrets: { description: null, currentGen: 1, allow: [], headers: [], onEcho: 'block', createdBy: null, lastUsedAt: null, deletedAt: null },
   sandbox_secret_bindings: { revokedAt: null, headerName: null },
@@ -119,11 +137,12 @@ function makeHandle() {
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
       if (!st.proj) return rows.map((r) => ({ ...r }));
-      const agg = Object.entries(st.proj).filter(([, col]) => !COLKEY.has(col as any));
+      const agg = Object.entries(st.proj).filter(([, col]) =>
+        !isColumn(col) && /^count\s*\(\s*\*\s*\)/i.test(render(col).text.trim()));
       if (agg.length) return [Object.fromEntries(agg.map(([k]) => [k, rows.length]))];
       return rows.map((r) => {
         const o: Row = {};
-        for (const [k, col] of Object.entries(st.proj)) o[k] = r[COLKEY.get(col as any)!];
+        for (const [k, col] of Object.entries(st.proj)) o[k] = project(col, r, st.table);
         return o;
       });
     };
