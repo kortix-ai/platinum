@@ -549,6 +549,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Agent => {
+            crate::image::ensure_box_services();
             // On a box only: the home's skill copies, the Codex/pi pointer
             // blocks and the context link (never the computer's files).
             if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {

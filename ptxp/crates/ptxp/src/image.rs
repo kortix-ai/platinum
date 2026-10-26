@@ -360,6 +360,31 @@ if [ -n "$w" ]; then cat "$f"; echo; else echo "keychain: "ptxp""; echo "    "sv
 /// [`crate::setup::setup_box`] (an exec's children are reaped when it
 /// answers): dockerd (no systemd on a box: pt-init), the link agent, and
 /// the ownership walk of the rest of the home.
+/// On a box, the services a box is expected to have up, started if they are
+/// not: dockerd (no systemd; nothing restarts it after a stop/start or a
+/// wake). Called by `ptxp agent` and by every window's `ptxp hold`, both
+/// running as dev (passwordless sudo), so whichever starts first brings the
+/// box back. Detached, idempotent, never blocks or prints.
+pub fn ensure_box_services() {
+    if !std::path::Path::new("/etc/pt-experience/rev").exists() {
+        return;
+    }
+    let up = std::process::Command::new("pgrep").args(["-x", "dockerd"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    if matches!(up, Ok(s) if s.success()) {
+        return;
+    }
+    let script = "command -v dockerd >/dev/null 2>&1 || exit 0; pgrep -x dockerd >/dev/null 2>&1 && exit 0; \
+        rm -f /var/run/docker.pid /var/run/docker.sock; setsid dockerd >/var/log/dockerd.log 2>&1 </dev/null &";
+    let prefix: &[&str] = if unsafe { libc::geteuid() } == 0 { &[] } else { &["sudo", "-n"] };
+    let mut c = std::process::Command::new(prefix.first().copied().unwrap_or("sh"));
+    if prefix.is_empty() {
+        c.args(["-c", script]);
+    } else {
+        c.args(&prefix[1..]).args(["sh", "-c", script]);
+    }
+    let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
 pub fn daemons_script() -> String {
     format!(
         r#"B={bin}
