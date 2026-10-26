@@ -394,6 +394,23 @@ under its replica id with its epoch as the generation, and are authorized by
 `volume_node_replicas` (host, epoch, live). A stale epoch, another host or a
 closed replica gets `409 mount_fenced`.
 
+**A replica commit is judged by what its epoch was given** (`vol/commits.ts`
+`givenOf`, `givenBase`, `givenRemovedCopies`, migration 0156), as a private
+mount's is by its row. A merge applies Diff(base, side) to head, so a base
+newer than anything the replica held deletes every file it never saw. The
+control plane records, for the current epoch only (a reopen resets all of
+it): the commit the open was dispatched at (`open_commit_id`, written with
+the epoch), the head its syncs moved it to (`mounted_commit_id`), the newest
+head a head read handed its host (`synced_head_seq`), the newest change-log
+row a log read or a sequencer push handed it (`drive_log_read_seq`), and its
+own commits of this epoch (`volume_commits.generation`). A named base that is
+none of those and newer than all of them (another replica's commit, a head
+it never synced to, its own commit of an earlier epoch) is merged against the
+newest one it was given, never fast-forwarded; with nothing recorded the
+commit is `409 base_not_given` (retryable). A removed copy is kept only for a
+version it made at this epoch, that reached head by what it was given, or
+that the log handed it; the rest are dropped and the files stay.
+
 Command and payload contracts:
 
 | Command | Payload | Result |

@@ -835,6 +835,13 @@ export function keepGivenOnRepoint() {
     prevGeneration: keep(volumeMounts.prevGeneration, volumeMounts.generation),
     prevMountedCommitId: keep(volumeMounts.prevMountedCommitId, volumeMounts.mountedCommitId),
     prevBaseCommitId: keep(volumeMounts.prevBaseCommitId, volumeMounts.baseCommitId),
+    // What the outgoing generation's host was handed (head reads, change-log
+    // reads) goes with it: the new generation opens fresh at head, and holds
+    // none of the log rows the old one read.
+    prevSyncedHeadSeq: keep(volumeMounts.prevSyncedHeadSeq, volumeMounts.syncedHeadSeq),
+    prevDriveLogReadSeq: keep(volumeMounts.prevDriveLogReadSeq, volumeMounts.driveLogReadSeq),
+    syncedHeadSeq: keep(volumeMounts.syncedHeadSeq, sql`NULL`),
+    driveLogReadSeq: keep(volumeMounts.driveLogReadSeq, sql`NULL`),
   };
 }
 
@@ -1144,6 +1151,13 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commits against must stay pinned for GC.
   if (r.state === 'mounted') {
     if (r.generation) set.generation = r.generation;
+    // A memory resume reporting the generation the start stashed: the row
+    // describes it again, and so do the marks of what its host was handed
+    // (keepGivenOnRepoint moved them aside; reads since are its host's too).
+    if (r.generation && r.generation !== Number(row.m.generation) && row.m.prevGeneration != null && r.generation === Number(row.m.prevGeneration)) {
+      set.syncedHeadSeq = sql`GREATEST(${volumeMounts.syncedHeadSeq}, ${volumeMounts.prevSyncedHeadSeq})`;
+      set.driveLogReadSeq = sql`GREATEST(${volumeMounts.driveLogReadSeq}, ${volumeMounts.prevDriveLogReadSeq})`;
+    }
     if (r.mountedCommitId) {
       set.mountedCommitId = r.mountedCommitId;
       set.subCurrentCommitId = clearSubCurrent(r.mountedCommitId);

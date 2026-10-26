@@ -328,3 +328,103 @@ dbTest('a commit whose only change was removed copies it was never given is a no
   const [head] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
   expect(head!.head_commit_id).toBe(h);
 });
+
+// ── adversarial pass after node-share replicas (fix/vol-stale-mount-merge) ──
+//
+// A mount's own earlier commit was trusted as a base (and its versions as
+// removable copies) whatever generation made it. A generation opens fresh
+// at head (a start, a pull: vold keys its state by mount and generation), so
+// an own side commit of an earlier generation that had not merged when this
+// one opened holds files this generation never had: against it, the merge
+// deletes them once that commit lands. Only a host bug names one (an adopt
+// or state record restored into the wrong generation), and that is exactly
+// what the record exists to stop. Commits from before migration 0156 carry
+// no generation and are trusted as before.
+
+dbTest('a new generation naming its own unmerged side commit of an earlier generation is clamped to what it opened at', async () => {
+  const v = await volume('git');
+  const h = await apiCommit(v.id, v.b);
+  // Generation 1 commits S on B; head moved, so S waits for its merge.
+  const s = await mountCommit(v.id, v.mount, v.b, { generation: 1 });
+  expect(s.r.outcome).toBe('queued');
+  // Stopped and started before S merged: generation 2 opens at H (without S's files) and reports it.
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  await start(v.sandboxId);
+  const { reportMount } = await import('./mounts');
+  expect(await reportMount(hostId, v.mount, { state: 'mounted', generation: 2, mountedCommitId: h, baseCommitId: h })).toBe(true);
+  const named = await mountCommit(v.id, v.mount, s.id, { generation: 2, imageSha: sha('t') });
+  expect(named.r.outcome).toBe('queued');
+  expect((await sideBase(named.id)).base_id).toBe(h);
+  expect((await sideBase(named.id)).stats.declared_base_id).toBe(s.id);
+});
+
+dbTest('a removed copy of the mount\'s own version is the generation\'s to remove only when that generation made it or was given it', async () => {
+  const v = await volume('drive');
+  const h = await apiCommit(v.id, v.b);
+  const s = await mountCommit(v.id, v.mount, v.b, { generation: 1 });
+  expect(s.r.outcome).toBe('queued');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  await start(v.sandboxId);
+  const removed = [{ path: 'g1/only.txt', vid: s.id.slice(3) }, { path: 'uploads/f0.bin', vid: h.slice(3) }];
+  const { id } = await mountCommit(v.id, v.mount, h, { generation: 2, stats: { removed_copies: removed } });
+  const [c] = await pg`SELECT stats FROM volume_commits WHERE id = ${id}`;
+  // S's version never reached head, and generation 2 opened at H: not its to remove.
+  expect(c!.stats.removed_copies).toEqual([removed[1]]);
+  expect(c!.stats.removed_copies_dropped).toBe(1);
+  // Its own version of this generation is.
+  const own = await mountCommit(v.id, v.mount, id, { generation: 2, imageSha: sha('u') });
+  const mine = [{ path: 'g2/own.txt', vid: own.id.slice(3) }];
+  const again = await mountCommit(v.id, v.mount, own.id, { generation: 2, imageSha: sha('w'), stats: { removed_copies: mine } });
+  const [c2] = await pg`SELECT stats FROM volume_commits WHERE id = ${again.id}`;
+  expect(c2!.stats.removed_copies).toEqual(mine);
+  expect(c2!.stats.removed_copies_dropped).toBeUndefined();
+});
+
+// The marks of what a mount's host was handed (synced_head_seq,
+// drive_log_read_seq) named no generation: a start's new generation, opened
+// fresh at head, inherited the change-log rows the previous generation had
+// read, so a removed copy of another writer's version that was still only in
+// the log (not on the head it opened at) counted as its to remove.
+dbTest('a new generation does not inherit the change-log rows the previous one read; the resumed previous one keeps them', async () => {
+  const { hostReadDriveLog } = await import('./driveLog');
+  const v = await volume('drive');
+  const other = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${other}, ${v.id}, ${orgId}, ${'sbx_' + other.slice(3)}, ${hostId}, '/home/dev', 1, ${v.b}, ${v.b}, 'mounted')`;
+  const h = await apiCommit(v.id, v.b);
+  const s = await mountCommit(v.id, other, v.b, { generation: 1 });
+  expect(s.r.outcome).toBe('queued');
+  const vid = s.id.slice(3);
+  await pg`INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, mount_id, vid)
+           VALUES (${v.id}, 9, ${'op9_' + v.id}, 'shared/c.txt', 'put', ${s.id}, ${sha('3')}, ${sha('4')}, ${other}, ${vid})`;
+  expect((await hostReadDriveLog(hostId, v.mount, { after: '0' })).status).toBe(200);
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  await start(v.sandboxId);
+  const r0 = await row(v.mount);
+  expect([r0.generation, r0.drive_log_read_seq, Number(r0.prev_drive_log_read_seq)]).toEqual([2, null, 9]);
+  const removed = [{ path: 'shared/c.txt', vid }];
+  // Generation 2 opened at H, without S's file: not its to remove.
+  const g2 = await mountCommit(v.id, v.mount, h, { generation: 2, stats: { removed_copies: removed } });
+  const [c2] = await pg`SELECT stats FROM volume_commits WHERE id = ${g2.id}`;
+  expect(c2!.stats.removed_copies).toEqual([]);
+  // Generation 1, resumed from memory, read it: its removal stands.
+  const g1 = await mountCommit(v.id, v.mount, v.b, { generation: 1, stats: { removed_copies: removed } });
+  const [c1] = await pg`SELECT stats FROM volume_commits WHERE id = ${g1.id}`;
+  expect(c1!.stats.removed_copies).toEqual(removed);
+  expect(h).toBeTruthy();
+});
+
+dbTest('the resumed generation\'s report gives the row back its stashed marks', async () => {
+  const { reportMount } = await import('./mounts');
+  const { hostReadDriveLog } = await import('./driveLog');
+  const v = await volume('drive');
+  await pg`INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, mount_id, vid)
+           VALUES (${v.id}, 4, ${'op4_' + v.id}, 'shared/d.txt', 'put', ${v.b}, ${sha('3')}, ${sha('4')}, 'vm_other', ${newCommitId().slice(3)})`;
+  expect((await hostReadDriveLog(hostId, v.mount, { after: '0' })).status).toBe(200);
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
+  await start(v.sandboxId);
+  expect((await row(v.mount)).drive_log_read_seq).toBeNull();
+  expect(await reportMount(hostId, v.mount, { state: 'mounted', generation: 1, mountedCommitId: v.b, baseCommitId: v.b })).toBe(true);
+  const r1 = await row(v.mount);
+  expect([r1.generation, Number(r1.drive_log_read_seq)]).toEqual([1, 4]);
+});
