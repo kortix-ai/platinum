@@ -100,7 +100,7 @@ skill, by the mechanism below.
 ### The file
 
 `ptxp agent` (the box side, already running for the link) writes
-`/run/pt/context.md` atomically every 10–15 s and on every box event.
+`/run/pt/context.md` atomically every 30 s and on every box event.
 `/run` is tmpfs on the box's own root disk, so the file is per box. The home
 holds one symlink, `~/.pt/context.md → /run/pt/context.md`: one path for every
 agent and the skill, and the right content on every box. Agent sessions on a
@@ -114,8 +114,14 @@ box therefore always read their own box. Two things to verify:
    the symlink detail added.
 
 Format: factual statements, not orders (Claude Code's hook docs warn that
-imperative injected text can trip prompt-injection defenses), ≤ 2,000 chars, so
-the whole file fits even in Codex's and Claude Code's preview limits:
+imperative injected text can trip prompt-injection defenses). Since
+2026-10-26 it describes the whole distributed computer, not only this box:
+the state model, every box on the home with its load, sessions and coding
+agents (from `~/.pt/boxes/<box>.json`, each box's own report), the forwarded
+ports with their URLs on the computer, the spend rate and limit, and where
+work runs; about 45 lines, ≤ 6,000 chars (Claude Code's SessionStart passes
+up to 10,000 whole; opencode, Codex and pi read the file). The golden text is
+`agent_context::tests::GOLDEN`. The first version (≤ 2,000 chars) was:
 
 ```markdown
 # PTXP box context (updated 2026-10-24T14:03:11Z)
@@ -251,20 +257,27 @@ which agents are detected. On the next install, delete the old
 
 ## The skill as written
 
-`skills/platinum-experience/SKILL.md` (122 lines, about 1,200 words):
+`skills/platinum-experience/SKILL.md` (about 200 lines, 12.9 KB; rewritten
+2026-10-26 around "you are on a distributed computer"):
 
-- The frontmatter is valid for every agent above: `name: ptxp`, a
-  652-character description (under the 1,024 limit everywhere) that triggers
-  on ptxp/boxes/onboarding and on heavy work inside a box, `compatibility`, and
-  `metadata` (a string map). It has no Claude-only keys, so it also validates
-  under the claude.ai/API rules.
-- The first section reads `~/.pt/context.md` (fallback `ptxp status -o json`).
-  Then: a table for where work runs (here, fork, scale, resize), running agents
-  on other boxes with `ptxp exec`, git or `~` as the hand-back channel, save and
-  cleanup, the computer link, the path layout, onboarding, and the rules.
+- The frontmatter is valid for every agent above: `name: ptxp`, an
+  814-character description (under the 1,024 limit everywhere) that triggers
+  on ptxp/boxes/onboarding, on heavy work inside a box and on splitting or
+  handing work between boxes, `compatibility`, and `metadata` (a string map).
+  Only Agent Skills keys, plain YAML scalars:
+  `skill::tests::the_frontmatter_is_valid_for_claude_codex_opencode_and_pi`.
+- The body: read `~/.pt/context.md` first (fallback `ptxp status -o json`);
+  what lives where (home, machine, `/work`, caches, compute); a decision table
+  for where work runs (here, an idle box, fork, scale, resize, save); work
+  across boxes (one branch per box, results back through git or a bundle in
+  `~/.pt/xfer`, claims in `~/.pt/tasks/{open,claimed,done}` by rename with a
+  2 s cross-host check, `~` for small artefacts only, clean-up); safety (never
+  exhaust the box the user types in, never scale beyond the budget, never
+  kill other boxes' work, tokens); the computer link; onboarding; manual
+  installs (`ptxp skill install --agent`, `--project`).
 - It names only real `ptxp` subcommands (checked by
   `skill::tests::the_skill_and_prompt_name_only_commands_that_exist`); it does
-  not mention `ptxp autopilot` or `ptxp new` (spec only, not commands yet).
+  not mention `ptxp autopilot` (spec only, not a command yet).
 - No `references/` folder: both installers embed a single `SKILL.md`, and the
   body is well under the 500-line / 5,000-token guidance.
 

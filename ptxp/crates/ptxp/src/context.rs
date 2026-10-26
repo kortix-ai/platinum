@@ -5,29 +5,71 @@
 //! adds what only the `ptxp` binary knows: the other boxes on the same home
 //! and the saved machine (the API), and the terminal sessions held here.
 //! `ptxp context` prints the same text once.
+//!
+//! It also gives the box's writer the shared home's `~/.pt/boxes` (each box's
+//! load, sessions and agents for the others) and the onboarding hold under
+//! which nothing is written to the home.
 
-use ptxp_api::{boxes, Ctx};
-use ptxp_link::agent_context::{self, ContextOpts, Fleet, FleetFn, Link};
+use ptxp_api::{boxes, Ctx, Value};
+use ptxp_link::agent_context::{self, peers, ContextOpts, Fleet, FleetFn, Link, Other};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use agent_context::{DIR, FILE};
 
+/// How often the spend limit is read (`/v1/billing/limits` is slow, ~30 s).
+const LIMITS_EVERY: Duration = Duration::from_secs(600);
+
+/// `Running now: 3 boxes ≈ $1.29/h (list rates). Spend limit $50.00, $12.30 spent this period.`
+/// `running` are the running boxes' (cpu, ram_mb); `limits` the
+/// `/v1/billing/limits` answer, when there is one.
+pub fn spend_line(running: &[(u32, u32)], limits: Option<&Value>) -> String {
+    let r = ptxp_api::billing::FALLBACK;
+    let per_hour: f64 = running.iter().map(|(c, m)| r.hourly(*c, *m)).sum();
+    let n = running.len();
+    let mut s = format!("Running now: {n} box{} ≈ {}/h (list rates).", if n == 1 { "" } else { "es" }, crate::usage::usd(per_hour));
+    let of = |k: &str| limits.and_then(|l| l.get(k)).and_then(|x| x.as_f64());
+    match (of("usage_limit_usd"), of("period_spend_usd")) {
+        (Some(x), sp) => {
+            let sp = sp.unwrap_or(0.0);
+            s.push_str(&format!(" Spend limit {}, {} spent this period", crate::usage::usd(x), crate::usage::usd(sp)));
+            if per_hour > 0.0 && x > sp {
+                s.push_str(&format!(", about {:.0} h left at this rate.", (x - sp) / per_hour));
+            } else if sp >= x {
+                s.push_str(": reached, new boxes are refused.");
+            } else {
+                s.push('.');
+            }
+        }
+        (None, Some(sp)) => s.push_str(&format!(" No spend limit; {} spent this period.", crate::usage::usd(sp))),
+        (None, None) => s.push_str(" Spend limit: not read yet (`ptxp usage`)."),
+    }
+    s
+}
+
 /// The facts from the API, for the box `name`. `ctx` None: only the sessions.
 pub async fn fleet(ctx: Option<&Ctx>, name: &str) -> Fleet {
+    fleet_with(ctx, name, None).await
+}
+
+/// [`fleet`] with the last spend-limit answer (read on its own clock).
+pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -> Fleet {
     let sessions = tokio::task::spawn_blocking(|| ptxp_term::hold::list(&ptxp_term::hold::dir()).len()).await.ok();
     let Some(c) = ctx else { return Fleet { sessions, unavailable: true, ..Fleet::default() } };
     let t = Duration::from_secs(8);
-    let (list, m) = tokio::join!(tokio::time::timeout(t, boxes::list(c)), tokio::time::timeout(t, crate::machine::read(c)));
+    let (list, m, vl) = tokio::join!(tokio::time::timeout(t, boxes::list(c)), tokio::time::timeout(t, crate::machine::read(c)), tokio::time::timeout(t, ptxp_api::volumes::limits(&c.client)));
     let Ok(Ok(all)) = list else { return Fleet { sessions, unavailable: true, ..Fleet::default() } };
+    let node_share = match vl {
+        Ok(Ok(l)) => Some(l.node_share == Some(true)),
+        _ => None,
+    };
     let me = all.iter().find(|b| b.name == name);
     let home = me.map(|b| b.home_volume()).unwrap_or_else(ptxp_api::spec::home_volume);
-    let others = all
-        .iter()
-        .filter(|b| b.name != name && b.home_volume() == home)
-        .map(|b| if b.is_running() { format!("{} {} {}", b.name, b.state, b.size_label()) } else { format!("{} {}", b.name, b.state) })
-        .collect();
+    let mine: Vec<&boxes::DevBox> = all.iter().filter(|b| b.home_volume() == home).collect();
+    let others = mine.iter().filter(|b| b.name != name).map(|b| Other::new(&b.name, &b.state.to_string(), &b.size_label(), b.is_running())).collect();
+    let running: Vec<(u32, u32)> = mine.iter().filter(|b| b.is_running() || b.name == name).map(|b| (b.cpu, b.ram_mb)).collect();
+    let spend = Some(spend_line(&running, limits));
     let reference = match m {
         Ok(Ok(Some(m))) => m.versions.iter().find(|v| v.current).or(m.versions.last()).map(|v| match v.at.as_deref().and_then(|a| a.get(..10)) {
             Some(day) => format!("{} ({day})", v.version),
@@ -35,28 +77,51 @@ pub async fn fleet(ctx: Option<&Ctx>, name: &str) -> Fleet {
         }),
         _ => None,
     };
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions }
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend }
 }
 
 /// The agent's [`FleetFn`]: signs in from the box's key when it can (the key
 /// may land on the home after the agent started: onboarding), once.
 pub fn fleet_fn() -> FleetFn {
     let held: Arc<tokio::sync::Mutex<Option<Ctx>>> = Arc::default();
+    // The spend limit: read in the background every LIMITS_EVERY, never waited on.
+    let limits: Arc<std::sync::Mutex<(Option<Value>, Option<std::time::Instant>)>> = Arc::default();
     Arc::new(move || {
-        let held = held.clone();
+        let (held, limits) = (held.clone(), limits.clone());
         Box::pin(async move {
             let mut g = held.lock().await;
             if g.is_none() {
                 *g = Ctx::from_env(&Default::default()).ok();
             }
-            fleet(g.as_ref(), &agent_context::box_name()).await
+            let due = limits.lock().map(|l| l.1.is_none_or(|t| t.elapsed() >= LIMITS_EVERY)).unwrap_or(false);
+            if let (true, Some(c)) = (due, g.clone()) {
+                if let Ok(mut l) = limits.lock() {
+                    l.1 = Some(std::time::Instant::now());
+                }
+                let l2 = limits.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(60), ptxp_api::billing::limits(&c)).await {
+                        if let Ok(mut l) = l2.lock() {
+                            l.0 = Some(v);
+                        }
+                    }
+                });
+            }
+            let last = limits.lock().ok().and_then(|l| l.0.clone());
+            fleet_with(g.as_ref(), &agent_context::box_name(), last.as_ref()).await
         })
     })
 }
 
-/// The box's writer options for `ptxp agent`.
+/// The shared home's `~/.pt/boxes`.
+pub fn peers_dir() -> std::path::PathBuf {
+    ptxp_api::paths::home().join(peers::DIR)
+}
+
+/// The box's writer options for `ptxp agent`: the API's facts, the boxes'
+/// reports on the home, nothing written there while onboarding uploads it.
 pub fn opts() -> ContextOpts {
-    ContextOpts { fleet: Some(fleet_fn()), ..ContextOpts::default() }
+    ContextOpts { fleet: Some(fleet_fn()), peers_dir: Some(peers_dir()), hold: Some(crate::skill_box::HOME_PENDING.into()), ..ContextOpts::default() }
 }
 
 /// The whole file, now (`ptxp context`).
@@ -71,7 +136,14 @@ pub async fn render(ctx: Option<&Ctx>) -> String {
         },
         _ => Link::default(),
     };
-    agent_context::render(&agent_context::now_iso(), &local, (ctx.is_some()).then_some(&f), &link)
+    let me = local.name.clone();
+    let others = tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        peers::read_all_with(&peers_dir(), &me, now, false)
+    })
+    .await
+    .unwrap_or_default();
+    agent_context::render_full(&agent_context::now_iso(), &local, (ctx.is_some()).then_some(&f), &link, &others)
 }
 
 /// `ptxp context --watch`: rewrite [`FILE`] every 15 s until killed (by
@@ -90,5 +162,17 @@ mod tests {
     async fn without_a_key_only_the_sessions() {
         let f = super::fleet(None, "main").await;
         assert!(f.unavailable && f.others.is_empty() && f.sessions.is_some());
+    }
+
+    #[test]
+    fn the_spend_line_prices_running_boxes_and_reads_the_limit() {
+        use serde_json::json;
+        let run = [(4, 8192), (16, 32768)];
+        assert_eq!(super::spend_line(&run, None), "Running now: 2 boxes ≈ $1.08/h (list rates). Spend limit: not read yet (`ptxp usage`).");
+        let lim = json!({"usage_limit_usd": 50.0, "period_spend_usd": 12.3});
+        assert_eq!(super::spend_line(&run[..1], Some(&lim)), "Running now: 1 box ≈ $0.22/h (list rates). Spend limit $50.00, $12.30 spent this period, about 175 h left at this rate.");
+        let hit = json!({"usage_limit_usd": 10.0, "period_spend_usd": 10.0});
+        assert!(super::spend_line(&run, Some(&hit)).ends_with("spent this period: reached, new boxes are refused."));
+        assert!(super::spend_line(&run, Some(&json!({"period_spend_usd": 3.0}))).ends_with("No spend limit; $3.00 spent this period."));
     }
 }
