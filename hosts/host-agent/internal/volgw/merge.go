@@ -230,6 +230,9 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	out.Stats["applies"], out.Stats["folded"] = len(units), folded
 	if s.checkIndex {
 		out.Stats["index_checked"] = true
+		if s.diverged > 0 {
+			out.Stats["index_diverged"] = s.diverged
+		}
 	}
 	out.Stats["duration_ms"] = time.Since(start).Milliseconds()
 	if g.cfg.CP != nil {

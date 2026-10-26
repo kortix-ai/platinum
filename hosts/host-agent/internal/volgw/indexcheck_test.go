@@ -20,8 +20,8 @@ func breakIndex(r *mergeRig, ref volimg.CommitRef, path string) volimg.CommitRef
 	return ref
 }
 
-func checkingGateway(t *testing.T, r *mergeRig, logs *[]string) *Gateway {
-	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), IndexCheckEvery: 1,
+func checkingGateway(t *testing.T, r *mergeRig, logs *[]string, enforce bool) *Gateway {
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), IndexCheckEvery: 1, IndexCheckEnforce: enforce,
 		Logf: func(f string, a ...any) {
 			t.Logf(f, a...)
 			*logs = append(*logs, f)
@@ -31,7 +31,8 @@ func checkingGateway(t *testing.T, r *mergeRig, logs *[]string) *Gateway {
 }
 
 // A side commit whose index lost a file its image holds would merge as that
-// file's delete. The checked merge refuses it, blaming the job.
+// file's delete. Under IndexCheckEnforce the checked merge refuses it,
+// blaming the job.
 func TestMergeIndexCheckRefusesADivergedSide(t *testing.T) {
 	r := newMergeRig(t, 0)
 	head := foldHead(r)
@@ -40,7 +41,7 @@ func TestMergeIndexCheckRefusesADivergedSide(t *testing.T) {
 	})
 	a1 = breakIndex(r, a1, "a/n1")
 	var logs []string
-	g := checkingGateway(t, r, &logs)
+	g := checkingGateway(t, r, &logs, true)
 	_, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
 		Jobs: []MergeJob{driveJob("a1", "mA", a1, head, false)}})
 	var ae *Error
@@ -49,6 +50,35 @@ func TestMergeIndexCheckRefusesADivergedSide(t *testing.T) {
 	}
 	if !strings.Contains(ae.Msg, "a/n1") {
 		t.Fatalf("message names no path: %s", ae.Msg)
+	}
+}
+
+// By default the check only reports: the same diverged side merges as it
+// would unchecked, and the merge says what the check saw (log and stats).
+func TestMergeIndexCheckReportsADivergedSideByDefault(t *testing.T) {
+	r := newMergeRig(t, 0)
+	head := foldHead(r)
+	a1 := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/n1", benchBytes(3, 2000))
+	})
+	a1 = breakIndex(r, a1, "a/n1")
+	var logs []string
+	g := checkingGateway(t, r, &logs, false)
+	out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
+		Jobs: []MergeJob{driveJob("a1", "mA", a1, head, false)}})
+	r.must(err)
+	if out.Stats["index_checked"] != true {
+		t.Fatalf("not checked: %v", out.Stats)
+	}
+	if n, _ := out.Stats["index_diverged"].(int); n < 1 {
+		t.Fatalf("divergence not in the stats: %v", out.Stats)
+	}
+	reported := false
+	for _, l := range logs {
+		reported = reported || strings.Contains(l, "index_diverged: job")
+	}
+	if !reported {
+		t.Fatalf("divergence not logged: %q", logs)
 	}
 }
 
@@ -64,7 +94,7 @@ func TestMergeIndexCheckLetsAnInheritedDivergencePass(t *testing.T) {
 		writeBench(r, fs, img, "b/n1", benchBytes(3, 2000))
 	})
 	var logs []string
-	g := checkingGateway(t, r, &logs)
+	g := checkingGateway(t, r, &logs, true)
 	out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
 		Jobs: []MergeJob{driveJob("a1", "mA", a1, head, false)}})
 	r.must(err)

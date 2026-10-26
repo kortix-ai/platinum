@@ -13,13 +13,17 @@ import (
 // mount changed, and the head's index for what the next sync sends: a path
 // missing from either is a file the merge drops or a sync deletes. One drive
 // merge in IndexCheckEvery (chosen by its new commit id) compares each side
-// index and the merged index with a full walk of its image, and fails with
-// index_diverged instead of publishing from an index that lost a path.
+// index and the merged index with a full walk of its image.
 //
-// The check samples; it is not a gate. The CP mints a new commit id for
-// every dispatch, so the retry of a failed merge is sampled afresh and most
-// likely publishes. What the check buys is the signal (the log line and the
-// attempt it charges the job), not a guarantee the job stays parked.
+// The check samples and, by default, only reports: a difference is logged
+// ("index_diverged") and counted in the merge's stats (index_diverged), and
+// the merge publishes exactly as it would have unchecked. A walk that cannot
+// run is logged and skipped. It is not a gate because it cannot be one: the
+// CP mints a new commit id for every dispatch, so the retry of a refused
+// merge is sampled afresh and most likely publishes anyway, and the cost of
+// a refusal would be a parked drive, not a saved path. IndexCheckEnforce
+// (PT_VOL_INDEX_CHECK_ENFORCE=1) restores the refusal (index_diverged, the
+// job blamed) for a host where the signal should park the job.
 //
 // An index whose own base already differed from its image inherited the
 // difference from a commit made before the delta was exact. Failing every
@@ -93,7 +97,8 @@ func (g *Gateway) inherited(ctx context.Context, org, vol string, ref volimg.Com
 	return false, err
 }
 
-// indexDiverged is the merge's failure for an index that lost a path.
+// indexDiverged is the merge's failure for an index that lost a path,
+// under IndexCheckEnforce.
 func indexDiverged(what string, err error, jobID string) error {
 	extra := map[string]any{"retryable": false}
 	if jobID != "" {
@@ -115,7 +120,7 @@ func (g *Gateway) checkSides(ctx context.Context, s *session, jobs []MergeJob, s
 			continue
 		}
 		if !errors.Is(err, volimg.ErrIndexDiverged) {
-			if transientErr(err) {
+			if g.cfg.IndexCheckEnforce && transientErr(err) {
 				return batchFailed(err)
 			}
 			// The check could not run (a side image pt-volfs refuses is the
@@ -124,7 +129,7 @@ func (g *Gateway) checkSides(ctx context.Context, s *session, jobs []MergeJob, s
 			continue
 		}
 		inh, ierr := g.inherited(ctx, s.org, s.vol, job.Base)
-		if ierr != nil && transientErr(ierr) {
+		if ierr != nil && g.cfg.IndexCheckEnforce && transientErr(ierr) {
 			return batchFailed(ierr)
 		}
 		if inh {
@@ -132,7 +137,10 @@ func (g *Gateway) checkSides(ctx context.Context, s *session, jobs []MergeJob, s
 			continue
 		}
 		g.cfg.Logf("[volgw] %s index_diverged: job %s side %s: %v", s.vol, job.JobID, job.Side.CommitID, err)
-		return indexDiverged("side index of "+job.Side.CommitID, err, job.JobID)
+		s.diverged++
+		if g.cfg.IndexCheckEnforce {
+			return indexDiverged("side index of "+job.Side.CommitID, err, job.JobID)
+		}
 	}
 	return nil
 }
@@ -140,18 +148,33 @@ func (g *Gateway) checkSides(ctx context.Context, s *session, jobs []MergeJob, s
 // checkResult compares the merged index with the full walk taken of its
 // image before the helper closed.
 func (s *session) checkResult(idx *volimg.Index, full []volimg.EntryOp) error {
+	enforce := s.g.cfg.IndexCheckEnforce
 	err := volimg.DiffFullIndex(s.ctx, idx, full, indexed)
-	if err == nil || !errors.Is(err, volimg.ErrIndexDiverged) {
-		return err
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, volimg.ErrIndexDiverged) {
+		if enforce {
+			return err
+		}
+		s.g.cfg.Logf("[volgw] %s index check of merge %s skipped: %v", s.vol, s.commitID, err)
+		return nil
 	}
 	inh, ierr := s.g.inherited(s.ctx, s.org, s.vol, s.base)
 	if ierr != nil {
-		return ierr
+		if enforce {
+			return ierr
+		}
+		s.g.cfg.Logf("[volgw] %s index check of merge %s: inherited check skipped: %v", s.vol, s.commitID, ierr)
 	}
 	if inh {
 		s.g.cfg.Logf("[volgw] %s index_diverged inherited: merge %s on head %s: %v", s.vol, s.commitID, s.base.CommitID, err)
 		return nil
 	}
 	s.g.cfg.Logf("[volgw] %s index_diverged: merge %s: %v", s.vol, s.commitID, err)
-	return indexDiverged("merged index of "+s.commitID, err, "")
+	s.diverged++
+	if enforce {
+		return indexDiverged("merged index of "+s.commitID, err, "")
+	}
+	return nil
 }
