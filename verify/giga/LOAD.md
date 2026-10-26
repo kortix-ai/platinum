@@ -135,6 +135,16 @@ After a failed stop/start cycle, C3 retains every stop/start result and its real
 shed/error counts in `generator_invalid.lifecycle_failed`, then stops as INVALID.
 It never dirties a guest its own failed start left stopped or labels the resulting
 expected exec 409 a product error. Failed victim operations remain failures.
+C2 requires a confirmed stop for every member before offering a resume burst.
+A failed or timed-out stop invalidates the whole burst before publication,
+eviction or start; real errors and admission sheds remain recorded separately,
+with no successful-resume credit. Remote rounds require publication for every
+member and never substitute local resumes for missing remote evidence.
+An observed partial, failed or empty-memory upload is terminal for that
+publication window: a later SID-only completion cannot authorize eviction.
+This journal proof is window-scoped, not generation attestation. Missing
+publication is invalid generator evidence, not proof of RAM/process loss;
+independently observed state loss still fails.
 C6 rotates create/delete churn independently of its every-40th-arrival selector;
 otherwise 2/8-box rounds concentrate every churn request in one tenant.
 

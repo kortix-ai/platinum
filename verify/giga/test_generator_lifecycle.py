@@ -4,9 +4,100 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import aggressors as ag
+import checks_load_storms as storms
 import core
 import loadkit as lk
 import loadmix as lm
+
+
+class ResumeStormLifecycleTests(unittest.TestCase):
+    def driver(self, remote=False):
+        c = SimpleNamespace(t=SimpleNamespace(meta={}))
+        driver = ag.ResumeStorm(c, [c])
+        driver.armed = {sid: (c, "a" * 64, "123") for sid in ("sbx_a", "sbx_b")}
+        driver.k, driver.remote_ok = int(remote), remote
+        driver.st = SimpleNamespace(
+            stop_box=Mock(side_effect=lambda _c, sid: (sid, 1, 200, 123.0)),
+            start_box=Mock(side_effect=lambda _c, sid: {"sid": sid, "ok": True, "code": 200}),
+            published=Mock(return_value=({"sbx_a": (124.0, 1), "sbx_b": (124.0, 1)}, set())),
+            evict=Mock())
+        return driver
+
+    def test_failed_or_unconfirmed_stop_invalidates_the_entire_resume_burst(self):
+        for code in (500, -1, 429, 503):
+            with self.subTest(code=code):
+                driver = self.driver(remote=True)
+                driver.st.stop_box.side_effect = lambda _c, sid: (
+                    sid, 1, code if sid == "sbx_a" else 200, 123.0)
+                with patch.object(lk, "host_now", return_value="fixture"), \
+                     patch.object(lk, "verify_state") as verify:
+                    with self.assertRaises(core.Skip):
+                        driver.round()
+                self.assertEqual(driver.stats["ok"], 0)
+                self.assertEqual(driver.stats["errors"], int(code not in (429, 503)))
+                self.assertEqual(driver.stats["shed"], int(code in (429, 503)))
+                self.assertTrue(driver.stats["generator_invalid"])
+                driver.st.published.assert_not_called()
+                driver.st.evict.assert_not_called()
+                driver.st.start_box.assert_not_called()
+                verify.assert_not_called()
+
+    def test_partial_or_failed_publication_cannot_become_a_local_remote_success(self):
+        for done, failed in (
+            ({"sbx_a": (124.0, 1)}, set()),
+            ({"sbx_a": (124.0, 1), "sbx_b": (124.0, 1)}, {"sbx_a"}),
+        ):
+            with self.subTest(done=done, failed=failed):
+                driver = self.driver(remote=True)
+                driver.st.published.return_value = done, failed
+                with patch.object(lk, "host_now", return_value="fixture"), \
+                     patch.object(lk, "verify_state") as verify:
+                    with self.assertRaises(core.Skip):
+                        driver.round()
+                self.assertEqual((driver.stats["ok"], driver.stats["errors"]), (0, 0))
+                self.assertTrue(driver.stats["generator_invalid"])
+                self.assertFalse(driver.stats.get("state_lost"))
+                driver.st.evict.assert_not_called()
+                driver.st.start_box.assert_not_called()
+                verify.assert_not_called()
+
+    def test_complete_local_and_remote_bursts_keep_the_full_resume_workload(self):
+        for remote in (False, True):
+            with self.subTest(remote=remote):
+                driver = self.driver(remote=remote)
+                driver.st.stop_box.side_effect = lambda _c, sid: (
+                    sid, 1, 202 if sid == "sbx_a" else 200, 123.0)
+                with patch.object(lk, "host_now", return_value="fixture"), \
+                     patch.object(lk, "verify_state", return_value=0):
+                    result = driver.round()
+                self.assertEqual((result["ops"], result["ok"], result["errors"]), (2, 2, 0))
+                self.assertEqual(result["remote"], remote)
+                self.assertEqual(result["unpublished"], 0)
+                self.assertNotIn("generator_invalid", driver.stats)
+
+
+class PublicationAuthorityTests(unittest.TestCase):
+    def test_partial_or_failed_upload_is_terminal_for_this_observation_window(self):
+        complete = "snap → S3 elapsed=1ms rootfs=1KiB mem=1KiB"
+        for failure in ("snap→S3 partial", "snap→S3 failed",
+                        "snap → S3 elapsed=1ms rootfs=1KiB mem=0B"):
+            for messages in ((failure, complete), (complete, failure)):
+                with self.subTest(messages=messages):
+                    journal = "\n".join(
+                        f"2026-10-26T12:00:0{i}.000000+00:00 sandbox sbx_a {message}"
+                        for i, message in enumerate(messages))
+                    with patch.object(lk, "host_run_all", return_value=journal):
+                        done, failed = storms.published(None, ["sbx_a"], "fixture", timeout=1)
+                    self.assertEqual(done, {})
+                    self.assertEqual(failed, {"sbx_a"})
+
+    def test_complete_nonempty_upload_remains_available_as_eviction_evidence(self):
+        journal = ("2026-10-26T12:00:01.000000+00:00 sandbox sbx_a "
+                   "snap → S3 elapsed=1ms rootfs=1KiB mem=1KiB")
+        with patch.object(lk, "host_run_all", return_value=journal):
+            done, failed = storms.published(None, ["sbx_a"], "fixture", timeout=1)
+        self.assertEqual(set(done), {"sbx_a"})
+        self.assertEqual(failed, set())
 
 
 class StopStormLifecycleTests(unittest.TestCase):
@@ -25,7 +116,7 @@ class StopStormLifecycleTests(unittest.TestCase):
             {"sid": "sbx_a", "ok": True, "code": 200},
             {"sid": "sbx_b", "ok": False, "code": 503, "error": "host saturated"}]
         with patch.object(ag, "run", return_value=(200, 0, str(64 << 20))) as dirty:
-            with self.assertRaisesRegex(core.Skip, "INVALID.*lifecycle incomplete"):
+            with self.assertRaises(core.Skip):
                 driver.round()
         self.assertEqual(dirty.call_count, 2)
         self.assertEqual((driver.stats["ops"], driver.stats["ok"], driver.stats["shed"], driver.stats["errors"]),

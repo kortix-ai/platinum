@@ -206,7 +206,8 @@ def published(ctx, sids, since, timeout=600):
                                f"| grep -E 'snap → S3 elapsed=|snap→S3 failed|snap→S3 partial'", timeout=120)
         for line in out.splitlines():
             m = pat.search(line)
-            if not m or m.group(1) not in want:
+            # A SID-only completion cannot erase a failure in this observation window.
+            if not m or m.group(1) not in want or m.group(1) in failed:
                 continue
             if m.group(3) and m.group(5) not in ("0B", "0"):
                 done.setdefault(m.group(1), (_jts(line), int(m.group(3))))

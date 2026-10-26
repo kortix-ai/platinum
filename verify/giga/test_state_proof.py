@@ -149,7 +149,7 @@ class StateProofTests(unittest.TestCase):
                 c = guest(probes(kind))
                 driver = ag.ResumeStorm(c, [c])
                 driver.armed, driver.k, driver.remote_ok = {SID: (c, SHA, PID)}, 0, False
-                driver.st = SimpleNamespace(stop_box=Mock(), start_box=Mock(return_value={
+                driver.st = SimpleNamespace(stop_box=Mock(return_value=(SID, 1, 200, 123.0)), start_box=Mock(return_value={
                     "sid": SID, "ok": True, "code": 200}))
                 with observer(kind), patch.object(lk, "arm_state", return_value=("b" * 64, "456")) as arm:
                     result = driver.round()
