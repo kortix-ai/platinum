@@ -197,7 +197,9 @@ async function replicaReportMount(hostId: string, replicaId: string, b: z.infer<
   if (b.lastCommitId) set.lastCommitId = b.lastCommitId;
   if (b.state === 'mounted' && (r.state === 'opening' || r.state === 'open')) {
     set.state = 'open';
-    if (b.mountedCommitId) set.mountedCommitId = b.mountedCommitId;
+    // Only a report of the current epoch says what this epoch holds: its
+    // commits are merged against it (commits.ts givenBase).
+    if (b.mountedCommitId && b.generation != null && Number(b.generation) === Number(r.epoch)) set.mountedCommitId = b.mountedCommitId;
   } else if (b.state === 'unmounted' && r.state === 'closing') {
     set.state = 'closed';
     set.closedAt = now;
@@ -250,6 +252,15 @@ async function replicaMountHead(hostId: string, replicaId: string, q: { afterJob
   const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
   if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
   out.head = refOf(head);
+  // Recorded before the host has it, for the replica's current epoch (a
+  // reopen clears it): a sync places copies of this head's files even when it
+  // stops part way, so this is how far a removed copy may reach
+  // (commits.ts givenRemovedCopies).
+  if (head.seq != null) {
+    await db.update(volumeNodeReplicas).set({ syncedHeadSeq: Number(head.seq) })
+      .where(and(eq(volumeNodeReplicas.id, r.id), isNull(volumeNodeReplicas.closedAt),
+        sql`(${volumeNodeReplicas.syncedHeadSeq} IS NULL OR ${volumeNodeReplicas.syncedHeadSeq} < ${Number(head.seq)})`));
+  }
   return ok(out);
 }
 
@@ -523,6 +534,14 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       out.head = derived;
     } else {
       out.head = refOf(head);
+    }
+    // Recorded before the host has it: a drive sync places copies of this
+    // head's files, even when it stops part way and mounted_commit_id stays
+    // put, so this is how far a removed copy of this mount may reach
+    // (commits.ts givenRemovedCopies).
+    if (head.seq != null) {
+      await db.update(volumeMounts).set({ syncedHeadSeq: Number(head.seq) })
+        .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.syncedHeadSeq} IS NULL OR ${volumeMounts.syncedHeadSeq} < ${Number(head.seq)})`));
     }
     return ok(out);
   } catch (e) { return fail(e); }

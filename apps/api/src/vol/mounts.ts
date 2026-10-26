@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
@@ -811,12 +811,38 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     const at = await headRefFor(row, ex);
     if (!at) continue;
     const [updated] = await ex.update(volumeMounts).set({
-      state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
+      ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
     out.push(volMountPayload(updated, at.ref, volV, mode, format)); privateDisks++;
   }
   return { volMounts: out, hasRw };
+}
+
+/**
+ * The SET values that keep what the outgoing generation was given when a
+ * re-point moves the row to a new generation at head. The re-point writes
+ * mounted/base before any host has the new generation, and a memory resume
+ * runs the old one (the snapshot's generation and commit) until its mounted
+ * report lands; a commit of that old generation is judged against these
+ * (commits.ts givenBase), never against a head it never saw. A row still
+ * pending describes a generation no host confirmed: the values kept from
+ * before it stay.
+ */
+export function keepGivenOnRepoint() {
+  const keep = (was: SQLWrapper, now: SQLWrapper) => sql`CASE WHEN ${volumeMounts.state} = 'pending' THEN ${was} ELSE ${now} END`;
+  return {
+    prevGeneration: keep(volumeMounts.prevGeneration, volumeMounts.generation),
+    prevMountedCommitId: keep(volumeMounts.prevMountedCommitId, volumeMounts.mountedCommitId),
+    prevBaseCommitId: keep(volumeMounts.prevBaseCommitId, volumeMounts.baseCommitId),
+    // What the outgoing generation's host was handed (head reads, change-log
+    // reads) goes with it: the new generation opens fresh at head, and holds
+    // none of the log rows the old one read.
+    prevSyncedHeadSeq: keep(volumeMounts.prevSyncedHeadSeq, volumeMounts.syncedHeadSeq),
+    prevDriveLogReadSeq: keep(volumeMounts.prevDriveLogReadSeq, volumeMounts.driveLogReadSeq),
+    syncedHeadSeq: keep(volumeMounts.syncedHeadSeq, sql`NULL`),
+    driveLogReadSeq: keep(volumeMounts.driveLogReadSeq, sql`NULL`),
+  };
 }
 
 /** What a new generation of this mount opens at: the head (its derived image for a sub_path mount), and the base it diffs against. */
@@ -1125,6 +1151,13 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commits against must stay pinned for GC.
   if (r.state === 'mounted') {
     if (r.generation) set.generation = r.generation;
+    // A memory resume reporting the generation the start stashed: the row
+    // describes it again, and so do the marks of what its host was handed
+    // (keepGivenOnRepoint moved them aside; reads since are its host's too).
+    if (r.generation && r.generation !== Number(row.m.generation) && row.m.prevGeneration != null && r.generation === Number(row.m.prevGeneration)) {
+      set.syncedHeadSeq = sql`GREATEST(${volumeMounts.syncedHeadSeq}, ${volumeMounts.prevSyncedHeadSeq})`;
+      set.driveLogReadSeq = sql`GREATEST(${volumeMounts.driveLogReadSeq}, ${volumeMounts.prevDriveLogReadSeq})`;
+    }
     if (r.mountedCommitId) {
       set.mountedCommitId = r.mountedCommitId;
       set.subCurrentCommitId = clearSubCurrent(r.mountedCommitId);

@@ -104,7 +104,7 @@ async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
     db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
-    db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId }).from(volumeMounts)
+    db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it, its mount
@@ -119,7 +119,9 @@ async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
       .where(and(eq(volumeCommitIntents.volumeId, volumeId), eq(volumeCommitIntents.state, 'active'))),
   ]);
   for (const t of tags) add(t.c);
-  for (const m of mounts) { add(m.b); add(m.m); }
+  // prev_*: what a generation a memory resume may still run was given; its
+  // commits are merged against them (commits.ts givenBase).
+  for (const m of mounts) { add(m.b); add(m.m); add(m.pb); add(m.pm); }
   for (const j of jobs) add(j.c);
   for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }

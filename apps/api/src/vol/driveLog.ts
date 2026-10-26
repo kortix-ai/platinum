@@ -736,6 +736,10 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
     }
   }
   const last = page.length ? Number(page[page.length - 1].seq) : after;
+  // Recorded before the host has the page: a version the log hands this
+  // mount is one it may remove a copy of before head has it (commits.ts
+  // givenRemovedCopies).
+  if (page.length) await recordLogHanded(mountId, last);
   const entries = page.filter(served).map((r: Row) => ({
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
     at: r.createdAt instanceof Date ? r.createdAt.getTime() : 0,
@@ -746,6 +750,26 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
     commit: { commitId: r.commitId, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.commitSizeBytes) },
   }));
   return ok({ entries, last, more });
+}
+
+/**
+ * The newest change-log row handed to a mount's or a node replica's host
+ * (a log read, or a sequencer push to a replica), recorded before the host
+ * has it: a version the log hands a writer is one it may remove a copy of
+ * before head has it (commits.ts givenRemovedCopies). A replica's mark is its
+ * current epoch's (a reopen clears it); `epoch`, when known, keeps a push
+ * meant for an earlier epoch from counting.
+ */
+export async function recordLogHanded(mountId: string, last: number, epoch?: number): Promise<void> {
+  if (mountId.startsWith('vnr_')) {
+    await db.update(volumeNodeReplicas).set({ driveLogReadSeq: last })
+      .where(and(eq(volumeNodeReplicas.id, mountId), sql`${volumeNodeReplicas.closedAt} IS NULL`,
+        epoch === undefined ? sql`true` : eq(volumeNodeReplicas.epoch, epoch),
+        sql`(${volumeNodeReplicas.driveLogReadSeq} IS NULL OR ${volumeNodeReplicas.driveLogReadSeq} < ${last})`));
+    return;
+  }
+  await db.update(volumeMounts).set({ driveLogReadSeq: last })
+    .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.driveLogReadSeq} IS NULL OR ${volumeMounts.driveLogReadSeq} < ${last})`));
 }
 
 /** A receiver applies the row as served without the writer's commit (a compacted row's bytes are gone). */

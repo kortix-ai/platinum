@@ -163,15 +163,22 @@ export async function placeReplica(tx: Tx, vol: { id: string; orgId: string }, h
   if (prev) {
     // The same replica id, one epoch on: anything the old epoch still sends is
     // fenced. Its change-log cursor goes with the old filesystem: the new one
-    // opens at head.
+    // opens at head. So does everything the old epoch was given (commits.ts
+    // givenBase): the new epoch holds only what it opens at and is handed.
     [r] = await tx.update(volumeNodeReplicas).set({
       epoch: sql`${volumeNodeReplicas.epoch} + 1`, state: 'opening', closedAt: null, mountedCommitId: null, appliedSeq: null, hbAt: null, updatedAt: now,
+      openCommitId: null, syncedHeadSeq: null, driveLogReadSeq: null,
     }).where(eq(volumeNodeReplicas.id, prev.id)).returning();
   } else {
     [r] = await tx.insert(volumeNodeReplicas).values({ id: newReplicaId(), volumeId: vol.id, orgId: vol.orgId, hostId, epoch: 1, state: 'opening' }).returning();
   }
   const payload = await replicaOpenPayload(r!, tx);
   if (!payload) throw new Error(`volume ${vol.id} has no head to open a replica at`);
+  // What this epoch is given, recorded with it before any host has it: a
+  // commit naming a newer base is merged against this one (commits.ts givenBase).
+  const opened = (payload.replica as { commit: { commitId: string } }).commit.commitId;
+  [r] = await tx.update(volumeNodeReplicas).set({ openCommitId: opened })
+    .where(and(eq(volumeNodeReplicas.id, r!.id), eq(volumeNodeReplicas.epoch, r!.epoch))).returning();
   await enqueue(tx, hostId, null, REPLICA_OPEN_OP, payload);
   return { replica: r! };
 }
@@ -379,7 +386,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
     if (!m || m.unmountedAt || m.state !== 'parked') return;
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     if (!vol || vol.deletedAt) return;
-    const { waitForDepartingWriters, DEPARTING_WAIT_MS, ensureSubimage, volMountPayload } = await import('./mounts');
+    const { waitForDepartingWriters, DEPARTING_WAIT_MS, ensureSubimage, volMountPayload, keepGivenOnRepoint } = await import('./mounts');
     const { volumeFormat } = await import('./service');
     await waitForDepartingWriters({ id: vol.id, name: vol.name }, DEPARTING_WAIT_MS, m.subPath);
     const [fresh] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
@@ -400,7 +407,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
         return;
       }
       const [updated] = await tx.update(volumeMounts).set({
-        state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
+        ...keepGivenOnRepoint(), state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
         mountedCommitId: ref.commitId, deviceId: null, serial: null, error: null, updatedAt: new Date(),
       }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'parked'), isNull(volumeMounts.unmountedAt))).returning();
       if (!updated) return;
@@ -501,9 +508,10 @@ export async function reapIdleReplicas(): Promise<number> {
 
 /** Live replicas' commits, pinned against retention (vol/gc.ts pinnedCommitIds). */
 export async function replicaPinnedCommits(volumeId: string): Promise<string[]> {
-  const rows = await db.select({ m: volumeNodeReplicas.mountedCommitId, l: volumeNodeReplicas.lastCommitId }).from(volumeNodeReplicas)
-    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt)));
-  return rows.flatMap((r: { m: string | null; l: string | null }) => [r.m, r.l]).filter((x: string | null): x is string => !!x);
+  // open_commit_id too: a replica's commits are merged against it (commits.ts givenBase).
+  const rows = await db.select({ m: volumeNodeReplicas.mountedCommitId, l: volumeNodeReplicas.lastCommitId, o: volumeNodeReplicas.openCommitId })
+    .from(volumeNodeReplicas).where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt)));
+  return rows.flatMap((r: { m: string | null; l: string | null; o: string | null }) => [r.m, r.l, r.o]).filter((x: string | null): x is string => !!x);
 }
 
 /**

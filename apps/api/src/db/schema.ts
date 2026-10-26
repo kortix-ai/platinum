@@ -1540,6 +1540,9 @@ export const volumeCommits = pgTable('volume_commits', {
   logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
   fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
   stats: jsonb('stats').notNull().default({}),
+  // The mount generation (a node replica's epoch) that made a mount's commit;
+  // NULL before 0156 and for commits no mount made (vol/commits.ts givenBase).
+  generation: integer('generation'),
   overwritten: jsonb('overwritten').$type<Array<{ path: string; reason: string }>>().notNull().default([]),
   overwrittenCount: integer('overwritten_count').notNull().default(0),
   s3Written: boolean('s3_written').notNull().default(false),
@@ -1660,6 +1663,25 @@ export const volumeMounts = pgTable('volume_mounts', {
   // markSubCurrent). Only valid next to the mounted commit it was set beside:
   // every write of a different mounted commit clears it (clearSubCurrent).
   subCurrentCommitId: text('sub_current_commit_id'),
+  // What the generation before the last re-point was given (vol/commits.ts
+  // givenBase): a start writes the head into mounted/base before any host
+  // has it, and a memory resume runs the older generation until its mounted
+  // report lands. Kept from a re-point of a generation that was not itself a
+  // pending re-point.
+  prevGeneration: integer('prev_generation'),
+  prevMountedCommitId: text('prev_mounted_commit_id'),
+  prevBaseCommitId: text('prev_base_commit_id'),
+  // The newest head (commit seq) a head read handed this mount's host: a
+  // drive sync places copies from it even when it stops part way and
+  // mounted_commit_id stays put (vol/commits.ts removed-copy filter).
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  // The newest drive change-log row (seq) a log read handed this mount's
+  // host: other mounts' versions it may hold before they reach head.
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
+  // The two marks above as they stood for prev_generation: a re-point of a
+  // confirmed row moves them here and starts the new generation's empty.
+  prevSyncedHeadSeq: bigint('prev_synced_head_seq', { mode: 'number' }),
+  prevDriveLogReadSeq: bigint('prev_drive_log_read_seq', { mode: 'number' }),
   // Node share (docs/internal/volume-node-share-plan.md). share_requested is
   // what the caller asked for ('node' | 'private'; NULL = never asked, which
   // reads as 'private'). share_effective is what the control plane decided
@@ -1705,6 +1727,14 @@ export const volumeNodeReplicas = pgTable('volume_node_replicas', {
   mountedCommitId: text('mounted_commit_id'),
   lastCommitId: text('last_commit_id'),
   appliedSeq: bigint('applied_seq', { mode: 'number' }),
+  // What the current epoch was given (vol/commits.ts givenBase,
+  // givenRemovedCopies): the commit it opened at (written with the epoch at
+  // dispatch), the newest head a head read handed its host, and the newest
+  // change-log row a log read or a sequencer push handed it. A reopen
+  // replaces the first and clears the others.
+  openCommitId: text('open_commit_id'),
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
   hbAt: timestamp('hb_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

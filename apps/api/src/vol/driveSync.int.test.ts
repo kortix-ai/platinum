@@ -171,6 +171,11 @@ dbTest('a fast commit after a skip syncs every mount, and a sync report clears t
   expect(row!.sub_current_commit_id).toBe(m.head);
 
   // A whole-volume fast commit (the parent at head): b may be behind again.
+  // The parent pulled to that head first, as a mount must have to commit on
+  // it (a base the mount was never given is merged against what it was:
+  // commits.ts givenBase); the background sync would report the same, but
+  // whether it ran by now is a race.
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${m.head}, base_commit_id = ${m.head} WHERE id = ${f.parent}`;
   const fast = newCommitId();
   const r = await submitCommit({ volumeId: f.vol, commitId: fast, baseCommitId: m.head, mountId: f.parent, hostId, imageSha: sha('7'), indexSha: sha('f'),
     sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
