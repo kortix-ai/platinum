@@ -430,6 +430,20 @@ func TestFlushPeerConcurrent(t *testing.T) {
 			}
 		}(w)
 	}
+	// A flush with nothing written makes no manifest (there is nothing to
+	// rebuild), so the rounds start once every writer has completed a write.
+	// Under load (a full -race package run) the writers can lag the first
+	// flush, which then had no head to rebuild from.
+	for w := range done {
+		for done[w].Load() == 0 {
+			if t.Failed() { // a writer's write failed
+				close(stop)
+				wg.Wait()
+				t.FailNow()
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
 	for i := 0; i < 8; i++ {
 		var floor [writers]int64
 		for w := range floor {
