@@ -1333,7 +1333,34 @@ export function boundarySetAtMs(): number | null {
   return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
 }
 
-export async function loadConfig(): Promise<void> {
+/**
+ * Reload the cache from app_config. Reloads run one at a time, and the promise
+ * a caller gets settles only after a reload that STARTED after the call.
+ *
+ * Without that, two concurrent reloads raced, and the one that finished last
+ * won even when it read the older snapshot. Each writer here commits and then
+ * awaits loadConfig(), so two concurrent org-override patches (the DB holds
+ * both, serialized by the advisory lock) could leave this node's cache with only
+ * the first, until the next refresh tick. A read right after the write, such
+ * as an admin grant followed by a region check, then saw the grant missing.
+ * Concurrent callers share the next reload instead of each running one.
+ */
+let loadRunning: Promise<void> | null = null;
+let loadQueued: Promise<void> | null = null;
+export function loadConfig(): Promise<void> {
+  if (!loadRunning) {
+    loadRunning = loadConfigOnce().finally(() => { loadRunning = null; });
+    return loadRunning;
+  }
+  // The running reload may have read before this caller's write committed.
+  loadQueued ??= loadRunning.catch(() => {}).then(() => {
+    loadQueued = null;
+    return loadConfig();
+  });
+  return loadQueued;
+}
+
+async function loadConfigOnce(): Promise<void> {
   try {
     const rows = await db.select().from(appConfig);
     const next = new Map<string, number | boolean | string>();
