@@ -1120,3 +1120,11 @@ only the missing diagnostic export is repaired. Neither repair explains the
 recorded 4.936-second churn create tail, repairs the historical W6 gap, rescales
 the frozen live attempt, establishes all-load correctness or authorizes a global
 optimization score.
+
+The [release proof](improvement-evidence/2026-10-26-host-metadata-release.json)
+binds PR #1980's 25 native green checks and main's 26 successes plus one
+informational non-credit skip to `2c378152bcb9`. Development's configured node
+served that source; public TLS/health/manifest/auth-gate and authenticated list
+smoke passed. Two append-only journal events retain the component observation
+and diagnostic repair separately. No old trial, canonical run or live score was
+rewritten, and no Staging/Production promotion or host rollout is claimed.
