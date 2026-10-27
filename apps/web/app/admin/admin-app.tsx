@@ -6698,7 +6698,7 @@ const MetricsView = ({ token }) => {
         <div class="flex items-center gap-4 text-zinc-400">
           <span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5 bg-zinc-100"></span>avg</span>
           <span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5" style=${{ background: '#a8902f' }}></span>p99</span>
-          <span class="text-zinc-600">host command created → finished · daily, UTC</span>
+          <span class="text-zinc-600">host command created → finished · daily, UTC · dedicated-pool traffic excluded</span>
         </div>
         <${PlatinumSelect} value=${days} onChange=${(e) => setDays(parseInt(e.target.value))} className="input" style=${{ width: 'auto' }}>
           <option value=${7}>last 7d</option>
