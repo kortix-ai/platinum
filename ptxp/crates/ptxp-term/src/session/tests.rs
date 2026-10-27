@@ -454,7 +454,7 @@ async fn an_unreachable_box_gives_up_quickly() {
             r.fake.fail.lock().unwrap().push_back(ApiError::Timeout("ws".into()));
         }
         let e = done(r.start(AttachOpts { from_hook, ..Default::default() })).await.unwrap_err();
-        assert_eq!(cli(&e).message, "cannot reach main");
+        assert_eq!(cli(&e).message, format!("cannot reach {}", ptxp_api::primary::label("main")));
         assert_eq!(10 - r.fake.fail.lock().unwrap().len(), used, "from_hook {from_hook}");
     }
 }
@@ -490,7 +490,7 @@ async fn ctrl_c_while_reconnecting_gives_up_and_keeps_the_session() {
     assert!(!h.is_finished(), "one Ctrl-C does not leave");
     r.key(b"\x03").await;
     let e = done(h).await.unwrap_err();
-    assert!(cli(&e).message.starts_with("lost main"));
+    assert!(cli(&e).message.starts_with(&format!("lost {}", ptxp_api::primary::label("main"))));
     assert!(r.execs().is_empty());
 }
 
