@@ -217,12 +217,15 @@ ok "--uninstall: hook out, binary gone, login kept; idempotent"
 
 # ── a terminal ───────────────────────────────────────────────────────────────
 # tty_run <env…>: the installer on a pseudo-terminal, its screen in $tty_out.
+# CI, PTXP_NO_ANIM and NO_COLOR are cleared first: each turns the renderer off
+# (install.sh "Plain mode"), and a CI runner sets CI=true, so the terminal
+# cases would test plain mode there. A case passes its own (NO_COLOR=1) after.
 tty_run() {
   if [ "$(uname -s)" = Darwin ]; then
-    env HOME="$work/home" PATH="/usr/bin:/bin" TERM=xterm-256color PTXP_DOWNLOAD_BASE="file://$work/rel" "$@" \
+    env -u CI -u PTXP_NO_ANIM -u NO_COLOR HOME="$work/home" PATH="/usr/bin:/bin" TERM=xterm-256color PTXP_DOWNLOAD_BASE="file://$work/rel" "$@" \
       script -q "$tty_out" sh "$installer" </dev/null >/dev/null 2>&1
   else
-    env HOME="$work/home" PATH="/usr/bin:/bin" TERM=xterm-256color PTXP_DOWNLOAD_BASE="file://$work/rel" "$@" \
+    env -u CI -u PTXP_NO_ANIM -u NO_COLOR HOME="$work/home" PATH="/usr/bin:/bin" TERM=xterm-256color PTXP_DOWNLOAD_BASE="file://$work/rel" "$@" \
       script -qec "sh $installer" "$tty_out" </dev/null >/dev/null 2>&1
   fi
 }
