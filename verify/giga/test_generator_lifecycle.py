@@ -123,8 +123,9 @@ class EvictionAcknowledgementTests(unittest.TestCase):
                 self.copies.append(copy)
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, snap_refs_uploaded_at TEXT)")
-        self.db.executemany("INSERT INTO sandboxes VALUES (?, ?, ?)", [
+        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, "
+                        "snap_refs_uploaded_at TEXT, snap_capture_token TEXT, snap_refs_capture_token TEXT)")
+        self.db.executemany("INSERT INTO sandboxes (id, stopped_at, snap_refs_uploaded_at) VALUES (?, ?, ?)", [
             (sid, "2026-10-27T01:00:00Z", "2026-10-27T01:00:01Z") for sid in self.sids])
         self.ctx = SimpleNamespace(
             t=core.Target(name="offline", api="https://unit.invalid", key="unused"), note=lambda message: None)
@@ -161,16 +162,21 @@ class EvictionAcknowledgementTests(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in self.copies], [b"last local snapshot copy"] * len(self.copies))
 
     def test_one_unacknowledged_box_prevents_any_batch_eviction(self):
-        self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = NULL WHERE id = 'sbx_d'")
+        self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = NULL, "
+                        "snap_capture_token = 'current', snap_refs_capture_token = 'current' WHERE id = 'sbx_d'")
         with self.assertRaises(core.Skip):
             self.evict()
         self.assert_local_copies_untouched()
 
     def test_previous_stop_references_cannot_authorize_new_stop_eviction(self):
-        self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = '2026-10-27T00:59:59Z' WHERE id = 'sbx_d'")
-        with self.assertRaises(core.Skip):
-            self.evict()
-        self.assert_local_copies_untouched()
+        for capture, refs in ((None, None), ("next", "previous"), ("ran:current", "current"), ("", "")):
+            with self.subTest(capture=capture, refs=refs):
+                self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = '2026-10-27T00:59:59Z', "
+                                "snap_capture_token = ?, snap_refs_capture_token = ? WHERE id = 'sbx_d'",
+                                (capture, refs))
+                with self.assertRaises(core.Skip):
+                    self.evict()
+                self.assert_local_copies_untouched()
 
     def test_missing_requested_box_cannot_be_hidden_by_other_fresh_rows(self):
         self.db.execute("DELETE FROM sandboxes WHERE id = 'sbx_d'")
@@ -179,7 +185,8 @@ class EvictionAcknowledgementTests(unittest.TestCase):
         self.assert_local_copies_untouched()
 
     def test_unknown_stop_timestamp_cannot_authorize_eviction(self):
-        self.db.execute("UPDATE sandboxes SET stopped_at = NULL WHERE id = 'sbx_d'")
+        self.db.execute("UPDATE sandboxes SET stopped_at = NULL, "
+                        "snap_capture_token = 'current', snap_refs_capture_token = 'current' WHERE id = 'sbx_d'")
         with self.assertRaises(core.Skip):
             self.evict()
         self.assert_local_copies_untouched()
@@ -190,6 +197,12 @@ class EvictionAcknowledgementTests(unittest.TestCase):
         self.assert_local_copies_untouched()
 
     def test_every_fresh_row_authorizes_actual_snapshot_cache_eviction(self):
+        self.evict()
+        self.assertEqual([p.exists() for p in self.copies], [False] * len(self.copies))
+
+    def test_current_capture_ack_survives_later_stop_completion_or_reconciliation(self):
+        self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = '2026-10-27T00:59:59Z', "
+                        "snap_capture_token = 'current', snap_refs_capture_token = 'current' WHERE id = 'sbx_d'")
         self.evict()
         self.assertEqual([p.exists() for p in self.copies], [False] * len(self.copies))
 

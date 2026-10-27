@@ -100,8 +100,11 @@ def on_all_hosts(ctx, cmd, timeout=120):
 def refs_acked(ctx, sids, timeout=90):
     """Require fresh CP refs for every SID in a batch, with one read per poll.
 
-    Return 'unacked' at the deadline or 'unavailable' without CP access. An
-    uploaded object is not an acknowledgement and unknown proof is never 'ok'.
+    Return 'unacked' at the deadline or 'unavailable' without CP access. Both
+    timestamps must exist; then accept the current capture identity or the
+    CP's legacy upload-after-stop fallback. Completion/reconciliation may
+    restamp stopped_at after the current capture was acknowledged.
+    An uploaded object is not an acknowledgement and unknown proof is never 'ok'.
     """
     import chaos
     from core import Skip
@@ -111,7 +114,9 @@ def refs_acked(ctx, sids, timeout=90):
     ids = ", ".join(f"'{sid}'" for sid in sids)
     query = (f"SELECT count(*) = {len(sids)} FROM sandboxes WHERE id IN ({ids}) "
              "AND snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
-             "AND snap_refs_uploaded_at >= stopped_at")
+             "AND ((snap_refs_capture_token IS NOT NULL AND snap_refs_capture_token <> '' "
+             "AND snap_refs_capture_token = snap_capture_token) "
+             "OR snap_refs_uploaded_at >= stopped_at)")
     end = time.time() + timeout
     while True:
         try:
@@ -454,8 +459,8 @@ class Pool:
             if st == "ok":
                 # The upload line is not publication: the host still has to POST the refs to the
                 # CP, and that can fail (host↔CP cut, chaos f, 2026-10-16: the harness evicted, the
-                # CP had no refs, the next start cold-booted). Prod's evictor asks the CP, which
-                # only offers a stop once snap_refs_uploaded_at >= stopped_at. Do the same.
+                # CP had no refs, the next start cold-booted). Require the CP's current capture
+                # acknowledgement or its legacy upload-after-stop proof before eviction.
                 st = refs_acked(self.ctx, [box.sid])
             row["publish_ms"] = round((time.time() - t0) * 1000 - stop_ms, 1)
             row["publish"] = st

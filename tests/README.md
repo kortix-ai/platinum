@@ -183,6 +183,12 @@ need a migrated database, and host tests need Linux capabilities.
     battery's unfinished disposition; later completion cannot regrade it green.
     Full-bank local HTTP/process/filesystem execution under independent pressure
     proves recipe execution, not live VM lifecycle or all eight canonical loads.
+    Snapshot eviction additionally requires both CP timestamps and either a
+    nonempty matching current capture token or the legacy upload-after-stop
+    proof. A later stop-completion/reconciliation timestamp must not invalidate
+    the current capture's ACK. Missing/stale/partial evidence retains every
+    local copy; offline SQL and isolated PostgreSQL proof do not regrade a
+    previously invalid live load or certify the fleet.
 33. A subprocess matrix gives each independent CLI input/value invocation its
     own test and normal timeout. Do not make twelve cold starts share one
     cumulative deadline, raise the timeout, drop a mode or weaken wire assertions.
