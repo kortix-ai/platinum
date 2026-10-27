@@ -7342,6 +7342,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // is held to.
     const live = sbx.state === 'running';
     const computeChange = (body.cpu != null && body.cpu !== sbx.cpu) || (body.ram_mb != null && body.ram_mb !== sbx.ramMb);
+    // PT_LIVE_RESIZE off on the box's host (the default): the answer a running
+    // box always got, before any cap, billing or host work (liveResize.ts
+    // hostLiveResizeEnabled).
+    if (live && computeChange) {
+      const { hostLiveResizeEnabled, hostMetadataOf } = await import('../liveResize');
+      const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+      if (!sbx.hostId || !hostLiveResizeEnabled(await hostMetadataOf(sbx.hostId), rootVol)) {
+        return err(c, 409, 'sandbox_not_resizable', 'a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb', { state: sbx.state });
+      }
+    }
     if (!live && sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
       return err(c, 409, 'sandbox_not_resizable', `resize requires a running, stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
     }

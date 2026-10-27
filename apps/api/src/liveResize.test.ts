@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   resizeRunningCompute, settleLiveResize, failureOutcome, landedShape, heldShape, liveResizeDelta,
-  hostSupportsLiveResize, LIVE_RESIZE_UNSUPPORTED, LIVE_RESIZE_BUSY,
+  hostSupportsLiveResize, hostLiveResizeEnabled, LIVE_RESIZE_UNSUPPORTED, LIVE_RESIZE_BUSY,
   type LiveResizeDeps, type LiveSbx, type ResizeLivePayload,
 } from './liveResize';
 import { OP_TAP_CLASS, policyFor } from './hostCommandPolicy';
@@ -84,6 +84,18 @@ describe('pure rules', () => {
     expect(hostSupportsLiveResize({ liveResizeV: 1 })).toBe(true);
     expect(hostSupportsLiveResize({ netPolicyV: 3 })).toBe(false);
     expect(hostSupportsLiveResize(null)).toBe(false);
+  });
+
+  test('live resize is on only where the host boots with headroom: PT_LIVE_RESIZE all, or root for a root-volume box', () => {
+    // The agent implements the op, the flag is at its default: off.
+    expect(hostLiveResizeEnabled({ liveResizeV: 1 }, false)).toBe(false);
+    expect(hostLiveResizeEnabled({ liveResizeV: 1, liveResizeBoot: 'off' }, true)).toBe(false);
+    expect(hostLiveResizeEnabled({ liveResizeV: 1, liveResizeBoot: 'all' }, false)).toBe(true);
+    expect(hostLiveResizeEnabled({ liveResizeV: 1, liveResizeBoot: 'root' }, true)).toBe(true);
+    expect(hostLiveResizeEnabled({ liveResizeV: 1, liveResizeBoot: 'root' }, false)).toBe(false);
+    // A mode with no agent that implements the op is not enough.
+    expect(hostLiveResizeEnabled({ liveResizeBoot: 'all' }, false)).toBe(false);
+    expect(hostLiveResizeEnabled(null, true)).toBe(false);
   });
 
   test('host refusals map onto the answers /resize gives', () => {

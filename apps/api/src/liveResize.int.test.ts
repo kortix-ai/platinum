@@ -2,10 +2,12 @@
 // pure SQL (jsonb token, inFlight, staleness), so only a real DB can prove
 // that two settlers cannot both win and that a claim cannot be taken twice.
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { liveResizeDbDeps as d } from './liveResize';
+import { sandboxesRoute } from './api/sandboxes';
 
 let pg: ReturnType<typeof intPg>;
 let orgId: string;
@@ -71,5 +73,34 @@ describe('live resize claim and settle (real SQL)', () => {
     await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
     expect(await d.claimRow(sbx, hostId, { cpu: 2, ramMb: 4096 }, { cpu: 4, ramMb: 4096 }, { token: 't5', inFlight: true })).toBe(false);
     await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${sbx}`;
+  });
+});
+
+// With PT_LIVE_RESIZE at its default (off) the host still advertises the op
+// (liveResizeV) but boots no VM with headroom. /resize must answer a running
+// box exactly as it did before live resize: the same 409, and nothing billed,
+// held, claimed or sent to the host.
+describe('/resize of a running box with PT_LIVE_RESIZE off', () => {
+  dbTest('answers the historical 409 and touches nothing', async () => {
+    await pg`UPDATE hosts SET metadata = ${pg.json({ liveResizeV: 1, liveResizeBoot: 'off' })} WHERE id = ${hostId}`;
+    await pg`UPDATE sandboxes SET state = 'running', cpu = 2, ram_mb = 2048, metadata = '{}'::jsonb WHERE id = ${sbx}`;
+    const app = new Hono<{ Variables: { auth: any } }>();
+    app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId, apiKeyId: null, userId: 'usr_live_resize_off' }); await next(); });
+    app.route('/v1/sandboxes', sandboxesRoute);
+    const before = await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${sbx}`;
+    const res = await app.request(`/v1/sandboxes/${sbx}/resize`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cpu: 4, ram_mb: 4096 }),
+    });
+    const body = await res.json() as any;
+    expect(res.status, JSON.stringify(body)).toBe(409);
+    expect(body.code ?? body.error).toBe('sandbox_not_resizable');
+    expect(JSON.stringify(body)).toContain('a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb');
+    expect(body.hint).toBeUndefined();
+    const r = await row();
+    expect(r).toMatchObject({ cpu: 2, ram_mb: 2048, state: 'running' });
+    expect(r.metadata?.liveResize).toBeUndefined();
+    const after = await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${sbx}`;
+    expect(after[0].n).toBe(before[0].n);
+    await pg`UPDATE hosts SET metadata = ${pg.json({ liveResizeV: 1, netPolicyV: 3 })} WHERE id = ${hostId}`;
   });
 });

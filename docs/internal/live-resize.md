@@ -16,7 +16,7 @@ pass before the flag goes on anywhere.
 | Resize op | host-agent `sandbox.resize_live` → `resizeSandboxLive` | Reads `ch-remote info`, refuses what the boot cannot do, raises the per-VM scope's cgroup caps, runs `ch-remote resize --cpus X --memory YM`, has the guest online new vCPUs, waits up to 15 s for both to land, and reports what landed. |
 | Guest | invm-agent `compute.go` | `cpu_online` writes `1` to every offline `/sys/devices/system/cpu/cpuN/online` and reports online vCPUs, `MemTotal` and whether virtio-mem has a driver. At cold start the agent loads `virtio_mem` from the module disk when the device is present (no udev in the guest). |
 | Control plane | API `liveResize.ts`, `/resize` in `api/sandboxes.ts`, completion hook in `api/hosts.ts` | Claim (bill at old size, reserve the grow delta, row → held size, token), enqueue, wait 40 s, settle (row → landed size, release held − landed). |
-| Capability | host register metadata `liveResizeV: 1`, `liveResizeBoot: off\|all\|root` | The API only sends the op to a host advertising it. Per-VM support is decided by the op from the VM's own config. |
+| Capability | host register metadata `liveResizeV: 1`, `liveResizeBoot: off\|all\|root` | The API sends the op only to a host whose agent implements it (`liveResizeV`) **and** whose `liveResizeBoot` is `all`, or `root` for a root-volume box (`hostLiveResizeEnabled`). Anywhere else (the default `off`) `/resize` of a running box answers the historical 409 before any cap, billing, capacity or host work. Per-VM support is then decided by the op from the VM's own config. |
 
 ### Boot headroom
 

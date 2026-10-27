@@ -76,6 +76,28 @@ export function hostSupportsLiveResize(hostMetadata: unknown): boolean {
   return Number((hostMetadata as any)?.[LIVE_RESIZE_CAP_KEY] ?? 0) >= 1;
 }
 
+/** The register-metadata key with the host's PT_LIVE_RESIZE mode (host-agent main.go). */
+export const LIVE_RESIZE_BOOT_KEY = 'liveResizeBoot';
+
+/**
+ * Whether live resize is switched on for a box on this host: the agent
+ * implements the op AND its PT_LIVE_RESIZE gives boots headroom ('all', or
+ * 'root' for a root-volume box). An agent that merely implements the op, with
+ * the flag at its default 'off', has no VM that could take a live resize, and
+ * /resize must answer a running box exactly as it did before the feature:
+ * no billing split, no capacity held, no host command.
+ */
+export function hostLiveResizeEnabled(hostMetadata: unknown, rootVol: boolean): boolean {
+  if (!hostSupportsLiveResize(hostMetadata)) return false;
+  const mode = String((hostMetadata as any)?.[LIVE_RESIZE_BOOT_KEY] ?? 'off');
+  return mode === 'all' || (mode === 'root' && rootVol);
+}
+
+/** A host's register metadata, or null. */
+export async function hostMetadataOf(hostId: string): Promise<unknown> {
+  return liveResizeDbDeps.hostMetadata(hostId);
+}
+
 /** What a resize reserves up front: the grow, per axis. A shrink reserves nothing. */
 export function liveResizeDelta(from: Shape, to: Shape): Shape {
   return { cpu: Math.max(0, to.cpu - from.cpu), ramMb: Math.max(0, to.ramMb - from.ramMb) };
