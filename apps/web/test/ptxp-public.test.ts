@@ -69,5 +69,10 @@ test('every demo chapter ends on its last line, then waits', () => {
 
 test('the numbers are the bench run’s, with units', () => {
   for (const s of STATS) assert.match(`${s.v}${s.unit}`, /^\d+(\.\d+)?(ms|s)$/);
-  assert.ok(PHASES.some((p) => p.k === 'Keystroke echo' && p.v === '87 ms'));
+  // The 2026-10-24 bench run (reports/experience/numbers.json): p50 57 ms. The
+  // phase table and the headline stat quote the same measurement.
+  const echo = PHASES.find((p) => p.k === 'Keystroke echo');
+  assert.equal(echo?.v, '57 ms');
+  const p50 = STATS.find((s) => s.k.startsWith('Keystroke echo'));
+  assert.equal(`${p50?.v} ${p50?.unit}`, echo?.v);
 });
