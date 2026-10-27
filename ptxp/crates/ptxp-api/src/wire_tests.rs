@@ -666,3 +666,115 @@ fn a_box_reads_its_root_disk_and_an_older_api_without_it() {
     let pre: DevBox = serde_json::from_value(json!({"id": "s", "name": "n", "sandbox_name": "box-n", "state": "running", "cpu": 1, "ram_mb": 1, "disk_gb": 1, "region": null, "api_url": null, "home": null})).unwrap();
     assert_eq!(pre.root_disk, None);
 }
+
+// ── a file onto a box when the files API refuses it ──────────────────────────
+
+/// `/exec` run for real with `sh` on this machine (the box's tools: printf,
+/// base64 -d, sha256sum or shasum, mv), so the parts' bytes are checked end to end.
+fn run_here(r: &Req) -> Resp {
+    let cmd = r.json()["cmd"].clone();
+    let script = cmd[2].as_str().unwrap_or("").to_string();
+    let o = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
+    Resp::json(200, json!({"result": {"exit_code": o.status.code().unwrap_or(1), "stdout": String::from_utf8_lossy(&o.stdout), "stderr": String::from_utf8_lossy(&o.stderr)}}))
+}
+
+fn overloaded() -> Resp {
+    Resp::json(503, json!({"error": "file upload spool is busy (disk-short), retry shortly", "code": "overloaded", "retry_after_s": 1})).header("retry-after", 1)
+}
+
+#[tokio::test]
+async fn a_file_the_upload_spool_refuses_goes_through_exec_whole() {
+    let have = |c: &str| std::process::Command::new("sh").arg("-c").arg(format!("command -v {c}")).output().is_ok_and(|o| o.status.success());
+    if !have("base64") {
+        return;
+    }
+    let puts = Arc::new(Mutex::new(0u32));
+    let p2 = puts.clone();
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("PUT", "/v1/sandboxes/sbx_01JXABCDEFGH/files/atomic") => {
+            *p2.lock().unwrap() += 1;
+            overloaded()
+        }
+        ("POST", "/v1/sandboxes/sbx_01JXABCDEFGH/exec") => run_here(r),
+        _ => Resp::json(404, json!({})),
+    })
+    .await;
+    let (ctx, spy) = ctx_for(&m);
+    let b = the_box(&m);
+    let d = tempfile::tempdir().unwrap();
+    let dest = d.path().join("bin/ptxp");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, b"old build").unwrap();
+    // Bigger than a few parts, with every byte value (no base64 alphabet luck).
+    let data: Vec<u8> = (0..(sandbox::EXEC_PART * 3 + 4321)).map(|i| (i * 7 % 256) as u8).collect();
+    let t0 = std::time::Instant::now();
+    let how = sandbox::put_file_robust(&ctx, &b, dest.to_str().unwrap(), Bytes::from(data.clone()), 0o755).await.unwrap();
+    assert_eq!(how, sandbox::Sent::Exec);
+    assert_eq!(std::fs::read(&dest).unwrap(), data, "the bytes arrived whole, in order");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(t0.elapsed() < Duration::from_secs(20), "the exec path is taken within seconds, not after a minute of refusals");
+    let n = *puts.lock().unwrap();
+    assert!((1..=8).contains(&n), "a few PUTs before the other path: {n}");
+    let ev = spy.0.lock().unwrap().clone();
+    assert!(ev.iter().any(|e| e.op == "box.put_file" && e.attrs.get("reason") == Some(&json!("disk-short"))), "the spool's reason is recorded");
+    assert!(ev.iter().any(|e| e.op == "box.put_file_exec" && e.ok));
+}
+
+#[tokio::test]
+async fn parts_that_do_not_join_are_never_renamed_into_place() {
+    let d = tempfile::tempdir().unwrap();
+    let dest = d.path().join("ptxp");
+    std::fs::write(&dest, b"old").unwrap();
+    let parts = d.path().join("parts");
+    let data = b"\x7fELF a build".repeat(500);
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+    for s in sandbox::exec_parts(parts.to_str().unwrap(), &b64) {
+        assert!(s.len() < 128 * 1024, "one sh -c argument stays under MAX_ARG_STRLEN");
+        assert!(std::process::Command::new("sh").arg("-c").arg(&s).status().unwrap().success());
+    }
+    // A wrong sha: the old file stays, the parts are gone.
+    let o = std::process::Command::new("sh").arg("-c").arg(sandbox::join_script(parts.to_str().unwrap(), dest.to_str().unwrap(), data.len(), &"0".repeat(64), 0o755)).output().unwrap();
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(!parts.exists(), "the parts are removed whatever happens");
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "no temp file is left beside the destination");
+}
+
+#[tokio::test]
+async fn a_box_that_stopped_ends_the_transfer_at_once() {
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("PUT", _) => Resp::json(409, json!({"error": "sandbox not running", "code": "sandbox_not_running"})),
+        _ => Resp::json(500, json!({})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let b = the_box(&m);
+    let e = sandbox::put_file_robust(&ctx, &b, "/usr/local/bin/ptxp", Bytes::from_static(b"x"), 0o755).await.unwrap_err();
+    assert!(exec::not_running(&e), "{e:?}");
+    assert_eq!(m.count("POST", "/exec"), 0, "no exec path for a box that is not running");
+}
+
+#[tokio::test]
+async fn a_healthy_files_api_takes_one_put() {
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("PUT", "/v1/sandboxes/sbx_01JXABCDEFGH/files/atomic") => Resp::json(200, json!({"ok": true})),
+        _ => Resp::json(500, json!({})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let b = the_box(&m);
+    assert_eq!(sandbox::put_file_robust(&ctx, &b, "/usr/local/bin/ptxp", Bytes::from_static(b"\x7fELF"), 0o755).await.unwrap(), sandbox::Sent::Files);
+    assert_eq!(m.count("PUT", "/files/atomic"), 1);
+    assert_eq!(m.count("POST", "/exec"), 0);
+}
+
+#[test]
+fn the_spool_says_why_it_refused() {
+    let e = |code: &str, msg: &str| crate::ApiError::Http { method: "PUT".into(), path: "/x".into(), status: 503, code: Some(code.into()), message: msg.into(), body: json!({}), retry_after: None };
+    assert_eq!(sandbox::spool_refusal(&e("overloaded", "file upload spool is busy (disk-short), retry shortly")).as_deref(), Some("disk-short"));
+    assert_eq!(sandbox::spool_refusal(&e("overloaded", "file upload spool is busy (org-cap), retry shortly")).as_deref(), Some("org-cap"));
+    assert_eq!(sandbox::spool_refusal(&e("overloaded", "busy")), None);
+    assert_eq!(sandbox::spool_refusal(&e("rate_limited", "x (y)")), None);
+}

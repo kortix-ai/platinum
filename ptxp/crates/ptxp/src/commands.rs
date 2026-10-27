@@ -1145,9 +1145,16 @@ async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts)
     let to = match target {
         Some(newwin::Target::New) => {
             let ui = Ui::new(false, false, None);
-            let made = newwin::create(c, &ui, Some(&here.name), None).await;
+            let made = newwin::create(c, &ui, Some(&here.name), None, newwin::NewOpts::default()).await;
             ui.finish();
-            made?.b
+            match made {
+                Ok(m) => m.b,
+                // The window still opens: on the box it was opened for.
+                Err(e) => {
+                    ptxp_ui::warn(&format!("no new box ({}): this window opens on {}", short(&e), here.name));
+                    here
+                }
+            }
         }
         Some(newwin::Target::Box(name)) => boxes::must(c, Some(&name)).await?,
         _ => here,
@@ -1267,8 +1274,14 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
     let r = async {
         let src = boxes::wake(&c, src).await?;
         tk.set("saving the disk and forking");
+        let at = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
         let b = machine::fork_box(&c, &src, to).await?;
-        setup::setup_box(&c, &b, &tk).await?;
+        setup::setup_or_remove(&c, &b, &tk).await?;
+        if boxes::work_for_create(&c).await.volume().is_none() {
+            if let Some(text) = newwin::work_origin_text(newwin::Origin::Fork, &src.name, &at, None, false) {
+                let _ = ptxp_api::exec::exec(&c, &b, &newwin::work_origin_script(&b.name, &text), Duration::from_secs(20)).await;
+            }
+        }
         anyhow::Ok(b)
     }
     .await;
@@ -1294,7 +1307,7 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
 async fn new_cmd(g: &Global, a: NewArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
-    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref()).await;
+    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref(), newwin::NewOpts { saved: a.saved }).await;
     ui.finish();
     let made = r?;
     let attach_now = !a.no_attach && g.output != Output::Json && ptxp_term::raw::is_tty(0) && ptxp_term::raw::is_tty(1);
@@ -1420,7 +1433,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
             let r = async {
                 let b = machine::boot_from(c, vol, at, &name, size, home, "scale").await?;
                 tk.set("setting up");
-                setup::setup_box(c, &b, &tk).await?;
+                setup::setup_or_remove(c, &b, &tk).await?;
                 anyhow::Ok(b)
             }
             .await;

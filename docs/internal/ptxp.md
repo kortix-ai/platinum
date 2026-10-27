@@ -688,9 +688,15 @@ leaves PSI near 0, which is why both count). The question is one line in
 the window, `? main is busy · cpu 92% · mem 81% · 5 sessions — open this
 window on a new box? [Y/n]`; other boxes on the same home come first by
 number, running ones probed (`1 main-2 (idle) · 2 main-3 (asleep) · Y new
-· n main`). One key answers; Enter or 10 s without an answer take the
-default (new when busy, the box when `ask` asked on a calm one); Ctrl-C
-leaves the window local. Keys typed before the question are the shell's,
+· n main`). While `/work` is per box, a sleeping box last used before this
+box was made is not offered (its repositories are older than the ones the
+window is on: prod 2026-10-27, `main`, idle 16 h and replaced by `main2`,
+was offered to a window on `main2`), and the sleeping ones offered say how
+old their work is (`main-3 (asleep, work 5h old)`). One key answers; Enter
+takes the default (new when busy, the box when `ask` asked on a calm one);
+10 s without an answer, or input that ends, opens the window on the box,
+never a new box (it did, on 2026-10-27: an unanswered window made and
+billed a whole box). Ctrl-C leaves the window local. Keys typed before the question are the shell's,
 never an answer. The answer holds for that window only. Never asked without
 a terminal or with `--no-input` (the window opens on the box). "New" runs
 `ptxp new --from <box>` in the window and attaches there; a number attaches
@@ -700,10 +706,31 @@ source), the policy, whether it asked, how it was answered and in how long,
 what the gate cost the window (`held_ms`), and the choice (`main`, `new`,
 `box`, `cancel`).
 
-**`ptxp new [--from <box>] [--name <n>] [--no-attach]`**: the next free
-`<box>-N` (from 1; `--from` defaults to the current box, else `main`) from
-the saved machine's `ref` when one is saved, else a fork of the box (its
-disk committed), on the same home, set up, then this terminal on it. The
+**`ptxp new [--from <box>] [--name <n>] [--saved] [--no-attach]`**: the
+next free `<box>-N` (from 1; `--from` defaults to the current box, else
+`main`) on the same home, set up, then this terminal on it. While `/work`
+is per box (node share off) it is a fork of the box (its disk committed),
+so the new window has the box's current repositories and tools; with a
+shared `/work` it boots the saved machine's `ref` (else a fork). `--saved`
+asks for the saved machine while `/work` is per box (its repositories are
+the save's). Prod 2026-10-27: "new" from a busy `main2` booted the 2-day
+old save, so the new window's `/work` (and its `/usr/local/bin/ptxp`) were
+that save's. The box's context says what its `/work` began as
+(`/etc/pt-experience/work-origin`, `box=<name>` then one sentence; a fork
+of it carries the file, and the box line keeps it from speaking for the
+fork). Names: the next free `<box>-N` is claimed in
+`~/.local/state/ptxp/claims/` (`create_new`, 10 min) so two windows asking
+at once get two names, and an API `409 name_taken` (another computer)
+takes the next one, up to 5. A box whose setup fails is removed (else
+stopped) and the error says which (`box.setup_cleanup`); a window whose
+new box failed opens on the box it was opened for. The ptxp build goes up
+through `PUT /files/atomic`; when the API's upload spool refuses it (`503
+overloaded`, "file upload spool is busy (<reason>)", apps/api
+`fileUploadSpool.ts`: `busy`, `org-cap`, `disk-short`, `unavailable`; the
+reason is recorded on `box.put_file`) the build goes as base64 parts
+through `exec` (96 KiB per `sh -c` argument, 6 at a time), joined, size
+and sha256 checked and renamed into place (`box.put_file_exec`), and only
+then the PUT again with growing backoff. The
 run rate (`1 × 2 cpu · 4 GB ≈ $0.11/h while running · spend limit …`) is
 read while it boots (at most 2.5 s; slower reads price at the list rates).
 Live, a fork of a 2c/4g box (`box.new` records the phases): `ptxp new`

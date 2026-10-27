@@ -74,8 +74,9 @@ pub enum Command {
         #[arg(value_name = "TO")]
         second: Option<String>,
     },
-    /// A new box for this terminal: the next free <box>-N on the same home,
-    /// from your saved machine (else a fork of the box), then attach to it.
+    /// A new box for this terminal: the next free <box>-N on the same home, a
+    /// fork of the box (its current /work) while /work is per box, else from
+    /// your saved machine; then attach to it.
     New(NewArgs),
     /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
     /// `--for-agent N` (on a box): boxes for N agents, decided by your computer's autopilot.
@@ -306,9 +307,12 @@ pub struct UpArgs {
 
 #[derive(Args, Debug)]
 pub struct NewArgs {
-    /// The box whose home (and, with no saved machine, whose disk) it gets (default: the current box, else main).
+    /// The box it is for: its home, and while /work is per box a copy of its disk and /work (default: the current box, else main).
     #[arg(long)]
     pub from: Option<String>,
+    /// From your saved machine even while /work is per box: its repositories are the save's, not the box's current work.
+    #[arg(long)]
+    pub saved: bool,
     /// Its name (default: the next free <from>-N).
     #[arg(long)]
     pub name: Option<String>,
@@ -986,10 +990,12 @@ mod tests {
     #[test]
     fn new_parses() {
         let c = Cli::try_parse_from(["ptxp", "new"]).unwrap();
-        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false }))));
+        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false, saved: false }))));
         let c = Cli::try_parse_from(["ptxp", "new", "--from", "main-2", "--name", "spike", "--no-attach"]).unwrap();
         let Some(Command::New(a)) = c.command else { panic!() };
         assert_eq!((a.from.as_deref(), a.name.as_deref(), a.no_attach), (Some("main-2"), Some("spike"), true));
+        let Some(Command::New(a)) = Cli::try_parse_from(["ptxp", "new", "--saved"]).unwrap().command else { panic!() };
+        assert!(a.saved, "--saved: from the saved machine even while /work is per box");
         assert!(Cli::try_parse_from(["ptxp", "new"]).unwrap().command.unwrap().needs_auth());
     }
 

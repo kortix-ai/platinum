@@ -664,7 +664,7 @@ where
                         How::Created => {
                             let m = machine.ok_or_else(|| ptxp_api::CliError::new("no saved machine to create boxes from").hint("ptxp save (on the box whose tools the new boxes should have)"))?;
                             let b = crate::machine::boot_from(ctx, &m.volume, crate::machine::REF, &t.name, size, &home, "autopilot").await?;
-                            crate::setup::setup_box(ctx, &b, &ptxp_ui::Quiet).await?;
+                            crate::setup::setup_or_remove(ctx, &b, &ptxp_ui::Quiet).await?;
                             Ok(b)
                         }
                     }

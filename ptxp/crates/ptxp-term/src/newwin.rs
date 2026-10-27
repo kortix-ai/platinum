@@ -159,7 +159,8 @@ impl Thresholds {
 pub enum Decision {
     /// Open on the box, no question.
     Open,
-    /// Ask; `new_by_default`: Enter (and the timeout) opens a new box.
+    /// Ask; `new_by_default`: Enter opens a new box. No answer (the
+    /// timeout) never does: the window opens on the box.
     Ask { new_by_default: bool },
 }
 

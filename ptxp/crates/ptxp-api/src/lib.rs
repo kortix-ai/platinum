@@ -69,6 +69,10 @@ pub mod spec {
     pub const BOX_BIN: &str = "/usr/local/bin/ptxp";
     /// The box's name, for its shells (boxes get no env at create: Known issues).
     pub const BOX_NAME_FILE: &str = "/etc/pt-experience/box";
+    /// What `/work` on this box started as, while it is per box: `box=<name>`,
+    /// then one sentence (`ptxp new` and `ptxp fork` write it; the box
+    /// context shows it). A fork carries its source's: the box line tells.
+    pub const WORK_ORIGIN_FILE: &str = "/etc/pt-experience/work-origin";
     pub const MANIFEST: &str = "/.pt/manifest.json";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

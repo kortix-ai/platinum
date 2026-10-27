@@ -35,6 +35,13 @@ pub struct DevBox {
     /// booting from a volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_disk: Option<super::root_disk::RootDisk>,
+    /// When the sandbox was made (ISO 8601), as the API says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// The API's last sign of use (`lastActivityAt`, ISO 8601): with /work
+    /// per box, how old a sleeping box's work is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<String>,
 }
 
 fn s(v: &Value, keys: &[&str]) -> Option<String> {
@@ -75,6 +82,8 @@ impl DevBox {
             home: s(&md, &[spec::META_HOME]),
             error: s(v, &["error", "error_message", "errorMessage", "last_error", "lastError", "failure_reason", "failureReason"]),
             root_disk: super::root_disk::RootDisk::from_sandbox(v),
+            created_at: s(v, &["created_at", "createdAt"]),
+            last_active_at: s(v, &["last_activity_at", "lastActivityAt"]),
             id,
         })
     }
@@ -923,11 +932,12 @@ pub async fn work_for_create(ctx: &Ctx) -> Work {
         return decide_work(None, false, env.as_deref(), &volume);
     }
     let t = Duration::from_secs(4);
-    let limits = tokio::time::timeout(t, volumes::limits(&ctx.client));
-    let vol = tokio::time::timeout(t, volumes::Volume::get(&ctx.client, &volume));
-    let (limits, vol) = tokio::join!(limits, vol);
-    let node_share = limits.ok().and_then(|r| r.ok()).and_then(|l| l.node_share);
-    decide_work(node_share, matches!(vol, Ok(Ok(_))), env.as_deref(), &volume)
+    let node_share = tokio::time::timeout(t, volumes::limits(&ctx.client)).await.ok().and_then(|r| r.ok()).and_then(|l| l.node_share);
+    // The workspace volume is read only when node share is on: with it off
+    // the answer is per-box /work either way, and the read was a 404 on
+    // every create (the volume does not exist until `ptxp work share`).
+    let exists = node_share == Some(true) && matches!(tokio::time::timeout(t, volumes::Volume::get(&ctx.client, &volume)).await, Ok(Ok(_)));
+    decide_work(node_share, exists, env.as_deref(), &volume)
 }
 
 /// A create body with the workspace mount added when `/work` is shared.
