@@ -191,6 +191,11 @@ need a migrated database, and host tests need Linux capabilities.
     Preserve the 50 ms excess-health and 1,000 ms WebSocket budgets. W6 records the
     actual worst socket and client gap-start time, including window edges; these
     witnesses locate silence but cannot distinguish server delay from client pause.
+35. Snapshot-upload cancellation discards queued cache primers within the existing
+    one-second bound, but joins already-active writers before returning. A queued
+    backlog needs a deterministic barrier, not a timer during large filesystem I/O.
+    Keep cancellation errors, no-manifest publication and active-writer ownership
+    assertions; these fixture controls are not live-storage performance evidence.
 
 ## Running everything against a region
 
