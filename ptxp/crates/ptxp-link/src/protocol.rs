@@ -26,6 +26,12 @@ pub const PORTS_POLL_MS: u64 = 100;
 /// live, after a cold resize, the computer's leg stayed up with its pings
 /// answered for minutes, and the link never redialled.
 pub const HEARTBEAT_MS: u64 = 15_000;
+/// The daemon's heartbeat on /link (`{"hb":"computer"}`): /mac on the box
+/// fails at once after [`crate::macfs::Opts::quiet_limit`] without one.
+pub const COMPUTER_BEAT: std::time::Duration = std::time::Duration::from_secs(2);
+/// No computer heartbeat for this long (once it sent one): it is gone, and
+/// every request through the box's agent fails at once.
+pub const COMPUTER_QUIET: std::time::Duration = std::time::Duration::from_secs(7);
 /// No heartbeat for this long on a connection that had one: the box is gone.
 pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_MS;
 
@@ -170,12 +176,54 @@ pub enum Op {
     /// (budget, ask): `{agents, reason}` → `{granted: [{name, how}], refused, why}`.
     #[serde(rename = "scale")]
     Scale,
+    // ── /mac (macfs.rs): the computer's files as a filesystem on the box ──
+    /// What boxes may reach, resolved here: `{}` → `{home, user, roots: [{path, write}], write_under: [path]}`.
+    #[serde(rename = "fs.roots")]
+    FsRoots,
+    /// One entry, the last component not followed: `{path}` → [`FsAttr`].
+    #[serde(rename = "fs.lstat")]
+    FsLstat,
+    /// A folder with every entry's [`FsAttr`]: `{path}` → `{entries: [FsAttr + name]}`.
+    #[serde(rename = "fs.readdir")]
+    FsReaddir,
+    /// Bytes of a file as a binary frame ([`bin_frame`]), no base64:
+    /// `{path, offset, len}` → `{size, mtime_ns}` + the bytes.
+    #[serde(rename = "fs.pread")]
+    FsPread,
+    #[serde(rename = "fs.unlink")]
+    FsUnlink,
+    #[serde(rename = "fs.rmdir")]
+    FsRmdir,
+    /// `{path, to}`: both must be writable.
+    #[serde(rename = "fs.rename")]
+    FsRename,
+    /// `{path, size}`.
+    #[serde(rename = "fs.truncate")]
+    FsTruncate,
+    /// This computer's clipboard by type: `{target: "TARGETS" | "text" | "image/png"}`
+    /// → `{targets: [..]}`, `{text}`, or the PNG as a binary frame.
+    #[serde(rename = "clipboard.read")]
+    ClipboardRead,
+    /// Answered by the box's agent itself: the /mac mount, its counters.
+    #[serde(rename = "macfs.status")]
+    MacfsStatus,
 }
 
 impl Op {
+    /// The ops /mac sends: an older computer answers "does not know that request".
+    pub fn is_macfs(self) -> bool {
+        matches!(self, Op::FsRoots | Op::FsLstat | Op::FsReaddir | Op::FsPread | Op::FsUnlink | Op::FsRmdir | Op::FsRename | Op::FsTruncate)
+    }
+
     /// How long the box waits for this computer's answer.
     pub fn timeout(self) -> std::time::Duration {
-        std::time::Duration::from_secs(if matches!(self, Op::Exec | Op::Scale) { EXEC_TIMEOUT_S } else { REQUEST_TIMEOUT_S })
+        std::time::Duration::from_secs(match self {
+            Op::Exec | Op::Scale => EXEC_TIMEOUT_S,
+            // Someone waits on these (a Ctrl+V, a `cat`): an answer or a clear failure soon.
+            Op::ClipboardRead | Op::ClipboardPaste | Op::ClipboardCopy | Op::FsRoots | Op::FsLstat | Op::FsReaddir | Op::FsUnlink | Op::FsRmdir | Op::FsRename | Op::FsTruncate => 15,
+            Op::FsPread => 30,
+            _ => REQUEST_TIMEOUT_S,
+        })
     }
 }
 
@@ -209,6 +257,92 @@ impl Response {
     }
 }
 
+/// In [`LinkPolicy::read_only`]: this computer's per-user temp folder.
+pub const TMPDIR_ROOT: &str = "$TMPDIR";
+
+// ── binary answers on /link ──────────────────────────────────────────────────
+
+/// A binary /link message: `MAGIC · json length u32 BE · Response JSON · bytes`.
+/// Only answers to [`Op::FsPread`] and [`Op::ClipboardRead`] use it (a box
+/// asks for those only from a computer that knows them), so file data never
+/// goes through base64 or one 100 MB message.
+pub const BIN_MAGIC: &[u8; 4] = b"\0ptb";
+
+pub fn bin_frame(r: &Response, data: &[u8]) -> Vec<u8> {
+    let head = serde_json::to_vec(r).unwrap_or_default();
+    let mut b = Vec::with_capacity(8 + head.len() + data.len());
+    b.extend_from_slice(BIN_MAGIC);
+    b.extend_from_slice(&(head.len() as u32).to_be_bytes());
+    b.extend_from_slice(&head);
+    b.extend_from_slice(data);
+    b
+}
+
+/// The answer and its bytes; None for anything that is not a [`bin_frame`].
+pub fn parse_bin_frame(b: &[u8]) -> Option<(Response, &[u8])> {
+    if b.len() < 8 || &b[..4] != BIN_MAGIC {
+        return None;
+    }
+    let n = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
+    let head = b.get(8..8 + n)?;
+    Some((serde_json::from_slice(head).ok()?, &b[8 + n..]))
+}
+
+/// A file error a box maps to an errno: `"ENOENT: ~/x: no such file"`.
+pub fn fs_err(code: &str, msg: impl std::fmt::Display) -> String {
+    format!("{code}: {msg}")
+}
+
+/// The errno name a [`fs_err`] starts with (`EACCES`), else None.
+pub fn fs_errno(s: &str) -> Option<&str> {
+    let (code, _) = s.split_once(':')?;
+    (code.len() >= 3 && code.starts_with('E') && code.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then_some(code)
+}
+
+/// One entry as /mac sees it (`fs.lstat`, `fs.readdir`): the last
+/// component never followed, so a symlink is a symlink.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FsAttr {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// `dir`, `file`, `link`, `other`; `denied` when the policy hides it.
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mode: u32,
+    #[serde(default)]
+    pub mtime_ns: i64,
+    #[serde(default)]
+    pub ctime_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// What the computer lets boxes reach, resolved there (`fs.roots`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FsRoots {
+    #[serde(default)]
+    pub home: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub roots: Vec<FsRoot>,
+    /// Writes land only under these (empty: anywhere under a writable root).
+    #[serde(default)]
+    pub write_under: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FsRoot {
+    pub path: String,
+    #[serde(default)]
+    pub write: bool,
+    /// What it is in `ptxp link --status`: `files`, `temp`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
 /// What the user allowed boxes to do here (`~/.config/platinum/link.json`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -229,6 +363,15 @@ pub struct LinkPolicy {
     /// a box could poll for them. Each paste is announced here when on.
     pub paste: bool,
     pub exec: bool,
+    /// Roots boxes may only read, whatever `write` says (`$TMPDIR` is this
+    /// computer's per-user temp folder, where a screenshot dragged into a
+    /// terminal lives: `/var/folders/…/T/TemporaryItems/…`). Always
+    /// written, so an emptied list (`ptxp link --deny-temp`) stays empty.
+    pub read_only: Vec<String>,
+    /// Images on this computer's clipboard → a box (`xclip -t image/png -o`,
+    /// Claude Code's Ctrl+V). On by default: passwords and codes are text,
+    /// which stays behind `paste`. Each read is announced here.
+    pub paste_images: bool,
     /// Never read or written from a box, whatever `files` says: absolute
     /// paths or `~/…`. Onboarding and `ptxp move` add every repository
     /// secret they held back (`--skip-prod`, `--secrets`), so the link
@@ -240,7 +383,18 @@ pub struct LinkPolicy {
 
 impl Default for LinkPolicy {
     fn default() -> LinkPolicy {
-        LinkPolicy { files: Vec::new(), write: false, write_files: Vec::new(), open: true, clipboard: true, paste: false, exec: false, deny: Vec::new() }
+        LinkPolicy {
+            files: Vec::new(),
+            write: false,
+            write_files: Vec::new(),
+            open: true,
+            clipboard: true,
+            paste: false,
+            exec: false,
+            read_only: vec![TMPDIR_ROOT.to_string()],
+            paste_images: true,
+            deny: Vec::new(),
+        }
     }
 }
 

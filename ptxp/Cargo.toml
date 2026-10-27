@@ -52,6 +52,9 @@ libc = "0.2.186"
 getrandom = "0.3.4"
 # Upload blocks go deflated when they shrink (pure Rust, no C).
 miniz_oxide = "0.8.9"
+# /mac on a box (ptxp-link macfs): the FUSE protocol in pure Rust, no
+# libfuse (the musl build stays static); Linux only.
+fuser = { version = "0.18.0", default-features = false }
 # Tests: fixture HOMEs and repos.
 tempfile = "3.27.0"
 

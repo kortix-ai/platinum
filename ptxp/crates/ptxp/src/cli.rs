@@ -263,6 +263,9 @@ pub enum Command {
     /// (on a box) the held shell behind a window.
     #[command(hide = true)]
     Hold(HoldArgs),
+    /// (on a box, as root) mount /mac and hand it to the link agent.
+    #[command(hide = true)]
+    MacfsMount(MacfsMountArgs),
     /// (on a box) ~/.pt/context.md: this box, the others, the machine, the link.
     #[command(hide = true)]
     Context {
@@ -534,6 +537,19 @@ pub enum HookCmd {
     Status,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct MacfsMountArgs {
+    /// Where (/mac).
+    pub mountpoint: String,
+    /// The agent's socket the mounted device goes back over.
+    #[arg(long)]
+    pub send: String,
+    #[arg(long, default_value_t = 1000)]
+    pub uid: u32,
+    #[arg(long, default_value_t = 1000)]
+    pub gid: u32,
+}
+
 #[derive(Args, Debug)]
 pub struct LinkArgs {
     pub name: Option<String>,
@@ -557,6 +573,18 @@ pub struct LinkArgs {
     pub allow_paste: bool,
     #[arg(long)]
     pub deny_paste: bool,
+    /// Boxes may read this computer's temp folder ($TMPDIR, where a
+    /// screenshot dragged into a terminal lives), read-only. On by default.
+    #[arg(long)]
+    pub allow_temp: bool,
+    #[arg(long)]
+    pub deny_temp: bool,
+    /// Boxes may read an image on this computer's clipboard (Ctrl+V of a
+    /// screenshot in a coding agent); each read shows a notification. On by default.
+    #[arg(long)]
+    pub allow_paste_images: bool,
+    #[arg(long)]
+    pub deny_paste_images: bool,
     /// Stop the background link.
     #[arg(long)]
     pub stop: bool,
@@ -645,6 +673,35 @@ pub enum LocalCmd {
         #[arg(long)]
         ttl: Option<String>,
     },
+    /// Your computer's files at /mac (and /Users, /var/folders): status.
+    Fs {
+        #[command(subcommand)]
+        action: Option<LocalFsCmd>,
+    },
+    /// (box setup's xclip) your computer's clipboard: text, image/png, TARGETS.
+    #[command(hide = true)]
+    Xclip {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// (box setup's wl-paste)
+    #[command(hide = true, name = "wl-paste")]
+    WlPaste {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// (box setup's wl-copy)
+    #[command(hide = true, name = "wl-copy")]
+    WlCopy {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum LocalFsCmd {
+    /// Mounted or not, what your computer shares, operations and bytes.
+    Status,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -803,7 +860,7 @@ impl Command {
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
     pub fn needs_auth(&self) -> bool {
-        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. })
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. })
     }
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
@@ -852,6 +909,7 @@ impl Command {
             Command::Update => "cmd.update",
             Command::Agent => "cmd.agent",
             Command::Hold(_) => "cmd.hold",
+            Command::MacfsMount(_) => "cmd.macfs_mount",
             Command::Work { .. } => "cmd.work",
             Command::UiDemo => "cmd.ui_demo",
             Command::Context { .. } => "cmd.context",

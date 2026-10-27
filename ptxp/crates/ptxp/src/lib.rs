@@ -45,6 +45,10 @@ pub fn main() -> i32 {
         image::ensure_box_services();
         return ptxp_term::hold::main(h.action());
     }
+    // Root, through sudo, from the link agent: mount /mac, hand it back, exit.
+    if let Some(cli::Command::MacfsMount(m)) = &cli.command {
+        return macfs_mount(m);
+    }
     let g = &cli.global;
     if g.plain || g.output == output::Output::Json {
         let mut c = ptxp_ui::Caps::plain();
@@ -170,6 +174,23 @@ pub fn ship_later() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn macfs_mount(m: &cli::MacfsMountArgs) -> i32 {
+    match ptxp_link::macfs::mount::helper(&m.mountpoint, &m.send, m.uid, m.gid) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("ptxp macfs-mount: {e:#}");
+            1
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn macfs_mount(_: &cli::MacfsMountArgs) -> i32 {
+    eprintln!("ptxp macfs-mount: /mac is mounted on a box (Linux) only");
+    2
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -200,3 +221,4 @@ mod tests {
         assert_eq!(crate::report_error(&anyhow::anyhow!("boom")), 1);
     }
 }
+

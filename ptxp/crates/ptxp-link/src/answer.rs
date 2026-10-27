@@ -4,7 +4,8 @@
 //! pop a notification): `PT_LINK_OPEN_CMD` runs as `sh -c '<cmd> "$@"' sh URL`;
 //! `PT_LINK_CLIPBOARD_CMD` as `<cmd> copy` (text on stdin) and `<cmd> paste`
 //! (text on stdout); `PT_LINK_NOTIFY_CMD` as `<cmd> TITLE BODY`.
-use super::policy::allowed_path;
+use super::policy::{allowed_entry, allowed_path};
+use super::protocol::{fs_err, FsAttr, FsRoot, FsRoots};
 use super::{LinkError, LinkPolicy, Op, Request};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -52,6 +53,301 @@ fn mtime_ms(md: &std::fs::Metadata) -> f64 {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+/// The largest `fs.pread` answer (one binary frame).
+pub const MAX_PREAD: usize = 4 << 20;
+
+/// [`answer`], and the bytes that go back as a binary frame (`fs.pread`,
+/// `clipboard.read` of an image) instead of base64 in the JSON.
+pub async fn answer_full(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &Path) -> Result<(Value, Option<Vec<u8>>), String> {
+    let a = &req.args;
+    let path = || arg(a, "path").unwrap_or("").to_string();
+    match req.op {
+        Op::FsRoots => {
+            let roots = super::policy::roots(policy, home)
+                .into_iter()
+                .map(|r| FsRoot { path: r.path.to_string_lossy().into_owned(), write: r.write, why: if r.from == super::protocol::TMPDIR_ROOT { "temp".into() } else { "files".into() } })
+                .collect();
+            let under = if policy.write { super::policy::write_under(policy, home).into_iter().map(|p| p.to_string_lossy().into_owned()).collect() } else { Vec::new() };
+            let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+            let r = FsRoots { home: home.to_string_lossy().into_owned(), user: std::env::var("USER").unwrap_or_default(), roots, write_under: under };
+            Ok((serde_json::to_value(r).unwrap_or_default(), None))
+        }
+        Op::FsLstat => {
+            let p = path();
+            let real = allowed_entry(policy, &p, false, home).map_err(|e| denied_fs(&p, e))?;
+            let md = std::fs::symlink_metadata(&real).map_err(|e| errno_err(&p, e))?;
+            Ok((serde_json::to_value(fs_attr(&real, &md, String::new())).unwrap_or_default(), None))
+        }
+        Op::FsReaddir => {
+            let p = path();
+            let real = allowed_path(policy, &p, false, home).map_err(|e| denied_fs(&p, e))?;
+            let (policy, home) = (policy.clone(), home.to_path_buf());
+            let v = blocking(move || {
+                let mut out = Vec::new();
+                for e in std::fs::read_dir(&real).map_err(|e| errno_err(&p, e))? {
+                    let Ok(e) = e else { continue };
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let full = real.join(&name);
+                    // Listed by name only: what a box may never read keeps its size and times here.
+                    if super::policy::hidden(&policy, &full, &home) {
+                        out.push(FsAttr { name, kind: "denied".into(), ..FsAttr::default() });
+                        continue;
+                    }
+                    let Ok(md) = std::fs::symlink_metadata(&full) else { continue };
+                    out.push(fs_attr(&full, &md, name));
+                }
+                Ok(json!({ "entries": out }))
+            })
+            .await?;
+            Ok((v, None))
+        }
+        Op::FsPread => {
+            let p = path();
+            let real = allowed_path(policy, &p, false, home).map_err(|e| denied_fs(&p, e))?;
+            let off = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let len = (a.get("len").and_then(Value::as_u64).unwrap_or(MAX_PREAD as u64) as usize).min(MAX_PREAD);
+            blocking(move || {
+                use std::os::unix::fs::FileExt;
+                let f = std::fs::File::open(&real).map_err(|e| errno_err(&p, e))?;
+                let md = f.metadata().map_err(|e| errno_err(&p, e))?;
+                if md.is_dir() {
+                    return Err(fs_err("EISDIR", format!("{p} is a directory")));
+                }
+                let n = len.min(md.len().saturating_sub(off) as usize);
+                let mut buf = vec![0u8; n];
+                let mut got = 0;
+                while got < n {
+                    match f.read_at(&mut buf[got..], off + got as u64) {
+                        Ok(0) => break,
+                        Ok(k) => got += k,
+                        Err(e) => return Err(errno_err(&p, e)),
+                    }
+                }
+                buf.truncate(got);
+                Ok((json!({ "size": md.len(), "mtime_ns": mtime_ns(&md) }), Some(buf)))
+            })
+            .await
+        }
+        Op::FsUnlink | Op::FsRmdir => {
+            let p = path();
+            let real = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
+            let r = if req.op == Op::FsUnlink { std::fs::remove_file(&real) } else { std::fs::remove_dir(&real) };
+            r.map_err(|e| errno_err(&p, e))?;
+            Ok((json!({}), None))
+        }
+        Op::FsRename => {
+            let (p, to) = (path(), arg(a, "to").unwrap_or("").to_string());
+            let from = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
+            let dst = allowed_entry(policy, &to, true, home).map_err(|e| denied_fs(&to, e))?;
+            std::fs::rename(&from, &dst).map_err(|e| errno_err(&p, e))?;
+            Ok((json!({}), None))
+        }
+        Op::FsTruncate => {
+            let p = path();
+            let real = allowed_path(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
+            let size = a.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let f = std::fs::OpenOptions::new().write(true).open(&real).map_err(|e| errno_err(&p, e))?;
+            f.set_len(size).map_err(|e| errno_err(&p, e))?;
+            Ok((json!({}), None))
+        }
+        Op::FsMkdir if a.get("exclusive").and_then(Value::as_bool) == Some(true) => {
+            use std::os::unix::fs::DirBuilderExt;
+            let p = path();
+            let real = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
+            let mode = a.get("mode").and_then(Value::as_u64).unwrap_or(0o755) as u32 & 0o777;
+            std::fs::DirBuilder::new().mode(mode).create(&real).map_err(|e| errno_err(&p, e))?;
+            Ok((json!({ "path": real }), None))
+        }
+        Op::ClipboardRead => clipboard_read(policy, arg(a, "target").unwrap_or("text")).await,
+        _ => answer(policy, req, ports, home).await.map(|v| (v, None)),
+    }
+}
+
+/// The policy refusal as `EACCES: …` (a box shows it as permission denied).
+fn denied_fs(p: &str, e: LinkError) -> String {
+    match e {
+        LinkError::Denied(m) => fs_err("EACCES", m),
+        LinkError::Io(e) => errno_err(p, e),
+    }
+}
+
+/// An io error as `ENAME: path: message`.
+pub(crate) fn errno_err(p: &str, e: std::io::Error) -> String {
+    fs_err(errno_name(&e), io_err(p, e))
+}
+
+/// The errno name a box maps back (Linux and macOS numbers differ, names do not).
+pub fn errno_name(e: &std::io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => "ENOENT",
+        Some(libc::EACCES) => "EACCES",
+        Some(libc::EPERM) => "EPERM",
+        Some(libc::EEXIST) => "EEXIST",
+        Some(libc::ENOTDIR) => "ENOTDIR",
+        Some(libc::EISDIR) => "EISDIR",
+        Some(libc::ENOTEMPTY) => "ENOTEMPTY",
+        Some(libc::EXDEV) => "EXDEV",
+        Some(libc::EINVAL) => "EINVAL",
+        Some(libc::ENAMETOOLONG) => "ENAMETOOLONG",
+        Some(libc::ELOOP) => "ELOOP",
+        Some(libc::ENOSPC) => "ENOSPC",
+        Some(libc::EROFS) => "EROFS",
+        Some(libc::EBUSY) => "EBUSY",
+        _ => match e.kind() {
+            std::io::ErrorKind::NotFound => "ENOENT",
+            std::io::ErrorKind::PermissionDenied => "EACCES",
+            std::io::ErrorKind::AlreadyExists => "EEXIST",
+            _ => "EIO",
+        },
+    }
+}
+
+fn mtime_ns(md: &std::fs::Metadata) -> i64 {
+    md.mtime().saturating_mul(1_000_000_000).saturating_add(md.mtime_nsec())
+}
+
+fn fs_attr(real: &Path, md: &std::fs::Metadata, name: String) -> FsAttr {
+    let ft = md.file_type();
+    let kind = if ft.is_dir() {
+        "dir"
+    } else if ft.is_file() {
+        "file"
+    } else if ft.is_symlink() {
+        "link"
+    } else {
+        "other"
+    };
+    let target = ft.is_symlink().then(|| std::fs::read_link(real).ok().map(|t| t.to_string_lossy().into_owned())).flatten();
+    FsAttr {
+        name,
+        kind: kind.into(),
+        size: md.len(),
+        mode: md.mode() & 0o7777,
+        mtime_ns: mtime_ns(md),
+        ctime_ns: md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()),
+        target,
+    }
+}
+
+/// This computer's clipboard by type. Text is `paste` (passwords, codes);
+/// an image is `paste_images` (on by default); both are announced here.
+async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Option<Vec<u8>>), String> {
+    let t = target.to_ascii_lowercase();
+    match t.as_str() {
+        "targets" => {
+            let have = clipboard_types().await?;
+            let mut targets = Vec::new();
+            if policy.paste_images && have.image {
+                targets.push("image/png");
+            }
+            if policy.paste && have.text {
+                targets.extend(["UTF8_STRING", "STRING", "TEXT", "text/plain", "text/plain;charset=utf-8"]);
+            }
+            Ok((json!({ "targets": targets, "image": have.image, "text": have.text }), None))
+        }
+        "image/png" | "image" => {
+            if !policy.paste_images {
+                return Err("boxes may not read images from this computer's clipboard (ptxp link --allow-paste-images)".into());
+            }
+            let png = clipboard_png().await?;
+            let Some(png) = png.filter(|b| !b.is_empty()) else { return Err("no image on this computer's clipboard".into()) };
+            notify("Platinum", &format!("a box read an image from your clipboard ({})", ptxp_ui::fmt_bytes(png.len() as u64)));
+            Ok((json!({ "type": "image/png", "size": png.len() }), Some(png)))
+        }
+        _ if t.starts_with("text") || matches!(t.as_str(), "utf8_string" | "string" | "compound_text") => {
+            if !policy.paste {
+                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+            }
+            let text = clipboard_paste().await?;
+            notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
+            Ok((json!({ "text": text }), None))
+        }
+        _ => Err(format!("target {target} not available")),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClipTypes {
+    pub image: bool,
+    pub text: bool,
+}
+
+/// Uniform type identifiers (macOS) or MIME types (the hook, X11) → what kinds are there.
+pub(crate) fn clip_types(types: &[String]) -> ClipTypes {
+    let mut c = ClipTypes::default();
+    for t in types {
+        let t = t.to_ascii_lowercase();
+        if t == "public.png" || t == "public.tiff" || t == "public.jpeg" || t.starts_with("image/") || t.contains("pngf") || t.contains("tiff") {
+            c.image = true;
+        }
+        if t.contains("plain-text") || t.contains("utf8") || t == "nsstringpboardtype" || t.starts_with("text/") || t == "string" || t == "utf8_string" {
+            c.text = true;
+        }
+    }
+    c
+}
+
+/// The pasteboard the JXA reads: `PT_LINK_PASTEBOARD` names a private one
+/// (tests), else the general clipboard.
+fn pasteboard() -> String {
+    std::env::var("PT_LINK_PASTEBOARD").unwrap_or_default()
+}
+
+const JXA_TYPES: &str = "ObjC.import('AppKit');function run(a){var pb=a[0]?$.NSPasteboard.pasteboardWithName(a[0]):$.NSPasteboard.generalPasteboard;var t=pb.types;var o=[];if(!t.isNil())for(var i=0;i<t.count;i++)o.push(ObjC.unwrap(t.objectAtIndex(i)));return JSON.stringify(o);}";
+/// PNG as base64 (a TIFF-only clipboard, as some apps leave it, converted).
+const JXA_PNG: &str = "ObjC.import('AppKit');function run(a){var pb=a[0]?$.NSPasteboard.pasteboardWithName(a[0]):$.NSPasteboard.generalPasteboard;var d=pb.dataForType('public.png');if(d.isNil()){var t=pb.dataForType('public.tiff');if(t.isNil())return '';var r=$.NSBitmapImageRep.imageRepWithData(t);if(r.isNil())return '';d=r.representationUsingTypeProperties(4,$({}));if(d.isNil())return '';}return ObjC.unwrap(d.base64EncodedStringWithOptions(0));}";
+
+async fn jxa_on(script: &str, board: &str) -> Result<String, String> {
+    let out = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", script, "--", board])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(10), out).await.map_err(|_| "clipboard: osascript did not answer".to_string())?.map_err(|e| format!("clipboard: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("clipboard: osascript exited {}", exit_code(&out.status)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+async fn clipboard_types() -> Result<ClipTypes, String> {
+    if let Some(h) = hook("PT_LINK_CLIPBOARD_CMD") {
+        let out = Command::new("/bin/sh").arg("-c").arg(format!("{h} \"$@\"")).arg("sh").arg("targets").stdin(Stdio::null()).output().await.map_err(|e| format!("clipboard: {e}"))?;
+        let types: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        return Ok(clip_types(&types));
+    }
+    if !cfg!(target_os = "macos") {
+        return Ok(ClipTypes::default());
+    }
+    types_on(&pasteboard()).await
+}
+
+async fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
+    if let Some(h) = hook("PT_LINK_CLIPBOARD_CMD") {
+        let out = Command::new("/bin/sh").arg("-c").arg(format!("{h} \"$@\"")).arg("sh").arg("paste-image").stdin(Stdio::null()).output().await.map_err(|e| format!("clipboard: {e}"))?;
+        return Ok(out.status.success().then_some(out.stdout));
+    }
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    png_on(&pasteboard()).await
+}
+
+/// The PNG on pasteboard `board` ("" = the general clipboard), via JXA.
+pub(crate) async fn png_on(board: &str) -> Result<Option<Vec<u8>>, String> {
+    let b64 = jxa_on(JXA_PNG, board).await?;
+    if b64.is_empty() {
+        return Ok(None);
+    }
+    B64.decode(b64.as_bytes()).map(Some).map_err(|_| "clipboard: the image did not decode".to_string())
+}
+
+/// What pasteboard `board` holds, via JXA.
+pub(crate) async fn types_on(board: &str) -> Result<ClipTypes, String> {
+    let types: Vec<String> = serde_json::from_str(&jxa_on(JXA_TYPES, board).await?).unwrap_or_default();
+    Ok(clip_types(&types))
 }
 
 /// The result of `req` under `policy`, or the error text sent back.
@@ -239,6 +535,10 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
         Op::Notify => {
             notify(arg(a, "title").unwrap_or("Platinum"), arg(a, "body").unwrap_or(""));
             Ok(json!({}))
+        }
+        // Answered by [`answer_full`] (they may carry bytes) or by the box's agent.
+        Op::FsRoots | Op::FsLstat | Op::FsReaddir | Op::FsPread | Op::FsUnlink | Op::FsRmdir | Op::FsRename | Op::FsTruncate | Op::ClipboardRead | Op::MacfsStatus => {
+            Err("this request goes through answer_full".into())
         }
         // The daemon answers it before this (the autopilot holds the budget).
         Op::Scale => Err("this computer cannot scale for a box here: update ptxp there".into()),

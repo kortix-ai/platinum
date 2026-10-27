@@ -612,7 +612,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
                 }
                 tokio::spawn(crate::skill_box::keep_home_current(home));
             }
-            ptxp_link::agent::run_with(Some(crate::context::opts())).await?;
+            ptxp_link::agent::run_full(Some(crate::context::opts()), ptxp_metrics::api::api_recorder()).await?;
             Ok(0)
         }
         _ => unreachable!("local commands run without the runtime"),
@@ -1682,7 +1682,17 @@ async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<
 // ── link ─────────────────────────────────────────────────────────────────────
 
 async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
-    let changes = a.allow_files.is_some() || a.allow_write || a.deny_write || a.allow_exec || a.deny_exec || a.allow_paste || a.deny_paste;
+    let changes = a.allow_files.is_some()
+        || a.allow_write
+        || a.deny_write
+        || a.allow_exec
+        || a.deny_exec
+        || a.allow_paste
+        || a.deny_paste
+        || a.allow_temp
+        || a.deny_temp
+        || a.allow_paste_images
+        || a.deny_paste_images;
     if changes {
         let mut p = ptxp_link::policy::read();
         if let Some(f) = &a.allow_files {
@@ -1706,6 +1716,19 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         }
         if a.deny_paste {
             p.paste = false;
+        }
+        let temp = ptxp_link::protocol::TMPDIR_ROOT.to_string();
+        if a.allow_temp && !p.read_only.contains(&temp) {
+            p.read_only.push(temp.clone());
+        }
+        if a.deny_temp {
+            p.read_only.retain(|r| *r != temp);
+        }
+        if a.allow_paste_images {
+            p.paste_images = true;
+        }
+        if a.deny_paste_images {
+            p.paste_images = false;
         }
         ptxp_link::policy::write(&p)?;
     }
@@ -1748,14 +1771,34 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
             json(&v)?;
         } else {
             let p = ptxp_link::policy::read();
+            let home = ptxp_api::paths::home();
+            // Each read-only root as it resolves here (`$TMPDIR` → /var/folders/…/T).
+            let ro: Vec<String> = p
+                .read_only
+                .iter()
+                .map(|r| {
+                    let real = std::fs::canonicalize(ptxp_link::policy::expand_root(r, &home)).map(|x| x.display().to_string()).unwrap_or_else(|_| "missing".into());
+                    if r.starts_with('$') {
+                        format!("{r} = {real}")
+                    } else {
+                        real
+                    }
+                })
+                .collect();
+            let write = match (p.write, p.write_files.is_empty()) {
+                (false, _) => "false".to_string(),
+                (true, true) => "true (anywhere under files)".to_string(),
+                (true, false) => format!("true (only {})", p.write_files.join(", ")),
+            };
             out(&format!(
-                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {}\nopen       {}\nclipboard  {}\npaste      {}\nexec       {}\nheld back  {}\n",
+                "box        {name}\nrunning    {}\nfiles      {}\nwrite      {write}\nread-only  {} (on a box: /mac, the same paths as here)\nopen       {}\nclipboard  {}\npaste      {}\nimages     {} (clipboard images, xclip/wl-paste on a box)\nexec       {}\nheld back  {}\n",
                 ptxp_link::daemon::running(&name),
                 if p.files.is_empty() { "none".into() } else { p.files.join(", ") },
-                p.write,
+                if ro.is_empty() { "none".to_string() } else { ro.join(", ") },
                 p.open,
                 p.clipboard,
                 p.paste,
+                p.paste_images,
                 p.exec,
                 if p.deny.is_empty() { "none".to_string() } else { format!("{} (never read by a box)", onboard::plural(p.deny.len() as u64, "file")) }
             ))?;
@@ -1836,8 +1879,96 @@ async fn local(g: &Global, a: LocalCmd) -> anyhow::Result<i32> {
             eprint!("{}", r.stderr);
             return Ok(r.code);
         }
+        LocalCmd::Fs { .. } => {
+            let v = l::fs_status().await?;
+            if j {
+                json(&v)?;
+            } else {
+                out(&fs_status_text(&v))?;
+            }
+        }
+        LocalCmd::Xclip { args } => return shim_out(ptxp_link::shims::xclip(&shim_args(args)).await),
+        LocalCmd::WlPaste { args } => return shim_out(ptxp_link::shims::wl_paste(&shim_args(args)).await),
+        LocalCmd::WlCopy { args } => return shim_out(ptxp_link::shims::wl_copy(&shim_args(args)).await),
     }
     Ok(0)
+}
+
+/// The shim's own arguments (box setup's scripts pass `--` first).
+fn shim_args(mut a: Vec<String>) -> Vec<String> {
+    if a.first().is_some_and(|x| x == "--") {
+        a.remove(0);
+    }
+    a
+}
+
+/// Bytes as they are (an image), the tool's own error text, its exit code.
+fn shim_out(o: ptxp_link::shims::Out) -> anyhow::Result<i32> {
+    use std::io::Write;
+    let mut so = std::io::stdout().lock();
+    so.write_all(&o.stdout)?;
+    so.flush()?;
+    eprint!("{}", o.stderr);
+    Ok(o.code)
+}
+
+/// `ptxp local fs status` for a person.
+fn fs_status_text(v: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let mounted = v["mounted"].as_bool().unwrap_or(false);
+    let connected = v["connected"].as_bool().unwrap_or(false);
+    let _ = writeln!(
+        s,
+        "/mac       {} · your computer {}",
+        if mounted { "mounted" } else { "not mounted" },
+        if connected { "connected" } else { "not connected (reads answer EIO until it links)" }
+    );
+    if let Some(why) = v["why"].as_str() {
+        let _ = writeln!(s, "           {why}");
+    }
+    if let Some(roots) = v["shared"]["roots"].as_array() {
+        for (i, r) in roots.iter().enumerate() {
+            let p = r["path"].as_str().unwrap_or("?");
+            let under: Vec<&str> = r["write_under"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let how = if r["write"].as_bool() == Some(true) {
+                "read/write".to_string()
+            } else if !under.is_empty() {
+                format!("read, write to {}", under.join(", "))
+            } else {
+                "read-only".to_string()
+            };
+            let _ = writeln!(s, "{}{p} ({how})", if i == 0 { "shares     " } else { "           " });
+        }
+    }
+    if let Some(home) = v["shared"]["home"].as_str().filter(|h| !h.is_empty()) {
+        let _ = writeln!(s, "paths      {home} → /mac{home} (also /mac/home); /var/folders → /mac/private/var/folders");
+    }
+    if let Some(ops) = v["ops"].as_object().filter(|o| !o.is_empty()) {
+        let parts: Vec<String> = ops
+            .iter()
+            .map(|(k, o)| {
+                let errs = o["errors"].as_u64().unwrap_or(0);
+                format!("{k} {} (p50 {:.1} ms{})", o["n"].as_u64().unwrap_or(0), o["p50_ms"].as_f64().unwrap_or(0.0), if errs > 0 { format!(", {errs} failed") } else { String::new() })
+            })
+            .collect();
+        let _ = writeln!(s, "ops        {}", parts.join(" · "));
+    }
+    let b = |k: &str| ptxp_ui::fmt_bytes(v[k].as_u64().unwrap_or(0));
+    let _ = writeln!(
+        s,
+        "bytes      {} from the computer · {} served · {} written · cache {} ({} hits, {} misses)",
+        b("bytes_read"),
+        b("bytes_served"),
+        b("bytes_written"),
+        ptxp_ui::fmt_bytes(v["cache"]["bytes"].as_u64().unwrap_or(0)),
+        v["cache"]["hits"].as_u64().unwrap_or(0),
+        v["cache"]["misses"].as_u64().unwrap_or(0)
+    );
+    if let Some(e) = v["last_error"].as_str() {
+        let _ = writeln!(s, "last error {e}");
+    }
+    s
 }
 
 /// `3000, 5173` from the link's port list (numbers, or a box→local map).

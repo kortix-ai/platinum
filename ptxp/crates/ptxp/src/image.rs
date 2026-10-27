@@ -162,6 +162,16 @@ PTXP_B64
 chmod 755 /usr/local/bin/pt-postgres
 printf '#!/bin/sh\nexec {bin} local copy\n' > /usr/local/bin/pbcopy && chmod 755 /usr/local/bin/pbcopy
 printf '#!/bin/sh\nexec {bin} local paste\n' > /usr/local/bin/pbpaste && chmod 755 /usr/local/bin/pbpaste
+# Coding agents read a pasted image with xclip / wl-paste: the computer's clipboard.
+for t in xclip wl-paste wl-copy; do printf '#!/bin/sh\nexec {bin} local %s -- "$@"\n' "$t" > /usr/local/bin/$t && chmod 755 /usr/local/bin/$t; done
+# The computer's files at /mac (the link agent mounts them as dev, through
+# sudo), and its paths as they are: a screenshot dragged into a terminal is
+# /var/folders/…/T/TemporaryItems/…; a repo is /Users/<user>/…. Only where
+# the box has nothing of its own; /tmp stays the box's.
+grep -q ' /mac ' /proc/self/mountinfo 2>/dev/null || install -d -o dev -g dev -m 755 /mac
+[ -e /Users ] || [ -L /Users ] || ln -s /mac/Users /Users
+[ -e /var/folders ] || [ -L /var/folders ] || ln -s /mac/private/var/folders /var/folders
+if [ ! -e /private/var/folders ] && [ ! -L /private/var/folders ]; then install -d -m 755 /private/var && ln -s /mac/private/var/folders /private/var/folders; fi
 # File watchers of big monorepos (dev servers, tsc --watch) on top of each other.
 printf 'fs.inotify.max_user_watches = 1048576\nfs.inotify.max_user_instances = 8192\n' > /etc/sysctl.d/61-ptxp-inotify.conf
 sysctl -q -p /etc/sysctl.d/61-ptxp-inotify.conf 2>/dev/null || true
@@ -703,6 +713,26 @@ mod tests {
         // /opt/pt leads PATH, ~/.local/bin trails it.
         let path = SETUP_SH.lines().find(|l| l.starts_with("export PATH=\"$PT/bin")).unwrap();
         assert!(path.trim_end_matches('"').ends_with(":$HOME/.local/bin"));
+    }
+
+    /// The computer's paths and clipboard on a box: /mac, the links into it
+    /// (only where the box has nothing), the clipboard shims; /tmp untouched.
+    #[test]
+    fn setup_maps_the_computers_paths_and_clipboard() {
+        let b = bootstrap_script();
+        for want in [
+            "install -d -o dev -g dev -m 755 /mac",
+            "[ -e /Users ] || [ -L /Users ] || ln -s /mac/Users /Users",
+            "ln -s /mac/private/var/folders /var/folders",
+            "ln -s /mac/private/var/folders /private/var/folders",
+            "for t in xclip wl-paste wl-copy",
+            "local %s -- \"$@\"",
+        ] {
+            assert!(b.contains(want), "box setup lacks {want}");
+        }
+        assert!(!b.contains("ln -s /mac/private/tmp") && !b.contains("/tmp /mac"), "/tmp stays the box's");
+        // The same links the mount helper re-creates.
+        assert!(ptxp_link::macfs::MOUNTPOINT == "/mac");
     }
 
     /// pt-postgres refuses what it must not run, and never shows the password.

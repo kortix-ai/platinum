@@ -499,6 +499,8 @@ pub fn default_link() -> LinkPolicy {
         clipboard: true,
         paste: false,
         exec: false,
+        read_only: vec![ptxp_link::protocol::TMPDIR_ROOT.into()],
+        paste_images: true,
         deny: Vec::new(),
     }
 }

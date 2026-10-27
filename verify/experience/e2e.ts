@@ -7,6 +7,7 @@
 // asserts through the Platinum API with the operator's own login.
 //
 //   bun verify/experience/e2e.ts [--only R2,R9] [--keep] [--dry-run] [--skip-bench]
+//   (R30, /mac: --only R30 onboards, links, then checks the computer's files on the box)
 //                                [--id <id>] [--repo-url <git url>] [--out reports/experience]
 //   PTXP_BIN=ptxp/target/release/ptxp (default)   PTXP_LINUX_BIN_DIR=ptxp/dist (default when present)
 //
@@ -2157,6 +2158,127 @@ function report(): void {
   process.stdout.write(`E2E passed=${p} failed=${f}\n`);
 }
 
+// ── R30: the computer's files on the box, as the computer names them ────────
+
+/** A small valid PNG (4x4 red), different per call. */
+function pngBytes(tag: string): Buffer {
+  const crc = (b: Buffer) => { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return ~c >>> 0; };
+  const chunk = (t: string, d: Buffer) => { const len = Buffer.alloc(4); len.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([len, td, c]); };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(4, 0); ihdr.writeUInt32BE(4, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const raw = Buffer.concat(Array.from({ length: 4 }, () => Buffer.from([0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0])));
+  const { deflateSync } = require('node:zlib');
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('tEXt', Buffer.from(`ptxp\0${tag}`)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+async function r30MacFs(): Promise<void> {
+  const fx = FIX!;
+  const b = await mustBox(BOX);
+  const tmp = join(dirname(fx.home), 'tmp'); // the binary's $TMPDIR (childEnv)
+  // The computer's files, at the paths the user would paste: a screenshot in
+  // the temp folder's TemporaryItems (what dragging one into a terminal gives),
+  // a PNG on the Desktop, a 200 MB file.
+  const shotDir = join(tmp, 'TemporaryItems', `NSIRD_screencaptureui_${ID}`);
+  mkdirSync(shotDir, { recursive: true });
+  const shot = join(shotDir, 'Screenshot 2026-10-27 at 00.31.15.png');
+  const shotPng = pngBytes(`shot-${ID}`);
+  writeFileSync(shot, shotPng);
+  const desk = join(fx.home, 'Desktop', `e2e-${ID}.png`);
+  mkdirSync(dirname(desk), { recursive: true });
+  const deskPng = pngBytes(`desk-${ID}`);
+  writeFileSync(desk, deskPng);
+  const big = join(fx.home, 'linkfiles', `big-${ID}.bin`);
+  const bigHash = createHash('sha256');
+  {
+    const fd = openSync(big, 'w');
+    for (let i = 0; i < 200; i++) { const c = randomBytes(1 << 20); bigHash.update(c); require('node:fs').writeSync(fd, c); }
+    closeSync(fd);
+  }
+  const bigSha = bigHash.digest('hex');
+  // The temp folder as macOS names it to the user (/var/folders/…) and as it resolves (/private/var/folders/…).
+  const real = (p: string) => require('node:fs').realpathSync(p) as string;
+  const asUser = (p: string) => real(p).replace(/^\/private\/var\//, '/var/');
+  const D = (script: string, ms = 60_000) => sh(b.id, dev(script), ms);
+
+  const up = await until(async () => {
+    const r = await D('ptxp local fs status -o json');
+    try { const j = JSON.parse(r.stdout); return j.mounted && j.connected; } catch { return false; }
+  }, 60_000, 1000);
+  const st = await D('ptxp local fs status');
+  if (!emit('R30', '/mac is mounted and the computer is connected', up !== null, up === null ? `${st.stdout.trim()} ${st.stderr.trim()}`.slice(0, 300) : st.stdout.trim().split('\n')[0])) return;
+  emit('R30', 'ptxp local fs status lists the temp folder read-only', /\(read-only\)/.test(st.stdout) && st.stdout.includes(real(tmp)), st.stdout.trim().slice(0, 400));
+
+  await check('R30', 'a screenshot path from the computer (/var/folders/…/T/TemporaryItems/…) reads on the box as-is', async () => {
+    const r = await D(`sha256sum ${q(asUser(shot))} | cut -c1-64; sha256sum ${q(real(shot))} | cut -c1-64`);
+    const [a1, a2] = r.stdout.trim().split('\n');
+    return { ok: a1 === sha(shotPng) && a2 === sha(shotPng), detail: r.code ? r.stderr.trim().slice(0, 200) : `${asUser(shot).slice(0, 60)}…` };
+  });
+  await check('R30', 'a PNG on the computer\'s Desktop: cat and sha256sum at its exact path', async () => {
+    const r = await D(`cat ${q(real(desk))} | sha256sum | cut -c1-64; file ${q(real(desk))} 2>/dev/null | cut -d: -f2`);
+    return { ok: r.stdout.trim().split('\n')[0] === sha(deskPng), detail: r.stdout.trim().split('\n')[1] ?? r.stderr.trim().slice(0, 200) };
+  });
+  await check('R30', '/mac/home is the computer\'s home; /tmp stays the box\'s', async () => {
+    const r = await D(`readlink /mac/home; ls /mac/home/linkfiles; test ! -L /tmp && echo tmp-local`);
+    return { ok: r.stdout.includes('hello.txt') && r.stdout.includes('tmp-local') && real(fx.home).endsWith(r.stdout.split('\n')[0].trim()), detail: r.stdout.trim().replace(/\n/g, ' | ').slice(0, 200) };
+  });
+  {
+    const t = performance.now();
+    const r = await shLong(b.id, dev(`sha256sum ${q(real(big))} | cut -c1-64`), 15 * 60_000);
+    const ms = performance.now() - t;
+    const ok = r.stdout.trim().split('\n').pop() === bigSha;
+    emit('R30', 'a 200 MB file streams through /mac byte-exact', ok, ok ? `${(200 / (ms / 1000)).toFixed(1)} MB/s` : r.stdout.trim().slice(-200), ms);
+    budget('/mac: 200 MB sequential read', ms, 'link speed', ok, `${(200 / (ms / 1000)).toFixed(1)} MB/s`);
+  }
+  await check('R30', 'a write under ~/Desktop lands on the computer', async () => {
+    const p = join(fx.home, 'Desktop', `e2e-w-${ID}.txt`);
+    const r = await D(`printf %s ${q(`from-box-${ID}`)} > ${q(real(dirname(p)) + '/' + `e2e-w-${ID}.txt`)} && echo wrote`);
+    const t = await until(async () => existsSync(p) && readFileSync(p, 'utf8') === `from-box-${ID}`, 5000, 100);
+    return { ok: r.stdout.includes('wrote') && t !== null, detail: r.code ? r.stderr.trim().slice(0, 200) : '' };
+  });
+  await check('R30', 'a write elsewhere in ~, in the temp folder or outside every root is refused', async () => {
+    const no1 = `${real(join(fx.home, 'linkfiles'))}/e2e-no-${ID}.txt`;
+    const no2 = `${real(tmp)}/e2e-no-${ID}.txt`;
+    const r = await D(`for f in ${q(no1)} ${q(no2)}; do printf x > "$f" 2>&1 || echo "refused: $f"; done; cat /Users/nobody-${ID}/x 2>&1; true`);
+    const refused = (r.stdout.match(/refused:/g) ?? []).length;
+    const ok = refused === 2 && /Permission denied/.test(r.stdout) && !existsSync(no1) && !existsSync(no2);
+    return { ok, detail: r.stdout.trim().replace(/\n/g, ' | ').slice(0, 300) };
+  });
+  await check('R30', 'xclip / wl-paste on the box: the computer\'s clipboard image, as Claude Code asks for it', async () => {
+    const img = pngBytes(`clip-${ID}`);
+    writeFileSync(join(fx.logs, 'clip-image'), img);
+    writeFileSync(join(fx.logs, 'clip-targets'), 'public.png\npublic.tiff\n');
+    const r = await D([
+      'xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -E "image/(png|jpeg|jpg|gif|webp|bmp)"',
+      'xclip -selection clipboard -t image/png -o | sha256sum | cut -c1-64',
+      'wl-paste -l | grep -c image/png',
+      'wl-paste --type image/png | sha256sum | cut -c1-64',
+    ].join('; '));
+    const lines = r.stdout.trim().split('\n');
+    const told = await until(async () => { try { return readFileSync(join(fx.logs, 'notify.log'), 'utf8').includes('read an image from your clipboard'); } catch { return false; } }, 3000);
+    return { ok: lines[0] === 'image/png' && lines[1] === sha(img) && lines[2] === '1' && lines[3] === sha(img) && told !== null, detail: { lines, notified: told !== null, err: r.stderr.trim().slice(0, 120) } };
+  });
+  await check('R30', 'the box\'s context tells agents the computer\'s paths work as-is', async () => {
+    const r = await D(`grep -c "paths from the user's computer work here as-is" /run/pt/context.md`);
+    return { ok: r.stdout.trim() === '1', detail: r.stdout.trim() || r.stderr.trim().slice(0, 120) };
+  });
+  // The link goes away: reads fail fast with EIO, never hang (no D-state left behind).
+  await ptxp(['link', BOX, '--stop'], { token: null });
+  if (daemon && daemon.exitCode === null) { daemon.kill('SIGKILL'); await sleep(300); }
+  await sleep(2000);
+  await check('R30', 'link killed: a read fails fast with EIO, nothing hangs', async () => {
+    const r = await D(`s=$(date +%s%N); timeout 60 cat ${q(real(desk))} > /dev/null 2> /tmp/e2e-eio-${ID}; rc=$?; e=$(date +%s%N); echo "rc=$rc ms=$(( (e - s) / 1000000 ))"; cat /tmp/e2e-eio-${ID}; ps -eo stat,cmd | grep -c "^D.* cat " || true`, 90_000);
+    const m = /rc=(\d+) ms=(\d+)/.exec(r.stdout);
+    const rc = Number(m?.[1] ?? -1), ms = Number(m?.[2] ?? -1);
+    return { ok: rc !== 0 && rc !== 124 && ms >= 0 && ms < 25_000 && /Input\/output error/.test(r.stdout), detail: r.stdout.trim().replace(/\n/g, ' | ').slice(0, 200), ms };
+  });
+  await restartLink();
+  const back = await until(async () => {
+    const r = await D('ptxp local fs status -o json');
+    try { return JSON.parse(r.stdout).connected === true; } catch { return false; }
+  }, 90_000, 1000);
+  emit('R30', 'the link back: /mac answers again', back !== null && (await D(`cat ${q(real(desk))} | sha256sum | cut -c1-64`)).stdout.trim() === sha(deskPng), back === null ? 'not reconnected in 90 s' : '');
+  for (const f of [big, desk]) { try { rmSync(f); } catch {} }
+}
+
 // ── main ─────────────────────────────────────────────────────────────────────
 
 let finished = false;
@@ -2207,7 +2329,7 @@ async function main(): Promise<void> {
   if (!ready || !(await setupLive())) return;
   if (want('R28')) await r28Usage();
 
-  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16', 'R23', 'R24', 'R25', 'R26', 'R28', 'R29'];
+  const boxReqs = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R18', 'R19', 'R16', 'R23', 'R24', 'R25', 'R26', 'R28', 'R29', 'R30'];
   if (!boxReqs.some(want)) return;
   await r1Onboard();
   if (!onboarded) { for (const r of boxReqs.slice(1)) emit(r, 'blocked', false, 'onboarding failed'); return; }
@@ -2225,9 +2347,10 @@ async function main(): Promise<void> {
   await phase(['R6', 'R19'], r6Packages);
   await phase(['R19'], r19SecondSave);
   await phase(['R8'], r8Attach);
-  await phase(['R9', 'R10', 'R18'], r9Ports);
+  await phase(['R9', 'R10', 'R18', 'R30'], r9Ports);
   await phase(['R9'], r9Visible);
   await phase(['R10', 'R23'], r10Local);
+  await phase(['R30'], r30MacFs);
   await phase(['R29'], r29Verify);
   await phase(['R4'], r4FreshGuard);
   await phase(['R25'], r25SkillBox);
