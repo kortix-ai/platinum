@@ -760,7 +760,7 @@ const CreateRequest: JSON = {
     pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
     cpu: { type: 'integer', minimum: 1, maximum: 16 },
-    ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+    ram_mb: { type: 'integer', minimum: 128, maximum: 65536, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume).' },
     disk_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume).' },
     gpus: { type: 'integer', minimum: 0, maximum: 8 },
     env: { type: 'object', additionalProperties: { type: 'string' } },

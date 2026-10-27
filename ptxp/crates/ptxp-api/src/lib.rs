@@ -77,11 +77,21 @@ pub mod spec {
         pub ram_mb: u32,
         pub disk_gb: u32,
     }
-    pub const DEFAULT_SIZE: Size = Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
+    /// A new box when the plan does not say otherwise: a workstation, not a
+    /// sandbox (16 vCPU, 64 GB, a 500 GB disk). Its disk is a root volume:
+    /// thin, billed by the bytes it stores, and it grows live past this.
+    pub const DEFAULT_SIZE: Size = Size { cpu: 16, ram_mb: 65536, disk_gb: 500 };
+    /// What a create falls back to when the plan refuses a bigger box: fits
+    /// every paid tier.
+    pub const FALLBACK_SIZE: Size = Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
+    /// The box template's own minimum disk (its build; a box may be bigger).
+    pub const TEMPLATE_DISK_GB: u32 = 40;
 
+    /// The small box (benchmarks, tests): [`FALLBACK_SIZE`]. A new box of
+    /// the user's is [`DEFAULT_SIZE`] or the plan's cap (usage_size.rs).
     impl Default for Size {
         fn default() -> Size {
-            DEFAULT_SIZE
+            FALLBACK_SIZE
         }
     }
 

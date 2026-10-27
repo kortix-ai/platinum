@@ -501,6 +501,14 @@ const PORTS_ALIAS_MSG =
 const NON_ROOT_DISK_MAX_GB = 100;
 /** The schema's ceiling on disk_gb: a root-volume sandbox's, before its plan's cap (rootDiskCapGb). */
 const ROOT_DISK_SCHEMA_MAX_GB = 1000;
+/**
+ * The largest ram_mb of a sandbox whose root disk is NOT a volume: its stop
+ * saves a memory image, and the host's prefault budget is sized for at most
+ * this (hostCommandPolicy.ts PREFAULT_HOST_CEILING_S, host-agent pause.go).
+ */
+const NON_ROOT_RAM_MAX_MB = 32768;
+/** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
+const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 
 const CreateBody = z.object({
   template: z.string().optional(),
@@ -520,8 +528,10 @@ const CreateBody = z.object({
   // either OOM (kortix wants 8 GiB) or skip the warm-pool path entirely
   // (the pool config is keyed on the exact 4c/8g/4g shape).
   cpu:     z.number().int().min(1).max(16).optional(),
-  ram_mb:  z.number().int().min(128).max(32768).optional(),
-  ramMb:   z.number().int().min(128).max(32768).optional(),
+  // Up to 32 GB, or 64 GB when the root disk is a volume (NON_ROOT_RAM_MAX_MB):
+  // only a box with a disk-only stop may be that big (no memory image to save).
+  ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
+  ramMb:   z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
   // Up to 100 GB, or up to 1000 GB when the root disk is a volume
   // (root_volume): checked in the handler (NON_ROOT_DISK_MAX_GB, rootDiskCapGb).
   disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
@@ -1077,6 +1087,12 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, 
   if (ramMb > lim.maxRamMb)  return { field: 'ram_mb',  value: ramMb, cap: lim.maxRamMb };
   if (diskGb > diskCap) return { field: 'disk_gb', value: diskGb, cap: diskCap };
   return null;
+}
+
+/** A ram_mb past what a sandbox of this kind can ever have, admins included. */
+function overRamSchemaMax(ramMb: number, root: boolean): number | null {
+  const max = root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB;
+  return ramMb > max ? max : null;
 }
 
 /** A disk_gb past what a sandbox of this kind can ever have, admins included. */
@@ -3514,6 +3530,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
     // Admins bypass (platform operator can provision anything). Enforced on the FINAL
     // resolved spec so inheriting a big template default can't bypass it either.
+    const ramMax = overRamSchemaMax(body.ram_mb, !!raw.root_volume);
+    if (ramMax != null) {
+      return c.json({
+        error: `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
+        code: 'spec_over_tier_cap', field: 'ram_mb', requested: body.ram_mb, cap: ramMax,
+      }, 400);
+    }
     const diskMax = overDiskSchemaMax(body.disk_gb, !!raw.root_volume);
     if (diskMax != null) {
       return c.json({
@@ -7425,7 +7448,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const body = z.object({
       cpu:     z.number().int().min(1).max(16).optional(),
-      ram_mb:  z.number().int().min(128).max(32768).optional(),
+      ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
       disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
       // The size this sandbox's disk may grow to by itself when it is nearly
       // full (diskGrow.ts autogrowMaxGb); 0 turns that off.
@@ -7439,6 +7462,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox whose root disk is a volume: its disk grows live into the
     // device it booted on (diskGrow.ts), or at its next start.
     const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+    if (body.ram_mb != null) {
+      const ramMax = overRamSchemaMax(body.ram_mb, rootVol);
+      if (ramMax != null) {
+        return err(c, 400, 'spec_over_tier_cap', `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB)`, { field: 'ram_mb', requested: body.ram_mb, cap: ramMax });
+      }
+    }
     if (body.disk_gb != null) {
       const diskMax = overDiskSchemaMax(body.disk_gb, rootVol);
       if (diskMax != null) {
