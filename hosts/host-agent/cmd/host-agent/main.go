@@ -1095,6 +1095,7 @@ func main() {
 	// 1.57. Deletes reaped jaildirs off the heartbeat goroutine (see jail_trash.go).
 	// vms-trash is the queue; the loop's boot kick clears what a crash left behind.
 	go func() { defer guard("jailTrash"); jailTrashLoop(ctx) }()
+	go func() { defer guard("scratchTrash"); scratchTrashLoop() }()
 	// Built whether or not PT_PLATFORM_AGENT is on: a VM booted with it on
 	// another host restores here with the path in its saved config.
 	go func() {
@@ -2079,6 +2080,9 @@ func heartbeatLoop(ctx context.Context) {
 			Stale         []string `json:"stale"`
 			ReapDisk      []string `json:"reapDisk"`
 			ReapTemplates []string `json:"reapTemplates"`
+			// Scratch files this host should delete (scratch_disk.go); absent
+			// from a control plane that predates them, or when it had no opinion.
+			ScratchDrop []string `json:"scratchDrop"`
 			Warm          []struct {
 				TemplateID    string `json:"templateId"`
 				ManifestS3Key string `json:"manifestS3Key"`
@@ -2136,6 +2140,11 @@ func heartbeatLoop(ctx context.Context) {
 		if tick%6 == 0 {
 			if dirs := jailDirsNotInVMs(sendInMap); len(dirs) > 0 {
 				body["diskJailDirs"] = dirs
+			}
+			// Every scratch disk here, running or not (scratch_disk.go). Not
+			// sent when the directory is unreadable: [] means "none here".
+			if files, ok := scratchReport(); ok {
+				body["scratchDisks"] = files
 			}
 		}
 		buildMs := time.Since(buildStart).Milliseconds()
@@ -2239,6 +2248,11 @@ func heartbeatLoop(ctx context.Context) {
 		}
 		if reaped > 0 {
 			log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
+		}
+		// Off the beat: freeing a large file is not free (scratch_disk.go).
+		if len(resp.ScratchDrop) > 0 {
+			drops := append([]string(nil), resp.ScratchDrop...)
+			go scratchApplyDrops(drops)
 		}
 		for _, name := range resp.ReapTemplates {
 			if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
@@ -2796,6 +2810,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// for warm-pool builders, whose snapshot every clone inherits.
 			// Absent means this host's PT_LIVE_RESIZE decides.
 			LiveResize *bool `json:"liveResize,omitempty"`
+			// Scratch disk (scratch_disk.go): made or kept before the boot,
+			// attached by startVMAt, mounted at /scratch once the guest answers.
+			Scratch *scratchSpec `json:"scratch,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
@@ -2869,6 +2886,12 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			clearPendingEnv(p.SandboxID)
 			break
+		}
+		// The scratch disk is rebuildable: one that cannot be made leaves the
+		// box without /scratch, never without its boot.
+		if err := scratchPrepare(p.SandboxID, p.Scratch); err != nil {
+			log.Printf("[scratch] %s: prepare: %v (booting without a scratch disk)", p.SandboxID, err)
+			captureErr(err, "scratch.prepare", map[string]string{"sandbox": p.SandboxID})
 		}
 		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
 		// vsock-ready in time. The retry is a backstop for a transient cause of
@@ -2976,6 +2999,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// entirely in force. A no-op for every policy without a transform,
 			// which is all of them unless the caller asked for one.
 			syncGuestCA(p.SandboxID)
+			// /scratch before the box is reported running, so nothing that
+			// routes caches there starts against an empty directory.
+			scratchAfterBoot(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			volAbortBoot(p.SandboxID)
@@ -3100,6 +3126,12 @@ func handle(ctx context.Context, c hostCommand) {
 		//
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
 			if err := removeSandboxLocalArtifacts(p.SandboxID); err != nil {
+				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
+				break
+			}
+			// Its scratch disk goes with it. Only here: a root-volume STOP
+			// also runs removeSandboxLocalArtifacts and must keep it.
+			if err := scratchDelete(p.SandboxID); err != nil {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
 			}
@@ -5739,6 +5771,11 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Volume disks follow the rootfs (and the guest finds them by serial, not
 	// by vd letter). Only a cold boot that opened them carries any.
 	diskArgs = append(diskArgs, volDiskSpecs(sandboxID, blkQueues)...)
+	// The scratch disk (scratch_disk.go), when this host holds one for it:
+	// after the volume disks, never vda; the guest finds it by serial.
+	if spec := scratchDiskSpec(sandboxID, blkQueues); spec != "" {
+		diskArgs = append(diskArgs, spec)
+	}
 	if spec := guestKmodDiskSpec(); spec != "" {
 		diskArgs = append(diskArgs, spec) // guestkmod_disk.go
 	}
