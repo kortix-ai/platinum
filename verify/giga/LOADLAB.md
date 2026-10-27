@@ -99,6 +99,9 @@ a pin later. Runtime identity alone does not qualify an optimization score.
   verdicts.
   Saved continuous-workflow repetitions also retain bounded numeric gap times,
   latency/sample counts, WebSocket channel coverage and failed-probe HTTP statuses.
+  W6 also records `ws_max_gap_socket` (0–3) and `ws_max_gap_at`, the client wall
+  time where that socket's longest in-window silence began, including window edges.
+  These locate the observation, not a server ingress timestamp or a proven cause.
   Preview URLs, bodies and raw error strings are not exported. These diagnostics
   neither regrade failures nor establish correctness goodput; absent old fields
   remain unavailable rather than reconstructed zeroes.
@@ -309,7 +312,7 @@ behavior are unchanged.
             "p50_ms": {"exec": 11, "start": 520}, "p99_ms": {"exec": 240, "start": 2100},
             "shed_s": {"429": 0.3, "503": 1.1}, "err_s": 0.0},
  "host":   {"<host>": {"cpu": 0.86, "mem_used": 0.71, "iowait": 0.12, "disk_busy": 0.4, "net_rx_mbs": 120, "net_tx_mbs": 30, "vms": 31}},
- "cp":     {"loop_lag_ms": 4, "rss_mb": 610, "db_conns": 18, "req_s": 55},
+ "cp":     {"health_ms": 4, "rss_mb": 610, "db_conns": 18, "req_s": 55},
  "victims":{"W5": {"ok": true, "gap_ms": 120}, "W6": {"ok": true, "ttfb_p99_ms": 41}}}
 ```
 
@@ -322,7 +325,7 @@ behavior are unchanged.
  "why":    {"W7": ["gap 1.6 s > 1 s budget at 12:03:41 (host cpu 0.99)"]},
  "checks": {"exec.rtt": {"pass": 41, "fail": 0}, "lifecycle.create_exec_delete": {"pass": 18, "fail": 2, "last_fail": "..."}},
  "load":   {"achieved_ops_s": 40.8, "p99_ms": {...}, "shed_pct": 2.7, "err_pct": 0.0},
- "peaks":  {"host_cpu": 0.99, "cp_loop_lag_ms": 38},
+ "peaks":  {"host_cpu": 0.99, "cp_health_ms": 38},
  "state_loss": 0, "leaked": 0,
  "cleanup": {"by": "runner", "swept": 3, "leaked": 0, "left": [], "unverified": [],
              "orgs": {"lane:lane-org-04.key": {"swept": 2, "left": 0}}, "created_by_org": {"lane:lane-org-04.key": 41}}}
@@ -495,7 +498,7 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - The full summary, beyond the Results example above:
   - `load.p50_ms`/`p99_ms`/`max_ms`/`n` per op: over every successful request of the running window (not the series' 10 s windows).
   - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` identifies substantial time outside that attempt, including earlier attempts, retry waits and client overhead. It does not isolate backoff or prove a server-side bottleneck.
-  - `peaks`: `{host_cpu, cp_loop_lag_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
+  - `peaks`: `{host_cpu, cp_health_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
   - `host_access`, `host_note`: as in the status.
   - `rep_grades`: `{row: ["✓", "✗", "✓"]}`, each repetition's grade (the cell grade is ✗ if any is).
   - `host_health`: `{host: {ch, zombie_ch, load1, cpus, blocked, uptime_s}}`, read at setup without ps/pgrep.
@@ -524,7 +527,7 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - `host`: per host, from the target's own hosts only (the lane has 2, the twin 1, Dev none). `cpu`, `mem_used`, `iowait` and `disk_busy` are fractions 0..1; `vms` is the running VM cgroups.
 - `host_access`: `false` when the target has no host SSH (Dev), so `host: {}` means "not measured", not "idle".
 - `cp`:
-  - `loop_lag_ms`: `/health` latency, the event-loop proxy;
+  - `health_ms`: client `GET /health` round-trip, including network, API scheduling and a cached or live DB probe; not an independent event-loop delay measurement. Whole-run peak is `peaks.cp_health_ms`; comparison delta is `cp_health_ms_peak`. Old misnamed fields are not reconstructed or aliased into this metric.
   - `rss_mb`, `db_conns`, `cpu_pct`, `hb_age_s`: when the CP box is reachable (twin: local; lane: `cp_ssh`; Dev: `/health` only);
   - `req_s`: the requests *this run* sent that second, not CP-wide traffic.
 - `victims`:
@@ -1081,7 +1084,7 @@ receipts under that new identity.
     1. load: ops/s by op, sheds and errors;
     2. latency: p50/p99 per op;
     3. host: CPU, memory, iowait, disk and network per host;
-    4. CP: event-loop lag and DB connections;
+    4. CP: `/health` round-trip and DB connections;
   - a workflow/check board, one row each, with a live status dot and a timeline strip of passes/fails and gaps;
   - an event log;
   - a Stop button.

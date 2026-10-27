@@ -54,6 +54,9 @@ pub enum Command {
         /// Also each box's sandbox id.
         #[arg(long)]
         wide: bool,
+        /// Retired boxes too (never offered anywhere else).
+        #[arg(long)]
+        all: bool,
     },
     /// What onboarding would do here: kinds, repositories, the box (no side effects).
     Plan(PlanArgs),
@@ -74,8 +77,9 @@ pub enum Command {
         #[arg(value_name = "TO")]
         second: Option<String>,
     },
-    /// A new box for this terminal: the next free <box>-N on the same home,
-    /// from your saved machine (else a fork of the box), then attach to it.
+    /// A new box for this terminal: the next free <box>-N on the same home, a
+    /// fork of the box (its current /work) while /work is per box, else from
+    /// your saved machine; then attach to it.
     New(NewArgs),
     /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
     /// `--for-agent N` (on a box): boxes for N agents, decided by your computer's autopilot.
@@ -109,6 +113,28 @@ pub enum Command {
     Stop { name: Option<String> },
     /// The box new terminals and commands use when none is named (no name: show it; `main` resets).
     Use { name: Option<String> },
+    /// Give a box another name. Its disk, home and running processes stay.
+    Rename { from: String, to: String },
+    /// Put a box away: stop it and rename it retired-<name>-<date>. Nothing is
+    /// deleted, and it is never offered again (`status --all` lists it;
+    /// `rename` brings it back).
+    Retire {
+        name: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Point a name at another box (after a rescue): retire <name>, rename
+    /// --to to <name>, and make it the default. Nothing is deleted.
+    Repoint {
+        name: String,
+        #[arg(long)]
+        to: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Clean a box's disk: finished agent worktrees, a second pnpm store,
+    /// dangling Docker. Lists first; never removes anything with work in it.
+    Gc(GcArgs),
     /// Delete a box and its disk. The home volume is not touched.
     #[command(visible_alias = "delete")]
     Rm {
@@ -306,9 +332,12 @@ pub struct UpArgs {
 
 #[derive(Args, Debug)]
 pub struct NewArgs {
-    /// The box whose home (and, with no saved machine, whose disk) it gets (default: the current box, else main).
+    /// The box it is for: its home, and while /work is per box a copy of its disk and /work (default: the current box, else main).
     #[arg(long)]
     pub from: Option<String>,
+    /// From your saved machine even while /work is per box: its repositories are the save's, not the box's current work.
+    #[arg(long)]
+    pub saved: bool,
     /// Its name (default: the next free <from>-N).
     #[arg(long)]
     pub name: Option<String>,
@@ -404,12 +433,24 @@ pub struct ResizeArgs {
     /// RAM: 16g, 512m, or GB as a bare number up to 64 (16 = 16 GB).
     #[arg(long, value_parser = parse_ram)]
     pub ram: Option<u32>,
-    /// Grow the disk (GiB): a copy of the box on a larger disk.
+    /// Grow the disk to N GB: live on a running box (no restart, nothing
+    /// copied), at its next start on a stopped one. Disks only grow.
     #[arg(long)]
     pub disk: Option<u32>,
+    /// How far the disk grows by itself when it is 90% full: GB, or off.
+    #[arg(long, value_name = "GB|off", value_parser = parse_autogrow)]
+    pub autogrow: Option<u32>,
     /// No confirmation.
     #[arg(short, long)]
     pub yes: bool,
+}
+
+/// `--autogrow`: GB, or off (0).
+fn parse_autogrow(v: &str) -> Result<u32, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "off" | "no" | "0" => Ok(0),
+        n => n.trim_end_matches("gb").trim_end_matches('g').parse::<u32>().map_err(|_| format!("{v}: a size in GB, or off")),
+    }
 }
 
 #[derive(Args, Debug, Default)]
@@ -596,6 +637,26 @@ pub struct LinkArgs {
     /// Run in the foreground as the daemon (what attach starts).
     #[arg(long, hide = true)]
     pub daemon: bool,
+}
+
+/// `ptxp gc`.
+#[derive(Args, Debug, Default)]
+pub struct GcArgs {
+    /// Box name (default: this box, on a box; else your default box).
+    pub name: Option<String>,
+    /// Only list what would be removed and what it frees.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// No confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Worktrees touched more recently stay: 7d (default), 24h, 90m, 0.
+    #[arg(long, value_name = "AGE")]
+    pub older_than: Option<String>,
+    /// Every linked worktree that is clean and pushed, not only agents'
+    /// (.claude/worktrees, .codex/worktrees, .worktrees, …).
+    #[arg(long)]
+    pub all_worktrees: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -862,7 +923,7 @@ impl Command {
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
     pub fn needs_auth(&self) -> bool {
-        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. })
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. } | Command::Gc(_))
     }
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
@@ -881,6 +942,10 @@ impl Command {
             Command::Stop { .. } => "cmd.stop",
             Command::Rm { .. } => "cmd.rm",
             Command::Use { .. } => "cmd.use",
+            Command::Rename { .. } => "cmd.rename",
+            Command::Retire { .. } => "cmd.retire",
+            Command::Repoint { .. } => "cmd.repoint",
+            Command::Gc(_) => "cmd.gc",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
             Command::MoveSecret(_) => "cmd.move_secret",
@@ -974,10 +1039,12 @@ mod tests {
     #[test]
     fn new_parses() {
         let c = Cli::try_parse_from(["ptxp", "new"]).unwrap();
-        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false }))));
+        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false, saved: false }))));
         let c = Cli::try_parse_from(["ptxp", "new", "--from", "main-2", "--name", "spike", "--no-attach"]).unwrap();
         let Some(Command::New(a)) = c.command else { panic!() };
         assert_eq!((a.from.as_deref(), a.name.as_deref(), a.no_attach), (Some("main-2"), Some("spike"), true));
+        let Some(Command::New(a)) = Cli::try_parse_from(["ptxp", "new", "--saved"]).unwrap().command else { panic!() };
+        assert!(a.saved, "--saved: from the saved machine even while /work is per box");
         assert!(Cli::try_parse_from(["ptxp", "new"]).unwrap().command.unwrap().needs_auth());
     }
 
@@ -996,7 +1063,11 @@ mod tests {
         assert!(c(&["ptxp", "config", "get", "lane"]).is_local());
         assert!(!c(&["ptxp", "metrics", "--push"]).is_local());
         assert!(!c(&["ptxp", "status"]).is_local() && c(&["ptxp", "status"]).needs_auth());
-        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true }));
+        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true, all: false }));
+        assert!(matches!(c(&["ptxp", "ls", "--all"]), Command::Status { all: true, .. }));
+        assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref from, ref to } if from == "main2" && to == "main"));
+        assert!(matches!(c(&["ptxp", "repoint", "main", "--to", "main2", "-y"]), Command::Repoint { ref to, yes: true, .. } if to == "main2"));
+        assert!(matches!(c(&["ptxp", "gc", "main2", "--dry-run", "--older-than", "24h"]), Command::Gc(GcArgs { dry_run: true, ref older_than, .. }) if older_than.as_deref() == Some("24h")));
         assert!(!c(&["ptxp", "agent"]).needs_auth() && !c(&["ptxp", "local", "status"]).needs_auth());
     }
 }

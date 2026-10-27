@@ -30,7 +30,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -553,7 +553,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cap: caps.templates,
         ...TEMPLATE_QUOTA_CAPABILITIES,
       },
-      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
+      // maxRootDiskGb: a sandbox whose root disk is a volume (rootDiskCapGb).
+      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb, maxRootDiskGb: rootDiskCapGb(auth.orgId) },
       pool: {
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },

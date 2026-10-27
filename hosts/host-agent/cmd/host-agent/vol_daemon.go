@@ -57,7 +57,22 @@ var (
 	// supervisor: every generation on this host that holds data not yet on
 	// the volume.
 	volUnflushedWire atomic.Pointer[[]volUnflushedMount]
+	// volSaveWire is the heartbeat's volSave list: the single-writer mounts
+	// (root disks, exclusive work volumes) whose policy asks for it, with
+	// the age of their oldest unsaved write (ptxp-v2 P1, the work RPO).
+	volSaveWire atomic.Pointer[[]volSaveMount]
 )
+
+// volSaveMount is one entry of the heartbeat's volSave.
+type volSaveMount struct {
+	MountID      string `json:"mountId"`
+	Generation   int    `json:"generation"`
+	DirtyBytes   int64  `json:"dirtyBytes"`
+	UnsavedSince string `json:"unsavedSince,omitempty"` // RFC 3339; absent: every write is saved
+	LastCommitAt string `json:"lastCommitAt,omitempty"`
+	Backpressure bool   `json:"backpressure,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
 
 // volUnflushedMount is one entry of the heartbeat's volUnflushed: a mount
 // generation whose overlays or queued side commits are not yet on the
@@ -448,7 +463,23 @@ func startVolSupervisor(ctx context.Context) {
 			volL1MaxBytes.Store(st.L1MaxBytes)
 			volOverlay.Store(st.OverlayBytes)
 			var unflushed []volUnflushedMount
+			save := []volSaveMount{}
 			for _, m := range st.Mounts {
+				if m.ReportSave && !m.ReadOnly {
+					e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes, Backpressure: m.Backpressure}
+					if !m.UnsavedSince.IsZero() && !m.Clean {
+						e.UnsavedSince = m.UnsavedSince.UTC().Format(time.RFC3339Nano)
+					}
+					if !m.LastCommitAt.IsZero() {
+						e.LastCommitAt = m.LastCommitAt.UTC().Format(time.RFC3339Nano)
+					}
+					if len(m.LastError) > 500 {
+						e.Error = m.LastError[:500]
+					} else if !m.Clean {
+						e.Error = m.LastError
+					}
+					save = append(save, e)
+				}
 				if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
 					continue
 				}
@@ -459,6 +490,7 @@ func startVolSupervisor(ctx context.Context) {
 					DirtyBytes: m.DirtyBytes, PendingJobs: len(m.PendingJobIDs), Closed: m.Closed, Error: m.LastError})
 			}
 			volUnflushedWire.Store(&unflushed)
+			volSaveWire.Store(&save)
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired
@@ -798,6 +830,11 @@ func volBeatFields(body map[string]any) {
 		body["volUnflushed"] = *u
 	} else {
 		body["volUnflushed"] = []volUnflushedMount{}
+	}
+	// Absent until the daemon's first stats: the control plane keeps what
+	// it had rather than reading every mount as saved.
+	if v := volSaveWire.Load(); v != nil {
+		body["volSave"] = *v
 	}
 }
 

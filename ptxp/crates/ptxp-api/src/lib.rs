@@ -60,6 +60,10 @@ pub mod spec {
     pub const HOME_MOUNT: &str = "/home/dev";
     pub const WORK: &str = "/work";
     pub const BOX_PREFIX: &str = "box-";
+    /// A retired box's name starts with this (`ptxp retire`, `ptxp repoint`):
+    /// kept, never offered (docs/internal/ptxp-v2.md §5). The API cannot
+    /// change metadata yet, so the name carries it.
+    pub const RETIRED_PREFIX: &str = "retired-";
     /// Sandbox metadata keys (every value a string).
     pub const META_KIND: &str = "pt.experience";
     pub const META_BOX: &str = "pt.box";
@@ -69,6 +73,10 @@ pub mod spec {
     pub const BOX_BIN: &str = "/usr/local/bin/ptxp";
     /// The box's name, for its shells (boxes get no env at create: Known issues).
     pub const BOX_NAME_FILE: &str = "/etc/pt-experience/box";
+    /// What `/work` on this box started as, while it is per box: `box=<name>`,
+    /// then one sentence (`ptxp new` and `ptxp fork` write it; the box
+    /// context shows it). A fork carries its source's: the box line tells.
+    pub const WORK_ORIGIN_FILE: &str = "/etc/pt-experience/work-origin";
     pub const MANIFEST: &str = "/.pt/manifest.json";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,11 +85,21 @@ pub mod spec {
         pub ram_mb: u32,
         pub disk_gb: u32,
     }
-    pub const DEFAULT_SIZE: Size = Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
+    /// A new box when the plan does not say otherwise: a workstation, not a
+    /// sandbox (16 vCPU, 64 GB, a 500 GB disk). Its disk is a root volume:
+    /// thin, billed by the bytes it stores, and it grows live past this.
+    pub const DEFAULT_SIZE: Size = Size { cpu: 16, ram_mb: 65536, disk_gb: 500 };
+    /// What a create falls back to when the plan refuses a bigger box: fits
+    /// every paid tier.
+    pub const FALLBACK_SIZE: Size = Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
+    /// The box template's own minimum disk (its build; a box may be bigger).
+    pub const TEMPLATE_DISK_GB: u32 = 40;
 
+    /// The small box (benchmarks, tests): [`FALLBACK_SIZE`]. A new box of
+    /// the user's is [`DEFAULT_SIZE`] or the plan's cap (usage_size.rs).
     impl Default for Size {
         fn default() -> Size {
-            DEFAULT_SIZE
+            FALLBACK_SIZE
         }
     }
 

@@ -7,7 +7,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQLWra
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { cfgBool, cfgNumber, K, volLimits, volPrewarmEnabled } from '../config';
+import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
@@ -15,7 +15,7 @@ import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
-import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
+import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
@@ -587,6 +587,12 @@ export type VolMount = {
   /** The sandbox boots from this volume (vol/rootVolume.ts). */
   root?: boolean;
   /**
+   * A root disk's device size when its image is smaller (rootDeviceBytes):
+   * the room its filesystem can grow into live (diskGrow.ts). vold opens the
+   * image grown to it with holes; an older vold ignores it.
+   */
+  deviceBytes?: number;
+  /**
    * A read/write mount of a drive-mode volume: the control plane catches it
    * up with head (volume.sync, file by file), so the host never swaps its
    * disk to do that on its own (after a memory resume).
@@ -625,6 +631,13 @@ export type VolPolicy = {
    * blocks, which a format 2 volume holds as well.
    */
   format?: number;
+  /**
+   * ptxp-v2 P1 (VOL_V_ASYNC_INDEX): a single-writer mount commits without
+   * its file index; the host reports it afterwards (hostApi hostCommitIndexed).
+   */
+  asyncIndex?: boolean;
+  /** ptxp-v2 P1 work RPO (VOL_V_ASYNC_INDEX): alert, backpressure, volSave. */
+  rpoAlertS?: number; backpressureS?: number; backpressureBytes?: number; reportSave?: boolean;
 };
 
 /**
@@ -654,7 +667,7 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root): VolPolicy {
   const l2 = cfgBool(K.VOL_L2_ENABLED);
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -682,11 +695,34 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.syncBudgetMs = ROOT_POLICY.syncBudgetMs;
     policy.maxDeferMs = ROOT_POLICY.maxDeferMs;
   }
+  // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
+  // mount) never merges, so nothing about its save needs the index, and its
+  // RPO is enforced. Never a chunked mount (its blocks are cut along the
+  // files the index names).
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format !== VOL_FORMAT_CHUNKED) {
+    if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
+    if (volRpoEnabled(orgId)) {
+      const lim = volRpoLimits();
+      policy.reportSave = true;
+      policy.rpoAlertS = lim.alertS;
+      policy.backpressureS = lim.backpressureS;
+      policy.backpressureBytes = lim.backpressureBytes;
+    }
+  }
   return policy;
 }
 
+/**
+ * A single-writer mount (ptxp-v2 P1): today the root disk. Its commits are
+ * fast-forwards fenced on its generation (commits.ts checkRootWriter), so it
+ * may commit without an index and carries the work RPO.
+ */
+export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string }, syncMode?: string | null): boolean {
+  return row.mountPath === '/' && !row.readOnly && !row.subPath && syncMode !== 'drive';
+}
+
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1): VolMount {
-  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format);
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, singleWriterMount(row, syncMode));
   if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/'
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
   // Only a sub_path writer: its commits merge into a subtree no other child's
@@ -754,10 +790,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // A boot op is asked for only when the sandbox has live mounts
   // (enqueueHostCommand's replay read), so its three reads go out together:
   // one round trip instead of four in a row.
-  const [rows, volV, modes]: [MountRow[], number, Map<string, MountVolume>] = await Promise.all([
+  const [rows, volV, modes, sbxRows]: [MountRow[], number, Map<string, MountVolume>, Array<{ disk_gb: number; org_id: string }>] = await Promise.all([
     ex.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))),
     hostVolV(hostId, ex),
     volumesOfSandbox(sandboxId, ex),
+    ex.execute(sql`SELECT disk_gb, org_id FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
   ]);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
@@ -844,7 +881,28 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     }).where(eq(volumeMounts.id, row.id)).returning();
     out.push(volMountPayload(updated, at.ref, volV, mode, format)); privateDisks++;
   }
+  const sbx = sbxRows[0];
+  if (sbx) {
+    for (const m of out) {
+      if (!('root' in m) || !m.root) continue;
+      m.deviceBytes = rootDeviceBytes(sbx.org_id, Number(sbx.disk_gb));
+      if (m.fallback) m.fallback.deviceBytes = m.deviceBytes;
+    }
+  }
   return { volMounts: out, hasRw };
+}
+
+const GIB = 1024 ** 3;
+
+/**
+ * The device a root disk boots on: its sandbox's plan cap for a root disk
+ * (rootDiskCapGb), or its disk_gb when that is bigger. The filesystem stays
+ * at disk_gb and grows live into the rest (diskGrow.ts): a ublk device cannot
+ * change size while it runs on the hosts' kernel. The extra space is holes,
+ * so it costs no storage, and the device never shrinks below the image.
+ */
+export function rootDeviceBytes(orgId: string, diskGb: number): number {
+  return Math.max(rootDiskCapGb(orgId), Number.isFinite(diskGb) ? diskGb : 0) * GIB;
 }
 
 /**

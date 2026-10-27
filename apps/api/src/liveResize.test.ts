@@ -254,7 +254,7 @@ describe('wiring', () => {
     expect(h.indexOf('overSpecCap(')).toBeLessThan(live);
     expect(h.indexOf('poolViolation(')).toBeLessThan(live);
     expect(h.indexOf('creditGateBlockReason(')).toBeLessThan(live);
-    expect(live).toBeLessThan(h.indexOf('isRootSandbox(id)) {'));
+    expect(live).toBeLessThan(h.indexOf('if (rootVol) {'));
     expect(live).toBeLessThan(h.indexOf("SET state = 'starting'"));
     expect(h.includes("action: 'stop_then_resize'"), 'an unsupported live resize tells the client what to do').toBe(true);
     expect(h.includes("applies_at: 'now'")).toBe(true);

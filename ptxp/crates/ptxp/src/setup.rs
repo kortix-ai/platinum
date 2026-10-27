@@ -10,6 +10,10 @@
 //! (a running `ptxp agent` makes an in-place write fail with ETXTBSY) and
 //! runs the bootstrap.
 //! A box just made ([`setup_new_box`]) gets the binary while the probe runs.
+//! The upload does not depend on the files API alone
+//! ([`sandbox::put_file_robust`]: when its upload spool refuses, the build
+//! goes as parts through `exec`), and a box made for this terminal whose
+//! setup fails anyway is removed, never left running ([`setup_or_remove`]).
 //! What keeps running (dockerd, the link agent) starts last as a managed
 //! process: the box reaps an exec's children when it answers.
 
@@ -96,7 +100,7 @@ pub async fn setup_new_box(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: bo
     let up = async {
         let sum = sha.clone();
         let packed = tokio::task::spawn_blocking(move || gzipped(&bytes, &sum)).await?;
-        sandbox::put_file(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600, true).await?;
+        sandbox::put_file_robust(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600).await?;
         anyhow::Ok(())
     };
     let script = format!("{}{}", probe_script(&b.name, Some(&sha), hold_home), home_file_script(&b.home_volume()));
@@ -174,11 +178,13 @@ pub async fn setup_box_with(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: b
                 span.phase("gzip");
                 span.event().attrs.insert("sent_bytes".into(), (packed.len() as u64).into());
                 sink.status(&format!("installing ptxp on {} ({})", b.name, ptxp_ui::fmt_bytes(packed.len() as u64)));
-                sandbox::put_file(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600, true).await?;
+                let via = sandbox::put_file_robust(ctx, b, BOX_BIN_GZ, Bytes::from(packed), 0o600).await?;
+                span.event().attrs.insert("via".into(), serde_json::to_value(via).unwrap_or_default());
                 script = format!("{}\n{script}", unpack_script(&sha));
             } else {
                 sink.status(&format!("installing ptxp on {} ({})", b.name, ptxp_ui::fmt_bytes(bytes.len() as u64)));
-                sandbox::put_file(ctx, b, spec::BOX_BIN, Bytes::from(bytes), 0o755, true).await?;
+                let via = sandbox::put_file_robust(ctx, b, spec::BOX_BIN, Bytes::from(bytes), 0o755).await?;
+                span.event().attrs.insert("via".into(), serde_json::to_value(via).unwrap_or_default());
             }
             span.phase("upload");
         }
@@ -197,6 +203,65 @@ pub async fn setup_box_with(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: b
         span.event().attrs.insert("binary_current".into(), rep.binary_current.into());
     }
     span.result(r)
+}
+
+/// What became of a box made for this command whose setup failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cleanup {
+    /// Deleted, with its own disk.
+    Removed,
+    /// Could not be deleted: stopped, so no CPU or RAM is billed.
+    Stopped,
+    /// Neither worked: still there.
+    Left,
+}
+
+/// The clause a failed setup's error ends with: what became of the box.
+pub fn cleanup_note(name: &str, c: Cleanup) -> String {
+    match c {
+        Cleanup::Removed => format!("{name} was removed (a box that is not set up is never left running)"),
+        Cleanup::Stopped => format!("{name} could not be removed, so it was stopped: `ptxp rm {name}` deletes it"),
+        Cleanup::Left => format!("{name} could not be removed or stopped and may still be running: `ptxp rm {name}`"),
+    }
+}
+
+/// `box setup failed on <box>: <why>; <what became of it>` (the cause may
+/// already name the box and say setup failed: said once).
+pub fn failed_line(name: &str, cause: &str, fate: Cleanup) -> String {
+    let lead = format!("box setup failed on {name}: ");
+    let why = cause.strip_prefix(&lead).unwrap_or(cause);
+    format!("{lead}{why}; {}", cleanup_note(name, fate))
+}
+
+/// [`setup_box`] for a box this command has just made (a fork or the saved
+/// machine: nothing on it but copies). When setup fails the box is removed
+/// (else stopped) and the error says so: prod 2026-10-27, a new window's
+/// box whose upload failed was left running, un-set-up and billing.
+pub async fn setup_or_remove(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::Result<SetupReport> {
+    let e = match setup_box(ctx, b, sink).await {
+        Ok(r) => return Ok(r),
+        Err(e) => e,
+    };
+    sink.status(&format!("setup failed: removing {}", b.name));
+    let fate = match tokio::time::timeout(Duration::from_secs(90), crate::machine::remove_box(ctx, b)).await {
+        Ok(Ok(_)) => Cleanup::Removed,
+        _ => match tokio::time::timeout(Duration::from_secs(60), ptxp_api::boxes::stop(ctx, b)).await {
+            Ok(Ok(())) => Cleanup::Stopped,
+            _ => Cleanup::Left,
+        },
+    };
+    ptxp_metrics::record(
+        ptxp_metrics::Event::new("box.setup_cleanup", 0, fate != Cleanup::Left)
+            .on_box(&b.name, &b.id, b.region.as_deref())
+            .attr("fate", serde_json::to_value(fate).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default())
+            .attr("cause", crate::ui::short(&e)),
+    );
+    Err(CliError::new(failed_line(&b.name, &crate::ui::short(&e), fate)).hint(match fate {
+        Cleanup::Removed => "try again in a moment (ptxp new)".to_string(),
+        _ => format!("ptxp rm {}", b.name),
+    })
+    .into())
 }
 
 /// Where the gzipped build lands before it is unpacked.
@@ -384,6 +449,18 @@ fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_setup_says_what_became_of_the_box() {
+        assert!(cleanup_note("main2-1", Cleanup::Removed).starts_with("main2-1 was removed"));
+        assert!(cleanup_note("main2-1", Cleanup::Stopped).contains("stopped: `ptxp rm main2-1`"));
+        assert!(cleanup_note("main2-1", Cleanup::Left).contains("may still be running: `ptxp rm main2-1`"));
+        assert_eq!(
+            failed_line("x", "box setup failed on x: the ptxp upload did not unpack", Cleanup::Removed),
+            "box setup failed on x: the ptxp upload did not unpack; x was removed (a box that is not set up is never left running)"
+        );
+        assert!(failed_line("x", "overloaded", Cleanup::Stopped).starts_with("box setup failed on x: overloaded; x could not be removed"));
+    }
 
     #[test]
     fn targets() {

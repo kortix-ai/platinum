@@ -192,7 +192,7 @@ mount (E2E R4: 24 uploads under an open shell, all 24 seen and kept).
 | R25 | **One PTXP skill, everywhere, with perfect context.** The skill is installed wherever each agent discovers skills (Claude Code, Codex, opencode, pi, the cross-agent `.agents/skills`, global and per-repo), and it is resource aware: it tells the agent the box it runs on, its size and load, the other boxes, and when to fork or scale instead of overloading | see "The skill" |
 | R26 | **Start where you are.** `ptxp` run inside a project directory makes that repo the first one moved and the first window's working directory, and the box can read that directory over the link from the start | `cd ~/Projects/kortix/suna && ptxp` → the first box window opens in `/work/Projects/kortix/suna` (box paths keep the path under the home) |
 | R27 | **One shared workspace.** `/work` is a shared volume every box mounts: all sessions work on the same repos and worktrees at once, across boxes and nodes, without copying code | a worktree created in one session is usable in another box's session immediately; git stays consistent under the swarm benchmark |
-| R28 | **Fat machines, charged only for use.** Boxes are big by default (the tier's maximum, today 16 vCPU / 32 GiB), billed per second only while running; idle boxes shrink (live resize) and sleep; `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
+| R28 | **Fat machines, charged only for use.** Boxes are big by default (the plan's per-box maximum, up to 16 vCPU / 64 GB and a 500 GB root disk), billed per second only while running; idle boxes shrink (live resize) and sleep; `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
 | R29 | **Onboarding converges.** It does not hand over until everything works: migrate → verify (doctor + every moved repo's real dev flow) → repair → verify again, until green or a problem only the user can solve is left (named, with the one action). Existing boxes converge the same way with `ptxp upgrade` + `ptxp doctor --fix` | the author's box: `pnpm` matches `packageManager`, Docker reachable, `pnpm worktree create` preflight green, `pnpm dev` up, `open` reaches the Mac — without the author doing anything but the one yes |
 | R17 | **Login and configuration are perfect.** `ptxp login` signs into the user's account in the browser (loopback flow, org choice, `--no-browser` paste fallback), `--api-url` / `--lane dev|staging|prod` / profiles, `ptxp whoami`, `ptxp logout`, `ptxp config`; shares `~/.config/platinum` with `pt`; onboarding starts with login when needed | a fresh computer → `ptxp` → signed in and onboarded without reading docs; switching lanes works |
 
@@ -286,9 +286,22 @@ Measured: 4c/8g → 8c/16g = 5.9 s (stop, row update, cold start).
 resize → start, then restore the session (held sessions reopened in their
 directories, agents resumable, link and ports re-prepared; an open window says
 "<box> restarted (resized to …): running processes stopped; /work and your
-home are kept"). Disk: a volume
-fork of the machine volume (`POST /v1/volumes/<v>/fork`) is grown to the org's
-per-volume maximum; boot it and grow `/` inside the box.
+home are kept"). Disk: see below.
+
+**Disk: live, in place (2026-10-27).** `ptxp resize <box> --disk N` is
+`POST /:id/resize {"disk_gb": N}`: on a running box the guest's ext4 grows
+online, nothing restarts or is copied; on a stopped one it takes the size at
+its next start. A root disk is a ublk device, which cannot change size while
+it runs on the hosts' kernel 6.8 (`UBLK_U_CMD_UPDATE_SIZE` is 6.16+), so a
+box boots on a device as big as its plan's root disk cap (vold
+`VolMount.deviceBytes`: the rest is holes, nothing is stored or billed for
+it) and a grow is only the filesystem's (host-agent `growRootDisk`, invm-agent
+`grow_rootfs_to`). A box that booted before that answers `applies_at:
+next_start`. Root disks autogrow at 90% used, +50% (at least 10 GB), up to the
+cap: `limits.root_disk_max_gb` (500), at most 5x the plan's per-sandbox disk
+cap; `ptxp resize --autogrow <GB|off>` sets a box's own limit. A root disk is
+billed by the bytes it stores, never by its size. `ptxp status` and the box's
+context show its size, what is free and how it grows.
 
 **Hot resize (platform, ranked below).** CPU and RAM grow live with
 `--cpus boot=N,max=M`, `--memory …,hotplug_method=virtio-mem,hotplug_size=…`,
@@ -324,6 +337,9 @@ tags outlive any box (a box's own `root-…` volume dies with the box):
 | New box, `scale`, replacement | `POST /v1/volumes/ptxp-machine/fork {at:"ref", name:"root-box-<n>"}` → `POST /v1/sandboxes {root_volume:{volume, delete_with_sandbox:true}, volumes:{home}, metadata}` |
 | `ptxp rm` | the box's root volume read, `DELETE /v1/sandboxes/:id`, then `DELETE /v1/volumes/<root>?missing_ok=true` retried for 60 s while its mount ends — only for a root the box owns (`root-box-…`, or the API's `root-` + 20 `[a-z0-9]`), never `ptxp-machine` or a home. The API alone reaps an owned root about a minute later (live, 2026-10-26: 24–63 s, so a fork's volume showed in `pt vol ls` after `rm`), and never one whose create failed (no owner yet), which `boot_from` now also deletes with the same retry |
 | `ptxp restore <vK>` | move `ref` to `ref-vK`; for main itself: stop → `POST /v1/volumes/ptxp-machine/restore {to:"ref-vK"}` → start |
+| `ptxp rename <a> <b>` | `PATCH /v1/sandboxes/:id {name:"box-<b>"}`; the box's name is its sandbox name (`pt.box` is the name it was made with: the API cannot change metadata yet); the cache, the default box, the link and `/etc/pt-experience/box` follow. Volumes are named by id and do not move |
+| `ptxp retire <a>` / `ptxp repoint <a> --to <b>` | retire = stop, then rename to `retired-<a>-<yyyymmdd>`; repoint = retire `a`, rename `b` to `a`, make it the default. A `retired-` box is in no listing, picker or default (`ptxp status --all` lists it); nothing is deleted ([`ptxp-v2.md`](ptxp-v2.md) §5) |
+| `ptxp gc [box] [--dry-run]` | one bash script on the box as dev ([`gc.sh`](../../ptxp/crates/ptxp/src/gc.sh)): removes agent worktrees (`.claude/worktrees`, …) that are clean, whose ignored files are only build output, links out of the worktree or copies of the main worktree's, whose HEAD is on a remote-tracking ref, with no process in them and untouched for `--older-than` (7d); keeps their branches. A pnpm store that is not the configured one and that no `node_modules/.modules.yaml` names goes whole. Dangling Docker images and build cache only. Lists first, asks, and re-checks each item before removing it. A shared `/work` keeps every worktree |
 
 The box key needs `volumes:write` (fork, tag, boot an existing volume). A
 volume fork counts toward the org's volume quota until a create owns it, so
@@ -504,7 +520,7 @@ Decisions it makes, each overridable by a flag:
 |---|---|---|
 | What moves | every kind found (Desktop and gcloud included when present); agent history 30 days; repository secrets by class (`--skip-prod` holds production-grade ones back) | `--only`, `--skip`, `--history`, `--skip-prod` |
 | Code | the code folder found (`~/Projects`, `~/code`, `~/src`, `~/dev`, `~/Developer`); **selected:** repos active in the last 30 days and every repo with local-only commits or uncommitted work; older clean repos listed, not moved (`ptxp move` later); worktrees as worktrees. The plan shows the selection; the one answer may change it (agent path) or `e` edits it | `--repos <path,…>`, `--all-repos`, `--no-repos` |
-| Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`; up to 16c/32g: R28); when neither answers, 4c/8g, 8c/16g for monorepos; idle stop after 60 min (`main`), 30 min (extra boxes) | `--box`, `--cpu`, `--ram` |
+| Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`, disk `maxRootDiskGb`; up to 16c/64g: R28); when neither answers, 16c/64g with a 500 GB disk, and 4c/8g when the plan refuses that; idle stop after 60 min (`main`), 30 min (extra boxes) | `--box`, `--cpu`, `--ram` |
 | Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
 | Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
 | Terminal | shell hook installed (`ptxp hook off` undoes it) | `--no-hook` |
@@ -675,9 +691,15 @@ leaves PSI near 0, which is why both count). The question is one line in
 the window, `? main is busy · cpu 92% · mem 81% · 5 sessions — open this
 window on a new box? [Y/n]`; other boxes on the same home come first by
 number, running ones probed (`1 main-2 (idle) · 2 main-3 (asleep) · Y new
-· n main`). One key answers; Enter or 10 s without an answer take the
-default (new when busy, the box when `ask` asked on a calm one); Ctrl-C
-leaves the window local. Keys typed before the question are the shell's,
+· n main`). While `/work` is per box, a sleeping box last used before this
+box was made is not offered (its repositories are older than the ones the
+window is on: prod 2026-10-27, `main`, idle 16 h and replaced by `main2`,
+was offered to a window on `main2`), and the sleeping ones offered say how
+old their work is (`main-3 (asleep, work 5h old)`). One key answers; Enter
+takes the default (new when busy, the box when `ask` asked on a calm one);
+10 s without an answer, or input that ends, opens the window on the box,
+never a new box (it did, on 2026-10-27: an unanswered window made and
+billed a whole box). Ctrl-C leaves the window local. Keys typed before the question are the shell's,
 never an answer. The answer holds for that window only. Never asked without
 a terminal or with `--no-input` (the window opens on the box). "New" runs
 `ptxp new --from <box>` in the window and attaches there; a number attaches
@@ -687,10 +709,31 @@ source), the policy, whether it asked, how it was answered and in how long,
 what the gate cost the window (`held_ms`), and the choice (`main`, `new`,
 `box`, `cancel`).
 
-**`ptxp new [--from <box>] [--name <n>] [--no-attach]`**: the next free
-`<box>-N` (from 1; `--from` defaults to the current box, else `main`) from
-the saved machine's `ref` when one is saved, else a fork of the box (its
-disk committed), on the same home, set up, then this terminal on it. The
+**`ptxp new [--from <box>] [--name <n>] [--saved] [--no-attach]`**: the
+next free `<box>-N` (from 1; `--from` defaults to the current box, else
+`main`) on the same home, set up, then this terminal on it. While `/work`
+is per box (node share off) it is a fork of the box (its disk committed),
+so the new window has the box's current repositories and tools; with a
+shared `/work` it boots the saved machine's `ref` (else a fork). `--saved`
+asks for the saved machine while `/work` is per box (its repositories are
+the save's). Prod 2026-10-27: "new" from a busy `main2` booted the 2-day
+old save, so the new window's `/work` (and its `/usr/local/bin/ptxp`) were
+that save's. The box's context says what its `/work` began as
+(`/etc/pt-experience/work-origin`, `box=<name>` then one sentence; a fork
+of it carries the file, and the box line keeps it from speaking for the
+fork). Names: the next free `<box>-N` is claimed in
+`~/.local/state/ptxp/claims/` (`create_new`, 10 min) so two windows asking
+at once get two names, and an API `409 name_taken` (another computer)
+takes the next one, up to 5. A box whose setup fails is removed (else
+stopped) and the error says which (`box.setup_cleanup`); a window whose
+new box failed opens on the box it was opened for. The ptxp build goes up
+through `PUT /files/atomic`; when the API's upload spool refuses it (`503
+overloaded`, "file upload spool is busy (<reason>)", apps/api
+`fileUploadSpool.ts`: `busy`, `org-cap`, `disk-short`, `unavailable`; the
+reason is recorded on `box.put_file`) the build goes as base64 parts
+through `exec` (96 KiB per `sh -c` argument, 6 at a time), joined, size
+and sha256 checked and renamed into place (`box.put_file_exec`), and only
+then the PUT again with growing backoff. The
 run rate (`1 × 2 cpu · 4 GB ≈ $0.11/h while running · spend limit …`) is
 read while it boots (at most 2.5 s; slower reads price at the list rates).
 Live, a fork of a 2c/4g box (`box.new` records the phases): `ptxp new`

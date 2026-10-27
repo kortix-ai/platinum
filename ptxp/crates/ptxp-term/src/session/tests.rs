@@ -190,6 +190,8 @@ fn dev_box() -> DevBox {
         home: Some("home".into()),
         error: None,
         root_disk: None,
+            created_at: None,
+            last_active_at: None,
     }
 }
 
@@ -795,7 +797,7 @@ mod gate {
     }
 
     #[tokio::test]
-    async fn enter_and_the_timeout_take_the_default() {
+    async fn enter_takes_the_default_and_the_timeout_opens_here() {
         let mut r = rig(true).await;
         let (g, o) = gate(Some(pick(false)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
         let h = r.start_gated(g);
@@ -806,11 +808,37 @@ mod gate {
         r.ctl(0, Ctl::Close(1000)).await;
         done(h).await.unwrap();
 
+        // Y by default, but nobody answered: the window opens on the box,
+        // never on a new one (prod 2026-10-27: a timeout made a whole box).
         let mut r = rig(true).await;
         let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_millis(150));
         let h = r.start_gated(g);
-        assert_eq!(done(h).await.unwrap(), crate::EXIT_ELSEWHERE, "Y by default, unanswered");
-        assert_eq!((got(&o).choice, got(&o).how), (Some(0), Some(Answered::Timeout)));
+        assert!(matches!(r.next().await, Ev::Init(0, _)), "unanswered: here, not elsewhere");
+        assert_eq!((got(&o).choice, got(&o).how), (Some(1), Some(Answered::Timeout)));
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+
+        // Enter on Y: a new box (the default is still what Enter takes).
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        r.key(b"\r").await;
+        assert_eq!(done(h).await.unwrap(), crate::EXIT_ELSEWHERE);
+        assert_eq!((got(&o).choice, got(&o).how), (Some(0), Some(Answered::Enter)));
+    }
+
+    #[tokio::test]
+    async fn input_that_ends_while_asked_opens_here() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        r.keys.send(Input::Eof).await.unwrap();
+        assert!(matches!(r.next().await, Ev::Init(0, _)), "here: the session starts on the box, no new box");
+        assert_eq!((got(&o).choice, got(&o).how), (Some(1), Some(Answered::EndOfInput)));
+        r.ctl(0, Ctl::Close(1000)).await;
+        assert_ne!(done(h).await.ok(), Some(crate::EXIT_ELSEWHERE));
     }
 
     #[tokio::test]

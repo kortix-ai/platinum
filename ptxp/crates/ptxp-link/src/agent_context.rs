@@ -62,6 +62,11 @@ pub struct Local {
     pub work: Option<(u64, u64)>,
     /// /work is a shared (FUSE) volume mount, not this box's own disk.
     pub work_shared: bool,
+    /// What this box's own /work started as (`ptxp new`, `ptxp fork`):
+    /// [`spec::WORK_ORIGIN_FILE`] when it names this box.
+    pub work_origin: Option<String>,
+    /// `/`, this box's own disk: (free, total) bytes.
+    pub root: Option<(u64, u64)>,
     /// Coding agents running here ([`peers::census`]).
     pub agents: std::collections::BTreeMap<String, usize>,
 }
@@ -90,6 +95,9 @@ pub struct Fleet {
     /// The API's `root_disk.warning` for this box: its disk is not being
     /// saved (or has not finished saving). Rendered first, above everything.
     pub disk_warning: Option<DiskWarning>,
+    /// The API's `root_disk.autogrow_max_gb`: the disk grows by itself, live,
+    /// up to this when 90% full (0 = off); None from an older API.
+    pub disk_autogrow_gb: Option<u32>,
 }
 
 /// This box's root disk is not being saved, as the API says (`root_disk`).
@@ -106,6 +114,8 @@ pub struct DiskWarning {
 fn disk_warning(s: &mut String, w: &DiskWarning) {
     if w.code == "unflushed" {
         s.push_str("\n## WARNING: this box's disk has not finished saving\n");
+    } else if w.code == "save_behind" {
+        s.push_str("\n## WARNING: this box's disk is behind on saving\n");
     } else {
         s.push_str("\n## WARNING: this box's disk is not being saved\n");
     }
@@ -210,6 +220,7 @@ pub fn read_local(proc_root: &Path, work: &Path, name: String) -> Local {
     let kb = |k: &str| mem.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let la: Vec<f64> = read("loadavg").split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
     let psi = |f: &str| read(f).lines().find(|l| l.starts_with("some")).and_then(|l| l.split_whitespace().find_map(|w| w.strip_prefix("avg60="))).and_then(|v| v.parse::<f64>().ok());
+    let work_origin = std::fs::read_to_string(ptxp_api::spec::WORK_ORIGIN_FILE).ok().and_then(|t| work_origin(&t, &name));
     Local {
         name,
         cpus,
@@ -220,8 +231,20 @@ pub fn read_local(proc_root: &Path, work: &Path, name: String) -> Local {
         mem_psi: psi("pressure/memory"),
         work: statvfs(work),
         work_shared: work_is_shared(&read("mounts"), work),
+        work_origin,
+        root: statvfs(Path::new("/")),
         agents: peers::census(proc_root),
     }
+}
+
+/// The sentence of a work-origin file ([`spec::WORK_ORIGIN_FILE`]) written
+/// for `box_name`: a fork carries its source's file, whose `box=` line
+/// names the source, and that one says nothing about this box.
+pub fn work_origin(text: &str, box_name: &str) -> Option<String> {
+    let mut lines = text.lines();
+    let named = lines.next()?.trim().strip_prefix("box=")?;
+    let rest = lines.map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    (named == box_name && !rest.is_empty()).then_some(rest)
 }
 
 /// `/work` (or what `work` names) is its own FUSE mount in /proc/mounts: a
@@ -320,6 +343,7 @@ fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
     s.push_str("\n## State: one computer made of volumes\n");
     s.push_str("- `~` (/home/dev): the home volume, shared live by every box: agent sessions, logins, memory, settings, shell history, Desktop.\n");
     let saved = match f.map(|f| (f.unavailable, f.reference.as_deref())) {
+        Some((false, Some(r))) if !l.work_shared => format!("Saved: {r}; `ptxp scale` starts from it (`ptxp new` forks the box, so a new window keeps its /work)"),
         Some((false, Some(r))) => format!("Saved: {r}; new boxes and `ptxp scale` start from it"),
         Some((false, None)) => "Nothing saved yet: new boxes start from the image".into(),
         _ => "The saved version is unknown here".into(),
@@ -328,7 +352,11 @@ fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
     if l.work_shared {
         s.push_str("- `/work` (`~/code`): a shared volume mount: the same repositories on every box that mounts it; one worktree per box keeps git safe.\n");
     } else {
-        s.push_str("- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.\n");
+        s.push_str("- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.");
+        if let Some(o) = &l.work_origin {
+            let _ = write!(s, " Here it began as {o}.");
+        }
+        s.push('\n');
     }
     if let Some(w) = f.and_then(|f| f.workspace.as_deref()) {
         let _ = writeln!(s, "- {w}");
@@ -422,8 +450,17 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
         gib_kb(l.mem_total_kb),
         pct(l.mem_psi)
     );
-    if let Some((free, total)) = l.work {
-        let _ = writeln!(s, "/work: {} free of {}.", gib(free), gib(total));
+    match (l.root, l.work) {
+        // One filesystem: /work is a folder on this box's own disk.
+        (Some((free, total)), _) if !l.work_shared => disk_line(&mut s, "`/` and `/work`, this box's own", free, total, l, f),
+        (root, work) => {
+            if let Some((free, total)) = root {
+                disk_line(&mut s, "`/`, this box's own", free, total, l, f);
+            }
+            if let Some((free, total)) = work {
+                let _ = writeln!(s, "/work: {} free of {}.", gib(free), gib(total));
+            }
+        }
     }
     match busy(l) {
         Some(why) => {
@@ -459,6 +496,19 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     s.push_str(RULE);
     s.push('\n');
     s
+}
+
+/// `Disk (`/` and `/work`, this box's own): 32 GiB free of 50 GiB; it grows by itself, …`.
+fn disk_line(s: &mut String, what: &str, free: u64, total: u64, l: &Local, f: Option<&Fleet>) {
+    let grow = match f.and_then(|f| f.disk_autogrow_gb) {
+        Some(m) if m > 0 => format!(
+            "; it grows by itself, live, up to {m} GB when 90% full, and `ptxp resize {} --disk <GB>` grows it now without a restart",
+            l.name
+        ),
+        Some(_) => format!("; it does not grow by itself (autogrow off); `ptxp resize {} --disk <GB>` grows it live, without a restart", l.name),
+        None => String::new(),
+    };
+    let _ = writeln!(s, "Disk ({what}): {} free of {}{grow}.", gib(free), gib(total));
 }
 
 /// Atomic: a temp file beside it, then rename (a reader never sees half a file).
@@ -583,6 +633,7 @@ mod tests {
             node_share: Some(false),
             workspace: None,
             disk_warning: None,
+            disk_autogrow_gb: Some(250),
             spend: Some("Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
     }
@@ -599,6 +650,8 @@ mod tests {
             mem_psi: Some(0.0),
             work: Some((32 << 30, 50 << 30)),
             work_shared: false,
+            work_origin: None,
+            root: Some((32 << 30, 50 << 30)),
             agents: std::collections::BTreeMap::from([("claude".into(), 2), ("codex".into(), 1)]),
         }
     }
@@ -648,7 +701,7 @@ mod tests {
             "Terminal sessions on this box: 2. Agents running here: no agents.",
             "- `main-1`: running, 4 cpu · 8 GB, no report yet.",
             "- `exp-1`: stopped, 4 cpu · 8 GB.",
-            "Saved: v3 (2026-10-22); new boxes",
+            "Saved: v3 (2026-10-22); `ptxp scale` starts from it",
             "Computer: linked, forwarding 3000, 5173",
             RULE,
         ] {
@@ -705,6 +758,20 @@ mod tests {
         let s = render("t", &l, None, &Link::default());
         let r = serde_json::to_string(&report(&l, Some(1), 5)).unwrap();
         assert!(!s.contains("SECRET") && !r.contains("SECRET") && !s.contains("api-key"), "{s}{r}");
+    }
+
+    #[test]
+    fn this_boxs_work_says_where_it_came_from() {
+        let f = "box=main2-1\na copy of main2's /work as of 2026-10-27 20:40 UTC (this box was forked from main2 then); it does not follow main2 after that\n";
+        assert_eq!(work_origin(f, "main2-1").as_deref(), Some("a copy of main2's /work as of 2026-10-27 20:40 UTC (this box was forked from main2 then); it does not follow main2 after that"));
+        assert_eq!(work_origin(f, "main2-1-1"), None, "a fork of main2-1 carries this file: not its story");
+        assert_eq!(work_origin("no box line\n", "x"), None);
+        let mut l = golden_local();
+        l.work_origin = work_origin(f, "main2-1");
+        let s = render("t", &l, None, &Link::default());
+        assert!(s.contains("a fork starts with a copy and then diverges. Here it began as a copy of main2's /work as of 2026-10-27 20:40 UTC"), "{s}");
+        l.work_shared = true;
+        assert!(!render("t", &l, None, &Link::default()).contains("Here it began"), "a shared /work has no per-box story");
     }
 
     #[test]
@@ -819,7 +886,7 @@ This session runs on PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50
 
 ## State: one computer made of volumes
 - `~` (/home/dev): the home volume, shared live by every box: agent sessions, logins, memory, settings, shell history, Desktop.
-- `/` (the machine): this box's own root volume, OS and installed tools; `ptxp save` keeps it as the next version. Saved: v3 (2026-10-22); new boxes and `ptxp scale` start from it.
+- `/` (the machine): this box's own root volume, OS and installed tools; `ptxp save` keeps it as the next version. Saved: v3 (2026-10-22); `ptxp scale` starts from it (`ptxp new` forks the box, so a new window keeps its /work).
 - `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.
 - Caches (`/work/.cache`, package stores, build output): local to each box, rebuilt anywhere.
 - Compute: disposable. A box is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved machine.
@@ -827,7 +894,7 @@ This session runs on PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50
 
 ## This box: `main`
 Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).
-/work: 32 GiB free of 50 GiB.
+Disk (`/` and `/work`, this box's own): 32 GiB free of 50 GiB; it grows by itself, live, up to 250 GB when 90% full, and `ptxp resize main --disk <GB>` grows it now without a restart.
 This box has headroom.
 Terminal sessions on this box: 2. Agents running here: claude 2, codex 1.
 

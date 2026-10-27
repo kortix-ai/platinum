@@ -188,9 +188,15 @@ fi
 log "staging tree → $CP_HOST:/tmp/platinum-deploy/"
 t=$(date +%s)
 ssh "$CP_HOST" 'mkdir -p /tmp/platinum-deploy' >/dev/null
-rsync -aqz \
+# --delete --delete-excluded: the staging dir persists between deploys, and
+# without them it kept every file the repo ever held (and so did /opt/platinum,
+# which is synced from it with --delete). research_notes/ is benchmark evidence
+# (~200 MB) the control plane never reads; it filled pt-cp's root disk twice
+# over (here and in /opt/platinum) on the 2026-10-27 disk-full incident.
+rsync -aqz --delete --delete-excluded \
   --exclude '.git/' \
   --exclude 'node_modules/' \
+  --exclude 'research_notes/' \
   --exclude '*.linux-amd64' \
   --exclude 'host-agent.linux-amd64' \
   --exclude '.env.keys' \

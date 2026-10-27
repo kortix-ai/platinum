@@ -79,14 +79,18 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
         _ => None,
     };
     let disk_warning = me.and_then(disk_warning_of);
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning }
+    let disk_autogrow_gb = me.and_then(|b| b.root_disk.as_ref()).and_then(|d| d.autogrow_max_gb);
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning, disk_autogrow_gb }
 }
 
 /// This box's `root_disk.warning` as the context file states it: the
 /// server's sentence, else the short line `ptxp status` prints.
 pub fn disk_warning_of(b: &boxes::DevBox) -> Option<agent_context::DiskWarning> {
     let d = b.root_disk.as_ref()?;
-    let w = d.warning()?;
+    let Some(w) = d.warning() else {
+        // The client's RPO watch: changes unsaved for over a minute.
+        return b.save_behind().map(|message| agent_context::DiskWarning { code: "save_behind".into(), message });
+    };
     let message = if w.message.trim().is_empty() { b.disk_warning()? } else { w.message.trim().to_string() };
     Some(agent_context::DiskWarning { code: w.code.clone(), message })
 }
@@ -223,7 +227,13 @@ mod tests {
         assert_eq!((w.code.as_str(), w.message.as_str()), ("tree_too_large", "This box's disk is not being saved: too large."));
         let w = super::disk_warning_of(&b(json!({"code":"tree_too_large","message":"","detail":null}))).unwrap();
         assert!(w.message.starts_with("disk not saving since"), "the short line when the server sent none");
-        assert!(super::disk_warning_of(&b(json!(null))).is_none());
+        // No server warning, 1000 bytes unsaved since 2020: the client's RPO watch.
+        let w = super::disk_warning_of(&b(json!(null))).unwrap();
+        assert_eq!(w.code, "save_behind");
+        assert!(w.message.starts_with("disk last saved ") && w.message.contains("(1.0 KB unsaved)"), "{}", w.message);
+        let fresh = ptxp_api::boxes::DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running",
+            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":null,"unsaved_bytes":0,"warning":null}})).unwrap();
+        assert!(super::disk_warning_of(&fresh).is_none());
     }
 
     #[test]

@@ -18,11 +18,21 @@
 //     saved_at,       // last_commit_at, ISO, or null
 //     unsaved_bytes,  // dirty_bytes
 //     warning: null | { code, message, detail }
+//     // its size (2026-10-27, live grow; diskGrow.ts): absent from older control planes
+//     size_gb,          // disk_gb: the filesystem's size once its grow has landed
+//     max_gb,           // the largest it may grow to (its plan's root disk cap)
+//     autogrow_max_gb,  // it grows by itself up to this when nearly full; 0 = off
+//     used_pct, free_bytes, // the guest's last report of its root filesystem, or null
+//     // the work RPO (ptxp-v2 P1, flags.vol_rpo_enabled for the org): absent otherwise
+//     unsaved_age_s,    // seconds since the oldest write not yet saved; 0 = all saved, null = not reported
+//     backpressure,     // the host is slowing the disk's writes until a save lands
 //   }
+// and `warning.code` "unsaved_age" when unsaved_age_s passes vol.rpo_warn_s.
 
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeMounts } from '../db/schema';
+import { sandboxes, volumeMounts } from '../db/schema';
+import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled, volRpoLimits } from '../config';
 
 /** The mount row fields root_disk is derived from. */
 export type RootMountLike = {
@@ -32,6 +42,8 @@ export type RootMountLike = {
   lastCommitAt: Date | string | null;
   dirtyBytes: number | string | bigint | null;
   error: string | null;
+  unsavedSince?: Date | string | null;
+  backpressure?: boolean | null;
 };
 
 export type RootDiskWarning = { code: string; message: string; detail: string | null };
@@ -43,7 +55,33 @@ export type RootDisk = {
   saved_at: string | null;
   unsaved_bytes: number;
   warning: RootDiskWarning | null;
+  size_gb?: number;
+  max_gb?: number;
+  autogrow_max_gb?: number;
+  used_pct?: number | null;
+  free_bytes?: number | null;
+  unsaved_age_s?: number | null;
+  backpressure?: boolean;
 };
+
+/** The RPO half's inputs (flags.vol_rpo_enabled for the org); null when off. */
+export type RpoView = { warnS: number; now?: number } | null;
+
+/** The sandbox fields the size half of root_disk is derived from. */
+export type RootSandboxLike = { orgId: string; diskGb: number; metadata: unknown };
+
+/** The size half of root_disk: how big the disk is, may become, and grows by itself to. */
+export function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> {
+  const vm = (s.metadata as any)?.vmDisk;
+  const num = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+  return {
+    size_gb: s.diskGb,
+    max_gb: Math.max(rootDiskCapGb(s.orgId), s.diskGb),
+    autogrow_max_gb: autogrowMaxGb(s.orgId, s.metadata, true),
+    used_pct: num(vm?.usedPct),
+    free_bytes: num(vm?.availBytes),
+  };
+}
 
 /** States in which the disk is live or still being saved, so an error means changes are at risk now. */
 const LIVE_STATES = new Set(['mounted', 'unflushed', 'pending', 'pulling']);
@@ -128,9 +166,35 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   };
 }
 
-/** The `root_disk` view of a root mount row. */
-export function rootDiskView(m: RootMountLike): RootDisk {
+/** Seconds since the oldest unsaved write; 0 when all is saved, null when the host does not report it. */
+export function unsavedAgeS(m: Pick<RootMountLike, 'unsavedSince' | 'state'>, now = Date.now()): number | null {
+  if (!LIVE_STATES.has(m.state) && m.state !== 'unflushed') return null;
+  const since = iso(m.unsavedSince ?? null);
+  if (!since) return 0;
+  return Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
+}
+
+/** "4 min", "75 s", "2 h". */
+function humanAge(s: number): string {
+  if (s < 120) return `${s} s`;
+  if (s < 7200) return `${Math.round(s / 60)} min`;
+  return `${Math.round(s / 3600)} h`;
+}
+
+/** The RPO warning: the oldest unsaved write is older than the limit. */
+export function unsavedAgeWarning(age: number | null, warnS: number, backpressure: boolean): RootDiskWarning | null {
+  if (age == null || age <= warnS) return null;
+  const slowed = backpressure ? ' Its writes are slowed until a save lands.' : '';
   return {
+    code: 'unsaved_age',
+    message: `This box's disk has changes from ${humanAge(age)} ago that are not saved yet (the limit is ${humanAge(warnS)}); a host failure now would lose them.${slowed}`,
+    detail: null,
+  };
+}
+
+/** The `root_disk` view of a root mount row. */
+export function rootDiskView(m: RootMountLike, rpo: RpoView = null): RootDisk {
+  const view: RootDisk = {
     volume_id: m.volumeId,
     mount_id: m.id,
     state: m.state,
@@ -138,6 +202,13 @@ export function rootDiskView(m: RootMountLike): RootDisk {
     unsaved_bytes: Math.max(0, Number(m.dirtyBytes ?? 0) || 0),
     warning: rootDiskWarning(m),
   };
+  if (rpo) {
+    const age = unsavedAgeS(m, rpo.now);
+    view.unsaved_age_s = age;
+    view.backpressure = m.backpressure === true;
+    view.warning ??= unsavedAgeWarning(age, rpo.warnS, view.backpressure);
+  }
+  return view;
 }
 
 const ROOT_COLUMNS = {
@@ -148,6 +219,8 @@ const ROOT_COLUMNS = {
   lastCommitAt: volumeMounts.lastCommitAt,
   dirtyBytes: volumeMounts.dirtyBytes,
   error: volumeMounts.error,
+  unsavedSince: volumeMounts.unsavedSince,
+  backpressure: volumeMounts.backpressure,
 };
 
 /**
@@ -159,10 +232,15 @@ export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<s
   const out = new Map<string, RootDisk>();
   const ids = [...new Set(sandboxIds.filter(Boolean))];
   if (!ids.length) return out;
-  const rows = await db.select(ROOT_COLUMNS).from(volumeMounts).where(and(
-    inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt),
-  ));
-  for (const r of rows) out.set(r.sandboxId, rootDiskView(r));
+  const rows = await db.select({ ...ROOT_COLUMNS, orgId: sandboxes.orgId, diskGb: sandboxes.diskGb, metadata: sandboxes.metadata })
+    .from(volumeMounts)
+    .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt)));
+  const warnS = volRpoLimits().warnS;
+  for (const r of rows) {
+    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS } : null;
+    out.set(r.sandboxId!, { ...rootDiskView(r, rpo), ...rootDiskSize(r as RootSandboxLike) });
+  }
   return out;
 }
 

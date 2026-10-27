@@ -56,6 +56,7 @@ on:
       # deploy-breaking bug in it shipped to main without redeploying.)
       - 'infra/env.sh'
       - 'infra/scripts/select-cp-targets.py'
+      - 'infra/scripts/cp-disk-maintenance.sh'
       - 'infra/systemd/platinum-control-plane@.service'
       - '.github/workflows/deploy-cp.yml'
   workflow_dispatch:
@@ -163,6 +164,27 @@ jobs:
               echo "::notice title=CI deploy public key::$deploy_public_key platinum-ci-deploy"
               exit 1
             fi
+          done
+
+      # A deploy writes a staged tree, binaries and a dependency install onto
+      # each node's root disk. On 2026-10-27 pt-cp's 17 GB root was at 98%
+      # (394 MB free): the upload spool already refused every file upload, and a
+      # deploy onto that disk could have taken the API down. So every node first
+      # sheds its reclaimable bytes (infra/scripts/cp-disk-maintenance.sh, the
+      # same fixed set cp-maintenance.yml applies), and the deploy refuses, before
+      # it writes anything, on a node still under the floor.
+      - name: Root-disk preflight (prune, then refuse below the floor)
+        env:
+          MIN_FREE_MB: ${{ vars.CP_DEPLOY_MIN_FREE_MB || '1536' }}
+        run: |
+          set -euo pipefail
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            echo "::group::$alias root disk"
+            ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" \
+              "sudo -n env PT_MAINT_MODE=predeploy PT_MAINT_MIN_FREE_MB=$MIN_FREE_MB bash -s" \
+              < infra/scripts/cp-disk-maintenance.sh
+            echo "::endgroup::"
           done
 
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for

@@ -153,6 +153,7 @@ infra/cp-swap.sh
 infra/caddy/**
 infra/env.sh
 infra/scripts/select-cp-targets.py
+infra/scripts/cp-disk-maintenance.sh
 infra/systemd/platinum-control-plane@.service
 .github/workflows/deploy-cp.yml'
 # Pinned deliberately: adding a control-plane trigger path changes which host
@@ -161,6 +162,8 @@ infra/systemd/platinum-control-plane@.service
 # deploy; it is not host protocol, and a host roll waiting on it is harmless.
 # select-cp-targets.py scopes both deployments; waiting ensures the selected CP
 # has completed the same rollout contract before any regional host mutation.
+# cp-disk-maintenance.sh (2026-10-27): the deploy's root-disk preflight; not host
+# protocol, and a host roll waiting on it is harmless.
 [ "$got" = "$want" ] || {
   echo 'deploy-cp.yml trigger paths changed — confirm the host gate should treat the new path as protocol-relevant, then update this list' >&2
   diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true

@@ -69,7 +69,8 @@ func isDeferredNotFailed(op, errMsg string) bool {
 func isSubjectGoneFailure(op, errMsg string) bool {
 	// A live disk grow the guest cannot take is final for that box, and the
 	// control plane stops asking (disk_grow.go); nobody can act on a page.
-	if op == "sandbox.grow_disk" && strings.HasPrefix(errMsg, growDiskUnsupported) {
+	// A root disk that grows at its next start is waiting, not failing.
+	if op == "sandbox.grow_disk" && (strings.HasPrefix(errMsg, growDiskUnsupported) || strings.HasPrefix(errMsg, growDiskLater)) {
 		return true
 	}
 	// A live resize the VM cannot take (no headroom at boot, an old guest) is

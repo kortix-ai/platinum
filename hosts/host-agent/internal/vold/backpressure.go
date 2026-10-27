@@ -1,0 +1,183 @@
+package vold
+
+// The work RPO (ptxp-v2 section 2, "RPO for work: <= 60 s, enforced";
+// component D).
+//
+//   - Measure: every epoch remembers its first write (epoch.firstWrite), so
+//     a mount knows the age of its oldest write not yet in a commit
+//     (UnsavedSince), across a daemon restart too (epochRec.FirstWrite).
+//     It goes to the control plane in the heartbeat (volSave, host-agent).
+//   - Alert: past Policy.RpoAlertS, vold.rpo_breach with the mount, the
+//     volume and the last commit error, at most once an hour per mount.
+//   - Backpressure: past Policy.BackpressureS unsaved, or BackpressureBytes
+//     dirty, writes and discards are slowed: one at a time, each held
+//     bpDelay before it runs. The guest sees a slow disk, never an error, so
+//     unsaved data cannot grow without bound while the cause is fixed. The
+//     write-back of a commit's own freeze is never slowed (it is what ends
+//     the breach).
+//   - Never discard: unchanged (#2028): nothing here drops a write.
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+)
+
+// bpDelay is what each write waits under backpressure. With one write at a
+// time and the device's 512 KiB largest request, the guest can still write
+// about 20 MB/s: slow enough to bound the overlay, fast enough that the
+// box stays usable while the commit path recovers.
+const bpDelay = 25 * time.Millisecond
+
+// noteWrite records the epoch's first write (unix nanos), once. It is in
+// state.json right after (off the write path), so a daemon restart does not
+// read an idle box's last write as hours unsaved.
+func (m *Mount) noteWrite(e *epoch) {
+	if e.firstWrite.Load() != 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	if e.firstWrite.CompareAndSwap(0, now) && m.rpoOn.Load() {
+		go m.persistFirstWrite(e.id, now)
+	}
+}
+
+func (m *Mount) persistFirstWrite(id int, at int64) {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for i := range m.st.Epochs {
+		if m.st.Epochs[i].E == id && m.st.Epochs[i].FirstWrite == 0 {
+			m.st.Epochs[i].FirstWrite = at
+			_ = m.saveStateLocked()
+			return
+		}
+	}
+}
+
+// UnsavedSince is when the oldest write not yet in a commit happened; zero
+// when every write is committed.
+func (m *Mount) UnsavedSince() time.Time {
+	ls := m.acquire()
+	defer m.release(ls)
+	var oldest int64
+	consider := func(e *epoch) {
+		if e == nil || e.bm.empty() {
+			return
+		}
+		fw := e.firstWrite.Load()
+		if fw == 0 {
+			// Written before this process knew (an epoch recovered without
+			// a record): as old as the last commit, which is the most it
+			// could be.
+			m.stMu.Lock()
+			fw = m.st.LastCommitAt.UnixNano()
+			m.stMu.Unlock()
+			if fw <= 0 {
+				fw = time.Now().UnixNano()
+			}
+			e.firstWrite.CompareAndSwap(0, fw)
+		}
+		if oldest == 0 || fw < oldest {
+			oldest = fw
+		}
+	}
+	consider(ls.active)
+	for _, e := range ls.frozen {
+		consider(e)
+	}
+	if oldest == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, oldest)
+}
+
+// dirtyBytes is the bytes written and not yet committed (Stats' figure,
+// without the rest of Stats).
+func (m *Mount) dirtyBytes() int64 {
+	ls := m.acquire()
+	defer m.release(ls)
+	var n int64
+	if ls.active != nil {
+		n += ls.active.bm.setUnits.Load() * UnitSize
+	}
+	for _, e := range ls.frozen {
+		n += e.bm.setUnits.Load() * UnitSize
+	}
+	return n
+}
+
+// rpoCheck runs from the commit loop about once a second: it sets or clears
+// backpressure and raises the breach alert.
+func (m *Mount) rpoCheck(now time.Time) {
+	m.stMu.Lock()
+	p := m.st.Policy
+	m.stMu.Unlock()
+	// Only a mount with an RPO persists its epochs' first writes as they
+	// happen (no extra state write with the flag off).
+	m.rpoOn.Store(p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave)
+	if p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0 {
+		m.bp.Store(false)
+		return
+	}
+	since := m.UnsavedSince()
+	if since.IsZero() {
+		m.bp.Store(false)
+		return
+	}
+	age := now.Sub(since)
+	var dirty int64
+	if p.BackpressureBytes > 0 {
+		dirty = m.dirtyBytes()
+	}
+	over := (p.BackpressureS > 0 && age > time.Duration(p.BackpressureS)*time.Second) ||
+		(p.BackpressureBytes > 0 && dirty > p.BackpressureBytes)
+	if over && !m.closed.Load() {
+		if m.bp.CompareAndSwap(false, true) {
+			m.d.alert("vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes): %s",
+				age.Round(time.Second), dirty, m.lastErrText()), m.rpoTags(age))
+		}
+	} else if m.bp.CompareAndSwap(true, false) {
+		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s)", m.key(), age.Round(time.Second))
+	}
+	if p.RpoAlertS > 0 && age > time.Duration(p.RpoAlertS)*time.Second {
+		n := now.UnixNano()
+		if last := m.rpoAlert.Load(); n-last > int64(time.Hour) && m.rpoAlert.CompareAndSwap(last, n) {
+			// One message that does not change with the duration, so the
+			// alerts group instead of paging per mount per minute.
+			m.d.alert("vold.rpo_breach", fmt.Errorf("a single-writer volume mount has writes older than its RPO that are not saved: %s", m.lastErrText()), m.rpoTags(age))
+		}
+	}
+}
+
+func (m *Mount) lastErrText() string {
+	if p := m.lastErr.Load(); p != nil && *p != "" {
+		return "last commit error: " + *p
+	}
+	return "no commit error (commits are slow or not running)"
+}
+
+func (m *Mount) rpoTags(age time.Duration) map[string]string {
+	st := m.snapshotState()
+	return map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "sandboxId": st.SandboxID,
+		"generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "unsavedFor": age.Round(time.Second).String()}
+}
+
+// throttle holds a write while the mount is under backpressure. It never
+// fails the write: a cancelled request goes on at once.
+func (m *Mount) throttle(ctx context.Context) {
+	if !m.bp.Load() || m.freezing.Load() {
+		return
+	}
+	m.bpMu.Lock()
+	defer m.bpMu.Unlock()
+	if !m.bp.Load() || m.freezing.Load() {
+		return // a commit's freeze (or the save that ended it) began meanwhile
+	}
+	t := time.NewTimer(bpDelay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}

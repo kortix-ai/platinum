@@ -2,14 +2,25 @@
 use super::boxes::{rows, seg, DevBox};
 use super::metrics::Span;
 use super::{Bytes, Ctx, Result, Secret, Value};
+use sha2::Digest as _;
 use std::time::{Duration, Instant};
 
 /// `PUT /v1/sandboxes/:id/files` (or `/files/atomic`: a temp file renamed
 /// over `path`, which also replaces a running executable without ETXTBSY).
 pub async fn put_file(ctx: &Ctx, b: &DevBox, path: &str, data: Bytes, mode: u32, atomic: bool) -> Result<()> {
+    put_file_within(ctx, b, path, data, mode, atomic, Duration::from_secs(60)).await
+}
+
+fn check_box_path(path: &str) -> Result<()> {
     if !path.starts_with('/') || path.contains('\0') || path.split('/').any(|s| s == "..") {
         return Err(super::ApiError::Invalid(format!("not an absolute box path: {path:?}")));
     }
+    Ok(())
+}
+
+/// [`put_file`], refusals (429/503) sent again for at most `refused`.
+async fn put_file_within(ctx: &Ctx, b: &DevBox, path: &str, data: Bytes, mode: u32, atomic: bool, refused: Duration) -> Result<()> {
+    check_box_path(path)?;
     let mut span = Span::start("box.put_file");
     span.on_box(&b.name, &b.id, b.region.as_deref()).bytes(data.len() as u64);
     // At least 100 KB/s before it counts as stuck; the host write itself is 120 s.
@@ -22,10 +33,174 @@ pub async fn put_file(ctx: &Ctx, b: &DevBox, path: &str, data: Bytes, mode: u32,
         .query("mode", format!("{:o}", mode & 0o7777))
         .bytes(data)
         .timeout(timeout)
+        .retry_refused(refused)
         .send_unit()
         .await;
+    if let Some(why) = r.as_ref().err().and_then(spool_refusal) {
+        span.attr("reason", why);
+    }
     ctx.client.record(span.end(r.is_ok(), r.as_ref().err().and_then(|e: &super::ApiError| e.code())));
     r
+}
+
+/// Why the API's upload spool refused a file (`503 overloaded`, "file
+/// upload spool is busy (disk-short), retry shortly" — apps/api
+/// fileUploadSpool.ts): `busy`, `org-cap`, `disk-short`, `unavailable`, ….
+pub fn spool_refusal(e: &super::ApiError) -> Option<String> {
+    if e.code() != Some("overloaded") {
+        return None;
+    }
+    let m = match e {
+        super::ApiError::Http { message, .. } => message.as_str(),
+        _ => return None,
+    };
+    let (_, rest) = m.split_once('(')?;
+    let (why, _) = rest.split_once(')')?;
+    Some(why.trim().to_string()).filter(|w| !w.is_empty() && w.len() <= 40)
+}
+
+/// How [`put_file_robust`] got the bytes onto the box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sent {
+    /// One `PUT /files/atomic`.
+    Files,
+    /// Base64 parts through `exec`, joined on the box: the files API was refusing.
+    Exec,
+}
+
+/// The first PUT's refusals are retried this long before the exec path.
+const PUT_FIRST: Duration = Duration::from_secs(6);
+/// The last resort: the PUT again, backing off, this long.
+const PUT_LAST: Duration = Duration::from_secs(60);
+/// Base64 bytes per exec: one `sh -c` argument stays under Linux's 128 KiB
+/// per-argument limit (MAX_ARG_STRLEN).
+pub const EXEC_PART: usize = 96 * 1024;
+/// Parts in flight at once (the per-box exec bucket is 50/s, burst 100).
+const EXEC_PARALLEL: usize = 6;
+
+/// A file onto the box, atomically (a temp file renamed over `path`), that
+/// does not depend on one API path being healthy. One `PUT /files/atomic`
+/// first (its refusals retried for a few seconds); when the files API
+/// refuses (`503 overloaded`: its upload spool, see [`spool_refusal`]),
+/// fails with a 5xx or times out, the bytes go as base64 parts through
+/// `exec` (a request that never touches the upload spool), are joined on
+/// the box, checked (size and sha256) and renamed into place; if that fails
+/// too, the PUT again with growing backoff. A box that is not running ends
+/// it at once. Prod 2026-10-27: the PUT of a 5 MB build answered 503
+/// `overloaded` 17 times in 60 s and the new box was never set up.
+/// `PTXP_PUT_VIA=exec` skips the PUT (a files API known to be refusing; the
+/// live E2E uses it to run the exec path on a real box).
+pub async fn put_file_robust(ctx: &Ctx, b: &DevBox, path: &str, data: Bytes, mode: u32) -> Result<Sent> {
+    check_box_path(path)?;
+    if std::env::var("PTXP_PUT_VIA").as_deref() == Ok("exec") {
+        return put_by_exec(ctx, b, path, &data, mode).await.map(|()| Sent::Exec);
+    }
+    let first = match put_file_within(ctx, b, path, data.clone(), mode, true, PUT_FIRST).await {
+        Ok(()) => return Ok(Sent::Files),
+        Err(e) if worth_another_path(&e) => e,
+        Err(e) => return Err(e),
+    };
+    match put_by_exec(ctx, b, path, &data, mode).await {
+        Ok(()) => return Ok(Sent::Exec),
+        Err(e) if super::exec::not_running(&e) => return Err(e),
+        Err(_) => {}
+    }
+    // Both paths failed: the PUT again, backing off (never faster than the
+    // server's hint, never slower than 30 s between tries).
+    let t0 = Instant::now();
+    let mut last = first;
+    for attempt in 1u32.. {
+        let wait = last.retry_wait(attempt).max(super::error::backoff(attempt));
+        if t0.elapsed() + wait > PUT_LAST {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        match put_file_within(ctx, b, path, data.clone(), mode, true, Duration::ZERO).await {
+            Ok(()) => return Ok(Sent::Files),
+            Err(e) if worth_another_path(&e) => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// A refusal, a 5xx, a timeout or a cut: another path (or later) may work.
+fn worth_another_path(e: &super::ApiError) -> bool {
+    !super::exec::not_running(e) && e.is_transient()
+}
+
+/// The exec path of [`put_file_robust`]: parts into a fresh folder, then
+/// one exec joins, checks and renames them.
+async fn put_by_exec(ctx: &Ctx, b: &DevBox, path: &str, data: &[u8], mode: u32) -> Result<()> {
+    use base64::Engine as _;
+    let mut span = Span::start("box.put_file_exec");
+    span.on_box(&b.name, &b.id, b.region.as_deref()).bytes(data.len() as u64);
+    let r = async {
+        let dir = format!("/var/tmp/.ptxp-put-{}", super::util::rand_hex(6));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+        let parts = exec_parts(&dir, &b64);
+        span.attr("parts", parts.len() as u64);
+        // A few at a time, each its own future over owned text (a stream of
+        // borrowing closures is not `Send` for the callers' spawned tasks).
+        let mut results: Vec<Result<super::exec::ExecResult>> = Vec::with_capacity(parts.len());
+        for group in parts.chunks(EXEC_PARALLEL) {
+            let futs: Vec<_> = group.iter().cloned().map(|s| Box::pin(async move { super::exec::exec(ctx, b, &s, Duration::from_secs(30)).await })).collect();
+            results.extend(futures_util::future::join_all(futs).await);
+        }
+        let mut failed = None;
+        for r in results {
+            match r {
+                Ok(x) if x.ok() => {}
+                Ok(x) => failed = failed.or(Some(super::ApiError::Invalid(format!("writing a part on {}: {}", b.name, x.tail(200))))),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        if let Some(e) = failed {
+            let _ = super::exec::exec(ctx, b, &format!("rm -rf {}", super::exec::sh_quote(&dir)), Duration::from_secs(10)).await;
+            return Err(e);
+        }
+        span.phase("parts");
+        let sha: String = sha2::Sha256::digest(data).iter().map(|x| format!("{x:02x}")).collect();
+        let j = super::exec::exec(ctx, b, &join_script(&dir, path, data.len(), &sha, mode), Duration::from_secs(60)).await?;
+        if !j.ok() || j.stdout.lines().last().map(str::trim) != Some("ok") {
+            return Err(super::ApiError::Invalid(format!("joining the parts on {}: {}", b.name, j.tail(200))));
+        }
+        span.phase("join");
+        Ok(())
+    }
+    .await;
+    ctx.client.record(span.end(r.is_ok(), r.as_ref().err().and_then(|e: &super::ApiError| e.code())));
+    r
+}
+
+/// One script per part: `printf` of at most [`EXEC_PART`] base64 bytes into
+/// `<dir>/<index>` (zero-padded, so a glob joins them in order).
+pub fn exec_parts(dir: &str, b64: &str) -> Vec<String> {
+    let d = super::exec::sh_quote(dir);
+    b64.as_bytes()
+        .chunks(EXEC_PART)
+        .enumerate()
+        // Base64 is ASCII: every chunk is valid UTF-8 and needs no quoting beyond '…'.
+        .map(|(i, c)| format!("mkdir -p {d} && printf %s '{}' > {d}/{i:06}", std::str::from_utf8(c).unwrap_or_default()))
+        .collect()
+}
+
+/// Joins the parts, checks the size and the sha256, sets the mode and renames
+/// the result over `path` (the same inode swap as `/files/atomic`); the parts
+/// are removed whatever happens. Prints `ok` last on success.
+pub fn join_script(dir: &str, path: &str, len: usize, sha: &str, mode: u32) -> String {
+    format!(
+        "d={d}; f={p}; t=\"$f.ptxp-put-$$\"; mkdir -p \"$(dirname \"$f\")\" && cat \"$d\"/* | base64 -d > \"$t\" \
+         && [ \"$(wc -c < \"$t\" | tr -d ' ')\" = {len} ] \
+         && [ \"$( (sha256sum \"$t\" 2>/dev/null || shasum -a 256 \"$t\") | cut -d' ' -f1)\" = {sha} ] \
+         && chmod {mode:o} \"$t\" && mv -f \"$t\" \"$f\"; rc=$?; rm -rf \"$d\" \"$t\"; \
+         [ $rc = 0 ] || {{ echo 'the parts did not join' >&2; exit 1; }}; echo ok",
+        d = super::exec::sh_quote(dir),
+        p = super::exec::sh_quote(path),
+        sha = super::exec::sh_quote(sha),
+        mode = mode & 0o7777,
+    )
 }
 
 #[derive(Clone, Debug)]

@@ -1535,7 +1535,11 @@ export const volumeCommits = pgTable('volume_commits', {
   // refuse (or redirect) such a commit on this alone.
   subPath: text('sub_path').notNull().default(''),
   imageSha: text('image_sha').notNull(),
-  indexSha: text('index_sha').notNull(),
+  // NULL: the commit was accepted without its file index (ptxp-v2 P1, a
+  // single-writer mount under flags.vol_async_index_enabled) and the host
+  // has not reported it yet (vol/hostApi.ts hostCommitIndexed). The data is
+  // the image; only the files API, which reads the index, waits for it.
+  indexSha: text('index_sha'),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
   logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
   fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
@@ -1559,6 +1563,11 @@ export const volumeCommits = pgTable('volume_commits', {
   // small slice of an ever-growing table; without these they seq-scan it.
   jsonPendingIdx: index('volume_commits_json_pending_idx').on(t.createdAt).where(sql`${t.s3Written} = false`),
   expiredIdx: index('volume_commits_expired_idx').on(t.expiredAt).where(sql`${t.expiredAt} is not null and ${t.purgedAt} is null`),
+  // The late-index reconciler (vol/lateIndex.ts): the few commits accepted
+  // without their index. Built CONCURRENTLY by
+  // migrations/2026-10-27-volume-commits-index-pending.sql (0157 carries the
+  // snapshot only).
+  indexPendingIdx: index('volume_commits_index_pending_idx').on(t.createdAt).where(sql`${t.indexSha} is null`),
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
@@ -1678,6 +1687,13 @@ export const volumeMounts = pgTable('volume_mounts', {
   // The newest drive change-log row (seq) a log read handed this mount's
   // host: other mounts' versions it may hold before they reach head.
   driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
+  // ptxp-v2 P1 work RPO (flags.vol_rpo_enabled): when the oldest write the
+  // host holds for this mount and has not committed was made (NULL: every
+  // write is saved, or the host does not report it). From the heartbeat's
+  // volSave; root_disk.unsaved_age_s is now minus this.
+  unsavedSince: timestamp('unsaved_since', { withTimezone: true }),
+  // The host is slowing this mount's writes (its RPO backpressure).
+  backpressure: boolean('backpressure').notNull().default(false),
   // The two marks above as they stood for prev_generation: a re-point of a
   // confirmed row moves them here and starts the new generation's empty.
   prevSyncedHeadSeq: bigint('prev_synced_head_seq', { mode: 'number' }),

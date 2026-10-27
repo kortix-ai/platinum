@@ -582,6 +582,8 @@ const HeartbeatBody = z.object({
   // must not fail the beat (volUnflushedList drops it), and neither may a
   // null list: a 400 here stops the whole heartbeat and ages the host out.
   volUnflushed: z.array(z.unknown()).max(10_000).nullable().optional(),
+  // ptxp-v2 P1 work RPO: the single-writer mounts' unsaved age (vol/hostApi.ts hostVolSave).
+  volSave: z.array(z.unknown()).max(10_000).nullable().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
@@ -1799,6 +1801,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.dataDiskReportedAt = new Date();
     }
 
+    // ptxp-v2 P1 work RPO: the single-writer mounts' unsaved age, onto their
+    // rows (root_disk.unsaved_age_s). Off the beat's critical path: a slow
+    // update never fails or delays the heartbeat.
+    if (Array.isArray(body.volSave)) {
+      const { hostVolSave } = await import('../vol/hostApi');
+      void hostVolSave(id, body.volSave).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
+    }
+
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
@@ -2917,6 +2927,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostMetaFlushed(id, c.req.param('commitId'));
+    return c.json(r.body, r.status as any);
+  })
+  // ptxp-v2 P1: the file index of a commit accepted without one landed.
+  .post('/:id/vol/commits/:commitId/index', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { hostCommitIndexed } = await import('../vol/hostApi');
+    const r = await hostCommitIndexed(id, c.req.param('commitId'), await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
   .post('/:id/vol/blocks/flushed', async (c) => {

@@ -35,7 +35,9 @@ fn a_session_keeps_every_byte_and_resumes_from_an_offset() {
     }
     assert_eq!(start, Some(0));
     let text = String::from_utf8_lossy(&got);
-    let lines: Vec<&str> = text.split("\r\n").filter(|l| l.starts_with('L')).collect();
+    // The shell's prompt ("$ ", or "# " as root) can land in front of the
+    // first line: it prints after the typed command's echo, not before it.
+    let lines: Vec<&str> = text.split("\r\n").map(|l| l.trim_start_matches(['$', '#', ' '])).filter(|l| l.starts_with('L')).collect();
     assert_eq!(lines.len(), 3000, "every line, none dropped");
     assert!(lines.iter().enumerate().all(|(i, l)| *l == format!("L{}", i + 1)));
     drop(c);

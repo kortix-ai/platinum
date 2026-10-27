@@ -245,7 +245,8 @@ pub struct Gate {
     /// From the start of the attach: a question not ready by then is
     /// dropped and the window opens here.
     pub wait: Duration,
-    /// Unanswered this long: the default.
+    /// Unanswered this long: the window opens here (never the default:
+    /// a window nobody answered does not make a new box).
     pub timeout: Duration,
     /// Where the session reports what the gate did (the caller keeps a clone).
     pub outcome: Arc<Mutex<Option<GateOutcome>>>,
@@ -275,9 +276,9 @@ pub enum Answered {
     Key,
     /// Enter: the default.
     Enter,
-    /// No answer in time: the default.
+    /// No answer in time: here.
     Timeout,
-    /// The input ended: the default.
+    /// The input ended: here.
     EndOfInput,
 }
 
@@ -628,8 +629,8 @@ impl<R: Remote> Session<'_, R> {
 
     /// The gate's question, once the first connection is open: wait for it
     /// until `gate.wait` from the start (a question not ready by then is
-    /// dropped: the window opens here), show it, take one key, or the
-    /// default after `gate.timeout`.
+    /// dropped: the window opens here), show it, take one key (Enter: the
+    /// default), or open here after `gate.timeout`.
     async fn ask(&mut self, mut g: Gate) -> Gated {
         // The question's task is not stopped when the window stops waiting:
         // a late probe still lands where the caller keeps it (the next window).
@@ -659,7 +660,10 @@ impl<R: Remote> Session<'_, R> {
         let asked = Instant::now();
         let timeout = tokio::time::sleep(g.timeout);
         tokio::pin!(timeout);
-        let fallback = pick.default.min(pick.options.len() - 1);
+        // Unanswered (the timeout, or the input ended): the window opens on
+        // the box it was opened for. Only a key or Enter makes a new box: a
+        // window nobody answered must never create (and bill) one.
+        let unanswered = here.min(pick.options.len() - 1);
         let (choice, how) = loop {
             tokio::select! {
                 i = self.term.input.recv() => match i {
@@ -676,13 +680,13 @@ impl<R: Remote> Session<'_, R> {
                         }
                         ptxp_ui::prompt::PickKey::Ignore => {}
                     },
-                    Some(Input::Eof) | None => break (fallback, Answered::EndOfInput),
+                    Some(Input::Eof) | None => break (unanswered, Answered::EndOfInput),
                 },
                 Some(ev) = self.term.events.recv() => if let Event::Hangup = ev {
                     g.report(out);
                     return Gated::End(Ok(0));
                 },
-                _ = &mut timeout => break (fallback, Answered::Timeout),
+                _ = &mut timeout => break (unanswered, Answered::Timeout),
             }
         };
         self.term.out.write(b"\r\x1b[K");

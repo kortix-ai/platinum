@@ -310,6 +310,8 @@ class Pool:
 
     def _drop(self, box, why=""):
         t0 = time.time()
+        with self.lock:
+            box.state = "deleting"      # get/checkout stop picking it before the DELETE is sent
         code, _, _ = box.org.req("DELETE", f"/v1/sandboxes/{box.sid}", timeout=90)
         with self.lock:
             if box.running_since:
@@ -498,6 +500,11 @@ def op_get(pool, i, t):
     if not box:
         return {"op": "get", "code": 0, "ok": False, "harness": True, "error": "harness: no box"}
     code, b, _ = box.org.req("GET", f"/v1/sandboxes/{box.sid}", timeout=30, retry_503=False, retry_429=False)
+    if code == 404 and box.state not in ("running", "stopped"):
+        # The pool's own delete (a recreate, retire or close) reached the API while this GET was in
+        # flight. A 404 for a box the pool never started deleting stays a platform failure.
+        return {"op": "get", "code": code, "ok": False, "harness": True,
+                "error": "harness: the pool deleted this box while the GET was in flight"}
     if code != 200:
         return {"op": "get", "code": code, "ok": False}
     if not isinstance(b, dict) or b.get("id") != box.sid:

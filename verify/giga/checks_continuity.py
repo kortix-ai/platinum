@@ -529,7 +529,7 @@ class Preview(Continuous):
             ws = {k: [r for r in v if t0 <= r[0] <= t1] for k, v in self.ws.items()}
         ok_t = [r[1] for r in h if r[2]]
         gaps = _gaps(ok_t, t0, t1)
-        ws_gaps = [max(_gaps([r[0] for r in v if r[1]], t0, t1) or [0]) for v in ws.values()]
+        ws_gaps = {k: max(_gaps([r[0] for r in v if r[1]], t0, t1) or [0]) for k, v in ws.items()}
         why = []
         wrong = [r for r in h if r[3] == 200 and not r[2]]
         if wrong:
@@ -537,7 +537,10 @@ class Preview(Continuous):
         ws_bad = [r for v in ws.values() for r in v if not r[1] and r[3] is None]
         if ws_bad:
             why.append(f"{len(ws_bad)} WebSocket echo(es) came back wrong (wrong app identity or stale/invalid challenge response)")
-        ws_max = max(ws_gaps) if ws_gaps else 0
+        ws_gap_socket = max(ws_gaps, key=ws_gaps.get) if ws_gaps else None
+        ws_max = ws_gaps[ws_gap_socket] if ws_gap_socket is not None else 0
+        ws_gap_at = (_gap_at([r[0] for r in ws[ws_gap_socket] if r[1]], t0, t1)
+                     if ws_gap_socket is not None else None)
         closes = [c for c in self.closes if t0 <= c[0] <= t1]
         if ws_max > self.WS_GAP_MS:
             close_note = (f", across {len(closes)} server close(s) ({', '.join(sorted({str(c[1]) for c in closes}))})"
@@ -548,6 +551,7 @@ class Preview(Continuous):
         fails = [r for r in h if not r[2]]
         return {"lat": lk.dist([r[4] for r in h if r[2]]), "ws_rtt": lk.dist([r[2] for v in ws.values() for r in v if r[1]]),
                 "max_gap_ms": max(gaps) if gaps else None, "ws_max_gap_ms": ws_max, "n": len(h),
+                "ws_max_gap_at": ws_gap_at, "ws_max_gap_socket": ws_gap_socket,
                 "duration_s": t1 - t0, "ws_samples": {k: sum(1 for r in v if r[1]) for k, v in ws.items()},
                 "max_gap_at": _gap_at(ok_t, t0, t1), "ws_closes": len(closes), "notes": notes,
                 "http_errors": len(fails), "codes": sorted({r[3] for r in fails})[:5], "wrong": why,

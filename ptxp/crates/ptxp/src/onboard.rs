@@ -1413,9 +1413,9 @@ pub async fn boot(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::R
 async fn create_sized(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::Result<DevBox> {
     match boxes::create(ctx, name, size).await {
         // Over this org's per-box cap: the default size fits every paid tier.
-        Err(e) if size != spec::DEFAULT_SIZE && is_size_refusal(&e) => {
-            tk.set(&format!("{} is over your plan's limit: {}", size_label(size), spec::size_text(spec::DEFAULT_SIZE.cpu, spec::DEFAULT_SIZE.ram_mb)));
-            boxes::create(ctx, name, spec::DEFAULT_SIZE).await
+        Err(e) if size != spec::FALLBACK_SIZE && is_size_refusal(&e) => {
+            tk.set(&format!("{} is over your plan's limit: {}", size_label(size), spec::size_text(spec::FALLBACK_SIZE.cpu, spec::FALLBACK_SIZE.ram_mb)));
+            boxes::create(ctx, name, spec::FALLBACK_SIZE).await
         }
         r => r,
     }
@@ -1942,7 +1942,7 @@ mod tests {
         };
         let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
         let text = lines.join("\n");
-        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "main, 4 cpu · 8 GB, eu-west (nearest)", "Enter to start", "timings shared", "write to ~/Desktop, ~/Downloads"] {
+        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "main, 16 cpu · 64 GB, eu-west (nearest)", "Enter to start", "timings shared", "write to ~/Desktop, ~/Downloads"] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
         // One value column for every row and item.

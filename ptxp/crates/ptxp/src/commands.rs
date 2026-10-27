@@ -61,13 +61,19 @@ pub(crate) fn out_caps() -> ptxp_ui::Caps {
 
 /// The JSON a box is in every command's output (the TS CLI's keys).
 pub fn pub_box(b: &DevBox) -> Value {
-    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": b.disk_warning() })
+    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": disk_warning(b) })
 }
 
 /// `main: disk not saving since 00:43 UTC (14.6 GB unsaved): …`, one per box
-/// whose disk the API says is not being saved (`root_disk.warning`).
+/// whose disk the API says is not being saved (`root_disk.warning`), or
+/// whose last save is over a minute old with changes unsaved.
 pub fn disk_warnings(boxes: &[DevBox]) -> Vec<String> {
-    boxes.iter().filter_map(|b| b.disk_warning().map(|w| format!("{}: {w}", b.name))).collect()
+    boxes.iter().filter_map(|b| disk_warning(b).map(|w| format!("{}: {w}", b.name))).collect()
+}
+
+/// The server's warning, else the client's RPO watch ([`DevBox::save_behind`]).
+fn disk_warning(b: &DevBox) -> Option<String> {
+    b.disk_warning().or_else(|| b.save_behind())
 }
 
 /// Prints [`disk_warnings`]: never quieted, a disk that is not saving loses work.
@@ -115,6 +121,11 @@ fn forwarded(name: &str) -> Vec<u16> {
 }
 
 /// `home  home-x at /home/dev, shared by every box · hook on · link on`.
+/// `disk  main2  80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full`.
+fn disk_lines(list: &[DevBox]) -> Vec<String> {
+    list.iter().filter_map(|b| Some(format!("disk  {}  {}", b.name, b.root_disk.as_ref()?.size_line()?))).collect()
+}
+
 fn status_footer(list: &[DevBox]) -> String {
     if crate::autopilot::on_box() {
         let here = std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).unwrap_or_default().trim().to_string());
@@ -146,7 +157,7 @@ fn kinds(v: &[String]) -> anyhow::Result<Vec<KindId>> {
         .collect()
 }
 
-fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
+pub(crate) fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
     if silent(g) {
         return;
     }
@@ -157,7 +168,7 @@ fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Dura
     let _ = ptxp_ui::eprintln_above(&s.render(ptxp_ui::caps(), 20));
 }
 
-fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
+pub(crate) fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
     if g.no_input || !ptxp_ui::prompt::possible() {
         return Err(CliError::new(format!("{q} (needs an answer)")).hint("pass --yes").code(2).into());
     }
@@ -493,7 +504,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
 
 async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
     match cmd {
-        Command::Status { wide } => status(g, wide).await,
+        Command::Status { wide, all } => status(g, wide, all).await,
+        Command::Rename { from, to } => crate::handles::rename(g, &from, &to).await,
+        Command::Retire { name, yes } => crate::handles::retire(g, &name, yes).await,
+        Command::Repoint { name, to, yes } => crate::handles::repoint(g, &name, &to, yes).await,
+        Command::Gc(a) => crate::gc::run(g, a).await,
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
@@ -647,7 +662,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         upgrade_here();
     }
     if !interactive {
-        return status(g, false).await;
+        return status(g, false, false).await;
     }
     let c = match ctx(g) {
         Ok(c) => c,
@@ -929,10 +944,10 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
 
 // ── boxes ────────────────────────────────────────────────────────────────────
 
-async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
+async fn status(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     // The cached list at once; the live one replaces it (DESIGN.md "Performance").
-    let cached = cache::all();
+    let cached = if all { cache::all() } else { boxes::offered(cache::all()) };
     let live_tty = g.output == Output::Table && ptxp_term::raw::is_tty(1) && !cached.is_empty();
     let mut drawn = 0;
     if live_tty {
@@ -943,7 +958,7 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
         out(&t)?;
     }
     let tk = Ui::new(silent(g) || g.output == Output::Json, false, None).task("refreshing");
-    let list = boxes::list(&c).await;
+    let list = if all { boxes::list_all(&c).await } else { boxes::list(&c).await };
     tk.clear();
     let list = list?;
     if g.output == Output::Json {
@@ -972,6 +987,9 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
     }
     if !g.quiet {
         for l in crate::ports_cmd::status_lines(&list.iter().map(|b| b.name.clone()).collect::<Vec<_>>()) {
+            ptxp_ui::note(&l);
+        }
+        for l in disk_lines(&list) {
             ptxp_ui::note(&l);
         }
         ptxp_ui::note(&status_footer(&list));
@@ -1137,9 +1155,16 @@ async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts)
     let to = match target {
         Some(newwin::Target::New) => {
             let ui = Ui::new(false, false, None);
-            let made = newwin::create(c, &ui, Some(&here.name), None).await;
+            let made = newwin::create(c, &ui, Some(&here.name), None, newwin::NewOpts::default()).await;
             ui.finish();
-            made?.b
+            match made {
+                Ok(m) => m.b,
+                // The window still opens: on the box it was opened for.
+                Err(e) => {
+                    ptxp_ui::warn(&format!("no new box ({}): this window opens on {}", short(&e), here.name));
+                    here
+                }
+            }
         }
         Some(newwin::Target::Box(name)) => boxes::must(c, Some(&name)).await?,
         _ => here,
@@ -1259,8 +1284,14 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
     let r = async {
         let src = boxes::wake(&c, src).await?;
         tk.set("saving the disk and forking");
+        let at = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
         let b = machine::fork_box(&c, &src, to).await?;
-        setup::setup_box(&c, &b, &tk).await?;
+        setup::setup_or_remove(&c, &b, &tk).await?;
+        if boxes::work_for_create(&c).await.volume().is_none() {
+            if let Some(text) = newwin::work_origin_text(newwin::Origin::Fork, &src.name, &at, None, false) {
+                let _ = ptxp_api::exec::exec(&c, &b, &newwin::work_origin_script(&b.name, &text), Duration::from_secs(20)).await;
+            }
+        }
         anyhow::Ok(b)
     }
     .await;
@@ -1286,7 +1317,7 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
 async fn new_cmd(g: &Global, a: NewArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
-    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref()).await;
+    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref(), newwin::NewOpts { saved: a.saved }).await;
     ui.finish();
     let made = r?;
     let attach_now = !a.no_attach && g.output != Output::Json && ptxp_term::raw::is_tty(0) && ptxp_term::raw::is_tty(1);
@@ -1330,9 +1361,17 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
     let ui = Ui::new(silent(g), false, None);
     let t0 = Instant::now();
     let have: Vec<String> = boxes::list(&c).await?.into_iter().map(|b| b.name).collect();
-    // The source: the box named (its live disk, committed once for every
-    // copy), else your saved machine, else main's live disk.
-    let saved = if from.is_none() { machine::read(&c).await?.filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
+    // The source (newwin::extra_from_saved): with a shared /work your saved
+    // machine; else the box named, or the default box, as it is now (its
+    // live disk, committed once for every copy). A save is days old while
+    // /work is per box: its repositories would be stale.
+    let saved = if from.is_none() {
+        let (m, work) = tokio::join!(machine::read(&c), boxes::work_for_create(&c));
+        let m = m?.filter(|m| m.versions.iter().any(|v| v.current));
+        m.filter(|_| newwin::extra_from_saved(false, work.volume().is_some(), true))
+    } else {
+        None
+    };
     // The guard's billing reads start as soon as the size is known: they run
     // while the source disk is saved, and a slow one never holds the create.
     let fresh = |base: &str| (1..=n).filter(|i| !have.contains(&format!("{base}-{i}"))).count();
@@ -1412,7 +1451,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
             let r = async {
                 let b = machine::boot_from(c, vol, at, &name, size, home, "scale").await?;
                 tk.set("setting up");
-                setup::setup_box(c, &b, &tk).await?;
+                setup::setup_or_remove(c, &b, &tk).await?;
                 anyhow::Ok(b)
             }
             .await;
@@ -1502,16 +1541,17 @@ fn parse_sessions(stdout: &str) -> (String, Vec<(String, String)>) {
 }
 
 async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
-    if a.disk.is_some() {
-        return Err(CliError::new("a box's disk cannot grow yet: root disks keep their size on Platinum today")
-            .hint("ptxp resize --cpu/--ram; for more disk, ptxp up <name> --disk N makes a bigger box")
-            .into());
+    if a.cpu.is_none() && a.ram.is_none() && a.disk.is_none() && a.autogrow.is_none() {
+        return Err(CliError::new("pass --cpu, --ram, --disk and/or --autogrow").hint("ptxp resize main --disk 200   ·   ptxp resize main --cpu 8 --ram 16g").code(2).into());
     }
-    if a.cpu.is_none() && a.ram.is_none() {
-        return Err(CliError::new("pass --cpu and/or --ram").hint("ptxp resize main --cpu 8 --ram 16g").code(2).into());
+    if a.disk.is_some() && (a.cpu.is_some() || a.ram.is_some()) {
+        return Err(CliError::new("grow the disk and change CPU or RAM in two commands").hint("ptxp resize main --disk 200, then ptxp resize main --cpu 8").code(2).into());
     }
     let c = ctx(g)?;
     let b = boxes::must(&c, a.name.as_deref()).await?;
+    if a.disk.is_some() || a.autogrow.is_some() {
+        return resize_disk(g, &c, &b, a.disk, a.autogrow).await;
+    }
     let running = b.is_running();
     let (to_cpu, to_ram) = (a.cpu.unwrap_or(b.cpu), a.ram.unwrap_or(b.ram_mb));
     let grow = to_cpu >= b.cpu && to_ram >= b.ram_mb;
@@ -1574,6 +1614,75 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
         v["ms"] = json!(t0.elapsed().as_millis() as u64);
         v["live"] = json!(live);
         json(&v)?;
+    }
+    Ok(0)
+}
+
+/// `ptxp resize --disk N` / `--autogrow`: the disk grows in place, live on a
+/// running box (nothing restarts, nothing is copied), else at its next start.
+async fn resize_disk(g: &Global, c: &Ctx, b: &boxes::DevBox, disk: Option<u32>, autogrow: Option<u32>) -> anyhow::Result<i32> {
+    let ui = Ui::new(silent(g), false, None);
+    if let Some(m) = autogrow {
+        let tk = ui.task(format!("Disk autogrow on {}", b.name));
+        match boxes::set_disk_autogrow(c, b, m).await {
+            Ok(()) => tk.ok(Some(&if m == 0 { "off".to_string() } else { format!("grows by itself, live, up to {m} GB when 90% full") })),
+            Err(e) => {
+                tk.fail(&short(&e));
+                ui.finish();
+                return Err(ptxp_api::Reported(1).into());
+            }
+        }
+    }
+    let Some(to) = disk else {
+        ui.finish();
+        return Ok(0);
+    };
+    if to < b.disk_gb {
+        ui.finish();
+        return Err(CliError::new(format!("{} has a {} GB disk; a disk only grows", b.name, b.disk_gb)).code(2).into());
+    }
+    if to == b.disk_gb {
+        ui.finish();
+        step_ok(g, "Disk", format!("{} is already {to} GB", b.name), None);
+        return Ok(0);
+    }
+    let tk = ui.task(format!("Growing {}'s disk", b.name));
+    tk.set(&format!("{} → {to} GB", b.disk_gb));
+    let t0 = Instant::now();
+    let r = boxes::grow_disk(c, b, to).await;
+    let how = match r {
+        Ok(boxes::DiskGrow::Now(_)) => {
+            let df = if b.is_running() {
+                exec::exec(c, b, "df -h / | tail -1 | awk '{print $2\" total, \"$4\" free\"}'", Duration::from_secs(20)).await.map(|r| r.stdout.trim().to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let df = if df.is_empty() { String::new() } else { format!(" ({df})") };
+            tk.ok(Some(&format!("{to} GB{df} · live, nothing restarted")));
+            "now"
+        }
+        Ok(boxes::DiskGrow::NextStart(why)) => {
+            tk.ok(Some(&format!("{to} GB at its next start · {why}")));
+            "next_start"
+        }
+        Ok(boxes::DiskGrow::Pending) => {
+            tk.ok(Some(&format!("{to} GB · asked; it lands within minutes, live (`ptxp status` shows it)")));
+            "pending"
+        }
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            if let Some(h) = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>()).and_then(crate::api_hint) {
+                ptxp_ui::eprintln_above(&format!("    {} {h}", paint(Tone::Dim, "→")))?;
+            } else {
+                ptxp_ui::eprintln_above(&format!("    {} the platform did not grow the disk; nothing was changed or restarted", paint(Tone::Dim, "→")))?;
+            }
+            return Err(ptxp_api::Reported(1).into());
+        }
+    };
+    ui.finish();
+    if g.output == Output::Json {
+        json(&json!({ "name": b.name, "disk_gb": to, "from_gb": b.disk_gb, "applies_at": how, "ms": t0.elapsed().as_millis() as u64 }))?;
     }
     Ok(0)
 }

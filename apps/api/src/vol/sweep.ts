@@ -58,7 +58,11 @@ export type SweepVolume = {
    */
   chunked?: boolean;
 };
-export type SweepRoot = { imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string };
+export type SweepRoot = {
+  imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string;
+  /** The commit's index has not landed (ptxp-v2 P1): no index.bin is not a missing root. */
+  indexPending?: boolean;
+};
 /** A parsed commit root: its image's map segments and its index pages. */
 export type ParsedRoot = { segments: Array<string | null | undefined>; pages: string[] };
 

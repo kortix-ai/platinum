@@ -1037,6 +1037,13 @@
       "when": 1793000000000,
       "tag": "0156_vol_replica_given",
       "breakpoints": true
+    },
+    {
+      "idx": 157,
+      "version": "7",
+      "when": 1793137385094,
+      "tag": "0157_vol_async_index_rpo",
+      "breakpoints": true
     }
   ]
 }

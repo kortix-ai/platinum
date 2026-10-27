@@ -37,8 +37,15 @@ export class VolConflict extends Error {
   }
 }
 
+// A commit whose index has not landed (index_sha NULL, ptxp-v2 P1) has the
+// ref's indexSha '': a host opens a mount from the image alone, and its next
+// commit's index is a full one. Readers of the index (the files API) check
+// indexPending first.
 export const refOf = (c: Pick<CommitRecord, 'id' | 'imageSha' | 'indexSha' | 'sizeBytes'>): CommitRef =>
-  ({ commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha, sizeBytes: Number(c.sizeBytes) });
+  ({ commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha ?? '', sizeBytes: Number(c.sizeBytes) });
+
+/** The commit was accepted without its file index, which has not landed yet. */
+export const indexPending = (c: Pick<CommitRecord, 'indexSha'>): boolean => c.indexSha == null;
 
 export async function commitById(id: string, ex: Tx = db): Promise<CommitRecord | null> {
   const [row] = await ex.select().from(volumeCommits).where(eq(volumeCommits.id, id)).limit(1);
@@ -111,7 +118,13 @@ export type SubmitArgs = {
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
-  imageSha: string; indexSha: string; sizeBytes: number;
+  /**
+   * null: the commit comes without its file index (ptxp-v2 P1, policy
+   * asyncIndex). Taken only as a fast-forward of the volume's single writer
+   * (its root mount); anything else is refused with index_required, and the
+   * host indexes inline and retries.
+   */
+  imageSha: string; indexSha: string | null; sizeBytes: number;
   logicalBytes: number; fileCount: number;
   stats?: Record<string, unknown>;
   authorKind: 'sandbox' | 'api_key' | 'user' | 'system';
@@ -560,10 +573,17 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     // the copies then, and nothing on its way can bring them).
     // A sub_path writer's image is the derived image, never equal to the full
     // base image; the gateway reports "nothing changed" by returning the base.
-    if (base && args.imageSha === base.imageSha && args.indexSha === base.indexSha && subPath === ''
+    if (base && args.imageSha === base.imageSha && (args.indexSha === base.indexSha || args.indexSha == null) && subPath === ''
       && !(carries && (vol.headCommitId !== args.baseCommitId || busy))) {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
       return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
+    }
+    // Without an index only the single writer's fast-forward (checkRootWriter
+    // held it to base == head): a side commit is merged, and a merge reads
+    // the side's index. After the noop check: an image identical to its base
+    // is a noop with or without one.
+    if (args.indexSha == null && !(root && args.mountId && root.id === args.mountId && subPath === '' && !busy)) {
+      throw new VolConflict(409, 'index_required', 'this commit must carry its file index: only a single-writer mount\'s fast-forward may come without one');
     }
     // The base the merge diffs against: never a head commit this mount was
     // not given (givenBase), or the merge deletes what the mount never saw.
@@ -663,7 +683,9 @@ export async function appendHead(tx: Tx, vol: VolumeRecord, c: {
   const [row] = await tx.insert(volumeCommits).values({
     id: c.id, volumeId: vol.id, orgId: vol.orgId, seq, onHead: true, kind: c.kind, parentId: vol.headCommitId,
     baseId: c.baseId ?? vol.headCommitId, authorKind: c.authorKind, authorId: c.authorId,
-    imageSha: c.ref.imageSha, indexSha: c.ref.indexSha, sizeBytes: c.ref.sizeBytes,
+    // '' is refOf's "no index yet" (a fork or restore of a commit whose index
+    // has not landed): stored as NULL, never as a sha.
+    imageSha: c.ref.imageSha, indexSha: c.ref.indexSha || null, sizeBytes: c.ref.sizeBytes,
     logicalBytes: c.logicalBytes, fileCount: c.fileCount, stats: c.stats ?? {}, createdAt: now,
   }).returning();
   await tx.update(volumes).set({

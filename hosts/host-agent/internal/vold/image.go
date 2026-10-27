@@ -253,6 +253,30 @@ func (m *ImageMap) Clone() *ImageMap {
 	return c
 }
 
+// growTo extends the map to size bytes (rounded up to whole blocks) with
+// holes, and reports whether it grew. Only the last segment of the old size
+// can change (when the old size ended inside it): its sha is forgotten so
+// the next Describe encodes it again at its new length. Never shrinks.
+func (m *ImageMap) growTo(size int64) bool {
+	nb := (size + BlockSize - 1) / BlockSize
+	old := int64(len(m.Blocks))
+	if nb <= old {
+		return false
+	}
+	m.Blocks = append(m.Blocks, make([]Sha, nb-old)...)
+	m.SizeBytes = nb * BlockSize
+	nseg := int((nb + SegmentBlocks - 1) / SegmentBlocks)
+	if old%SegmentBlocks != 0 {
+		if last := int(old / SegmentBlocks); last < len(m.segShas) {
+			m.segShas[last] = nil
+		}
+	}
+	for len(m.segShas) < nseg {
+		m.segShas = append(m.segShas, nil)
+	}
+	return true
+}
+
 // EmptyImage is an all-hole image of size bytes.
 func EmptyImage(size int64) *ImageMap {
 	nb := (size + BlockSize - 1) / BlockSize
@@ -328,6 +352,12 @@ func unmarshalImageMap(b []byte, d *ImageDesc) (*ImageMap, error) {
 	}
 	if d != nil {
 		m.FS = d.FS
+	}
+	// The descriptor's segment shas describe this map only at its size: a
+	// root disk's base.bin is grown past the image it was opened from
+	// (Daemon.create), and reusing that image's last, shorter segment would
+	// name the wrong blocks.
+	if d != nil && d.SizeBytes == size {
 		m.adoptSegments(d)
 	} else {
 		m.segShas = make([]*string, (nb+SegmentBlocks-1)/SegmentBlocks)

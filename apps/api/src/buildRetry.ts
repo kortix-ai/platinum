@@ -294,6 +294,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.logapply') return true;
   // A prewarm only warms a cache the mount fills on demand anyway (vol/prewarm.ts).
   if (op === 'volume.prewarm') return true;
+  // A late index (vol/lateIndex.ts) is retried by its reconciler.
+  if (op === 'volume.index') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 
@@ -418,7 +420,7 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // the list, so the same race paged on one op and was silent on the other.
   // A live disk grow the guest cannot take is final for that box (diskGrow.ts
   // stops asking), and one whose box stopped first is the same race as above.
-  if (op === 'sandbox.grow_disk' && msg.startsWith('grow_disk unsupported: ')) return true;
+  if (op === 'sandbox.grow_disk' && (msg.startsWith('grow_disk unsupported: ') || msg.startsWith('grow_disk later: '))) return true;
   // A live resize the VM cannot take is answered by /resize's stop-and-resize
   // fallback, a busy one by the caller's retry (liveResize.ts).
   if (op === 'sandbox.resize_live' && (msg.startsWith('resize_live unsupported: ') || msg.startsWith('resize_live busy: '))) return true;

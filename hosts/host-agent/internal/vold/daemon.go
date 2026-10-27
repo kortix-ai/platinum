@@ -120,6 +120,13 @@ type Daemon struct {
 	devNearLimit atomic.Bool
 	wb           *writeBehind
 
+	// idx: commits accepted without their file index, indexed behind
+	// (asyncindex.go).
+	idx     *indexQueue
+	idxOnce sync.Once
+	// idxManual (tests): no index workers; the test runs the queue.
+	idxManual bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -394,6 +401,15 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID
 	}
+	// A root disk is built with room for its filesystem to grow online
+	// (VolMount.DeviceBytes). Here, before any epoch exists, so every
+	// overlay and bitmap is sized from the grown base.
+	if spec.Root && m.st.writable() && spec.DeviceBytes > img.SizeBytes {
+		from := img.SizeBytes
+		img.growTo(spec.DeviceBytes)
+		m.st.DeviceBytes = img.SizeBytes
+		log.Printf("[vold] %s: root disk device %d -> %d MiB (the filesystem grows into it online)", spec.MountID, from>>20, img.SizeBytes>>20)
+	}
 	ls := &layerSet{base: img}
 	if m.st.writable() {
 		e, err := openEpoch(dir, 1, img.SizeBytes)
@@ -447,6 +463,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		}
 		e.commitID = r.CommitID
 		e.crash = r.Crash
+		e.firstWrite.Store(r.FirstWrite)
 		switch r.State {
 		case epActive:
 			if ls.active != nil { // two actives: the older one is frozen
@@ -522,6 +539,7 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: base.bin holds %.12s, the state's base is %.12s, and its image cannot be read: %w", dir, tag, st.BaseRef.ImageSha, err)
 		}
+		img.growTo(st.DeviceBytes)
 		log.Printf("[vold] %s: base.bin was behind the last commit; rebuilt from image %.12s", dir, st.BaseRef.ImageSha)
 		if err := writeBase(dir, img, st.BaseRef.ImageSha, false); err != nil {
 			return nil, err
@@ -532,7 +550,12 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 	if err != nil {
 		return nil, err
 	}
-	return unmarshalImageMap(bb, desc)
+	m, err := unmarshalImageMap(bb, desc)
+	if err != nil {
+		return nil, err
+	}
+	m.growTo(st.DeviceBytes)
+	return m, nil
 }
 
 // loadImage reads image.json and its map segments, through the local caches.
@@ -822,6 +845,8 @@ func (m *Mount) closeFiles() {
 // so the guest sees only latency. State from an earlier boot is discarded:
 // a host reset loses uncommitted data by contract.
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
+	// Late indexes first: they read committed images, never a mount.
+	d.RecoverIndexJobs()
 	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
 	var out []*Mount
 	for _, id := range ids {

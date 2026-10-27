@@ -18,7 +18,7 @@ import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tags
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
 import { growImage } from './grow';
-import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
+import { appendHead, commitById, indexPending, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
 import { scheduleDriveSync } from './driveSync';
 import { publishVolume, unpublishVolume } from './directory';
@@ -168,11 +168,16 @@ function requireS3(): VolS3 {
   return s3;
 }
 
-/** Byte-copy a commit's image.json and index.bin into a new commit dir, in parallel. */
-export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+/**
+ * Byte-copy a commit's image.json and index.bin into a new commit dir, in
+ * parallel. `withIndex` false: the commit's index has not landed (ptxp-v2
+ * P1, index_sha NULL); the copy is the image alone and its own index is
+ * built by the next commit of whoever mounts it (a full one).
+ */
+export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string, withIndex = true): Promise<void> {
   await Promise.all([
     copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
-    copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`),
+    withIndex ? copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`) : Promise.resolve(),
   ]);
 }
 
@@ -306,8 +311,8 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
     putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, src.orgId, 'maps', sha), body)),
     putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
   }, at.imageSha, growTo) : null;
-  if (grown) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`);
-  else await copyCommitFiles(s3, srcDir, dstDir);
+  if (grown) { if (!indexPending(at)) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`); }
+  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at));
   const ref = { ...refOf(at), ...(grown ?? {}) };
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
@@ -346,7 +351,7 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
   const s3 = requireS3();
   const commitId = newCommitId();
   await ensureMetaFlushed(to);
-  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId));
+  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to));
   const row = await db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');

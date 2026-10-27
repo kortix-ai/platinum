@@ -10,6 +10,8 @@ pub mod commands;
 pub mod context;
 pub mod doctor;
 pub mod fresh;
+pub mod gc;
+pub mod handles;
 pub mod image;
 pub mod machine;
 pub mod newwin;
