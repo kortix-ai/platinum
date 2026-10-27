@@ -85,6 +85,41 @@ pub mod spec {
     /// then one sentence (`ptxp new` and `ptxp fork` write it; the box
     /// context shows it). A fork carries its source's: the box line tells.
     pub const WORK_ORIGIN_FILE: &str = "/etc/pt-experience/work-origin";
+    /// ptxp-v2 P1 (docs/internal/ptxp-v2.md): the box layout split by
+    /// durability. `pt.layout=v2` on a box made with it; `pt.work` names its
+    /// work volume (exclusive at [`WORK`]); its rebuildable data lives on a
+    /// scratch disk at [`SCRATCH`].
+    pub const META_LAYOUT: &str = "pt.layout";
+    pub const META_WORK: &str = "pt.work";
+    pub const LAYOUT_V2: &str = "v2";
+    pub const SCRATCH: &str = "/scratch";
+    /// A v2 box's scratch disk: thin, billed by what it holds (§3 Scratch).
+    pub const SCRATCH_GB: u32 = 100;
+
+    /// `PTXP_LAYOUT=v2`: new boxes get the v2 layout (a work volume of their
+    /// own at /work and a scratch disk). Opt-in while the platform's P1
+    /// flags are off by default; the platform refuses it where they are off.
+    pub fn layout_v2() -> bool {
+        std::env::var("PTXP_LAYOUT").is_ok_and(|v| v.trim().eq_ignore_ascii_case(LAYOUT_V2))
+    }
+
+    /// A new work volume's name: `work-` and a random suffix. Volumes are
+    /// named by nothing a rename changes (§5); the box records it in
+    /// [`META_WORK`].
+    pub fn new_work_volume_name() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u32(std::process::id());
+        const A: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        let mut x = h.finish();
+        let mut s = String::from("work-");
+        for _ in 0..10 {
+            s.push(A[(x % 32) as usize] as char);
+            x /= 32;
+        }
+        s
+    }
     pub const MANIFEST: &str = "/.pt/manifest.json";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

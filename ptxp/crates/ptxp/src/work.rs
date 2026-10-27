@@ -67,8 +67,10 @@ pub const LOCAL_LINKS: [(&str, &str); 3] = [(".cache", "/var/cache/pt"), (".data
 pub fn work_script() -> String {
     let links: String = LOCAL_LINKS.iter().map(|(n, t)| format!(" {n}:{t}")).collect();
     format!(
-        r#"# The shared /work (R27): caches, databases and the kortix CLI's state stay on this box.
-if [ "${{PTXP_WORK_MOUNTED:-}}" = 1 ] || awk '$5=="/work"{{f=1}} END{{exit !f}}' /proc/self/mountinfo 2>/dev/null; then
+        r#"{scratch}# The shared /work (R27): caches, databases and the kortix CLI's state stay on this box.
+if [ "$__scratch" = 1 ]; then
+  echo scratch > {mode} 2>/dev/null || true
+elif [ "${{PTXP_WORK_MOUNTED:-}}" = 1 ] || awk '$5=="/work"{{f=1}} END{{exit !f}}' /proc/self/mountinfo 2>/dev/null; then
   install -d -m 755 -o dev -g dev {cache} {lib} {lib}/data {lib}/kortix {build} 2>/dev/null || true
   for l in{links}; do
     n=${{l%%:*}}; t=${{l#*:}}
@@ -89,7 +91,74 @@ fi
         leases = LEASES,
         dirs = LOCAL_DIRS,
         mode = MODE_FILE,
+        scratch = scratch_script(),
     )
+}
+
+// ── the v2 layout: a scratch disk (ptxp-v2 P1) ──────────────────────────────
+
+/// The scratch disk's folders (ptxp-v2 §2, "How rebuildable data gets onto
+/// scratch"): never versioned, never replicated, rebuilt after a host loss.
+pub const SCRATCH_CACHE: &str = "/scratch/cache";
+pub const SCRATCH_STORE: &str = "/scratch/pnpm-store";
+pub const SCRATCH_PG: &str = "/scratch/pg";
+pub const SCRATCH_BUILD: &str = "/scratch/build";
+pub const SCRATCH_TMP: &str = "/scratch/tmp";
+pub const SCRATCH_DOCKER: &str = "/scratch/docker";
+
+/// Box setup's scratch part (root, idempotent, never fails the setup): when
+/// `/scratch` is mounted (the platform's scratch disk), its folders, the
+/// `/work` links every tool that names `/work/.cache` or `/work/.data`
+/// follows, and Docker's data root on it. Sets `__scratch=1` for the mode
+/// line after it. `PTXP_SCRATCH_MOUNTED=1` stands in for the mount (tests).
+///
+/// Docker: `data-root` goes in `daemon.json` only while it has none (the
+/// image writes `{ "log-driver": "local" }`); a running dockerd keeps its
+/// root until its next start. Its old data on the machine volume is left as
+/// it is (`ptxp gc` prunes it).
+pub fn scratch_script() -> String {
+    format!(
+        r#"# The v2 layout (ptxp-v2): rebuildable data on the scratch disk, never saved.
+__scratch=
+if [ "${{PTXP_SCRATCH_MOUNTED:-}}" = 1 ] || awk '$5=="/scratch"{{f=1}} END{{exit !f}}' /proc/self/mountinfo 2>/dev/null; then
+  __scratch=1
+  install -d -m 755 -o dev -g dev {cache} {store} {pg} {build} 2>/dev/null || install -d -m 755 {cache} {store} {pg} {build} 2>/dev/null || true
+  install -d -m 1777 {tmp} 2>/dev/null || true
+  install -d -m 711 {docker} 2>/dev/null || true
+  [ -e /work/.cache ] || [ -L /work/.cache ] || ln -s {cache} /work/.cache 2>/dev/null || true
+  [ -e /work/.data ] || [ -L /work/.data ] || ln -s {pg} /work/.data 2>/dev/null || true
+  __dj=${{PTXP_DOCKER_JSON:-/etc/docker/daemon.json}}
+  if ! grep -q '"data-root"' "$__dj" 2>/dev/null; then
+    if [ ! -s "$__dj" ] || tr -d ' \n' < "$__dj" | grep -qx '{{"log-driver":"local"}}'; then
+      install -d "$(dirname "$__dj")" 2>/dev/null
+      printf '{{ "log-driver": "local", "data-root": "{docker}" }}\n' > "$__dj" 2>/dev/null || true
+    fi
+  fi
+  unset __dj
+fi
+"#,
+        cache = SCRATCH_CACHE,
+        store = SCRATCH_STORE,
+        pg = SCRATCH_PG,
+        build = SCRATCH_BUILD,
+        tmp = SCRATCH_TMP,
+        docker = SCRATCH_DOCKER,
+    )
+}
+
+/// This box has the v2 layout's scratch disk (box setup wrote mode `scratch`).
+pub fn scratch_here() -> bool {
+    std::fs::read_to_string(MODE_FILE).is_ok_and(|m| m.trim() == "scratch")
+}
+
+/// Where localized build output goes on this box: the scratch disk under the
+/// v2 layout, else [`BUILD_DIR`] on the machine volume.
+pub fn build_dir() -> &'static str {
+    if scratch_here() {
+        SCRATCH_BUILD
+    } else {
+        BUILD_DIR
+    }
 }
 
 /// For /etc/pt-experience/env-extra.sh: with a shared `/work`, the caches
@@ -107,6 +176,14 @@ if [ "$__w" = shared ]; then
   export GOMODCACHE=/var/cache/pt/go/mod GOCACHE=/var/cache/pt/go/build
   export PNPM_STORE_DIR=/var/cache/pt/pnpm-store npm_config_store_dir=/var/cache/pt/pnpm-store
   export KORTIX_HOME=/var/lib/pt/kortix PT_POSTGRES_DATA=/var/lib/pt/data
+elif [ "$__w" = scratch ]; then
+  # The v2 layout: every cache, the one package store, databases and temp
+  # files on the scratch disk; the work volume holds source only.
+  export PTXP_WORK=scratch XDG_CACHE_HOME=/scratch/cache npm_config_cache=/scratch/cache/npm BUN_INSTALL_CACHE_DIR=/scratch/cache/bun
+  export UV_CACHE_DIR=/scratch/cache/uv PIP_CACHE_DIR=/scratch/cache/pip TURBO_CACHE_DIR=/scratch/cache/turbo MISE_CACHE_DIR=/scratch/cache/mise
+  export GOMODCACHE=/scratch/cache/go/mod GOCACHE=/scratch/cache/go/build
+  export PNPM_STORE_DIR=/scratch/pnpm-store npm_config_store_dir=/scratch/pnpm-store
+  export PT_POSTGRES_DATA=/scratch/pg TMPDIR=/scratch/tmp
 else
   export PTXP_WORK=local
 fi
@@ -249,7 +326,7 @@ pub fn release(work: &Path, path: &str) -> bool {
 /// setup does the same as root). Only paths under [`BUILD_DIR`].
 pub fn ensure_local_dirs(work: &Path) {
     let Ok(s) = std::fs::read_to_string(work.join(LOCAL_DIRS)) else { return };
-    for d in s.lines().map(str::trim).filter(|d| d.starts_with(&format!("{BUILD_DIR}/")) && !d.contains("..")) {
+    for d in s.lines().map(str::trim).filter(|d| (d.starts_with(&format!("{BUILD_DIR}/")) || d.starts_with(&format!("{SCRATCH_BUILD}/"))) && !d.contains("..")) {
         let _ = std::fs::create_dir_all(d);
     }
 }
@@ -271,6 +348,13 @@ pub struct LocalLink {
 /// four deep; `node_modules`, `.git` and dot folders are not walked. A link
 /// already there is left alone.
 pub fn plan_localize(work: &Path, repo: &Path) -> Vec<LocalLink> {
+    plan_localize_in(work, repo, build_dir(), scratch_here())
+}
+
+/// [`plan_localize`] with its box facts given: the build folder, and whether
+/// `node_modules` goes there too (the v2 layout: a scratch disk, so the
+/// dependency tree is never on the saved work volume; ptxp-v2 §2).
+pub fn plan_localize_in(work: &Path, repo: &Path, build: &str, node_modules: bool) -> Vec<LocalLink> {
     let mut v = Vec::new();
     let rel_key = |d: &Path| -> String {
         let r = d.strip_prefix(work).unwrap_or(d).to_string_lossy().into_owned();
@@ -289,12 +373,15 @@ pub fn plan_localize(work: &Path, repo: &Path) -> Vec<LocalLink> {
         if depth == 0 && has("Cargo.toml") {
             names.push("target");
         }
+        if node_modules && has("package.json") {
+            names.push("node_modules");
+        }
         for n in names {
             let link = d.join(n);
             if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
             }
-            v.push(LocalLink { link: link.to_string_lossy().into_owned(), target: format!("{BUILD_DIR}/{}/{n}", rel_key(&d)), replaces: link.is_dir() });
+            v.push(LocalLink { link: link.to_string_lossy().into_owned(), target: format!("{build}/{}/{n}", rel_key(&d)), replaces: link.is_dir() });
         }
         if depth >= 4 {
             continue;
@@ -1170,4 +1257,60 @@ mod tests {
         assert!(off.contains("own disk") && off.contains("node share is off"), "{off}");
         assert!(context_line(&Here { node_share: Some(true), ..Here::default() }).contains("ptxp work share"));
     }
+    #[test]
+    fn scratch_layout_routes_rebuildable_data_to_the_scratch_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().to_string_lossy().into_owned();
+        let map = |s: &str| s.replace("/scratch", &format!("{r}/scratch")).replace("/work/", &format!("{r}/work/"));
+        std::fs::create_dir_all(format!("{r}/work")).unwrap();
+        std::fs::create_dir_all(format!("{r}/etc/docker")).unwrap();
+        let dj = format!("{r}/etc/docker/daemon.json");
+        std::fs::write(&dj, "{ \"log-driver\": \"local\" }\n").unwrap();
+        let script = format!("{}\necho \"mode=$__scratch\"", map(&scratch_script()));
+        let o = std::process::Command::new("sh").arg("-c").arg(&script).env("PTXP_SCRATCH_MOUNTED", "1").env("PTXP_DOCKER_JSON", &dj).output().unwrap();
+        assert!(String::from_utf8_lossy(&o.stdout).contains("mode=1"), "{o:?}");
+        for d in ["cache", "pnpm-store", "pg", "build", "tmp", "docker"] {
+            assert!(Path::new(&format!("{r}/scratch/{d}")).is_dir(), "{d}");
+        }
+        assert_eq!(std::fs::read_link(format!("{r}/work/.cache")).unwrap().to_string_lossy(), format!("{r}/scratch/cache"));
+        let j = std::fs::read_to_string(&dj).unwrap();
+        assert!(j.contains(&format!("\"data-root\": \"{r}/scratch/docker\"")), "{j}");
+        // A daemon.json the user changed is left alone, and so is one with a root.
+        std::fs::write(&dj, "{ \"log-driver\": \"json-file\" }\n").unwrap();
+        std::process::Command::new("sh").arg("-c").arg(&script).env("PTXP_SCRATCH_MOUNTED", "1").env("PTXP_DOCKER_JSON", &dj).output().unwrap();
+        assert!(!std::fs::read_to_string(&dj).unwrap().contains("data-root"));
+        // Without the disk nothing happens.
+        let o = std::process::Command::new("sh").arg("-c").arg(&script).env_remove("PTXP_SCRATCH_MOUNTED").output().unwrap();
+        assert!(String::from_utf8_lossy(&o.stdout).contains("mode=\n") || String::from_utf8_lossy(&o.stdout).trim() == "mode=");
+    }
+
+    #[test]
+    fn scratch_mode_env_puts_caches_store_db_and_tmp_on_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = dir.path().join("work");
+        std::fs::write(&mode, "scratch\n").unwrap();
+        let s = format!("{}\necho \"$PTXP_WORK|$PNPM_STORE_DIR|$XDG_CACHE_HOME|$PT_POSTGRES_DATA|$TMPDIR|$GOMODCACHE\"", env_block().replace("/etc/pt-experience/work", &mode.to_string_lossy()));
+        let o = std::process::Command::new("sh").arg("-c").arg(s).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "scratch|/scratch/pnpm-store|/scratch/cache|/scratch/pg|/scratch/tmp|/scratch/cache/go/mod");
+    }
+
+    #[test]
+    fn scratch_localize_links_node_modules_and_build_output_to_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = work.join("suna");
+        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        std::fs::write(repo.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(repo.join("apps/web/next.config.ts"), "").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/x")).unwrap();
+        let got: Vec<(String, String, bool)> = plan_localize_in(&work, &repo, SCRATCH_BUILD, true)
+            .into_iter().map(|l| (l.link.strip_prefix(&*repo.to_string_lossy()).unwrap().to_string(), l.target, l.replaces)).collect();
+        assert!(got.contains(&("/node_modules".into(), "/scratch/build/suna/node_modules".into(), true)), "{got:?}");
+        assert!(got.contains(&("/apps/web/node_modules".into(), "/scratch/build/suna__apps__web/node_modules".into(), false)), "{got:?}");
+        assert!(got.contains(&("/apps/web/.next".into(), "/scratch/build/suna__apps__web/.next".into(), false)), "{got:?}");
+        // Off the v2 layout node_modules stays where it is.
+        assert!(plan_localize_in(&work, &repo, BUILD_DIR, false).iter().all(|l| !l.link.ends_with("node_modules")));
+    }
+
 }

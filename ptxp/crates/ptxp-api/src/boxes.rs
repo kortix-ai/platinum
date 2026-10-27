@@ -538,7 +538,16 @@ pub async fn create_as(ctx: &Ctx, name: &str, size: Size, kind: &Kind) -> anyhow
     let r = async {
         let home = spec::home_volume();
         let mut body = create_body(name, size, &home, ctx.region(), kind);
-        let work = work_for_create(ctx).await;
+        // v2 (PTXP_LAYOUT=v2): a work volume of its own and a scratch disk,
+        // never the shared workspace.
+        let work = if spec::layout_v2() {
+            let v = volumes::Volume::open(&ctx.client, &spec::new_work_volume_name()).await?;
+            with_layout_v2(&mut body, v.name());
+            span.attr("layout", "v2");
+            Work::Local { reason: WorkLocal::Disabled }
+        } else {
+            work_for_create(ctx).await
+        };
         with_work(&mut body, &work);
         let v: Value = ctx
             .client
@@ -1074,6 +1083,21 @@ pub async fn work_for_create(ctx: &Ctx) -> Work {
     decide_work(node_share, exists, env.as_deref(), &volume)
 }
 
+/// The v2 layout on a create body (ptxp-v2 P1): `/work` is `work_volume`,
+/// mounted exclusive (one writer: this box), and a scratch disk of
+/// [`spec::SCRATCH_GB`] for every rebuildable byte. The volume outlives the
+/// box (never `delete_with_sandbox`): it is the user's work.
+pub fn with_layout_v2(body: &mut Value, work_volume: &str) {
+    if let Some(vols) = body.get_mut("volumes").and_then(|v| v.as_object_mut()) {
+        vols.insert(spec::WORK.into(), serde_json::json!({ "volume": work_volume, "exclusive": true }));
+    }
+    body["scratch_gb"] = Value::from(spec::SCRATCH_GB);
+    if let Some(md) = body.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+        md.insert(spec::META_LAYOUT.into(), Value::from(spec::LAYOUT_V2));
+        md.insert(spec::META_WORK.into(), Value::from(work_volume));
+    }
+}
+
 /// A create body with the workspace mount added when `/work` is shared.
 pub fn with_work(body: &mut Value, work: &Work) {
     if let (Some(v), Some(vols)) = (work.volume(), body.get_mut("volumes").and_then(|v| v.as_object_mut())) {
@@ -1142,6 +1166,14 @@ mod tests {
         assert_eq!(decide_work(Some(true), true, Some("0"), v), Work::Local { reason: WorkLocal::Disabled });
         assert_eq!(decide_work(Some(false), false, Some("request"), v), Work::Shared { volume: "work".into() });
         let mut b = create_body("main", Size::default(), "home", None, &Kind::Line);
+        let mut v2 = create_body("main", Size::default(), "home", None, &Kind::Line);
+        with_layout_v2(&mut v2, "work-abc");
+        assert_eq!(v2["volumes"]["/work"], json!({"volume":"work-abc","exclusive":true}));
+        assert_eq!(v2["volumes"]["/home/dev"], json!({"volume":"home","share":"node","share_fallback":"private"}), "the home stays shared");
+        assert_eq!(v2["scratch_gb"], 100);
+        assert_eq!((v2["metadata"]["pt.layout"].as_str(), v2["metadata"]["pt.work"].as_str()), (Some("v2"), Some("work-abc")));
+        let n = spec::new_work_volume_name();
+        assert!(n.starts_with("work-") && n.len() == 15 && n[5..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()), "{n}");
         with_work(&mut b, &Work::Local { reason: WorkLocal::NodeShareOff });
         assert!(b["volumes"].get("/work").is_none());
         with_work(&mut b, &Work::Shared { volume: "home-e2e-vc-1-work".into() });

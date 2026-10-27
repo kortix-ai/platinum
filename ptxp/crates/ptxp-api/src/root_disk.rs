@@ -39,6 +39,14 @@ pub struct RootDisk {
     pub used_pct: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_bytes: Option<u64>,
+    /// ptxp-v2 P1, the enforced RPO (present where the org has it on):
+    /// seconds since the oldest change not saved yet (0: all saved), and
+    /// whether the host slows writes until a save lands. The server's
+    /// `warning` (code `unsaved_age`) says so past the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backpressure: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

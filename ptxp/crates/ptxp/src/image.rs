@@ -383,6 +383,18 @@ pub fn ensure_box_services() {
     if !std::path::Path::new("/etc/pt-experience/rev").exists() {
         return;
     }
+    // The v2 layout: a scratch disk comes back empty after a move to another
+    // host (it is never saved), so its folders and links are made again
+    // before dockerd starts on it. Waited for: short, and dockerd needs it.
+    if crate::work::scratch_here() && !std::path::Path::new(crate::work::SCRATCH_TMP).is_dir() {
+        let script = crate::work::scratch_script();
+        let mut c = if unsafe { libc::geteuid() } == 0 { std::process::Command::new("sh") } else {
+            let mut c = std::process::Command::new("sudo");
+            c.args(["-n", "sh"]);
+            c
+        };
+        let _ = c.args(["-c", &script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
     let up = std::process::Command::new("pgrep").args(["-x", "dockerd"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     if matches!(up, Ok(s) if s.success()) {
         return;
