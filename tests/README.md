@@ -150,6 +150,10 @@ need a migrated database, and host tests need Linux capabilities.
     returned owned IDs through adopt, preserve existing retry/timing boundaries
     and distinguish budget exhaustion from API refusal. Fully funded workloads
     and cleanup must retain their original behavior.
+    Fixed fork batches likewise reserve every child before seeding or dispatch;
+    their unchanged parent/three-fork matrix must fit both budgets. Offline
+    lifecycle fixtures preserve symlinks rather than following their targets,
+    including dangling links through snapshot, clone and restore.
 
 ## Running everything against a region
 

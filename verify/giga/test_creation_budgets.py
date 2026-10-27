@@ -1,10 +1,13 @@
 """Direct creation recipe budgets; real loopback resources, not live certification."""
 import json
+import stat
+import sys
 import threading
 import unittest
 
 import checks_concurrency as concurrency
 import checks_lifecycle as lifecycle
+import checks_deep_snapshot as snapshot
 import checks_load as load
 from core import Ctx, Skip, Target
 from test_dynamic_cases import LocalPlatform
@@ -13,7 +16,7 @@ from test_dynamic_cases import LocalPlatform
 class DirectCreationBudgetTests(unittest.TestCase):
     def setUp(self):
         self.platform = LocalPlatform()
-        self.platform.root = "/root/raw-recipe-budget"
+        self.platform.root = "/root"
         self.addCleanup(self.platform.close)
         self.backend = threading.Lock()
         self.dispatch = self.platform.dispatch
@@ -29,6 +32,9 @@ class DirectCreationBudgetTests(unittest.TestCase):
     def cleanup(self):
         for ctx in self.contexts:
             for sid in list(ctx.sandboxes):
+                for source, snap in list(self.platform.snaps):
+                    if source == sid:
+                        self.assertEqual(ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}")[0], 204)
                 self.assertIn(ctx.delete(sid), (204, 404))
             ctx.sandboxes.clear()
         self.assertFalse(self.platform.disks)
@@ -126,6 +132,62 @@ class DirectCreationBudgetTests(unittest.TestCase):
         self.assertEqual(set(ctx.sandboxes), set(self.platform.disks))
         self.assertEqual(ctx.created, 8)
         self.assertEqual(ctx.t.run_created, 20)
+
+    @unittest.skipUnless(sys.platform == "linux", "full guest matrix requires GNU tools")
+    def test_fixed_fork_batch_requires_all_children_in_both_budgets(self):
+        for cap, run_cap in ((1, None), (3, None), (40, 1), (40, 3)):
+            with self.subTest(cap=cap, run_cap=run_cap):
+                ctx = self.context(cap=cap, run_cap=run_cap)
+                try:
+                    with self.assertRaises(Skip):
+                        snapshot.forks_diverge(ctx)
+                    self.assertEqual(len(self.platform.disks), 1)
+                    self.assertFalse(any(method == "POST" and path.endswith("/fork")
+                                         for method, path, _, _ in self.platform.traces))
+                    self.assertEqual(ctx.t.run_created, 1)
+                finally:
+                    self.cleanup()
+                    self.platform.traces.clear()
+
+    @unittest.skipUnless(sys.platform == "linux", "full guest matrix requires GNU tools")
+    def test_funded_fork_matrix_retains_all_children_and_cumulative_run_charge(self):
+        ctx = self.context(cap=4, run_cap=4)
+        snapshot.forks_diverge(ctx)
+        self.assertEqual(len(self.platform.disks), 4)
+        self.assertEqual(set(ctx.sandboxes), set(self.platform.disks))
+        self.assertEqual(ctx.t.run_created, 4)
+        self.assertEqual(sum(method == "POST" and path.endswith("/fork")
+                             for method, path, _, _ in self.platform.traces), 3)
+        self.cleanup()
+        next_ctx = self.context(target=ctx.t)
+        before = len(self.platform.traces)
+        with self.assertRaises(Skip):
+            snapshot.forks_diverge(next_ctx)
+        self.assertEqual(self.platform.traces[before:], [])
+
+    def test_snapshot_fixture_preserves_relative_and_dangling_links_on_clone_and_restore(self):
+        ctx = self.context(cap=2, run_cap=2)
+        sid, _ = ctx.create()
+        ctx.exec(sid, "printf payload > /root/data; chmod 750 /root/data; "
+                      "ln -s data /root/link; ln -s missing /root/dangling")
+        code, result, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
+        self.assertEqual(code, 202)
+        snap = result["id"]
+        ctx.reserve()
+        code, result, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/clone", {"snapshot_id": snap})
+        self.assertEqual(code, 201)
+        child = result["id"]
+        ctx.adopt(child)
+        ctx.exec(sid, "rm /root/link /root/dangling; printf changed > /root/data")
+        self.assertEqual(ctx.req("POST", f"/v1/sandboxes/{sid}/restore", {"snapshot_id": snap})[0], 200)
+        for root in (self.platform.snaps[(sid, snap)], self.platform.disks[child], self.platform.disks[sid]):
+            with self.subTest(root=root.name):
+                self.assertEqual((root / "data").read_bytes(), b"payload")
+                self.assertEqual(stat.S_IMODE((root / "data").stat().st_mode), 0o750)
+                for name, target in (("link", "data"), ("dangling", "missing")):
+                    self.assertTrue((root / name).is_symlink())
+                    self.assertEqual(str((root / name).readlink()), target)
+
 
 
 if __name__ == "__main__":

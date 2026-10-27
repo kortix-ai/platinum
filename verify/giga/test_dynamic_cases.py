@@ -118,7 +118,7 @@ class LocalPlatform:
         elif source is None:
             destination.mkdir()
         else:
-            shutil.copytree(source, destination)
+            shutil.copytree(source, destination, symlinks=True)
         self.disks[sid], self.states[sid] = destination, "running"
         self.names[sid], self.metadata[sid] = name, metadata or {}
         return sid
@@ -210,7 +210,7 @@ class LocalPlatform:
             dest = Path(self.tmp.name, snap)
             if dest.exists():
                 shutil.rmtree(dest)
-            shutil.copytree(self.disks[sid], dest)
+            shutil.copytree(self.disks[sid], dest, symlinks=True)
             self.snaps[(sid, snap)] = dest
             return 202, {"id": self.wrong_ids.get("snapshot", snap)}, {}
         if operation == "snapshots":
@@ -225,7 +225,7 @@ class LocalPlatform:
             self.restored_snapshots.append((sid, snap))
             if self.fault != "restore":
                 shutil.rmtree(self.disks[sid])
-                shutil.copytree(self.snaps[(sid, snap)], self.disks[sid])
+                shutil.copytree(self.snaps[(sid, snap)], self.disks[sid], symlinks=True)
             return 200, {"id": self.wrong_ids.get("restore", sid), "snapshot_id": snap}, {}
         if operation in ("fork", "clone"):
             snap = body.get("snapshot_id")
@@ -233,7 +233,7 @@ class LocalPlatform:
                 self.snapshot_serial += 1
                 snap = "snap_local_" + str(self.snapshot_serial)
                 destination = Path(self.tmp.name, snap)
-                shutil.copytree(self.disks[sid], destination)
+                shutil.copytree(self.disks[sid], destination, symlinks=True)
                 self.snaps[(sid, snap)] = destination
             source = self.snaps[(sid, snap)] if snap else self.disks[sid]
             if operation == "clone" and self.fault == "clone_live_head":
