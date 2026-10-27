@@ -156,6 +156,8 @@ need a migrated database, and host tests need Linux capabilities.
     including dangling links through snapshot, clone and restore.
     Their acknowledged deletions release only owned backing files; metadata-only
     deletion must not accumulate data or turn later fixture cases into ENOSPC.
+    Already-removed backing roots delete idempotently; real filesystem errors
+    retain ownership and fail instead of acknowledging or losing the resource.
 
 ## Running everything against a region
 
