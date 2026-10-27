@@ -20,6 +20,7 @@ import urllib.request
 
 import benchmark_catalog
 from loadlab_engine import instrument_fingerprint
+from loadlab_identity import names_source
 from pr_benchmark_worker import block_report
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -258,8 +259,8 @@ def invalid_job(expected, code):
 
 def exact_binding(report, arm, sha):
     binding = obj(obj(report.get("source")).get(arm))
-    return (binding.get("exact") is True
-            and binding.get("before") == binding.get("after") == "git:" + sha)
+    return (binding.get("exact") is True and binding.get("before") == binding.get("after")
+            and names_source(binding.get("before"), sha))
 
 
 def status_states(job, requested_mode):
