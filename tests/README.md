@@ -165,6 +165,14 @@ need a migrated database, and host tests need Linux capabilities.
     schedules remain unchanged while budget permits them. Attempt guards bound
     socket timeouts and adjudicate observed replies; this is not a replacement
     DNS or total-stream deadline transport.
+31. Rate-limit-adjusted benchmark clocks and `rate_limited.ms` exclude only
+    consumed retried-429 response time plus measured backoff, not its requested
+    duration. Record elapsed waits on normal completion, deadline and cancellation
+    alike; partial waits cannot produce negative elapsed measurements. Preserve
+    physical HTTP outcomes, retry schedules/flags and per-thread timing isolation.
+    Local interrupted/funded HTTP regressions are measurement proof, not faster
+    successful operations or live under-load qualification. Metadata helpers retain
+    their existing wait/transport semantics; this accounting fix adds no deadline.
 
 ## Running everything against a region
 

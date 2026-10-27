@@ -33,11 +33,11 @@ def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absol
             return code, body
         pause = min(10.0, 1.5 * (attempt + 1))
         ms = (time.perf_counter() - t0) * 1000.0
-        core._tls.backoff = getattr(core._tls, "backoff", 0.0) + pause + ms / 1000.0
-        if hasattr(ctx, "rate_limited"):
-            ctx.rate_limited[0] += 1
-            ctx.rate_limited[1] += pause * 1000.0 + ms
-        core.request_pause(ctx, pause)
+        wait_started = time.perf_counter()
+        try:
+            core.request_pause(ctx, pause)
+        finally:
+            core._record_rate_limit(ctx, ms + (time.perf_counter() - wait_started) * 1000.0)
     return code, body
 
 

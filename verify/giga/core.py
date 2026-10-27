@@ -82,16 +82,16 @@ def note_born(ctx, method, path, code, b):
             except Exception:  # noqa: BLE001 — bookkeeping must never fail a request
                 pass
 
-# Time a check spent sleeping on 429 back-off, per thread (a check runs in one thread).
+# Time spent on retried 429 responses and their actual waits, per thread.
 # A 429 is the org's rate limit answering, not the platform being slow: on prod the
 # synthetic shares a busy workspace's write budget, and two 429s turned a 1.6 s create
-# into a "6.8 s TTFC" (2026-10-16). Timings use clock(), which excludes that sleep;
-# the back-off itself is reported per check as rate_limited {n, ms}.
+# into a "6.8 s TTFC" (2026-10-16). Timings use clock(), which excludes that time;
+# the same measured time is reported per check as rate_limited {n, ms}.
 _tls = threading.local()
 
 
 def clock() -> float:
-    """time.perf_counter() minus this thread's 429 back-off so far."""
+    """time.perf_counter() minus this thread's retried 429 response/wait time."""
     return time.perf_counter() - getattr(_tls, "backoff", 0.0)
 
 
@@ -256,6 +256,14 @@ def request_pause(ctx, seconds, *, guard=None):
     guard.check()
 
 
+def _record_rate_limit(ctx, elapsed_ms):
+    """Exclude only consumed response/wait time, including an interrupted wait."""
+    _tls.backoff = getattr(_tls, "backoff", 0.0) + elapsed_ms / 1000.0
+    if hasattr(ctx, "rate_limited"):
+        ctx.rate_limited[0] += 1
+        ctx.rate_limited[1] += elapsed_ms
+
+
 class Ctx:
     def __init__(self, target: Target, run_id: str):
         self.t, self.run_id = target, run_id
@@ -326,22 +334,19 @@ class Ctx:
                           "end": started + ms / 1000.0, "code": code, "elapsed_ms": ms, "retry": retry})
             if retry:
                 pause = min(10.0, 1.5 * (attempt + 1))
-                if code == 429:
-                    _tls.backoff = getattr(_tls, "backoff", 0.0) + pause + ms / 1000.0
-                    self.rate_limited[0] += 1
-                    self.rate_limited[1] += pause * 1000.0 + ms
-                if _observe is None:
+                wait_started = time.time() if _observe is not None else None
+                wait_clock = time.perf_counter() if code == 429 or _observe is not None else None
+                try:
                     request_pause(self, pause)
-                else:
-                    wait_started = time.time()
-                    wait_clock = time.perf_counter()
-                    try:
-                        request_pause(self, pause)
-                    finally:
+                finally:
+                    if wait_clock is not None:
                         wait_ms = (time.perf_counter() - wait_clock) * 1000.0
-                        _observe({"kind": "wait", "attempt": attempt + 1, "code": code,
-                                  "start": wait_started, "end": wait_started + wait_ms / 1000.0,
-                                  "requested_ms": pause * 1000.0, "elapsed_ms": wait_ms})
+                        if code == 429:
+                            _record_rate_limit(self, ms + wait_ms)
+                        if _observe is not None:
+                            _observe({"kind": "wait", "attempt": attempt + 1, "code": code,
+                                      "start": wait_started, "end": wait_started + wait_ms / 1000.0,
+                                      "requested_ms": pause * 1000.0, "elapsed_ms": wait_ms})
                 continue
             if raw:
                 return code, payload, ms

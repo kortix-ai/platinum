@@ -79,9 +79,11 @@ class AttemptEvidenceTests(unittest.TestCase):
                 self.ctx = self.tap.wrap(core.Ctx(self.ctx.t, "ll-attempts"), "load")
                 path = f"/transient-{refusal}?token=fixture-query-secret"
                 started = time.time()
+                adjusted_started = core.clock()
                 with patch.object(core.time, "sleep", side_effect=self.short_sleep) as sleeper:
                     result = self.ctx.req("GET", path)
                 ended = time.time()
+                adjusted_ms = (core.clock() - adjusted_started) * 1000
                 self.assertEqual(len(result), 3)
                 self.assertEqual(result[0], 200)
                 sleeper.assert_called_once_with(1.5)
@@ -119,6 +121,134 @@ class AttemptEvidenceTests(unittest.TestCase):
                     self.assertNotIn(secret, recorded)
                 if refusal == 429:
                     self.assertEqual(self.ctx.rate_limited[0], 1)
+                    self.assertGreaterEqual(adjusted_ms, 0)
+                    self.assertGreater(self.ctx.rate_limited[1], 0)
+                    self.assertLessEqual(self.ctx.rate_limited[1], (ended - started) * 1000)
+
+    def test_interrupted_core_retry_excludes_only_consumed_time_with_and_without_observer(self):
+        from dynamic_cases import Guard, Incomplete
+        self.route = lambda *_args: (429, {"code": "rate_limited"})
+        for observed in (True, False):
+            with self.subTest(observed=observed):
+                ctx = self.ctx if observed else core.Ctx(self.ctx.t, "unobserved")
+                path = f"/expired-retry-{observed}"
+                ctx._case_guard = Guard(time.monotonic() + .2)
+                started, adjusted_started = time.perf_counter(), core.clock()
+                with self.assertRaises(Incomplete) as error:
+                    ctx.req("GET", path)
+                adjusted_ms = (core.clock() - adjusted_started) * 1000
+                wall_ms = (time.perf_counter() - started) * 1000
+                self.assertEqual(error.exception.category, "deadline")
+                self.assertGreaterEqual(adjusted_ms, 0)
+                self.assertGreater(ctx.rate_limited[1], 0)
+                self.assertLessEqual(ctx.rate_limited[1], wall_ms)
+                self.assertEqual(ctx.rate_limited[0], 1)
+                self.assertEqual(sum(row[1] == path for row in self.seen), 1)
+
+    def test_interrupted_raw_retry_excludes_only_consumed_time(self):
+        import gutil
+        from dynamic_cases import Guard, Incomplete
+        self.route = lambda *_args: (429, {"code": "rate_limited"})
+        self.ctx._case_guard = Guard(time.monotonic() + .2)
+        started, adjusted_started = time.perf_counter(), core.clock()
+        with self.assertRaises(Incomplete) as error:
+            gutil.raw(self.ctx, "GET", "/expired-raw")
+        adjusted_ms = (core.clock() - adjusted_started) * 1000
+        wall_ms = (time.perf_counter() - started) * 1000
+        self.assertEqual(error.exception.category, "deadline")
+        self.assertGreaterEqual(adjusted_ms, 0)
+        self.assertGreater(self.ctx.rate_limited[1], 0)
+        self.assertLessEqual(self.ctx.rate_limited[1], wall_ms)
+        self.assertEqual(self.ctx.rate_limited[0], 1)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_interrupted_metadata_wait_cannot_exclude_its_unconsumed_delay(self):
+        import checks_meta
+        self.route = lambda *_args: (429, {"code": "rate_limited"})
+
+        def interrupt_wait(_requested):
+            self.real_sleep(.025)
+            raise InterruptedError("owned wait interrupt")
+
+        started, adjusted_started = time.perf_counter(), core.clock()
+        with patch.object(checks_meta, "time", SimpleNamespace(
+                perf_counter=time.perf_counter, sleep=interrupt_wait)):
+            with self.assertRaises(InterruptedError):
+                checks_meta._http(self.ctx, "GET", "/interrupted-metadata")
+        adjusted_ms = (core.clock() - adjusted_started) * 1000
+        wall_ms = (time.perf_counter() - started) * 1000
+        self.assertGreaterEqual(adjusted_ms, 0)
+        self.assertGreater(self.ctx.rate_limited[1], 0)
+        self.assertLessEqual(self.ctx.rate_limited[1], wall_ms)
+        self.assertEqual(self.ctx.rate_limited[0], 1)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_cancelled_retry_excludes_no_unspent_backoff(self):
+        from dynamic_cases import Guard, Incomplete
+        cancel = threading.Event()
+        self.ctx._case_guard = Guard(time.monotonic() + 2, cancel=cancel)
+
+        def route(*_args):
+            cancel.set()
+            return 429, {"code": "rate_limited"}
+
+        self.route = route
+        started, adjusted_started = time.perf_counter(), core.clock()
+        with self.assertRaises(Incomplete) as error:
+            self.ctx.req("GET", "/cancelled-retry")
+        adjusted_ms = (core.clock() - adjusted_started) * 1000
+        wall_ms = (time.perf_counter() - started) * 1000
+        self.assertEqual(error.exception.category, "cancelled")
+        self.assertGreaterEqual(adjusted_ms, 0)
+        self.assertGreater(self.ctx.rate_limited[1], 0)
+        self.assertLessEqual(self.ctx.rate_limited[1], wall_ms)
+        self.assertEqual(self.ctx.rate_limited[0], 1)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_retry_time_does_not_reduce_an_independent_threads_elapsed_time(self):
+        from dynamic_cases import Guard, Incomplete
+        entered = threading.Event()
+        worker_ctx = core.Ctx(self.ctx.t, "retry-worker")
+        outcomes, errors = {}, []
+
+        def route(_method, path, _body, _ordinal):
+            if path == "/worker-retry":
+                entered.set()
+                return 429, {"code": "rate_limited"}
+            return 200, {"independent": True}
+
+        def run_retry():
+            worker_ctx._case_guard = Guard(time.monotonic() + .2)
+            started, adjusted_started = time.perf_counter(), core.clock()
+            try:
+                worker_ctx.req("GET", "/worker-retry")
+                outcomes["category"] = "unexpected success"
+            except Incomplete as error:
+                outcomes["category"] = error.category
+            except Exception as error:
+                errors.append(error)
+            outcomes["adjusted_ms"] = (core.clock() - adjusted_started) * 1000
+            outcomes["wall_ms"] = (time.perf_counter() - started) * 1000
+
+        self.route = route
+        started, adjusted_started = time.perf_counter(), core.clock()
+        worker = threading.Thread(target=run_retry)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(self.ctx.req("GET", "/independent")[:2], (200, {"independent": True}))
+        finally:
+            worker.join(2)
+        adjusted_ms = (core.clock() - adjusted_started) * 1000
+        wall_ms = (time.perf_counter() - started) * 1000
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(outcomes["category"], "deadline")
+        self.assertGreaterEqual(outcomes["adjusted_ms"], 0)
+        self.assertGreater(worker_ctx.rate_limited[1], 0)
+        self.assertLessEqual(worker_ctx.rate_limited[1], outcomes["wall_ms"])
+        self.assertGreaterEqual(adjusted_ms, wall_ms * .75)
+        self.assertEqual(self.ctx.rate_limited, [0, 0.0])
 
     def test_real_case_refusal_and_victim_retry_never_become_load_traffic(self):
         self.route = lambda _m, path, _b, n: (
