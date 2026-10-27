@@ -206,7 +206,7 @@ impl super::macfs::Remote for LinkRemote {
         })
     }
     fn connected(&self) -> bool {
-        self.0.hub.lock().unwrap().link.is_some()
+        self.0.computer_up()
     }
     fn quiet_for(&self) -> Option<Duration> {
         let hub = self.0.hub.lock().unwrap();
@@ -241,6 +241,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// A computer is linked and alive: a /link, and no silence past
+    /// [`super::protocol::COMPUTER_QUIET`] once it sent heartbeats (an edge
+    /// may keep a killed computer's socket open).
+    pub(crate) fn computer_up(&self) -> bool {
+        let hub = self.hub.lock().unwrap();
+        hub.link.is_some() && !(hub.beating && hub.seen.is_some_and(|t| t.elapsed() > super::protocol::COMPUTER_QUIET))
+    }
+
     /// The tables computers pushed, newest connection first.
     fn tables(&self) -> Vec<super::table::Table> {
         let t = self.tables.lock().unwrap();
@@ -352,7 +360,7 @@ impl Agent {
         if let Some(o) = context {
             let s3 = st.clone();
             let link: Arc<dyn Fn() -> super::agent_context::Link + Send + Sync> = Arc::new(move || super::agent_context::Link {
-                connected: s3.hub.lock().unwrap().link.is_some(),
+                connected: s3.computer_up(),
                 ports: (s3.read)().into_iter().filter(|p| !not_forwarded(*p)).collect(),
                 forwarded: s3.tables().into_iter().next().map(|t| t.ports).unwrap_or_default(),
                 mac_fs: s3.macfs.get().is_some_and(|m| m.is_mounted()),
@@ -809,7 +817,7 @@ async fn handle_local(st: &State, line: &str) -> Response {
         Err(e) => return Response::err(0, format!("bad request: {e}")),
     };
     if q.op == Op::Status {
-        let connected = st.hub.lock().unwrap().link.is_some();
+        let connected = st.computer_up();
         let ports: Vec<u16> = (st.read)().into_iter().filter(|p| !not_forwarded(*p)).collect();
         let tables = st.tables();
         // Box port → this computer's port, from the newest computer's table.
@@ -822,7 +830,10 @@ async fn handle_local(st: &State, line: &str) -> Response {
         return Response::ok(0, v);
     }
     if q.op == Op::MacfsStatus {
-        let v = st.macfs.get().map(|m| m.status()).unwrap_or_else(|| json!({ "mounted": false, "why": "/mac is not served by this agent" }));
+        let v = match st.macfs.get() {
+            Some(m) => m.status_fresh().await,
+            None => json!({ "mounted": false, "why": "/mac is not served by this agent" }),
+        };
         return Response::ok(0, v);
     }
     match ask(st, q.op, q.args, q.op.timeout()).await {

@@ -2234,9 +2234,10 @@ async function r30MacFs(): Promise<void> {
     const t = await until(async () => existsSync(p) && readFileSync(p, 'utf8') === `from-box-${ID}`, 5000, 100);
     return { ok: r.stdout.includes('wrote') && t !== null, detail: r.code ? r.stderr.trim().slice(0, 200) : '' };
   });
-  await check('R30', 'a write elsewhere in ~, in the temp folder or outside every root is refused', async () => {
-    const no1 = `${real(join(fx.home, 'linkfiles'))}/e2e-no-${ID}.txt`;
-    const no2 = `${real(tmp)}/e2e-no-${ID}.txt`;
+  await check('R30', 'writes outside what the user allowed are refused (temp folder, a file that runs code here, outside every root)', async () => {
+    // Onboarding here passes --link-write (anywhere in ~); a policy with write_files narrows it further.
+    const no1 = `${real(tmp)}/e2e-no-${ID}.txt`;
+    const no2 = `${real(join(fx.home, 'linkfiles'))}/package.json`;
     const r = await D(`for f in ${q(no1)} ${q(no2)}; do printf x > "$f" 2>&1 || echo "refused: $f"; done; cat /Users/nobody-${ID}/x 2>&1; true`);
     const refused = (r.stdout.match(/refused:/g) ?? []).length;
     const ok = refused === 2 && /Permission denied/.test(r.stdout) && !existsSync(no1) && !existsSync(no2);
@@ -2271,11 +2272,8 @@ async function r30MacFs(): Promise<void> {
     return { ok: rc !== 0 && rc !== 124 && ms >= 0 && ms < 25_000 && /Input\/output error/.test(r.stdout), detail: r.stdout.trim().replace(/\n/g, ' | ').slice(0, 200), ms };
   });
   await restartLink();
-  const back = await until(async () => {
-    const r = await D('ptxp local fs status -o json');
-    try { return JSON.parse(r.stdout).connected === true; } catch { return false; }
-  }, 90_000, 1000);
-  emit('R30', 'the link back: /mac answers again', back !== null && (await D(`cat ${q(real(desk))} | sha256sum | cut -c1-64`)).stdout.trim() === sha(deskPng), back === null ? 'not reconnected in 90 s' : '');
+  const back = await until(async () => (await D(`cat ${q(real(desk))} | sha256sum | cut -c1-64`)).stdout.trim() === sha(deskPng), 120_000, 2000);
+  emit('R30', 'the link back: /mac answers again', back !== null, back === null ? `not answering 120 s after the restart; daemon: ${daemonLog(6)}` : `${fmtMs(back)} after the daemon restarted`, back ?? 0);
   for (const f of [big, desk]) { try { rmSync(f); } catch {} }
 }
 

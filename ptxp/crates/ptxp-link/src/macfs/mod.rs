@@ -1371,6 +1371,14 @@ impl Core {
         }
     }
 
+    /// [`Core::status`] with the roots asked for first while linked.
+    pub async fn status_fresh(&self) -> Value {
+        if self.remote.connected() {
+            let _ = self.shared().await;
+        }
+        self.status()
+    }
+
     /// `ptxp local fs status`.
     pub fn status(&self) -> Value {
         let s = self.stats.lock().unwrap();
