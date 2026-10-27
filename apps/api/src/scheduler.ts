@@ -95,7 +95,11 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
              COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
-             COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
+             -- A running box's scratch disk (scratchDisk.ts) reserves its full
+             -- size on its host: a sparse file can fill to it, and a few boxes
+             -- filling 400 GB each must not ENOSPC every tenant's data root.
+             COALESCE(SUM(disk_gb + COALESCE((SELECT d.size_gb FROM sandbox_scratch_disks d
+                                               WHERE d.id = ${sandboxes}.id AND d.state <> 'deleted'), 0)), 0)::int AS disk_gb,
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL

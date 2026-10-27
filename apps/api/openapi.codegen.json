@@ -1171,7 +1171,7 @@
           },
           "allocated_bytes": {
             "type": "integer",
-            "description": "Bytes it actually holds on its host, as last reported. Billed by this."
+            "description": "What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more."
           },
           "host_id": {
             "type": [

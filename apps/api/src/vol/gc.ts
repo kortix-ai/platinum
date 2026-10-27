@@ -829,7 +829,7 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // host stopped reporting, stop billing.
   every(60_000, 'scratch-sweep', async () => {
     const r = await (await import('../scratchDisk')).sweepScratchDisks();
-    if (r.deleted || r.stale) console.log(`[scratch] sweep: deleted=${r.deleted} stale=${r.stale}`);
+    if (r.deleted || r.hostDown) console.log(`[scratch] sweep: deleted=${r.deleted} host_down=${r.hostDown}`);
   });
   // Where this region's volumes live, for every other region (vol/directory.ts).
   // The first pass is the backfill; later passes repair missed best-effort writes.

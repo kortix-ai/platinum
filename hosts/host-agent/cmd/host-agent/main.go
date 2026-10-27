@@ -2889,9 +2889,10 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		// The scratch disk is rebuildable: one that cannot be made leaves the
 		// box without /scratch, never without its boot.
-		if err := scratchPrepare(p.SandboxID, p.Scratch); err != nil {
-			log.Printf("[scratch] %s: prepare: %v (booting without a scratch disk)", p.SandboxID, err)
-			captureErr(err, "scratch.prepare", map[string]string{"sandbox": p.SandboxID})
+		scratchFresh, scratchErr := scratchPrepare(p.SandboxID, p.Scratch)
+		if scratchErr != nil {
+			log.Printf("[scratch] %s: prepare FAILED: %v (booting without a new scratch disk)", p.SandboxID, scratchErr)
+			captureErr(scratchErr, "scratch.prepare", map[string]string{"sandbox": p.SandboxID})
 		}
 		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
 		// vsock-ready in time. The retry is a backstop for a transient cause of
@@ -3001,7 +3002,7 @@ func handle(ctx context.Context, c hostCommand) {
 			syncGuestCA(p.SandboxID)
 			// /scratch before the box is reported running, so nothing that
 			// routes caches there starts against an empty directory.
-			scratchAfterBoot(p.SandboxID)
+			scratchAfterBoot(p.SandboxID, scratchFresh)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			volAbortBoot(p.SandboxID)
@@ -3131,7 +3132,7 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			// Its scratch disk goes with it. Only here: a root-volume STOP
 			// also runs removeSandboxLocalArtifacts and must keep it.
-			if err := scratchDelete(p.SandboxID); err != nil {
+			if err := scratchDelete(p.SandboxID, true); err != nil {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
 			}

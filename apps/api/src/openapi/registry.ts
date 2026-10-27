@@ -349,7 +349,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.',
     properties: {
       size_gb: { type: 'integer', description: 'Its size in GiB (the most it can hold).' },
-      allocated_bytes: { type: 'integer', description: 'Bytes it actually holds on its host, as last reported. Billed by this.' },
+      allocated_bytes: { type: 'integer', description: 'What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more.' },
       host_id: { type: ['string', 'null'], description: 'The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk.' },
       state: { type: 'string', description: 'pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one.' },
       expires_at: { type: ['string', 'null'], description: 'When a stopped sandbox\'s disk is evicted (7 days after the stop), ISO 8601; null while it runs.' },

@@ -118,7 +118,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { rootDiskFor, withRootDisks } from '../vol/rootDisk';
-import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor } from '../scratchDisk';
+import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -1561,7 +1561,9 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   }
   const pin = requestedPin;
   const move = c.req.query('move') === '1';
-  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
+  // Its scratch disk's full size is reserved beside the root disk (scratchDisk.ts).
+  const placeDiskGb = sbx.diskGb + await scratchReserveGb(id);
+  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
     // The volume's head was cut from the template's rootfs: same guest kernel (guestKernel.ts).
     guestKernel: tplRow.guestKernel,
     capacityReconcileExcludeSandboxId: id };
@@ -1628,7 +1630,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
       }
     }
   } catch (e: any) {
-    await releaseCapacity(placement.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    await releaseCapacity(placement.hostId, sbx.cpu, sbx.ramMb, placeDiskGb, sbx.gpus ?? 0).catch(() => {});
     if (e instanceof VolConflict) return giveBack(e.status as 409 | 503, { error: e.message, code: e.code, ...(e.extra ?? {}) });
     console.warn(`[start] ${id}: root-volume start: ${e?.message ?? e}`);
     return giveBack(503, { error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: sbx.state });
@@ -3863,6 +3865,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (e instanceof ScratchError) return err(c, e.status, e.code, e.message);
       throw e;
     }
+    // Placement reserves the scratch disk's full size on the host, beside the
+    // root disk (scheduler.ts reconcileHostCapacity sums the same).
+    const placeDiskGb = body.disk_gb + (scratchReq?.sizeGb ?? 0);
     if (scratchReq?.fromHostId) {
       const fromHost = scratchReq.fromHostId;
       mountNeeds = { ...mountNeeds, preferHostIds: [fromHost, ...(mountNeeds.preferHostIds ?? []).filter((h) => h !== fromHost)] };
@@ -4098,7 +4103,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
       const placement = pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
-            cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+            cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
             gpus: body.gpus, minSecretPolicyV, runtime,
             // A pinned host is still refused when it cannot boot the template.
             guestKernel: tpl.guestKernel,
@@ -4109,7 +4114,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             deferCapacityReconcile: deferral,
           }, tx)
         : await schedule({
-            cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+            cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
             // Only hosts that boot the guest kernel this template was built
@@ -4166,7 +4171,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // refusing here means never placing it wrong in the first place.
       if (attachSet.length && !hostSupportsSecrets(hostRow)) {
         await releaseCapacity(
-          placement.hostId, body.cpu, body.ram_mb, body.disk_gb, body.gpus, tx,
+          placement.hostId, body.cpu, body.ram_mb, placeDiskGb, body.gpus, tx,
         );
         outcome = { kind: 'secrets_unsupported', hostId: placement.hostId };
         return;
@@ -4183,7 +4188,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // than the version this policy needs means "do not place here".
       if (netPolicy && !hostSupportsPolicy(hostRow?.metadata, netPolicy)) {
         await releaseCapacity(
-          placement.hostId, body.cpu, body.ram_mb, body.disk_gb, body.gpus, tx,
+          placement.hostId, body.cpu, body.ram_mb, placeDiskGb, body.gpus, tx,
         );
         outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
         return;
@@ -4724,7 +4729,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // second case sends an operator looking for a resource problem that does
       // not exist. Best-effort; a diagnostic failure preserves the 503.
       const excluded = await placementExclusions(effectiveRegion, db, {
-        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+        cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
         pool: reqPool, poolFallback: reqPoolFallback,
       }).catch(() => []);

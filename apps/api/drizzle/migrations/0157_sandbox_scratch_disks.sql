@@ -5,7 +5,8 @@
 -- place for caches, package stores, node_modules, build output, Docker and
 -- dev databases, so the saved volumes hold only what cannot be rebuilt. It is
 -- never versioned or replicated; one row per sandbox records where it lives
--- and what it holds (allocated bytes, as the host last reported them).
+-- and what it is billed on (allocated bytes rounded up to a whole GiB,
+-- refreshed at most every 15 minutes unless it moves by 10%; scratchDisk.ts).
 --
 -- Billing reuses the volume meter: the row's transitions open and close a
 -- volume_billing_intervals interval (resource_kind 'scratch', source_kind
@@ -114,5 +115,8 @@ BEGIN
  RETURN NULL;
 END $$;
 --> statement-breakpoint
-CREATE TRIGGER volume_billing_scratch_transition AFTER INSERT OR UPDATE OR DELETE ON sandbox_scratch_disks
+-- Only the columns billing reads: the heartbeat stamps reported_at on every
+-- report, which must not run the interval bookkeeping.
+CREATE TRIGGER volume_billing_scratch_transition
+ AFTER INSERT OR DELETE OR UPDATE OF state, allocated_bytes, org_id ON sandbox_scratch_disks
  FOR EACH ROW EXECUTE FUNCTION volume_billing_capture_resource();

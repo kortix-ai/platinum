@@ -9,7 +9,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 
 export type VolumeUsageRow = {
-  resource_kind: 'volume' | 'volume_snapshot';
+  resource_kind: 'volume' | 'volume_snapshot' | 'scratch';
   resource_id: string;
   gib_hours: number;
   /** What the meter computed, whether or not anyone was charged. */
@@ -171,14 +171,19 @@ export function volumeUserPeriodSql(orgId: string, periodStartMs: number, userId
   const d = new Date(periodStartMs);
   const from = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
   const to = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  // Volumes and scratch disks (sandbox_scratch_disks, migration 0159), each by
+  // the member who created it.
   return sql`
-    SELECT v.created_by AS user_id, SUM(u.amount_micros)::float8 AS micros
+    SELECT o.created_by AS user_id, SUM(u.amount_micros)::float8 AS micros
       FROM volume_billing_usage u
-      JOIN volumes v ON v.id = u.resource_id AND v.org_id = u.org_id
-     WHERE u.org_id = ${orgId} AND u.resource_kind = 'volume'
+      JOIN (SELECT id, org_id, created_by, 'volume'::text AS kind FROM volumes
+            UNION ALL
+            SELECT id, org_id, created_by, 'scratch'::text AS kind FROM sandbox_scratch_disks) o
+        ON o.id = u.resource_id AND o.org_id = u.org_id AND o.kind = u.resource_kind
+     WHERE u.org_id = ${orgId} AND u.resource_kind IN ('volume', 'scratch')
        AND u.usage_day >= ${from} AND u.usage_day < ${to}
-       AND ${userId === undefined ? sql`v.created_by IS NOT NULL` : sql`v.created_by = ${userId}`}
-     GROUP BY v.created_by`;
+       AND ${userId === undefined ? sql`o.created_by IS NOT NULL` : sql`o.created_by = ${userId}`}
+     GROUP BY o.created_by`;
 }
 
 /** Share of a receipt's settled span that lies at or after `from`. */

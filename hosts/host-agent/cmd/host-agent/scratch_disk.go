@@ -77,46 +77,70 @@ type scratchSpec struct {
 	From   string `json:"from,omitempty"`
 }
 
+// scratchHeadroomErr is dataDiskHeadroomErr; a var so tests can set the room.
+var scratchHeadroomErr = dataDiskHeadroomErr
+
+// errScratchNoRoom: the host's data disk cannot take the scratch disk's full
+// size on top of its reserve. The box boots without /scratch, loudly.
+var errScratchNoRoom = errors.New("scratch: not enough room on the host data disk for its full size")
+
 // scratchPrepare makes sure the sandbox's scratch file exists at sizeGb before
 // its VM boots. Never shrinks a file (the guest filesystem fills it); grows a
-// smaller one (the mount script resizes the filesystem). A failure leaves the
-// sandbox without scratch rather than failing its boot: scratch is by
-// definition rebuildable, and the box works without it.
-func scratchPrepare(sandboxID string, spec *scratchSpec) error {
+// smaller one (the mount script resizes the filesystem).
+//
+// fresh reports a file this call made empty: the only case the mount script
+// formats without looking (scratchAfterBoot). A kept file, a grown one and a
+// fork's copy are never fresh.
+//
+// Room: a sparse file can fill to its size, so a NEW disk (and the growth of
+// a kept one) must fit whole above the data-disk reserve
+// (dataDiskHeadroomErr). If it does not, this refuses with errScratchNoRoom:
+// the caller boots the box without /scratch and alerts, rather than letting a
+// few full scratch disks ENOSPC every tenant on the host. Placement reserves
+// the same size (scheduler.ts), so this is the backstop.
+//
+// Slow work (a source guest's sync, the reflink) runs OUTSIDE scratchMu into
+// a private temporary file, renamed into place under it.
+func scratchPrepare(sandboxID string, spec *scratchSpec) (fresh bool, err error) {
 	if spec == nil || spec.SizeGb <= 0 {
-		return nil
+		return false, nil
 	}
 	if !scratchIDRe.MatchString(sandboxID) {
-		return fmt.Errorf("scratch: refusing sandbox id %q", sandboxID)
+		return false, fmt.Errorf("scratch: refusing sandbox id %q", sandboxID)
 	}
 	size := spec.SizeGb
 	if size > scratchMaxGb {
 		size = scratchMaxGb
 	}
 	want := int64(size) << 30
-	scratchMu.Lock()
-	defer scratchMu.Unlock()
-	if err := os.MkdirAll(scratchDir(), 0o700); err != nil {
-		return err
-	}
 	path := scratchPath(sandboxID)
+
+	scratchMu.Lock()
+	if err := os.MkdirAll(scratchDir(), 0o700); err != nil {
+		scratchMu.Unlock()
+		return false, err
+	}
 	if fi, err := os.Stat(path); err == nil {
-		if fi.Size() < want {
-			return os.Truncate(path, want)
+		defer scratchMu.Unlock()
+		if fi.Size() >= want {
+			return false, nil // kept as it is: its bytes are already on this disk
 		}
-		return nil
+		if err := scratchHeadroomErr(want-allocatedBytes(path), "scratch disk grow "+sandboxID); err != nil {
+			return false, fmt.Errorf("%w: %v (kept at %d GiB)", errScratchNoRoom, err, fi.Size()>>30)
+		}
+		return false, os.Truncate(path, want)
 	} else if !os.IsNotExist(err) {
-		return err
+		scratchMu.Unlock()
+		return false, err
 	}
-	// A sparse file costs nothing until written; the headroom floor still
-	// refuses a NEW disk on a host that is already short, where the next
-	// writes would land under running guests. 1 GiB stands for "what a fresh
-	// scratch disk takes in its first minutes".
-	if err := dataDiskHeadroomErr(1<<30, "scratch disk "+sandboxID); err != nil {
-		return err
+	scratchMu.Unlock()
+
+	if err := scratchHeadroomErr(want, "scratch disk "+sandboxID); err != nil {
+		return false, fmt.Errorf("%w: %v", errScratchNoRoom, err)
 	}
-	tmp := path + ".tmp"
-	_ = os.Remove(tmp)
+	tmp := path + ".tmp." + strconv.FormatInt(time.Now().UnixNano(), 10)
+	defer os.Remove(tmp) // a no-op once renamed
+	made := false
 	if spec.From != "" && spec.From != sandboxID && scratchIDRe.MatchString(spec.From) {
 		src := scratchPath(spec.From)
 		if _, err := os.Stat(src); err == nil {
@@ -128,25 +152,34 @@ func scratchPrepare(sandboxID string, spec *scratchSpec) error {
 				if fi, err := os.Stat(tmp); err == nil && fi.Size() < want {
 					_ = os.Truncate(tmp, want)
 				}
+				made = true
 				log.Printf("[scratch] %s: copied from %s (reflink)", sandboxID, spec.From)
-				return os.Rename(tmp, path)
 			}
 		}
 	}
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
+	if !made {
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return false, err
+		}
+		if err := f.Truncate(want); err != nil {
+			f.Close()
+			return false, err
+		}
+		if err := f.Close(); err != nil {
+			return false, err
+		}
+		fresh = true
 	}
-	if err := f.Truncate(want); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
+	scratchMu.Lock()
+	defer scratchMu.Unlock()
+	if _, err := os.Stat(path); err == nil {
+		return false, nil // made meanwhile by another boot of it: keep that one
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	if err := os.Rename(tmp, path); err != nil {
+		return false, err
 	}
-	return os.Rename(tmp, path)
+	return fresh, nil
 }
 
 // scratchSyncGuest asks a running source guest to flush /scratch before its
@@ -184,14 +217,21 @@ func scratchDiskSpec(sandboxID string, queues int) string {
 		path, queues, scratchCHID, scratchSerial)
 }
 
-// scratchAfterBoot formats (first boot) and mounts the scratch disk at
+// scratchAfterBoot formats (a fresh disk) and mounts the scratch disk at
 // /scratch, once the guest answers. Run on every boot that attached one.
-// Never fails the boot: a box without /scratch still works, slower.
-func scratchAfterBoot(sandboxID string) {
+// Never fails the boot: a box without /scratch still works, slower; a
+// failure is logged and alerted (scratch.mount).
+func scratchAfterBoot(sandboxID string, fresh bool) {
 	if scratchDiskSpec(sandboxID, 1) == "" {
 		return
 	}
-	res, err := guestExec(sandboxID, []string{"sh", "-c", scratchMountScript}, scratchMountTimeout)
+	// Only a disk this boot made empty is formatted without looking; anything
+	// else is formatted only if it carries no filesystem signature at all.
+	script := "PT_SCRATCH_FRESH=0\n" + scratchMountScript
+	if fresh {
+		script = "PT_SCRATCH_FRESH=1\n" + scratchMountScript
+	}
+	res, err := guestExec(sandboxID, []string{"sh", "-c", script}, scratchMountTimeout)
 	if err != nil {
 		log.Printf("[scratch] %s: mount: %v", sandboxID, err)
 		captureErr(err, "scratch.mount", map[string]string{"sandbox": sandboxID})
@@ -211,19 +251,30 @@ func scratchAfterBoot(sandboxID string) {
 
 // scratchDelete moves the sandbox's scratch file to scratch-trash and frees
 // it in the background (freeing a large file's extents takes time; see
-// jail_trash.go). Refuses while the sandbox runs here.
-func scratchDelete(sandboxID string) error {
+// jail_trash.go). Refuses while the sandbox runs here or another command is
+// working on it (a boot that has prepared the file but not yet started its
+// VM); both checked under scratchMu, which scratchPrepare also holds while it
+// places the file. ownCommand: the caller is itself a command on this sandbox
+// (sandbox.delete), whose own busy hold is not "another command".
+func scratchDelete(sandboxID string, ownCommand bool) error {
 	if !scratchIDRe.MatchString(sandboxID) {
 		return fmt.Errorf("scratch: refusing sandbox id %q", sandboxID)
 	}
+	scratchMu.Lock()
+	defer scratchMu.Unlock()
 	vmsMu.Lock()
 	_, running := vms[sandboxID]
 	vmsMu.Unlock()
 	if running {
 		return fmt.Errorf("scratch: %s runs on this host; not deleting its disk", sandboxID)
 	}
-	scratchMu.Lock()
-	defer scratchMu.Unlock()
+	busy := sandboxBusy(sandboxID)
+	if ownCommand {
+		busy = sandboxBusyElsewhere(sandboxID)
+	}
+	if busy {
+		return fmt.Errorf("scratch: a command is working on %s; not deleting its disk", sandboxID)
+	}
 	path := scratchPath(sandboxID)
 	if _, err := os.Lstat(path); err != nil {
 		if os.IsNotExist(err) {
@@ -320,10 +371,7 @@ func scratchReport() (files []scratchFileReport, ok bool) {
 // any sandbox's here. Never one this host runs or is working on.
 func scratchApplyDrops(ids []string) {
 	for _, id := range ids {
-		if sandboxBusy(id) {
-			continue
-		}
-		if err := scratchDelete(id); err != nil {
+		if err := scratchDelete(id, false); err != nil {
 			log.Printf("[scratch] drop %s: %v", id, err)
 			continue
 		}
@@ -372,11 +420,8 @@ func evictScratchUnderPressure() (n int, freed int64) {
 		if pct, ok := scratchDiskUsedPct(); ok && pct < diskPressureTargetPct {
 			break
 		}
-		if sandboxBusy(id) {
-			continue
-		}
 		b := allocatedBytes(scratchPath(id))
-		if err := scratchDelete(id); err != nil {
+		if err := scratchDelete(id, false); err != nil {
 			log.Printf("[scratch] evict %s: %v", id, err)
 			continue
 		}

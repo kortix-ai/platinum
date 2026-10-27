@@ -80,6 +80,18 @@ export async function parseScratchCreate(
   return { sizeGb, from, fromHostId };
 }
 
+/**
+ * GiB a sandbox's scratch disk reserves in placement while it runs: its full
+ * size, whatever it holds yet (a sparse file can fill to its size). 0 when it
+ * has none. Added to disk_gb by every placement of the sandbox, and summed by
+ * reconcileHostCapacity (scheduler.ts).
+ */
+export async function scratchReserveGb(sandboxId: string, ex: Ex = db): Promise<number> {
+  const rows = await ex.execute(sql`
+    SELECT size_gb FROM sandbox_scratch_disks WHERE id = ${sandboxId} AND state <> 'deleted'`) as Array<{ size_gb: number }>;
+  return rows.length ? Number(rows[0]!.size_gb) : 0;
+}
+
 /** The row of a new sandbox's scratch disk, inside its spawn transaction. */
 export async function insertScratchRow(
   tx: Ex,
@@ -117,18 +129,37 @@ export type ScratchFileReport = { sandboxId: string; allocatedBytes: number; siz
  *  but freeing a large file's extents is not free (see reapBatch in api/hosts.ts). */
 export const SCRATCH_DROP_BATCH = 5;
 
+const GIB = 1024 ** 3;
+/**
+ * The bytes a scratch disk is billed on: what it holds, rounded UP to a whole
+ * GiB (a disk holding anything bills at least 1 GiB). Every change of the
+ * billed figure closes one billing interval and opens another, and the volume
+ * meter settles a bounded number of intervals per cycle for every volume of the
+ * region, so the figure moves in GiB steps, and at most every
+ * SCRATCH_BILL_MIN_INTERVAL_MS unless it moved by SCRATCH_BILL_JUMP or more.
+ */
+export function scratchBilledBytes(allocated: number): number {
+  const b = Math.max(0, Math.trunc(allocated));
+  return b === 0 ? 0 : Math.ceil(b / GIB) * GIB;
+}
+export const SCRATCH_BILL_MIN_INTERVAL_MS = 15 * 60_000;
+/** A relative change at least this large is recorded at once. */
+export const SCRATCH_BILL_JUMP = 0.1;
+
 /**
  * Reconcile one host's report of the scratch files it holds (every ~30 s,
- * heartbeat `scratchDisks`). Returns the sandbox ids whose file this host
- * should delete.
+ * heartbeat `scratchDisks`; the report is the host's complete listing).
+ * Returns the sandbox ids whose file this host should delete.
  *
- *  - a file the row places on this host: allocated bytes recorded, state
- *    'present' (billed);
- *  - a file whose row is gone, deleted, evicted, on another host, or whose
- *    sandbox is deleted or has been stopped longer than the keep window:
- *    dropped (and the row marked 'deleted' / 'evicted' accordingly);
- *  - a row 'present' on this host whose file the report no longer lists (the
- *    host evicted it under pressure, or lost it): 'evicted'.
+ *  - a file the row places on this host: billed bytes recorded (scratchBilledBytes,
+ *    rate-limited), state 'present'. An 'evicted' row on this host whose
+ *    sandbox still lives is re-adopted: the host still holds it (it was marked
+ *    evicted while the host was down, or by a lost report);
+ *  - a file whose row is gone, deleted, on another host, or whose sandbox is
+ *    deleted or has been stopped longer than the keep window: dropped (and
+ *    the row marked 'deleted' / 'evicted' accordingly);
+ *  - a row 'present' on this host that the complete listing does not contain:
+ *    'evicted' (the host says the file is not there).
  *
  * `running` is the host's own list of sandboxes it runs: a file of a sandbox
  * this host runs is never dropped, whatever the row says.
@@ -145,19 +176,19 @@ export async function reconcileScratchReport(
   if (ids.length) {
     const arr = `{${ids.join(',')}}`;
     const rows = await ex.execute(sql`
-      SELECT i.id, d.host_id, d.state, s.state AS sbx_state, s.deleted_at, s.stopped_at
+      SELECT i.id, d.host_id, d.state, s.state AS sbx_state, s.deleted_at, s.stopped_at, s.host_id AS sbx_host_id
         FROM unnest(${arr}::text[]) AS i(id)
         LEFT JOIN sandbox_scratch_disks d ON d.id = i.id
         LEFT JOIN sandboxes s ON s.id = i.id`) as Array<{
           id: string; host_id: string | null; state: string | null; sbx_state: string | null;
-          deleted_at: Date | string | null; stopped_at: Date | string | null }>;
+          deleted_at: Date | string | null; stopped_at: Date | string | null; sbx_host_id: string | null }>;
     const byId = new Map(rows.map((r) => [r.id, r]));
     const keepCutoff = now.getTime() - SCRATCH_KEEP_STOPPED_MS;
     for (const f of files) {
       const r = byId.get(f.sandboxId);
       if (!r) continue;
       if (running.has(f.sandboxId)) {
-        if (r.state && r.host_id === hostId) await notePresent(ex, f, hostId);
+        if (r.state && r.state !== 'deleted' && r.host_id === hostId) await notePresent(ex, f, hostId, now);
         continue;
       }
       const sandboxGone = !r.sbx_state || r.deleted_at != null || r.sbx_state === 'deleted';
@@ -166,17 +197,18 @@ export async function reconcileScratchReport(
         if (r.state && r.state !== 'deleted') await markState(ex, f.sandboxId, 'deleted');
         continue;
       }
-      if (r.host_id !== hostId || r.state === 'deleted' || r.state === 'evicted') { drop.push(f.sandboxId); continue; }
+      if (r.host_id !== hostId || r.state === 'deleted') { drop.push(f.sandboxId); continue; }
       const stoppedMs = r.stopped_at ? new Date(r.stopped_at).getTime() : NaN;
       if (r.sbx_state === 'stopped' && Number.isFinite(stoppedMs) && stoppedMs < keepCutoff) {
         drop.push(f.sandboxId);
         await markState(ex, f.sandboxId, 'evicted');
         continue;
       }
-      await notePresent(ex, f, hostId);
+      await notePresent(ex, f, hostId, now);
     }
   }
-  // Present here but no longer reported: the host evicted or lost the file.
+  // Present here, but the host's complete listing does not have it: the host
+  // evicted or lost the file.
   await ex.execute(sql`
     UPDATE sandbox_scratch_disks SET state = 'evicted', allocated_bytes = 0, updated_at = now()
      WHERE host_id = ${hostId} AND state = 'present'
@@ -184,14 +216,21 @@ export async function reconcileScratchReport(
   return drop.slice(0, SCRATCH_DROP_BATCH);
 }
 
-async function notePresent(ex: Ex, f: ScratchFileReport, hostId: string): Promise<void> {
-  const bytes = Math.max(0, Math.trunc(f.allocatedBytes));
-  // Only a real change writes: every write is a billing-interval transition.
+async function notePresent(ex: Ex, f: ScratchFileReport, hostId: string, now: Date): Promise<void> {
+  const billed = scratchBilledBytes(f.allocatedBytes);
+  const since = new Date(now.getTime() - SCRATCH_BILL_MIN_INTERVAL_MS).toISOString();
+  // A billed-figure change is a billing-interval transition (the trigger fires
+  // only on state / allocated_bytes): becoming present (or re-adopted) always
+  // writes, a change of the figure writes when it is big or the last one is
+  // old enough. updated_at is when the figure (or state) last changed.
   await ex.execute(sql`
     UPDATE sandbox_scratch_disks
-       SET state = 'present', allocated_bytes = ${bytes}, reported_at = now(), updated_at = now()
-     WHERE id = ${f.sandboxId} AND host_id = ${hostId} AND state IN ('pending','present')
-       AND (state <> 'present' OR allocated_bytes <> ${bytes})`);
+       SET state = 'present', allocated_bytes = ${billed}, reported_at = now(), updated_at = now()
+     WHERE id = ${f.sandboxId} AND host_id = ${hostId} AND state IN ('pending','present','evicted')
+       AND (state <> 'present'
+            OR (allocated_bytes <> ${billed}
+                AND (updated_at < ${since}::timestamptz
+                     OR abs(${billed}::bigint - allocated_bytes) >= greatest(allocated_bytes, ${GIB}::bigint) * ${SCRATCH_BILL_JUMP}::float8)))`);
   await ex.execute(sql`
     UPDATE sandbox_scratch_disks SET reported_at = now()
      WHERE id = ${f.sandboxId} AND host_id = ${hostId} AND state = 'present'`);
@@ -233,29 +272,28 @@ export async function markScratchEvicted(hostId: string, sandboxIds: string[], e
   return rows.length;
 }
 
-/** How long a 'present' row may go unreported before it is no longer billed (its host is gone). */
-export const SCRATCH_REPORT_STALE_MS = 15 * 60_000;
-
 /**
- * The region sweep (vol/gc.ts startVolumeLoops, every minute): rows of deleted
- * sandboxes become 'deleted', and a 'present' row whose host has not reported
- * it for SCRATCH_REPORT_STALE_MS (a lost host) becomes 'evicted', so nothing is
- * billed for a file nobody can see. A host that comes back and still holds the
- * file reports it 'present' again only if the row is still on it.
+ * The region sweep (vol/gc.ts startVolumeLoops, every minute):
+ *  - rows of deleted sandboxes become 'deleted';
+ *  - a 'present' row whose host is down or retired per its hosts row ('lost',
+ *    'gone', or no row at all) becomes 'evicted', so nothing is billed for a
+ *    file nobody can reach. A missing report alone never evicts: a host that
+ *    comes back and still holds the file re-adopts the row on its next
+ *    report (reconcileScratchReport).
  */
-export async function sweepScratchDisks(now: Date = new Date(), ex: Ex = db): Promise<{ deleted: number; stale: number }> {
+export async function sweepScratchDisks(ex: Ex = db): Promise<{ deleted: number; hostDown: number }> {
   const deleted = await ex.execute(sql`
     UPDATE sandbox_scratch_disks d SET state = 'deleted', allocated_bytes = 0, updated_at = now()
       FROM (SELECT d2.id FROM sandbox_scratch_disks d2 LEFT JOIN sandboxes s ON s.id = d2.id
              WHERE d2.state <> 'deleted' AND (s.id IS NULL OR s.deleted_at IS NOT NULL OR s.state = 'deleted')
              LIMIT 500) g
      WHERE d.id = g.id RETURNING d.id`) as unknown[];
-  const cutoff = new Date(now.getTime() - SCRATCH_REPORT_STALE_MS).toISOString();
-  const stale = await ex.execute(sql`
-    UPDATE sandbox_scratch_disks SET state = 'evicted', allocated_bytes = 0, updated_at = now()
-     WHERE state = 'present' AND (reported_at IS NULL OR reported_at < ${cutoff}::timestamptz)
-     RETURNING id`) as unknown[];
-  return { deleted: deleted.length, stale: stale.length };
+  const hostDown = await ex.execute(sql`
+    UPDATE sandbox_scratch_disks d SET state = 'evicted', allocated_bytes = 0, updated_at = now()
+     WHERE d.state = 'present'
+       AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = d.host_id AND h.state NOT IN ('lost', 'gone'))
+     RETURNING d.id`) as unknown[];
+  return { deleted: deleted.length, hostDown: hostDown.length };
 }
 
 /** The sandbox response's `scratch_disk` (null when it has none). Stable contract (PTXP reads it). */

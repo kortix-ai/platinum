@@ -88,14 +88,46 @@ dbTest('a reported file is present and billed on its allocated bytes; one no lon
   expect(iv.resource_kind).toBe('scratch');
   expect(Number(iv.b)).toBe(3 * GIB);
 
-  // Growth re-opens the interval at the new size; the same size writes nothing.
-  await reconcileScratchReport(H1, [{ sandboxId: id, allocatedBytes: 5 * GIB, sizeBytes: 100 * GIB }], new Set([id]));
-  expect(Number((await openInterval(id)).b)).toBe(5 * GIB);
+  // A big change re-opens the interval at once; billed bytes are whole GiB, rounded up.
+  await reconcileScratchReport(H1, [{ sandboxId: id, allocatedBytes: 50 * GIB - 7, sizeBytes: 100 * GIB }], new Set([id]));
+  expect(Number((await openInterval(id)).b)).toBe(50 * GIB);
+  const intervals = async () => Number((await pg!`SELECT count(*)::int AS n FROM volume_billing_intervals
+                                                   WHERE source_kind = 'sandbox_scratch_disks' AND resource_id = ${id}`)[0].n);
+  const n0 = await intervals();
+  // Reports every 30 s, each a different byte count: nothing is written while
+  // the billed figure is unchanged, or moves less than 10% within 15 minutes.
+  for (const b of [50 * GIB - 1, 50 * GIB - 4096, 50 * GIB + 1, 52.3 * GIB]) {
+    await reconcileScratchReport(H1, [{ sandboxId: id, allocatedBytes: b, sizeBytes: 100 * GIB }], new Set([id]));
+  }
+  expect(await intervals()).toBe(n0);
+  expect(Number((await openInterval(id)).b)).toBe(50 * GIB);
+  // 15 minutes on, the small change is recorded.
+  await pg!`UPDATE sandbox_scratch_disks SET updated_at = now() - interval '16 minutes' WHERE id = ${id}`;
+  await reconcileScratchReport(H1, [{ sandboxId: id, allocatedBytes: 52.3 * GIB, sizeBytes: 100 * GIB }], new Set([id]));
+  expect(Number((await openInterval(id)).b)).toBe(53 * GIB);
+  // reported_at moves on every report without touching the billing interval.
+  const n1 = await intervals();
+  await reconcileScratchReport(H1, [{ sandboxId: id, allocatedBytes: 52.3 * GIB, sizeBytes: 100 * GIB }], new Set([id]));
+  expect(await intervals()).toBe(n1);
 
-  // The host stopped listing it (evicted under pressure, or lost).
+  // The host's complete listing no longer has it (evicted under pressure, or lost).
   await reconcileScratchReport(H1, [], new Set());
   expect((await row(id)).state).toBe('evicted');
   expect(await openInterval(id)).toBeUndefined();
+});
+
+dbTest('a host that still holds the file re-adopts an evicted row while the sandbox lives there', async () => {
+  const { reconcileScratchReport } = await import('./scratchDisk');
+  await meterOn();
+  const id = await sandboxWithScratch({ host: H1, state: 'running', scratchState: 'evicted' });
+  const drop = await reconcileScratchReport(H1, [{ sandboxId: id, allocatedBytes: 2 * GIB, sizeBytes: 10 * GIB }], new Set([id]));
+  expect(drop).toEqual([]);
+  expect(await row(id)).toMatchObject({ state: 'present', host_id: H1 });
+  expect(Number((await openInterval(id)).b)).toBe(2 * GIB);
+  // A stopped (not yet expired) sandbox's kept file is re-adopted too, not dropped.
+  const kept = await sandboxWithScratch({ host: H1, state: 'stopped', stoppedAt: new Date(Date.now() - HOUR), scratchState: 'evicted' });
+  expect(await reconcileScratchReport(H1, [{ sandboxId: kept, allocatedBytes: GIB, sizeBytes: 10 * GIB }], new Set([id]))).toEqual([]);
+  expect((await row(kept)).state).toBe('present');
 });
 
 dbTest('a file is dropped when its sandbox is deleted, when it lives on another host, and after 7 days stopped; never while the host runs it', async () => {
@@ -153,18 +185,58 @@ dbTest('a host under pressure may evict only stopped sandboxes, oldest stop firs
   }
 });
 
-dbTest('the sweep ends rows of deleted sandboxes and rows whose host stopped reporting', async () => {
-  const { sweepScratchDisks, SCRATCH_REPORT_STALE_MS } = await import('./scratchDisk');
+dbTest('the sweep ends rows of deleted sandboxes and of hosts down or retired; a missing report alone evicts nothing', async () => {
+  const { sweepScratchDisks } = await import('./scratchDisk');
   const gone = await sandboxWithScratch({ host: H1, state: 'stopped', scratchState: 'present' });
   await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${gone}`;
+  // Never reported for a day, on a ready host: kept (the host re-reports it).
   const silent = await sandboxWithScratch({ host: H1, state: 'stopped', scratchState: 'present' });
-  await pg!`UPDATE sandbox_scratch_disks SET reported_at = ${new Date(Date.now() - SCRATCH_REPORT_STALE_MS - 60_000)} WHERE id = ${silent}`;
-  const live = await sandboxWithScratch({ host: H1, state: 'running', scratchState: 'present' });
-  await pg!`UPDATE sandbox_scratch_disks SET reported_at = now() WHERE id = ${live}`;
-  await sweepScratchDisks();
-  expect((await row(gone)).state).toBe('deleted');
-  expect((await row(silent)).state).toBe('evicted');
-  expect((await row(live)).state).toBe('present');
+  await pg!`UPDATE sandbox_scratch_disks SET reported_at = now() - interval '1 day' WHERE id = ${silent}`;
+  const HL = await makeHost(pg!, { state: 'lost' });
+  const onLost = await sandboxWithScratch({ host: HL, state: 'running', scratchState: 'present' });
+  try {
+    await sweepScratchDisks();
+    expect((await row(gone)).state).toBe('deleted');
+    expect((await row(silent)).state).toBe('present');
+    expect((await row(onLost)).state).toBe('evicted');
+  } finally {
+    await pg!`UPDATE sandbox_scratch_disks SET host_id = NULL WHERE host_id = ${HL}`;
+    await pg!`UPDATE sandboxes SET host_id = NULL WHERE host_id = ${HL}`;
+    await pg!`DELETE FROM hosts WHERE id = ${HL}`;
+  }
+});
+
+dbTest('placement reserves a running box\'s full scratch size on its host; per-user spend counts scratch', async () => {
+  const { scratchReserveGb, reconcileScratchReport } = await import('./scratchDisk');
+  const { reconcileHostCapacity } = await import('./scheduler');
+  const { volumeUserPeriodSpend } = await import('./volumeMeteringUsage');
+  const { sampleVolumeBilling } = await import('./volumeMetering');
+  const HC = await makeHost(pg!, { state: 'ready' });
+  try {
+    const user = `usr_scr_${RUN}`;
+    const id = await sandboxWithScratch({ host: HC, state: 'running', scratchState: 'pending', sizeGb: 300 });
+    await pg!`UPDATE sandbox_scratch_disks SET created_by = ${user} WHERE id = ${id}`;
+    expect(await scratchReserveGb(id)).toBe(300);
+    await reconcileHostCapacity();
+    const [h] = await pg!`SELECT disk_allocated_gb FROM hosts WHERE id = ${HC}` as any[];
+    expect(Number(h.disk_allocated_gb)).toBe(2 + 300);           // disk_gb 2 + the scratch disk
+    // Stopped: no longer reserved (the real-disk gate and pressure eviction cover a kept one).
+    await pg!`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id}`;
+    await reconcileHostCapacity();
+    const [h2] = await pg!`SELECT disk_allocated_gb FROM hosts WHERE id = ${HC}` as any[];
+    expect(Number(h2.disk_allocated_gb)).toBe(0);
+
+    await meterOn();
+    await reconcileScratchReport(HC, [{ sandboxId: id, allocatedBytes: 10 * GIB, sizeBytes: 300 * GIB }], new Set());
+    for (let i = 0; i < 3; i++) await sampleVolumeBilling({ now: new Date(Date.now() + 2 * HOUR) });
+    const d = new Date();
+    const spend = await volumeUserPeriodSpend(ORG, Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), (await import('./db/client')).db, user);
+    expect(spend.get(user) ?? 0).toBeGreaterThan(0);
+  } finally {
+    await pg!`UPDATE sandbox_scratch_disks SET host_id = NULL WHERE host_id = ${HC}`;
+    await pg!`UPDATE sandboxes SET host_id = NULL WHERE host_id = ${HC}`;
+    await pg!`DELETE FROM hosts WHERE id = ${HC}`;
+  }
 });
 
 dbTest('the volume meter settles a scratch disk at pricing.scratch_gb_hour_micros (default 36 µ$/GiB-h)', async () => {

@@ -338,7 +338,7 @@ class ScratchDisk(BaseModel):
     A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.
     """
     size_gb: int = Field(..., description='Its size in GiB (the most it can hold).')
-    allocated_bytes: int = Field(..., description='Bytes it actually holds on its host, as last reported. Billed by this.')
+    allocated_bytes: int = Field(..., description='What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more.')
     host_id: str | None = Field(..., description='The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk.')
     state: str = Field(..., description='pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one.')
     expires_at: str | None = Field(..., description="When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs.")

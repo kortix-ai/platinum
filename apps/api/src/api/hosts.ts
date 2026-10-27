@@ -38,7 +38,7 @@ import {
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
   ADVERT_MAX_SEQ_AHEAD_MS, SEALING_SOAK_MS, sealingUsableAt,
 } from '../orgSecrets/sealing';
-import { captureMessage } from '../observability';
+import { captureMessage, captureException } from '../observability';
 import { sealLeaseItems } from '../orgSecrets/seal';
 import {
   hostLeaseGate, leaseAuditMetadata, planLease, epochFeed, LEASE_MAX_IDS, LEASE_MIN_IDS,
@@ -2414,7 +2414,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const { reconcileScratchReport } = await import('../scratchDisk');
         scratchDrop = await reconcileScratchReport(id, body.scratchDisks, new Set(body.ownedSandboxes ?? []));
       } catch (e: any) {
-        console.warn(`[hosts] ${id}: scratch reconcile failed: ${e?.message ?? e}`);
+        // Not swallowed: a reconcile that keeps failing leaves billing and drops
+        // stale. No scratchDrop is sent (absent = no opinion), so nothing is
+        // deleted on a failed pass.
+        console.error(`[hosts] ${id}: scratch reconcile FAILED: ${e?.message ?? e}`);
+        captureException(e, { where: 'scratch.reconcile', hostId: id });
       }
     }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?

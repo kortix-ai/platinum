@@ -1533,7 +1533,7 @@ export interface components {
         ScratchDisk: {
             /** @description Its size in GiB (the most it can hold). */
             size_gb: number;
-            /** @description Bytes it actually holds on its host, as last reported. Billed by this. */
+            /** @description What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more. */
             allocated_bytes: number;
             /** @description The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk. */
             host_id: string | null;
