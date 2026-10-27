@@ -286,7 +286,7 @@ def load_window_evidence(spec, points, start, end, generators):
 
 
 def dynamic_case_evidence(spec, recorded, start, end):
-    """Whole-bank accounting; an explicit smoke never shrinks required coverage."""
+    """Whole-bank accounting; smoke selection or clean final sweeps cannot erase case failures."""
     import dynamic_cases
     definitions = {row["case_id"]: row for row in dynamic_cases.catalog()}
     raw = recorded if isinstance(recorded, dict) else {}
@@ -328,8 +328,8 @@ def dynamic_case_evidence(spec, recorded, start, end):
                 and row.get("oracle_outcome") == "pass"
                 and type(row.get("rep")) is int and row["rep"] == 0 and inside
                 and isinstance(row.get("evidence_sha256"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["evidence_sha256"])
-                and cleanup.get("status") == "pass" and not cleanup.get("pending_operations")
-                and not cleanup.get("quarantined")):
+                and cleanup.get("status") == "pass" and not cleanup.get("failure_categories")
+                and not cleanup.get("pending_operations") and not cleanup.get("quarantined")):
             passed.add(cid)
     passed.difference_update(failed | duplicate)
     cleanup = raw.get("cleanup")

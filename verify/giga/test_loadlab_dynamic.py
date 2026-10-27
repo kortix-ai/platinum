@@ -67,6 +67,7 @@ class DynamicBankAdmissionTests(unittest.TestCase):
                            "family_concurrency": 5, "per_case_s": 30, "cleanup_s": 5, "request_timeout_s": 2}}
             run = eng.Run(request, "dynamic-shared-mutation-domain")
             run.t_run0 = time.time()
+            run.run_clock0 = time.perf_counter()
             try:
                 run._dynamic_loop(self.ctx, run.t_run0 + 60)
                 raw = run.dynamic_cases

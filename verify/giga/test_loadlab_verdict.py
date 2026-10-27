@@ -415,6 +415,27 @@ class CacheAndConsumerTests(unittest.TestCase):
                                          "leaks": [{"target": "lane", "org": "a", "error": "cannot list"}]})
         self.assertEqual(report["verdict"], "INVALID")
 
+    def test_rebuild_cannot_promote_a_timed_out_battery_after_its_run_finishes(self):
+        date = "fixture-date"
+        rid = "ll-finished-late"
+        old = {"date": date, "ts": 130, "verdict": "INVALID", "unfinished": [rid],
+               "runs": [{"id": rid, "preset": "fixture", "target": "lane"}]}
+        completed = {"state": "done", "spec": spec(), "summary": evidence()}
+        with tempfile.TemporaryDirectory() as root, patch.object(nightly, "OUT_DIR", root), \
+             patch.object(nightly, "call", return_value=completed), \
+             patch.object(nightly, "previous", return_value=None):
+            with open(os.path.join(root, f"{date}.json"), "w") as handle:
+                json.dump(old, handle)
+            result = nightly.rebuild(date, [])
+            with open(os.path.join(root, f"{date}.json")) as handle:
+                report = json.load(handle)
+            with open(os.path.join(root, "latest.json")) as handle:
+                latest = json.load(handle)
+        self.assertEqual(report["runs"][0]["verdict"], "PASS")
+        self.assertEqual(report["verdict"], "INVALID")
+        self.assertEqual(latest["verdict"], "INVALID")
+        self.assertEqual(result, 1)
+
 
 class CorrectnessCampaignTests(unittest.TestCase):
     def catalog(self):

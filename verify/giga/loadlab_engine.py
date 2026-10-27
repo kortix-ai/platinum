@@ -1999,7 +1999,7 @@ class Run:
 
             def run_family(case_ids):
                 case_ctx = self.tap.wrap(core.Ctx(target, self.id), "case")
-                remaining = end - time.time()
+                remaining = self.run_clock0 + self.spec["duration_s"] - time.perf_counter()
                 if remaining <= 0:
                     raise ValueError("no remaining independent load window")
                 return dynamic_cases.run_cases(

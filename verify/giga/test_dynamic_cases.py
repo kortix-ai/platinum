@@ -1387,6 +1387,7 @@ class DynamicCasesTests(unittest.TestCase):
                            "family_concurrency": 2, "per_case_s": 20, "cleanup_s": 3, "request_timeout_s": 30}}
             run = eng.Run(request, "native-registered-shared")
             run.t_run0 = time.time()
+            run.run_clock0 = time.perf_counter()
             end = run.t_run0 + 25
             checks = threading.Thread(target=worker, args=(run._checks_loop, self.ctx, end))
             native = threading.Thread(target=worker, args=(run._dynamic_loop, self.ctx, end))
@@ -1855,6 +1856,50 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertFalse(result["oracle_verified"])
         self.assertEqual(result["cleanup"]["status"], "pass")
 
+    def test_dynamic_family_window_uses_monotonic_start_despite_wall_steps(self):
+        descriptor = self.case("ranges")
+        original_fixture = dynamic.OwnedFixture
+
+        def local_fixture(*args, **kwargs):
+            fixture = original_fixture(*args, **kwargs)
+            fixture.root = self.platform.root
+            return fixture
+
+        for offset, expired in ((0, False), (7200, False), (-7200, True)):
+            with self.subTest(offset=offset, expired=expired), tempfile.TemporaryDirectory() as root, \
+                 patch.object(eng, "ROOT", root), \
+                 patch.object(dynamic, "OwnedFixture", side_effect=local_fixture):
+                request = {"target": "lane", "duration_s": 20, "warmup_s": 0, "reps": 3,
+                           "load": [], "workflows": [], "checks": [], "case_sandbox_budget": 1,
+                           "dynamic_cases": {"selection": "explicit", "case_ids": [descriptor["case_id"]],
+                               "case_set_id": dynamic.CASE_SET_ID, "case_set_sha256": dynamic.bank_sha256(),
+                               "family_concurrency": 1, "per_case_s": 15,
+                               "cleanup_s": 3, "request_timeout_s": 1}}
+                run = eng.Run(request, "dynamic-clock-window")
+                run.t_run0 = time.time() - (21 if expired else 0)
+                run.run_clock0 = time.perf_counter() - (21 if expired else 0)
+                clock = SimpleNamespace(time=lambda: time.time() + offset,
+                                        perf_counter=time.perf_counter, monotonic=time.monotonic, sleep=time.sleep)
+                before = len(self.platform.traces)
+                try:
+                    with patch.object(eng, "time", clock):
+                        run._dynamic_loop(self.ctx, run.t_run0 + 20)
+                    results = run.dynamic_cases["results"]
+                    physical = self.platform.traces[before:]
+                    if expired:
+                        self.assertEqual(physical, [], "expired independent load cannot admit a late family")
+                        self.assertEqual(results, [])
+                    else:
+                        self.assertEqual([row["case_id"] for row in results], [descriptor["case_id"]])
+                        self.assert_pass(results[0])
+                        self.assertTrue(any(method == "POST" and path == "/v1/sandboxes"
+                                            for method, path, _, _ in physical))
+                        self.assertEqual(run.dynamic_cases["cleanup"]["status"], "pass")
+                    self.assertFalse(self.platform.disks)
+                    self.assertFalse(self.platform.snaps)
+                finally:
+                    run.rd.close()
+
     def test_family_workers_share_cumulative_budget_and_keep_cancelled_bank_unproven(self):
         ids = [self.case(family)["case_id"] for family in ("ranges", "mutations", "execution")]
         protected = self.platform.new_box(name="family-worker-protected")
@@ -1872,6 +1917,7 @@ class DynamicCasesTests(unittest.TestCase):
                                "cleanup_s": 3, "request_timeout_s": 1}}
                 run = eng.Run(request, "dynamic-family-workers")
                 run.t_run0 = time.time()
+                run.run_clock0 = time.perf_counter()
                 self.platform.cancel_on_create = run.stop if cancelled else None
                 before = len(self.platform.traces)
                 try:
@@ -1939,6 +1985,7 @@ class DynamicCasesTests(unittest.TestCase):
                            "family_concurrency": 3, "per_case_s": 20, "cleanup_s": 3, "request_timeout_s": 30}}
             run = eng.Run(request, "dynamic-shared-groups")
             run.t_run0 = time.time()
+            run.run_clock0 = time.perf_counter()
             try:
                 run._dynamic_loop(self.ctx, run.t_run0 + 30)
                 raw = run.dynamic_cases

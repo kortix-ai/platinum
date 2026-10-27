@@ -174,6 +174,15 @@ need a migrated database, and host tests need Linux capabilities.
     successful operations or live under-load qualification. Metadata helpers retain
     their existing wait/transport semantics, but close consumed retry responses
     before waiting so interruption cannot orphan them. No new deadline is added.
+32. Native family workers inherit the stress phase's original monotonic end,
+    including time spent queued behind other families. A forward wall correction
+    cannot skip still-funded recipes; a backward correction cannot admit new
+    mutations after the independent load has ended. Explicit per-case cleanup
+    failure categories remain unproven even beside a contradictory `pass` status
+    and a later clean sweep. Refreshing nightly details retains the original
+    battery's unfinished disposition; later completion cannot regrade it green.
+    Full-bank local HTTP/process/filesystem execution under independent pressure
+    proves recipe execution, not live VM lifecycle or all eight canonical loads.
 
 ## Running everything against a region
 
