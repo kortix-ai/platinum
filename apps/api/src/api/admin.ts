@@ -1438,7 +1438,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // when the scheduler returns no placement.
       db.execute(sql`
         SELECT created_at, org_id, resource_id, ip,
-               metadata->'excluded_hosts' AS excluded_hosts
+               metadata->'excluded_hosts' AS excluded_hosts,
+               metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
           FROM audit_events
          WHERE action = 'sandbox.create.no_capacity'
            AND created_at > NOW() - INTERVAL '1 hour'

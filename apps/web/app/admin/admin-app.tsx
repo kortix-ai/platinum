@@ -3629,7 +3629,13 @@ const CapacityView = ({ token, overview }) => {
   if (!data) return null;
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
   const rejectionSummary = data.rejection_summary;
-  const recentFailures = rejectionSummary?.last_5_min || 0;
+  // A refusal whose caller pinned a dedicated pool with pool_fallback 'none'
+  // is that pool being full, not the fleet: the caller declined the general
+  // hosts. VULCAN's CI runners do it on purpose (fast 4 vCPU first, then 2 vCPU
+  // on general ~0.3 s later), so counting them here raised the amber banner
+  // hundreds of times a day over hosts that were 70% free.
+  const optedOut = rejectionSummary?.last_5_min_opted_out || 0;
+  const recentFailures = (rejectionSummary?.last_5_min || 0) - optedOut;
   const datacenters = groupHostsByDatacenter(hosts);
   const incomplete = !!data.unavailableRegions?.length;
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
@@ -3655,6 +3661,9 @@ const CapacityView = ({ token, overview }) => {
       ${!incomplete || recommendation.action !== 'ok' ? html`<${RecBanner} rec=${recommendation} />` : null}
       ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
         ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} placement rejection(s) in the last 5 minutes. Inspect the recorded reasons below; current headroom does not explain past failures.
+      </div>`}
+      ${optedOut > 0 && html`<div role="status" class="border border-zinc-800 p-3 text-xs text-zinc-400">
+        ${optedOut}${rejectionSummary.last_5_min_exact ? '' : '+'} refusal(s) in the last 5 minutes asked for a dedicated pool with pool_fallback none. That pool was full and the caller declined the general fleet, so these are not a fleet shortage.
       </div>`}
 
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
@@ -3705,7 +3714,7 @@ const CapacityView = ({ token, overview }) => {
                 <tr key=${i} class="border-b border-zinc-900">
                   <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
                   <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
-                  <td class="font-mono text-amber-400">${r.resourceId || ''}</td>
+                  <td class="font-mono text-amber-400">${r.resourceId || ''}${r.pool ? html`<span class="text-violet-300"> · pool ${r.pool}${r.poolFallback === 'none' ? ' · no fallback' : ''}</span>` : ''}</td>
                   <td class="px-3 text-zinc-400">${r.excludedHosts?.length ? html`<details>
                     <summary>${[...new Set(r.excludedHosts.map(h => h.reason))].join(', ')}</summary>
                     ${r.excludedHosts.map(h => html`<div key=${h.host_id} class="py-1 font-mono text-[10px]">${h.host_id}: ${h.reason}${h.ram_limit_mb != null ? ` · RAM ${(h.ram_allocated_mb/1024).toFixed(1)} / ${(h.ram_limit_mb/1024).toFixed(1)} GiB limit` : ''}</div>`)}
