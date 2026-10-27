@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,6 +29,11 @@ type deltaRig struct {
 	// only, when set, drops the dirty blocks it is false for: a commit
 	// whose dirty set misses some of what changed.
 	only func(Geometry, uint64) bool
+	// deltaCap, when set, is the walk budget BuildDelta runs under (the
+	// full index the result is checked against runs under the default);
+	// deltaErr is the error that delta must then fail with.
+	deltaCap int64
+	deltaErr error
 }
 
 func newDeltaRig(t *testing.T) *deltaRig {
@@ -115,7 +121,17 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 		dirty = kept
 	}
 	id := r.commitID()
+	if r.deltaCap > 0 {
+		SetMaxWalkPathBytes(r.deltaCap)
+	}
 	ops, st, err := BuildDelta(r.ctx, fs, r.base, dirty, id)
+	SetMaxWalkPathBytes(0)
+	if r.deltaErr != nil {
+		if !errors.Is(err, r.deltaErr) {
+			r.t.Fatalf("%s: delta: %v, want %v", name, err, r.deltaErr)
+		}
+		return
+	}
 	r.must(err)
 	r.stats = append(r.stats, st)
 	next, err := WriteIndex(r.ctx, r.st, "org", r.base, ops)
@@ -186,15 +202,128 @@ func populate(r *deltaRig, fs *Volfs) {
 // create: a commit can delete a path and make another on the same inode
 // number with a new generation, in a directory whose inode never changed.
 // Every commit of each chain must index what a full walk of its image does.
+type deltaStep struct {
+	name   string
+	change func(r *deltaRig, fs *Volfs)
+}
+
+type deltaCase struct {
+	name  string
+	steps []deltaStep
+}
+
 func TestBuildDeltaMatchesFullIndex(t *testing.T) {
-	type step struct {
-		name   string
-		change func(r *deltaRig, fs *Volfs)
+	for _, c := range deltaCases() {
+		t.Run(c.name, func(t *testing.T) {
+			r := newDeltaRig(t)
+			r.commit("populate", func(fs *Volfs) { populate(r, fs) })
+			for _, s := range c.steps {
+				r.commit(s.name, func(fs *Volfs) { s.change(r, fs) })
+			}
+			// The dirty directory blocks found every change: no step needed
+			// the full walk.
+			for i, st := range r.stats {
+				if st.FullRescan {
+					t.Errorf("commit %d fell back to a full rescan: %+v", i, st)
+				}
+			}
+		})
 	}
-	cases := []struct {
-		name  string
-		steps []step
-	}{
+}
+
+// The full rescan (the fallback that diffs the whole image against the base
+// directory by directory) indexes every chain exactly as a full walk does.
+func TestFullRescanMatchesFullIndex(t *testing.T) {
+	old := maxDirentScan
+	maxDirentScan = -1 // every commit with a dirty block outside the inode tables rescans
+	t.Cleanup(func() { maxDirentScan = old })
+	cases := append(deltaCases(),
+		deltaCase{"directory replaced by a file", []deltaStep{
+			{"mkdir a/d/e, files", func(r *deltaRig, fs *Volfs) {
+				mkdir(r, fs, "a/d")
+				mkdir(r, fs, "a/d/e")
+				mkfile(r, fs, "a/d/e/x")
+				mkfile(r, fs, "a/d/y")
+			}},
+			{"rm -r a/d, create file a/d", func(r *deltaRig, fs *Volfs) {
+				r.must(fs.Remove("a/d", true))
+				mkfile(r, fs, "a/d")
+			}},
+		}},
+		deltaCase{"directory renamed with its subtree", []deltaStep{
+			{"mkdir a/d/e, files", func(r *deltaRig, fs *Volfs) {
+				mkdir(r, fs, "a/d")
+				mkdir(r, fs, "a/d/e")
+				mkfile(r, fs, "a/d/e/x")
+			}},
+			{"mv a/d b/d2", func(r *deltaRig, fs *Volfs) { r.must(fs.Rename("a/d", "b/d2")) }},
+			{"rm -r b", func(r *deltaRig, fs *Volfs) { r.must(fs.Remove("b", true)) }},
+		}},
+	)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newDeltaRig(t)
+			r.commit("populate", func(fs *Volfs) { populate(r, fs) })
+			for _, s := range c.steps {
+				r.commit(s.name, func(fs *Volfs) { s.change(r, fs) })
+			}
+			rescans := 0
+			for _, st := range r.stats {
+				if st.FullRescan {
+					rescans++
+				}
+			}
+			if rescans == 0 {
+				t.Fatal("no commit took the full rescan")
+			}
+		})
+	}
+}
+
+// A tree whose paths outgrow the walk budget still commits a small change:
+// the full rescan keeps (and charges) only the paths that changed. Before,
+// it built a full walk first, and a development box of 4.2 million files
+// failed every commit with "over 256 MiB of paths" (2026-10-27).
+func TestFullRescanOfATreeOverTheBudget(t *testing.T) {
+	r := newDeltaRig(t)
+	r.commit("fill", func(fs *Volfs) {
+		populate(r, fs)
+		for d := 0; d < 8; d++ {
+			dir := fmt.Sprintf("a/node_modules-%d", d)
+			mkdir(r, fs, dir)
+			for i := 0; i < 64; i++ {
+				mkfile(r, fs, fmt.Sprintf("%s/some-package-file-with-a-long-name-%03d.js", dir, i))
+			}
+		}
+	})
+	var total int
+	r.must(r.base.Walk(r.ctx, "", func(e *Entry) bool { total += len(e.Path); return true }))
+	old := maxDirentScan
+	maxDirentScan = -1
+	t.Cleanup(func() { maxDirentScan = old; SetMaxWalkPathBytes(0) })
+	// The budget is a quarter of the tree's paths: a full walk cannot fit.
+	r.deltaCap = int64(total / 4)
+	r.commit("touch one file, add one", func(fs *Volfs) {
+		r.must(fs.Remove("a/node_modules-3/some-package-file-with-a-long-name-007.js", false))
+		mkfile(r, fs, "b/new-file")
+	})
+	if st := r.stats[len(r.stats)-1]; !st.FullRescan {
+		t.Fatalf("no full rescan: %+v", st)
+	}
+	// A change bigger than the budget still fails the walk, as before.
+	r.deltaCap = 64
+	r.deltaErr = ErrWalkTooLarge
+	r.commit("a new subtree over the budget", func(fs *Volfs) {
+		mkdir(r, fs, "b/big")
+		for i := 0; i < 16; i++ {
+			mkfile(r, fs, fmt.Sprintf("b/big/another-long-file-name-%03d", i))
+		}
+	})
+}
+
+func deltaCases() []deltaCase {
+	type step = deltaStep
+	return []deltaCase{
 		{"same inode reused at another name", []step{
 			{"rm a/f1, create a/g", func(r *deltaRig, fs *Volfs) {
 				r.must(fs.Remove("a/f1", false))
@@ -301,22 +430,6 @@ func TestBuildDeltaMatchesFullIndex(t *testing.T) {
 				mkfile(r, fs, "b/late")
 			}},
 		}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r := newDeltaRig(t)
-			r.commit("populate", func(fs *Volfs) { populate(r, fs) })
-			for _, s := range c.steps {
-				r.commit(s.name, func(fs *Volfs) { s.change(r, fs) })
-			}
-			// The dirty directory blocks found every change: no step needed
-			// the full walk.
-			for i, st := range r.stats {
-				if st.FullRescan {
-					t.Errorf("commit %d fell back to a full rescan: %+v", i, st)
-				}
-			}
-		})
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -529,6 +530,7 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.mount":    volCmdMount,
 	"volume.unmount":  volCmdUnmount,
 	"volume.commit":   volCmdCommit,
+	"volume.status":   volCmdStatus,
 	"volume.pull":     volCmdPull,
 	"volume.sync":     volCmdSync,
 	"volume.logapply": volCmdLogApply,
@@ -854,6 +856,56 @@ var errVolMountGone = &vold.CodedError{Code: "mount_gone", Msg: "the mount was d
 
 func volBusy(holders []vold.Holder) error {
 	return &vold.CodedError{Code: "volume_busy", Msg: "there are open files preventing the operation", Holders: holders}
+}
+
+// volCmdStatus answers, read-only, whether this host still holds a mount:
+// what the daemon knows of it (any generation) and what of it is on disk.
+// The control plane asks before it releases a stopped sandbox's root disk
+// whose close never reached it: only a host that holds nothing of the mount
+// lets it go (known false, onDisk empty).
+// volStatusIDRe is a mount id: it becomes a path under the data dir.
+var volStatusIDRe = regexp.MustCompile(`^vm_[0-9A-Za-z]{10,40}$`)
+
+func volCmdStatus(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		MountID string `json:"mountId"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || !volStatusIDRe.MatchString(p.MountID) {
+		return nil, fmt.Errorf("volume.status: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	out := map[string]any{"mountId": p.MountID, "known": false}
+	mi, err := c.Mount(ctx, p.MountID, 0)
+	switch {
+	case errors.Is(err, vold.ErrNotFound):
+	case err != nil:
+		return nil, err
+	default:
+		out["known"] = true
+		out["generation"] = mi.Generation
+		out["closed"] = mi.Closed
+		out["clean"] = mi.Clean
+		out["unflushed"] = mi.Unflushed
+		out["dirtyBytes"] = mi.DirtyBytes
+		out["lastCommitId"] = mi.LastCommitID
+		if mi.LastError != "" {
+			out["lastError"] = mi.LastError
+		}
+	}
+	// Generations on disk, including any the daemon has not loaded (yet).
+	var onDisk []string
+	ents, err := os.ReadDir(filepath.Join(volDataDir(), "mounts", p.MountID))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("volume.status: %w", err)
+	}
+	for _, e := range ents {
+		onDisk = append(onDisk, e.Name())
+	}
+	out["onDisk"] = onDisk
+	return out, nil
 }
 
 func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {

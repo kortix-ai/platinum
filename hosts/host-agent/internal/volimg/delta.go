@@ -438,40 +438,133 @@ func (r blockRanges) has(b uint64) bool {
 	return i < len(r) && r[i][0] <= b
 }
 
-// fullDiff replaces the ops with a diff of a full walk of the image against
-// the base: exact whatever changed, at the cost of reading every directory.
+// fullDiff replaces the ops with a diff of the whole image against the
+// base: exact whatever changed, at the cost of reading every directory. It
+// goes directory by directory, comparing each one's entries with its base
+// children, so what it holds follows the changes and the depth of the tree,
+// not its size: a tree of millions of unchanged files costs reads, never the
+// path budget (a full walk built every path first and outgrew it).
 func (d *deltaRun) fullDiff() error {
-	full, err := FullIndex(d.fs, d.vid)
+	d.ops = d.ops[:0]
+	d.paths = NewPathBudget()
+	root, err := d.fs.Stat("")
 	if err != nil {
 		return err
 	}
-	want := make([]*Entry, 0, len(full))
-	for _, op := range full {
-		want = append(want, op.Entry)
+	old, ok, err := d.base.Lookup(d.ctx, "")
+	if err != nil {
+		return err
 	}
-	sortEntries(want)
-	d.ops = d.ops[:0]
-	i := 0
-	err = d.base.Walk(d.ctx, "", func(e *Entry) bool {
-		for i < len(want) && want[i].Path < e.Path {
-			d.ops = append(d.ops, EntryOp{Entry: want[i]})
-			i++
+	if !ok || !root.SameContent(old) {
+		d.keep("", root)
+	}
+	return d.diffDir("", uint32(root.Ino), map[uint32]bool{uint32(root.Ino): true})
+}
+
+// keep emits e at path (a full diff's put: no emitted bookkeeping).
+func (d *deltaRun) keep(path string, e *Entry) {
+	e.Path, e.Vid = path, d.vid
+	d.ops = append(d.ops, EntryOp{Entry: e})
+}
+
+// delBelow deletes every base path under dir, and dir itself with self.
+func (d *deltaRun) delBelow(dir string, self bool) error {
+	return d.base.Walk(d.ctx, dir, func(e *Entry) bool {
+		if self || e.Path != dir {
+			d.ops = append(d.ops, EntryOp{Del: true, Path: e.Path})
 		}
-		if i < len(want) && want[i].Path == e.Path {
-			if !want[i].SameContent(e) {
-				d.ops = append(d.ops, EntryOp{Entry: want[i]})
-			}
-			i++
-			return true
-		}
-		d.ops = append(d.ops, EntryOp{Del: true, Path: e.Path})
 		return true
 	})
+}
+
+// diffDir compares the directory ino, at dir, with dir's base children and
+// recurses into its subdirectories. seen holds the directory inodes already
+// listed: a directory a damaged image links twice is listed once, as a full
+// walk does.
+func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	des, err := d.fs.ReadDir(ino)
 	if err != nil {
 		return err
 	}
-	for ; i < len(want); i++ {
-		d.ops = append(d.ops, EntryOp{Entry: want[i]})
+	inos := make([]uint32, len(des))
+	for i, de := range des {
+		inos[i] = de.Ino
+	}
+	ents, err := d.fs.IGetN(inos)
+	if err != nil {
+		return err
+	}
+	baseKids, err := d.base.Children(d.ctx, dir, "", 0)
+	if err != nil {
+		return err
+	}
+	byName := make(map[string]*Entry, len(baseKids))
+	for i := range baseKids {
+		byName[BaseOf(baseKids[i].Path)] = &baseKids[i]
+	}
+	present := make(map[string]bool, len(des))
+	type sub struct {
+		path string
+		ino  uint32
+	}
+	var subs []sub
+	for i, de := range des {
+		e := ents[i]
+		if e == nil {
+			continue // a dirent to a free inode: a full walk skips it too
+		}
+		old := byName[de.Name]
+		var p string
+		if old != nil {
+			p = old.Path
+		} else {
+			var ok bool
+			if p, ok, err = d.paths.Join(dir, de.Name); err != nil {
+				return err
+			} else if !ok {
+				continue // too long for the index: neither it nor its subtree is built
+			}
+		}
+		present[de.Name] = true
+		if old == nil || !e.SameContent(old) {
+			if old != nil {
+				// Kept by the ops: charged like a path the walk built.
+				if err := d.paths.Charge(len(p)); err != nil {
+					return err
+				}
+			}
+			d.keep(p, e)
+		}
+		if e.Type != TypeDir || seen[de.Ino] {
+			if old != nil && old.Type == TypeDir {
+				// A directory replaced by a file (or a second link to a
+				// directory listed elsewhere): nothing of the base stays below.
+				if err := d.delBelow(p, false); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		seen[de.Ino] = true
+		subs = append(subs, sub{p, de.Ino})
+	}
+	for name, old := range byName {
+		if !present[name] {
+			if err := d.delBelow(old.Path, true); err != nil {
+				return err
+			}
+		}
+	}
+	// The listing goes before the recursion: only the subdirectories stay
+	// held while the tree below is walked.
+	des, ents, baseKids, byName, present = nil, nil, nil, nil, nil
+	for _, s := range subs {
+		if err := d.diffDir(s.path, s.ino, seen); err != nil {
+			return err
+		}
 	}
 	return nil
 }

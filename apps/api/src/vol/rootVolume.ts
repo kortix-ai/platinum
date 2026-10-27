@@ -20,7 +20,8 @@
 import { createHash } from 'node:crypto';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { regionState, templates, volumes, volumeMounts } from '../db/schema';
+import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
+import { mountKey, notifyVol } from './events';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { cfgBool, K } from '../config';
 import { volS3, volStorageFingerprint, volRoot, commitDir, deleteObject } from './s3';
@@ -274,6 +275,108 @@ export function rootVolumeRefusal(op: string, hint: string): VolConflict {
   return new VolConflict(409, 'root_volume', `${op} is not available for a sandbox whose root disk is a volume: ${hint}`);
 }
 
+// ── a root disk whose last session could not be saved ─────────────────────
+//
+// Semantics (docs/internal/root-disk-unsaved.md):
+//  1. A stop whose final commit fails keeps the writes on the old host: vold
+//     never drops a closed mount's overlay for want of an index (it used to,
+//     for a tree too large to index). The host keeps retrying the commit and
+//     the mount reads `unflushed`.
+//  2. The next start of the sandbox waits for that commit: it never boots
+//     the head without the writes. While the cause is a tree too large to
+//     index it is refused as root_volume_unsaved (409) with what is unsaved
+//     and where, instead of a "retry shortly" that never ends. A fork of the
+//     root volume (the last save) is the way to keep working meanwhile.
+//  3. A stopped sandbox whose root mount still reads busy long after the
+//     stop (the close never reached the control plane) is settled by asking
+//     its host (volume.status): a host that holds nothing of the mount lets
+//     it go (`parked`, the volume is its last commit, the error says the
+//     unsaved writes are gone); a host that still holds it keeps it busy
+//     (`unflushed` when it is closed with writes). A host that does not
+//     answer changes nothing.
+
+/** The refusal of a start whose last session's writes could not be saved
+ *  because the folder tree is too large to index; null for any other row. */
+export function unsavedRootRefusal(row: {
+  state: string; error: string | null; hostId: string | null; dirtyBytes: number | null;
+  lastCommitAt: Date | null; lastCommitId: string | null;
+}): VolConflict | null {
+  if (!['mounted', 'unflushed', 'unmounting'].includes(row.state)) return null;
+  if (!row.error || !row.error.startsWith('tree_too_large')) return null;
+  const gb = (Number(row.dirtyBytes ?? 0) / 1e9).toFixed(1);
+  const since = row.lastCommitAt ? row.lastCommitAt.toISOString() : 'the last save';
+  return new VolConflict(409, 'root_volume_unsaved',
+    `the last session's changes to this sandbox's root disk (${gb} GB since ${since}) could not be saved: its folder tree is too large to index. ` +
+    `They are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved. ` +
+    `To keep working now, fork the sandbox (it boots from the last save).`,
+    { retry_after: 60, host_id: row.hostId, dirty_bytes: Number(row.dirtyBytes ?? 0),
+      last_commit_at: row.lastCommitAt ? row.lastCommitAt.toISOString() : null, last_commit_id: row.lastCommitId, detail: row.error });
+}
+
+/** How long a stopped sandbox's root mount may read busy after its last
+ *  report before its host is asked whether it still holds it. */
+export const STRANDED_ROOT_GRACE_MS = 2 * 60_000;
+
+/** volume.status as the host answers it (hosts/host-agent vol_attach.go). */
+export type HostMountStatus = {
+  known: boolean; closed?: boolean; clean?: boolean; unflushed?: boolean; generation?: number;
+  dirtyBytes?: number; lastError?: string; onDisk?: string[] | null;
+};
+
+async function askHostMountStatus(hostId: string, mountId: string, waitMs: number): Promise<HostMountStatus | null> {
+  const id = await enqueueHostCommand({ hostId, sandboxId: null, op: 'volume.status', payload: { mountId } } as any);
+  const { wakeHost } = await import('../commandWake');
+  wakeHost(hostId);
+  const { waitForCommand } = await import('../api/_helpers');
+  const cmd = await waitForCommand(id, waitMs);
+  if (!cmd || cmd.status !== 'done' || !cmd.result || typeof (cmd.result as any).known !== 'boolean') return null;
+  return cmd.result as HostMountStatus;
+}
+
+/**
+ * Settle a stopped sandbox's root mount that still reads busy long after the
+ * stop (semantics 3 above). 'released': the host holds nothing of it and the
+ * row is parked; 'held': the host still holds it; 'unknown': no answer;
+ * 'skipped': nothing to settle.
+ */
+export async function settleStrandedRootMount(sandboxId: string, opts: {
+  now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null>;
+} = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
+  const now = opts.now ?? Date.now();
+  const m = await sandboxRootMount(sandboxId);
+  if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
+  const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (!sbx || sbx.state !== 'stopped') return 'skipped';
+  if (m.updatedAt && now - new Date(m.updatedAt).getTime() < STRANDED_ROOT_GRACE_MS) return 'skipped';
+  let st: HostMountStatus | null = null;
+  try {
+    st = await (opts.ask ?? ((h, id) => askHostMountStatus(h, id, opts.waitMs ?? 20_000)))(m.hostId, m.id);
+  } catch (e: any) {
+    console.warn(`[root-volume] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
+  }
+  if (!st) return 'unknown';
+  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
+  if (st.known || (st.onDisk?.length ?? 0) > 0) {
+    if (st.known && st.closed && st.clean === false && m.state !== 'unflushed') {
+      await db.update(volumeMounts).set({
+        state: 'unflushed', dirtyBytes: Math.max(0, Number(st.dirtyBytes ?? m.dirtyBytes ?? 0)),
+        error: st.lastError ? (m.error?.startsWith('tree_too_large') && !st.lastError.startsWith('tree_too_large') ? m.error : st.lastError).slice(0, 1000) : m.error,
+        updatedAt: new Date(),
+      }).where(same);
+      notifyVol(mountKey(m.id));
+    }
+    return 'held';
+  }
+  const lost = `lost: host ${m.hostId} no longer holds this mount (its close never reached the control plane); ` +
+    `changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`;
+  const done = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: lost, updatedAt: new Date() })
+    .where(same).returning({ id: volumeMounts.id });
+  if (done.length === 0) return 'skipped'; // it moved meanwhile: the caller looks again
+  notifyVol(mountKey(m.id));
+  console.warn(`[root-volume] ${sandboxId}: root mount ${m.id} released: ${lost}`);
+  return 'released';
+}
+
 /**
  * Point a stopped sandbox's root mount at its volume's head on `hostId` (next
  * generation), for the sandbox.create that boots it there. Refused while the
@@ -288,6 +391,8 @@ export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string
   const [vol] = await tx.select().from(volumes).where(eq(volumes.id, pre.volumeId)).limit(1).for('update');
   const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, pre.id)).limit(1).for('update');
   if (!row || row.unmountedAt) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
+  const unsaved = unsavedRootRefusal(row);
+  if (unsaved) throw unsaved;
   if (row.state === 'unflushed') {
     throw new VolConflict(409, 'root_volume_flushing', 'the last session of this sandbox is still being saved; retry shortly', { retry_after: 5 });
   }

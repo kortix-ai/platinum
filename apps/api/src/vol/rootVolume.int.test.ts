@@ -230,3 +230,68 @@ dbTest('a root disk mount gets the root commit policy', async () => {
   expect([p.flushDebounceMs, p.syncBudgetMs, p.maxDeferMs]).toEqual([ROOT_POLICY.flushDebounceMs, ROOT_POLICY.syncBudgetMs, ROOT_POLICY.maxDeferMs]);
   expect(mountPolicy(orgId, 4, false).syncBudgetMs).toBeUndefined();
 });
+
+// A stop whose final commit could not index the tree (2026-10-27: a 4.2M-file
+// dev box) leaves the root mount degraded. The start says why and what is
+// unsaved, instead of "retry shortly" for good.
+dbTest('a root disk whose last session could not be saved refuses the start with what is unsaved', async () => {
+  const { repointRootMount } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const v = await volume({ root: true });
+  const { sbx, mount } = await rootSandbox(v.id, v.head, hostA, 'unflushed', 3, 'stopped');
+  await pg`UPDATE volume_mounts SET dirty_bytes = 14600000000, last_commit_at = '2026-10-27T00:43:18Z', last_commit_id = ${v.head},
+             error = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): index: delta: volimg: over 256 MiB of paths'
+           WHERE id = ${mount}`;
+  const e: any = await db.transaction(async (tx: any) => repointRootMount(tx, sbx, hostB)).catch((x) => x);
+  expect(e?.code).toBe('root_volume_unsaved');
+  expect(e.message).toContain('14.6 GB');
+  expect(e.extra.host_id).toBe(hostA);
+  const [m] = await pg`SELECT state, generation, host_id FROM volume_mounts WHERE id = ${mount}`;
+  expect([m.state, m.generation, m.host_id]).toEqual(['unflushed', 3, hostA]);
+});
+
+// The incident's wedge: the stop's close never reached the control plane, so
+// the stopped sandbox's root mount read `mounted` for good and every start
+// answered root_volume_busy. Its host is asked; only a host that holds
+// nothing of the mount lets it go.
+dbTest('a stopped sandbox whose root mount reads busy long after the stop is settled with its host', async () => {
+  const { settleStrandedRootMount, repointRootMount, STRANDED_ROOT_GRACE_MS } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const later = Date.now() + STRANDED_ROOT_GRACE_MS + 60_000;
+  const asked: string[] = [];
+  const answer = (st: any) => async (h: string, id: string) => { asked.push(`${h}/${id}`); return st; };
+
+  // Too soon after the last report: nobody is asked.
+  let v = await volume({ root: true });
+  let r = await rootSandbox(v.id, v.head, hostA, 'mounted', 2, 'stopped');
+  expect(await settleStrandedRootMount(r.sbx, { ask: answer({ known: false, onDisk: [] }) })).toBe('skipped');
+  expect(asked).toEqual([]);
+  // A running sandbox's mount is never settled.
+  const running = await rootSandbox((await volume({ root: true })).id, v.head, hostA, 'mounted', 2, 'running');
+  expect(await settleStrandedRootMount(running.sbx, { now: later, ask: answer({ known: false, onDisk: [] }) })).toBe('skipped');
+
+  // The host still holds the closed generation with writes: it stays held, and reads unflushed.
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: true, closed: true, clean: false, dirtyBytes: 42, lastError: 'tree_too_large: x' }) })).toBe('held');
+  let [m] = await pg`SELECT state, dirty_bytes FROM volume_mounts WHERE id = ${r.mount}`;
+  expect([m.state, Number(m.dirty_bytes)]).toEqual(['unflushed', 42]);
+
+  // Nothing in memory but a generation on disk (a daemon still recovering): held.
+  v = await volume({ root: true });
+  r = await rootSandbox(v.id, v.head, hostA, 'mounted', 2, 'stopped');
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: false, onDisk: ['g2'] }) })).toBe('held');
+  // No answer: nothing changes.
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer(null) })).toBe('unknown');
+  [m] = await pg`SELECT state FROM volume_mounts WHERE id = ${r.mount}`;
+  expect(m.state).toBe('mounted');
+
+  // The host holds nothing of it: released, and the next start boots the head.
+  await pg`UPDATE volume_mounts SET error = 'tree_too_large: degraded: x', last_commit_id = ${v.head} WHERE id = ${r.mount}`;
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: false, onDisk: [] }) })).toBe('released');
+  [m] = await pg`SELECT state, error, dirty_bytes FROM volume_mounts WHERE id = ${r.mount}`;
+  expect(m.state).toBe('parked');
+  expect(m.error).toContain('no longer holds this mount');
+  expect(Number(m.dirty_bytes)).toBe(0);
+  await db.transaction(async (tx: any) => repointRootMount(tx, r.sbx, hostB));
+  [m] = await pg`SELECT state, generation, host_id FROM volume_mounts WHERE id = ${r.mount}`;
+  expect([m.state, m.generation, m.host_id]).toEqual(['pending', 3, hostB]);
+});

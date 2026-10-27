@@ -226,10 +226,15 @@ type Mount struct {
 	// lastAlert throttles this mount's unflushed alert (unix nanos).
 	lastAlert atomic.Int64
 	// tooLarge: the last commit failed because the folder tree is too large
-	// to index (treeTooLarge). Commits back off to every 15 minutes, and a
-	// close drops the changes no commit can save (dropped says so).
+	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
+	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
-	dropped  atomic.Pointer[string]
+	// stranded: closed while tooLarge, its writes kept and retried; the
+	// alert for it went out.
+	stranded atomic.Bool
+	// dropped is the warning of a close that dropped unsaveable changes. No
+	// path drops them any more; kept for the close answer's wire shape.
+	dropped atomic.Pointer[string]
 
 	ra readahead
 	wb mountWB

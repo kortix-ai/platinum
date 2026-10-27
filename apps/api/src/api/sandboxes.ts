@@ -1533,6 +1533,10 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   // commit) reaches the control plane a moment later. A start right behind
   // the stop waits for it rather than send the caller away.
   const closeBy = Date.now() + 15_000;
+  // A root disk still busy long after the stop is settled with its host once
+  // (rootVolume.ts settleStrandedRootMount): a close that never reached the
+  // control plane must not wedge the sandbox for good.
+  let settled = false;
   try {
     for (;;) {
       try {
@@ -1551,6 +1555,11 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
         });
         break;
       } catch (e: any) {
+        const held = e instanceof VolConflict && (e.code === 'root_volume_busy' || e.code === 'root_volume_flushing' || e.code === 'root_volume_unsaved');
+        if (held && !settled) {
+          settled = true;
+          if (await rootVol.settleStrandedRootMount(id) === 'released') continue;
+        }
         const closing = e instanceof VolConflict && (e.code === 'root_volume_busy' || e.code === 'root_volume_flushing');
         if (!closing || Date.now() > closeBy) throw e;
         await new Promise((r) => setTimeout(r, 500));
