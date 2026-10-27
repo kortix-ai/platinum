@@ -73,6 +73,13 @@ export const VOL_V_SEQ_STREAM = 10;
  */
 export const VOL_V_SHARE_MOVE = 11;
 /**
+ * ptxp-v2 P1 (docs/internal/ptxp-v2.md): policy.asyncIndex (a single-writer
+ * mount's commit may arrive with indexPending and no index, reported later
+ * through POST vol/commits/:id/index), the RPO policy (rpoAlertS,
+ * backpressureS, backpressureBytes, reportSave) and the heartbeat's volSave.
+ */
+export const VOL_V_ASYNC_INDEX = 12;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those

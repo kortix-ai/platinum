@@ -237,6 +237,12 @@ func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
 	return volPost(ctx, volPath("commits/%s/meta-flushed", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID}, nil, 15*time.Second)
 }
 
+// CommitIndexed reports the file index of a commit accepted without one
+// (policy.asyncIndex): index.bin and its pages are in S3.
+func (volCP) CommitIndexed(ctx context.Context, commitID string, r vold.IndexReport) error {
+	return volPost(ctx, volPath("commits/%s/index", url.PathEscape(commitID)), r, nil, 30*time.Second)
+}
+
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks
 // whose commit is not known) whose S3 copy now exists.
 func (volCP) BlocksFlushed(ctx context.Context, commitID string, shas []string) error {

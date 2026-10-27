@@ -334,7 +334,7 @@ class Type(Enum):
 
 
 class RootDiskWarning(BaseModel):
-    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed.")
+    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet).")
     message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
     detail: str | None = Field(..., description='The raw error the host reported.')
 
@@ -835,6 +835,8 @@ class RootDisk(BaseModel):
     saved_at: str | None = Field(..., description='When the disk was last saved (last commit), ISO 8601.')
     unsaved_bytes: int = Field(..., description='Bytes changed since the last save.')
     warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
+    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.")
 
 
 class SandboxCreated(BaseModel):

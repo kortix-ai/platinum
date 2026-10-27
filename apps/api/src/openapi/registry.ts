@@ -338,13 +338,15 @@ export const COMPONENTS: Record<string, JSON> = {
       saved_at: { type: ['string', 'null'], description: 'When the disk was last saved (last commit), ISO 8601.' },
       unsaved_bytes: { type: 'integer', description: 'Bytes changed since the last save.' },
       warning: { oneOf: [ref('RootDiskWarning'), { type: 'null' }], description: 'Non-null when the disk is not being saved, or has not finished saving.' },
+      unsaved_age_s: { type: ['integer', 'null'], description: 'Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.' },
+      backpressure: { type: 'boolean', description: 'The host is slowing the disk\'s writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.' },
     },
     required: ['volume_id', 'mount_id', 'state', 'saved_at', 'unsaved_bytes', 'warning'],
   },
   RootDiskWarning: {
     type: 'object',
     properties: {
-      code: { type: 'string', description: "Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed." },
+      code: { type: 'string', description: "Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet)." },
       message: { type: 'string', description: 'A sentence for humans that leads with the consequence and says how to recover.' },
       detail: { type: ['string', 'null'], description: 'The raw error the host reported.' },
     },

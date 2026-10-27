@@ -83,6 +83,29 @@ type Policy struct {
 	// host's disk; "peer" also once the blocks and a flush manifest are on
 	// the regional L2 (S3 without one).
 	Durability string `json:"durability,omitempty"`
+	// AsyncIndex (a single-writer mount: a root disk or an exclusive data
+	// volume, ptxp-v2 P1, behind the control plane's flag): a commit is
+	// accepted once its blocks and image.json are durable, with no file
+	// index (CommitReq.IndexPending). The index is built afterwards, in
+	// commit order, and reported on its own (asyncindex.go). A failed or
+	// too-large index never fails a save, holds a stop or refuses a start.
+	// A drive-log, chunked or sub_path mount ignores it (their commits need
+	// the index to be merged or logged).
+	AsyncIndex bool `json:"asyncIndex,omitempty"`
+	// The work RPO (ptxp-v2 section 2, "RPO for work"), for a single-writer
+	// mount. Zero turns each part off.
+	//   RpoAlertS: past this many seconds with a write not yet in a commit,
+	//   alert vold.rpo_breach (at most once an hour per mount).
+	//   BackpressureS / BackpressureBytes: past this many seconds unsaved,
+	//   or this many dirty bytes, the device's writes are slowed (never
+	//   failed) until a commit lands (backpressure.go).
+	RpoAlertS         int64 `json:"rpoAlertS,omitempty"`
+	BackpressureS     int64 `json:"backpressureS,omitempty"`
+	BackpressureBytes int64 `json:"backpressureBytes,omitempty"`
+	// ReportSave puts the mount in the heartbeat's volSave list (its dirty
+	// bytes and the age of its oldest unsaved write), so the control plane
+	// can show and enforce its RPO between commits.
+	ReportSave bool `json:"reportSave,omitempty"`
 }
 
 // Flush durability levels (Policy.Durability).
@@ -120,8 +143,11 @@ const (
 // 11: node share moves (P7): a memory image records its mounted shares in
 // the S3 sidecar (vol-shares.json), and one whose share is served here from
 // another replica of the same volume resumes (its relay is mounted again at
-// once) instead of cold-booting.
-const VolCapability = 11
+// once) instead of cold-booting. 12 (ptxp-v2 P1): policy.asyncIndex (a
+// commit may arrive with indexPending and no index; the host reports the
+// index later through POST vol/commits/:id/index), the RPO policy
+// (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
+const VolCapability = 12
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -336,6 +362,28 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// IndexPending (Policy.AsyncIndex): IndexSha is empty and the file index
+	// follows (IndexCP.CommitIndexed). The control plane takes such a commit
+	// only as a fast-forward of a single-writer mount; anything else is
+	// refused with index_required and the mount indexes inline again.
+	IndexPending bool `json:"indexPending,omitempty"`
+}
+
+// IndexReport is the file index of a commit accepted without one
+// (CommitReq.IndexPending): index.bin and its pages are in S3 when it is sent.
+type IndexReport struct {
+	VolumeID     string `json:"volumeId"`
+	IndexSha     string `json:"indexSha"`
+	LogicalBytes int64  `json:"logicalBytes"`
+	FileCount    int64  `json:"fileCount"`
+	ChangedPaths int    `json:"changedPaths"`
+	DeletedPaths int    `json:"deletedPaths"`
+}
+
+// IndexCP reports late indexes. A CPClient that lacks it never commits
+// without an index.
+type IndexCP interface {
+	CommitIndexed(ctx context.Context, commitID string, r IndexReport) error
 }
 
 type CommitResp struct {

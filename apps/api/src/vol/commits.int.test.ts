@@ -150,7 +150,7 @@ dbTest('an unflushed mount reopens at the base it last made durable, never the c
   const sub: any = { ...row, subPath: 'data', baseCommitId: side, lastCommitId: side };
   const ref = await unflushedReopenRef(sub);
   const c = await commitById(side);
-  expect(ref).toEqual({ commitId: side, imageSha: c!.imageSha, indexSha: c!.indexSha, sizeBytes: Number(c!.sizeBytes), subPath: 'data' });
+  expect(ref).toEqual({ commitId: side, imageSha: c!.imageSha, indexSha: c!.indexSha!, sizeBytes: Number(c!.sizeBytes), subPath: 'data' });
 });
 
 dbTest('a sub_path side commit is never restored as the whole volume, even with its merge job gone', async () => {
