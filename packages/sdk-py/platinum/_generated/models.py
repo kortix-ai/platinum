@@ -333,6 +333,12 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
+class RootDiskWarning(BaseModel):
+    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed.")
+    message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
+    detail: str | None = Field(..., description='The raw error the host reported.')
+
+
 class ExecResponse(BaseModel):
     result: ExecResult
     error: str | None = None
@@ -819,6 +825,32 @@ class SandboxSecrets(BaseModel):
     secrets: list[AttachedSecret]
 
 
+class RootDisk(BaseModel):
+    """
+    Whether a sandbox that boots from a volume is saving its disk.
+    """
+    volume_id: str
+    mount_id: str
+    state: str = Field(..., description='The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...).')
+    saved_at: str | None = Field(..., description='When the disk was last saved (last commit), ISO 8601.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save.')
+    warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
+
+
+class SandboxCreated(BaseModel):
+    id: str
+    name: str | None = None
+    state: str
+    host_id: str | None = None
+    via: str | None = None
+    warm: bool | None = None
+    pool: str | None = Field(None, description='Host pool requested; null = none.')
+    pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
+    placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
+    exposed: list[ExposedPort] | None = None
+    volume_mounts: list[VolumeMount] | None = None
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
@@ -851,17 +883,4 @@ class SandboxState(BaseModel):
     deletedAt: str | None = None
     autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
-
-
-class SandboxCreated(BaseModel):
-    id: str
-    name: str | None = None
-    state: str
-    host_id: str | None = None
-    via: str | None = None
-    warm: bool | None = None
-    pool: str | None = Field(None, description='Host pool requested; null = none.')
-    pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
-    placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
-    exposed: list[ExposedPort] | None = None
-    volume_mounts: list[VolumeMount] | None = None
+    root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")

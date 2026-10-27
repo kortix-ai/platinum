@@ -1,0 +1,77 @@
+import { describe, expect, test } from 'bun:test';
+import { humanBytes, rootDiskView, rootDiskWarning } from './rootDisk';
+
+const TREE = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): 2100000 entries > 2000000';
+const base = { id: 'vm_1', volumeId: 'vol_1', state: 'mounted', lastCommitAt: '2026-10-27T00:43:12.000Z', dirtyBytes: 14_600_000_000, error: null as string | null };
+
+describe('rootDiskWarning', () => {
+  test('a healthy mounted root disk has no warning', () => {
+    expect(rootDiskWarning(base)).toBeNull();
+    expect(rootDiskWarning({ ...base, error: '   ' })).toBeNull();
+  });
+
+  test('tree_too_large while mounted leads with the consequence and says how to recover', () => {
+    const w = rootDiskWarning({ ...base, error: TREE })!;
+    expect(w.code).toBe('tree_too_large');
+    expect(w.message).toBe(
+      "This box's disk is not being saved: the folder tree is too large to save; changes since 2026-10-27 00:43 UTC (14.6 GB) are not saved — delete files (node_modules, caches, docker data) or move them to a scratch path to recover.",
+    );
+    expect(w.detail).toBe(TREE);
+  });
+
+  test('an error without a leading code is commit_failed, with the reason clause from the error', () => {
+    const w = rootDiskWarning({ ...base, error: 'S3 PUT failed: 503 slow down; retrying' })!;
+    expect(w.code).toBe('commit_failed');
+    expect(w.message).toStartWith("This box's disk is not being saved: S3 PUT failed: 503 slow down; changes since");
+    expect(w.message).toContain('do not stop the box');
+  });
+
+  test('an unknown leading code is kept and its reason taken from the error', () => {
+    const w = rootDiskWarning({ ...base, error: 'quota_exceeded: degraded: the volume is full' })!;
+    expect(w.code).toBe('quota_exceeded');
+    expect(w.message).toStartWith("This box's disk is not being saved: the volume is full; ");
+  });
+
+  test('errors count in pending, pulling and unflushed too', () => {
+    for (const state of ['pending', 'pulling', 'unflushed']) {
+      expect(rootDiskWarning({ ...base, state, error: TREE })?.code).toBe('tree_too_large');
+    }
+  });
+
+  test('an error on a parked, unmounting or lost row is history, not a warning', () => {
+    for (const state of ['parked', 'unmounting', 'lost', 'failed', 'unmounted']) {
+      expect(rootDiskWarning({ ...base, state, error: TREE })).toBeNull();
+    }
+  });
+
+  test('unflushed with no error is its own warning', () => {
+    const w = rootDiskWarning({ ...base, state: 'unflushed' })!;
+    expect(w.code).toBe('unflushed');
+    expect(w.message).toContain('have not reached storage yet');
+    expect(w.detail).toBeNull();
+  });
+
+  test('never saved and nothing dirty still reads well', () => {
+    const w = rootDiskWarning({ ...base, lastCommitAt: null, dirtyBytes: 0, error: TREE })!;
+    expect(w.message).toContain('changes since the last save are not saved');
+    expect(w.message).not.toContain('(0');
+  });
+});
+
+describe('rootDiskView', () => {
+  test('carries the row as the stable snake_case contract', () => {
+    expect(rootDiskView({ ...base, lastCommitAt: new Date('2026-10-27T00:43:12Z'), dirtyBytes: '42' as any })).toEqual({
+      volume_id: 'vol_1', mount_id: 'vm_1', state: 'mounted',
+      saved_at: '2026-10-27T00:43:12.000Z', unsaved_bytes: 42, warning: null,
+    });
+  });
+});
+
+describe('humanBytes', () => {
+  test('decimal units', () => {
+    expect(humanBytes(0)).toBe('0 B');
+    expect(humanBytes(999)).toBe('999 B');
+    expect(humanBytes(312_000_000)).toBe('312 MB');
+    expect(humanBytes(14_600_000_000)).toBe('14.6 GB');
+  });
+});

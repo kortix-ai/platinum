@@ -1507,6 +1507,29 @@ export interface components {
             autoResume?: boolean;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
+            /** @description The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved. */
+            root_disk?: components["schemas"]["RootDisk"] | null;
+        };
+        /** @description Whether a sandbox that boots from a volume is saving its disk. */
+        RootDisk: {
+            volume_id: string;
+            mount_id: string;
+            /** @description The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...). */
+            state: string;
+            /** @description When the disk was last saved (last commit), ISO 8601. */
+            saved_at: string | null;
+            /** @description Bytes changed since the last save. */
+            unsaved_bytes: number;
+            /** @description Non-null when the disk is not being saved, or has not finished saving. */
+            warning: components["schemas"]["RootDiskWarning"] | null;
+        };
+        RootDiskWarning: {
+            /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed. */
+            code: string;
+            /** @description A sentence for humans that leads with the consequence and says how to recover. */
+            message: string;
+            /** @description The raw error the host reported. */
+            detail: string | null;
         };
         SandboxCreated: {
             id: string;

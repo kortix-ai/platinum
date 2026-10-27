@@ -324,8 +324,31 @@ export const COMPONENTS: Record<string, JSON> = {
       deletedAt: { type: ['string', 'null'] },
       autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
+      root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
+  },
+  RootDisk: {
+    type: 'object',
+    description: 'Whether a sandbox that boots from a volume is saving its disk.',
+    properties: {
+      volume_id: { type: 'string' },
+      mount_id: { type: 'string' },
+      state: { type: 'string', description: 'The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...).' },
+      saved_at: { type: ['string', 'null'], description: 'When the disk was last saved (last commit), ISO 8601.' },
+      unsaved_bytes: { type: 'integer', description: 'Bytes changed since the last save.' },
+      warning: { oneOf: [ref('RootDiskWarning'), { type: 'null' }], description: 'Non-null when the disk is not being saved, or has not finished saving.' },
+    },
+    required: ['volume_id', 'mount_id', 'state', 'saved_at', 'unsaved_bytes', 'warning'],
+  },
+  RootDiskWarning: {
+    type: 'object',
+    properties: {
+      code: { type: 'string', description: "Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed." },
+      message: { type: 'string', description: 'A sentence for humans that leads with the consequence and says how to recover.' },
+      detail: { type: ['string', 'null'], description: 'The raw error the host reported.' },
+    },
+    required: ['code', 'message', 'detail'],
   },
   SandboxCreated: {
     type: 'object',

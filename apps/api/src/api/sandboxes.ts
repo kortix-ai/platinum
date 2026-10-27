@@ -117,6 +117,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
+import { rootDiskFor, withRootDisks } from '../vol/rootDisk';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -383,6 +384,17 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // on the day it appears, instead of needing a coordinated upgrade.
   return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason } as any;
 };
+
+/**
+ * `root_disk` of one sandbox (vol/rootDisk.ts), null when it does not boot from
+ * a volume. A failed lookup answers null rather than failing the read.
+ */
+async function safeRootDisk(sandboxId: string) {
+  try { return await rootDiskFor(sandboxId); } catch (e) {
+    console.warn('[root_disk] lookup failed', (e as Error)?.message);
+    return null;
+  }
+}
 
 // Optional human-friendly sandbox label. Letters,
 // numbers, spaces, dots, underscores and hyphens; must start alphanumeric.
@@ -4759,7 +4771,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         for (const r of rows as any[]) r.templateName = m.get(r.templateId) ?? null;
       }
     }
-    const out = (rows as any[]).map(withPublicRegion);
+    // root_disk: one batched lookup for the page (vol/rootDisk.ts).
+    const out = await withRootDisks((rows as any[]).map(withPublicRegion) as any[]);
 
     // Multi-region organizations see one list automatically, preserving the
     // existing response shape. EU-only organizations stay local. regions=local
@@ -4799,7 +4812,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       eq(sandboxes.orgId, sbx.orgId),
       sqlExpr`deleted_at IS NULL`,
     )!, limit, offset);
-    return c.json((rows as any[]).map(withPublicRegion));
+    return c.json(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
   })
 
   // GET /v1/sandboxes/:id — and, with ?include_deleted=true, a tombstoned row
@@ -4838,7 +4851,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       // No readiness freshen and no guest RPC: the VM this row described is
       // gone — that is the whole reason the row is recoverable rather than live.
-      return c.json({ ...withPublicRegion(sbx as any), recoverable: true });
+      return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(sbx.id), recoverable: true });
     }
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Surface templateName (same field the list endpoint adds) so SDK
@@ -4855,13 +4868,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //     not-ready for 30 s. Single-sandbox GET only: LIST must never fan out
     //     guest RPCs.
     //   - the volume mounts, only where Volumes v1 is on for the org
-    const [tpl, fresh, mounts] = await Promise.all([
+    //   - root_disk: whether a box booting from a volume is saving its disk
+    //     (vol/rootDisk.ts) — a disk that stopped saving must be loud here
+    const [tpl, fresh, mounts, rootDisk] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
       volV1Enabled(sbx.orgId) ? sandboxMounts(sbx.id) : Promise.resolve(null),
+      safeRootDisk(sbx.id),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
-    return c.json(mounts ? { ...withPublicRegion(fresh), volume_mounts: mounts } : withPublicRegion(fresh));
+    const body = { ...withPublicRegion(fresh), root_disk: rootDisk };
+    return c.json(mounts ? { ...body, volume_mounts: mounts } : body);
   })
 
   /**
@@ -5032,7 +5049,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges) return c.json(withPublicRegion(sbx as any));
+    if (!nameChanges && !autoResumeChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -5059,7 +5076,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     invalidateSbx(id);
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
-    return c.json(withPublicRegion({ ...sbx, ...patch } as any));
+    return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id) });
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──

@@ -1,0 +1,185 @@
+// The sandbox response's `root_disk`: whether a box that boots from a volume is
+// actually saving its disk.
+//
+// WHY THIS EXISTS. On 2026-10-27 a PTXP dev box's root disk stopped saving for
+// about four hours. The host's vold reported the mount as `mounted` with error
+// `tree_too_large: degraded: ...`, the control plane stored it on the
+// volume_mounts row, and nothing showed it to anyone: not GET /v1/sandboxes,
+// not `ptxp ls`, not the agent context inside the box. When the box was stopped
+// its unsaved changes were lost. A disk that is not saving has to be LOUD, so
+// every sandbox response carries this field and its `warning` leads with the
+// consequence.
+//
+// The shape is a stable contract (PTXP reads it):
+//
+//   root_disk: null | {
+//     volume_id, mount_id,
+//     state,          // the mount row state as-is
+//     saved_at,       // last_commit_at, ISO, or null
+//     unsaved_bytes,  // dirty_bytes
+//     warning: null | { code, message, detail }
+//   }
+
+import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { db } from '../db/client';
+import { volumeMounts } from '../db/schema';
+
+/** The mount row fields root_disk is derived from. */
+export type RootMountLike = {
+  id: string;
+  volumeId: string;
+  state: string;
+  lastCommitAt: Date | string | null;
+  dirtyBytes: number | string | bigint | null;
+  error: string | null;
+};
+
+export type RootDiskWarning = { code: string; message: string; detail: string | null };
+
+export type RootDisk = {
+  volume_id: string;
+  mount_id: string;
+  state: string;
+  saved_at: string | null;
+  unsaved_bytes: number;
+  warning: RootDiskWarning | null;
+};
+
+/** States in which the disk is live or still being saved, so an error means changes are at risk now. */
+const LIVE_STATES = new Set(['mounted', 'unflushed', 'pending', 'pulling']);
+
+const CODE_RE = /^([a-z_]+):/;
+
+/** What to do about a known failure, after the consequence. */
+const REMEDY: Record<string, { reason: string; remedy: string }> = {
+  tree_too_large: {
+    reason: 'the folder tree is too large to save',
+    remedy: 'delete files (node_modules, caches, docker data) or move them to a scratch path to recover',
+  },
+};
+
+const GENERIC_REMEDY = 'saving keeps retrying while the box runs; do not stop the box until this clears, or the unsaved changes may be lost';
+
+function iso(v: Date | string | null): string | null {
+  if (v == null) return null;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+/** Human size: "14.6 GB", "312 MB", "4 KB". Decimal units. */
+export function humanBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
+  return `${i === 0 || v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/** "2026-10-27 00:43 UTC" from an ISO timestamp. */
+function humanTime(isoTs: string): string {
+  return `${isoTs.slice(0, 10)} ${isoTs.slice(11, 16)} UTC`;
+}
+
+/**
+ * The reason clause of a raw error: its leading `<code>:` and `degraded:`
+ * tokens dropped, cut at the first ';' or '(' so the sentence stays short.
+ */
+function reasonOf(error: string): string {
+  let s = error.trim();
+  for (;;) {
+    const m = s.match(CODE_RE);
+    if (!m) break;
+    s = s.slice(m[0].length).trimStart();
+  }
+  s = s.split(/[;(]/)[0]!.trim();
+  if (s.length > 160) s = `${s.slice(0, 157)}...`;
+  return s || 'saving failed';
+}
+
+/**
+ * The warning for a root mount, or null when its disk is saving normally.
+ * Non-null when the row carries an error while the disk is live or still
+ * being saved, or when it is unflushed (changes that have not reached storage).
+ */
+export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' | 'dirtyBytes' | 'error'>): RootDiskWarning | null {
+  const error = (m.error ?? '').trim();
+  const hasError = error.length > 0 && LIVE_STATES.has(m.state);
+  if (!hasError && m.state !== 'unflushed') return null;
+  const savedAt = iso(m.lastCommitAt);
+  const bytes = Math.max(0, Number(m.dirtyBytes ?? 0) || 0);
+  const since = savedAt ? `changes since ${humanTime(savedAt)}` : 'changes since the last save';
+  const size = bytes > 0 ? ` (${humanBytes(bytes)})` : '';
+  if (!hasError) {
+    return {
+      code: 'unflushed',
+      message: `This box's disk has not finished saving: ${since}${size} have not reached storage yet and are kept on its host until they do.`,
+      detail: null,
+    };
+  }
+  const code = error.match(CODE_RE)?.[1] ?? 'commit_failed';
+  const known = REMEDY[code];
+  const reason = known?.reason ?? reasonOf(error);
+  const remedy = known?.remedy ?? GENERIC_REMEDY;
+  return {
+    code,
+    message: `This box's disk is not being saved: ${reason}; ${since}${size} are not saved — ${remedy}.`,
+    detail: error,
+  };
+}
+
+/** The `root_disk` view of a root mount row. */
+export function rootDiskView(m: RootMountLike): RootDisk {
+  return {
+    volume_id: m.volumeId,
+    mount_id: m.id,
+    state: m.state,
+    saved_at: iso(m.lastCommitAt),
+    unsaved_bytes: Math.max(0, Number(m.dirtyBytes ?? 0) || 0),
+    warning: rootDiskWarning(m),
+  };
+}
+
+const ROOT_COLUMNS = {
+  sandboxId: volumeMounts.sandboxId,
+  id: volumeMounts.id,
+  volumeId: volumeMounts.volumeId,
+  state: volumeMounts.state,
+  lastCommitAt: volumeMounts.lastCommitAt,
+  dirtyBytes: volumeMounts.dirtyBytes,
+  error: volumeMounts.error,
+};
+
+/**
+ * `root_disk` for a page of sandboxes, in ONE query (the live root mount is
+ * unique per sandbox: volume_mounts_live_sandbox_path_uq). Sandboxes without a
+ * root volume are absent from the map; callers answer null for them.
+ */
+export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, RootDisk>> {
+  const out = new Map<string, RootDisk>();
+  const ids = [...new Set(sandboxIds.filter(Boolean))];
+  if (!ids.length) return out;
+  const rows = await db.select(ROOT_COLUMNS).from(volumeMounts).where(and(
+    inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt),
+  ));
+  for (const r of rows) out.set(r.sandboxId, rootDiskView(r));
+  return out;
+}
+
+/** `root_disk` for one sandbox. */
+export async function rootDiskFor(sandboxId: string): Promise<RootDisk | null> {
+  return (await rootDisksFor([sandboxId])).get(sandboxId) ?? null;
+}
+
+/**
+ * Attach `root_disk` to each serialized sandbox of a page, one batched query.
+ * A failed lookup answers null rather than failing the listing: the field is
+ * an annotation, and a list that 500s hides every box, not just the warning.
+ */
+export async function withRootDisks<T extends { id: string }>(rows: T[]): Promise<Array<T & { root_disk: RootDisk | null }>> {
+  let disks = new Map<string, RootDisk>();
+  try { disks = await rootDisksFor(rows.map((r) => r.id)); } catch (e) {
+    console.warn('[root_disk] lookup failed', (e as Error)?.message);
+  }
+  return rows.map((r) => ({ ...r, root_disk: disks.get(r.id) ?? null }));
+}
