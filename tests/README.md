@@ -183,6 +183,9 @@ need a migrated database, and host tests need Linux capabilities.
     battery's unfinished disposition; later completion cannot regrade it green.
     Full-bank local HTTP/process/filesystem execution under independent pressure
     proves recipe execution, not live VM lifecycle or all eight canonical loads.
+33. A subprocess matrix gives each independent CLI input/value invocation its
+    own test and normal timeout. Do not make twelve cold starts share one
+    cumulative deadline, raise the timeout, drop a mode or weaken wire assertions.
 
 ## Running everything against a region
 
