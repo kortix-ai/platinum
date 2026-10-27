@@ -144,6 +144,12 @@ need a migrated database, and host tests need Linux capabilities.
     outside it. A separate check retains its own allocation; failed or uncertain
     attempts do not gain refunds. Prove real request/resource counts, and never
     turn a budget-limited incomplete journey into a pass.
+29. Direct creation recipes use the same pre-dispatch run/check reservation as
+    managed creates. Reserve a complete fixed burst before sending any request;
+    insufficient budget leaves it unexecuted, not silently reduced. Register
+    returned owned IDs through adopt, preserve existing retry/timing boundaries
+    and distinguish budget exhaustion from API refusal. Fully funded workloads
+    and cleanup must retain their original behavior.
 
 ## Running everything against a region
 
