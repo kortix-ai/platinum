@@ -208,7 +208,10 @@ class Target:
 
 
 def request_guard(ctx):
-    """A cleanup override belongs only to the caller, never to sibling workers."""
+    """Cleanup/wait overrides belong only to their caller, never to sibling workers."""
+    waiting = getattr(_tls, "state_wait", None)
+    if waiting is not None and waiting[0] is ctx:
+        return waiting[1]
     local = getattr(ctx, "_case_local", None)
     return getattr(local, "guard", None) or getattr(ctx, "_case_guard", None)
 
@@ -242,7 +245,7 @@ def request_timeout(ctx, method, timeout, *, guard=None):
 
 
 def request_pause(ctx, seconds, *, guard=None):
-    """Preserve existing retry waits, bounded only for explicitly guarded cases."""
+    """Preserve retry waits within the caller's case or lifecycle-wait guard."""
     guard = guard if guard is not None else request_guard(ctx)
     if guard is None:
         time.sleep(seconds)
@@ -387,15 +390,33 @@ class Ctx:
             self.sandboxes.append(sid)
 
     def wait_state(self, sid, states, timeout=300, step=0.25):
-        end = time.time() + timeout
+        """Observe the requested state within one monotonic, retry-inclusive budget."""
+        end = time.monotonic() + timeout
+        from dynamic_cases import Guard, Incomplete
+        parent = request_guard(self)
+        guard = Guard(min(end, parent.deadline) if parent is not None else end,
+                      cancel=parent.check if parent is not None else None,
+                      request_timeout=min(20, parent.request_timeout) if parent is not None else 20)
+        prior = getattr(_tls, "state_wait", None)
+        _tls.state_wait = (self, guard)
         last = None
-        while time.time() < end:
-            code, b, _ = self.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
-            if code == 200 and isinstance(b, dict):
-                last = b.get("state")
-                if last in states:
-                    return last
-            time.sleep(step)
+        try:
+            while time.monotonic() < end:
+                guard.check()
+                code, b, _ = self.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+                guard.check()
+                if code == 200 and isinstance(b, dict):
+                    last = b.get("state")
+                    if last in states:
+                        return last
+                time.sleep(min(step, max(0, guard.deadline - time.monotonic())))
+        except Incomplete:
+            if parent is not None:
+                parent.check()
+            if time.monotonic() < end:
+                raise
+        finally:
+            _tls.state_wait = prior
         raise Fail(f"{sid}: state {last!r} after {timeout}s, wanted one of {sorted(states)}")
 
     def exec(self, sid, cmd, timeout_ms=60000, check_rc=True):

@@ -158,6 +158,13 @@ need a migrated database, and host tests need Linux capabilities.
     deletion must not accumulate data or turn later fixture cases into ENOSPC.
     Already-removed backing roots delete idempotently; real filesystem errors
     retain ownership and fail instead of acknowledging or losing the resource.
+30. Benchmark lifecycle waits use one monotonic budget, including retry backoff;
+    rate-limit-adjusted measurement clocks are not deadline authority. Late ready
+    replies cannot pass. Preserve tighter parent deadlines/cancellation, isolate
+    each caller's guard per thread, and restore it on every exit. Existing retry
+    schedules remain unchanged while budget permits them. Attempt guards bound
+    socket timeouts and adjudicate observed replies; this is not a replacement
+    DNS or total-stream deadline transport.
 
 ## Running everything against a region
 
