@@ -107,6 +107,8 @@ pub enum Command {
     Resize(ResizeArgs),
     /// Put a box to sleep (its disk is saved).
     Stop { name: Option<String> },
+    /// The box new terminals and commands use when none is named (no name: show it; `main` resets).
+    Use { name: Option<String> },
     /// Delete a box and its disk. The home volume is not touched.
     #[command(visible_alias = "delete")]
     Rm {
@@ -878,6 +880,7 @@ impl Command {
             Command::Resize(_) => "cmd.resize",
             Command::Stop { .. } => "cmd.stop",
             Command::Rm { .. } => "cmd.rm",
+            Command::Use { .. } => "cmd.use",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
             Command::MoveSecret(_) => "cmd.move_secret",

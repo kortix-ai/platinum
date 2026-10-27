@@ -505,6 +505,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             step_ok(g, &b.name, "asleep: its disk is saved (ptxp up wakes it)", Some(t0.elapsed()));
             Ok(0)
         }
+        Command::Use { name } => use_box(g, name).await,
         Command::Rm { name, yes } => {
             let c = ctx(g)?;
             let b = boxes::must(&c, Some(&name)).await?;
@@ -2575,4 +2576,28 @@ mod session_tests {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert!(super::SESSIONS.contains("hold --list"));
     }
+}
+
+/// `ptxp use [box]`: the default box on this computer (new terminals attach to it).
+async fn use_box(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
+    let file = ptxp_api::paths::default_box_file();
+    let Some(name) = name else {
+        out(&format!("{}\n", spec::default_box()))?;
+        return Ok(0);
+    };
+    let c = ctx(g)?;
+    let list = boxes::list(&c).await?;
+    if !list.iter().any(|b| b.name == name) {
+        return Err(CliError::new(format!("no box named {name}")).hint("ptxp ls").code(2).into());
+    }
+    if name == "main" {
+        let _ = std::fs::remove_file(&file);
+    } else {
+        if let Some(d) = file.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(&file, format!("{name}\n"))?;
+    }
+    ptxp_ui::note(&format!("new terminals and commands without a box name now use {name}"));
+    Ok(0)
 }

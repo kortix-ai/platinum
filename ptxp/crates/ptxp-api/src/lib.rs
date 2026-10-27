@@ -113,9 +113,13 @@ pub mod spec {
         }
     }
 
-    /// `PT_BOX`, else `main`.
+    /// `PT_BOX`, else the box `ptxp use` chose on this computer, else `main`.
     pub fn default_box() -> String {
-        std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "main".into())
+        std::env::var("PT_BOX")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::fs::read_to_string(super::paths::default_box_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "main".into())
     }
 
     /// `8 cpu · 16 GB`: the one way a size is written, everywhere.
@@ -151,6 +155,10 @@ pub mod paths {
     /// `$XDG_STATE_HOME/ptxp`, else `~/.local/state/ptxp` (metrics.jsonl).
     pub fn state_dir() -> PathBuf {
         env_dir("XDG_STATE_HOME").unwrap_or_else(|| home().join(".local/state")).join("ptxp")
+    }
+    /// The box new terminals and commands use when none is named (`ptxp use`).
+    pub fn default_box_file() -> PathBuf {
+        config_dir().join("default-box")
     }
     /// The last box each name resolved to (`boxes.json`).
     pub fn boxes_cache() -> PathBuf {
