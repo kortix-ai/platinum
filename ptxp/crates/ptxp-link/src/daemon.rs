@@ -462,6 +462,8 @@ pub(crate) struct Session {
     metrics: OnceLock<Metrics>,
     /// Where the forwarded ports are written for `ptxp status` (the daemon's only).
     pub ports_file: OnceLock<PathBuf>,
+    /// Where the box's cleanup record is written for `ptxp status` (the daemon's only).
+    pub clean_file: OnceLock<PathBuf>,
     /// The table (`link-<box>.json`): what `ptxp ports` reads (the daemon's only).
     pub state_file: OnceLock<PathBuf>,
     ports: Mutex<PortsState>,
@@ -543,6 +545,7 @@ impl Session {
             ports_live: Default::default(),
             metrics: OnceLock::new(),
             ports_file: OnceLock::new(),
+            clean_file: OnceLock::new(),
             state_file: OnceLock::new(),
             ports: Mutex::default(),
             eval: tokio::sync::Mutex::new(()),
@@ -799,6 +802,8 @@ impl Session {
                         if let Some(m) = PortsMsg::parse(&text) {
                             self.on_msg(m).await;
                             self.ports_live.store(true, Relaxed);
+                        } else if let Some(c) = super::cleanup::CleanMsg::parse(&text) {
+                            self.write_clean(&c.clean);
                         }
                     } else {
                         self.on_request(text, out.clone(), bulk.clone());
@@ -1394,6 +1399,14 @@ impl Session {
         self.publish();
     }
 
+    /// The box's cleanup record as it sent it, for `ptxp status`.
+    fn write_clean(&self, r: &super::cleanup::Record) {
+        let Some(p) = self.clean_file.get() else { return };
+        if let Ok(t) = serde_json::to_vec(r) {
+            let _ = ptxp_api::config::write_atomic(p, &t, 0o600);
+        }
+    }
+
     /// `{"<box port>": <local port>}`, replaced whole.
     fn write_ports(&self) {
         let Some(p) = self.ports_file.get() else { return };
@@ -1476,6 +1489,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
     let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
     let _ = s.ports_file.set(ptxp_api::paths::link_ports(&b.name));
+    let _ = s.clean_file.set(ptxp_api::paths::link_clean(&b.name));
     let tpath = table::path(&b.name);
     // The shifted ports of the last run: the same box port lands on the same one.
     if let Some(old) = std::fs::read(&tpath).ok().and_then(|x| serde_json::from_slice::<table::Table>(&x).ok()) {

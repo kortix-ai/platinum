@@ -198,6 +198,10 @@ pub mod paths {
     pub fn link_ports(box_name: &str) -> PathBuf {
         config_dir().join(format!("link-{box_name}.ports"))
     }
+    /// What the box last cleaned by itself, as its agent pushed it (`ptxp status`).
+    pub fn link_clean(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.clean"))
+    }
     /// The link's terminal endpoint while its daemon runs: `{"port","token"}`, 0600.
     pub fn link_term(box_name: &str) -> PathBuf {
         config_dir().join(format!("link-{box_name}.term"))

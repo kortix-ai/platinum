@@ -461,6 +461,7 @@ async fn agent_rig_with(heartbeat: Duration, macfs: Option<super::macfs::Opts>) 
         ports: Some(Arc::new(move || p2.lock().unwrap().clone())),
         heartbeat,
         macfs,
+        clean: Some(dir.path().join("clean.json")),
     };
     let a = Agent::bind(opts).await.unwrap();
     let addr = a.local_addr();
@@ -890,6 +891,43 @@ async fn a_new_subscriber_never_gets_the_stale_list() {
         }
     }
     assert_eq!(lists, ["[3000]"]);
+}
+
+/// The box's cleanup record reaches the computer on /ports?v=2 (once, and
+/// again when it changes) and the daemon keeps it for `ptxp status`.
+#[tokio::test]
+async fn the_cleanup_record_rides_the_ports_channel() {
+    let rig = agent_rig_beating(Duration::from_millis(60)).await;
+    let file = rig._dir.path().join("clean.json");
+    let rec = |at: u64| super::cleanup::Record { ran_at: at, last: Some(super::cleanup::Pass { at, why: "disk".into(), worktrees: 3, bytes: 5_000_000_000, ..Default::default() }), ..Default::default() };
+    std::fs::write(&file, serde_json::to_vec(&rec(100)).unwrap()).unwrap();
+    let s = session(Path::new("/"), LinkPolicy::default());
+    let mut ws = s.dial(&transport(rig.addr, SECRET), PORTS_V2).await.ok().unwrap();
+    let mut got = Vec::new();
+    let mut wrote = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, ws.next()).await {
+        let Message::Text(t) = m else { continue };
+        if let Some(c) = super::cleanup::CleanMsg::parse(&t) {
+            got.push(c.clean.ran_at);
+            if !wrote {
+                std::fs::write(&file, serde_json::to_vec(&rec(200)).unwrap()).unwrap();
+                wrote = true;
+            }
+            if got.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(got, [100, 200], "sent once, and again only when it changed");
+    // A v1 subscriber (an old daemon) never gets one.
+    let mut v1 = s.dial(&transport(rig.addr, SECRET), "/ports").await.ok().unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_millis(300);
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, v1.next()).await {
+        if let Message::Text(t) = m {
+            assert!(!t.starts_with("{\"clean\""), "{t}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -121,9 +121,31 @@ fn forwarded(name: &str) -> Vec<u16> {
 }
 
 /// `home  home-x at /home/dev, shared by every box · hook on · link on`.
-/// `disk  main2  80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full`.
+/// `disk  main2  80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full · cleaned 12 finished worktrees, 9.6 GB, 2 h ago`.
 fn disk_lines(list: &[DevBox]) -> Vec<String> {
-    list.iter().filter_map(|b| Some(format!("disk  {}  {}", b.name, b.root_disk.as_ref()?.size_line()?))).collect()
+    let now = ptxp_api::root_disk::now_secs();
+    list.iter().filter_map(|b| disk_line(b, crate::cleanup::record_for(&b.name).and_then(|r| r.line(now)))).collect()
+}
+
+/// A box in `ptxp status -o json`: [`pub_box`] and what it last cleaned by itself.
+fn status_box(b: &DevBox) -> Value {
+    let mut v = pub_box(b);
+    if let Some(p) = crate::cleanup::record_for(&b.name).and_then(|r| r.last) {
+        v["cleaned"] = json!(p);
+    }
+    v
+}
+
+/// One box's disk line: its size, what it last cleaned by itself, and the
+/// one thing to do when it is still nearly full.
+fn disk_line(b: &DevBox, cleaned: Option<String>) -> Option<String> {
+    let d = b.root_disk.as_ref();
+    let mut parts: Vec<String> = d.and_then(|d| d.size_line()).into_iter().collect();
+    parts.extend(cleaned);
+    if let Some(p) = d.and_then(|d| d.used_pct).filter(|p| *p >= crate::cleanup::AUTOGROW_AT_PCT) {
+        parts.push(format!("{p}% used: `ptxp doctor {} --fix` cleans it now", b.name));
+    }
+    (!parts.is_empty()).then(|| format!("disk  {}  {}", b.name, parts.join(" · ")))
 }
 
 fn status_footer(list: &[DevBox]) -> String {
@@ -508,7 +530,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         Command::Rename { from, to } => crate::handles::rename(g, &from, &to).await,
         Command::Retire { name, yes } => crate::handles::retire(g, &name, yes).await,
         Command::Repoint { name, to, yes } => crate::handles::repoint(g, &name, &to, yes).await,
-        Command::Gc(a) => crate::gc::run(g, a).await,
+        Command::Cleanup(a) => crate::cleanup::run(g, a).await,
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
@@ -645,6 +667,10 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
                 tokio::spawn(crate::skill_box::keep_home_current(home));
             }
             tokio::spawn(crate::context::keep_awake());
+            // The box keeps its own disk clean: no command, no question.
+            if crate::autopilot::on_box() {
+                tokio::spawn(crate::cleanup::keep_clean());
+            }
             ptxp_link::agent::run_full(Some(crate::context::opts()), ptxp_metrics::api::api_recorder()).await?;
             Ok(0)
         }
@@ -968,7 +994,7 @@ async fn status(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
             ptxp_term::hook::HookState::Absent => "absent",
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
-        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(pub_box).collect::<Vec<_>>(), "work": work }))?;
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(status_box).collect::<Vec<_>>(), "work": work }))?;
         return Ok(0);
     }
     if drawn > 0 {
@@ -2707,6 +2733,25 @@ mod tests {
         let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap();
         assert!(o.status.success());
         assert!(sc.contains("ptxp hold tab-a1 --spawn --dir '\\''/work/x'\\''"), "{sc}");
+    }
+
+    #[test]
+    fn the_disk_line_says_what_the_box_cleaned_and_what_to_do_when_full() {
+        use serde_json::json;
+        let b = |pct: u32| {
+            DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running","root_disk":{"volume_id":"v","mount_id":"m","state":"mounted",
+                "size_gb": 500, "max_gb": 500, "autogrow_max_gb": 500, "used_pct": pct, "free_bytes": 40_000_000_000u64}}))
+            .unwrap()
+        };
+        let cleaned = Some("cleaned 12 finished worktrees, 9.6 GB, 2 h ago".to_string());
+        assert_eq!(super::disk_line(&b(60), cleaned.clone()).unwrap(), "disk  main  500 GB, 40.0 GB free · at its largest size · cleaned 12 finished worktrees, 9.6 GB, 2 h ago");
+        assert_eq!(
+            super::disk_line(&b(93), None).unwrap(),
+            "disk  main  500 GB, 40.0 GB free · at its largest size · 93% used: `ptxp doctor main --fix` cleans it now"
+        );
+        let old = DevBox::from_sandbox(&json!({"id":"sbx_2","name":"box-old","state":"running"})).unwrap();
+        assert_eq!(super::disk_line(&old, None), None, "an older API and nothing cleaned: no line");
+        assert_eq!(super::disk_line(&old, cleaned).unwrap(), "disk  old  cleaned 12 finished worktrees, 9.6 GB, 2 h ago");
     }
 
     #[test]
