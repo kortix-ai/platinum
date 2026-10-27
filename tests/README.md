@@ -172,7 +172,8 @@ need a migrated database, and host tests need Linux capabilities.
     physical HTTP outcomes, retry schedules/flags and per-thread timing isolation.
     Local interrupted/funded HTTP regressions are measurement proof, not faster
     successful operations or live under-load qualification. Metadata helpers retain
-    their existing wait/transport semantics; this accounting fix adds no deadline.
+    their existing wait/transport semantics, but close consumed retry responses
+    before waiting so interruption cannot orphan them. No new deadline is added.
 
 ## Running everything against a region
 

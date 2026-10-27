@@ -164,6 +164,17 @@ class AttemptEvidenceTests(unittest.TestCase):
 
     def test_interrupted_metadata_wait_cannot_exclude_its_unconsumed_delay(self):
         import checks_meta
+        import urllib.error
+        responses = []
+        open_response = checks_meta._OPENER.open
+
+        def observe_response(*args, **kwargs):
+            try:
+                return open_response(*args, **kwargs)
+            except urllib.error.HTTPError as error:
+                responses.append(error)
+                self.addCleanup(error.close)
+                raise
         self.route = lambda *_args: (429, {"code": "rate_limited"})
 
         def interrupt_wait(_requested):
@@ -171,8 +182,9 @@ class AttemptEvidenceTests(unittest.TestCase):
             raise InterruptedError("owned wait interrupt")
 
         started, adjusted_started = time.perf_counter(), core.clock()
-        with patch.object(checks_meta, "time", SimpleNamespace(
-                perf_counter=time.perf_counter, sleep=interrupt_wait)):
+        with patch.object(checks_meta._OPENER, "open", side_effect=observe_response), \
+             patch.object(checks_meta, "time", SimpleNamespace(
+                 perf_counter=time.perf_counter, sleep=interrupt_wait)):
             with self.assertRaises(InterruptedError):
                 checks_meta._http(self.ctx, "GET", "/interrupted-metadata")
         adjusted_ms = (core.clock() - adjusted_started) * 1000
@@ -182,6 +194,8 @@ class AttemptEvidenceTests(unittest.TestCase):
         self.assertLessEqual(self.ctx.rate_limited[1], wall_ms)
         self.assertEqual(self.ctx.rate_limited[0], 1)
         self.assertEqual(len(self.seen), 1)
+        self.assertEqual(len(responses), 1)
+        self.assertTrue(responses[0].closed)
 
     def test_cancelled_retry_excludes_no_unspent_backoff(self):
         from dynamic_cases import Guard, Incomplete

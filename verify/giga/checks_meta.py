@@ -70,7 +70,8 @@ def _http(ctx, method, path, key=None, data=None, headers=None, timeout=60, stre
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
         hdrs["set-cookie"] = "; ".join(resp.headers.get_all("Set-Cookie") or [])
         if code == 429 and attempt < 5:
-            resp.read()
+            with resp:
+                resp.read()
             pause = min(10.0, 1.5 * (attempt + 1))
             response_ms = (time.perf_counter() - t0) * 1000.0
             wait_started = time.perf_counter()
