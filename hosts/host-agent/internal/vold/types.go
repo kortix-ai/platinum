@@ -219,6 +219,10 @@ type VolMount struct {
 	// this device (vda) instead of a template copy, and the guest never
 	// mounts it through the volume verbs (the kernel mounts it as /).
 	Root bool `json:"root,omitempty"`
+	// Exclusive marks the volume's one writer (the PTXP v2 work volume): the
+	// control plane re-points it at head on every boot, so it is never pulled
+	// after one, and it commits on a root disk's cadence (Policy carries it).
+	Exclusive bool `json:"exclusive,omitempty"`
 	// DeviceBytes (a root disk only): the size the device is built at when
 	// the image is smaller. The new space is holes, so nothing is stored for
 	// it, and the guest's filesystem stays at its own size: it can then grow

@@ -161,7 +161,7 @@ func TestVolPullAfterRestoreLeavesDriveMountsInPlace(t *testing.T) {
 // the guest is up, as a start promises: an unflushed generation reopened with
 // its overlays, or a device opened at the head the start read, is not head
 // once others committed. Drive mounts and the root disk are left to their own
-// catch-up.
+// catch-up, and an exclusive mount (the volume's one writer) opens at head.
 func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
 	got := volBootPullTargets([]vold.VolMount{
 		{MountID: "vm_git"},
@@ -169,6 +169,7 @@ func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
 		{MountID: "vm_drive", Drive: true},
 		{MountID: "vm_drive_view", Drive: true, ReadOnly: true, View: true},
 		{MountID: "vm_root", Root: true},
+		{MountID: "vm_work", Exclusive: true},
 		{MountID: "vm_git_ro", ReadOnly: true},
 	})
 	var ids []string

@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -167,21 +167,33 @@ export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: 
   checkRootWriter(await rootMountOf(tx, vol.id), vol, args);
 }
 
-/** The mount a sandbox boots from on this volume, if any (see assertRootWriter). */
-async function rootMountOf(tx: Tx, volumeId: string): Promise<{ id: string; hostId: string; generation: number } | null> {
-  const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation })
+/**
+ * The one mount allowed to write this volume, if any: the mount a sandbox
+ * boots from ("/"), or an exclusive mount (docs/internal/ptxp-v2.md, the work
+ * volume). Both have exactly one writer and are fenced the same way
+ * (assertRootWriter). The create and the attach make sure a volume never has
+ * both, nor two of either (rootVolume.ts assertSingleWriter).
+ */
+export type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
+
+async function rootMountOf(tx: Tx, volumeId: string): Promise<SoleWriter | null> {
+  const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })
     .from(volumeMounts)
-    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
+    .where(and(eq(volumeMounts.volumeId, volumeId), or(eq(volumeMounts.mountPath, '/'), eq(volumeMounts.exclusive, true)), isNull(volumeMounts.unmountedAt))).limit(1);
   return root ?? null;
 }
 
-function checkRootWriter(root: { id: string; hostId: string; generation: number } | null, vol: { headCommitId: string | null },
+function checkRootWriter(root: SoleWriter | null, vol: { headCommitId: string | null },
   args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): void {
   if (!root) return;
+  const isRoot = root.mountPath === '/';
   if (!args.mountId || args.mountId !== root.id) {
-    throw new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a sandbox; only that sandbox writes to it');
+    throw isRoot
+      ? new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a sandbox; only that sandbox writes to it')
+      : new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a sandbox; only that mount writes to it');
   }
-  const fenced = (why: string) => new VolConflict(409, 'mount_fenced', `this root disk generation is no longer the writer: ${why}`,
+  const what = isRoot ? 'root disk' : 'exclusive mount';
+  const fenced = (why: string) => new VolConflict(409, 'mount_fenced', `this ${what} generation is no longer the writer: ${why}`,
     { mountGeneration: root.generation });
   if (!args.hostId || args.hostId !== root.hostId) throw fenced('the sandbox was started on another host');
   if (args.generation == null || Number(args.generation) !== Number(root.generation)) throw fenced(`generation ${args.generation ?? 'unknown'} is not ${root.generation}`);
@@ -539,6 +551,14 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
     checkRootWriter(root, vol, args);
+    // A sole writer's commit only ever moves the head forward: it is never a
+    // side commit and never merged. A merge still queued from before the
+    // writer was mounted (the create refuses that, so this is a race) or a
+    // foreign-only commit would make one; the commit is refused and retried
+    // (5xx: vold keeps the writes and tries again), never queued.
+    if (root?.exclusive && (busy || args.foreignOnly === true)) {
+      throw new VolConflict(503, 'merge_pending', 'this volume has one writer and a merge is still queued on it; the commit is retried', { retryable: true, retry_after: 5 });
+    }
     if (args.requireActiveIntent && args.intentId) {
       const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
         .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');
@@ -552,7 +572,9 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     }
     // What the writing mount (or node replica) is known to have been given;
     // a replica's commit of another epoch or host is fenced here.
-    const given = args.mountId ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId) : null;
+    // A sole writer (root disk, exclusive mount) was fenced above to commit
+    // onto the head it holds: like a root disk it has no given set to judge.
+    const given = args.mountId && !root ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId) : null;
     // Copies the mount removed before any of its commits indexed them, kept
     // only where the mount could have held that version (givenRemovedCopies).
     let removed = subPath === '' ? removedCopiesOf(args.stats) : [];

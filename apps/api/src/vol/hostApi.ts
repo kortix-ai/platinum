@@ -36,10 +36,12 @@ const fencedReply = (why: string, what = 'root disk'): HostReply => ({ status: 4
  */
 async function denyMount(hostId: string, volumeId: string, mountId: string | null | undefined, msg: string): Promise<HostReply> {
   if (mountId) {
-    const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId }).from(volumeMounts)
+    const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId, exclusive: volumeMounts.exclusive }).from(volumeMounts)
       .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
     if (m && m.hostId !== hostId) {
-      return m.mountPath === '/' ? fencedReply('the sandbox was started on another host') : fencedReply('the sandbox moved to another host', 'mount');
+      if (m.mountPath === '/') return fencedReply('the sandbox was started on another host');
+      if (m.exclusive) return fencedReply('the sandbox was started on another host', 'exclusive mount');
+      return fencedReply('the sandbox moved to another host', 'mount');
     }
   }
   return deny(msg);
@@ -120,9 +122,9 @@ async function authority(hostId: string, volumeId: string, mountId: string | nul
       .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
     if (!row) return null;
     const owner = row.m.hostId === hostId;
-    // A root disk has no departing writer: the host the sandbox left is fenced
-    // (commits.ts assertRootWriter), never let through.
-    const leftHost = !owner && row.m.mountPath !== '/' && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
+    // A root disk or an exclusive mount has no departing writer: the host the
+    // sandbox left is fenced (commits.ts assertRootWriter), never let through.
+    const leftHost = !owner && row.m.mountPath !== '/' && !row.m.exclusive && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
     return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
   }
   const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -284,8 +286,9 @@ export async function hostBeginIntent(hostId: string, raw: unknown): Promise<Hos
     // A deleted volume takes no commit, and an open intent on it would hold
     // back the org's block sweep for as long as the host keeps retrying.
     if (!vol || vol.deletedAt) return { status: 404, body: { error: 'volume was deleted', code: 'volume_not_found' } };
-    if (auth.kind === 'mount' && auth.mount.mountPath === '/' && (b.generation == null || Number(b.generation) !== Number(auth.mount.generation))) {
-      return { status: 409, body: { error: `this root disk generation is no longer the writer: generation ${b.generation ?? 'unknown'} is not ${auth.mount.generation}`, code: 'mount_fenced' } };
+    if (auth.kind === 'mount' && (auth.mount.mountPath === '/' || auth.mount.exclusive) && (b.generation == null || Number(b.generation) !== Number(auth.mount.generation))) {
+      const what = auth.mount.mountPath === '/' ? 'root disk' : 'exclusive mount';
+      return { status: 409, body: { error: `this ${what} generation is no longer the writer: generation ${b.generation ?? 'unknown'} is not ${auth.mount.generation}`, code: 'mount_fenced' } };
     }
     const r = await beginIntent({ volumeId: b.volumeId, orgId: vol!.orgId, hostId, mountId: b.mountId ?? null, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null });
     return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });

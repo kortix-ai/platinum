@@ -418,6 +418,13 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
       if (root) {
         throw new VolConflict(409, 'root_volume_in_use', `volume ${locked.name} is the root disk of sandbox ${root.sandboxId}; delete the sandbox instead`, { sandbox_id: root.sandboxId });
       }
+      // Mounted exclusively (the work volume): a stopped sandbox's next start
+      // needs it as much as its root disk.
+      const [excl] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts)
+        .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt))).limit(1);
+      if (excl) {
+        throw new VolConflict(409, 'volume_in_use', `volume ${locked.name} is mounted exclusively by sandbox ${excl.sandboxId}; delete the sandbox instead`, { sandbox_id: excl.sandboxId });
+      }
     }
     const busy = await tx.select().from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, vol.id), inArray(volumeMounts.state, [...BUSY_MOUNT_STATES])));
