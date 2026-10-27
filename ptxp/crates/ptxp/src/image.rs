@@ -48,7 +48,7 @@ pub fn template_spec() -> Value {
         "base_image": base,
         "default_cpu": 2,
         "default_ram_mb": 4096,
-        "default_disk_gb": ptxp_api::spec::DEFAULT_SIZE.disk_gb,
+        "default_disk_gb": ptxp_api::spec::TEMPLATE_DISK_GB,
         "size_mb": 12288,
         "steps": [
             { "op": "run", "cmd": cmd },

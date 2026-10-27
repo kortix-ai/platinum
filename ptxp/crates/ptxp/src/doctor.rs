@@ -79,6 +79,9 @@ pub fn checks() -> Vec<Check> {
         c("Home volume", "mountpoint -q /home/dev || grep -q ' /home/dev ' /proc/mounts; echo mounted at /home/dev", "ptxp stop && ptxp up", None),
         c("User dev", concat!("test \"$(id -u dev)\" = 1000 && ", dev!("test -w ~ && echo uid 1000, home writable")), "ptxp up   (re-runs box setup)", None),
         c("Work disk", dev!("test -w /work && df -BG --output=avail,size /work | tail -1 | awk \"{ sub(/G/,\\\"\\\",\\$1); sub(/G/,\\\"\\\",\\$2); print \\$1 \\\" GB free of \\\" \\$2 \\\" GB\\\" }\""), "ptxp up   (re-runs box setup)", None),
+        // The box cleans its disk by itself from 80 % and the disk grows at 90 %:
+        // still past 90 % means nothing more was safe to remove, or it cannot grow.
+        c("Disk room", DISK_ROOM, "ptxp doctor <box> --fix   (cleans finished worktrees, unused package caches and Docker cache now; never anything with work in it)", None),
         c("ptxp on the box", "/usr/local/bin/ptxp --version", "ptxp up   (installs it)", None),
         c("Box signed in", dev!("ptxp whoami -o json >/dev/null && echo the box has its own key"), "ptxp onboard --yes   (writes the box's key)", None),
         c(
@@ -119,6 +122,9 @@ pub fn checks() -> Vec<Check> {
         c("Your computer", dev!("ptxp local status -o json | grep -Eq \"connected.{1,3}true\" && echo connected"), "ptxp attach, or ptxp link <box> on your computer", None),
     ]
 }
+
+/// The check row for the box's own disk.
+pub const DISK_ROOM: &str = "df -Pk / | awk 'NR==2 { u = $3; a = $4; p = int((u * 100 + u + a - 1) / (u + a)); printf \"%d%% used, %.1f GB free\\n\", p, a / 1048576; exit (p >= 90) }'";
 
 /// Agent configs on the box (under /home/dev) that may name the computer's home.
 pub const AGENT_CONFIGS: &[&str] = &[
@@ -182,7 +188,19 @@ pub async fn fix(ctx: &Ctx, b: &DevBox, failed: &[CheckResult]) -> anyhow::Resul
     if failed.iter().any(|c| !c.ok && (c.check == "Claude login" || c.check == "Claude Code")) {
         done.push(move_claude_login(ctx).await);
     }
+    if failed.iter().any(|c| !c.ok && c.check == "Disk room") {
+        done.push(clean_now(ctx, b).await);
+    }
     Ok(done)
+}
+
+/// One cleanup pass on the box now (as dev, the agent's own rules), or why not.
+async fn clean_now(ctx: &Ctx, b: &DevBox) -> String {
+    match exec::run_long(ctx, b, &exec::as_dev(&format!("{} cleanup", ptxp_api::spec::BOX_BIN)), &|_| {}, Duration::from_secs(1800)).await {
+        Ok(r) if r.code == 0 || !r.stdout.trim().is_empty() => format!("disk: {}", r.stdout.lines().last().unwrap_or("").trim()),
+        Ok(r) => format!("disk: not cleaned ({})", r.tail(200)),
+        Err(e) => format!("disk: not cleaned ({e})"),
+    }
 }
 
 /// The Claude login from the Keychain to the home (0600), or what to do instead.
@@ -349,6 +367,17 @@ async fn port_check(p: u16) -> CheckResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_disk_row_reads_df() {
+        let o = std::process::Command::new("sh").arg("-c").arg(DISK_ROOM).output().unwrap();
+        let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let pct: u32 = line.split('%').next().unwrap().parse().unwrap_or_else(|_| panic!("{line}"));
+        assert!(line.ends_with(" GB free") && line.contains("% used, "), "{line}");
+        assert_eq!(o.status.success(), pct < crate::cleanup::AUTOGROW_AT_PCT, "{line}");
+        let fix = checks().into_iter().find(|c| c.name == "Disk room").unwrap().fix;
+        assert!(fix.starts_with("ptxp doctor <box> --fix"));
+    }
 
     #[test]
     fn the_script_is_shell_and_parses() {

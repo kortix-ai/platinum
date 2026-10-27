@@ -42,6 +42,9 @@ type epoch struct {
 	// log entries were queued before its commit (commitEpoch). A retry
 	// with the same image sends them again only if its index differs.
 	logEarly string
+	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
+	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
+	firstWrite atomic.Int64
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

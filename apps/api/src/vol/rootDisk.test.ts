@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { humanBytes, rootDiskView, rootDiskWarning } from './rootDisk';
+import { humanBytes, rootDiskView, rootDiskWarning, unsavedAgeS, unsavedAgeWarning } from './rootDisk';
 
 const TREE = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): 2100000 entries > 2000000';
 const base = { id: 'vm_1', volumeId: 'vol_1', state: 'mounted', lastCommitAt: '2026-10-27T00:43:12.000Z', dirtyBytes: 14_600_000_000, error: null as string | null };
@@ -73,5 +73,40 @@ describe('humanBytes', () => {
     expect(humanBytes(999)).toBe('999 B');
     expect(humanBytes(312_000_000)).toBe('312 MB');
     expect(humanBytes(14_600_000_000)).toBe('14.6 GB');
+  });
+});
+
+// ptxp-v2 P1, the work RPO (flags.vol_rpo_enabled): the oldest unsaved write's
+// age, and a warning past the limit that never hides a save failure.
+describe('root_disk RPO half', () => {
+  const now = Date.parse('2026-10-27T12:00:00Z');
+  const base = { id: 'vm_1', volumeId: 'vol_1', state: 'mounted', lastCommitAt: '2026-10-27T11:59:50Z', dirtyBytes: 4096, error: null };
+
+  test('absent when the RPO is off for the org', () => {
+    const v = rootDiskView({ ...base, unsavedSince: '2026-10-27T11:50:00Z' });
+    expect('unsaved_age_s' in v).toBe(false);
+    expect(v.warning).toBe(null);
+  });
+
+  test('0 when every write is saved, the age otherwise', () => {
+    expect(rootDiskView({ ...base, unsavedSince: null }, { warnS: 60, now }).unsaved_age_s).toBe(0);
+    expect(rootDiskView({ ...base, unsavedSince: '2026-10-27T11:59:15Z' }, { warnS: 60, now }).unsaved_age_s).toBe(45);
+    expect(unsavedAgeS({ state: 'parked', unsavedSince: null }, now)).toBe(null);
+  });
+
+  test('warns past the limit, says when writes are slowed', () => {
+    const v = rootDiskView({ ...base, unsavedSince: '2026-10-27T11:55:00Z', backpressure: true }, { warnS: 60, now });
+    expect(v.unsaved_age_s).toBe(300);
+    expect(v.backpressure).toBe(true);
+    expect(v.warning?.code).toBe('unsaved_age');
+    expect(v.warning?.message).toContain('5 min ago');
+    expect(v.warning?.message).toContain('slowed');
+    expect(unsavedAgeWarning(59, 60, false)).toBe(null);
+  });
+
+  test('a save failure keeps its own warning', () => {
+    const v = rootDiskView({ ...base, error: 'tree_too_large: degraded: over 1 GiB of paths', unsavedSince: '2026-10-27T11:00:00Z' }, { warnS: 60, now });
+    expect(v.warning?.code).toBe('tree_too_large');
+    expect(v.unsaved_age_s).toBe(3600);
   });
 });

@@ -73,7 +73,7 @@ import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCap
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -501,6 +501,14 @@ const PORTS_ALIAS_MSG =
 const NON_ROOT_DISK_MAX_GB = 100;
 /** The schema's ceiling on disk_gb: a root-volume sandbox's, before its plan's cap (rootDiskCapGb). */
 const ROOT_DISK_SCHEMA_MAX_GB = 1000;
+/**
+ * The largest ram_mb of a sandbox whose root disk is NOT a volume: its stop
+ * saves a memory image, and the host's prefault budget is sized for at most
+ * this (hostCommandPolicy.ts PREFAULT_HOST_CEILING_S, host-agent pause.go).
+ */
+const NON_ROOT_RAM_MAX_MB = 32768;
+/** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
+const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 
 const CreateBody = z.object({
   template: z.string().optional(),
@@ -520,8 +528,10 @@ const CreateBody = z.object({
   // either OOM (kortix wants 8 GiB) or skip the warm-pool path entirely
   // (the pool config is keyed on the exact 4c/8g/4g shape).
   cpu:     z.number().int().min(1).max(16).optional(),
-  ram_mb:  z.number().int().min(128).max(32768).optional(),
-  ramMb:   z.number().int().min(128).max(32768).optional(),
+  // Up to 32 GB, or 64 GB when the root disk is a volume (NON_ROOT_RAM_MAX_MB):
+  // only a box with a disk-only stop may be that big (no memory image to save).
+  ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
+  ramMb:   z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
   // Up to 100 GB, or up to 1000 GB when the root disk is a volume
   // (root_volume): checked in the handler (NON_ROOT_DISK_MAX_GB, rootDiskCapGb).
   disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
@@ -1079,6 +1089,12 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, 
   return null;
 }
 
+/** A ram_mb past what a sandbox of this kind can ever have, admins included. */
+function overRamSchemaMax(ramMb: number, root: boolean): number | null {
+  const max = root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB;
+  return ramMb > max ? max : null;
+}
+
 /** A disk_gb past what a sandbox of this kind can ever have, admins included. */
 function overDiskSchemaMax(diskGb: number, root: boolean): number | null {
   const max = root ? ROOT_DISK_SCHEMA_MAX_GB : NON_ROOT_DISK_MAX_GB;
@@ -1566,11 +1582,13 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   // (rootVolume.ts settleStrandedRootMount): a close that never reached the
   // control plane must not wedge the sandbox for good.
   let settled = false;
+  let settledExcl = false;
   try {
     for (;;) {
       try {
         await db.transaction(async (tx: any) => {
           await rootVol.repointRootMount(tx, id, placement.hostId);
+          await rootVol.repointExclusiveMounts(tx, id, placement.hostId);
           await tx.update(sandboxes).set({
             state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
             internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
@@ -1584,12 +1602,19 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
         });
         break;
       } catch (e: any) {
-        const held = e instanceof VolConflict && (e.code === 'root_volume_busy' || e.code === 'root_volume_flushing' || e.code === 'root_volume_unsaved');
+        const code = e instanceof VolConflict ? e.code : '';
+        const held = ['root_volume_busy', 'root_volume_flushing', 'root_volume_unsaved'].includes(code);
+        // The work volume (an exclusive mount) is held back the same way.
+        const heldExcl = ['exclusive_volume_busy', 'exclusive_volume_flushing', 'exclusive_volume_unsaved'].includes(code);
         if (held && !settled) {
           settled = true;
           if (await rootVol.settleStrandedRootMount(id) === 'released') continue;
         }
-        const closing = e instanceof VolConflict && (e.code === 'root_volume_busy' || e.code === 'root_volume_flushing');
+        if (heldExcl && !settledExcl) {
+          settledExcl = true;
+          if (await rootVol.settleStrandedExclusiveMounts(id) === 'released') continue;
+        }
+        const closing = ['root_volume_busy', 'root_volume_flushing', 'exclusive_volume_busy', 'exclusive_volume_flushing'].includes(code);
         if (!closing || Date.now() > closeBy) throw e;
         await new Promise((r) => setTimeout(r, 500));
       }
@@ -1655,7 +1680,9 @@ function carriedMetadata(meta: unknown): Record<string, unknown> {
 async function carriedMounts(sandboxId: string): Promise<Record<string, Record<string, unknown>>> {
   const out: Record<string, Record<string, unknown>> = {};
   for (const m of await sandboxMounts(sandboxId)) {
-    if (m.mount_path === '/') continue;
+    // An exclusive mount is never shared with the copy: it gets a copy of the
+    // volume instead (forkRootVolumeSandbox, rootVolume.ts forkExclusiveMounts).
+    if (m.mount_path === '/' || m.exclusive) continue;
     out[m.mount_path] = {
       volume: m.volume_id, read_only: m.read_only, subdir: m.subdir, share: m.share,
       ...(m.pinned_commit_id ? { ref: m.pinned_commit_id } : {}),
@@ -1728,20 +1755,33 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   const rootVol = await import('../vol/rootVolume');
   const m = await rootVol.sandboxRootMount(sbx.id);
   if (!m) return err(c, 409, 'conflict', 'sandbox has no root volume');
+  // A copy of the source's exclusive mounts (the work volume) is made when
+  // the source's mounts are carried; an explicit `volumes` replaces them.
+  const exclusives = opts.volumes === undefined
+    ? (await sandboxMounts(sbx.id)).filter((x) => x.exclusive && x.mount_path !== '/')
+    : [];
   if (sbx.state === 'running' && sbx.hostId && m.state === 'mounted') {
-    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
-    wakeHost(sbx.hostId);
-    const cmd = await waitForCommand(cmdId, 120_000);
-    if (!cmd || cmd.status !== 'done') {
-      return err(c, 503, 'commit_failed', `the source sandbox's root disk could not be saved before the ${via}; retry`, { retryable: true, command_id: cmdId });
+    // Root disk and work volume are saved together, so the copy has both as
+    // they are now.
+    const hostId = sbx.hostId;
+    const toSave = [m.id, ...exclusives.filter((x) => x.state === 'mounted').map((x) => x.id)];
+    const cmdIds = await Promise.all(toSave.map((mountId) => enqueueHostCommand({ hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId, reason: 'api' } })));
+    wakeHost(hostId);
+    const cmds = await Promise.all(cmdIds.map((cmdId) => waitForCommand(cmdId, 120_000)));
+    const bad = cmds.findIndex((cmd) => !cmd || cmd.status !== 'done');
+    if (bad >= 0) {
+      const what = bad === 0 ? 'root disk' : `volume at ${exclusives.find((x) => x.id === toSave[bad])?.mount_path ?? toSave[bad]}`;
+      return err(c, 503, 'commit_failed', `the source sandbox's ${what} could not be saved before the ${via}; retry`, { retryable: true, command_id: cmdIds[bad] });
     }
   } else if (!['stopped', 'archived', 'failed-start', 'running'].includes(sbx.state)) {
     return err(c, 409, 'sandbox_busy', `the sandbox is ${sbx.state}; ${via} it once it is running or stopped`, { state: sbx.state });
   }
   const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
   let fork;
+  let exclusiveForks: Array<{ mountPath: string; volume: { id: string } }> = [];
   try {
     fork = await rootVol.forkRootVolume(sbx.id, author);
+    if (exclusives.length) exclusiveForks = await rootVol.forkExclusiveMounts(sbx.id, author);
   } catch (e: any) {
     if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
     throw e;
@@ -1755,6 +1795,9 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
     root_volume: { volume: fork.id, delete_with_sandbox: true },
     metadata: { ...carriedMetadata(sbx.metadata), ...(opts.metadata ?? {}), [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
   };
+  for (const f of exclusiveForks) {
+    if (carried) carried[f.mountPath] = { volume: f.volume.id, exclusive: true, delete_with_sandbox: true };
+  }
   if (carried && Object.keys(carried).length) body.volumes = carried;
   else if (opts.volumes !== undefined) body.volumes = opts.volumes;
   if (opts.name !== undefined) body.name = opts.name;
@@ -1770,13 +1813,14 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   const srcPool = poolPlacementOf(sbx);
   if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
-  const res = await asCaller(auth, fork.id).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const res = await asCaller(auth, fork.id, exclusiveForks.map((f) => f.volume.id)).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const out = await res.json().catch(() => ({})) as Record<string, unknown>;
   if (res.status >= 300) {
     // The fork belongs to no sandbox: the root-volume reaper removes it.
     if (carried && out.code === 'insufficient_scope' && body.volumes) {
       // Not a silent drop: say which mounts made the copy need the scope.
-      const paths = Object.keys(carried);
+      // The copies of the source's exclusive mounts need no scope (volumeGrants).
+      const paths = Object.keys(carried).filter((p) => !exclusiveForks.some((f) => f.mountPath === p));
       return c.json({
         ...out,
         error: `the source sandbox mounts volumes at ${paths.join(', ')}; a ${via} mounts them too, which needs the ${String(out.required ?? 'volumes:write')} scope. Pass "volumes": {} to ${via} without them`,
@@ -1786,18 +1830,22 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
     return c.json(out, res.status);
   }
   await audit(auth, via === 'clone' ? 'sandbox.clone' : 'sandbox.fork', String(out.id ?? ''), c);
-  return c.json({ ...out, [via === 'clone' ? 'cloned_from' : 'forked_from']: sbx.id, root_volume_id: fork.id }, 201);
+  return c.json({
+    ...out, [via === 'clone' ? 'cloned_from' : 'forked_from']: sbx.id, root_volume_id: fork.id,
+    ...(exclusiveForks.length ? { exclusive_volume_ids: Object.fromEntries(exclusiveForks.map((f) => [f.mountPath, f.volume.id])) } : {}),
+  }, 201);
 }
 
 /** This router behind the given caller's auth, for a request made on its behalf.
  *  `rootVolumeGrant` names the one existing volume that request may boot as a
  *  root disk without volumes:write: the fork a fork/clone just made. It rides
  *  in the context, which no HTTP client can set. */
-function asCaller(auth: AuthCtx, rootVolumeGrant?: string) {
+function asCaller(auth: AuthCtx, rootVolumeGrant?: string, volumeGrants?: string[]) {
   const app = new Hono<{ Variables: SandboxRouteVars }>();
   app.use('*', async (c, next) => {
     c.set('auth', auth);
     if (rootVolumeGrant) c.set('rootVolumeGrant', rootVolumeGrant);
+    if (volumeGrants?.length) c.set('volumeGrants', volumeGrants);
     await next();
   });
   app.route('/v1/sandboxes', sandboxesRoute);
@@ -2955,7 +3003,7 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   }
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[] };
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
@@ -3060,8 +3108,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         return err(c, 400, 'bad_request', String(e?.message ?? e));
       }
-      if (!mountScopeAllowed(auth, mountSpecs)) {
-        const required = `volumes:${mountSpecs.some((m) => !m.readOnly) ? 'write' : 'read'}`;
+      // The volumes a fork or clone of a root-volume sandbox just copied for
+      // it (asCaller's volumeGrants): the same box's own disks, not a request
+      // for someone else's data.
+      const grants = c.get('volumeGrants') ?? [];
+      if (mountSpecs.some((m) => m.exclusive)) {
+        // The flag gates NEW exclusive mounts. A fork or clone carries the
+        // copy of a box's existing work volume whatever the flag says now:
+        // the copy is the same box (forkRootVolumeSandbox).
+        const fresh = mountSpecs.some((m) => m.exclusive && !grants.includes(m.volume));
+        if (fresh && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
+        // Only a sandbox that boots from a volume: it never takes a memory
+        // image, so every boot opens the mount fresh at the head its last
+        // session left (docs/internal/ptxp-v2.md, the work volume).
+        if (!raw.root_volume) return err(c, 400, 'bad_request', 'an exclusive mount needs root_volume: only a sandbox that boots from a volume can mount one');
+      }
+      const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
+      if (!mountScopeAllowed(auth, graded)) {
+        const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
       // Only the mounts that will be disks count: share "node" ones do not.
@@ -3514,6 +3578,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
     // Admins bypass (platform operator can provision anything). Enforced on the FINAL
     // resolved spec so inheriting a big template default can't bypass it either.
+    const ramMax = overRamSchemaMax(body.ram_mb, !!raw.root_volume);
+    if (ramMax != null) {
+      return c.json({
+        error: `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
+        code: 'spec_over_tier_cap', field: 'ram_mb', requested: body.ram_mb, cap: ramMax,
+      }, 400);
+    }
     const diskMax = overDiskSchemaMax(body.disk_gb, !!raw.root_volume);
     if (diskMax != null) {
       return c.json({
@@ -7425,7 +7496,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const body = z.object({
       cpu:     z.number().int().min(1).max(16).optional(),
-      ram_mb:  z.number().int().min(128).max(32768).optional(),
+      ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
       disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
       // The size this sandbox's disk may grow to by itself when it is nearly
       // full (diskGrow.ts autogrowMaxGb); 0 turns that off.
@@ -7439,6 +7510,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox whose root disk is a volume: its disk grows live into the
     // device it booted on (diskGrow.ts), or at its next start.
     const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+    if (body.ram_mb != null) {
+      const ramMax = overRamSchemaMax(body.ram_mb, rootVol);
+      if (ramMax != null) {
+        return err(c, 400, 'spec_over_tier_cap', `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB)`, { field: 'ram_mb', requested: body.ram_mb, cap: ramMax });
+      }
+    }
     if (body.disk_gb != null) {
       const diskMax = overDiskSchemaMax(body.disk_gb, rootVol);
       if (diskMax != null) {

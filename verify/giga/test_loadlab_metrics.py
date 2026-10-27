@@ -193,6 +193,7 @@ class WorkflowAndFileEvidenceTests(unittest.TestCase):
         private = "private-preview-capability-do-not-publish"
         cont = {"duration_s": 10, "max_gap_ms": 2200, "max_gap_at": private,
                 "n": 3, "http_errors": 1, "ws_max_gap_ms": False,
+                "ws_max_gap_at": private, "ws_max_gap_socket": private,
                 "lat": {"n": 3, "p50": 5, "p99": 2200, "max": private, "body": private},
                 "ws_samples": {"0": 3, "1": True, "2": 3.2, "3": 2, private: 1},
                 "codes": [0, True, -1, private, 429, 503, 600],

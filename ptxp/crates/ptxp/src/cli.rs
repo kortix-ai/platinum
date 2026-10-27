@@ -54,6 +54,9 @@ pub enum Command {
         /// Also each box's sandbox id.
         #[arg(long)]
         wide: bool,
+        /// Retired boxes too (never offered anywhere else).
+        #[arg(long)]
+        all: bool,
     },
     /// What onboarding would do here: kinds, repositories, the box (no side effects).
     Plan(PlanArgs),
@@ -74,8 +77,9 @@ pub enum Command {
         #[arg(value_name = "TO")]
         second: Option<String>,
     },
-    /// A new box for this terminal: the next free <box>-N on the same home,
-    /// from your saved machine (else a fork of the box), then attach to it.
+    /// A new box for this terminal: the next free <box>-N on the same home, a
+    /// fork of the box (its current /work) while /work is per box, else from
+    /// your saved machine; then attach to it.
     New(NewArgs),
     /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
     /// `--for-agent N` (on a box): boxes for N agents, decided by your computer's autopilot.
@@ -109,6 +113,25 @@ pub enum Command {
     Stop { name: Option<String> },
     /// The box new terminals and commands use when none is named (no name: show it; `main` resets).
     Use { name: Option<String> },
+    /// Give a box another name. Its disk, home and running processes stay.
+    Rename { from: String, to: String },
+    /// Put a box away: stop it and rename it retired-<name>-<date>. Nothing is
+    /// deleted, and it is never offered again (`status --all` lists it;
+    /// `rename` brings it back).
+    Retire {
+        name: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Point a name at another box (after a rescue): retire <name>, rename
+    /// --to to <name>, and make it the default. Nothing is deleted.
+    Repoint {
+        name: String,
+        #[arg(long)]
+        to: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Delete a box and its disk. The home volume is not touched.
     #[command(visible_alias = "delete")]
     Rm {
@@ -262,6 +285,9 @@ pub enum Command {
     /// (on a box) the box side of the link.
     #[command(hide = true)]
     Agent,
+    /// (on a box) one cleanup pass now; `ptxp agent` runs them by itself.
+    #[command(hide = true)]
+    Cleanup(CleanupArgs),
     /// (on a box) the held shell behind a window.
     #[command(hide = true)]
     Hold(HoldArgs),
@@ -306,9 +332,12 @@ pub struct UpArgs {
 
 #[derive(Args, Debug)]
 pub struct NewArgs {
-    /// The box whose home (and, with no saved machine, whose disk) it gets (default: the current box, else main).
+    /// The box it is for: its home, and while /work is per box a copy of its disk and /work (default: the current box, else main).
     #[arg(long)]
     pub from: Option<String>,
+    /// From your saved machine even while /work is per box: its repositories are the save's, not the box's current work.
+    #[arg(long)]
+    pub saved: bool,
     /// Its name (default: the next free <from>-N).
     #[arg(long)]
     pub name: Option<String>,
@@ -610,6 +639,17 @@ pub struct LinkArgs {
     pub daemon: bool,
 }
 
+/// `ptxp cleanup` (hidden: the box agent runs it by itself; `ptxp doctor --fix` asks for one).
+#[derive(Args, Debug, Default)]
+pub struct CleanupArgs {
+    /// Only list what a pass would remove and why the rest stays.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// The disk-is-filling rules (the default: what `ptxp doctor --fix` runs; the same today).
+    #[arg(long)]
+    pub disk: bool,
+}
+
 #[derive(Args, Debug, Default)]
 pub struct PortsArgs {
     /// The box (default: every box linked here).
@@ -874,7 +914,7 @@ impl Command {
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
     pub fn needs_auth(&self) -> bool {
-        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. })
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. } | Command::Cleanup(_))
     }
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
@@ -893,6 +933,10 @@ impl Command {
             Command::Stop { .. } => "cmd.stop",
             Command::Rm { .. } => "cmd.rm",
             Command::Use { .. } => "cmd.use",
+            Command::Rename { .. } => "cmd.rename",
+            Command::Retire { .. } => "cmd.retire",
+            Command::Repoint { .. } => "cmd.repoint",
+            Command::Cleanup(_) => "cmd.cleanup",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
             Command::MoveSecret(_) => "cmd.move_secret",
@@ -986,10 +1030,12 @@ mod tests {
     #[test]
     fn new_parses() {
         let c = Cli::try_parse_from(["ptxp", "new"]).unwrap();
-        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false }))));
+        assert!(matches!(c.command, Some(Command::New(NewArgs { from: None, name: None, no_attach: false, saved: false }))));
         let c = Cli::try_parse_from(["ptxp", "new", "--from", "main-2", "--name", "spike", "--no-attach"]).unwrap();
         let Some(Command::New(a)) = c.command else { panic!() };
         assert_eq!((a.from.as_deref(), a.name.as_deref(), a.no_attach), (Some("main-2"), Some("spike"), true));
+        let Some(Command::New(a)) = Cli::try_parse_from(["ptxp", "new", "--saved"]).unwrap().command else { panic!() };
+        assert!(a.saved, "--saved: from the saved machine even while /work is per box");
         assert!(Cli::try_parse_from(["ptxp", "new"]).unwrap().command.unwrap().needs_auth());
     }
 
@@ -1008,7 +1054,13 @@ mod tests {
         assert!(c(&["ptxp", "config", "get", "lane"]).is_local());
         assert!(!c(&["ptxp", "metrics", "--push"]).is_local());
         assert!(!c(&["ptxp", "status"]).is_local() && c(&["ptxp", "status"]).needs_auth());
-        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true }));
+        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true, all: false }));
+        assert!(matches!(c(&["ptxp", "ls", "--all"]), Command::Status { all: true, .. }));
+        assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref from, ref to } if from == "main2" && to == "main"));
+        assert!(matches!(c(&["ptxp", "repoint", "main", "--to", "main2", "-y"]), Command::Repoint { ref to, yes: true, .. } if to == "main2"));
+        assert!(Cli::try_parse_from(["ptxp", "gc"]).is_err(), "no command to learn: a box cleans itself");
+        assert!(matches!(c(&["ptxp", "cleanup", "--dry-run"]), Command::Cleanup(CleanupArgs { dry_run: true, .. })));
+        assert!(!c(&["ptxp", "cleanup"]).needs_auth());
         assert!(!c(&["ptxp", "agent"]).needs_auth() && !c(&["ptxp", "local", "status"]).needs_auth());
     }
 }

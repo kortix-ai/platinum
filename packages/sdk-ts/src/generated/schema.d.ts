@@ -1522,9 +1522,13 @@ export interface components {
             unsaved_bytes: number;
             /** @description Non-null when the disk is not being saved, or has not finished saving. */
             warning: components["schemas"]["RootDiskWarning"] | null;
+            /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org. */
+            unsaved_age_s?: number | null;
+            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org. */
+            backpressure?: boolean;
         };
         RootDiskWarning: {
-            /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed. */
+            /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */
             code: string;
             /** @description A sentence for humans that leads with the consequence and says how to recover. */
             message: string;
@@ -1731,6 +1735,8 @@ export interface components {
              * @enum {string}
              */
             durability?: "commit" | "node" | "peer";
+            /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
+            exclusive?: boolean;
             created_at?: string;
         };
         VolumeTag: {
@@ -1747,6 +1753,16 @@ export interface components {
             subdir?: string;
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
+            /**
+             * @description Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
+             * @default false
+             */
+            exclusive: boolean;
+            /**
+             * @description With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.
+             * @default false
+             */
+            delete_with_sandbox: boolean;
             /**
              * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
              * @default private
@@ -3138,6 +3154,7 @@ export interface operations {
                      */
                     pool_fallback?: "any" | "none";
                     cpu?: number;
+                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume). */
                     ram_mb?: number;
                     /** @description At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume). */
                     disk_gb?: number;

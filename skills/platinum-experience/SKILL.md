@@ -31,9 +31,9 @@ here and whether node share is on), this box's size, load, pressure and
 headroom, its terminal sessions and the coding agents running on it, **every
 box on the same home** with its state, size, load, sessions and agents, the
 saved machine version, the link to the user's computer with each forwarded
-port's URL there, the run rate of the running boxes and the spend limit, and
-where work should run. Claude Code gets it at session start, opencode with
-every request; Codex and pi read it when their AGENTS.md block points there.
+port's URL there, the run rate of the running boxes and the spend limit,
+where work should run, and what the box last cleaned by itself. Claude Code
+gets it at session start, opencode with every request; Codex and pi read it when their AGENTS.md block points there.
 It is a snapshot: read it again before anything heavy and before touching
 another box. Without it, `ptxp status -o json` lists the boxes, `ptxp tabs
 <box>` their sessions, and `nproc; free -m; uptime` describes this one.
@@ -131,7 +131,15 @@ Every box has the same home, so the same logins and agents:
    report). Big outputs, datasets and build trees stay on the box's `/work`.
 5. **Clean up what you created**: `ptxp stop <box>` (sleeps, disk kept) or
    `ptxp rm <box> --yes` (deletes its disk; the home is untouched), and only
-   boxes you created in this task.
+   boxes you created in this task. Remove your finished worktrees too
+   (`git worktree remove <path>` once pushed). Beyond that there is nothing
+   to run: every box cleans its own disk by itself, daily and whenever it
+   fills (finished worktrees that are pushed and untouched, unused package
+   caches, Docker build cache; never anything uncommitted, unpushed, running
+   or recent, and branches always stay). The context's `Housekeeping:` line
+   says what it last removed. A disk still nearly full afterwards (`ptxp
+   status` says so): `ptxp doctor <box> --fix` cleans it at once; if that
+   frees nothing, tell the user what fills it.
 
 ## Safety
 
@@ -151,6 +159,12 @@ Every box has the same home, so the same logins and agents:
   stdin). Never copy production credentials anywhere the user did not ask for.
 - Ask first before `ptxp local exec` or writing to the user's computer.
 - `ptxp doctor -o json` is the first step when something on a box does not work.
+- A disk warning (`disk not saving`, `disk last saved … ago`) in the context
+  or `ptxp status` means this box's recent changes exist only on its host:
+  push your work, stop writing large trees, and tell the user. Never stop or
+  resize the box while it shows.
+- Retired boxes (`retired-<name>-<date>`) are kept for the user and never
+  offered: never attach to, start or delete one unless the user names it.
 
 A new terminal window on a busy box already asks the user whether to open on
 a new one (`ptxp config set new-window ask|auto|main` changes when); `ptxp new`

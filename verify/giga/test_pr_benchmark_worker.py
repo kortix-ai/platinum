@@ -214,7 +214,9 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(Path(self.config["root"]).exists())
 
     def test_wrong_short_and_missing_actual_source_are_terminal_before_any_post(self):
-        for index, source in enumerate(("git:" + "a" * 40, "git:" + CANDIDATE[:12], None)):
+        # Another commit, another commit's short form, a shorter or longer prefix of the candidate, none.
+        for index, source in enumerate(("git:" + "a" * 40, "git:" + "a" * 12, "git:" + CANDIDATE[:11],
+                                        "git:" + CANDIDATE[:13], None)):
             self.request["pr_number"] = 17 + index
             self.backend.source_version = source
             self.submit()
@@ -274,6 +276,16 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["report"]["performance"]["status"], "NOT_REQUESTED")
         self.assertIsNone(result["report"]["performance"]["metric"])
         self.assertFalse(result["report"]["performance"]["eligible"])
+        self.assertEqual(len(self.backend.posts), 10)
+
+    def test_canonical_short_cp_version_names_the_candidate(self):
+        # Deployed CPs serve git:<12 hex>; the host installer requires it (loadlab_identity.names_source).
+        self.backend.source_version = "git:" + CANDIDATE[:12]
+        self.request["mode"] = "test-live"
+        self.submit()
+        result = self.execute()
+        self.assertEqual(result["report"]["status"], "PASS", result["report"]["blockers"])
+        self.assertTrue(result["report"]["source"]["live"]["exact"])
         self.assertEqual(len(self.backend.posts), 10)
 
     def test_failed_reference_pin_precedes_work_and_observations_stay_unpinned(self):

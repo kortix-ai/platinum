@@ -334,7 +334,7 @@ class Type(Enum):
 
 
 class RootDiskWarning(BaseModel):
-    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, or unflushed.")
+    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet).")
     message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
     detail: str | None = Field(..., description='The raw error the host reported.')
 
@@ -579,6 +579,7 @@ class VolumeMount(BaseModel):
     share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.')
     stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
     durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.')
+    exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
     created_at: str | None = None
 
 
@@ -609,6 +610,8 @@ class SandboxVolumeSpec(BaseModel):
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
+    exclusive: bool | None = Field(False, description='Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.')
+    delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
     share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.')
     share_fallback: ShareFallback | None = Field(None, description='What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.')
 
@@ -835,6 +838,8 @@ class RootDisk(BaseModel):
     saved_at: str | None = Field(..., description='When the disk was last saved (last commit), ISO 8601.')
     unsaved_bytes: int = Field(..., description='Bytes changed since the last save.')
     warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
+    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.")
 
 
 class SandboxCreated(BaseModel):

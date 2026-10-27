@@ -5,11 +5,13 @@
 pub use cli::Cli;
 
 pub mod autopilot;
+pub mod cleanup;
 pub mod cli;
 pub mod commands;
 pub mod context;
 pub mod doctor;
 pub mod fresh;
+pub mod handles;
 pub mod image;
 pub mod machine;
 pub mod newwin;

@@ -100,6 +100,13 @@ def on_all_hosts(ctx, cmd, timeout=120):
 def refs_acked(ctx, sids, timeout=90):
     """Require fresh CP refs for every SID in a batch, with one read per poll.
 
+    "Fresh" is the CP's own rule (migration.snapRefsFreshForCurrentStop, and the
+    evictable-stop-snaps query the host's eviction obeys): the refs carry this
+    stop's capture token, or, for rows without one, they landed at or after the
+    stop. Time alone is not enough: the reconciler restamps stopped_at on a box
+    that never ran again, so refs that are current read as stale — the #2030
+    resume-burst generator stopped on four such boxes.
+
     Return 'unacked' at the deadline or 'unavailable' without CP access. An
     uploaded object is not an acknowledgement and unknown proof is never 'ok'.
     """
@@ -111,7 +118,7 @@ def refs_acked(ctx, sids, timeout=90):
     ids = ", ".join(f"'{sid}'" for sid in sids)
     query = (f"SELECT count(*) = {len(sids)} FROM sandboxes WHERE id IN ({ids}) "
              "AND snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
-             "AND snap_refs_uploaded_at >= stopped_at")
+             "AND (snap_refs_uploaded_at >= stopped_at OR snap_refs_capture_token = snap_capture_token)")
     end = time.time() + timeout
     while True:
         try:
@@ -305,6 +312,8 @@ class Pool:
 
     def _drop(self, box, why=""):
         t0 = time.time()
+        with self.lock:
+            box.state = "deleting"      # get/checkout stop picking it before the DELETE is sent
         code, _, _ = box.org.req("DELETE", f"/v1/sandboxes/{box.sid}", timeout=90)
         with self.lock:
             if box.running_since:
@@ -493,6 +502,11 @@ def op_get(pool, i, t):
     if not box:
         return {"op": "get", "code": 0, "ok": False, "harness": True, "error": "harness: no box"}
     code, b, _ = box.org.req("GET", f"/v1/sandboxes/{box.sid}", timeout=30, retry_503=False, retry_429=False)
+    if code == 404 and box.state not in ("running", "stopped"):
+        # The pool's own delete (a recreate, retire or close) reached the API while this GET was in
+        # flight. A 404 for a box the pool never started deleting stays a platform failure.
+        return {"op": "get", "code": code, "ok": False, "harness": True,
+                "error": "harness: the pool deleted this box while the GET was in flight"}
     if code != 200:
         return {"op": "get", "code": code, "ok": False}
     if not isinstance(b, dict) or b.get("id") != box.sid:

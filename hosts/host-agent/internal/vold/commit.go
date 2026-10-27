@@ -808,9 +808,27 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// The file index, from the frozen image in userspace. Its pages come
 	// back unstored: they are sent inline or uploaded below.
 	var idx IndexResult
+	// A single-writer mount's commit needs no index to be saved: it goes
+	// without one and the index follows (asyncindex.go).
+	async := m.asyncIndexOK(st, e, chunked, adoptSent)
+	indexPending := false
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
 		if imageSha == st.BaseRef.ImageSha && !e.carrier {
+			if indexSha != "" {
+				return nil
+			}
+			// The base's own index has not landed (it was committed
+			// without one): the same image goes without one too, and the
+			// control plane takes it as the noop it is. Inline, it is built.
+			if async {
+				indexPending = true
+				return nil
+			}
+		}
+		if async {
+			indexSha, indexPending = "", true
+			logical, files = st.LastLogical, st.LastFiles
 			return nil
 		}
 		if m.d.cfg.Index == nil {
@@ -926,7 +944,8 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
 		// A removal the commit carries is this mount's own change.
-		ForeignOnly: idx.ForeignOnly && st.SubPath == "" && len(idx.Removed) == 0,
+		ForeignOnly:  idx.ForeignOnly && st.SubPath == "" && len(idx.Removed) == 0,
+		IndexPending: indexPending,
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
@@ -976,6 +995,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	tCAS := time.Since(tCAS0)
 	if err != nil {
 		m.d.dropMetaPending(e.commitID)
+		if indexPending && indexRequired(err) {
+			// Not a fast-forward of a single writer after all: this mount
+			// indexes inline from now on (the retry builds it).
+			m.noAsync.Store(true)
+			log.Printf("[vold] %s commit %s: the control plane wants its index (%v); indexing inline from now on", m.key(), e.commitID, err)
+		}
 		return fail(fmt.Errorf("submit commit: %w", err))
 	}
 	if len(meta) > 0 {
@@ -992,6 +1017,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	ref := CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}
 	if resp.Outcome == "noop" {
 		ref = st.BaseRef
+	}
+	if indexPending && resp.Outcome != "noop" {
+		// Before mergeDown: the extents come from the epoch's bitmap.
+		m.d.queueIndex(&indexJob{Org: org, VolumeID: st.VolumeID, MountID: st.MountID, Ref: ref, Parent: st.BaseRef,
+			Dirty: e.dirtyExtents(), L2: st.Policy.L2, Format: st.Policy.Format, QueuedAt: time.Now()})
 	}
 	if !e.carrier {
 		m.mergeDown(e, newMap)
@@ -1780,6 +1810,8 @@ func (m *Mount) loop() {
 		// cadence line): a sync's hold, or the mount's merges.
 		waitFrom, lastIter time.Time
 		heldFor, behindFor time.Duration
+		// rpoAt is when the RPO limits were last checked (backpressure.go).
+		rpoAt time.Time
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -1830,6 +1862,10 @@ func (m *Mount) loop() {
 			}
 		}
 		lastIter = now
+		if now.Sub(rpoAt) >= time.Second {
+			rpoAt = now
+			m.rpoCheck(now)
+		}
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.

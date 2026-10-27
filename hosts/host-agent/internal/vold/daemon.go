@@ -120,6 +120,13 @@ type Daemon struct {
 	devNearLimit atomic.Bool
 	wb           *writeBehind
 
+	// idx: commits accepted without their file index, indexed behind
+	// (asyncindex.go).
+	idx     *indexQueue
+	idxOnce sync.Once
+	// idxManual (tests): no index workers; the test runs the queue.
+	idxManual bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -456,6 +463,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		}
 		e.commitID = r.CommitID
 		e.crash = r.Crash
+		e.firstWrite.Store(r.FirstWrite)
 		switch r.State {
 		case epActive:
 			if ls.active != nil { // two actives: the older one is frozen
@@ -837,6 +845,8 @@ func (m *Mount) closeFiles() {
 // so the guest sees only latency. State from an earlier boot is discarded:
 // a host reset loses uncommitted data by contract.
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
+	// Late indexes first: they read committed images, never a mount.
+	d.RecoverIndexJobs()
 	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
 	var out []*Mount
 	for _, id := range ids {

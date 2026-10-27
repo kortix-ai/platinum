@@ -1,0 +1,101 @@
+name: CP Maintenance
+
+# Root-disk report and cleanup on the control-plane nodes of one environment.
+# The actions are FIXED (infra/scripts/cp-disk-maintenance.sh); there is no
+# free-form command input. Start with report or dry-run; apply removes only the
+# reclaimable set that script documents (journal beyond a cap, apt cache,
+# rotated logs, orphaned install-bundle temp dirs, upload spool files older than
+# 48 h, crash dumps, dangling docker images/build cache, and the Bun install
+# cache only when the disk is still under the floor). It never touches the live
+# tree, the database, volumes, or an upload a live process may still own.
+#
+# Each GitHub Environment allows only its own branch (Production: prod), so a
+# Production run is dispatched from prod, like promote-prod.yml.
+#
+# deploy-cp.yml runs the same script in predeploy mode before every deploy.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Control-plane environment
+        type: choice
+        options: [Development, Staging, Production]
+        default: Development
+        required: true
+      mode:
+        description: report = sizes only; dry-run = sizes + what apply would remove; apply = remove the reclaimable set
+        type: choice
+        options: [report, dry-run, apply]
+        default: report
+        required: true
+      cp_alias:
+        description: Optional single alias from this environment's CP_HOSTS; blank = every CP node
+        required: false
+        type: string
+
+concurrency:
+  # Shares deploy-cp's per-branch group so maintenance never runs during a deploy
+  # of the same lane.
+  group: deploy-cp-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  maintain:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure control-plane access
+        id: target
+        env:
+          CONTROL_PLANE_HOSTS: ${{ vars.CP_HOSTS }}
+          CONTROL_PLANE_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+          CP_ALIAS: ${{ inputs.cp_alias }}
+        run: |
+          set -euo pipefail
+          [ -n "$(printf %s "$CONTROL_PLANE_HOSTS" | tr -d ' ')" ] || { echo "::error::CP_HOSTS is empty"; exit 1; }
+          [ -n "$(printf %s "$CONTROL_PLANE_KNOWN_HOSTS" | tr -d '[:space:]')" ] || { echo "::error::CP_KNOWN_HOSTS is empty"; exit 1; }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          [ -z "$CP_ALIAS" ] || [[ "$CP_ALIAS" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::cp_alias must be a plain alias"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
+          printf '%s\n' "$CONTROL_PLANE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy ~/.ssh/known_hosts
+          : > ~/.ssh/config
+          aliases=""
+          for pair in $CONTROL_PLANE_HOSTS; do
+            alias="${pair%%=*}"; address="${pair#*=}"; user=ubuntu
+            case "$address" in *@*) user="${address%%@*}"; address="${address#*@}" ;; esac
+            [ -z "$CP_ALIAS" ] || [ "$alias" = "$CP_ALIAS" ] || continue
+            printf 'Host %s\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' \
+              "$alias" "$address" "$user" >> ~/.ssh/config
+            aliases="$aliases $alias"
+          done
+          chmod 600 ~/.ssh/config
+          [ -n "$aliases" ] || { echo "::error::no CP_HOSTS entry matches '$CP_ALIAS'"; exit 1; }
+          echo "aliases=$aliases" >> "$GITHUB_OUTPUT"
+
+      - name: Root disk ${{ inputs.mode }}
+        env:
+          ALIASES: ${{ steps.target.outputs.aliases }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          rc=0
+          for alias in $ALIASES; do
+            echo "::group::$alias ($MODE)"
+            if ! ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" "sudo -n env PT_MAINT_MODE=$MODE bash -s" \
+                < infra/scripts/cp-disk-maintenance.sh; then
+              echo "::error::$alias: maintenance failed or the node is unreachable"; rc=1
+            fi
+            echo "::endgroup::"
+            ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" 'df -hP / | tail -1' 2>/dev/null \
+              | awk -v a="$alias" '{print "::notice title=" a " root disk::" $3 " used, " $4 " free (" $5 ")"}' || true
+          done
+          exit $rc

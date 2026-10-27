@@ -329,31 +329,57 @@ exit 1
     )
 }
 
-/// A fresh secret on the box (files API, then chown/chmod/mv over exec),
-/// the agent started when it is not answering, the private preview minted.
+/// The line [`secret_script`] prints the secret it made on.
+const SECRET_LINE: &str = "ptxp-link-secret ";
+
+/// Root on the box: a fresh secret made there (24 random bytes, hex) at `tmp`,
+/// 0600, and printed once on stdout for the daemon. Made on the box, not sent
+/// to it: the files API it used to go through refuses every upload while the
+/// control plane's upload spool is short of disk (prod 2026-10-27, `overloaded`
+/// `disk-short`), and that left every computer unlinked.
+pub(crate) fn secret_script(tmp: &str) -> String {
+    format!(
+        r#"set -e
+umask 077
+od -An -tx1 -N24 /dev/urandom | tr -d ' \n' > {tmp}
+[ "$(wc -c < {tmp})" -eq 48 ]
+printf '{SECRET_LINE}%s\n' "$(cat {tmp})"
+"#
+    )
+}
+
+/// The secret [`secret_script`] printed.
+pub(crate) fn secret_from(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| l.strip_prefix(SECRET_LINE)).map(str::trim).filter(|s| s.len() == 48 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned)
+}
+
+/// A fresh secret made on the box and moved into place (one exec), the agent
+/// started when it is not answering, the private preview minted.
 /// `span` gets the two halves, which run at once: `agent` (secret + start)
 /// and `preview` (minted).
 pub async fn prepare(ctx: &Ctx, b: &DevBox, span: &mut ptxp_api::metrics::Span) -> anyhow::Result<Transport> {
     use ptxp_api::{exec, sandbox, util};
     let t0 = Instant::now();
-    let secret = Secret::new(util::rand_token(24));
     // Never in a command line: the box's process list would show it.
     let tmp = format!("/run/.pt-link-secret-{}", util::rand_hex(6));
     let agent = async {
-        sandbox::put_file(ctx, b, &tmp, ptxp_api::Bytes::from(secret.expose().to_owned()), 0o600, false).await?;
         // A managed process, not an exec: the box reaps whatever an exec
         // started (setsid or not) when it answers, the agent included.
-        let r = exec::run_long(ctx, b, &prepare_script(&tmp), &|_| {}, Duration::from_secs(30)).await?;
+        let script = format!("{}\n{}", secret_script(&tmp), prepare_script(&tmp));
+        let r = exec::run_long(ctx, b, &script, &|_| {}, Duration::from_secs(30)).await?;
         if !r.ok() {
             return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, r.tail(300)))));
         }
-        Ok(t0.elapsed())
+        let Some(secret) = secret_from(&r.stdout) else {
+            return Err(anyhow::Error::new(CliError::new(format!("{} made no link secret", b.name))));
+        };
+        Ok((Secret::new(secret), t0.elapsed()))
     };
     let preview = async {
         let p = sandbox::expose(ctx, b, AGENT_PORT, PREVIEW_TTL).await?;
         anyhow::Ok((p, t0.elapsed()))
     };
-    let (agent_took, (preview, preview_took)) = tokio::try_join!(agent, preview)?;
+    let ((secret, agent_took), (preview, preview_took)) = tokio::try_join!(agent, preview)?;
     span.phase_took("agent", agent_took).phase_took("preview", preview_took);
     Ok(Transport { base: ws_base(&preview.url), token: preview.token, secret })
 }
@@ -436,6 +462,8 @@ pub(crate) struct Session {
     metrics: OnceLock<Metrics>,
     /// Where the forwarded ports are written for `ptxp status` (the daemon's only).
     pub ports_file: OnceLock<PathBuf>,
+    /// Where the box's cleanup record is written for `ptxp status` (the daemon's only).
+    pub clean_file: OnceLock<PathBuf>,
     /// The table (`link-<box>.json`): what `ptxp ports` reads (the daemon's only).
     pub state_file: OnceLock<PathBuf>,
     ports: Mutex<PortsState>,
@@ -517,6 +545,7 @@ impl Session {
             ports_live: Default::default(),
             metrics: OnceLock::new(),
             ports_file: OnceLock::new(),
+            clean_file: OnceLock::new(),
             state_file: OnceLock::new(),
             ports: Mutex::default(),
             eval: tokio::sync::Mutex::new(()),
@@ -773,6 +802,8 @@ impl Session {
                         if let Some(m) = PortsMsg::parse(&text) {
                             self.on_msg(m).await;
                             self.ports_live.store(true, Relaxed);
+                        } else if let Some(c) = super::cleanup::CleanMsg::parse(&text) {
+                            self.write_clean(&c.clean);
                         }
                     } else {
                         self.on_request(text, out.clone(), bulk.clone());
@@ -1368,6 +1399,14 @@ impl Session {
         self.publish();
     }
 
+    /// The box's cleanup record as it sent it, for `ptxp status`.
+    fn write_clean(&self, r: &super::cleanup::Record) {
+        let Some(p) = self.clean_file.get() else { return };
+        if let Ok(t) = serde_json::to_vec(r) {
+            let _ = ptxp_api::config::write_atomic(p, &t, 0o600);
+        }
+    }
+
     /// `{"<box port>": <local port>}`, replaced whole.
     fn write_ports(&self) {
         let Some(p) = self.ports_file.get() else { return };
@@ -1450,6 +1489,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
     let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
     let _ = s.ports_file.set(ptxp_api::paths::link_ports(&b.name));
+    let _ = s.clean_file.set(ptxp_api::paths::link_clean(&b.name));
     let tpath = table::path(&b.name);
     // The shifted ports of the last run: the same box port lands on the same one.
     if let Some(old) = std::fs::read(&tpath).ok().and_then(|x| serde_json::from_slice::<table::Table>(&x).ok()) {

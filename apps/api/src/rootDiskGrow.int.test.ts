@@ -242,3 +242,20 @@ dbTest("a root disk's boot asks for a device that holds its plan's root disk cap
   const again = await volMountsForCommand(db, id, HOST, 'sandbox.create', true);
   expect((again.volMounts ?? []).find((m: any) => m.root)).toMatchObject({ deviceBytes: (rootDiskCapGb(ORG) + 7) * GIB });
 });
+
+dbTest('64 GB of RAM only for a root-volume box (its stop saves no memory image), within its plan', async () => {
+  const plain = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped', diskGb: 10 });
+  const p = await resize(plain, { ram_mb: 65536 });
+  expect(p.status, JSON.stringify(p.body)).toBe(400);
+  expect(p.body).toMatchObject({ code: 'spec_over_tier_cap', field: 'ram_mb', cap: 32768 });
+  const id = await freshBox('stopped');
+  // enterprise: 32 GB per sandbox, so the plan refuses until the org's own cap is raised.
+  const r = await resize(id, { ram_mb: 65536 });
+  expect(r.status, JSON.stringify(r.body)).toBe(400);
+  expect(r.body).toMatchObject({ code: 'spec_over_tier_cap', cap: 32768 });
+  await setOrgOverride(ORG, { tier: 'enterprise', rootVolume: true, maxCpu: 16, maxRamMb: 65536 });
+  const ok = await resize(id, { cpu: 16, ram_mb: 65536 });
+  expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+  expect(ok.body).toMatchObject({ cpu: 16, ram_mb: 65536, applies_at: 'next_start' });
+  await setOrgOverride(ORG, { tier: 'enterprise', rootVolume: true });
+});

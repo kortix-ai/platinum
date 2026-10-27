@@ -1111,13 +1111,13 @@ def stream_firehose(ctx):
                 bad.append(f"{r['box']} stdin: sha mismatch or no exit ({r['stdin']}, {r.get('stdin_error')})")
             if (r["pty"] or {}).get("missing"):
                 bad.append(f"{r['box']} pty: {r['pty']['missing']}/{r['pty']['sent']} lines never echoed")
-        # Event-loop lag = /health latency above its own idle median: the network between the
-        # runner and the CP (35-60 ms bench -> dev) is not the CP's loop.
+        # Excess /health round-trip over idle includes changes in network, API and DB time.
+        # It is not an independent event-loop scheduling measurement.
         hp99 = (cp.get("health_ms") or {}).get("p99")
-        lag = round(hp99 - (idle.get("p50") or 0), 1) if hp99 is not None else None
-        notes["event_loop_lag_p99_ms"] = lag
-        if lag is not None and lag > 50:
-            bad.append(f"CP event-loop lag p99 {lag} ms during the firehose (/health p99 {hp99} vs idle p50 {idle.get('p50')}); want < 50 ms")
+        health_excess_ms = round(hp99 - (idle.get("p50") or 0), 1) if hp99 is not None else None
+        notes["health_excess_p99_ms"] = health_excess_ms
+        if health_excess_ms is not None and health_excess_ms > 50:
+            bad.append(f"CP /health excess p99 {health_excess_ms} ms during the firehose (/health p99 {hp99} vs idle p50 {idle.get('p50')}); want < 50 ms")
         rr = ratio(dur["latency"]["p99"], solo["latency"]["p99"], 10)
         if rr and rr > 1.5:
             bad.append(f"an unrelated org's GET p99 {dur['latency']['p99']} ms vs {solo['latency']['p99']} ms solo ({rr}x)")

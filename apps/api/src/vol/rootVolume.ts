@@ -18,7 +18,7 @@
 // org's volume limit, and is deleted once its sandbox is.
 
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
@@ -240,19 +240,68 @@ export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: T
  * volumes made for this sandbox to it.
  */
 export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string): Promise<void> {
+  // One lock order for every create: by volume id, each volume once.
+  const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
+  for (const id of ids) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
   for (const p of prepared) {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${p.vol.id}`}))`);
     const rows = await tx.execute(sql`
-      SELECT mount_path FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
-    `) as Array<{ mount_path: string }>;
+      SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
+    `) as Array<{ mount_path: string; exclusive: boolean }>;
     const hasRoot = rows.some((r) => r.mount_path === ROOT_MOUNT_PATH);
     if (hasRoot && rows.length > 1) {
       throw new VolConflict(409, 'root_volume_in_use', `volume ${p.vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     }
+    // An exclusive mount (the work volume) is its volume's only mount, too,
+    // and nothing may still be on its way to that volume's head.
+    if (rows.some((r) => r.exclusive === true) && rows.length > 1) {
+      throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
+    }
+    if (p.exclusive) {
+      const { assertNothingMovesHead } = await import('./mounts');
+      await assertNothingMovesHead(p.vol, tx);
+    }
     if (sandboxId && (p as PreparedRootMount).ownedRoot) {
       await tx.update(volumes).set({ attachedTo: sandboxId, mountPath: ROOT_MOUNT_PATH, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
+    } else if (sandboxId && p.exclusive && p.deleteWithSandbox) {
+      await tx.update(volumes).set({ attachedTo: sandboxId, deleteWithSandbox: true, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
+    } else if ((p.vol as { deleteWithSandbox?: boolean }).deleteWithSandbox !== false) {
+      // Only a volume some sandbox owned (or one read before the column):
+      // every other create pays no extra statement.
+      await releaseOwnership(tx, p.vol.id);
     }
   }
+}
+
+/**
+ * A mount that did not ask for the volume to go with its sandbox takes it
+ * out of any earlier sandbox's ownership (delete_with_sandbox): sandbox A
+ * owned it, A was deleted, and before the reaper ran the user mounted it in
+ * B. The reaper must not then delete what B mounts. Under the volume's
+ * rootvol lock, which the reaper takes too (service.ts deleteVolume).
+ * Root volumes (mount_path '/') keep their own rules.
+ */
+async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
+  await tx.update(volumes).set({ deleteWithSandbox: false, attachedTo: null, updatedAt: new Date() })
+    .where(and(eq(volumes.id, volumeId), eq(volumes.deleteWithSandbox, true)));
+}
+
+/**
+ * The attach of a mount to a running sandbox, inside its insert transaction,
+ * under the lock a create takes: refused while the volume has an exclusive
+ * mount (an exclusive mount is only ever made by a create), and the attach
+ * takes the volume out of any earlier sandbox's ownership. A volume some
+ * sandbox boots from keeps today's rules (prepareMounts; a pinned read-only
+ * mount of it is allowed).
+ */
+export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+  const rows = await tx.execute(sql`
+    SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1
+  `) as unknown[];
+  if (rows.length) {
+    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
+  }
+  if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
 }
 
 /** The root mount row of a sandbox, if it boots from a volume. */
@@ -339,11 +388,27 @@ async function askHostMountStatus(hostId: string, mountId: string, waitMs: numbe
  * row is parked; 'held': the host still holds it; 'unknown': no answer;
  * 'skipped': nothing to settle.
  */
-export async function settleStrandedRootMount(sandboxId: string, opts: {
-  now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null>;
-} = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
+export type SettleOpts = { now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null> };
+
+export async function settleStrandedRootMount(sandboxId: string, opts: SettleOpts = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
+  return settleStrandedMount(sandboxId, await sandboxRootMount(sandboxId), 'root-volume', opts);
+}
+
+/**
+ * The same for each exclusive mount of a stopped sandbox that still reads
+ * busy long after the stop: 'released' when any was released (the caller
+ * looks again), else 'held' when any is still held, else 'unknown'/'skipped'.
+ */
+export async function settleStrandedExclusiveMounts(sandboxId: string, opts: SettleOpts = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
+  const rows = await db.select().from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
+  const out = await Promise.all(rows.map((m: any) => settleStrandedMount(sandboxId, m, 'exclusive-mount', opts)));
+  for (const r of ['released', 'held', 'unknown'] as const) if (out.includes(r)) return r;
+  return 'skipped';
+}
+
+async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$inferSelect | null, what: string, opts: SettleOpts): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   const now = opts.now ?? Date.now();
-  const m = await sandboxRootMount(sandboxId);
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
   const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
@@ -354,7 +419,7 @@ export async function settleStrandedRootMount(sandboxId: string, opts: {
   try {
     st = await (opts.ask ?? ((h, id) => askHostMountStatus(h, id, opts.waitMs ?? 20_000)))(m.hostId, m.id);
   } catch (e: any) {
-    console.warn(`[root-volume] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
+    console.warn(`[${what}] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
   }
   if (!st) return 'unknown';
   const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
@@ -375,7 +440,7 @@ export async function settleStrandedRootMount(sandboxId: string, opts: {
     .where(same).returning({ id: volumeMounts.id });
   if (done.length === 0) return 'skipped'; // it moved meanwhile: the caller looks again
   notifyVol(mountKey(m.id));
-  console.warn(`[root-volume] ${sandboxId}: root mount ${m.id} released: ${lost}`);
+  console.warn(`[${what}] ${sandboxId}: mount ${m.id} released: ${lost}`);
   return 'released';
 }
 
@@ -412,13 +477,56 @@ export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string
 }
 
 /**
+ * Point each exclusive mount of a stopped root-volume sandbox at its volume's
+ * head on `hostId` (next generation), in the transaction that re-points the
+ * root disk and queues the boot. The same rules as the root disk
+ * (repointRootMount): never while the last session's writes are still
+ * draining on the old host, never next to a generation still attached.
+ * sandbox.create then opens it as written here (volMountsForCommand).
+ */
+export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: string): Promise<number> {
+  const pre = await tx.select({ id: volumeMounts.id, volumeId: volumeMounts.volumeId }).from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
+  // One lock order for every writer: volumes by id, then their mount rows.
+  pre.sort((a: { volumeId: string }, b: { volumeId: string }) => (a.volumeId < b.volumeId ? -1 : a.volumeId > b.volumeId ? 1 : 0));
+  for (const p of pre) {
+    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, p.volumeId)).limit(1).for('update');
+    const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, p.id)).limit(1).for('update');
+    if (!row || row.unmountedAt) continue;
+    const extra = { mount_id: row.id, mount_path: row.mountPath, host_id: row.hostId };
+    if (['mounted', 'unflushed', 'unmounting'].includes(row.state) && row.error?.startsWith('tree_too_large')) {
+      throw new VolConflict(409, 'exclusive_volume_unsaved',
+        `the last session's changes to ${row.mountPath} (${(Number(row.dirtyBytes ?? 0) / 1e9).toFixed(1)} GB) could not be saved yet; ` +
+        `they are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved`,
+        { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: row.error });
+    }
+    if (row.state === 'unflushed') {
+      throw new VolConflict(409, 'exclusive_volume_flushing', `the last session's writes to ${row.mountPath} are still being saved; retry shortly`, { ...extra, retry_after: 5 });
+    }
+    if (['mounted', 'pending', 'pulling', 'unmounting'].includes(row.state)) {
+      throw new VolConflict(409, 'exclusive_volume_busy', `the last session of this sandbox still holds ${row.mountPath}; retry shortly`, { ...extra, retry_after: 5 });
+    }
+    if (!vol || vol.deletedAt) throw new VolConflict(409, 'volume_deleted', `the volume mounted at ${row.mountPath} was deleted`, extra);
+    if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `the volume mounted at ${row.mountPath} has no head`);
+    await tx.update(volumeMounts).set({
+      state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: vol.headCommitId,
+      mountedCommitId: vol.headCommitId, subCurrentCommitId: null, error: null, updatedAt: new Date(),
+    }).where(eq(volumeMounts.id, row.id));
+  }
+  return pre.length;
+}
+
+/**
  * The volume restore of a root volume is only for a stopped sandbox: the
  * next start boots the restored head. While it runs the head belongs to it.
  */
 export async function assertRootRestorable(tx: Tx, volumeId: string): Promise<void> {
-  const [m] = await tx.select({ state: volumeMounts.state }).from(volumeMounts)
-    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.mountPath, ROOT_MOUNT_PATH), isNull(volumeMounts.unmountedAt))).limit(1);
+  const [m] = await tx.select({ state: volumeMounts.state, mountPath: volumeMounts.mountPath }).from(volumeMounts)
+    .where(and(eq(volumeMounts.volumeId, volumeId), or(eq(volumeMounts.mountPath, ROOT_MOUNT_PATH), eq(volumeMounts.exclusive, true)), isNull(volumeMounts.unmountedAt))).limit(1);
   if (m && (BUSY_MOUNT_STATES as readonly string[]).includes(m.state) && m.state !== 'parked') {
+    if (m.mountPath !== ROOT_MOUNT_PATH) {
+      throw new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a running sandbox; stop the sandbox, restore, then start it');
+    }
     throw new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a running sandbox; stop the sandbox, restore, then start it');
   }
 }
@@ -438,11 +546,38 @@ export async function forkRootVolume(sandboxId: string, author: Author): Promise
   return forkVolume(vol as VolumeRecord, head, `root-${newVolumeId().slice(-20).toLowerCase()}`, author, { root: true });
 }
 
+/**
+ * Copies of a source sandbox's exclusive mounts (the work volume) for a fork
+ * or clone of it: each a fork of the volume's head, mounted exclusively by
+ * the new sandbox and owned by it. Two boxes never write one work volume
+ * (docs/internal/ptxp-v2.md §4.5), so the copy never shares the source's. The
+ * caller commits a running source first. Each copy is marked
+ * delete_with_sandbox before any sandbox holds it: a create that fails leaves
+ * it to the reaper (reapRootVolumes, attached_to unset), like a root fork.
+ */
+export async function forkExclusiveMounts(sandboxId: string, author: Author): Promise<Array<{ mountPath: string; volume: VolumeRecord }>> {
+  const rows = await db.select().from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
+  const out: Array<{ mountPath: string; volume: VolumeRecord }> = [];
+  for (const m of rows) {
+    const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
+    if (!vol || vol.deletedAt) throw new VolConflict(409, 'volume_deleted', `the volume mounted at ${m.mountPath} was deleted`);
+    const head: CommitRecord | null = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+    if (!head) throw new VolConflict(503, 'unavailable', `the volume mounted at ${m.mountPath} has no head`);
+    const slug = (m.mountPath.split('/').filter(Boolean).pop() ?? 'vol').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+/, '').slice(0, 24) || 'vol';
+    const fork = await forkVolume(vol as VolumeRecord, head, `${slug}-${newVolumeId().slice(-20).toLowerCase()}`, author);
+    await db.update(volumes).set({ deleteWithSandbox: true, updatedAt: new Date() }).where(eq(volumes.id, fork.id));
+    out.push({ mountPath: m.mountPath, volume: fork });
+  }
+  return out;
+}
+
 // ── garbage collection ────────────────────────────────────────────────────
 
 /**
- * Root volumes that belong to a sandbox (attached_to, mount_path '/') whose
- * sandbox is gone, and ones a create made but never handed to a sandbox (the
+ * Volumes that belong to a sandbox (attached_to, and mount_path '/' for a
+ * root volume or delete_with_sandbox for an exclusive mount's) whose sandbox
+ * is gone, and ones a create or fork made but never handed to a sandbox (the
  * create failed after the volume was made). Deleted like a user delete: never
  * while a mount still holds them.
  */
@@ -450,7 +585,7 @@ export async function reapRootVolumes(): Promise<number> {
   const rows = await db.execute(sql`
     SELECT v.* FROM volumes v
       LEFT JOIN sandboxes s ON s.id = v.attached_to
-     WHERE v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path = '/'
+     WHERE v.driver = 'vold' AND v.deleted_at IS NULL AND (v.mount_path = '/' OR v.delete_with_sandbox)
        AND (s.deleted_at IS NOT NULL
             OR (v.attached_to IS NULL AND v.created_at < now() - interval '15 minutes'))
        AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)

@@ -404,10 +404,13 @@ def _continuity_evidence(cont):
     """Bounded numeric witnesses, never preview URLs, bodies or transport error text."""
     if not isinstance(cont, dict):
         return {}
-    result = {key: cont[key] for key in ("duration_s", "max_gap_ms", "max_gap_at", "ws_max_gap_ms")
+    result = {key: cont[key] for key in ("duration_s", "max_gap_ms", "max_gap_at", "ws_max_gap_ms", "ws_max_gap_at")
               if number(cont.get(key))}
     result.update({key: cont[key] for key in ("n", "n_echo", "http_errors", "ws_closes")
                    if discrete_count(cont.get(key))})
+    channel = cont.get("ws_max_gap_socket")
+    if discrete_count(channel) and channel < 4:
+        result["ws_max_gap_socket"] = channel
     for source, name in (("lat", "latency_ms"), ("ws_rtt", "websocket_rtt_ms")):
         values = cont.get(source)
         if isinstance(values, dict):

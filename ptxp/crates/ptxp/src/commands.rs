@@ -61,13 +61,19 @@ pub(crate) fn out_caps() -> ptxp_ui::Caps {
 
 /// The JSON a box is in every command's output (the TS CLI's keys).
 pub fn pub_box(b: &DevBox) -> Value {
-    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": b.disk_warning() })
+    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": disk_warning(b) })
 }
 
 /// `main: disk not saving since 00:43 UTC (14.6 GB unsaved): …`, one per box
-/// whose disk the API says is not being saved (`root_disk.warning`).
+/// whose disk the API says is not being saved (`root_disk.warning`), or
+/// whose last save is over a minute old with changes unsaved.
 pub fn disk_warnings(boxes: &[DevBox]) -> Vec<String> {
-    boxes.iter().filter_map(|b| b.disk_warning().map(|w| format!("{}: {w}", b.name))).collect()
+    boxes.iter().filter_map(|b| disk_warning(b).map(|w| format!("{}: {w}", b.name))).collect()
+}
+
+/// The server's warning, else the client's RPO watch ([`DevBox::save_behind`]).
+fn disk_warning(b: &DevBox) -> Option<String> {
+    b.disk_warning().or_else(|| b.save_behind())
 }
 
 /// Prints [`disk_warnings`]: never quieted, a disk that is not saving loses work.
@@ -115,9 +121,31 @@ fn forwarded(name: &str) -> Vec<u16> {
 }
 
 /// `home  home-x at /home/dev, shared by every box · hook on · link on`.
-/// `disk  main2  80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full`.
+/// `disk  main2  80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full · cleaned 12 finished worktrees, 9.6 GB, 2 h ago`.
 fn disk_lines(list: &[DevBox]) -> Vec<String> {
-    list.iter().filter_map(|b| Some(format!("disk  {}  {}", b.name, b.root_disk.as_ref()?.size_line()?))).collect()
+    let now = ptxp_api::root_disk::now_secs();
+    list.iter().filter_map(|b| disk_line(b, crate::cleanup::record_for(&b.name).and_then(|r| r.line(now)))).collect()
+}
+
+/// A box in `ptxp status -o json`: [`pub_box`] and what it last cleaned by itself.
+fn status_box(b: &DevBox) -> Value {
+    let mut v = pub_box(b);
+    if let Some(p) = crate::cleanup::record_for(&b.name).and_then(|r| r.last) {
+        v["cleaned"] = json!(p);
+    }
+    v
+}
+
+/// One box's disk line: its size, what it last cleaned by itself, and the
+/// one thing to do when it is still nearly full.
+fn disk_line(b: &DevBox, cleaned: Option<String>) -> Option<String> {
+    let d = b.root_disk.as_ref();
+    let mut parts: Vec<String> = d.and_then(|d| d.size_line()).into_iter().collect();
+    parts.extend(cleaned);
+    if let Some(p) = d.and_then(|d| d.used_pct).filter(|p| *p >= crate::cleanup::AUTOGROW_AT_PCT) {
+        parts.push(format!("{p}% used: `ptxp doctor {} --fix` cleans it now", b.name));
+    }
+    (!parts.is_empty()).then(|| format!("disk  {}  {}", b.name, parts.join(" · ")))
 }
 
 fn status_footer(list: &[DevBox]) -> String {
@@ -151,7 +179,7 @@ fn kinds(v: &[String]) -> anyhow::Result<Vec<KindId>> {
         .collect()
 }
 
-fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
+pub(crate) fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
     if silent(g) {
         return;
     }
@@ -162,7 +190,7 @@ fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Dura
     let _ = ptxp_ui::eprintln_above(&s.render(ptxp_ui::caps(), 20));
 }
 
-fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
+pub(crate) fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
     if g.no_input || !ptxp_ui::prompt::possible() {
         return Err(CliError::new(format!("{q} (needs an answer)")).hint("pass --yes").code(2).into());
     }
@@ -498,7 +526,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
 
 async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
     match cmd {
-        Command::Status { wide } => status(g, wide).await,
+        Command::Status { wide, all } => status(g, wide, all).await,
+        Command::Rename { from, to } => crate::handles::rename(g, &from, &to).await,
+        Command::Retire { name, yes } => crate::handles::retire(g, &name, yes).await,
+        Command::Repoint { name, to, yes } => crate::handles::repoint(g, &name, &to, yes).await,
+        Command::Cleanup(a) => crate::cleanup::run(g, a).await,
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
@@ -635,6 +667,10 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
                 tokio::spawn(crate::skill_box::keep_home_current(home));
             }
             tokio::spawn(crate::context::keep_awake());
+            // The box keeps its own disk clean: no command, no question.
+            if crate::autopilot::on_box() {
+                tokio::spawn(crate::cleanup::keep_clean());
+            }
             ptxp_link::agent::run_full(Some(crate::context::opts()), ptxp_metrics::api::api_recorder()).await?;
             Ok(0)
         }
@@ -652,7 +688,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         upgrade_here();
     }
     if !interactive {
-        return status(g, false).await;
+        return status(g, false, false).await;
     }
     let c = match ctx(g) {
         Ok(c) => c,
@@ -934,10 +970,10 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
 
 // ── boxes ────────────────────────────────────────────────────────────────────
 
-async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
+async fn status(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     // The cached list at once; the live one replaces it (DESIGN.md "Performance").
-    let cached = cache::all();
+    let cached = if all { cache::all() } else { boxes::offered(cache::all()) };
     let live_tty = g.output == Output::Table && ptxp_term::raw::is_tty(1) && !cached.is_empty();
     let mut drawn = 0;
     if live_tty {
@@ -948,7 +984,7 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
         out(&t)?;
     }
     let tk = Ui::new(silent(g) || g.output == Output::Json, false, None).task("refreshing");
-    let list = boxes::list(&c).await;
+    let list = if all { boxes::list_all(&c).await } else { boxes::list(&c).await };
     tk.clear();
     let list = list?;
     if g.output == Output::Json {
@@ -958,7 +994,7 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
             ptxp_term::hook::HookState::Absent => "absent",
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
-        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(pub_box).collect::<Vec<_>>(), "work": work }))?;
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(status_box).collect::<Vec<_>>(), "work": work }))?;
         return Ok(0);
     }
     if drawn > 0 {
@@ -1145,9 +1181,16 @@ async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts)
     let to = match target {
         Some(newwin::Target::New) => {
             let ui = Ui::new(false, false, None);
-            let made = newwin::create(c, &ui, Some(&here.name), None).await;
+            let made = newwin::create(c, &ui, Some(&here.name), None, newwin::NewOpts::default()).await;
             ui.finish();
-            made?.b
+            match made {
+                Ok(m) => m.b,
+                // The window still opens: on the box it was opened for.
+                Err(e) => {
+                    ptxp_ui::warn(&format!("no new box ({}): this window opens on {}", short(&e), here.name));
+                    here
+                }
+            }
         }
         Some(newwin::Target::Box(name)) => boxes::must(c, Some(&name)).await?,
         _ => here,
@@ -1267,8 +1310,14 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
     let r = async {
         let src = boxes::wake(&c, src).await?;
         tk.set("saving the disk and forking");
+        let at = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
         let b = machine::fork_box(&c, &src, to).await?;
-        setup::setup_box(&c, &b, &tk).await?;
+        setup::setup_or_remove(&c, &b, &tk).await?;
+        if boxes::work_for_create(&c).await.volume().is_none() {
+            if let Some(text) = newwin::work_origin_text(newwin::Origin::Fork, &src.name, &at, None, false) {
+                let _ = ptxp_api::exec::exec(&c, &b, &newwin::work_origin_script(&b.name, &text), Duration::from_secs(20)).await;
+            }
+        }
         anyhow::Ok(b)
     }
     .await;
@@ -1294,7 +1343,7 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
 async fn new_cmd(g: &Global, a: NewArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
-    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref()).await;
+    let r = newwin::create(&c, &ui, a.from.as_deref(), a.name.as_deref(), newwin::NewOpts { saved: a.saved }).await;
     ui.finish();
     let made = r?;
     let attach_now = !a.no_attach && g.output != Output::Json && ptxp_term::raw::is_tty(0) && ptxp_term::raw::is_tty(1);
@@ -1338,9 +1387,17 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
     let ui = Ui::new(silent(g), false, None);
     let t0 = Instant::now();
     let have: Vec<String> = boxes::list(&c).await?.into_iter().map(|b| b.name).collect();
-    // The source: the box named (its live disk, committed once for every
-    // copy), else your saved machine, else main's live disk.
-    let saved = if from.is_none() { machine::read(&c).await?.filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
+    // The source (newwin::extra_from_saved): with a shared /work your saved
+    // machine; else the box named, or the default box, as it is now (its
+    // live disk, committed once for every copy). A save is days old while
+    // /work is per box: its repositories would be stale.
+    let saved = if from.is_none() {
+        let (m, work) = tokio::join!(machine::read(&c), boxes::work_for_create(&c));
+        let m = m?.filter(|m| m.versions.iter().any(|v| v.current));
+        m.filter(|_| newwin::extra_from_saved(false, work.volume().is_some(), true))
+    } else {
+        None
+    };
     // The guard's billing reads start as soon as the size is known: they run
     // while the source disk is saved, and a slow one never holds the create.
     let fresh = |base: &str| (1..=n).filter(|i| !have.contains(&format!("{base}-{i}"))).count();
@@ -1420,7 +1477,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
             let r = async {
                 let b = machine::boot_from(c, vol, at, &name, size, home, "scale").await?;
                 tk.set("setting up");
-                setup::setup_box(c, &b, &tk).await?;
+                setup::setup_or_remove(c, &b, &tk).await?;
                 anyhow::Ok(b)
             }
             .await;
@@ -2676,6 +2733,25 @@ mod tests {
         let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap();
         assert!(o.status.success());
         assert!(sc.contains("ptxp hold tab-a1 --spawn --dir '\\''/work/x'\\''"), "{sc}");
+    }
+
+    #[test]
+    fn the_disk_line_says_what_the_box_cleaned_and_what_to_do_when_full() {
+        use serde_json::json;
+        let b = |pct: u32| {
+            DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running","root_disk":{"volume_id":"v","mount_id":"m","state":"mounted",
+                "size_gb": 500, "max_gb": 500, "autogrow_max_gb": 500, "used_pct": pct, "free_bytes": 40_000_000_000u64}}))
+            .unwrap()
+        };
+        let cleaned = Some("cleaned 12 finished worktrees, 9.6 GB, 2 h ago".to_string());
+        assert_eq!(super::disk_line(&b(60), cleaned.clone()).unwrap(), "disk  main  500 GB, 40.0 GB free · at its largest size · cleaned 12 finished worktrees, 9.6 GB, 2 h ago");
+        assert_eq!(
+            super::disk_line(&b(93), None).unwrap(),
+            "disk  main  500 GB, 40.0 GB free · at its largest size · 93% used: `ptxp doctor main --fix` cleans it now"
+        );
+        let old = DevBox::from_sandbox(&json!({"id":"sbx_2","name":"box-old","state":"running"})).unwrap();
+        assert_eq!(super::disk_line(&old, None), None, "an older API and nothing cleaned: no line");
+        assert_eq!(super::disk_line(&old, cleaned).unwrap(), "disk  old  cleaned 12 finished worktrees, 9.6 GB, 2 h ago");
     }
 
     #[test]

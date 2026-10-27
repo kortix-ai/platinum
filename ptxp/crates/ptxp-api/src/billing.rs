@@ -92,7 +92,10 @@ pub fn cap_from_quota(v: &Value) -> Option<super::spec::Size> {
 
 fn size_of(l: &Value) -> Option<super::spec::Size> {
     let n = |k: &str| l.get(k).and_then(|x| x.as_u64()).filter(|x| *x > 0);
-    Some(super::spec::Size { cpu: n("maxCpu")? as u32, ram_mb: n("maxRamMb")? as u32, disk_gb: n("maxDiskGb").unwrap_or(super::spec::DEFAULT_SIZE.disk_gb as u64) as u32 })
+    // A box's disk is a root volume: its cap is maxRootDiskGb (an API from
+    // before it: the plain per-sandbox disk cap).
+    let disk = n("maxRootDiskGb").or_else(|| n("maxDiskGb")).unwrap_or(super::spec::DEFAULT_SIZE.disk_gb as u64);
+    Some(super::spec::Size { cpu: n("maxCpu")? as u32, ram_mb: n("maxRamMb")? as u32, disk_gb: disk as u32 })
 }
 
 /// The rates in a `/v1/billing/usage` answer.

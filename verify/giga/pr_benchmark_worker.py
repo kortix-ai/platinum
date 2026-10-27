@@ -380,7 +380,7 @@ class NativeBackend:
         snapshot = observed.get("runtime") or {}
         source = observed.get("source") or {}
         signature = self.identity.signature(snapshot)
-        if snapshot.get("control_plane_version") != "git:" + expected_sha:
+        if not self.identity.names_source(snapshot.get("control_plane_version"), expected_sha):
             raise Blocked("candidate_source_mismatch")
         if not signature or observed.get("runtime_identity") != signature:
             raise Blocked("runtime_identity_unavailable")
@@ -506,7 +506,7 @@ class NativeBackend:
             signature, reason = self.identity.bound_signature(source, *window)
             proof = source.get("product_observation") or {}
             if (signature != expected_runtime or reason
-                    or any((proof.get(key) or {}).get("control_plane_version") != "git:" + expected_sha
+                    or any(not self.identity.names_source((proof.get(key) or {}).get("control_plane_version"), expected_sha)
                            for key in ("before", "after"))
                     or source.get("source_sha256", "").removeprefix("sha256:") != self.config["source_sha256"]
                     or any(not isinstance(source.get(key), str) or not HASH.fullmatch(source[key])
@@ -535,8 +535,9 @@ class NativeBackend:
         signature, reason = self.identity.bound_signature(source, *window)
         before = ((source.get("product_observation") or {}).get("before") or {})
         after = ((source.get("product_observation") or {}).get("after") or {})
-        if (signature != expected_runtime or reason or before.get("control_plane_version") != "git:" + expected_sha
-                or after.get("control_plane_version") != "git:" + expected_sha or spec != entry["spec"]
+        if (signature != expected_runtime or reason
+                or not self.identity.names_source(before.get("control_plane_version"), expected_sha)
+                or not self.identity.names_source(after.get("control_plane_version"), expected_sha) or spec != entry["spec"]
                 or not isinstance(artifacts.get("spec.json"), dict)):
             summary["verdict_reasons"].append({"outcome": "INVALID", "code": "job_source_unbound",
                                                "scope": "run", "detail": "native source/runtime/spec association is unproven"})

@@ -34,6 +34,9 @@ type epochRec struct {
 	State    string `json:"state"`
 	CommitID string `json:"commitId,omitempty"`
 	Crash    bool   `json:"crash,omitempty"`
+	// FirstWrite (unix ns) is the epoch's first write, recorded when it is
+	// frozen: the age of the oldest unsaved write survives a restart.
+	FirstWrite int64 `json:"firstWrite,omitempty"`
 }
 
 // mountState is state.json, written durably on every transition.
@@ -130,6 +133,12 @@ type MountStats struct {
 	Flushes       int64     `json:"flushes"`
 	ColdReads     int64     `json:"coldReads"`
 	Device        Device    `json:"device"`
+	// UnsavedSince: the oldest write not yet in a commit (zero: none).
+	UnsavedSince time.Time `json:"unsavedSince,omitempty"`
+	// ReportSave: the policy puts this mount in the heartbeat's volSave.
+	ReportSave bool `json:"reportSave,omitempty"`
+	// Backpressure: writes are being slowed (Policy.BackpressureS/Bytes).
+	Backpressure bool `json:"backpressure,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -236,6 +245,16 @@ type Mount struct {
 	// stranded: closed while tooLarge, its writes kept and retried; the
 	// alert for it went out.
 	stranded atomic.Bool
+	// noAsync: the control plane refused a commit without its index
+	// (index_required); this mount indexes inline from then on.
+	noAsync atomic.Bool
+	// bp: the mount is past its RPO backpressure limits (backpressure.go);
+	// writes are slowed until a commit lands.
+	bp    atomic.Bool
+	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
+	bpMu  sync.Mutex  // one write at a time under backpressure
+	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
+	rpoAlert atomic.Int64
 	// dropped is the warning of a close that dropped unsaveable changes. No
 	// path drops them any more; kept for the close answer's wire shape.
 	dropped atomic.Pointer[string]
@@ -345,9 +364,14 @@ func (m *Mount) Stats() MountStats {
 	for _, e := range ls.frozen {
 		dirty += e.bm.setUnits.Load() * UnitSize
 	}
+	var unsaved time.Time
+	if dirty > 0 {
+		unsaved = m.UnsavedSince() // before stMu: it may take it
+	}
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
 	s := MountStats{
+		UnsavedSince: unsaved, ReportSave: m.st.Policy.ReportSave, Backpressure: m.bp.Load(),
 		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
 		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
 		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
@@ -420,6 +444,8 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		return int32(r.Len)
 	case ublk.OpWrite:
 		m.writes.Add(1)
+		// Outside the write lock, so an epoch switch never waits on it.
+		m.throttle(ctx)
 		if err := m.writeAt(ctx, r.Buf, r.Off); err != nil {
 			m.ioErr("write", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
@@ -455,6 +481,7 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		}
 		return 0
 	case ublk.OpDiscard, ublk.OpWriteZeroes:
+		m.throttle(ctx)
 		if err := m.zeroRange(ctx, r.Off, int64(r.Len)); err != nil {
 			m.ioErr("discard", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
@@ -529,6 +556,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
+	m.noteWrite(a)
 	end := off + int64(len(p))
 	u0, u1 := off/UnitSize, (end+UnitSize-1)/UnitSize
 	fast := true
@@ -621,6 +649,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
+	m.noteWrite(a)
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
 	off, n := u0*UnitSize, (u1-u0)*UnitSize
@@ -673,6 +702,7 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 			m.st.Epochs[i].State = epFrozen
 			m.st.Epochs[i].CommitID = frozen.commitID
 			m.st.Epochs[i].Crash = crash
+			m.st.Epochs[i].FirstWrite = frozen.firstWrite.Load()
 		}
 	}
 	m.st.Epochs = append(m.st.Epochs, epochRec{E: next, State: epActive})

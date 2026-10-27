@@ -7,8 +7,8 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts, volumeNodeReplicas } from '../db/schema';
-import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict } from './commits';
+import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 
@@ -36,10 +36,12 @@ const fencedReply = (why: string, what = 'root disk'): HostReply => ({ status: 4
  */
 async function denyMount(hostId: string, volumeId: string, mountId: string | null | undefined, msg: string): Promise<HostReply> {
   if (mountId) {
-    const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId }).from(volumeMounts)
+    const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId, exclusive: volumeMounts.exclusive }).from(volumeMounts)
       .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
     if (m && m.hostId !== hostId) {
-      return m.mountPath === '/' ? fencedReply('the sandbox was started on another host') : fencedReply('the sandbox moved to another host', 'mount');
+      if (m.mountPath === '/') return fencedReply('the sandbox was started on another host');
+      if (m.exclusive) return fencedReply('the sandbox was started on another host', 'exclusive mount');
+      return fencedReply('the sandbox moved to another host', 'mount');
     }
   }
   return deny(msg);
@@ -60,7 +62,10 @@ const IntentBody = z.object({
 });
 const CommitBody = IntentBody.extend({
   intentId: z.string().max(64).nullish(), subPath: z.string().max(4096).optional(),
-  imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
+  // indexSha '' with indexPending: the commit comes without its file index
+  // (ptxp-v2 P1, policy.asyncIndex); the host reports it later (hostCommitIndexed).
+  imageSha: sha, indexSha: sha.or(z.literal('')), sizeBytes: z.number().int().nonnegative(),
+  indexPending: z.boolean().optional(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   stats: z.record(z.unknown()).default({}),
   // Inline metadata (hosts with vol_v >= VOL_V_INLINE_META): raw bodies,
@@ -117,9 +122,9 @@ async function authority(hostId: string, volumeId: string, mountId: string | nul
       .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
     if (!row) return null;
     const owner = row.m.hostId === hostId;
-    // A root disk has no departing writer: the host the sandbox left is fenced
-    // (commits.ts assertRootWriter), never let through.
-    const leftHost = !owner && row.m.mountPath !== '/' && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
+    // A root disk or an exclusive mount has no departing writer: the host the
+    // sandbox left is fenced (commits.ts assertRootWriter), never let through.
+    const leftHost = !owner && row.m.mountPath !== '/' && !row.m.exclusive && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
     return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
   }
   const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -281,8 +286,9 @@ export async function hostBeginIntent(hostId: string, raw: unknown): Promise<Hos
     // A deleted volume takes no commit, and an open intent on it would hold
     // back the org's block sweep for as long as the host keeps retrying.
     if (!vol || vol.deletedAt) return { status: 404, body: { error: 'volume was deleted', code: 'volume_not_found' } };
-    if (auth.kind === 'mount' && auth.mount.mountPath === '/' && (b.generation == null || Number(b.generation) !== Number(auth.mount.generation))) {
-      return { status: 409, body: { error: `this root disk generation is no longer the writer: generation ${b.generation ?? 'unknown'} is not ${auth.mount.generation}`, code: 'mount_fenced' } };
+    if (auth.kind === 'mount' && (auth.mount.mountPath === '/' || auth.mount.exclusive) && (b.generation == null || Number(b.generation) !== Number(auth.mount.generation))) {
+      const what = auth.mount.mountPath === '/' ? 'root disk' : 'exclusive mount';
+      return { status: 409, body: { error: `this ${what} generation is no longer the writer: generation ${b.generation ?? 'unknown'} is not ${auth.mount.generation}`, code: 'mount_fenced' } };
     }
     const r = await beginIntent({ volumeId: b.volumeId, orgId: vol!.orgId, hostId, mountId: b.mountId ?? null, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null });
     return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });
@@ -300,16 +306,26 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
 export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = CommitBody.parse(raw);
+    // An empty indexSha is only ever "the index follows", and only from a
+    // sandbox's mount: the gateway and node replicas always index (merges
+    // read it). submitCommit then holds it to the single writer's fast-forward.
+    const noIndex = b.indexSha === '';
+    if (noIndex && (!b.indexPending || !b.mountId || isReplicaId(b.mountId))) {
+      return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
+    }
     if (isReplicaId(b.mountId)) return await replicaSubmitCommit(hostId, b);
     const auth = await authority(hostId, b.volumeId, b.mountId);
     if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
     const subPath = auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? '');
+    if (noIndex && auth.kind !== 'mount') {
+      return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
+    }
     const meta = verifyInlineMeta(b.meta, b);
     const r = await submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
-      imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
+      imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
       authorKind: auth.kind === 'mount' ? 'sandbox' : 'system', authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
@@ -366,6 +382,89 @@ export async function hostMetaFlushed(hostId: string, commitId: string): Promise
     }
     return ok({ flushed: await hostReportedMetaFlushed({ id: commit.id, volumeId: commit.volumeId, orgId: commit.orgId }) });
   } catch (e) { return fail(e); }
+}
+
+const IndexBody = z.object({
+  volumeId: z.string().min(1).max(64), indexSha: sha,
+  logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
+  changedPaths: z.number().int().nonnegative().default(0), deletedPaths: z.number().int().nonnegative().default(0),
+});
+
+/**
+ * POST /vol/commits/:id/index (ptxp-v2 P1): the file index of a commit
+ * accepted without one is in S3 (index.bin and its pages). Only the host
+ * that wrote the commit reports it, once: the row takes the sha while it is
+ * still NULL, and commit.json is written again. 409 index_settled when it
+ * already has one (the host drops its job).
+ */
+export async function hostCommitIndexed(hostId: string, commitId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = IndexBody.parse(raw);
+    const commit = await commitById(commitId);
+    if (!commit || commit.volumeId !== b.volumeId) return { status: 404, body: { error: 'commit not found', code: 'commit_not_found' } };
+    // The writing host, or any host on the volume's object store: the
+    // writer may have lost the mount (a stop, a move) before its index
+    // landed, and the reconciler has another host build it (volume.index).
+    // The row only takes a sha while it has none, and the sha must name an
+    // index.bin in the commit's directory for any reader to load it.
+    const [[h], [v]] = await Promise.all([
+      db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1),
+      db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, commit.volumeId)).limit(1),
+    ]);
+    if (!h || !v?.fp || h.fp !== v.fp) {
+      const { ok: allowed } = await commitAuthority(hostId, commitId);
+      if (!allowed) return deny('this host is not on the volume\'s object store');
+    }
+    if (commit.indexSha != null) {
+      return commit.indexSha === b.indexSha ? ok({ indexed: true }) : { status: 409, body: { error: 'the commit already has an index', code: 'index_settled' } };
+    }
+    const stats = { ...(commit.stats as Record<string, unknown> ?? {}), changed_paths: b.changedPaths, deleted_paths: b.deletedPaths, index_late: true };
+    const [row] = await db.update(volumeCommits).set({ indexSha: b.indexSha, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats })
+      .where(and(eq(volumeCommits.id, commitId), isNull(volumeCommits.indexSha))).returning();
+    if (!row) return ok({ indexed: true }); // a concurrent report took it
+    // The head's usage follows its newest indexed commit.
+    await db.update(volumes).set({ logicalBytes: b.logicalBytes, fileCount: b.fileCount })
+      .where(and(eq(volumes.id, row.volumeId), eq(volumes.headCommitId, row.id)));
+    void writeCommitJson(row);
+    return ok({ indexed: true });
+  } catch (e) { return fail(e); }
+}
+
+/**
+ * The heartbeat's volSave (ptxp-v2 P1, the work RPO): each single-writer
+ * mount's dirty bytes and the age of its oldest unsaved write, written onto
+ * the mount row while this host holds that generation. A mount the host
+ * lists with no unsavedSince has every write saved.
+ */
+export async function hostVolSave(hostId: string, raw: unknown[]): Promise<number> {
+  const rows: Array<{ id: string; gen: number; dirty: number; since: string | null; last: string | null; bp: boolean }> = [];
+  for (const e of raw) {
+    if (rows.length >= 1024) break;
+    if (!e || typeof e !== 'object') continue;
+    const r = e as Record<string, unknown>;
+    if (typeof r.mountId !== 'string' || r.mountId.length > 64) continue;
+    const gen = typeof r.generation === 'number' && Number.isInteger(r.generation) && r.generation > 0 ? r.generation : null;
+    if (gen == null) continue;
+    const ts = (v: unknown) => (typeof v === 'string' && v.length <= 64 && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : null);
+    rows.push({ id: r.mountId, gen, dirty: typeof r.dirtyBytes === 'number' && r.dirtyBytes >= 0 ? Math.floor(r.dirtyBytes) : 0,
+      since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true });
+  }
+  // A single-writer mount this host no longer lists (closed, moved, or the
+  // flag turned off) has no unsaved age to show: never a stale one.
+  const listed = rows.map((r) => r.id);
+  await db.execute(sql`
+    UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
+     WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
+       AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+  if (!rows.length) return 0;
+  const res = await db.execute(sql`
+    UPDATE volume_mounts m SET
+      dirty_bytes = x.dirty, unsaved_since = x.since, backpressure = x.bp,
+      last_commit_at = GREATEST(m.last_commit_at, x.last)
+    FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+      AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)
+    WHERE m.id = x.id AND m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL`);
+  return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
 }
 
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
@@ -800,6 +899,10 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         return;
       case 'volume.prewarm':
         // Advisory (vol/prewarm.ts): the result stays on the command row.
+        return;
+      case 'volume.index':
+        // The index lands through POST vol/commits/:id/index; a failure is
+        // retried by the reconciler (vol/lateIndex.ts).
         return;
       case 'volume.gateway.mkempty':
         if (body.status === 'done' && r.imageSha && r.indexSha && Number(p.sizeGiB) > 0) {

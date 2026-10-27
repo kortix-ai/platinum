@@ -267,6 +267,14 @@ async fn is_machine_id(ctx: &Ctx, root: &str, name: &str) -> bool {
     }
 }
 
+/// `b`'s root volume and a commit of it as it is now (running: flushed
+/// first), for boxes copied from it: fork-at-now.
+pub async fn now_of(ctx: &Ctx, b: &DevBox) -> anyhow::Result<(String, String)> {
+    let root = root_volume(ctx, b).await?.ok_or_else(|| CliError::new(format!("{} has no root volume to copy", b.name)))?;
+    let at = commit_head(ctx, volume_segment(&root)?, b).await?;
+    Ok((root, at))
+}
+
 /// The machine volume's head with every live writer flushed: a commit when
 /// its box runs, the head as it is when the box is stopped.
 async fn commit_head(ctx: &Ctx, seg: &str, b: &DevBox) -> anyhow::Result<String> {

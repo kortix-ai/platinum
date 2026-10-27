@@ -123,8 +123,9 @@ class EvictionAcknowledgementTests(unittest.TestCase):
                 self.copies.append(copy)
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, snap_refs_uploaded_at TEXT)")
-        self.db.executemany("INSERT INTO sandboxes VALUES (?, ?, ?)", [
+        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, snap_refs_uploaded_at TEXT, "
+                        "snap_capture_token TEXT, snap_refs_capture_token TEXT)")
+        self.db.executemany("INSERT INTO sandboxes VALUES (?, ?, ?, NULL, NULL)", [
             (sid, "2026-10-27T01:00:00Z", "2026-10-27T01:00:01Z") for sid in self.sids])
         self.ctx = SimpleNamespace(
             t=core.Target(name="offline", api="https://unit.invalid", key="unused"), note=lambda message: None)
@@ -188,6 +189,24 @@ class EvictionAcknowledgementTests(unittest.TestCase):
         with self.assertRaises(core.Skip):
             self.evict(db_access=False)
         self.assert_local_copies_untouched()
+
+    def restamp(self, capture, refs):
+        """sbx_d's stop was restamped after its refs landed (the #2030 resume-burst boxes)."""
+        self.db.execute("UPDATE sandboxes SET stopped_at = '2026-10-27T01:15:00Z', snap_capture_token = ?, "
+                        "snap_refs_capture_token = ? WHERE id = 'sbx_d'", (capture, refs))
+
+    def test_restamped_stop_whose_refs_carry_its_capture_token_is_acknowledged(self):
+        self.restamp("cmd_stop1", "cmd_stop1")
+        self.evict()
+        self.assertEqual([p.exists() for p in self.copies], [False] * len(self.copies))
+
+    def test_refs_from_before_the_guest_ran_again_cannot_authorize_eviction(self):
+        for capture, refs in (("ran:cmd_stop1", "cmd_stop1"), ("cmd_stop2", "cmd_stop1"), (None, None)):
+            with self.subTest(capture=capture, refs=refs):
+                self.restamp(capture, refs)
+                with self.assertRaises(core.Skip):
+                    self.evict()
+                self.assert_local_copies_untouched()
 
     def test_every_fresh_row_authorizes_actual_snapshot_cache_eviction(self):
         self.evict()
@@ -296,6 +315,58 @@ class PoolReplacementTests(unittest.TestCase):
                 self.assertFalse(old.busy)
                 delete.assert_not_called()
                 self.assertEqual(pool.boxes, [old])
+
+
+class PoolDeleteVisibilityTests(unittest.TestCase):
+    """mixed-arrivals-read-file in the #1977 cohort failed on two `get: HTTP 404`: op_get had picked a
+    box that a concurrent recreate was deleting, because the pool marked it deleted only after the
+    DELETE returned."""
+
+    def pool(self, org):
+        ctx = SimpleNamespace(run_id="offline", t=SimpleNamespace(meta={}))
+        pool = lm.Pool(ctx, [org], remote_fraction=0, watch_snaps=False)
+        box = lm.Box("sbx_old", org)
+        pool.boxes = [box]
+        org.sandboxes = [box.sid]
+        return pool, box
+
+    def test_box_is_hidden_from_get_and_checkout_before_its_delete_is_sent(self):
+        seen = []
+        org = SimpleNamespace()
+        pool, box = self.pool(org)
+
+        def req(method, path, **_):
+            seen.append((method, pool.any_box(), pool.checkout("running")))
+            return 204, None, None
+
+        org.req = req
+        pool.delete(box)
+        self.assertEqual(seen, [("DELETE", None, None)])
+        self.assertEqual(pool.boxes, [])
+        self.assertEqual(box.state, "deleted")
+
+    def test_get_404_racing_the_pools_own_delete_is_harness_not_platform(self):
+        org = SimpleNamespace()
+        pool, box = self.pool(org)
+
+        def req(method, path, **_):
+            box.state = "deleting"      # the recreate's DELETE lands while this GET is in flight
+            return 404, {"error": "not found"}, None
+
+        org.req = req
+        row = lm.op_get(pool, 0, 0)
+        self.assertTrue(row["harness"])
+        self.assertFalse(row["ok"])
+        self.assertEqual(lm.finish_rows([{**row, "end": 1, "ms": 1, "service_ms": 1}])[0], [])
+
+    def test_get_404_for_a_box_the_pool_never_deleted_stays_a_platform_failure(self):
+        for state in ("running", "stopped"):
+            with self.subTest(state=state):
+                org = SimpleNamespace(req=lambda method, path, **_: (404, {"error": "not found"}, None))
+                pool, box = self.pool(org)
+                box.state = state
+                row = lm.op_get(pool, 0, 0)
+                self.assertEqual(row, {"op": "get", "code": 404, "ok": False})
 
 
 class TenantFloodDistributionTests(unittest.TestCase):
