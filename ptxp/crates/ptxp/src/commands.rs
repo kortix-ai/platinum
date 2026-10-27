@@ -1361,9 +1361,17 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
     let ui = Ui::new(silent(g), false, None);
     let t0 = Instant::now();
     let have: Vec<String> = boxes::list(&c).await?.into_iter().map(|b| b.name).collect();
-    // The source: the box named (its live disk, committed once for every
-    // copy), else your saved machine, else main's live disk.
-    let saved = if from.is_none() { machine::read(&c).await?.filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
+    // The source (newwin::extra_from_saved): with a shared /work your saved
+    // machine; else the box named, or the default box, as it is now (its
+    // live disk, committed once for every copy). A save is days old while
+    // /work is per box: its repositories would be stale.
+    let saved = if from.is_none() {
+        let (m, work) = tokio::join!(machine::read(&c), boxes::work_for_create(&c));
+        let m = m?.filter(|m| m.versions.iter().any(|v| v.current));
+        m.filter(|_| newwin::extra_from_saved(false, work.volume().is_some(), true))
+    } else {
+        None
+    };
     // The guard's billing reads start as soon as the size is known: they run
     // while the source disk is saved, and a slow one never holds the create.
     let fresh = |base: &str| (1..=n).filter(|i| !have.contains(&format!("{base}-{i}"))).count();

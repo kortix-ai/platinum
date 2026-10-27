@@ -644,11 +644,28 @@ where
     if declined {
         return Ok(Granted { plan, boxes: vec![], declined });
     }
-    let machine = if plan.take.iter().any(|t| t.how == How::Created) { crate::machine::read(ctx).await.ok().flatten().filter(|m| m.versions.iter().any(|v| v.current)) } else { None };
+    // Where created boxes come from (crate::newwin::extra_from_saved): the
+    // saved machine with a shared /work, else the asking box as it is now
+    // (one commit for every copy), so an agent's box has the same work.
+    let source: Option<anyhow::Result<(String, String)>> = if plan.take.iter().any(|t| t.how == How::Created) {
+        let (m, work) = tokio::join!(crate::machine::read(ctx), boxes::work_for_create(ctx));
+        let saved = m.ok().flatten().filter(|m| m.versions.iter().any(|v| v.current));
+        Some(match saved {
+            Some(m) if crate::newwin::extra_from_saved(false, work.volume().is_some(), true) => Ok((m.volume, crate::machine::REF.to_string())),
+            _ => async {
+                let src = boxes::must(ctx, Some(asker)).await?;
+                crate::machine::now_of(ctx, &src).await
+            }
+            .await,
+        })
+    } else {
+        None
+    };
+    let source = source.map(|r| r.map_err(|e| crate::ui::short(&e)));
     let home = spec::home_volume();
     let out: Vec<Value> = futures_util::stream::iter(plan.take.clone())
         .map(|t| {
-            let (machine, home, views) = (machine.clone(), home.clone(), &views);
+            let (source, home, views) = (source.clone(), home.clone(), &views);
             async move {
                 let t0 = std::time::Instant::now();
                 let r: anyhow::Result<DevBox> = async {
@@ -662,8 +679,12 @@ where
                             Ok(b)
                         }
                         How::Created => {
-                            let m = machine.ok_or_else(|| ptxp_api::CliError::new("no saved machine to create boxes from").hint("ptxp save (on the box whose tools the new boxes should have)"))?;
-                            let b = crate::machine::boot_from(ctx, &m.volume, crate::machine::REF, &t.name, size, &home, "autopilot").await?;
+                            let (vol, at) = match source {
+                                Some(Ok(s)) => s,
+                                Some(Err(e)) => return Err(ptxp_api::CliError::new(format!("no source to create boxes from: {e}")).into()),
+                                None => return Err(ptxp_api::CliError::new("no source to create boxes from").into()),
+                            };
+                            let b = crate::machine::boot_from(ctx, &vol, &at, &t.name, size, &home, "autopilot").await?;
                             crate::setup::setup_or_remove(ctx, &b, &ptxp_ui::Quiet).await?;
                             Ok(b)
                         }

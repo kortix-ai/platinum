@@ -392,6 +392,14 @@ pub fn origin(work_shared: bool, have_saved: bool, want_saved: bool) -> Origin {
     }
 }
 
+/// `ptxp scale` and the autopilot's creates: from the saved machine only
+/// where [`origin`] picks it for a box nobody named a source for (a shared
+/// `/work`); else a fork of the source box as it is now. A named source
+/// (`scale --from`) is always a fork of it.
+pub fn extra_from_saved(named_source: bool, work_shared: bool, have_saved: bool) -> bool {
+    !named_source && origin(work_shared, have_saved, false) == Origin::Saved
+}
+
 /// What `/work` on a new box is, for its context
 /// ([`spec::WORK_ORIGIN_FILE`]); None when `/work` is the shared volume.
 pub fn work_origin_text(origin: Origin, src: &str, at_iso: &str, saved: Option<&str>, work_shared: bool) -> Option<String> {
@@ -704,6 +712,11 @@ mod tests {
         assert_eq!(origin(false, true, false), Origin::Fork, "per-box /work and a save: a fork, never the stale save");
         assert_eq!(origin(false, false, false), Origin::Fork);
         assert_eq!(origin(true, true, false), Origin::Saved, "shared /work: the save is a clean machine on the same work");
+        // scale and the autopilot follow the same rule.
+        assert!(!extra_from_saved(false, false, true), "per-box /work: scale forks the box as it is now, never the stale save");
+        assert!(extra_from_saved(false, true, true), "shared /work: scale boots the saved machine");
+        assert!(!extra_from_saved(false, true, false), "nothing saved: a fork");
+        assert!(!extra_from_saved(true, true, true), "scale --from <box>: a fork of that box");
         assert_eq!(origin(true, false, false), Origin::Fork);
         assert_eq!(origin(false, true, true), Origin::Saved, "--saved asks for it");
         assert_eq!(origin(false, false, true), Origin::Fork, "nothing saved: create refuses --saved before this");
