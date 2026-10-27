@@ -587,3 +587,82 @@ async fn the_box_cap_falls_back_to_the_quota() {
     assert_eq!(crate::boxes::box_cap(&ctx).await, None);
     assert!(t.elapsed() < Duration::from_secs(5), "never waits out a refusal: {:?}", t.elapsed());
 }
+
+fn stopped_box(m: &Mock) -> DevBox {
+    DevBox::from_sandbox(&json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "stopped", "api_url": m.url})).unwrap()
+}
+
+#[tokio::test]
+async fn a_start_refused_for_unsaved_changes_says_so_and_how_to_keep_working() {
+    let msg = "box-main's last session could not be saved: its changes since 00:43 are kept on host h1; the box cannot start from an older disk";
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/v1/sandboxes/sbx_01JXABCDEFGH/start") => {
+            Resp::json(409, json!({"error": msg, "code": "root_volume_unsaved", "dirty_bytes": 14_600_000_000u64, "last_commit_at": "2026-10-27T00:43:00Z", "host_id": "h1"}))
+        }
+        ("GET", "/v1/sandboxes/sbx_01JXABCDEFGH") => Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "stopped"})),
+        _ => Resp::json(404, json!({"code": "not_found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let e = crate::boxes::wake(&ctx, stopped_box(&m)).await.unwrap_err();
+    let c = e.downcast_ref::<crate::CliError>().expect("a CliError");
+    assert_eq!(c.message, msg, "the server's message, verbatim");
+    let hint = c.hint.as_deref().unwrap();
+    assert!(hint.contains("kept on its host") && hint.contains("ptxp status") && hint.contains("ptxp fork main <new>"), "{hint}");
+    assert_eq!(m.count("POST", "/start"), 1, "not retried: it cannot succeed by waiting");
+}
+
+#[tokio::test]
+async fn a_start_refused_while_the_disk_is_still_saving_is_asked_again() {
+    let n = Arc::new(Mutex::new(0u32));
+    let n2 = n.clone();
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/v1/sandboxes/sbx_01JXABCDEFGH/start") => {
+            let mut k = n2.lock().unwrap();
+            *k += 1;
+            if *k == 1 {
+                Resp::json(409, json!({"error": "the last session's disk is still being saved", "code": "root_volume_flushing"}))
+            } else {
+                Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "state": "running"}))
+            }
+        }
+        ("GET", "/v1/sandboxes/sbx_01JXABCDEFGH") => Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "running"})),
+        _ => Resp::json(404, json!({"code": "not_found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let b = crate::boxes::wake(&ctx, stopped_box(&m)).await.unwrap();
+    assert!(b.is_running());
+    assert_eq!(*n.lock().unwrap(), 2);
+}
+
+#[test]
+fn start_refusals_by_code() {
+    let e = |code: &str| crate::ApiError::Http { method: "POST".into(), path: "/x".into(), status: 409, code: Some(code.into()), message: "busy now".into(), body: json!({}), retry_after: None };
+    let busy = crate::boxes::start_refusal(&e("root_volume_busy"), "main").unwrap();
+    assert_eq!(busy.message, "busy now");
+    assert!(busy.hint.unwrap().contains("try again in a minute: `ptxp up main`"));
+    assert!(crate::boxes::start_refusal(&e("root_volume_flushing"), "main").is_some());
+    assert!(crate::boxes::start_refusal(&e("invalid_state"), "main").is_none());
+}
+
+#[test]
+fn a_box_reads_its_root_disk_and_an_older_api_without_it() {
+    let warn = DevBox::from_sandbox(&json!({
+        "id": "sbx_1", "name": "box-main", "state": "running",
+        "root_disk": {"volume_id": "vol_1", "mount_id": "vm_1", "state": "mounted", "saved_at": "2020-01-01T00:43:00.000Z", "unsaved_bytes": 14_600_000_000u64,
+                      "warning": {"code": "tree_too_large", "message": "This box's disk is not being saved: ...", "detail": "tree_too_large: degraded: ..."}}
+    }))
+    .unwrap();
+    assert_eq!(
+        warn.disk_warning().unwrap(),
+        "disk not saving since 2020-01-01 00:43 UTC (14.6 GB unsaved): the folder tree is too large to save — delete files (node_modules, caches, docker data) to recover; stopping the box now loses these changes"
+    );
+    let old = DevBox::from_sandbox(&json!({"id": "sbx_2", "name": "box-old", "state": "running"})).unwrap();
+    assert_eq!((old.root_disk.as_ref(), old.disk_warning()), (None, None));
+    // The cache keeps it (attach reads the cache), and an entry without it still reads.
+    let back: DevBox = serde_json::from_value(serde_json::to_value(&warn).unwrap()).unwrap();
+    assert_eq!(back.root_disk, warn.root_disk);
+    let pre: DevBox = serde_json::from_value(json!({"id": "s", "name": "n", "sandbox_name": "box-n", "state": "running", "cpu": 1, "ram_mb": 1, "disk_gb": 1, "region": null, "api_url": null, "home": null})).unwrap();
+    assert_eq!(pre.root_disk, None);
+}

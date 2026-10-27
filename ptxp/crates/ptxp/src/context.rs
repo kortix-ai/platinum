@@ -78,7 +78,17 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
         }),
         _ => None,
     };
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace }
+    let disk_warning = me.and_then(disk_warning_of);
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning }
+}
+
+/// This box's `root_disk.warning` as the context file states it: the
+/// server's sentence, else the short line `ptxp status` prints.
+pub fn disk_warning_of(b: &boxes::DevBox) -> Option<agent_context::DiskWarning> {
+    let d = b.root_disk.as_ref()?;
+    let w = d.warning()?;
+    let message = if w.message.trim().is_empty() { b.disk_warning()? } else { w.message.trim().to_string() };
+    Some(agent_context::DiskWarning { code: w.code.clone(), message })
 }
 
 /// The agent's [`FleetFn`]: signs in from the box's key when it can (the key
@@ -165,6 +175,18 @@ mod tests {
     async fn without_a_key_only_the_sessions() {
         let f = super::fleet(None, "main").await;
         assert!(f.unavailable && f.others.is_empty() && f.sessions.is_some());
+    }
+
+    #[test]
+    fn the_context_carries_the_servers_disk_warning() {
+        use serde_json::json;
+        let b = |w: serde_json::Value| ptxp_api::boxes::DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running",
+            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":"2020-01-01T00:43:00Z","unsaved_bytes":1000,"warning":w}})).unwrap();
+        let w = super::disk_warning_of(&b(json!({"code":"tree_too_large","message":"This box's disk is not being saved: too large.","detail":"d"}))).unwrap();
+        assert_eq!((w.code.as_str(), w.message.as_str()), ("tree_too_large", "This box's disk is not being saved: too large."));
+        let w = super::disk_warning_of(&b(json!({"code":"tree_too_large","message":"","detail":null}))).unwrap();
+        assert!(w.message.starts_with("disk not saving since"), "the short line when the server sent none");
+        assert!(super::disk_warning_of(&b(json!(null))).is_none());
     }
 
     #[test]

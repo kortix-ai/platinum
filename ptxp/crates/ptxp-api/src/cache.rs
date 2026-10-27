@@ -71,6 +71,18 @@ pub fn remember_in(path: &Path, b: &DevBox) {
     write(path, &all);
 }
 
+/// [`remember`] for a box already cached (a listing updates what attach
+/// reads, such as the disk warning, without caching every box it lists).
+pub fn refresh(b: &DevBox) {
+    refresh_in(&paths::boxes_cache(), b)
+}
+
+pub fn refresh_in(path: &Path, b: &DevBox) {
+    if read_in(path).contains_key(&b.name) {
+        remember_in(path, b);
+    }
+}
+
 pub fn forget(name: &str) {
     forget_in(&paths::boxes_cache(), name)
 }
@@ -118,6 +130,21 @@ mod tests {
         assert!(cached_in(&p, Some("dev")).is_none());
         remember_in(&p, &b("dev", "sbx_d2"));
         assert_eq!(cached_in(&p, Some("dev")).unwrap().id, "sbx_d2");
+    }
+
+    #[test]
+    fn a_listing_refreshes_only_cached_boxes_and_keeps_the_disk_state() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("boxes.json");
+        refresh_in(&p, &b("main", "sbx_m"));
+        assert!(cached_in(&p, Some("main")).is_none(), "not cached: not added");
+        remember_in(&p, &b("main", "sbx_m"));
+        let warned = DevBox::from_sandbox(&json!({"id":"sbx_m","name":"box-main","state":"running",
+            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":null,"unsaved_bytes":5,"warning":{"code":"tree_too_large","message":"x","detail":null}}})).unwrap();
+        refresh_in(&p, &warned);
+        assert!(cached_in(&p, Some("main")).unwrap().disk_warning().is_some(), "attach reads the warning from here");
+        refresh_in(&p, &b("main", "sbx_m"));
+        assert!(cached_in(&p, Some("main")).unwrap().disk_warning().is_none(), "and its clearing");
     }
 
     #[test]

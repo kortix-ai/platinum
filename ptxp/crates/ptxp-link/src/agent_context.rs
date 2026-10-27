@@ -87,6 +87,30 @@ pub struct Fleet {
     /// The shared /work's details from the `ptxp` binary (work.rs): why it
     /// is local, or the worktree leases held here and elsewhere.
     pub workspace: Option<String>,
+    /// The API's `root_disk.warning` for this box: its disk is not being
+    /// saved (or has not finished saving). Rendered first, above everything.
+    pub disk_warning: Option<DiskWarning>,
+}
+
+/// This box's root disk is not being saved, as the API says (`root_disk`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskWarning {
+    /// `tree_too_large`, `commit_failed`, `unflushed`, ...
+    pub code: String,
+    /// The server's sentence: the consequence first, then how to recover.
+    pub message: String,
+}
+
+/// The section that opens the file when the disk is not being saved: facts
+/// an agent needs before it writes anything else to this disk.
+fn disk_warning(s: &mut String, w: &DiskWarning) {
+    if w.code == "unflushed" {
+        s.push_str("\n## WARNING: this box's disk has not finished saving\n");
+    } else {
+        s.push_str("\n## WARNING: this box's disk is not being saved\n");
+    }
+    let _ = writeln!(s, "{}", w.message.trim());
+    s.push_str("Until this clears, what is written to this box's own disk (`/`, and `/work` when it is not a shared mount) exists only on its host: stopping, resizing or deleting the box loses it. The home (`~`) is a separate volume. `ptxp status` shows the same warning; it clears by itself once a save succeeds.\n");
 }
 
 /// Another box on the same home, from the API.
@@ -382,6 +406,9 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     let region = f.and_then(|f| f.region.as_deref()).map(|r| format!(", {r}")).unwrap_or_default();
     let disk = f.and_then(|f| f.disk_gb).filter(|d| *d > 0).map(|d| format!(", {d} GiB disk")).unwrap_or_default();
     let _ = writeln!(s, "This session runs on PTXP box `{}` (Platinum{region}), {} CPU, {} RAM{disk}: one of the user's boxes, which together are one distributed computer. State lives in volumes; compute is disposable and grows with the work.", l.name, l.cpus, gib_kb(l.mem_total_kb));
+    if let Some(w) = f.and_then(|f| f.disk_warning.as_ref()) {
+        disk_warning(&mut s, w);
+    }
     state_model(&mut s, l, f);
     let _ = writeln!(s, "\n## This box: `{}`", l.name);
     let load = l.load.map(|[a, b, c]| format!("{a:.2} / {b:.2} / {c:.2}")).unwrap_or_else(|| "unknown".into());
@@ -555,6 +582,7 @@ mod tests {
             sessions: Some(2),
             node_share: Some(false),
             workspace: None,
+            disk_warning: None,
             spend: Some("Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
     }
@@ -578,6 +606,22 @@ mod tests {
     fn golden_peers() -> std::collections::BTreeMap<String, peers::Report> {
         let r = peers::Report { name: "main-1".into(), at: 1, cpus: 4, ram_mb: 8192, load1: Some(0.1), busy: false, sessions: Some(0), agents: std::collections::BTreeMap::from([("opencode".into(), 1)]) };
         std::collections::BTreeMap::from([("main-1".to_string(), r)])
+    }
+
+    #[test]
+    fn a_disk_that_is_not_saving_opens_the_file() {
+        let msg = "This box's disk is not being saved: the folder tree is too large to save; changes since 2026-10-27 00:43 UTC (14.6 GB) are not saved — delete files (node_modules, caches, docker data) or move them to a scratch path to recover.";
+        let f = Fleet { disk_warning: Some(DiskWarning { code: "tree_too_large".into(), message: msg.into() }), ..fleet() };
+        let s = render("2026-10-27T05:00:00Z", &golden_local(), Some(&f), &Link::default());
+        let warn = s.find("## WARNING: this box's disk is not being saved\n").expect(&s);
+        assert!(warn < s.find("## State").unwrap(), "above everything else:\n{s}");
+        assert!(s.contains(msg), "{s}");
+        assert!(s.contains("stopping, resizing or deleting the box loses it"), "{s}");
+        assert!(s.chars().count() <= MAX_CHARS);
+
+        let u = Fleet { disk_warning: Some(DiskWarning { code: "unflushed".into(), message: "m".into() }), ..fleet() };
+        assert!(render("t", &golden_local(), Some(&u), &Link::default()).contains("## WARNING: this box's disk has not finished saving\n"));
+        assert!(!render("t", &golden_local(), Some(&fleet()), &Link::default()).contains("WARNING"), "a saving disk says nothing");
     }
 
     #[test]

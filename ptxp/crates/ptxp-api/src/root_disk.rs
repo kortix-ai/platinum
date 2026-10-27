@@ -1,0 +1,177 @@
+//! A box's root disk as the API reports it (`root_disk` on every sandbox
+//! response, apps/api/src/vol/rootDisk.ts), and the one line a person or an
+//! agent reads when it is not being saved.
+//!
+//! Why it is loud: on 2026-10-27 a box's disk stopped saving for four hours
+//! (the folder tree grew too large to save) and nothing showed it; when the
+//! box was stopped its unsaved changes were lost. An API without the field
+//! (older control planes) parses as `None`.
+
+/// `root_disk`: null when the box does not boot from a volume.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RootDisk {
+    #[serde(default)]
+    pub volume_id: String,
+    #[serde(default)]
+    pub mount_id: String,
+    /// The mount state as-is (mounted, unflushed, parked, pending, ...).
+    #[serde(default)]
+    pub state: String,
+    /// When the disk was last saved, ISO 8601 UTC.
+    #[serde(default)]
+    pub saved_at: Option<String>,
+    #[serde(default)]
+    pub unsaved_bytes: u64,
+    /// Non-null when the disk is not being saved (or has not finished saving).
+    #[serde(default)]
+    pub warning: Option<RootDiskWarning>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RootDiskWarning {
+    /// `tree_too_large`, `commit_failed`, `unflushed`, or another host code.
+    #[serde(default)]
+    pub code: String,
+    /// The server's sentence: the consequence first, then how to recover.
+    #[serde(default)]
+    pub message: String,
+    /// The raw error the host reported.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl RootDisk {
+    /// `root_disk` of a sandbox row; None when absent, null or malformed.
+    pub fn from_sandbox(v: &serde_json::Value) -> Option<RootDisk> {
+        v.get("root_disk").filter(|x| x.is_object()).and_then(|x| serde_json::from_value(x.clone()).ok())
+    }
+
+    /// The warning, when the disk is not being saved.
+    pub fn warning(&self) -> Option<&RootDiskWarning> {
+        self.warning.as_ref().filter(|w| !w.code.is_empty() || !w.message.is_empty())
+    }
+
+    /// One line for `ptxp status` and attach, without the glyph:
+    /// `disk not saving since 00:43 UTC (14.6 GB unsaved): the folder tree is too large to save — delete files to recover`.
+    /// `now_secs` decides whether the date is shown (not when it is today, UTC).
+    pub fn warning_line(&self, now_secs: u64) -> Option<String> {
+        let w = self.warning()?;
+        let since = self.saved_at.as_deref().map(|s| format!(" since {}", short_time(s, now_secs))).unwrap_or_default();
+        let size = if self.unsaved_bytes > 0 { format!(" ({} unsaved)", human_bytes(self.unsaved_bytes)) } else { String::new() };
+        Some(match w.code.as_str() {
+            "tree_too_large" => format!(
+                "disk not saving{since}{size}: the folder tree is too large to save — delete files (node_modules, caches, docker data) to recover; stopping the box now loses these changes"
+            ),
+            "unflushed" => format!("disk still saving{since}{size}: changes have not reached storage yet (kept on its host)"),
+            _ => {
+                let msg = w.message.trim();
+                if msg.is_empty() {
+                    format!("disk not saving{since}{size} ({}): stopping the box now loses these changes", w.code)
+                } else {
+                    format!("disk not saving{since}{size}: {msg}")
+                }
+            }
+        })
+    }
+}
+
+/// `14.6 GB`, `312 MB`: decimal units, like the API's message.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut v, mut i) = (n as f64, 0);
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 || v >= 100.0 { format!("{} {}", v.round() as u64, UNITS[i]) } else { format!("{v:.1} {}", UNITS[i]) }
+}
+
+/// `00:43 UTC` today, else `2026-10-26 00:43 UTC`; anything unparsable as is.
+fn short_time(iso: &str, now_secs: u64) -> String {
+    let (Some(day), Some(hm)) = (iso.get(..10), iso.get(11..16)) else { return iso.to_string() };
+    if day == today(now_secs) { format!("{hm} UTC") } else { format!("{day} {hm} UTC") }
+}
+
+/// `YYYY-MM-DD` (UTC) of a unix time (Howard Hinnant's civil_from_days).
+fn today(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Now, as unix seconds.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 2026-10-27T12:00:00Z
+    const NOON: u64 = 1_793_102_400;
+
+    fn tree() -> serde_json::Value {
+        json!({
+            "id": "sbx_1", "state": "running",
+            "root_disk": {
+                "volume_id": "vol_1", "mount_id": "vm_1", "state": "mounted",
+                "saved_at": "2026-10-27T00:43:00.000Z", "unsaved_bytes": 14_600_000_000u64,
+                "warning": { "code": "tree_too_large", "message": "This box's disk is not being saved: the folder tree is too large to save; ...", "detail": "tree_too_large: degraded: ..." }
+            }
+        })
+    }
+
+    #[test]
+    fn noon_is_the_27th() {
+        assert_eq!(today(NOON), "2026-10-27");
+    }
+
+    #[test]
+    fn parses_with_and_without_root_disk() {
+        let d = RootDisk::from_sandbox(&tree()).unwrap();
+        assert_eq!(d.state, "mounted");
+        assert_eq!(d.unsaved_bytes, 14_600_000_000);
+        assert_eq!(d.warning().unwrap().code, "tree_too_large");
+        assert_eq!(RootDisk::from_sandbox(&json!({ "id": "sbx_2" })), None, "an older API has no field");
+        assert_eq!(RootDisk::from_sandbox(&json!({ "id": "sbx_2", "root_disk": null })), None);
+        let ok = RootDisk::from_sandbox(&json!({ "root_disk": { "volume_id": "v", "mount_id": "m", "state": "mounted", "saved_at": null, "unsaved_bytes": 0, "warning": null } })).unwrap();
+        assert!(ok.warning().is_none() && ok.warning_line(NOON).is_none());
+    }
+
+    #[test]
+    fn the_warning_line_leads_with_the_consequence() {
+        let d = RootDisk::from_sandbox(&tree()).unwrap();
+        assert_eq!(
+            d.warning_line(NOON).unwrap(),
+            "disk not saving since 00:43 UTC (14.6 GB unsaved): the folder tree is too large to save — delete files (node_modules, caches, docker data) to recover; stopping the box now loses these changes"
+        );
+        assert!(d.warning_line(NOON + 86_400).unwrap().starts_with("disk not saving since 2026-10-27 00:43 UTC (14.6 GB unsaved)"));
+    }
+
+    #[test]
+    fn other_codes_carry_the_servers_message() {
+        let mut d = RootDisk::from_sandbox(&tree()).unwrap();
+        d.warning = Some(RootDiskWarning { code: "commit_failed".into(), message: "This box's disk is not being saved: S3 is down.".into(), detail: None });
+        assert_eq!(d.warning_line(NOON).unwrap(), "disk not saving since 00:43 UTC (14.6 GB unsaved): This box's disk is not being saved: S3 is down.");
+        d.warning = Some(RootDiskWarning { code: "unflushed".into(), ..Default::default() });
+        d.saved_at = None;
+        d.unsaved_bytes = 0;
+        assert_eq!(d.warning_line(NOON).unwrap(), "disk still saving: changes have not reached storage yet (kept on its host)");
+    }
+
+    #[test]
+    fn human_bytes_decimal() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(312_000_000), "312 MB");
+        assert_eq!(human_bytes(14_600_000_000), "14.6 GB");
+    }
+}

@@ -30,6 +30,11 @@ pub struct DevBox {
     /// Why it failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The root disk as the API reports it (`root_disk`): whether it is
+    /// being saved. None from an API without the field, or a box not
+    /// booting from a volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_disk: Option<super::root_disk::RootDisk>,
 }
 
 fn s(v: &Value, keys: &[&str]) -> Option<String> {
@@ -69,6 +74,7 @@ impl DevBox {
             api_url: s(v, &["api_url", "apiUrl"]),
             home: s(&md, &[spec::META_HOME]),
             error: s(v, &["error", "error_message", "errorMessage", "last_error", "lastError", "failure_reason", "failureReason"]),
+            root_disk: super::root_disk::RootDisk::from_sandbox(v),
             id,
         })
     }
@@ -85,6 +91,12 @@ impl DevBox {
 
     pub fn is_running(&self) -> bool {
         self.state == BoxState::Running
+    }
+
+    /// `disk not saving since 00:43 UTC (14.6 GB unsaved): …` when the API
+    /// says this box's disk is not being saved ([`super::root_disk`]).
+    pub fn disk_warning(&self) -> Option<String> {
+        self.root_disk.as_ref()?.warning_line(super::root_disk::now_secs())
     }
 }
 
@@ -471,6 +483,38 @@ pub async fn wait_running(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Res
     }
 }
 
+/// How long a start refused because the root disk is still being saved
+/// (`root_volume_flushing`, `root_volume_busy`) is asked again.
+const ROOT_BUSY_WAIT: Duration = Duration::from_secs(90);
+
+fn is_root_busy(e: &super::ApiError) -> bool {
+    e.status() == Some(409) && matches!(e.code(), Some("root_volume_flushing") | Some("root_volume_busy"))
+}
+
+/// A start the API refused because of the box's root disk, as the person
+/// reads it: the server's message verbatim and what to do. None for any
+/// other failure.
+///
+/// - `root_volume_unsaved`: the last session's changes could not be saved;
+///   they are kept on the host, and a fork from the last save works now.
+/// - `root_volume_flushing` / `root_volume_busy`: the last session is still
+///   being saved; trying again in a minute starts it.
+pub fn start_refusal(e: &super::ApiError, name: &str) -> Option<CliError> {
+    if e.status() != Some(409) {
+        return None;
+    }
+    let msg = e.human();
+    match e.code()? {
+        "root_volume_unsaved" => Some(CliError::new(msg).hint(format!(
+            "your box's last changes are kept on its host; see `ptxp status`; to keep working now, fork from the last save: `ptxp fork {name} <new>`"
+        ))),
+        "root_volume_flushing" | "root_volume_busy" => {
+            Some(CliError::new(msg).hint(format!("its disk is still being saved from the last session; try again in a minute: `ptxp up {name}`")))
+        }
+        _ => None,
+    }
+}
+
 /// How long the API holds a start or resume until the box runs (its cap).
 const WAKE_WAIT_MS: u64 = 60_000;
 
@@ -503,11 +547,26 @@ pub async fn wake(ctx: &Ctx, b: DevBox) -> anyhow::Result<DevBox> {
             st if st.is_startable() => Some("start"),
             _ => None,
         };
+        // The root disk's last session is still being saved (flushing/busy):
+        // asked again for up to ROOT_BUSY_WAIT, then refused with the reason.
+        let post_settled = |id: String, verb: &'static str| async move {
+            let t0 = Instant::now();
+            let mut every = Duration::from_secs(2);
+            loop {
+                match post(id.clone(), verb).await {
+                    Err(e) if is_root_busy(&e) && t0.elapsed() < ROOT_BUSY_WAIT => {
+                        tokio::time::sleep(every).await;
+                        every = (every * 3 / 2).min(Duration::from_secs(10));
+                    }
+                    r => return r,
+                }
+            }
+        };
         let answer = match verb(&cur.state) {
-            Some(v) => match post(cur.id.clone(), v).await {
+            Some(v) => match post_settled(cur.id.clone(), v).await {
                 Ok(a) => Some(a),
                 // An API that does not settle a stop yet: wait it out here, then once more.
-                Err(e) if e.status() == Some(409) => {
+                Err(e) if e.status() == Some(409) && start_refusal(&e, &b.name).is_none() => {
                     let t0 = Instant::now();
                     let mut every = Duration::from_millis(250);
                     loop {
@@ -519,11 +578,14 @@ pub async fn wake(ctx: &Ctx, b: DevBox) -> anyhow::Result<DevBox> {
                         every = (every * 3 / 2).min(Duration::from_secs(1));
                     }
                     match verb(&cur.state) {
-                        Some(v) if cur.state != BoxState::Stopping => Some(post(cur.id.clone(), v).await?),
+                        Some(v) if cur.state != BoxState::Stopping => match post_settled(cur.id.clone(), v).await {
+                            Ok(a) => Some(a),
+                            Err(e) => return Err(start_refusal(&e, &b.name).map(anyhow::Error::from).unwrap_or_else(|| e.into())),
+                        },
                         _ => None,
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(start_refusal(&e, &b.name).map(anyhow::Error::from).unwrap_or_else(|| e.into())),
             },
             None => None,
         };

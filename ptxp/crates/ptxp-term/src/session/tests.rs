@@ -189,6 +189,7 @@ fn dev_box() -> DevBox {
         api_url: None,
         home: Some("home".into()),
         error: None,
+        root_disk: None,
     }
 }
 

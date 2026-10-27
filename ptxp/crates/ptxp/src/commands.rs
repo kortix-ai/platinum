@@ -61,7 +61,20 @@ pub(crate) fn out_caps() -> ptxp_ui::Caps {
 
 /// The JSON a box is in every command's output (the TS CLI's keys).
 pub fn pub_box(b: &DevBox) -> Value {
-    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region })
+    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": b.disk_warning() })
+}
+
+/// `main: disk not saving since 00:43 UTC (14.6 GB unsaved): …`, one per box
+/// whose disk the API says is not being saved (`root_disk.warning`).
+pub fn disk_warnings(boxes: &[DevBox]) -> Vec<String> {
+    boxes.iter().filter_map(|b| b.disk_warning().map(|w| format!("{}: {w}", b.name))).collect()
+}
+
+/// Prints [`disk_warnings`]: never quieted, a disk that is not saving loses work.
+pub fn print_disk_warnings(boxes: &[DevBox]) {
+    for w in disk_warnings(boxes) {
+        ptxp_ui::warn(&w);
+    }
 }
 
 pub fn box_table(boxes: &[DevBox]) -> String {
@@ -950,6 +963,11 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
     }
     let extra: std::collections::HashMap<String, BoxExtra> = list.iter().map(|b| (b.name.clone(), BoxExtra { ports: forwarded(&b.name) })).collect();
     out(&box_table_with(&list, &extra, wide))?;
+    print_disk_warnings(&list);
+    // What attach shows comes from the cache: keep its disk state current.
+    for b in &list {
+        cache::refresh(b);
+    }
     if !g.quiet {
         for l in crate::ports_cmd::status_lines(&list.iter().map(|b| b.name.clone()).collect::<Vec<_>>()) {
             ptxp_ui::note(&l);
@@ -1032,6 +1050,7 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
                 Some(b) => b,
                 None => boxes::find(&c, a.name.as_deref()).await?.ok_or_else(|| anyhow::anyhow!("no box yet"))?,
             };
+            let b = warn_disk_on_attach(&c, b).await;
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
                 let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
             }
@@ -1062,10 +1081,29 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         Some(b) => b,
         None => boxes::must(&c, a.name.as_deref()).await?,
     };
+    let b = warn_disk_on_attach(&c, b).await;
     if std::env::var("PT_LINK").as_deref() != Ok("0") {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
+}
+
+/// Before attaching: the box's disk warning, when the last listing saw one
+/// (the cache). Only then is the box read again (at most 1.5 s), so a healthy
+/// box attaches without a round trip and a cleared warning is not repeated.
+async fn warn_disk_on_attach(c: &Ctx, b: DevBox) -> DevBox {
+    if b.disk_warning().is_none() {
+        return b;
+    }
+    let b = match tokio::time::timeout(Duration::from_millis(1500), boxes::get(c, &b.id)).await {
+        Ok(Ok(fresh)) if fresh.id == b.id => {
+            cache::remember(&DevBox { name: b.name.clone(), ..fresh.clone() });
+            DevBox { name: b.name, state: b.state, ..fresh }
+        }
+        _ => b,
+    };
+    print_disk_warnings(std::slice::from_ref(&b));
+    b
 }
 
 /// A hook's new window: the load probe and the policy's question run while
@@ -2558,6 +2596,23 @@ mod tests {
         let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&sc).output().unwrap();
         assert!(o.status.success());
         assert!(sc.contains("ptxp hold tab-a1 --spawn --dir '\\''/work/x'\\''"), "{sc}");
+    }
+
+    #[test]
+    fn status_warns_per_box_whose_disk_is_not_saving() {
+        use serde_json::json;
+        let ok = DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running","root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":null,"unsaved_bytes":0,"warning":null}})).unwrap();
+        let old = DevBox::from_sandbox(&json!({"id":"sbx_2","name":"box-old","state":"running"})).unwrap();
+        let bad = DevBox::from_sandbox(&json!({"id":"sbx_3","name":"box-api","state":"running","root_disk":{"volume_id":"v","mount_id":"m","state":"mounted",
+            "saved_at":"2020-01-01T00:43:00Z","unsaved_bytes":14_600_000_000u64,"warning":{"code":"tree_too_large","message":"m","detail":"d"}}})).unwrap();
+        assert_eq!(
+            super::disk_warnings(&[ok.clone(), old, bad.clone()]),
+            ["api: disk not saving since 2020-01-01 00:43 UTC (14.6 GB unsaved): the folder tree is too large to save — delete files (node_modules, caches, docker data) to recover; stopping the box now loses these changes"]
+        );
+        let j = super::pub_box(&bad);
+        assert_eq!(j["root_disk"]["warning"]["code"], "tree_too_large");
+        assert!(j["disk_warning"].as_str().unwrap().starts_with("disk not saving"));
+        assert!(super::pub_box(&ok)["disk_warning"].is_null());
     }
 
     #[test]

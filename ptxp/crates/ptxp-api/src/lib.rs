@@ -34,6 +34,7 @@ pub mod config;
 pub mod error;
 pub mod exec;
 pub mod metrics;
+pub mod root_disk;
 pub mod sandbox;
 pub mod util;
 pub mod volumes;
