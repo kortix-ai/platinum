@@ -264,6 +264,7 @@ class Ctx:
         self.created = 0
         self.rate_limited = [0, 0.0]  # 429 answers retried, ms spent on them (back-off + the 429 itself)
         self.reserved = 0            # counted against the run budget by reserve()
+        self._creation_lock = threading.Lock()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
     def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None, _defer_born=False, data=None, headers=None, base_url=None):
@@ -361,8 +362,7 @@ class Ctx:
         code, b, ms = self.req("POST", "/v1/sandboxes", body, timeout=180)
         if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
             raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
-        self.created += 1
-        self.sandboxes.append(b["id"])
+        self.adopt(b["id"])
         if wait and (code == 202 or b.get("wait_timed_out")):
             # The create's wait ran out before the box ran (#1650: 202 + wait_timed_out). A
             # correct client polls the box it names; so do we, and say so in the notes.
@@ -373,16 +373,18 @@ class Ctx:
     def reserve(self, n=1):
         """Count n sandboxes this check is about to make (create, or a fork/clone the check
         makes itself) against the per-check and per-run budgets; Skip instead of exceeding either."""
-        if max(self.created, self.reserved) + n > self.t.budget_sandboxes:
-            raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per check on {self.t.name}")
-        self.t.reserve(n)
-        self.reserved += n
+        with self._creation_lock:
+            if max(self.created, self.reserved) + n > self.t.budget_sandboxes:
+                raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per check on {self.t.name}")
+            self.t.reserve(n)
+            self.reserved += n
 
     def adopt(self, sid):
         """A sandbox the check made without create() (fork, clone): cleaned up and counted.
         Call reserve() before making it."""
-        self.created += 1
-        self.sandboxes.append(sid)
+        with self._creation_lock:
+            self.created += 1
+            self.sandboxes.append(sid)
 
     def wait_state(self, sid, states, timeout=300, step=0.25):
         end = time.time() + timeout

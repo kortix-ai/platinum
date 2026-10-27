@@ -138,6 +138,12 @@ need a migrated database, and host tests need Linux capabilities.
     next healthy request's slot. Preserve FIFO order, real-grant spacing,
     cancellation and existing deadlines; prove actual successor requests and
     exact bytes instead of pinning an internal wait duration.
+28. Parallel creates share a per-check budget transaction: checking the cap,
+    reserving against the run and charging the check cannot race. Synchronize
+    adoption bookkeeping with that transaction, but keep HTTP and guest waits
+    outside it. A separate check retains its own allocation; failed or uncertain
+    attempts do not gain refunds. Prove real request/resource counts, and never
+    turn a budget-limited incomplete journey into a pass.
 
 ## Running everything against a region
 

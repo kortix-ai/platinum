@@ -2365,5 +2365,69 @@ class LocalPlatformLifetimeTests(unittest.TestCase):
         self.assertFalse(owned.exists())
 
 
+class ContextCreationBudgetTests(unittest.TestCase):
+    def test_parallel_creates_cannot_exceed_one_checks_budget_or_spend_another_checks(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        target = Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                        "not-a-credential", budget_sandboxes=1)
+        ctx = Ctx(target, "parallel-budget")
+
+        def cleanup():
+            for sid in list(platform.disks):
+                self.assertEqual(ctx.delete(sid), 204)
+            self.assertFalse(platform.disks)
+
+        self.addCleanup(cleanup)
+        first_reserved, second_started, second_at_target = (threading.Event() for _ in range(3))
+        second_finished = threading.Event()
+        reserve = target.reserve
+
+        def pause_first_run_reservation(n=1):
+            if not first_reserved.is_set():
+                reserve(n)
+                first_reserved.set()
+                if not second_started.wait(3):
+                    raise TimeoutError("second creator did not start")
+                # Give the competing creator the critical check/count interval.
+                # A corrected per-check transaction keeps it out of Target.reserve.
+                if second_at_target.wait(0.25) and not second_finished.wait(3):
+                    raise TimeoutError("competing create did not finish")
+            else:
+                second_at_target.set()
+                reserve(n)
+
+        def create(index):
+            if index:
+                if not first_reserved.wait(3):
+                    raise TimeoutError("first creator did not reserve")
+                second_started.set()
+            try:
+                return ctx.create(wait=False)[0]
+            except Skip:
+                return None
+            finally:
+                if index:
+                    second_finished.set()
+
+        with patch.object(target, "reserve", side_effect=pause_first_run_reservation):
+            created = g.parallel(2, create)
+        self.assertIsNotNone(created[0])
+        self.assertIsNone(created[1])
+        self.assertEqual(set(platform.disks), {created[0]})
+        self.assertEqual(ctx.sandboxes, [created[0]])
+        self.assertEqual(ctx.created, 1)
+        self.assertEqual([method for method, *_ in platform.traces], ["POST"])
+
+        # The cap belongs to this check, not every check sharing the Target.
+        other = Ctx(target, "independent-budget")
+        second, _ = other.create(wait=False)
+        self.assertNotEqual(second, created[0])
+        self.assertEqual(set(platform.disks), {created[0], second})
+        with self.assertRaises(Skip):
+            ctx.create(wait=False)
+        self.assertEqual([method for method, *_ in platform.traces], ["POST", "POST"])
+
+
 if __name__ == "__main__":
     unittest.main()
