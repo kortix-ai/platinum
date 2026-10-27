@@ -129,7 +129,7 @@ fn disk_lines(list: &[DevBox]) -> Vec<String> {
     list.iter().filter_map(|b| disk_line(b, crate::cleanup::record_for(&b.name).and_then(|r| r.line(now)))).collect()
 }
 
-/// A box in `ptxp status -o json`: [`pub_box`] and what it last cleaned by itself.
+/// A machine in `ptxp status -o json`: [`pub_box`] and what it last cleaned by itself.
 fn status_box(b: &DevBox) -> Value {
     let mut v = pub_box(b);
     if let Some(p) = crate::cleanup::record_for(&b.name).and_then(|r| r.last) {
@@ -1092,7 +1092,7 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
 
 /// A machine as JSON, with its role ([`ptxp_api::primary::Role`]).
 fn with_role(b: &DevBox, all: &[DevBox], primary: Option<&DevBox>) -> Value {
-    let mut v = pub_box(b);
+    let mut v = status_box(b);
     v["role"] = json!(ptxp_api::primary::role_of(b, all, primary).as_str());
     v
 }

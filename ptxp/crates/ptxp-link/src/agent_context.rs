@@ -478,7 +478,7 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     if let Some(c) = &l.clean {
         // Quiet: one fact. The box keeps its own disk clean (finished worktrees,
         // unused package caches, dangling Docker) and never removes work.
-        let _ = writeln!(s, "Housekeeping: {c} (the box does this by itself; never anything uncommitted, unpushed, running or recent).");
+        let _ = writeln!(s, "Housekeeping: {c} (the machine does this by itself; never anything uncommitted, unpushed, running or recent).");
     }
     match busy(l) {
         Some(why) => {
@@ -704,8 +704,8 @@ mod tests {
         let l = Local { clean: Some("cleaned 12 finished worktrees, 9.6 GB, 2 h ago".into()), ..golden_local() };
         let s = render("t", &l, Some(&fleet()), &Link::default());
         let line = s.lines().find(|x| x.starts_with("Housekeeping: ")).expect(&s);
-        assert_eq!(line, "Housekeeping: cleaned 12 finished worktrees, 9.6 GB, 2 h ago (the box does this by itself; never anything uncommitted, unpushed, running or recent).");
-        assert!(s.find(line).unwrap() > s.find("## This box").unwrap());
+        assert_eq!(line, "Housekeeping: cleaned 12 finished worktrees, 9.6 GB, 2 h ago (the machine does this by itself; never anything uncommitted, unpushed, running or recent).");
+        assert!(s.find(line).unwrap() > s.find("## This machine").unwrap());
         assert_eq!(s.lines().count(), quiet.lines().count() + 1);
     }
 
