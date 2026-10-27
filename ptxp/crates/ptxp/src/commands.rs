@@ -68,15 +68,14 @@ pub fn box_table(boxes: &[DevBox]) -> String {
     box_table_with(boxes, &Default::default(), false)
 }
 
-/// What `ptxp status` adds per box: its open tabs, the ports forwarded here.
+/// What `ptxp status` adds per box: the ports forwarded here.
 #[derive(Clone, Debug, Default)]
 pub struct BoxExtra {
-    pub tabs: Option<usize>,
     pub ports: Vec<u16>,
 }
 
 pub fn box_table_with(boxes: &[DevBox], extra: &std::collections::HashMap<String, BoxExtra>, wide: bool) -> String {
-    let mut head = vec!["name", "state", "size", "region", "tabs", "ports"];
+    let mut head = vec!["name", "state", "size", "region", "ports"];
     if wide {
         head.push("id");
     }
@@ -84,7 +83,7 @@ pub fn box_table_with(boxes: &[DevBox], extra: &std::collections::HashMap<String
     for b in boxes {
         let x = extra.get(&b.name).cloned().unwrap_or_default();
         let ports = x.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" ");
-        let mut r = vec![b.name.clone(), b.state.to_string(), b.size_label(), b.region.clone().unwrap_or_default(), x.tabs.map(|n| n.to_string()).unwrap_or_default(), ports];
+        let mut r = vec![b.name.clone(), b.state.to_string(), b.size_label(), b.region.clone().unwrap_or_default(), ports];
         if wide {
             r.push(b.id.clone());
         }
@@ -104,6 +103,10 @@ fn forwarded(name: &str) -> Vec<u16> {
 
 /// `home  home-x at /home/dev, shared by every box · hook on · link on`.
 fn status_footer(list: &[DevBox]) -> String {
+    if crate::autopilot::on_box() {
+        let here = std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).unwrap_or_default().trim().to_string());
+        return format!("you are on {here} · home {} at {}, shared by every box", spec::home_volume(), spec::HOME_MOUNT);
+    }
     let link = if list.iter().any(|b| ptxp_link::daemon::running(&b.name)) { "on" } else { "off" };
     format!("home  {} at {}, shared by every box · hook {} · link {link}", spec::home_volume(), spec::HOME_MOUNT, hook_word())
 }
@@ -646,6 +649,11 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
     if !list.is_empty() {
         out(&box_table(&list))?;
         ptxp_ui::note(&status_footer(&list));
+        if crate::autopilot::on_box() {
+            // Already on a box: nothing to open, the commands are the next step.
+            ptxp_ui::note("ptxp new · fork · scale · exec <box> -- cmd");
+            return Ok(0);
+        }
         let b = boxes::pick(&list, None).cloned().unwrap_or_else(|| list[0].clone());
         if ptxp_ui::prompt::confirm(&format!("Open a terminal on {} now?", b.name), true)? {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
@@ -940,18 +948,7 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
         ptxp_ui::note("no boxes yet: run ptxp to move your development onto Platinum");
         return Ok(0);
     }
-    // Tabs: one exec per running box, at once, never more than 2 s.
-    let tabs = futures_util::future::join_all(list.iter().filter(|b| b.is_running()).map(|b| {
-        let c = &c;
-        async move { (b.name.clone(), tokio::time::timeout(Duration::from_secs(2), ptxp_term::list_tabs(c, b)).await.ok().and_then(|r| r.ok()).map(|t| t.len())) }
-    }))
-    .await;
-    let mut extra: std::collections::HashMap<String, BoxExtra> = list.iter().map(|b| (b.name.clone(), BoxExtra { tabs: None, ports: forwarded(&b.name) })).collect();
-    for (n, t) in tabs {
-        if let Some(x) = extra.get_mut(&n) {
-            x.tabs = t;
-        }
-    }
+    let extra: std::collections::HashMap<String, BoxExtra> = list.iter().map(|b| (b.name.clone(), BoxExtra { ports: forwarded(&b.name) })).collect();
     out(&box_table_with(&list, &extra, wide))?;
     if !g.quiet {
         for l in crate::ports_cmd::status_lines(&list.iter().map(|b| b.name.clone()).collect::<Vec<_>>()) {
