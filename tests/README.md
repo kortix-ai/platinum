@@ -121,6 +121,12 @@ need a migrated database, and host tests need Linux capabilities.
     body resets/truncation remain failures. Keep frame caps and existing
     deadlines unchanged. Real local Unix/TLS fixtures do not certify a guest VM
     or the live fleet.
+25. A container greeting is not a successful container run. Preserve the actual
+    command exit status instead of a trailing log filter's status, and require
+    both a successful exit and the expected output. Docker journeys respect the
+    selected template's catalogue minimums without adding a sizing retry.
+    Controlled-process oracle tests and local Docker-engine smoke do not
+    certify Platinum guest kernels, lifecycle behavior or under-load delivery.
 
 ## Running everything against a region
 
