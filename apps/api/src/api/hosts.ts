@@ -4062,6 +4062,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)
         .catch((e: any) => console.warn(`[hosts] grow_disk settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
     }
+    // A live resize whose /resize request stopped waiting is settled here; one
+    // still waiting settles it itself, and the token makes the second a no-op.
+    if (origCmd?.op === 'sandbox.resize_live' && origCmd.sandboxId) {
+      const { settleLiveResize } = await import('../liveResize');
+      await settleLiveResize(origCmd as any, body.status, body.errorMessage, body.result)
+        .catch((e: any) => console.warn(`[hosts] resize_live settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
+    }
 
     if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
       const r = (body.result ?? {}) as any;

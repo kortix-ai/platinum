@@ -1565,6 +1565,15 @@ const takeLiftoff = () => {
 // ── login / signup ────────────────────────────────────────────────
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
+// `?next=/ptxp/app`: where a page that sent the user here to sign in wants
+// them back. Same-origin paths only (`/x`, never `//host` or a URL).
+function safeNext() {
+  try {
+    const n = new URLSearchParams(window.location.search).get('next');
+    return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+  } catch { return null; }
+}
+
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
@@ -1672,7 +1681,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
           // Carry the invite through the redirect, or the auto-accept on the
           // dashboard never sees it and the invitee lands in their personal
           // workspace with the invite still pending.
-          callbackURL: window.location.origin + '/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''),
+          callbackURL: window.location.origin + (safeNext() ?? ('/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''))),
         }),
       });
       const j = await r.json();
@@ -2176,6 +2185,14 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           h('span', { className: 'truncate' }, label),
         ),
       ),
+    ),
+    // PTXP — the cloud-first dev surface (app/ptxp/app); a page, not a tab.
+    h('a', {
+      href: '/ptxp/app',
+      className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
+    },
+      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.shell?.()),
+      h('span', { className: 'truncate' }, 'PTXP'),
     ),
     // Docs — a nav-item-styled external link pinned below the scrollable
     // list (it's a page link, not a tab, so it lives outside `groups`)
@@ -9906,12 +9923,19 @@ function App() {
     key: 'login',
     launching, cold: launchCold,
     onAuthed: (o) => {
+      // Sent here to sign in (/ptxp/app): back there, not into the dashboard.
+      const next = safeNext();
+      if (next) { window.location.replace(next); return; }
       if (o?.launch) { setLaunchCold(false); setLaunching(true); }
       setSessionAuthed(true); setAuthedAt(Date.now());
     },
     onLaunchDone: () => { setLaunching(false); setLaunchCold(false); },
   }) : null;
 
+  // Already signed in, and asked to go back: go.
+  if (sessionAuthed && !launching && safeNext()) {
+    window.location.replace(safeNext());
+  }
   if (sessionAuthed === null) {
     return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }

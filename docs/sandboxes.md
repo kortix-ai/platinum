@@ -389,8 +389,39 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H
 
 `disk_gb` can only grow.
 
-- A `running` sandbox can grow `disk_gb` in place, without a restart: the guest sees the bigger disk within a second. Changing `cpu` or `ram_mb` needs a stopped sandbox.
+- A `running` sandbox can grow `disk_gb` in place, without a restart: the guest sees the bigger disk within a second.
+- A `running` sandbox can change `cpu` and `ram_mb` in place when its host supports live resize: processes and memory keep running. Change `disk_gb` in a separate request.
 - A `stopped` sandbox resizes by cold-booting: the disk survives, in-memory state does not.
+
+### Live CPU and memory resize
+
+A sandbox can be resized live only within the headroom it booted with. The answer says what the sandbox has afterwards, with `applies_at: "now"`:
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192}'
+# {"id":"sbx_01K…","state":"running","cpu":4,"ram_mb":8192,"disk_gb":20,"applies_at":"now",
+#  "requested":{"cpu":4,"ram_mb":8192},"partial":false,
+#  "live":{"max_cpu":16,"max_ram_mb":16384,"guest_cpus_online":4,"guest_mem_total_mb":7962}}
+```
+
+- New vCPUs are online inside the guest when the call returns, and `nproc` counts them.
+- Added memory is online when the call returns. `MemTotal` grows by the added amount, less the kernel's own bookkeeping for it.
+- A shrink removes vCPUs and then memory. Memory can go back down to the size the sandbox booted with, and only as far as the guest can free it. When it frees less, the answer has `"partial": true` and `ram_mb` is what the sandbox still has. You are billed for what the sandbox has, not for what you asked for.
+- You are billed at the old size up to the resize and at the new size from then on.
+- `cpu` and `ram_mb` stay within your plan's per-sandbox limits and your organization's pool, as for any resize.
+
+When a sandbox cannot be resized live, `/resize` answers `409 sandbox_not_resizable` with the reason and what to do instead:
+
+```json
+{"code":"sandbox_not_resizable","error":"this running sandbox cannot change cpu or ram_mb live (cpu 32 is above this boot's maximum of 16); stop it, then resize",
+ "live_resize":{"supported":false,"reason":"cpu 32 is above this boot's maximum of 16"},
+ "hint":{"action":"stop_then_resize","applies_at":"restart","steps":["POST /v1/sandboxes/sbx_01K…/stop","POST /v1/sandboxes/sbx_01K…/resize"]}}
+```
+
+This happens when the sandbox's host does not support live resize yet, when the sandbox booted before it did, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
+
+A `202` with `applies_at: "pending"` means the host has not finished yet. Read the sandbox for its size.
 
 A running sandbox whose own disk passes 90% used can also grow by itself, by half and at least 10 GB, when the platform enables it (`limits.disk_autogrow_max_gb`). It is billed at the new size. A guest that cannot grow its filesystem online keeps its size, and a live resize of it answers `409 disk_grow_unsupported`. A sandbox started before 2026-10-08 can have a root filesystem journal too small for an online grow; stopping it and resizing it cold-boots it with one that can, and it grows live from then on.
 

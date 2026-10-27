@@ -1,0 +1,231 @@
+//! The Platinum HTTP API, as ptxp uses it. DESIGN.md "ptxp-api" is the map;
+//! the wire shapes are apps/api/src/api/{sandboxes,volumes}.ts.
+//!
+//! - [`config`]: the `pt` CLI's profiles, lanes and token (`~/.config/platinum`).
+//! - [`auth`]: `ptxp login` (pt's loopback flow), whoami, logout.
+//! - [`Client`]: one pooled HTTPS client, pinned per sandbox origin.
+//! - [`metrics`]: every call and box operation timed, for the hill-climb loop.
+//! - [`boxes`]: a box is a root-volume sandbox with `pt.experience=box`.
+//! - [`exec`], [`sandbox`]: commands, managed processes, files, mounts, previews.
+//! - [`volumes`]: the home volume's files API and the missing-blocks upload.
+//! - [`ws`]: WebSocket connect (terminal, link) on the same TLS stack.
+//!
+//! Every fn is async on the caller's tokio runtime; nothing here spawns a
+//! runtime or blocks a worker (hashing runs in `spawn_blocking`).
+// ApiError::Http carries the body the retry rules read (code, missing,
+// upload_released); failures are rare next to the round trip they report.
+#![allow(clippy::result_large_err)]
+
+use std::fmt;
+
+pub use bytes::Bytes;
+pub use reqwest::Method;
+pub use serde_json::Value;
+
+pub use client::{pinnable_origin, Call, Client, Ctx};
+pub use error::{ApiError, CliError, Reported};
+
+pub mod auth;
+pub mod billing;
+pub mod boxes;
+pub mod cache;
+mod client;
+pub mod config;
+pub mod error;
+pub mod exec;
+pub mod metrics;
+pub mod sandbox;
+pub mod util;
+pub mod volumes;
+pub mod ws;
+
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod wire_tests;
+
+// ── names ────────────────────────────────────────────────────────────────────
+
+/// Names from docs/internal/ptxp.md "Objects" and "Disk layout", in one place.
+/// The box image itself (spec, setup script) belongs to the `ptxp` crate.
+pub mod spec {
+    /// The box template: one per image rev (`ptxp image`). A template its
+    /// boxes still use cannot be rebuilt in place (the platform refuses to
+    /// delete it, and a same-name build would rewrite the rootfs they share),
+    /// so a new rev is a new name and older boxes keep theirs.
+    pub const TEMPLATE: &str = "pt-experience-4";
+    /// The image rev [`TEMPLATE`] is built from (ptxp/image/setup.sh `REV`).
+    pub const IMAGE_REV: &str = "4";
+    pub const HOME_MOUNT: &str = "/home/dev";
+    pub const WORK: &str = "/work";
+    pub const BOX_PREFIX: &str = "box-";
+    /// Sandbox metadata keys (every value a string).
+    pub const META_KIND: &str = "pt.experience";
+    pub const META_BOX: &str = "pt.box";
+    pub const META_HOME: &str = "pt.home";
+    pub const KIND_BOX: &str = "box";
+    /// Where box setup puts this binary on every box.
+    pub const BOX_BIN: &str = "/usr/local/bin/ptxp";
+    /// The box's name, for its shells (boxes get no env at create: Known issues).
+    pub const BOX_NAME_FILE: &str = "/etc/pt-experience/box";
+    pub const MANIFEST: &str = "/.pt/manifest.json";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Size {
+        pub cpu: u32,
+        pub ram_mb: u32,
+        pub disk_gb: u32,
+    }
+    pub const DEFAULT_SIZE: Size = Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
+
+    impl Default for Size {
+        fn default() -> Size {
+            DEFAULT_SIZE
+        }
+    }
+
+    /// On a box: the home volume it mounts, written by box setup.
+    pub const HOME_FILE: &str = "/etc/pt-experience/home";
+
+    /// `PT_HOME_VOLUME`, else (on a box) [`HOME_FILE`], else `home`. Without
+    /// the file a box on another home (a second home, a test home) took the
+    /// org's `home`: its context listed that home's boxes, not its own.
+    pub fn home_volume() -> String {
+        std::env::var("PT_HOME_VOLUME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| if cfg!(target_os = "linux") { std::fs::read_to_string(HOME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) } else { None })
+            .unwrap_or_else(|| "home".into())
+    }
+
+    /// The shared workspace volume at [`WORK`] (R27): `PT_WORK_VOLUME`, else
+    /// `work` for the org's home and `<home>-work` for any other home (a
+    /// fixture home never names the real workspace).
+    pub fn work_volume() -> String {
+        if let Some(v) = std::env::var("PT_WORK_VOLUME").ok().filter(|s| !s.is_empty()) {
+            return v;
+        }
+        let home = home_volume();
+        if home == "home" {
+            "work".into()
+        } else {
+            format!("{home}-work")
+        }
+    }
+
+    /// `PT_BOX`, else `main`.
+    pub fn default_box() -> String {
+        std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "main".into())
+    }
+
+    /// `8 cpu · 16 GB`: the one way a size is written, everywhere.
+    pub fn size_text(cpu: u32, ram_mb: u32) -> String {
+        if ram_mb.is_multiple_of(1024) {
+            format!("{cpu} cpu · {} GB", ram_mb / 1024)
+        } else {
+            format!("{cpu} cpu · {:.1} GB", ram_mb as f64 / 1024.0)
+        }
+    }
+
+    /// `box-<name>`.
+    pub fn sandbox_name(box_name: &str) -> String {
+        format!("{BOX_PREFIX}{box_name}")
+    }
+}
+
+/// Local files ptxp reads and writes, all under the config dir.
+pub mod paths {
+    use std::path::PathBuf;
+
+    fn env_dir(k: &str) -> Option<PathBuf> {
+        std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+    /// `$HOME` (read on each call: tests set a fixture HOME).
+    pub fn home() -> PathBuf {
+        env_dir("HOME").unwrap_or_else(|| PathBuf::from("/"))
+    }
+    /// `$XDG_CONFIG_HOME/platinum`, else `~/.config/platinum` (the `pt` CLI's dir).
+    pub fn config_dir() -> PathBuf {
+        env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("platinum")
+    }
+    /// `$XDG_STATE_HOME/ptxp`, else `~/.local/state/ptxp` (metrics.jsonl).
+    pub fn state_dir() -> PathBuf {
+        env_dir("XDG_STATE_HOME").unwrap_or_else(|| home().join(".local/state")).join("ptxp")
+    }
+    /// The last box each name resolved to (`boxes.json`).
+    pub fn boxes_cache() -> PathBuf {
+        config_dir().join("boxes.json")
+    }
+    /// What boxes may do on this computer (`link.json`).
+    pub fn link_policy() -> PathBuf {
+        config_dir().join("link.json")
+    }
+    /// The link daemon for `box_name` (`link-<box>.pid`).
+    pub fn link_pid(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.pid"))
+    }
+    pub fn link_log(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.log"))
+    }
+    /// The ports the link forwards here (`{"<box port>": <local port>}`), for `ptxp status`.
+    pub fn link_ports(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.ports"))
+    }
+    /// The link's terminal endpoint while its daemon runs: `{"port","token"}`, 0600.
+    pub fn link_term(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.term"))
+    }
+    /// Present = the shell hook stays local (`ptxp hook off`).
+    pub fn hook_off() -> PathBuf {
+        config_dir().join("hook-off")
+    }
+    /// Per-file block hashes from the last upload (`~/.cache/ptxp/hashes.json`).
+    pub fn hash_cache() -> PathBuf {
+        env_dir("XDG_CACHE_HOME").unwrap_or_else(|| home().join(".cache")).join("ptxp/hashes.json")
+    }
+}
+
+// ── secrets ──────────────────────────────────────────────────────────────────
+
+/// A bearer value. Never printed: Debug and Display show `***`. Read it with
+/// [`Secret::expose`] only where it goes on the wire or into a 0600 file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Secret {
+        Secret(s.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+pub type Result<T, E = ApiError> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_never_print() {
+        let s = Secret::new("not-a-token");
+        assert_eq!(format!("{s} {s:?}"), "*** Secret(***)");
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(exec::sh_quote("it's"), r"'it'\''s'");
+    }
+}

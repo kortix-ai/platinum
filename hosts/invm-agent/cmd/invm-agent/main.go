@@ -155,6 +155,9 @@ type resp struct {
 	Disk *diskStats `json:"disk,omitempty"`
 	// free_temp_space — bytes freed by the safe-cleanup sweep.
 	FreedBytes int64 `json:"freed_bytes,omitempty"`
+	// cpu_online (compute.go) — the guest's vCPUs and memory after a live
+	// resize. omitempty: no other verb's reply ever carries it.
+	Compute *computeStats `json:"compute,omitempty"`
 	// ping — TRUE readiness of the in-VM runtime (the Kortix opencode daemon),
 	// distinct from "this agent's HTTP surface is up". A `ping` proving the
 	// agent is alive used to be flattened by the host into agent_ready=true even
@@ -309,7 +312,11 @@ func main() {
 func coldListen() net.Listener {
 	// The host's module disk, if attached (modprobe.go). Beside the listen
 	// path, never in it: nothing here may delay or stop the agent.
-	go setupModuleDisk()
+	// virtio_mem rides on the module disk (compute.go), so it loads after it.
+	go func() {
+		setupModuleDisk()
+		ensureVirtioMem(loadModuleByName)
+	}()
 	// Load the vsock module chain ourselves before listening. This works for
 	// any base image (alpine, ubuntu, webtop, scratch) — no dependency on
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
@@ -511,6 +518,8 @@ func handle(c net.Conn) {
 			out = doFreeTempSpace()
 		case "grow_rootfs":
 			out = doGrowRootfs() // growfs.go
+		case "cpu_online":
+			out = doCPUOnline() // compute.go
 		// Managed processes. Unlike exec, these outlive the connection that
 		// started them — the registry owns them, not this socket. See
 		// procmgr.go and docs/internal/guest-proc-protocol.md.

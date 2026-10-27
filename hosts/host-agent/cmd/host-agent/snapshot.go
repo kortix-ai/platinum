@@ -739,6 +739,16 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 			stopVM(sandboxID)
 		}
 	}()
+	defer noteLiveResizeOptOut(sandboxID, false)
+
+	// A template snapshot is every clone's config. One taken from a boot with
+	// live-resize headroom would hand a virtio-mem device and spare vCPU slots
+	// to the whole warm pool, which restores have never been validated with.
+	// Builders boot with liveResize:false (seedBaker); this is the fence for a
+	// control plane that predates that field on a host that has the flag on.
+	if c, cerr := chComputeOf(v.apiSock); cerr == nil && (c.MaxVcpus > c.BootVcpus || c.VirtioMem) {
+		return nil, fmt.Errorf("template snapshot refused: the builder booted with live-resize headroom (max %d vCPU, virtio-mem %v); boot it with liveResize:false", c.MaxVcpus, c.VirtioMem)
+	}
 
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	if err := os.RemoveAll(snapDir); err != nil {

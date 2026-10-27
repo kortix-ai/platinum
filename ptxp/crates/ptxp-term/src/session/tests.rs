@@ -1,0 +1,833 @@
+//! The session loop against a real WebSocket: a local stand-in for
+//! `/terminal` that echoes the init line like the box's root shell, prints the
+//! marker, and does what each test tells it.
+
+use super::*;
+use crate::{init_line, READY};
+use ptxp_api::boxes::BoxState;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicU32;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Echo, marker (`/dev/pts/<9+n>`), `drawn<n>`.
+    Ready,
+    /// Echo and `plain<n>`, no marker.
+    Silent,
+    /// Close 1000 right after the init line.
+    Exit,
+    /// Like Ready, the marker naming this stream offset (the holder's).
+    Held(u64),
+}
+
+enum Ctl {
+    Send(&'static [u8]),
+    Close(u16),
+    /// Drop the TCP connection, no close frame.
+    Cut,
+    /// Stop reading (and so stop answering pings).
+    Freeze,
+}
+
+#[derive(Debug, PartialEq)]
+enum Ev {
+    Init(usize, String),
+    Key(usize, Vec<u8>),
+}
+
+#[derive(Default)]
+struct Server {
+    conns: AtomicU32,
+    modes: Mutex<VecDeque<Mode>>,
+    ctls: Mutex<Vec<mpsc::UnboundedSender<Ctl>>>,
+}
+
+async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSender<Ev>) {
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else { return };
+        let (st, log) = (st.clone(), log.clone());
+        tokio::spawn(async move {
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+            let n = st.conns.fetch_add(1, Ordering::SeqCst) as usize;
+            let (ctx, mut ctl) = mpsc::unbounded_channel();
+            st.ctls.lock().unwrap().push(ctx);
+            let Some(Ok(first)) = ws.next().await else { return };
+            let init = first.into_text().unwrap().to_string();
+            let _ = log.send(Ev::Init(n, init.clone()));
+            let mode = st.modes.lock().unwrap().pop_front().unwrap_or(Mode::Ready);
+            let echo = format!("root@box:~# {}", init.replace('\n', "\r\n"));
+            ws.send(Message::Binary(echo.into_bytes().into())).await.unwrap();
+            match mode {
+                Mode::Ready => {
+                    let mut m = READY.to_vec();
+                    m.extend_from_slice(format!("/dev/pts/{}\x1b\\drawn{n}", 9 + n).as_bytes());
+                    ws.send(Message::Binary(m.into())).await.unwrap();
+                }
+                Mode::Held(off) => {
+                    let mut m = READY.to_vec();
+                    m.extend_from_slice(format!("/dev/pts/{};{off}\x1b\\drawn{n}", 9 + n).as_bytes());
+                    ws.send(Message::Binary(m.into())).await.unwrap();
+                }
+                Mode::Silent => ws.send(Message::Binary(format!("plain{n}").into_bytes().into())).await.unwrap(),
+                Mode::Exit => {
+                    let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "remote closed".into() })).await;
+                    return;
+                }
+            }
+            let mut frozen = false;
+            loop {
+                tokio::select! {
+                    m = ws.next(), if !frozen => match m {
+                        Some(Ok(Message::Binary(b))) => { let _ = log.send(Ev::Key(n, b.to_vec())); }
+                        Some(Ok(_)) => {}
+                        _ => return,
+                    },
+                    c = ctl.recv() => match c {
+                        Some(Ctl::Send(b)) => { let _ = ws.send(Message::Binary(Bytes::from_static(b))).await; }
+                        Some(Ctl::Close(code)) => {
+                            let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: "bye".into() })).await;
+                            // Let the client read it.
+                            while let Some(Ok(_)) = ws.next().await {}
+                            return;
+                        }
+                        Some(Ctl::Cut) | None => return,
+                        Some(Ctl::Freeze) => frozen = true,
+                    },
+                }
+            }
+        });
+    }
+}
+
+struct Fake {
+    port: u16,
+    fail: Mutex<VecDeque<ApiError>>,
+    connect_delay: Mutex<Duration>,
+    lookup_fail: Mutex<Option<ApiError>>,
+    lookups: AtomicU32,
+    execs: Mutex<Vec<String>>,
+    has_session: AtomicBool,
+    remembered: AtomicU32,
+    forgot: AtomicU32,
+}
+
+impl Remote for Fake {
+    async fn connect(&self, _b: &DevBox) -> Result<Ws, ApiError> {
+        let d = *self.connect_delay.lock().unwrap();
+        tokio::time::sleep(d).await;
+        if let Some(e) = self.fail.lock().unwrap().pop_front() {
+            return Err(e);
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/", self.port))
+            .await
+            .map_err(|e| ApiError::Connection("ws".into(), e.to_string()))?;
+        Ok(ws)
+    }
+    async fn exec(&self, _b: &DevBox, script: String) -> Option<String> {
+        let has = script.contains("--has ");
+        self.execs.lock().unwrap().push(script);
+        has.then(|| if self.has_session.load(Ordering::SeqCst) { "yes\n" } else { "no\n" }.to_string())
+            .or(Some(String::new()))
+    }
+    async fn lookup(&self, b: &DevBox) -> anyhow::Result<DevBox> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if let Some(e) = self.lookup_fail.lock().unwrap().take() {
+            return Err(e.into());
+        }
+        Ok(b.clone())
+    }
+    fn remember(&self, _b: &DevBox) {
+        self.remembered.fetch_add(1, Ordering::SeqCst);
+    }
+    fn forget(&self, _b: &DevBox) {
+        self.forgot.fetch_add(1, Ordering::SeqCst);
+    }
+    fn dim(&self, s: &str) -> String {
+        s.to_string()
+    }
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Out for Captured {
+    fn write(&mut self, data: &[u8]) {
+        self.0.lock().unwrap().extend_from_slice(data);
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+struct Rig {
+    fake: Arc<Fake>,
+    st: Arc<Server>,
+    log: mpsc::UnboundedReceiver<Ev>,
+    keys: mpsc::Sender<Input>,
+    events: mpsc::UnboundedSender<Event>,
+    out: Captured,
+    size: Arc<Mutex<(u16, u16)>>,
+    term: Option<Term>,
+}
+
+fn dev_box() -> DevBox {
+    DevBox {
+        id: "sbx_1".into(),
+        name: "main".into(),
+        sandbox_name: "box-main".into(),
+        state: BoxState::Running,
+        cpu: 4,
+        ram_mb: 8192,
+        disk_gb: 40,
+        region: None,
+        api_url: None,
+        home: Some("home".into()),
+        error: None,
+    }
+}
+
+fn tune() -> Tuning {
+    Tuning {
+        reveal: Duration::from_millis(150),
+        backoff: Duration::from_millis(5),
+        backoff_cap: Duration::from_millis(20),
+        debounce: Duration::from_millis(40),
+        ping: Duration::from_millis(50),
+        dead: Duration::from_millis(300),
+        dead_unproven: Duration::from_millis(300),
+        idle: Duration::from_millis(100),
+        kill: Duration::from_secs(1),
+    }
+}
+
+async fn rig(tty: bool) -> Rig {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let st = Arc::new(Server::default());
+    let (ltx, log) = mpsc::unbounded_channel();
+    tokio::spawn(serve(listener, st.clone(), ltx));
+    let fake = Arc::new(Fake {
+        port,
+        fail: Mutex::default(),
+        connect_delay: Mutex::new(Duration::ZERO),
+        lookup_fail: Mutex::default(),
+        lookups: AtomicU32::new(0),
+        execs: Mutex::default(),
+        has_session: AtomicBool::new(false),
+        remembered: AtomicU32::new(0),
+        forgot: AtomicU32::new(0),
+    });
+    let (keys, input) = mpsc::channel(64);
+    let (events, erx) = mpsc::unbounded_channel();
+    let out = Captured::default();
+    let size = Arc::new(Mutex::new((80u16, 24u16)));
+    let sz = size.clone();
+    let term = Term {
+        input,
+        events: erx,
+        out: Box::new(out.clone()),
+        size: Box::new(move || *sz.lock().unwrap()),
+        tty,
+        guard: None,
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    Rig { fake, st, log, keys, events, out, size, term: Some(term) }
+}
+
+impl Rig {
+    /// The session, running on its own task.
+    fn start(&mut self, opts: AttachOpts) -> tokio::task::JoinHandle<anyhow::Result<i32>> {
+        let (fake, term) = (self.fake.clone(), self.term.take().unwrap());
+        tokio::spawn(async move { run(&*fake, dev_box(), "tab-t", &opts, term, tune()).await })
+    }
+    async fn next(&mut self) -> Ev {
+        tokio::time::timeout(Duration::from_secs(5), self.log.recv()).await.expect("server event").unwrap()
+    }
+    async fn ctl(&self, n: usize, c: Ctl) {
+        for _ in 0..500 {
+            if let Some(tx) = self.st.ctls.lock().unwrap().get(n) {
+                let _ = tx.send(c);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no connection {n}");
+    }
+    async fn until_out(&self, s: &str) {
+        for _ in 0..500 {
+            if self.out.text().contains(s) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("never printed {s:?}: {:?}", self.out.text());
+    }
+    fn execs(&self) -> Vec<String> {
+        self.fake.execs.lock().unwrap().clone()
+    }
+    async fn key(&self, b: &'static [u8]) {
+        self.keys.send(Input::Data(Bytes::from_static(b))).await.unwrap();
+    }
+}
+
+async fn done(h: tokio::task::JoinHandle<anyhow::Result<i32>>) -> anyhow::Result<i32> {
+    tokio::time::timeout(Duration::from_secs(10), h).await.expect("session ended").unwrap()
+}
+
+fn cli(e: &anyhow::Error) -> &CliError {
+    e.downcast_ref::<CliError>().unwrap_or_else(|| panic!("not a CliError: {e:#}"))
+}
+
+#[tokio::test]
+async fn hides_the_echo_and_types_after_the_init_line() {
+    let mut r = rig(true).await;
+    // Typed before anything answered: held, sent after the init line.
+    r.key(b"early").await;
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, init) = r.next().await else { panic!() };
+    assert_eq!(init, init_line("tab-t", 80, 24));
+    assert_eq!(r.next().await, Ev::Key(0, b"early".to_vec()));
+    r.until_out("drawn0").await;
+    assert_eq!(r.out.text(), "drawn0", "the echo and prompt never show");
+    r.key(b"l").await;
+    r.key(b"s").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"l".to_vec()), "one frame per read, no batching");
+    assert_eq!(r.next().await, Ev::Key(0, b"s".to_vec()));
+    // Ctrl-C once attached is the box's.
+    r.key(b"\x03").await;
+    assert_eq!(r.next().await, Ev::Key(0, vec![3]));
+    r.ctl(0, Ctl::Send(b"\r\n[exited]\r\n")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.execs().is_empty(), "a session that ended is not killed: {:?}", r.execs());
+    let t = last_timings().unwrap();
+    assert!(t.connect_ms.is_some() && t.ready_ms.is_some() && t.drawn_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_detach_ends_the_window_and_keeps_the_session() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"[detached (from session tab-t)]\r\n")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.execs().is_empty());
+}
+
+#[tokio::test]
+async fn a_drop_reconnects_to_the_same_session() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Close(1011)).await;
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("hold tab-t"));
+    r.until_out("drawn1").await;
+    assert!(r.out.text().contains("reconnecting to main (1)"));
+    assert!(r.fake.lookups.load(Ordering::SeqCst) >= 1, "a box that went to sleep is woken");
+    // A cut (no close frame) too.
+    r.ctl(1, Ctl::Cut).await;
+    let Ev::Init(2, _) = r.next().await else { panic!() };
+    r.until_out("drawn2").await;
+    // Keys after a reconnect go to the new connection.
+    r.key(b"x").await;
+    assert_eq!(r.next().await, Ev::Key(2, b"x".to_vec()));
+    r.ctl(2, Ctl::Send(b"[exited]")).await;
+    r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert_eq!(last_timings().unwrap().reconnects, 2);
+}
+
+#[tokio::test]
+async fn closing_the_window_ends_the_session() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.events.send(Event::Hangup).unwrap();
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert_eq!(r.execs(), vec![kill_script("tab-t")]);
+}
+
+#[tokio::test]
+async fn keep_leaves_it_running() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts { keep: true, ..Default::default() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.events.send(Event::Hangup).unwrap();
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.execs().is_empty());
+}
+
+#[tokio::test]
+async fn the_terminal_going_away_is_a_hangup() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.keys.send(Input::Eof).await.unwrap();
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert_eq!(r.execs(), vec![kill_script("tab-t")]);
+}
+
+#[tokio::test]
+async fn ctrl_c_while_connecting_stays_local() {
+    let mut r = rig(true).await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_secs(30);
+    let h = r.start(AttachOpts { from_hook: true, ..Default::default() });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r.key(b"\x03").await;
+    assert_eq!(done(h).await.unwrap(), 130);
+}
+
+#[tokio::test]
+async fn a_cached_box_that_never_connected_is_looked_up_once() {
+    let mut r = rig(true).await;
+    r.fake.fail.lock().unwrap().push_back(ApiError::Connection("ws".into(), "refused".into()));
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.remembered.load(Ordering::SeqCst), 1);
+    r.until_out("drawn0").await;
+    assert!(!r.out.text().contains("reconnecting"));
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+fn http(status: u16) -> ApiError {
+    ApiError::Http {
+        method: "GET".into(),
+        path: "/v1/sandboxes/sbx_1/terminal".into(),
+        status,
+        code: None,
+        message: "no".into(),
+        body: ptxp_api::Value::Null,
+        retry_after: None,
+    }
+}
+
+#[tokio::test]
+async fn a_gone_box_is_forgotten() {
+    let mut r = rig(true).await;
+    r.fake.fail.lock().unwrap().push_back(http(404));
+    *r.fake.lookup_fail.lock().unwrap() = Some(http(404));
+    let e = done(r.start(AttachOpts::default())).await.unwrap_err();
+    assert_eq!(cli(&e).message, "box main is gone");
+    assert_eq!(r.fake.forgot.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_bad_token_is_not_retried() {
+    let mut r = rig(true).await;
+    r.fake.fail.lock().unwrap().push_back(http(401));
+    let e = done(r.start(AttachOpts::default())).await.unwrap_err();
+    assert_eq!(cli(&e).hint.as_deref(), Some("ptxp login"));
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_unreachable_box_gives_up_quickly() {
+    // Connects used: the first, the one after the lookup, then the retries.
+    for (from_hook, used) in [(true, 3), (false, 5)] {
+        let mut r = rig(true).await;
+        for _ in 0..10 {
+            r.fake.fail.lock().unwrap().push_back(ApiError::Timeout("ws".into()));
+        }
+        let e = done(r.start(AttachOpts { from_hook, ..Default::default() })).await.unwrap_err();
+        assert_eq!(cli(&e).message, "cannot reach main");
+        assert_eq!(10 - r.fake.fail.lock().unwrap().len(), used, "from_hook {from_hook}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_box_names_the_session_to_come_back_to() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    for _ in 0..(MAX_RECONNECTS + 5) {
+        r.fake.fail.lock().unwrap().push_back(ApiError::Connection("ws".into(), "reset".into()));
+    }
+    r.ctl(0, Ctl::Cut).await;
+    let e = done(h).await.unwrap_err();
+    assert_eq!(cli(&e).message, "lost main; your session is still there");
+    assert_eq!(cli(&e).hint.as_deref(), Some("ptxp attach main --tab tab-t"));
+}
+
+#[tokio::test]
+async fn ctrl_c_while_reconnecting_gives_up_and_keeps_the_session() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_secs(30);
+    r.ctl(0, Ctl::Cut).await;
+    r.until_out("reconnecting").await;
+    r.key(b"\x03").await;
+    let e = done(h).await.unwrap_err();
+    assert!(cli(&e).message.starts_with("lost main"));
+    assert!(r.execs().is_empty());
+}
+
+#[tokio::test]
+async fn resizes_are_debounced_and_reach_tmux_s_tty() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    for s in [(90, 30), (100, 30), (120, 40)] {
+        *r.size.lock().unwrap() = s;
+        r.events.send(Event::Winch).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(r.execs(), vec![resize_script("tab-t", 120, 40, Some("/dev/pts/9"))]);
+    // The same size again: nothing to do.
+    r.events.send(Event::Winch).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.execs().len(), 1);
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    done(h).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_resize_while_tmux_starts_is_sent_when_it_is_up() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Silent);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    // The init line said 80×24; the window changed before the reveal.
+    *r.size.lock().unwrap() = (132, 50);
+    r.events.send(Event::Winch).unwrap();
+    r.until_out("plain0").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // No marker: tmux's tty is unknown, so every client of the session.
+    assert_eq!(r.execs(), vec![resize_script("tab-t", 132, 50, None)]);
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    done(h).await.unwrap();
+}
+
+#[tokio::test]
+async fn without_the_marker_output_shows_after_the_timeout() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Silent);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.key(b"k").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.out.text(), "", "held");
+    r.until_out("plain0").await;
+    assert!(r.out.text().contains("root@box"), "the timeout shows everything held");
+    assert_eq!(r.next().await, Ev::Key(0, b"k".to_vec()));
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    done(h).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_1000_without_tmux_s_last_words_is_checked() {
+    let mut r = rig(true).await;
+    r.fake.has_session.store(true, Ordering::SeqCst);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    // The session is still there: the API lost the box, not the shell.
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.until_out("drawn1").await;
+    r.fake.has_session.store(false, Ordering::SeqCst);
+    r.ctl(1, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert_eq!(r.execs().iter().filter(|s| s.contains("--has ")).count(), 2);
+}
+
+#[tokio::test]
+async fn a_shell_that_exits_before_tmux_is_an_error() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Exit);
+    let e = done(r.start(AttachOpts::default())).await.unwrap_err();
+    assert!(cli(&e).message.contains("exited before the session started"));
+}
+
+#[tokio::test]
+async fn a_policy_close_is_not_retried() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Close(1008)).await;
+    let e = done(h).await.unwrap_err();
+    assert!(cli(&e).message.contains("refused the terminal"));
+    assert_eq!(r.st.conns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn piped_input_ends_with_ctrl_d_and_quiet() {
+    let mut r = rig(false).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.key(b"echo hi\n").await;
+    r.keys.send(Input::Eof).await.unwrap();
+    assert_eq!(r.next().await, Ev::Key(0, b"echo hi\n".to_vec()));
+    assert_eq!(r.next().await, Ev::Key(0, vec![4]));
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.execs().is_empty());
+}
+
+#[tokio::test]
+async fn piped_ctrl_c_is_just_a_byte() {
+    let mut r = rig(false).await;
+    r.key(b"\x03").await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    assert_eq!(r.next().await, Ev::Key(0, vec![3]));
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    done(h).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dead_connection_is_noticed() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    // The box stops answering anything, pings included (a laptop's sleep).
+    r.ctl(0, Ctl::Freeze).await;
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.until_out("drawn1").await;
+    r.ctl(1, Ctl::Send(b"[exited]")).await;
+    r.ctl(1, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+/// Keystrokes timed to the next output (`attach.echo`): one at a time, a
+/// paste is not a keystroke, and the path is the connection's.
+#[tokio::test]
+async fn keystroke_echoes_are_timed() {
+    let mut r = rig(true).await;
+    let (fake, term) = (r.fake.clone(), r.term.take().unwrap());
+    let h = tokio::spawn(async move { run_timed(&*fake, dev_box(), "tab-t", &AttachOpts::default(), term, tune()).await });
+    r.next().await;
+    r.until_out("drawn0").await;
+    for _ in 0..3 {
+        r.key(b"x").await;
+        assert_eq!(r.next().await, Ev::Key(0, b"x".to_vec()));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        r.ctl(0, Ctl::Send(b"x")).await;
+        r.until_out("x").await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.key(b"a long paste").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"a long paste".to_vec()));
+    r.ctl(0, Ctl::Send(b"a long paste")).await;
+    r.ctl(0, Ctl::Send(b"\r\n[exited]\r\n")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    let (res, t) = tokio::time::timeout(Duration::from_secs(10), h).await.unwrap().unwrap();
+    assert_eq!(res.unwrap(), 0);
+    assert_eq!(t.echo_api_us.len(), 3, "{:?}", t.echo_api_us);
+    assert!(t.echo_api_us.iter().all(|us| (15_000..1_000_000).contains(us)), "{:?}", t.echo_api_us);
+    assert!(t.echo_link_us.is_empty());
+}
+
+#[tokio::test]
+async fn the_holder_s_end_closes_the_window() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"bye\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.execs().is_empty(), "the end is known, no exec: {:?}", r.execs());
+    assert!(r.out.text().ends_with("drawn0bye"), "the marker never shows: {:?}", r.out.text());
+}
+
+#[tokio::test]
+async fn a_hooked_window_whose_shell_ends_at_once_stays_local() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts { from_hook: true, ..AttachOpts::default() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), crate::EXIT_SHELL_ENDED, "a broken box rc must not close every new window");
+    assert!(r.out.text().contains("exited at once, staying local"));
+    // Once the user typed, an exit is theirs: the window closes.
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts { from_hook: true, ..AttachOpts::default() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.key(b"exit\r").await;
+    r.next().await;
+    r.ctl(0, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_reconnect_resumes_at_the_byte_and_says_when_the_box_restarted() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Held(109), Mode::Held(0)]);
+    let h = r.start(AttachOpts { dir: Some("/work/Projects/app".into()), ..AttachOpts::default() });
+    let Ev::Init(0, init) = r.next().await else { panic!() };
+    assert!(init.contains("--dir '/work/Projects/app'") && !init.contains("--from"), "{init}");
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"abc")).await;
+    r.until_out("abc").await;
+    r.ctl(0, Ctl::Cut).await;
+    // 100 + "drawn0" + "abc": exactly where it stopped.
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 109"), "{init}");
+    r.until_out("drawn1").await;
+    assert!(!r.out.text().contains("restarted"));
+    r.ctl(1, Ctl::Cut).await;
+    let Ev::Init(2, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 115"), "{init}");
+    r.until_out("drawn2").await;
+    assert!(r.out.text().contains("main restarted: running processes stopped"), "{:?}", r.out.text());
+    r.ctl(2, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+// ── the new-window gate ──────────────────────────────────────────────────────
+
+mod gate {
+    use super::*;
+    use ptxp_ui::prompt::{Pick, PickOption};
+
+    fn pick(new_by_default: bool) -> Pick {
+        Pick { question: "main is busy · cpu 92% — open this window on a new box?".into(), options: vec![PickOption::new('y', ""), PickOption::new('n', "")], default: if new_by_default { 0 } else { 1 } }
+    }
+
+    /// A gate whose question is ready after `delay`; option 1 (`n`) opens here.
+    fn gate(q: Option<Pick>, delay: Duration, wait: Duration, timeout: Duration) -> (Gate, Arc<Mutex<Option<GateOutcome>>>) {
+        let outcome = Arc::new(Mutex::new(None));
+        let ask = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            q.map(|pick| Question { pick, here: 1 })
+        });
+        (Gate { ask, wait, timeout, outcome: outcome.clone() }, outcome)
+    }
+
+    impl Rig {
+        fn start_gated(&mut self, g: Gate) -> tokio::task::JoinHandle<anyhow::Result<i32>> {
+            let (fake, term) = (self.fake.clone(), self.term.take().unwrap());
+            tokio::spawn(async move { run_gated(&*fake, dev_box(), "tab-t", &AttachOpts { from_hook: true, ..Default::default() }, term, tune(), Some(g)).await })
+        }
+    }
+
+    fn got(o: &Arc<Mutex<Option<GateOutcome>>>) -> GateOutcome {
+        o.lock().unwrap().clone().expect("the gate reported")
+    }
+
+    #[tokio::test]
+    async fn no_question_opens_the_session_at_once() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(None, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        assert!(matches!(r.next().await, Ev::Init(0, _)));
+        r.until_out("drawn0").await;
+        assert_eq!(r.out.text(), "drawn0", "nothing was shown");
+        let out = got(&o);
+        assert!(!out.asked && !out.late && out.choice.is_none());
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_box_asks_and_y_goes_elsewhere_without_a_session() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::from_millis(30), Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        assert!(r.out.text().contains("main is busy · cpu 92%"), "{}", r.out.text());
+        r.key(b"y").await;
+        assert_eq!(done(h).await.unwrap(), crate::EXIT_ELSEWHERE);
+        assert!(r.log.try_recv().is_err(), "no init line: no session was started on the busy box");
+        let out = got(&o);
+        assert_eq!((out.asked, out.choice, out.how), (true, Some(0), Some(Answered::Key)));
+    }
+
+    #[tokio::test]
+    async fn n_opens_here_and_keys_typed_before_the_question_reach_the_box() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::from_millis(80), Duration::from_secs(2), Duration::from_secs(10));
+        r.key(b"ls").await;
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        r.key(b"n").await;
+        assert!(matches!(r.next().await, Ev::Init(0, _)));
+        assert_eq!(r.next().await, Ev::Key(0, b"ls".to_vec()), "typed before the question: the shell's, not an answer");
+        r.until_out("drawn0").await;
+        assert_eq!((got(&o).choice, got(&o).how), (Some(1), Some(Answered::Key)));
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enter_and_the_timeout_take_the_default() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(false)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[y/N]").await;
+        r.key(b"\r").await;
+        assert!(matches!(r.next().await, Ev::Init(0, _)), "n by default: here");
+        assert_eq!((got(&o).choice, got(&o).how), (Some(1), Some(Answered::Enter)));
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_millis(150));
+        let h = r.start_gated(g);
+        assert_eq!(done(h).await.unwrap(), crate::EXIT_ELSEWHERE, "Y by default, unanswered");
+        assert_eq!((got(&o).choice, got(&o).how), (Some(0), Some(Answered::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn a_late_question_is_dropped_and_ctrl_c_stays_local() {
+        let mut r = rig(true).await;
+        let (g, o) = gate(Some(pick(true)), Duration::from_secs(5), Duration::from_millis(100), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        assert!(matches!(r.next().await, Ev::Init(0, _)), "the window opened here");
+        assert!(got(&o).late && !got(&o).asked);
+        r.ctl(0, Ctl::Close(1000)).await;
+        done(h).await.unwrap();
+
+        let mut r = rig(true).await;
+        let (g, _o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        r.until_out("[Y/n]").await;
+        r.key(b"\x03").await;
+        assert_eq!(done(h).await.unwrap(), 130, "Ctrl-C: the hook stays local");
+    }
+
+    #[tokio::test]
+    async fn no_terminal_never_asks() {
+        let mut r = rig(false).await;
+        let (g, o) = gate(Some(pick(true)), Duration::ZERO, Duration::from_secs(2), Duration::from_secs(10));
+        let h = r.start_gated(g);
+        assert!(matches!(r.next().await, Ev::Init(0, _)));
+        assert!(!got(&o).asked);
+        r.ctl(0, Ctl::Close(1000)).await;
+        let _ = done(h).await;
+    }
+}

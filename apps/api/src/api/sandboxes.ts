@@ -7336,10 +7336,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // crashed) is otherwise PERMANENTLY STRANDED: it can't /start (no snapshot to
     // resume) and, pre-this, couldn't /resize either. Allow it so a cold boot
     // from the intact overlay recovers the workspace instead of stranding it.
-    // A RUNNING box can only grow its disk, and does so live (diskGrow.ts).
+    // A RUNNING box grows its disk live (diskGrow.ts) and changes cpu/ram_mb
+    // live when its VM booted with room for it (liveResize.ts); anything else
+    // needs it stopped first. Decided below, after the same caps every resize
+    // is held to.
     const live = sbx.state === 'running';
-    if (live && ((body.cpu != null && body.cpu !== sbx.cpu) || (body.ram_mb != null && body.ram_mb !== sbx.ramMb))) {
-      return err(c, 409, 'sandbox_not_resizable', 'a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb', { state: sbx.state });
+    const computeChange = (body.cpu != null && body.cpu !== sbx.cpu) || (body.ram_mb != null && body.ram_mb !== sbx.ramMb);
+    // PT_LIVE_RESIZE off on the box's host (the default): the answer a running
+    // box always got, before any cap, billing or host work (liveResize.ts
+    // hostLiveResizeEnabled).
+    if (live && computeChange) {
+      const { hostLiveResizeEnabled, hostMetadataOf } = await import('../liveResize');
+      const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+      if (!sbx.hostId || !hostLiveResizeEnabled(await hostMetadataOf(sbx.hostId), rootVol)) {
+        return err(c, 409, 'sandbox_not_resizable', 'a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb', { state: sbx.state });
+      }
     }
     if (!live && sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
       return err(c, 409, 'sandbox_not_resizable', `resize requires a running, stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
@@ -7396,6 +7407,56 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // now, so not yet counted — exclude it defensively and add the new size).
       const pv = await poolViolation(db, auth.orgId, newCpu, newRam, newDisk, id);
       if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
+    }
+    // Live cpu/ram resize of a running box (liveResize.ts): reserve the delta,
+    // resize the VM in place, settle billing at the old size. A VM that cannot
+    // (booted without headroom, past its maximum, an old guest or host) gets
+    // the answer it always got, plus what to do instead.
+    if (live && computeChange) {
+      if (newDisk !== sbx.diskGb) {
+        return err(c, 400, 'one_live_change', 'change cpu/ram_mb and disk_gb of a running sandbox in separate /resize requests');
+      }
+      const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+      const { resizeRunningCompute } = await import('../liveResize');
+      const r = await resizeRunningCompute({
+        id, orgId: sbx.orgId, hostId: sbx.hostId!, cpu: sbx.cpu, ramMb: sbx.ramMb,
+        diskGb: sbx.diskGb, createdBy: sbx.createdBy ?? null,
+      }, newCpu, newRam);
+      invalidateSbx(id);
+      if (r.ok) {
+        await audit(auth, 'sandbox.resize', `${id} ${sbx.cpu}c/${sbx.ramMb}m -> ${r.cpu}c/${r.ramMb}m live${r.partial ? ` (asked ${newCpu}c/${newRam}m)` : ''}`, c);
+        return c.json({
+          id, state: 'running', cpu: r.cpu, ram_mb: r.ramMb, disk_gb: sbx.diskGb, host_id: sbx.hostId,
+          applies_at: 'now',
+          requested: { cpu: newCpu, ram_mb: newRam },
+          partial: r.partial,
+          live: {
+            max_cpu: r.maxCpu ?? null, max_ram_mb: r.maxRamMb ?? null,
+            guest_cpus_online: r.guestCpusOnline ?? null, guest_mem_total_mb: r.guestMemTotalMb ?? null,
+          },
+        });
+      }
+      if (r.code === 'live_resize_unsupported') {
+        return err(c, 409, 'sandbox_not_resizable',
+          `this running sandbox cannot change cpu or ram_mb live (${r.reason}); stop it, then resize`,
+          {
+            state: sbx.state,
+            live_resize: { supported: false, reason: r.reason },
+            // What the client can do instead: stop, then /resize. A root-volume
+            // box takes the new size at its next start; any other box is
+            // cold-booted at it by the /resize itself.
+            hint: {
+              action: 'stop_then_resize',
+              applies_at: rootVol ? 'next_start' : 'restart',
+              steps: [`POST /v1/sandboxes/${id}/stop`, `POST /v1/sandboxes/${id}/resize`],
+            },
+          });
+      }
+      if (r.code === 'live_resize_pending') {
+        return c.json({ id, state: 'running', code: r.code, message: r.message, applies_at: 'pending', requested: { cpu: newCpu, ram_mb: newRam } }, 202);
+      }
+      const status = r.code === 'capacity' ? 503 : r.code === 'operation_in_progress' ? 409 : 500;
+      return err(c, status, r.code, r.message);
     }
     // A root-volume sandbox holds nothing on a host while stopped and every
     // start is a cold boot: cpu and ram take effect at the next start. Its

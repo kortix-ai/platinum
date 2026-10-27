@@ -1,0 +1,984 @@
+//! One attached window: the loop between this terminal and the box's PTY.
+//!
+//! One task selects over the socket, keystrokes, signals and timers, so a
+//! keystroke is one binary frame the moment it is read and output goes
+//! straight to fd 1. The platform side ([`Remote`]) and the terminal side
+//! ([`Term`]) are traits and channels so the tests drive a real WebSocket.
+//!
+//! The box side is a held shell ([`crate::hold`]): the bytes after its
+//! [`crate::READY`] marker are counted, so a reconnect resumes the stream at
+//! the byte it lost, and [`crate::hold::END`] says the shell ended.
+//!
+//! Lessons kept from attach.ts: close 1000 is the shell exiting; a cached box
+//! that never connected is looked up once and woken; any other drop comes back
+//! to the same session (300 ms × n, cap 5 s, 30 tries), waking a box that went
+//! to sleep; SIGHUP ends the session unless `--keep`.
+
+use crate::reveal::Reveal;
+use crate::{has_session_script, init_line_via, kill_script, raw, resize_script, AttachOpts, ENDED_AT_ONCE, EXIT_SHELL_ENDED, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
+use futures_util::{SinkExt, StreamExt};
+use ptxp_api::boxes::DevBox;
+use ptxp_api::ws::{Message, Ws};
+use ptxp_api::{ApiError, Bytes, CliError};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+/// The platform, as one session needs it.
+pub(crate) trait Remote: Sync {
+    /// The `/terminal` WebSocket of `b`.
+    fn connect(&self, b: &DevBox) -> impl Future<Output = Result<Ws, ApiError>> + Send;
+    /// Run `script` as root; stdout when it exited 0. Best effort.
+    fn exec(&self, b: &DevBox, script: String) -> impl Future<Output = Option<String>> + Send;
+    /// The box as it is now, woken when it is not running.
+    fn lookup(&self, b: &DevBox) -> impl Future<Output = anyhow::Result<DevBox>> + Send;
+    /// The last [`Remote::connect`] went over the link (its shell is dev's already).
+    fn via_link(&self) -> bool {
+        false
+    }
+    fn remember(&self, b: &DevBox);
+    fn forget(&self, b: &DevBox);
+    /// A note in the Dim tone.
+    fn dim(&self, s: &str) -> String;
+}
+
+pub(crate) enum Input {
+    Data(Bytes),
+    Eof,
+}
+
+pub(crate) enum Event {
+    /// SIGWINCH.
+    Winch,
+    /// SIGHUP or SIGTERM: the window closed.
+    Hangup,
+}
+
+/// Output: unbuffered, in order.
+pub(crate) trait Out: Send {
+    fn write(&mut self, data: &[u8]);
+}
+
+/// This terminal, as a session sees it.
+pub(crate) struct Term {
+    pub input: mpsc::Receiver<Input>,
+    pub events: mpsc::UnboundedReceiver<Event>,
+    pub out: Box<dyn Out>,
+    pub size: Box<dyn Fn() -> (u16, u16) + Send + Sync>,
+    /// stdin is a terminal: raw while attached, Ctrl-C while connecting
+    /// gives up, end of input is the window closing.
+    pub tty: bool,
+    /// Held so raw mode and the stdin reader end with the session.
+    pub guard: Option<raw::RawGuard>,
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Stdout;
+
+impl Out for Stdout {
+    fn write(&mut self, data: &[u8]) {
+        raw::track_alt(data);
+        raw::write_all(1, data);
+    }
+}
+
+impl Term {
+    /// The process's own terminal: raw mode (when stdin is one), a stdin
+    /// reader thread, SIGWINCH/SIGHUP/SIGTERM.
+    pub fn stdio() -> anyhow::Result<Term> {
+        let tty = raw::is_tty(0);
+        let guard = if tty { Some(raw::RawGuard::enter()?) } else { None };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (itx, input) = mpsc::channel(64);
+        spawn_stdin(itx, stop.clone());
+        let (etx, events) = mpsc::unbounded_channel();
+        spawn_signals(etx)?;
+        Ok(Term { input, events, out: Box::new(Stdout), size: Box::new(raw::size), tty, guard, stop })
+    }
+}
+
+/// A plain thread, not tokio's stdin: a blocked read there keeps the runtime
+/// from shutting down until the next keystroke. poll() with a timeout lets it
+/// end with the session; each read is sent as is (no batching).
+fn spawn_stdin(tx: mpsc::Sender<Input>, stop: Arc<AtomicBool>) {
+    std::thread::Builder::new()
+        .name("ptxp-stdin".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            while !stop.load(Ordering::SeqCst) {
+                let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one valid pollfd.
+                let r = unsafe { libc::poll(&mut p, 1, 200) };
+                if r == 0 || (r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)) {
+                    continue;
+                }
+                // SAFETY: buf is valid for its length.
+                let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    if tx.blocking_send(Input::Data(Bytes::copy_from_slice(&buf[..n as usize]))).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                if n < 0 && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
+                    continue;
+                }
+                // EOF, or EIO: the terminal is gone.
+                let _ = tx.blocking_send(Input::Eof);
+                return;
+            }
+        })
+        .expect("spawn stdin reader");
+}
+
+fn spawn_signals(tx: mpsc::UnboundedSender<Event>) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut winch = signal(SignalKind::window_change())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        loop {
+            let ev = tokio::select! {
+                Some(()) = winch.recv() => Event::Winch,
+                Some(()) = hup.recv() => Event::Hangup,
+                Some(()) = term.recv() => Event::Hangup,
+                else => return,
+            };
+            if tx.send(ev).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Timers, overridable by the tests.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tuning {
+    pub reveal: Duration,
+    pub backoff: Duration,
+    pub backoff_cap: Duration,
+    pub debounce: Duration,
+    /// Client pings: a laptop waking from sleep holds a dead TCP connection
+    /// that would swallow keystrokes until the kernel gives up (minutes).
+    pub ping: Duration,
+    /// Silence that means the connection is dead, once the box answered a ping.
+    pub dead: Duration,
+    /// The same before any pong (an edge that drops client pings must not
+    /// cost a reconnect every few seconds; the server pings every 25 s).
+    pub dead_unproven: Duration,
+    /// Piped stdin: after the last output, how long until the session is done.
+    pub idle: Duration,
+    /// SIGHUP: how long the kill-session exec may take.
+    pub kill: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning {
+            reveal: crate::REVEAL_TIMEOUT,
+            backoff: Duration::from_millis(300),
+            backoff_cap: Duration::from_secs(5),
+            debounce: Duration::from_millis(RESIZE_DEBOUNCE_MS),
+            ping: Duration::from_secs(5),
+            dead: Duration::from_secs(15),
+            dead_unproven: Duration::from_secs(80),
+            idle: Duration::from_millis(2500),
+            kill: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Where the time of one attach went, from the start of [`crate::attach`].
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Timings {
+    /// The WebSocket opened.
+    pub connect_ms: Option<u64>,
+    /// The first byte from the box.
+    pub first_byte_ms: Option<u64>,
+    /// The marker: the session is attached, output and keys flow.
+    pub ready_ms: Option<u64>,
+    /// The first output after the marker (the prompt drawing).
+    pub drawn_ms: Option<u64>,
+    /// Lookups (and wakes) of the box.
+    pub lookups: u32,
+    pub reconnects: u32,
+    /// A connection went over the link rather than the platform's terminal.
+    pub link: bool,
+    /// Keystroke → the next output, µs, per path (`attach.echo`; and which
+    /// path new windows lead with, `paths`).
+    #[serde(skip)]
+    pub echo_link_us: Vec<u64>,
+    #[serde(skip)]
+    pub echo_api_us: Vec<u64>,
+}
+
+/// Echo samples kept per session.
+const ECHO_SAMPLES_MAX: usize = 100_000;
+/// A keystroke is a small write; its echo a small frame soon after. Larger
+/// input (a paste) or output (a program printing) is not a sample.
+const ECHO_KEY_MAX: usize = 4;
+const ECHO_OUT_MAX: usize = 512;
+const ECHO_WAIT_MAX: Duration = Duration::from_secs(2);
+
+static LAST: Mutex<Option<Timings>> = Mutex::new(None);
+
+/// A question a new window asks before its session opens (same box or
+/// another, [`crate::newwin`]). `ask` runs while the connection opens (a
+/// task the caller spawned at once), so a box with no question opens as
+/// fast as without a gate.
+pub struct Gate {
+    /// The question, or None: open here.
+    pub ask: tokio::task::JoinHandle<Option<Question>>,
+    /// From the start of the attach: a question not ready by then is
+    /// dropped and the window opens here.
+    pub wait: Duration,
+    /// Unanswered this long: the default.
+    pub timeout: Duration,
+    /// Where the session reports what the gate did (the caller keeps a clone).
+    pub outcome: Arc<Mutex<Option<GateOutcome>>>,
+}
+
+impl Gate {
+    fn report(&self, o: GateOutcome) {
+        if let Ok(mut g) = self.outcome.lock() {
+            *g = Some(o);
+        }
+    }
+}
+
+/// What a [`Gate`] asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub pick: ptxp_ui::prompt::Pick,
+    /// The option that opens the session here.
+    pub here: usize,
+}
+
+/// How a question was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answered {
+    /// An option's key.
+    Key,
+    /// Enter: the default.
+    Enter,
+    /// No answer in time: the default.
+    Timeout,
+    /// The input ended: the default.
+    EndOfInput,
+}
+
+/// What the gate of the last attach did.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct GateOutcome {
+    /// The question was shown.
+    pub asked: bool,
+    /// The question was not ready by `wait`: the window opened here.
+    pub late: bool,
+    /// The option taken (None: nothing was asked, or Ctrl-C / the window closed).
+    pub choice: Option<usize>,
+    pub how: Option<Answered>,
+    /// How long the open connection waited for the question, ms.
+    pub held_ms: u64,
+    /// Shown → answered, ms.
+    pub answer_ms: Option<u64>,
+}
+
+enum Gated {
+    Here,
+    Elsewhere,
+    End(anyhow::Result<i32>),
+}
+
+pub(crate) fn last_timings() -> Option<Timings> {
+    LAST.lock().ok().and_then(|t| t.clone())
+}
+
+/// Typed while nothing reads it: held for the box (a paste survives), up to this.
+const HOLD_INPUT_MAX: usize = 1 << 20;
+const CTRL_C: u8 = 0x03;
+
+/// How a connection ended.
+enum End {
+    /// The shell exited (1000), or the window closed: the session result.
+    Done(anyhow::Result<i32>),
+    /// Reconnect.
+    Dropped,
+}
+
+/// [`Session::guarded`]: the value, or return the session's result.
+macro_rules! guard {
+    ($s:ident, $fut:expr, $ready:expr) => {
+        match $s.guarded($fut, $ready).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+}
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[cfg(test)]
+pub(crate) async fn run<R: Remote>(remote: &R, b: DevBox, session: &str, opts: &AttachOpts, term: Term, tune: Tuning) -> anyhow::Result<i32> {
+    run_gated(remote, b, session, opts, term, tune, None).await
+}
+
+pub(crate) async fn run_gated<R: Remote>(remote: &R, b: DevBox, session: &str, opts: &AttachOpts, term: Term, tune: Tuning, gate: Option<Gate>) -> anyhow::Result<i32> {
+    let (r, times) = run_timed_gated(remote, b, session, opts, term, tune, gate).await;
+    if let Ok(mut l) = LAST.lock() {
+        *l = Some(times);
+    }
+    r
+}
+
+#[cfg(test)]
+pub(crate) async fn run_timed<R: Remote>(
+    remote: &R,
+    b: DevBox,
+    session: &str,
+    opts: &AttachOpts,
+    term: Term,
+    tune: Tuning,
+) -> (anyhow::Result<i32>, Timings) {
+    run_timed_gated(remote, b, session, opts, term, tune, None).await
+}
+
+pub(crate) async fn run_timed_gated<R: Remote>(
+    remote: &R,
+    b: DevBox,
+    session: &str,
+    opts: &AttachOpts,
+    term: Term,
+    tune: Tuning,
+    gate: Option<Gate>,
+) -> (anyhow::Result<i32>, Timings) {
+    let t0 = Instant::now();
+    let mut s = Session {
+        remote,
+        b,
+        session,
+        opts,
+        term,
+        tune,
+        t0,
+        times: Timings::default(),
+        held: Vec::new(),
+        modes: crate::modes::Modes::default(),
+        stdin_ended: false,
+        slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
+        slow_shown: false,
+        echo_at: None,
+        stream: None,
+        typed: false,
+        ready_at: None,
+        ended: false,
+        size_seen: None,
+        gate,
+    };
+    let r = s.run().await;
+    // Raw mode off before the caller prints anything (the error, the shell).
+    drop(s.term.guard.take());
+    (r, s.times)
+}
+
+/// A new window that is still blank after this says what it is waiting for
+/// (one faint line the first output clears).
+const SLOW: Duration = Duration::from_millis(250);
+
+struct Session<'a, R: Remote> {
+    remote: &'a R,
+    b: DevBox,
+    session: &'a str,
+    opts: &'a AttachOpts,
+    term: Term,
+    tune: Tuning,
+    t0: Instant,
+    times: Timings,
+    /// Keystrokes waiting for a ready connection.
+    held: Vec<u8>,
+    /// Mouse and focus reports the box asked for (crate::modes).
+    modes: crate::modes::Modes,
+    /// Piped stdin ended (Ctrl-D sent or held).
+    stdin_ended: bool,
+    /// When to say "connecting to <box>…", until the first connection is ready.
+    slow_at: Option<tokio::time::Instant>,
+    slow_shown: bool,
+    /// The keystroke whose echo is awaited (one at a time: typing faster
+    /// than the round trip samples every other key).
+    echo_at: Option<Instant>,
+    /// Where the session's stream is, once a marker named it: the offset a
+    /// reconnect resumes at.
+    stream: Option<u64>,
+    /// The user sent something (a session that ends untouched right away is
+    /// a broken box shell, not the user's exit).
+    typed: bool,
+    /// The first connection's marker.
+    ready_at: Option<Instant>,
+    /// The holder said the shell ended.
+    ended: bool,
+    /// The box's cpu/ram when the last connection opened.
+    size_seen: Option<(u32, u32)>,
+    /// The question asked before the first session opens.
+    gate: Option<Gate>,
+}
+
+impl<R: Remote> Session<'_, R> {
+    /// Output arrived: the awaited keystroke's echo, when it is one.
+    fn echoed(&mut self, out_len: usize, link: bool) {
+        let Some(t) = self.echo_at.take() else { return };
+        let d = t.elapsed();
+        let v = if link { &mut self.times.echo_link_us } else { &mut self.times.echo_api_us };
+        if d < ECHO_WAIT_MAX && out_len <= ECHO_OUT_MAX && v.len() < ECHO_SAMPLES_MAX {
+            v.push(d.as_micros() as u64);
+        }
+    }
+
+    fn ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    fn note(&mut self, s: &str) {
+        let line = format!("\r\n{}\r\n", self.remote.dim(s));
+        self.term.out.write(line.as_bytes());
+    }
+
+    fn slow(&mut self) {
+        self.slow_note(&format!("⬡ {}…", self.b.name));
+    }
+
+    /// The shell ended: 0, or [`EXIT_SHELL_ENDED`] when it ended at once
+    /// in a window the hook opened and the user never touched (the hook then
+    /// stays local instead of closing every new window).
+    fn shell_ended(&mut self) -> anyhow::Result<i32> {
+        let at_once = self.ready_at.is_some_and(|t| t.elapsed() < ENDED_AT_ONCE);
+        if self.opts.from_hook && !self.typed && at_once {
+            self.note(&format!("ptxp: the shell on {} exited at once, staying local (ptxp doctor {})", self.b.name, self.b.name));
+            return Ok(EXIT_SHELL_ENDED);
+        }
+        Ok(0)
+    }
+
+
+
+    /// One status line while the window is blank; the first output clears it.
+    fn slow_note(&mut self, s: &str) {
+        self.slow_at = None;
+        if self.term.tty {
+            self.slow_shown = true;
+            let line = format!("\r\x1b[K{}", self.remote.dim(s));
+            self.term.out.write(line.as_bytes());
+        }
+    }
+
+    fn lost(&self) -> anyhow::Error {
+        CliError::new(format!("lost {}; your session is still there", self.b.name))
+            .hint(format!("ptxp attach {} --tab {}", self.b.name, self.session))
+            .into()
+    }
+
+    async fn run(&mut self) -> anyhow::Result<i32> {
+        let remote = self.remote;
+        let mut ever_open = false;
+        let mut ever_ready = false;
+        let mut looked_up = false;
+        let mut attempt: u32 = 0;
+        loop {
+            if attempt > 0 {
+                // Before any connection: the hook's window falls back to the local shell soon.
+                let max = if ever_open { MAX_RECONNECTS } else if self.opts.from_hook { 1 } else { 3 };
+                if attempt > max {
+                    return Err(if ever_ready { self.lost() } else { self.unreachable() });
+                }
+                if ever_ready {
+                    self.note(&format!("… reconnecting to {} ({attempt})", self.b.name));
+                }
+                let wait = (self.tune.backoff * attempt).min(self.tune.backoff_cap);
+                guard!(self, tokio::time::sleep(wait), ever_ready);
+                // A box that went to sleep meanwhile is woken first.
+                self.times.lookups += 1;
+                let b = self.b.clone();
+                if let Ok(nb) = guard!(self, remote.lookup(&b), ever_ready) {
+                    self.b = nb;
+                }
+            }
+            let size = (self.term.size)();
+            let b = self.b.clone();
+            let ws = match guard!(self, remote.connect(&b), ever_ready) {
+                Ok(ws) => ws,
+                Err(e) => {
+                    if let Some(fatal) = fatal(&e, &self.b) {
+                        return Err(fatal);
+                    }
+                    // Never connected (a cached box that stopped, moved or is gone): look it up once.
+                    if !ever_open && !looked_up {
+                        looked_up = true;
+                        if e.status() == Some(409) {
+                            self.slow_note(&format!("waking {}…", self.b.name));
+                        }
+                        self.times.lookups += 1;
+                        match guard!(self, remote.lookup(&b), ever_ready) {
+                            Ok(nb) => {
+                                self.b = nb;
+                                remote.remember(&self.b);
+                                continue;
+                            }
+                            Err(le) => {
+                                if le.downcast_ref::<ApiError>().is_some_and(|a| a.is_not_found()) {
+                                    remote.forget(&self.b);
+                                    return Err(CliError::new(format!("box {} is gone", self.b.name)).hint("ptxp status").into());
+                                }
+                                return Err(le);
+                            }
+                        }
+                    }
+                    attempt += 1;
+                    continue;
+                }
+            };
+            if ever_open {
+                self.times.reconnects += 1;
+            } else {
+                self.times.connect_ms = Some(self.ms());
+                ever_open = true;
+            }
+            if let Some(g) = self.gate.take() {
+                let mut ws = ws;
+                match self.ask(g).await {
+                    Gated::Here => {}
+                    Gated::Elsewhere => {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), ws.close(None)).await;
+                        return Ok(crate::EXIT_ELSEWHERE);
+                    }
+                    Gated::End(r) => return r,
+                }
+                // A connection that died while the question was up: a reconnect.
+                match self.connected(ws, size, &mut ever_ready, &mut attempt).await {
+                    End::Done(r) => return r,
+                    End::Dropped => attempt += 1,
+                }
+                continue;
+            }
+            match self.connected(ws, size, &mut ever_ready, &mut attempt).await {
+                End::Done(r) => return r,
+                End::Dropped => attempt += 1,
+            }
+        }
+    }
+
+    /// The gate's question, once the first connection is open: wait for it
+    /// until `gate.wait` from the start (a question not ready by then is
+    /// dropped: the window opens here), show it, take one key, or the
+    /// default after `gate.timeout`.
+    async fn ask(&mut self, mut g: Gate) -> Gated {
+        // The question's task is not stopped when the window stops waiting:
+        // a late probe still lands where the caller keeps it (the next window).
+        let held = Instant::now();
+        let deadline = tokio::time::Instant::from_std(self.t0 + g.wait).max(tokio::time::Instant::now());
+        let mut out = GateOutcome::default();
+        let pick = match self.guarded(tokio::time::timeout_at(deadline, &mut g.ask), false).await {
+            Ok(Ok(Ok(p))) => p,
+            Ok(Ok(Err(_))) => None,
+            Ok(Err(_)) => {
+                out.late = true;
+                None
+            }
+            Err(r) => return Gated::End(r),
+        };
+        out.held_ms = held.elapsed().as_millis() as u64;
+        let Some(Question { pick, here }) = pick.filter(|q| self.term.tty && !q.pick.options.is_empty()) else {
+            g.report(out);
+            return Gated::Here;
+        };
+        out.asked = true;
+        self.slow_at = None;
+        self.slow_shown = false;
+        let caps = *ptxp_ui::caps();
+        let caps = caps.at_width((self.term.size)().0);
+        self.term.out.write(format!("\r\x1b[K{}", pick.render(&caps)).as_bytes());
+        let asked = Instant::now();
+        let timeout = tokio::time::sleep(g.timeout);
+        tokio::pin!(timeout);
+        let fallback = pick.default.min(pick.options.len() - 1);
+        let (choice, how) = loop {
+            tokio::select! {
+                i = self.term.input.recv() => match i {
+                    Some(Input::Data(d)) => match pick.key(&d) {
+                        ptxp_ui::prompt::PickKey::Done(i) => {
+                            let enter = d.iter().any(|c| *c == b'\r' || *c == b'\n') && !d.iter().any(|c| c.is_ascii_alphanumeric());
+                            break (i, if enter { Answered::Enter } else { Answered::Key });
+                        }
+                        ptxp_ui::prompt::PickKey::Cancel => {
+                            self.term.out.write(b"\r\x1b[K");
+                            out.answer_ms = Some(asked.elapsed().as_millis() as u64);
+                            g.report(out);
+                            return Gated::End(Ok(130));
+                        }
+                        ptxp_ui::prompt::PickKey::Ignore => {}
+                    },
+                    Some(Input::Eof) | None => break (fallback, Answered::EndOfInput),
+                },
+                Some(ev) = self.term.events.recv() => if let Event::Hangup = ev {
+                    g.report(out);
+                    return Gated::End(Ok(0));
+                },
+                _ = &mut timeout => break (fallback, Answered::Timeout),
+            }
+        };
+        self.term.out.write(b"\r\x1b[K");
+        out.choice = Some(choice);
+        out.how = Some(how);
+        out.answer_ms = Some(asked.elapsed().as_millis() as u64);
+        g.report(out);
+        if choice == here {
+            // Back to a blank window waiting for its prompt.
+            self.slow_at = Some(tokio::time::Instant::now() + SLOW);
+            Gated::Here
+        } else {
+            Gated::Elsewhere
+        }
+    }
+
+    fn unreachable(&self) -> anyhow::Error {
+        CliError::new(format!("cannot reach {}", self.b.name)).hint(format!("ptxp doctor {}", self.b.name)).into()
+    }
+
+    /// Ctrl-C before the box ever answered: give up (the hook stays local).
+    /// During a reconnect: give up, the session stays.
+    fn give_up(&mut self, ever_ready: bool) -> anyhow::Result<i32> {
+        if ever_ready {
+            Err(self.lost())
+        } else {
+            Ok(130)
+        }
+    }
+
+    /// Keystrokes and signals while nothing is connected. Some(result) ends the session.
+    fn idle_input(&mut self, i: Option<Input>, ever_ready: bool) -> Option<anyhow::Result<i32>> {
+        match i {
+            Some(Input::Data(d)) => {
+                if self.term.tty && d.contains(&CTRL_C) {
+                    return Some(self.give_up(ever_ready));
+                }
+                self.typed = true;
+                if self.held.len() + d.len() <= HOLD_INPUT_MAX {
+                    self.held.extend_from_slice(&d);
+                }
+                None
+            }
+            Some(Input::Eof) | None => {
+                // Piped input ended: the shell gets Ctrl-D once it is there.
+                self.stdin_ended = true;
+                self.held.push(0x04);
+                None
+            }
+        }
+    }
+
+    /// `fut`, while watching keystrokes and signals: Err(result) when Ctrl-C
+    /// or the window closing ends the session first.
+    async fn guarded<F: Future>(&mut self, fut: F, ever_ready: bool) -> Result<F::Output, anyhow::Result<i32>> {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                r = &mut fut => return Ok(r),
+                i = self.term.input.recv(), if !self.stdin_ended => match i {
+                    // The terminal is gone (EOF/EIO on a tty): the window closed.
+                    Some(Input::Eof) | None if self.term.tty => return Err(self.hangup(ever_ready).await),
+                    i => if let Some(r) = self.idle_input(i, ever_ready) { return Err(r) },
+                },
+                Some(ev) = self.term.events.recv() => if let Event::Hangup = ev { return Err(self.hangup(ever_ready).await) },
+                _ = sleep_until(self.slow_at) => self.slow(),
+            }
+        }
+    }
+
+    /// The window closed: end the session with it (unless --keep), exit 0.
+    async fn hangup(&mut self, session_exists: bool) -> anyhow::Result<i32> {
+        if session_exists && !self.opts.keep {
+            let _ = tokio::time::timeout(self.tune.kill, self.remote.exec(&self.b, kill_script(self.session))).await;
+        }
+        Ok(0)
+    }
+
+    async fn connected(&mut self, mut ws: Ws, size: (u16, u16), ever_ready: &mut bool, attempt: &mut u32) -> End {
+        let tune = self.tune;
+        let remote = self.remote;
+        let b = self.b.clone();
+        let session = self.session;
+        let link = remote.via_link();
+        if link {
+            self.times.link = true;
+        }
+        self.echo_at = None;
+        let asked = self.stream;
+        let init = init_line_via(self.session, size.0, size.1, link, self.opts.dir.as_deref(), asked);
+        if !send(&mut ws, Message::Text(init.into()), self.tune.dead).await {
+            return End::Dropped;
+        }
+        let mut reveal = Reveal::new();
+        let reveal_at = tokio::time::sleep(tune.reveal);
+        tokio::pin!(reveal_at);
+        let mut drawn = false;
+        let mut first = true;
+        // The size the box has, and the size this window wants.
+        let mut applied = size;
+        let mut want = size;
+        let mut resize_at: Option<tokio::time::Instant> = None;
+        let mut resizing: Option<BoxFut<'_, Option<String>>> = None;
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + tune.ping, tune.ping);
+        let mut last_rx = Instant::now();
+        let mut pong_seen = false;
+        let mut idle_at = self.stdin_ended.then(|| tokio::time::Instant::now() + tune.idle);
+        // The last output (a box running tmux itself: `[exited]`, `[detached …]`).
+        let mut tail: Vec<u8> = Vec::new();
+
+        macro_rules! ready {
+            ($self:ident) => {{
+                *ever_ready = true;
+                *attempt = 0;
+                $self.slow_at = None;
+                $self.times.ready_ms.get_or_insert($self.ms());
+                $self.ready_at.get_or_insert_with(Instant::now);
+                $self.stream = reveal.offset();
+                let seen = $self.size_seen.replace((b.cpu, b.ram_mb));
+                // Asked to resume, got a new session: the box restarted under us.
+                if let (Some(a), Some(got)) = (asked, $self.stream) {
+                    if got < a {
+                        let why = if seen.is_some_and(|z| z != (b.cpu, b.ram_mb)) { format!(" (resized to {})", ptxp_api::spec::size_text(b.cpu, b.ram_mb)) } else { String::new() };
+                        $self.note(&format!("{} restarted{why}: running processes stopped; /work and your home are kept", b.name));
+                    }
+                }
+                if !$self.held.is_empty() {
+                    let keys = Bytes::from($self.modes.filter(&std::mem::take(&mut $self.held)));
+                    if !send(&mut ws, Message::Binary(keys), $self.tune.dead).await {
+                        return End::Dropped;
+                    }
+                }
+                // A resize while the session was starting (the first one rides on the first output).
+                want = ($self.term.size)();
+                if want != applied {
+                    resize_at = Some(tokio::time::Instant::now());
+                }
+            }};
+        }
+
+        loop {
+            tokio::select! {
+                m = ws.next() => {
+                    last_rx = Instant::now();
+                    let data: Bytes = match m {
+                        Some(Ok(Message::Binary(d))) => d,
+                        Some(Ok(Message::Text(t))) => Bytes::copy_from_slice(t.as_bytes()),
+                        Some(Ok(Message::Pong(_))) => { pong_seen = true; continue }
+                        Some(Ok(Message::Ping(_) | Message::Frame(_))) => continue,
+                        Some(Ok(Message::Close(f))) => {
+                            let code = f.as_ref().map(|f| u16::from(f.code)).unwrap_or(1005);
+                            let reason = f.map(|f| f.reason.to_string()).unwrap_or_default();
+                            return self.closed(code, &reason, &reveal, &tail).await;
+                        }
+                        Some(Err(_)) | None => return self.closed(1006, "", &reveal, &tail).await,
+                    };
+                    if first {
+                        first = false;
+                        self.times.first_byte_ms.get_or_insert(self.ms());
+                    }
+                    self.echoed(data.len(), link);
+                    if idle_at.is_some() {
+                        idle_at = Some(tokio::time::Instant::now() + tune.idle);
+                    }
+                    let shown = if reveal.is_open() { Some(data.to_vec()) } else {
+                        let o = reveal.push(&data);
+                        if o.is_some() {
+                            ready!(self);
+                        }
+                        o
+                    };
+                    let shown = shown.map(|mut o| {
+                        if let Some(i) = crate::reveal::find(&o, crate::hold::END) {
+                            o.drain(i..i + crate::hold::END.len());
+                            self.ended = true;
+                        }
+                        if let Some(st) = self.stream.as_mut() {
+                            *st += o.len() as u64;
+                        }
+                        o
+                    });
+                    if let Some(o) = shown {
+                        if !o.is_empty() {
+                            if !drawn {
+                                drawn = true;
+                                self.times.drawn_ms.get_or_insert(self.ms());
+                                if std::mem::take(&mut self.slow_shown) {
+                                    self.term.out.write(b"\r\x1b[K");
+                                }
+                            }
+                            self.modes.observe(&o);
+                            self.term.out.write(&o);
+                            tail.extend_from_slice(&o);
+                            if tail.len() > 512 {
+                                tail.drain(..tail.len() - 256);
+                            }
+                        }
+                    }
+                }
+                i = self.term.input.recv(), if !self.stdin_ended => match i {
+                    Some(Input::Data(d)) => {
+                        // Mouse/focus reports the box never asked for (a local terminal left in
+                        // tracking mode) would be typed into whatever reads the box's terminal.
+                        let d: Bytes = if d.contains(&0x1b) { Bytes::from(self.modes.filter(&d)) } else { d };
+                        if d.is_empty() {
+                            continue;
+                        }
+                        if reveal.is_open() {
+                            let key = d.len() <= ECHO_KEY_MAX;
+                            self.typed = true;
+                            if !send(&mut ws, Message::Binary(d), self.tune.dead).await {
+                                return End::Dropped;
+                            }
+                            if key && self.echo_at.is_none() {
+                                self.echo_at = Some(Instant::now());
+                            }
+                        } else if self.held.len() + d.len() <= HOLD_INPUT_MAX {
+                            self.typed = true;
+                            self.held.extend_from_slice(&d);
+                        }
+                    }
+                    Some(Input::Eof) | None => {
+                        if self.term.tty {
+                            close(&mut ws).await;
+                            return End::Done(self.hangup(true).await);
+                        }
+                        // Piped input ended: tell the shell (Ctrl-D), then end once output goes quiet.
+                        self.stdin_ended = true;
+                        let eot = Bytes::from_static(&[0x04]);
+                        if reveal.is_open() {
+                            let _ = send(&mut ws, Message::Binary(eot), self.tune.dead).await;
+                        } else {
+                            self.held.push(0x04);
+                        }
+                        idle_at = Some(tokio::time::Instant::now() + tune.idle);
+                    }
+                },
+                Some(ev) = self.term.events.recv() => match ev {
+                    Event::Hangup => {
+                        close(&mut ws).await;
+                        return End::Done(self.hangup(true).await);
+                    }
+                    Event::Winch => {
+                        want = (self.term.size)();
+                        if reveal.is_open() {
+                            resize_at = Some(tokio::time::Instant::now() + tune.debounce);
+                        }
+                    }
+                },
+                _ = sleep_until(self.slow_at) => self.slow(),
+                _ = &mut reveal_at, if !reveal.is_open() => {
+                    let o = reveal.flush();
+                    ready!(self);
+                    if !o.is_empty() {
+                        self.term.out.write(&o);
+                    }
+                }
+                _ = sleep_until(resize_at), if resizing.is_none() => {
+                    resize_at = None;
+                    if want != applied {
+                        applied = want;
+                        resizing = Some(Box::pin(remote.exec(&b, resize_script(session, want.0, want.1, reveal.tty()))));
+                    }
+                }
+                _ = async { resizing.as_mut().unwrap().await }, if resizing.is_some() => {
+                    resizing = None;
+                    // A drag that went on while the exec ran.
+                    if want != applied {
+                        resize_at = Some(tokio::time::Instant::now());
+                    }
+                }
+                _ = ping.tick() => {
+                    let dead = if pong_seen { tune.dead } else { tune.dead_unproven };
+                    if last_rx.elapsed() > dead {
+                        return End::Dropped;
+                    }
+                    if !send(&mut ws, Message::Ping(Bytes::new()), self.tune.dead).await {
+                        return End::Dropped;
+                    }
+                }
+                _ = sleep_until(idle_at) => {
+                    close(&mut ws).await;
+                    return End::Done(Ok(0));
+                }
+            }
+        }
+    }
+
+    async fn closed(&mut self, code: u16, reason: &str, reveal: &Reveal, tail: &[u8]) -> End {
+        if self.ended {
+            return End::Done(self.shell_ended());
+        }
+        match code {
+            1000 => {
+                if !reveal.is_open() {
+                    // The shell exited before the session started (no dev, an old ptxp): show why.
+                    return End::Done(Err(CliError::new(format!("the shell on {} exited before the session started", self.b.name))
+                        .hint(format!("ptxp up {}, then ptxp doctor {}", self.b.name, self.b.name))
+                        .into()));
+                }
+                let said = |w: &[u8]| crate::reveal::find(tail, w).is_some();
+                if said(b"[exited]") || said(b"[detached") || said(b"[server exited]") || said(b"[terminated]") {
+                    return End::Done(self.shell_ended());
+                }
+                // 1000 without the holder's end: the API lost the box, or the
+                // shell really ended. One exec tells.
+                match self.remote.exec(&self.b, has_session_script(self.session)).await {
+                    Some(o) if o.trim() == "yes" => End::Dropped,
+                    _ => End::Done(self.shell_ended()),
+                }
+            }
+            // Policy (forbidden, no terminal for this runtime): retrying will not help.
+            1008 => End::Done(Err(CliError::new(format!("{} refused the terminal: {reason}", self.b.name)).into())),
+            _ => End::Dropped,
+        }
+    }
+}
+
+/// Refusals a retry cannot fix.
+fn fatal(e: &ApiError, b: &DevBox) -> Option<anyhow::Error> {
+    match e.status()? {
+        401 => Some(CliError::new("not signed in").hint("ptxp login").into()),
+        403 => Some(CliError::new(format!("this key may not open a terminal on {}: {e}", b.name)).hint("ptxp login").into()),
+        _ => None,
+    }
+}
+
+/// Send, or give up on a connection that cannot take it (a dead TCP
+/// connection holds a large write for minutes: the dead check, Ctrl-C and
+/// SIGHUP must keep running).
+async fn send(ws: &mut Ws, m: Message, dead: Duration) -> bool {
+    matches!(tokio::time::timeout(dead, ws.send(m)).await, Ok(Ok(())))
+}
+
+/// A close frame, never waiting long on a dead connection.
+async fn close(ws: &mut Ws) {
+    let _ = tokio::time::timeout(Duration::from_millis(300), ws.close(None)).await;
+}
+
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod live;
+#[cfg(test)]
+mod tests;

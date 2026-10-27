@@ -1,0 +1,76 @@
+# ptxp — the Platinum Experience, one static binary. DESIGN.md is the map;
+# docs/internal/ptxp.md is the contract.
+[workspace]
+resolver = "2"
+members = [
+  "crates/ptxp-ui",
+  "crates/ptxp-api",
+  "crates/ptxp-term",
+  "crates/ptxp-link",
+  "crates/ptxp-move",
+  "crates/ptxp-metrics",
+  "crates/ptxp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# The Homebrew toolchain (no rustup). See DESIGN.md "Toolchain".
+rust-version = "1.95"
+license = "UNLICENSED"
+publish = false
+
+# One version of each dependency for the whole workspace; Cargo.lock pins the
+# exact tree. TLS is rustls + ring everywhere (no aws-lc-rs: it needs cmake
+# and a C toolchain per musl target). `cargo tree -i aws-lc-rs` must be empty.
+[workspace.dependencies]
+ptxp-ui = { path = "crates/ptxp-ui" }
+ptxp-api = { path = "crates/ptxp-api" }
+ptxp-term = { path = "crates/ptxp-term" }
+ptxp-link = { path = "crates/ptxp-link" }
+ptxp-move = { path = "crates/ptxp-move" }
+ptxp-metrics = { path = "crates/ptxp-metrics" }
+
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync", "fs", "process"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
+tokio-tungstenite = { version = "0.26.2", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3.32", default-features = false, features = ["std", "sink"] }
+bytes = "1.11.1"
+url = "2.5.8"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+toml = { version = "0.8.2", default-features = false, features = ["parse"] }
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env", "wrap_help"] }
+crossterm = { version = "0.28.1", default-features = false, features = ["events"] }
+unicode-width = "0.2.0"
+anyhow = "1.0.102"
+thiserror = "2.0.18"
+sha2 = "0.10.9"
+base64 = "0.22.1"
+walkdir = "2.5.0"
+libc = "0.2.186"
+getrandom = "0.3.4"
+# Upload blocks go deflated when they shrink (pure Rust, no C).
+miniz_oxide = "0.8.9"
+# /mac on a box (ptxp-link macfs): the FUSE protocol in pure Rust, no
+# libfuse (the musl build stays static); Linux only.
+fuser = { version = "0.18.0", default-features = false }
+# Tests: fixture HOMEs and repos.
+tempfile = "3.27.0"
+
+# Size and speed: one codegen unit, fat LTO, no unwinding, no symbols.
+# panic = "abort" skips Drop on panic: ptxp-term installs a panic hook that
+# restores the terminal (DESIGN.md "Errors").
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
+# Tests and `cargo build` stay quick; dependencies are optimized once so the
+# scan and hashing tests run at real speed.
+[profile.dev.package."*"]
+opt-level = 2

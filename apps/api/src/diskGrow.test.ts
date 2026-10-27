@@ -54,6 +54,7 @@ test('a running sandbox grows its disk live, before the cold-boot claim', () => 
   const live = h.indexOf('growRunningDisk(');
   expect(live).toBeGreaterThan(-1);
   expect(live < h.indexOf("SET state = 'starting'"), 'the live branch returns before a running box is claimed for a cold boot').toBe(true);
-  // A running box never changes cpu or ram here.
-  expect(h.includes('a running sandbox can only grow disk_gb')).toBe(true);
+  // A running box changes cpu/ram only through the live path (liveResize.ts),
+  // never in the same request as a disk grow.
+  expect(h.includes("'one_live_change'")).toBe(true);
 });
