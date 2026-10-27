@@ -131,7 +131,10 @@ Every box has the same home, so the same logins and agents:
    report). Big outputs, datasets and build trees stay on the box's `/work`.
 5. **Clean up what you created**: `ptxp stop <box>` (sleeps, disk kept) or
    `ptxp rm <box> --yes` (deletes its disk; the home is untouched), and only
-   boxes you created in this task.
+   boxes you created in this task. Remove your finished worktrees too
+   (`git worktree remove <path>` once pushed). `ptxp gc --dry-run` lists what
+   is safe to remove on a box (finished agent worktrees, a second pnpm store,
+   dangling Docker); run `ptxp gc` only when the user asks for it.
 
 ## Safety
 
@@ -151,6 +154,12 @@ Every box has the same home, so the same logins and agents:
   stdin). Never copy production credentials anywhere the user did not ask for.
 - Ask first before `ptxp local exec` or writing to the user's computer.
 - `ptxp doctor -o json` is the first step when something on a box does not work.
+- A disk warning (`disk not saving`, `disk last saved … ago`) in the context
+  or `ptxp status` means this box's recent changes exist only on its host:
+  push your work, stop writing large trees, and tell the user. Never stop or
+  resize the box while it shows.
+- Retired boxes (`retired-<name>-<date>`) are kept for the user and never
+  offered: never attach to, start or delete one unless the user names it.
 
 A new terminal window on a busy box already asks the user whether to open on
 a new one (`ptxp config set new-window ask|auto|main` changes when); `ptxp new`

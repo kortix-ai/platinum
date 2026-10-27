@@ -67,8 +67,13 @@ impl DevBox {
         let id = s(v, &["id"])?;
         let md = v.get("metadata").cloned().unwrap_or(Value::Null);
         let sandbox_name = s(v, &["name"]).unwrap_or_default();
-        let name = s(&md, &[spec::META_BOX])
-            .or_else(|| sandbox_name.strip_prefix(spec::BOX_PREFIX).map(String::from))
+        // The sandbox name first: `ptxp rename` changes it, and the API
+        // cannot change `pt.box` yet (it stays the name the box was made with).
+        let name = sandbox_name
+            .strip_prefix(spec::BOX_PREFIX)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .or_else(|| s(&md, &[spec::META_BOX]))
             .unwrap_or_else(|| if sandbox_name.is_empty() { id.clone() } else { sandbox_name.clone() });
         Some(DevBox {
             name,
@@ -102,10 +107,25 @@ impl DevBox {
         self.state == BoxState::Running
     }
 
+    /// Retired (`retired-…`): kept, but never in a listing, picker or default.
+    pub fn is_retired(&self) -> bool {
+        self.name.starts_with(spec::RETIRED_PREFIX)
+    }
+
     /// `disk not saving since 00:43 UTC (14.6 GB unsaved): …` when the API
     /// says this box's disk is not being saved ([`super::root_disk`]).
     pub fn disk_warning(&self) -> Option<String> {
         self.root_disk.as_ref()?.warning_line(super::root_disk::now_secs())
+    }
+
+    /// `disk last saved 4 min ago (…)`: the client's RPO watch
+    /// ([`super::root_disk::RootDisk::behind_line`]). Only for a row just
+    /// read from the API, never a cached one.
+    pub fn save_behind(&self) -> Option<String> {
+        if !self.is_running() {
+            return None;
+        }
+        self.root_disk.as_ref()?.behind_line(super::root_disk::now_secs())
     }
 }
 
@@ -204,7 +224,18 @@ pub fn sort(boxes: &mut [DevBox]) {
 /// the boxes in `boxes.json` are added in case a mount went missing (a fork
 /// before fix/root-fork-carries-mounts). Every id is read once, in parallel.
 pub async fn list(ctx: &Ctx) -> Result<Vec<DevBox>> {
+    Ok(offered(list_all(ctx).await?))
+}
+
+/// [`list`] with retired boxes (`ptxp status --all`).
+pub async fn list_all(ctx: &Ctx) -> Result<Vec<DevBox>> {
     list_until(ctx, None).await
+}
+
+/// The boxes a listing, picker or default may offer: no retired one.
+pub fn offered(mut boxes: Vec<DevBox>) -> Vec<DevBox> {
+    boxes.retain(|b| !b.is_retired());
+    boxes
 }
 
 /// How long one cached id may take to read: a deleted sandbox's GET took
@@ -328,6 +359,8 @@ pub fn pick<'a>(boxes: &'a [DevBox], name: Option<&str>) -> Option<&'a DevBox> {
 /// ([`super::spec::default_box`], else the first).
 pub async fn find(ctx: &Ctx, name: Option<&str>) -> Result<Option<DevBox>> {
     let boxes = list_until(ctx, name).await?;
+    // A retired box is found only by its own name, never as the default.
+    let boxes = if name.is_some_and(|n| !n.is_empty()) { boxes } else { offered(boxes) };
     let found = pick(&boxes, name).cloned();
     if let Some(b) = &found {
         super::cache::remember(b);
@@ -631,6 +664,34 @@ pub async fn stop(ctx: &Ctx, b: &DevBox) -> Result<()> {
     };
     ctx.client.record(span.end_with(&r.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))));
     r
+}
+
+/// Renames a box (`PATCH /v1/sandboxes/:id {name: box-<to>}`): the handle
+/// changes, its volumes (named by id) and processes do not. `409 name_taken`
+/// is a [`CliError`] naming the holder. The cache follows.
+pub async fn rename(ctx: &Ctx, b: &DevBox, to: &str) -> anyhow::Result<DevBox> {
+    let mut span = Span::start("box.rename");
+    span.on_box(&b.name, &b.id, b.region.as_deref());
+    let r: Result<Value> = ctx.client.patch(format!("/v1/sandboxes/{}", seg(&b.id)?)).json(&serde_json::json!({ "name": spec::sandbox_name(to) })).send().await;
+    ctx.client.record(span.end(r.is_ok(), r.as_ref().err().and_then(|e| e.code())));
+    let v = match r {
+        Ok(v) => v,
+        Err(e) if e.status() == Some(409) => return Err(CliError::new(format!("a box (or sandbox) named {to} already exists")).hint("ptxp status --all").code(2).into()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = DevBox::parse(&v).unwrap_or_else(|| b.clone());
+    out.name = to.to_string();
+    out.sandbox_name = spec::sandbox_name(to);
+    // A PATCH answer may lack fields a listing has (api_url): keep ours.
+    if out.api_url.is_none() {
+        out.api_url = b.api_url.clone();
+    }
+    if out.home.is_none() {
+        out.home = b.home.clone();
+    }
+    super::cache::forget(&b.name);
+    super::cache::remember(&out);
+    Ok(out)
 }
 
 /// A gone box is not an error.

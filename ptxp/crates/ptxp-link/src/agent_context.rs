@@ -114,6 +114,8 @@ pub struct DiskWarning {
 fn disk_warning(s: &mut String, w: &DiskWarning) {
     if w.code == "unflushed" {
         s.push_str("\n## WARNING: this box's disk has not finished saving\n");
+    } else if w.code == "save_behind" {
+        s.push_str("\n## WARNING: this box's disk is behind on saving\n");
     } else {
         s.push_str("\n## WARNING: this box's disk is not being saved\n");
     }

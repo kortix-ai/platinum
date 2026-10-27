@@ -60,6 +60,10 @@ pub mod spec {
     pub const HOME_MOUNT: &str = "/home/dev";
     pub const WORK: &str = "/work";
     pub const BOX_PREFIX: &str = "box-";
+    /// A retired box's name starts with this (`ptxp retire`, `ptxp repoint`):
+    /// kept, never offered (docs/internal/ptxp-v2.md §5). The API cannot
+    /// change metadata yet, so the name carries it.
+    pub const RETIRED_PREFIX: &str = "retired-";
     /// Sandbox metadata keys (every value a string).
     pub const META_KIND: &str = "pt.experience";
     pub const META_BOX: &str = "pt.box";

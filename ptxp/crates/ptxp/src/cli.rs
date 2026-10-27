@@ -54,6 +54,9 @@ pub enum Command {
         /// Also each box's sandbox id.
         #[arg(long)]
         wide: bool,
+        /// Retired boxes too (never offered anywhere else).
+        #[arg(long)]
+        all: bool,
     },
     /// What onboarding would do here: kinds, repositories, the box (no side effects).
     Plan(PlanArgs),
@@ -110,6 +113,28 @@ pub enum Command {
     Stop { name: Option<String> },
     /// The box new terminals and commands use when none is named (no name: show it; `main` resets).
     Use { name: Option<String> },
+    /// Give a box another name. Its disk, home and running processes stay.
+    Rename { from: String, to: String },
+    /// Put a box away: stop it and rename it retired-<name>-<date>. Nothing is
+    /// deleted, and it is never offered again (`status --all` lists it;
+    /// `rename` brings it back).
+    Retire {
+        name: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Point a name at another box (after a rescue): retire <name>, rename
+    /// --to to <name>, and make it the default. Nothing is deleted.
+    Repoint {
+        name: String,
+        #[arg(long)]
+        to: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Clean a box's disk: finished agent worktrees, a second pnpm store,
+    /// dangling Docker. Lists first; never removes anything with work in it.
+    Gc(GcArgs),
     /// Delete a box and its disk. The home volume is not touched.
     #[command(visible_alias = "delete")]
     Rm {
@@ -614,6 +639,26 @@ pub struct LinkArgs {
     pub daemon: bool,
 }
 
+/// `ptxp gc`.
+#[derive(Args, Debug, Default)]
+pub struct GcArgs {
+    /// Box name (default: this box, on a box; else your default box).
+    pub name: Option<String>,
+    /// Only list what would be removed and what it frees.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// No confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Worktrees touched more recently stay: 7d (default), 24h, 90m, 0.
+    #[arg(long, value_name = "AGE")]
+    pub older_than: Option<String>,
+    /// Every linked worktree that is clean and pushed, not only agents'
+    /// (.claude/worktrees, .codex/worktrees, .worktrees, …).
+    #[arg(long)]
+    pub all_worktrees: bool,
+}
+
 #[derive(Args, Debug, Default)]
 pub struct PortsArgs {
     /// The box (default: every box linked here).
@@ -878,7 +923,7 @@ impl Command {
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
     pub fn needs_auth(&self) -> bool {
-        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. })
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. } | Command::Gc(_))
     }
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
@@ -897,6 +942,10 @@ impl Command {
             Command::Stop { .. } => "cmd.stop",
             Command::Rm { .. } => "cmd.rm",
             Command::Use { .. } => "cmd.use",
+            Command::Rename { .. } => "cmd.rename",
+            Command::Retire { .. } => "cmd.retire",
+            Command::Repoint { .. } => "cmd.repoint",
+            Command::Gc(_) => "cmd.gc",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
             Command::MoveSecret(_) => "cmd.move_secret",
@@ -1014,7 +1063,11 @@ mod tests {
         assert!(c(&["ptxp", "config", "get", "lane"]).is_local());
         assert!(!c(&["ptxp", "metrics", "--push"]).is_local());
         assert!(!c(&["ptxp", "status"]).is_local() && c(&["ptxp", "status"]).needs_auth());
-        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true }));
+        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true, all: false }));
+        assert!(matches!(c(&["ptxp", "ls", "--all"]), Command::Status { all: true, .. }));
+        assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref from, ref to } if from == "main2" && to == "main"));
+        assert!(matches!(c(&["ptxp", "repoint", "main", "--to", "main2", "-y"]), Command::Repoint { ref to, yes: true, .. } if to == "main2"));
+        assert!(matches!(c(&["ptxp", "gc", "main2", "--dry-run", "--older-than", "24h"]), Command::Gc(GcArgs { dry_run: true, ref older_than, .. }) if older_than.as_deref() == Some("24h")));
         assert!(!c(&["ptxp", "agent"]).needs_auth() && !c(&["ptxp", "local", "status"]).needs_auth());
     }
 }

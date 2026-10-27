@@ -111,6 +111,69 @@ impl RootDisk {
     }
 }
 
+/// Saving has fallen behind when there are unsaved bytes and the last save is
+/// older than this (the RPO for work, docs/internal/ptxp-v2.md §2). A healthy
+/// running disk saves 10 s after a write and at most every 5 s after that.
+pub const SAVE_BEHIND_SECS: u64 = 60;
+
+impl RootDisk {
+    /// Seconds since the last save, when the API says when that was.
+    pub fn save_age(&self, now_secs: u64) -> Option<u64> {
+        Some(now_secs.saturating_sub(unix_secs(self.saved_at.as_deref()?)?))
+    }
+
+    /// The client's RPO watch, for a live disk the server raises nothing
+    /// about: `disk last saved 4 min ago (1.2 GB unsaved): …` when it has
+    /// unsaved bytes and its last save is older than [`SAVE_BEHIND_SECS`].
+    /// Only from a fresh read: a cached row's `saved_at` ages by itself.
+    pub fn behind_line(&self, now_secs: u64) -> Option<String> {
+        if self.warning().is_some() || self.unsaved_bytes == 0 || self.state != "mounted" {
+            return None;
+        }
+        let age = self.save_age(now_secs).filter(|a| *a > SAVE_BEHIND_SECS)?;
+        Some(format!(
+            "disk last saved {} ago ({} unsaved): saving is behind; stopping the box now may lose these changes",
+            age_text(age),
+            human_bytes(self.unsaved_bytes)
+        ))
+    }
+}
+
+/// `75 s`, `4 min`, `3 h 5 min`.
+fn age_text(s: u64) -> String {
+    match s {
+        0..=119 => format!("{s} s"),
+        120..=3599 => format!("{} min", s / 60),
+        _ if s % 3600 / 60 == 0 => format!("{} h", s / 3600),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Unix seconds of `YYYY-MM-DDTHH:MM:SS[.fff](Z|+00:00)`; None otherwise.
+fn unix_secs(iso: &str) -> Option<u64> {
+    let b = iso.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let tz = iso[19..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if !matches!(tz, "Z" | "" | "+00:00") {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 /// `14.6 GB`, `312 MB`: decimal units, like the API's message.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -216,6 +279,42 @@ mod tests {
         d.free_bytes = None;
         assert_eq!(d.size_line().unwrap(), "80 GB · at its largest size");
         assert_eq!(RootDisk::from_sandbox(&tree()).unwrap().size_line(), None, "an older API says nothing about size");
+    }
+
+    #[test]
+    fn iso_times_read_as_unix_seconds() {
+        assert_eq!(unix_secs("2026-10-27T12:00:00Z"), Some(NOON));
+        assert_eq!(unix_secs("2026-10-27T12:00:00.123Z"), Some(NOON));
+        assert_eq!(unix_secs("2026-10-27T12:00:00+00:00"), Some(NOON));
+        assert_eq!(unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_secs("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(unix_secs("2026-10-27T12:00:00+02:00"), None, "only UTC");
+        assert_eq!(unix_secs("yesterday"), None);
+    }
+
+    fn live(saved_at: &str, unsaved: u64) -> RootDisk {
+        RootDisk { state: "mounted".into(), saved_at: Some(saved_at.into()), unsaved_bytes: unsaved, ..Default::default() }
+    }
+
+    #[test]
+    fn a_disk_behind_on_saving_is_named_after_a_minute() {
+        assert_eq!(live("2026-10-27T11:59:30Z", 5_000_000).behind_line(NOON), None, "30 s: a save is on its way");
+        assert_eq!(live("2026-10-27T11:59:00Z", 5_000_000).behind_line(NOON), None, "60 s exactly is still within");
+        assert_eq!(
+            live("2026-10-27T11:58:45Z", 4_562_944).behind_line(NOON).unwrap(),
+            "disk last saved 75 s ago (4.6 MB unsaved): saving is behind; stopping the box now may lose these changes"
+        );
+        assert!(live("2026-10-27T08:55:00Z", 1).behind_line(NOON).unwrap().starts_with("disk last saved 3 h 5 min ago (1 B unsaved)"));
+        assert_eq!(live("2026-10-27T08:00:00Z", 0).behind_line(NOON), None, "nothing unsaved: nothing at risk");
+        let mut parked = live("2026-10-27T08:00:00Z", 9);
+        parked.state = "parked".into();
+        assert_eq!(parked.behind_line(NOON), None, "a stopped box's disk is the server's to report");
+        let mut warned = live("2026-10-27T08:00:00Z", 9);
+        warned.warning = Some(RootDiskWarning { code: "commit_failed".into(), ..Default::default() });
+        assert_eq!(warned.behind_line(NOON), None, "the server's warning says it already");
+        let mut never = live("x", 9);
+        never.saved_at = None;
+        assert_eq!(never.behind_line(NOON), None);
     }
 
     #[test]

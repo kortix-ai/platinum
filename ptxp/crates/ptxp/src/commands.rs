@@ -61,13 +61,19 @@ pub(crate) fn out_caps() -> ptxp_ui::Caps {
 
 /// The JSON a box is in every command's output (the TS CLI's keys).
 pub fn pub_box(b: &DevBox) -> Value {
-    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": b.disk_warning() })
+    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": disk_warning(b) })
 }
 
 /// `main: disk not saving since 00:43 UTC (14.6 GB unsaved): …`, one per box
-/// whose disk the API says is not being saved (`root_disk.warning`).
+/// whose disk the API says is not being saved (`root_disk.warning`), or
+/// whose last save is over a minute old with changes unsaved.
 pub fn disk_warnings(boxes: &[DevBox]) -> Vec<String> {
-    boxes.iter().filter_map(|b| b.disk_warning().map(|w| format!("{}: {w}", b.name))).collect()
+    boxes.iter().filter_map(|b| disk_warning(b).map(|w| format!("{}: {w}", b.name))).collect()
+}
+
+/// The server's warning, else the client's RPO watch ([`DevBox::save_behind`]).
+fn disk_warning(b: &DevBox) -> Option<String> {
+    b.disk_warning().or_else(|| b.save_behind())
 }
 
 /// Prints [`disk_warnings`]: never quieted, a disk that is not saving loses work.
@@ -151,7 +157,7 @@ fn kinds(v: &[String]) -> anyhow::Result<Vec<KindId>> {
         .collect()
 }
 
-fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
+pub(crate) fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Duration>) {
     if silent(g) {
         return;
     }
@@ -162,7 +168,7 @@ fn step_ok(g: &Global, label: &str, detail: impl Into<String>, took: Option<Dura
     let _ = ptxp_ui::eprintln_above(&s.render(ptxp_ui::caps(), 20));
 }
 
-fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
+pub(crate) fn confirm(g: &Global, q: &str, default: bool) -> anyhow::Result<bool> {
     if g.no_input || !ptxp_ui::prompt::possible() {
         return Err(CliError::new(format!("{q} (needs an answer)")).hint("pass --yes").code(2).into());
     }
@@ -498,7 +504,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
 
 async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
     match cmd {
-        Command::Status { wide } => status(g, wide).await,
+        Command::Status { wide, all } => status(g, wide, all).await,
+        Command::Rename { from, to } => crate::handles::rename(g, &from, &to).await,
+        Command::Retire { name, yes } => crate::handles::retire(g, &name, yes).await,
+        Command::Repoint { name, to, yes } => crate::handles::repoint(g, &name, &to, yes).await,
+        Command::Gc(a) => crate::gc::run(g, a).await,
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
@@ -652,7 +662,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         upgrade_here();
     }
     if !interactive {
-        return status(g, false).await;
+        return status(g, false, false).await;
     }
     let c = match ctx(g) {
         Ok(c) => c,
@@ -934,10 +944,10 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
 
 // ── boxes ────────────────────────────────────────────────────────────────────
 
-async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
+async fn status(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     // The cached list at once; the live one replaces it (DESIGN.md "Performance").
-    let cached = cache::all();
+    let cached = if all { cache::all() } else { boxes::offered(cache::all()) };
     let live_tty = g.output == Output::Table && ptxp_term::raw::is_tty(1) && !cached.is_empty();
     let mut drawn = 0;
     if live_tty {
@@ -948,7 +958,7 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
         out(&t)?;
     }
     let tk = Ui::new(silent(g) || g.output == Output::Json, false, None).task("refreshing");
-    let list = boxes::list(&c).await;
+    let list = if all { boxes::list_all(&c).await } else { boxes::list(&c).await };
     tk.clear();
     let list = list?;
     if g.output == Output::Json {
