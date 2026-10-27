@@ -346,7 +346,9 @@ export async function settleStrandedRootMount(sandboxId: string, opts: {
   const m = await sandboxRootMount(sandboxId);
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
   const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  if (!sbx || sbx.state !== 'stopped') return 'skipped';
+  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
+  // before it re-points the root mount): never a sandbox that runs.
+  if (!sbx || !['stopped', 'starting', 'failed-start'].includes(sbx.state)) return 'skipped';
   if (m.updatedAt && now - new Date(m.updatedAt).getTime() < STRANDED_ROOT_GRACE_MS) return 'skipped';
   let st: HostMountStatus | null = null;
   try {

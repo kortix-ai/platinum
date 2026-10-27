@@ -284,6 +284,11 @@ dbTest('a stopped sandbox whose root mount reads busy long after the stop is set
   [m] = await pg`SELECT state FROM volume_mounts WHERE id = ${r.mount}`;
   expect(m.state).toBe('mounted');
 
+  // The start itself asks with the sandbox already claimed ('starting'):
+  // that is the path production takes (2026-10-27: a stopped-only check
+  // skipped it, and the start kept answering root_volume_unsaved).
+  await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${r.sbx}`;
+
   // The host holds nothing of it: released, and the next start boots the head.
   await pg`UPDATE volume_mounts SET error = 'tree_too_large: degraded: x', last_commit_id = ${v.head} WHERE id = ${r.mount}`;
   expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: false, onDisk: [] }) })).toBe('released');
