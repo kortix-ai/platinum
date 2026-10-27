@@ -1,6 +1,6 @@
 {
   "id": "364559ae-4186-4bf6-a7e1-958236c018ad",
-  "prevId": "cd9392e8-debc-4c48-b38a-339f912e1cbc",
+  "prevId": "a587244d-c430-4968-8c84-96c5112d1e47",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -17866,6 +17866,22 @@
           ],
           "isUnique": false,
           "where": "\"volume_commits\".\"expired_at\" is not null and \"volume_commits\".\"purged_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_commits_index_pending_idx": {
+          "name": "volume_commits_index_pending_idx",
+          "columns": [
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_commits\".\"index_sha\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
