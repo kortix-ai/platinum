@@ -180,6 +180,8 @@ pub(crate) struct Tuning {
     pub idle: Duration,
     /// SIGHUP: how long the kill-session exec may take.
     pub kill: Duration,
+    /// A ready session keeps reconnecting this long (the session stays on the box after).
+    pub reconnect_for: Duration,
 }
 
 impl Default for Tuning {
@@ -194,6 +196,7 @@ impl Default for Tuning {
             dead_unproven: Duration::from_secs(80),
             idle: Duration::from_millis(2500),
             kill: Duration::from_secs(5),
+            reconnect_for: RECONNECT_FOR,
         }
     }
 }
@@ -384,12 +387,26 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         ended: false,
         size_seen: None,
         gate,
+        titled: false,
+        down_since: None,
+        ctrl_c_at: None,
     };
     let r = s.run().await;
+    s.untitle();
     // Raw mode off before the caller prints anything (the error, the shell).
     drop(s.term.guard.take());
     (r, s.times)
 }
+
+/// How long a ready session keeps reconnecting before it gives up (the
+/// session itself stays on the box: `ptxp attach` comes back to it).
+const RECONNECT_FOR: Duration = Duration::from_secs(30 * 60);
+/// A reconnect this long shows in the window title.
+const TITLE_AFTER: Duration = Duration::from_secs(1);
+/// Two Ctrl-C this close during a reconnect leave the window.
+const CTRL_C_TWICE: Duration = Duration::from_secs(2);
+/// Plain terminal state: main screen, cursor shown, no mouse/focus/paste modes, attributes reset.
+const TERMINAL_SANE: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[0m";
 
 /// A new window that is still blank after this says what it is waiting for
 /// (one faint line the first output clears).
@@ -430,6 +447,12 @@ struct Session<'a, R: Remote> {
     size_seen: Option<(u32, u32)>,
     /// The question asked before the first session opens.
     gate: Option<Gate>,
+    /// The window title says "reconnecting" (pushed; popped when back).
+    titled: bool,
+    /// When the connection of a ready session was lost.
+    down_since: Option<Instant>,
+    /// A Ctrl-C held during a reconnect: a second one leaves.
+    ctrl_c_at: Option<Instant>,
 }
 
 impl<R: Remote> Session<'_, R> {
@@ -445,6 +468,24 @@ impl<R: Remote> Session<'_, R> {
 
     fn ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
+    }
+
+    /// The window title while reconnecting (the title stack keeps the user's).
+    fn title(&mut self, s: &str) {
+        if !self.term.tty {
+            return;
+        }
+        if !self.titled {
+            self.titled = true;
+            self.term.out.write(b"\x1b[22;0t");
+        }
+        self.term.out.write(format!("\x1b]2;{s}\x07").as_bytes());
+    }
+
+    fn untitle(&mut self) {
+        if std::mem::take(&mut self.titled) {
+            self.term.out.write(b"\x1b[23;0t");
+        }
     }
 
     fn note(&mut self, s: &str) {
@@ -495,12 +536,22 @@ impl<R: Remote> Session<'_, R> {
         loop {
             if attempt > 0 {
                 // Before any connection: the hook's window falls back to the local shell soon.
+                // A session that was ready keeps coming back for RECONNECT_FOR:
+                // a laptop lid, a train tunnel, a box waking. Before that, the
+                // hook's window falls back to the local shell soon.
                 let max = if ever_open { MAX_RECONNECTS } else if self.opts.from_hook { 1 } else { 3 };
-                if attempt > max {
+                let gone = if ever_ready { self.down_since.is_some_and(|t| t.elapsed() > self.tune.reconnect_for) } else { attempt > max };
+                if gone {
                     return Err(if ever_ready { self.lost() } else { self.unreachable() });
                 }
                 if ever_ready {
-                    self.note(&format!("… reconnecting to {} ({attempt})", self.b.name));
+                    // Never a byte into the stream: whatever is on the screen (an
+                    // agent's TUI) stays as it is; the window title says it.
+                    let down = *self.down_since.get_or_insert_with(Instant::now);
+                    // A blip shorter than this shows nowhere at all.
+                    if down.elapsed() >= TITLE_AFTER && self.ctrl_c_at.is_none() {
+                        self.title(&format!("⬡ {} · reconnecting…", self.b.name));
+                    }
                 }
                 let wait = (self.tune.backoff * attempt).min(self.tune.backoff_cap);
                 guard!(self, tokio::time::sleep(wait), ever_ready);
@@ -667,7 +718,13 @@ impl<R: Remote> Session<'_, R> {
         match i {
             Some(Input::Data(d)) => {
                 if self.term.tty && d.contains(&CTRL_C) {
-                    return Some(self.give_up(ever_ready));
+                    // Before the box ever answered: leave. During a reconnect the
+                    // key is for the box (an agent's Ctrl-C); a second one soon leaves.
+                    if !ever_ready || self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_TWICE) {
+                        return Some(self.give_up(ever_ready));
+                    }
+                    self.ctrl_c_at = Some(Instant::now());
+                    self.title(&format!("⬡ {} · reconnecting… (Ctrl-C again to leave)", self.b.name));
                 }
                 self.typed = true;
                 if self.held.len() + d.len() <= HOLD_INPUT_MAX {
@@ -750,11 +807,19 @@ impl<R: Remote> Session<'_, R> {
                 $self.times.ready_ms.get_or_insert($self.ms());
                 $self.ready_at.get_or_insert_with(Instant::now);
                 $self.stream = reveal.offset();
+                $self.down_since = None;
+                $self.ctrl_c_at = None;
+                $self.untitle();
                 let seen = $self.size_seen.replace((b.cpu, b.ram_mb));
                 // Asked to resume, got a new session: the box restarted under us.
                 if let (Some(a), Some(got)) = (asked, $self.stream) {
                     if got < a {
                         let why = if seen.is_some_and(|z| z != (b.cpu, b.ram_mb)) { format!(" (resized to {})", ptxp_api::spec::size_text(b.cpu, b.ram_mb)) } else { String::new() };
+                        // The old screen belongs to processes that are gone: put the
+                        // terminal back to plain (alt screen, mouse, paste, cursor)
+                        // before the new shell draws, so nothing is left half-drawn.
+                        $self.term.out.write(TERMINAL_SANE);
+                        $self.modes.observe(TERMINAL_SANE);
                         $self.note(&format!("{} restarted{why}: running processes stopped; /work and your home are kept", b.name));
                     }
                 }
@@ -842,7 +907,11 @@ impl<R: Remote> Session<'_, R> {
                         if reveal.is_open() {
                             let key = d.len() <= ECHO_KEY_MAX;
                             self.typed = true;
-                            if !send(&mut ws, Message::Binary(d), self.tune.dead).await {
+                            if !send(&mut ws, Message::Binary(d.clone()), self.tune.dead).await {
+                                // Not delivered: it goes with the reconnect.
+                                if self.held.len() + d.len() <= HOLD_INPUT_MAX {
+                                    self.held.extend_from_slice(&d);
+                                }
                                 return End::Dropped;
                             }
                             if key && self.echo_at.is_none() {

@@ -204,6 +204,7 @@ fn tune() -> Tuning {
         dead_unproven: Duration::from_millis(300),
         idle: Duration::from_millis(100),
         kill: Duration::from_secs(1),
+        reconnect_for: Duration::from_millis(400),
     }
 }
 
@@ -333,7 +334,10 @@ async fn a_drop_reconnects_to_the_same_session() {
     let Ev::Init(1, init) = r.next().await else { panic!() };
     assert!(init.contains("hold tab-t"));
     r.until_out("drawn1").await;
-    assert!(r.out.text().contains("reconnecting to main (1)"));
+    // Not a byte of its own in the stream: the reconnect shows in the title only.
+    let t = r.out.text();
+    assert!(!t.contains("reconnecting"), "{t:?}");
+    assert_eq!(t.replace("drawn0", "").replace("drawn1", ""), "", "nothing between the two sessions' bytes");
     assert!(r.fake.lookups.load(Ordering::SeqCst) >= 1, "a box that went to sleep is woken");
     // A cut (no close frame) too.
     r.ctl(1, Ctl::Cut).await;
@@ -474,7 +478,11 @@ async fn ctrl_c_while_reconnecting_gives_up_and_keeps_the_session() {
     r.until_out("drawn0").await;
     *r.fake.connect_delay.lock().unwrap() = Duration::from_secs(30);
     r.ctl(0, Ctl::Cut).await;
-    r.until_out("reconnecting").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The first Ctrl-C is held for the box (an agent's); the second leaves.
+    r.key(b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!h.is_finished(), "one Ctrl-C does not leave");
     r.key(b"\x03").await;
     let e = done(h).await.unwrap_err();
     assert!(cli(&e).message.starts_with("lost main"));
@@ -704,6 +712,8 @@ async fn a_reconnect_resumes_at_the_byte_and_says_when_the_box_restarted() {
     assert!(init.contains("--from 115"), "{init}");
     r.until_out("drawn2").await;
     assert!(r.out.text().contains("main restarted: running processes stopped"), "{:?}", r.out.text());
+    // The dead session's screen is put back to plain before the new shell draws.
+    assert!(r.out.text().contains("\x1b[?1049l\x1b[?1000l"), "{:?}", r.out.text());
     r.ctl(2, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
     r.ctl(2, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);

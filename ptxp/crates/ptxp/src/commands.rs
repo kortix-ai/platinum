@@ -629,6 +629,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
                 }
                 tokio::spawn(crate::skill_box::keep_home_current(home));
             }
+            tokio::spawn(crate::context::keep_awake());
             ptxp_link::agent::run_full(Some(crate::context::opts()), ptxp_metrics::api::api_recorder()).await?;
             Ok(0)
         }

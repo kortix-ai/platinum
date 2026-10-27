@@ -133,6 +133,31 @@ pub fn main(a: Action) -> i32 {
 }
 
 /// Running sessions and the cwd of each one's shell.
+/// Something in the held sessions is live: a window attached to one, or a
+/// shell running a command (an agent, a dev server, a build), not idle at its
+/// prompt. Read from files and /proc only (no connection: that would count).
+pub fn busy(d: &Path) -> bool {
+    busy_in(d, Path::new("/proc"))
+}
+
+fn busy_in(d: &Path, proc_: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(d) else { return false };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(s) = n.strip_suffix(".pid") else { continue };
+        let Some(pid) = std::fs::read_to_string(e.path()).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { continue };
+        if !proc_.join(pid.to_string()).exists() {
+            continue; // the shell (and its server) is gone
+        }
+        let attached = std::fs::read_to_string(d.join(format!("{s}.clients"))).ok().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0) > 0;
+        let running = std::fs::read_to_string(proc_.join(format!("{pid}/task/{pid}/children"))).is_ok_and(|c| !c.trim().is_empty());
+        if attached || running {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn list(d: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(d) else { return out };
@@ -283,6 +308,9 @@ struct Server {
     ring: std::collections::VecDeque<u8>,
     total: u64,
     clients: Vec<Client>,
+    /// `<session>.clients`: how many windows are attached, for [`busy`].
+    count_file: PathBuf,
+    counted: Option<usize>,
 }
 
 impl Server {
@@ -334,7 +362,8 @@ impl Server {
                 unsafe { libc::dup2(null.as_raw_fd(), fd) };
             }
         }
-        Ok(Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new() })
+        let count_file = d.join(format!("{}.clients", o.session));
+        Ok(Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new(), count_file, counted: None })
     }
 
     fn oldest(&self) -> u64 {
@@ -493,6 +522,10 @@ impl Server {
                 k += 1;
                 !gone[k - 1]
             });
+            if self.counted != Some(self.clients.len()) {
+                self.counted = Some(self.clients.len());
+                let _ = std::fs::write(&self.count_file, self.clients.len().to_string());
+            }
             if shell_done && self.clients.iter().all(|c| c.out.is_empty()) {
                 return 0;
             }
@@ -649,6 +682,25 @@ mod tests {
         b.extend_from_slice(&tail[4..]);
         assert_eq!(frames(&mut b), vec![(DATA, b"partial".to_vec())]);
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn busy_is_an_attached_window_or_a_running_command() {
+        let d = tempfile::tempdir().unwrap();
+        let p = tempfile::tempdir().unwrap();
+        let (hold, proc_) = (d.path(), p.path());
+        assert!(!busy_in(hold, proc_), "no sessions");
+        std::fs::write(hold.join("tab-a.pid"), "41").unwrap();
+        std::fs::create_dir_all(proc_.join("41/task/41")).unwrap();
+        std::fs::write(proc_.join("41/task/41/children"), "").unwrap();
+        assert!(!busy_in(hold, proc_), "a shell idle at its prompt, nobody attached");
+        std::fs::write(hold.join("tab-a.clients"), "1").unwrap();
+        assert!(busy_in(hold, proc_), "a window attached");
+        std::fs::write(hold.join("tab-a.clients"), "0").unwrap();
+        std::fs::write(proc_.join("41/task/41/children"), "77 ").unwrap();
+        assert!(busy_in(hold, proc_), "claude running in it");
+        std::fs::remove_dir_all(proc_.join("41")).unwrap();
+        assert!(!busy_in(hold, proc_), "the shell is gone");
     }
 
     #[test]

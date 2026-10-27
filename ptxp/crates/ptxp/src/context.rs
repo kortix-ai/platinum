@@ -159,6 +159,43 @@ pub async fn render(ctx: Option<&Ctx>) -> String {
     agent_context::render_full(&agent_context::now_iso(), &local, (ctx.is_some()).then_some(&f), &link, &others)
 }
 
+/// How often the box tells Platinum it is in use while it is (the idle
+/// timer is 30 min for an extra box, 60 for main; one call well inside it).
+const AWAKE_EVERY: Duration = Duration::from_secs(4 * 60);
+
+/// `ptxp agent`: while a window is attached to a held session or a shell
+/// runs a command (an agent, a dev server, a build), the box counts as in
+/// use, so its idle timer never stops it under a running agent or an open
+/// window. Platinum's idle timer only sees API calls (a terminal's open
+/// WebSocket is not one); `GET /metrics` is the cheap call that counts. A
+/// box with every shell idle at its prompt and nothing attached still sleeps.
+pub async fn keep_awake() {
+    let hold_dir = ptxp_term::hold::dir();
+    let mut ctx: Option<Ctx> = None;
+    let mut id: Option<String> = None;
+    loop {
+        tokio::time::sleep(AWAKE_EVERY).await;
+        let d = hold_dir.clone();
+        if !tokio::task::spawn_blocking(move || ptxp_term::hold::busy(&d)).await.unwrap_or(false) {
+            continue;
+        }
+        if ctx.is_none() {
+            ctx = Ctx::from_env(&Default::default()).ok();
+        }
+        let Some(c) = ctx.as_ref() else { continue };
+        if id.is_none() {
+            id = ptxp_api::boxes::find(c, Some(&agent_context::box_name())).await.ok().flatten().map(|b| b.id);
+        }
+        let Some(sid) = id.as_deref() else { continue };
+        let r: Result<Value, _> = c.client.get(format!("/v1/sandboxes/{sid}/metrics")).timeout(Duration::from_secs(20)).send().await;
+        if let Err(e) = r {
+            if e.is_not_found() {
+                id = None;
+            }
+        }
+    }
+}
+
 /// `ptxp context --watch`: rewrite [`FILE`] every 15 s until killed (by
 /// hand; `ptxp agent` does this on a box).
 pub async fn watch(ctx: Option<Ctx>) -> anyhow::Result<()> {
