@@ -246,8 +246,11 @@ Client-perceived numbers are the truth Platinum is tuned against.
   it), and whether the box was cold, warm or from a reference, so numbers
   are compared like for like.
 - **Saved three ways:** the local JSONL (always), the org's `ptxp-metrics`
-  volume (consent), and `reports/experience/` (bench and loop runs, committed
-  with the code so the trend has history).
+  volume (consent), and `reports/experience/` (bench, loop and E2E runs).
+  Only the summaries are committed: `benchmark.md`, `perf.md`, `trend.md`,
+  `numbers.json` (the site's numbers), and the run reports a doc cites. Raw
+  outputs (`*.json`, per-run `.md`, casts) are ignored there; `git add -f`
+  one when a doc needs it.
 - **`ptxp metrics`** prints p50/p90/p99 and counts per op (filters: `--op`,
   `--since`, `--lane`, `--region`, `--box`), and `--json` for machines.
 - **`ptxp bench`** runs every operation in the table above at least once
